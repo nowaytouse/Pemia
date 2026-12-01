@@ -1,0 +1,5 @@
+[tool.ruff]
+cache-dir = "target/python/ruff"
+
+[tool.pytest.ini_options]
+cache_dir = "target/python/pytest"
