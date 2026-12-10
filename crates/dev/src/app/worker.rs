@@ -44,6 +44,17 @@ pub trait WorkerSession {
 pub struct ToolSnapshotBindings {
     pipelines: std::sync::Mutex<BTreeMap<String, PipelineToolSnapshot>>,
     settings_receipts: std::sync::Mutex<BTreeMap<String, serde_json::Value>>,
+    policy_history: std::sync::Mutex<BTreeMap<String, Vec<serde_json::Value>>>,
+    original_results: std::sync::Mutex<Vec<serde_json::Value>>,
+    encoder_profiles: std::sync::Mutex<EncoderProfiles>,
+    single_file_results: std::sync::Mutex<Vec<serde_json::Value>>,
+    single_file_results_omitted: AtomicU64,
+}
+
+#[derive(Default)]
+struct EncoderProfiles {
+    launches: BTreeMap<String, u64>,
+    rejected_or_overflow: u64,
 }
 
 #[derive(Default)]
@@ -51,6 +62,53 @@ struct PipelineToolSnapshot {
     snapshot: Option<foundation::tool_snapshot::Snapshot>,
     configured_paths: Option<BTreeMap<String, PathBuf>>,
     blocked: Option<String>,
+}
+
+fn parse_file_route(payload: &str) -> Option<serde_json::Value> {
+    if payload.len() > 1024 {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(payload).ok()?;
+    let fields = value.as_object()?;
+    if fields.len() != 3 {
+        return None;
+    }
+    let route = fields.get("route")?.as_str()?;
+    if !matches!(
+        route,
+        "original" | "encoded" | "skipped" | "ignored" | "failed"
+    ) {
+        return None;
+    }
+    let target = fields.get("target")?;
+    if !target.is_null()
+        && (route != "encoded"
+            || !target.as_str().is_some_and(|name| {
+                matches!(
+                    name,
+                    "Ffv1Mkv"
+                        | "Av1Mp4"
+                        | "Av2Mp4"
+                        | "VvcMp4"
+                        | "Gif"
+                        | "HevcLosslessMkv"
+                        | "HevcMov"
+                        | "HevcMp4"
+                )
+            }))
+    {
+        return None;
+    }
+    let crf = fields.get("final_crf")?;
+    if !crf.is_null()
+        && (route != "encoded"
+            || !crf
+                .as_f64()
+                .is_some_and(|v| v.is_finite() && (-100.0..=100.0).contains(&v)))
+    {
+        return None;
+    }
+    Some(value)
 }
 
 impl ToolSnapshotBindings {
@@ -66,9 +124,143 @@ impl ToolSnapshotBindings {
             .map_err(|_| anyhow::anyhow!("settings receipt lock poisoned"))?;
         if previous.get(pipeline) != Some(&receipt) {
             emit(&format!("Effective {pipeline} runtime settings: {receipt}"))?;
+            let safe = serde_json::json!({
+                "config": receipt.get("config"),
+                "batch_errors": receipt.get("batch_errors"),
+                "environment": receipt.get("environment"),
+            });
+            self.policy_history
+                .lock()
+                .map_err(|_| anyhow::anyhow!("policy history lock poisoned"))?
+                .entry(pipeline.to_owned())
+                .or_default()
+                .push(safe);
             previous.insert(pipeline.to_owned(), receipt);
         }
         Ok(())
+    }
+
+    pub(super) fn record_original_result(&self, report: &serde_json::Value) -> Result<()> {
+        let original = report
+            .get("original_delivery")
+            .filter(|value| !value.is_null());
+        let safe = serde_json::json!({
+            "encoded": report.get("encoded").and_then(serde_json::Value::as_u64).filter(|encoded| report.get("succeeded").and_then(serde_json::Value::as_u64).is_some_and(|total| *encoded <= total)),
+            "original_photos_verified": original.and_then(|value| value.get("photos_verified")).and_then(serde_json::Value::as_u64),
+            "original_cleanup_confirmed": original.and_then(|value| value.get("source_cleanup_confirmed")).and_then(serde_json::Value::as_u64),
+        });
+        self.original_results
+            .lock()
+            .map_err(|_| anyhow::anyhow!("original results lock poisoned"))?
+            .push(safe);
+        Ok(())
+    }
+
+    fn observe_encoder_settings(&self, pipeline: &str, payload: &str) -> Result<()> {
+        let mut profiles = self
+            .encoder_profiles
+            .lock()
+            .map_err(|_| anyhow::anyhow!("encoder profile lock poisoned"))?;
+        let parsed = (|| -> Option<String> {
+            if payload.len() > 4096 || !matches!(pipeline, "img" | "vid") {
+                return None;
+            }
+            let value: serde_json::Value = serde_json::from_str(payload).ok()?;
+            let object = value.as_object()?;
+            if object.len() != 2 {
+                return None;
+            }
+            let tool = object.get("tool")?.as_str()?;
+            if !matches!(tool, "cjxl" | "ffmpeg" | "avifenc") {
+                return None;
+            }
+            let switches = object.get("switches")?.as_array()?;
+            if switches.len() > 16
+                || !switches.iter().all(|s| {
+                    s.as_str()
+                        .is_some_and(foundation::process_runner::valid_encoder_switch)
+                })
+            {
+                return None;
+            }
+            serde_json::to_string(
+                &serde_json::json!({"pipeline":pipeline,"tool":tool,"switches":switches}),
+            )
+            .ok()
+        })();
+        if let Some(key) = parsed {
+            if profiles.launches.len() < 32 || profiles.launches.contains_key(&key) {
+                let count = profiles.launches.entry(key).or_default();
+                *count = count.saturating_add(1);
+                return Ok(());
+            }
+        }
+        profiles.rejected_or_overflow = profiles.rejected_or_overflow.saturating_add(1);
+        Ok(())
+    }
+
+    fn record_planned_file_result(
+        &self,
+        plan: &PlannedInvocation,
+        pipeline: &str,
+        stats: &ProcessorStats,
+        route: Option<serde_json::Value>,
+    ) -> Result<()> {
+        let mut files = self
+            .single_file_results
+            .lock()
+            .map_err(|_| anyhow::anyhow!("file result lock poisoned"))?;
+        if files.len() < 128 {
+            files.push(serde_json::json!({
+                "queue_index": plan.queue_index,
+                "queue_total": plan.queue_total,
+                "pipeline": pipeline,
+                "counts": crate::app::session::processor_history_counts(stats, true),
+                "processing_decision": route,
+            }));
+        } else {
+            self.single_file_results_omitted
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    pub(super) fn policy_summary(&self) -> Result<serde_json::Value> {
+        let settings = self
+            .policy_history
+            .lock()
+            .map_err(|_| anyhow::anyhow!("policy history lock poisoned"))?
+            .clone();
+        let original = self
+            .original_results
+            .lock()
+            .map_err(|_| anyhow::anyhow!("original results lock poisoned"))?
+            .clone();
+        let profiles = self
+            .encoder_profiles
+            .lock()
+            .map_err(|_| anyhow::anyhow!("encoder profile lock poisoned"))?;
+        let observed = profiles
+            .launches
+            .iter()
+            .map(|(key, count)| {
+                let mut profile: serde_json::Value =
+                    serde_json::from_str(key).context("decode stored encoder profile")?;
+                profile["launches"] = serde_json::json!(count);
+                Ok(profile)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(serde_json::json!({
+            "effective_settings_by_pipeline": settings,
+            "encoder_launch_profiles": observed,
+            "encoder_profile_rejected_or_overflow": profiles.rejected_or_overflow,
+            "encoder_profile_scope": "process launches, including candidates and failures; not final selected settings",
+            "validated_fast_delivery_receipts": original,
+            "planned_file_outcomes": self.single_file_results.lock()
+                .map_err(|_| anyhow::anyhow!("file result lock poisoned"))?.clone(),
+            "planned_file_outcomes_omitted": self.single_file_results_omitted.load(Ordering::Relaxed),
+            "per_file_route_and_actual_parameters": "processing decisions only where a single-file worker emitted valid evidence; null means unknown, and encoder launch profiles are not final selections",
+        }))
     }
 
     fn manifest(&self, pipeline: &str) -> Result<Option<String>> {
@@ -1115,6 +1307,8 @@ impl LaunchCommand {
         }
         let mut collected_error = None;
         let mut child_status: Option<ExitStatus> = None;
+        let mut file_route = None;
+        let mut file_route_rejected = false;
         let stats = if let Some(session) = session {
             let mut output = HistoryOutputWriter::open(session.log_dir(), session.stamp())?;
             let heartbeat = session.session_audit().to_path_buf();
@@ -1175,6 +1369,28 @@ impl LaunchCommand {
                 None,
                 &env_overrides,
                 |line| {
+                    if let Some(payload) = line.strip_prefix("PEMIA_FILE_ROUTE=") {
+                        if self.planned_invocation.is_some() {
+                            if file_route.is_some() || file_route_rejected {
+                                file_route = None;
+                                file_route_rejected = true;
+                            } else {
+                                file_route = parse_file_route(payload);
+                                file_route_rejected = file_route.is_none();
+                            }
+                        }
+                        return;
+                    }
+                    if let Some(payload) = line.strip_prefix("PEMIA_ENCODER_SETTINGS=") {
+                        if let Err(error) = session
+                            .tool_snapshots()
+                            .observe_encoder_settings(expected_pipeline, payload)
+                            && session_log_error.is_none()
+                        {
+                            session_log_error = Some(error);
+                        }
+                        return;
+                    }
                     if let Some(payload) = line.strip_prefix(HISTORY_SOURCE_SET_PREFIX) {
                         if source_set.is_some() {
                             source_set = None;
@@ -1218,6 +1434,13 @@ impl LaunchCommand {
                                         }
                                         let receipt = serde_json::json!({
                                             "config": marker.config.log_receipt(),
+                                            "version": &marker.package_version,
+                                            "batch_errors": {
+                                                "file_error": if marker.config.execution.error_mode.is_fail_fast() { "stop" } else { "record and continue when isolated" },
+                                                "optional_input": "skip",
+                                                "shared_or_unclassified_failure": "stop and retain",
+                                                "cleanup": "requires independent custody proof",
+                                            },
                                             "environment": marker.environment,
                                         });
                                         let mut marker = serde_json::to_value(marker)?;
@@ -1461,6 +1684,17 @@ impl LaunchCommand {
             |signal| format!("terminated by signal {signal}"),
         );
         if let Some(session) = session {
+            if let Some(plan) = &self.planned_invocation
+                && let Err(cause) = session.tool_snapshots().record_planned_file_result(
+                    plan,
+                    expected_pipeline,
+                    &stats,
+                    file_route,
+                )
+                && collected_error.is_none()
+            {
+                collected_error = Some(cause);
+            }
             let count = |index: usize, value: usize| {
                 stats.reported[index]
                     .then_some(value)
@@ -1537,6 +1771,72 @@ impl LaunchCommand {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn policy_summary_counts_encoder_launches_and_omits_untrusted_paths() -> anyhow::Result<()> {
+        let bindings = ToolSnapshotBindings::default();
+        let valid = r#"{"tool":"cjxl","switches":["-d=0","-e=7"]}"#;
+        bindings.observe_encoder_settings("img", valid)?;
+        bindings.observe_encoder_settings("img", valid)?;
+        bindings
+            .observe_encoder_settings("img", r#"{"tool":"cjxl","switches":["/private/name"]}"#)?;
+        bindings.observe_encoder_settings("img", r#"{"tool":"/private/name","switches":[]}"#)?;
+        bindings.record_original_result(&serde_json::json!({
+            "encoded": 2, "private": "/private/name",
+            "original_delivery": {"photos_verified": 3, "source_cleanup_confirmed": 2}
+        }))?;
+        let plan = PlannedInvocation {
+            run_id: "/private/name".into(),
+            invocation_id: "/private/name".into(),
+            arguments_sha256: String::new(),
+            planned_xmp: "/private/name".into(),
+            planned_aae: "/private/name".into(),
+            queue_index: 1,
+            queue_total: 1,
+        };
+        bindings.record_planned_file_result(
+            &plan,
+            "vid",
+            &ProcessorStats::default(),
+            parse_file_route(r#"{"route":"original","target":null,"final_crf":null}"#),
+        )?;
+        let report = bindings.policy_summary()?;
+        assert_eq!(
+            report["planned_file_outcomes"][0]["processing_decision"]["route"],
+            "original"
+        );
+        assert_eq!(report["encoder_launch_profiles"][0]["launches"], 2);
+        assert_eq!(report["encoder_profile_rejected_or_overflow"], 2);
+        assert_eq!(
+            report["validated_fast_delivery_receipts"][0]["original_photos_verified"],
+            3
+        );
+        assert!(!report.to_string().contains("/private/name"));
+        assert!(
+            report["encoder_profile_scope"]
+                .as_str()
+                .unwrap()
+                .contains("not final")
+        );
+        assert!(
+            parse_file_route(r#"{"route":"original","target":null,"final_crf":null}"#).is_some()
+        );
+        assert!(
+            parse_file_route(r#"{"route":"encoded","target":"HevcMov","final_crf":19.0}"#)
+                .is_some()
+        );
+        assert!(
+            parse_file_route(r#"{"route":"encoded","target":"/private/name","final_crf":19.0}"#)
+                .is_none()
+        );
+        assert!(
+            parse_file_route(
+                r#"{"route":"original","target":null,"final_crf":null,"path":"/private/name"}"#
+            )
+            .is_none()
+        );
+        Ok(())
+    }
+
     #[test]
     fn settings_receipts_report_first_and_changed_values_per_pipeline() -> anyhow::Result<()> {
         let bindings = super::ToolSnapshotBindings::default();

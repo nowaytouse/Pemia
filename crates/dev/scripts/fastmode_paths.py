@@ -24,6 +24,14 @@ def default_mfb_state_root() -> Path:
     return Path(tempfile.gettempdir()) / MFB_DEFAULT_HOME_DIRNAME
 
 
+def managed_training_python(project_root: Path) -> Path:
+    """Use the state environment for the Python ABI selected by this checkout."""
+    version = (project_root / ".python-version").read_text(encoding="ascii").strip()
+    root = default_mfb_state_root()
+    existing = root / ".venv" / "bin" / f"python{version}"
+    return existing if existing.is_file() else root / ".venvs" / version / "bin" / f"python{version}"
+
+
 def _adjacent_dir(target_dir: Path, suffix_name: str) -> Path:
     target = target_dir.expanduser()
     return target.with_name(f"{target.name}_{suffix_name}")

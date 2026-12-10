@@ -50,7 +50,7 @@ use foundation::infra::static_logs::{
 use foundation::modern_ui::{colors, symbols};
 use foundation::pipeline::verification::{
     Blake3Entry, FastImgEncodingParameters, FastImgProcessingContract, FastImgStageName,
-    FinalInputObservation, FinalVerificationInputs, Gate1Checks, Gate1Local, Gate1WorkProofs,
+    FinalInputObservation, FinalVerificationInputs, Gate1Checks, Gate1ImportReady, Gate1Local,
     Gate2Checks, Gate2Final, Gate3Checks, GateResult, LibraryHandle, PipelineCtx,
     SkippedSourceEntry, VerificationGate, WorkingCopyMarker, encode_complete_or_later,
     gate1_complete_or_later, import_complete_or_later, marker_checks_from_result,
@@ -148,6 +148,7 @@ fn validate_command_strategy(command: &Commands) -> anyhow::Result<()> {
     if let Commands::FastImg {
         strategy,
         shortest_path,
+        output,
         retry,
         retry_failed,
         delete_source,
@@ -156,8 +157,8 @@ fn validate_command_strategy(command: &Commands) -> anyhow::Result<()> {
         && strategy == "distribution-vid"
     {
         anyhow::ensure!(
-            !shortest_path && !retry && !retry_failed && !delete_source,
-            "Distribution VID delivers local copies and retains original files"
+            !shortest_path && output.is_none() && !retry && !retry_failed && !delete_source,
+            "Local VID verifies originals in place; output, retry and cleanup options are unavailable"
         );
     }
     if matches!(
@@ -540,6 +541,7 @@ fn run_img_command(
         } else {
             runtime_cli::check_tool_runtime()?;
         }
+        emit_img_processing_decision(&conversion);
         let result = conversion.inspect_err(|error| {
             foundation::report::report_recoverable_single_file_error(
                 error,
@@ -1852,6 +1854,22 @@ fn copy_original_if_adjacent_mode(input: &Path, config: &AutoConvertConfig) -> a
 
 use img::conversion_api::ConversionOutput;
 
+fn emit_img_processing_decision(result: &anyhow::Result<ConversionOutput>) {
+    if std::env::var_os("MFB_SESSION_ID").is_none() {
+        return;
+    }
+    let route = match result {
+        Ok(output) if output.ignored => "ignored",
+        Ok(output) if output.skipped => "skipped",
+        Ok(_) => "encoded",
+        Err(_) => "failed",
+    };
+    println!(
+        "PEMIA_FILE_ROUTE={}",
+        serde_json::json!({"route":route,"target":null,"final_crf":null})
+    );
+}
+
 fn conversion_output_ignored(input: &Path, reason: String, original_size: u64) -> ConversionOutput {
     ConversionOutput {
         original_path: input.display().to_string(),
@@ -2768,6 +2786,90 @@ mod conversion_result_adapter_tests {
     }
 
     #[test]
+    fn shared_jpeg_archive_policy_keeps_both_outputs_reconstructible() -> anyhow::Result<()> {
+        let _lock = super::FAST_IMG_TEST_ENV_LOCK
+            .lock()
+            .expect("shared CLI environment");
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path().canonicalize()?;
+        let source = root.join("synthetic.jpg");
+        let mut pixels = image::RgbImage::new(128, 128);
+        for (x, y, pixel) in pixels.enumerate_pixels_mut() {
+            *pixel = image::Rgb([(x * 2) as u8, (y * 2) as u8, ((x + y) % 256) as u8]);
+        }
+        image::ImageEncoder::write_image(
+            image::codecs::jpeg::JpegEncoder::new_with_quality(std::fs::File::create(&source)?, 90),
+            pixels.as_raw(),
+            128,
+            128,
+            image::ExtendedColorType::Rgb8,
+        )?;
+        let original = std::fs::read(&source)?;
+        let normal_output = root.join("advanced");
+        std::fs::create_dir(&normal_output)?;
+        let config = AutoConvertConfig {
+            output_dir: Some(normal_output),
+            base_dir: Some(root.clone()),
+            flags: ConfigFlags::ULTIMATE_MODE | ConfigFlags::APPLE_COMPAT,
+            size_tolerance_bytes: foundation::constants::DEFAULT_SIZE_TOLERANCE_BYTES,
+            child_threads: 1,
+            cache: None,
+            tool_preflight: Arc::default(),
+            error_mode: foundation::BatchErrorMode::FailFast,
+        };
+        let options = super::auto_convert_build_options(&config, "JPEG".into(), "synthetic".into());
+        assert!(options.ultimate());
+        let mut advanced_options = options.clone();
+        advanced_options.flags |= super::jpeg_archive_encoding_flags();
+        let ordinary_flags = super::jpeg_archive_encoding_flags();
+        assert!(advanced_options.flags.contains(ordinary_flags));
+        let effort = |ultimate, archive| {
+            foundation::jxl_effort_policy::effort_plan_for_mode(
+                foundation::jxl_effort_policy::JxlEffortContext::JpegLosslessTranscode,
+                ultimate,
+                archive,
+            )
+        };
+        assert_eq!(
+            effort(advanced_options.ultimate(), advanced_options.archive()),
+            effort(true, false)
+        );
+        let advanced = super::auto_convert_single_file(&source, &config)?;
+        anyhow::ensure!(
+            !advanced.skipped && !advanced.ignored,
+            "advanced JPEG was not encoded: {}",
+            advanced.message
+        );
+        let advanced_path = std::path::Path::new(&advanced.output_path);
+        foundation::jxl_utils::verify_reconstructed_jpeg_bytes(advanced_path, &source)
+            .map_err(anyhow::Error::msg)?;
+        let work = root.join("ordinary");
+        std::fs::create_dir(&work)?;
+        let inventory = super::scan_fast_img_sources(std::slice::from_ref(&source), &root, "jxl")?;
+        let job = super::FastImgTranscodeJob {
+            source: source.clone(),
+            src_hash: inventory.source_hashes["synthetic.jpg"].clone(),
+            rel_key: "synthetic.jpg".into(),
+            out_rel_key: "synthetic.JXL".into(),
+            shortest_path: super::ShortestPathFlag(false),
+        };
+        let super::FastImgTranscodeOutcome::Converted(proof) =
+            super::fast_img_run_encode_job_inner(&job, &root, &work, 1, false, false, "jxl")?
+        else {
+            anyhow::bail!("ordinary JPEG was not encoded");
+        };
+        let ordinary_path = work.join(proof.out_rel);
+        foundation::jxl_utils::verify_reconstructed_jpeg_bytes(&ordinary_path, &source)
+            .map_err(anyhow::Error::msg)?;
+        let invocation = proof
+            .jpeg_invocation
+            .ok_or_else(|| anyhow::anyhow!("ordinary JPEG has no encoder execution evidence"))?;
+        assert!(invocation.argv.iter().any(|arg| arg == "--lossless_jpeg=1"));
+        assert_eq!(std::fs::read(&source)?, original);
+        Ok(())
+    }
+
+    #[test]
     fn fast_lossless_pixel_delivery_rechecks_a_disguised_png_before_cleanup() -> anyhow::Result<()>
     {
         use foundation::fast_img::{FastImgLibraryAssetProbe, library_handle_from_probes};
@@ -3337,6 +3439,12 @@ fn auto_convert_single_file(
     Ok(output)
 }
 
+/// Shared JPEG archive encoding policy; delivery and cleanup stay with each caller.
+fn jpeg_archive_encoding_flags() -> img::lossless_converter::ConvertFlags {
+    img::lossless_converter::ConvertFlags::ULTIMATE
+        | img::lossless_converter::ConvertFlags::REQUIRE_JPEG_RECONSTRUCTION
+}
+
 // Rationale: This function orchestrates complex image conversion workflows where breaking it down would scatter critical state logic.
 fn dispatch_static_conversion(
     input: &Path,
@@ -3426,7 +3534,15 @@ fn dispatch_static_conversion(
                     input.display()
                 ));
             }
-            convert_jpeg_to_jxl(input, options, analysis.conversion_color_context())?
+            let mut jpeg_options = options.clone();
+            // Choosing a shorter search cannot change the archival fidelity contract.
+            jpeg_options
+                .flags
+                .insert(img::lossless_converter::ConvertFlags::REQUIRE_JPEG_RECONSTRUCTION);
+            if config.archive() {
+                jpeg_options.flags |= jpeg_archive_encoding_flags();
+            }
+            convert_jpeg_to_jxl(input, &jpeg_options, analysis.conversion_color_context())?
         }
         (_, true) => {
             if config.verbose() {
@@ -3611,6 +3727,7 @@ impl ImageBatchWorker<'_> {
             ) = Some(shared.to_string());
             return;
         }
+        emit_img_processing_decision(&conversion);
         match conversion {
             Ok(result) => {
                 if !result.ignored && !result.skipped {
@@ -5742,6 +5859,14 @@ fn fast_img_check_admission_resume(
     let Some(saved) = foundation::fast_img_store::read_admission_plan(marker)? else {
         return Ok(());
     };
+    if marker.strategy == "apple-vid" {
+        for (rel, entry) in &saved {
+            anyhow::ensure!(
+                entry.route == FastImgAdmissionRoute::Original && current.contains_key(rel),
+                "MFB_RESUME_INPUT_CHANGED: saved VID admission cannot be verified against the current GIF / HEVC MOV policy for {rel}; retain the saved task and review its recovery evidence"
+            );
+        }
+    }
     for (rel, entry) in current {
         anyhow::ensure!(
             saved.get(rel).is_some_and(|saved| {
@@ -6655,7 +6780,7 @@ fn run_fast_img_with_format_resolver(
     if options.strategy == "distribution-vid"
         || (options.strategy == "apple-vid" && !options.shortest_path.0)
     {
-        return fast_vid_original::local_delivery(options);
+        return fast_vid_original::verify_local(options, FastVidOriginal::AppleVid);
     }
     if let Some(original) = options.local_vid_original() {
         return fast_vid_original::verify_local(options, original);
@@ -6735,6 +6860,14 @@ fn run_fast_img_with_format_resolver(
         "a saved Fast IMG task appeared after launcher preflight; existing results were retained"
     );
     let failed_retry_context = foundation::fast_img_store::failed_retry_context(&working_copy)?;
+    if strategy == "apple-vid" && failed_retry_context.is_none() {
+        if let Some(marker) = &existing_marker {
+            anyhow::ensure!(
+                marker.has_admission_plan(),
+                "MFB_RESUME_INPUT_CHANGED: saved VID task lacks admission evidence required by the current GIF / HEVC MOV policy; retain it for recovery or start a separate new task"
+            );
+        }
+    }
     if let Some(context) = &failed_retry_context {
         let delivery = fast_img_failed_retry_delivery(shortest_path)?;
         anyhow::ensure!(
@@ -6750,6 +6883,11 @@ fn run_fast_img_with_format_resolver(
     }
     let processing_contract =
         fast_img_active_processing_contract(strategy, archive, allow_expert_options)?;
+    if strategy == "jxl" {
+        foundation::log_eprintln!(
+            "[POLICY  ] JPEG: reversible bitstream transcode, no pixel distance. Confirmed lossless still: pixel encoding at d=0. Original-format Photos delivery: no encoding. The selected route depends on the source evidence."
+        );
+    }
     if matches!(strategy, "jxl" | "avif") {
         if let Some(bytes) = processing_contract.size_tolerance_bytes {
             foundation::log_eprintln!(
@@ -6952,20 +7090,8 @@ fn run_fast_img_with_format_resolver(
             .len()
             .saturating_sub(inventory.scan_failures.len());
     }
-    // Resume the immutable original-delivery plan. Animation imports carry independent
-    // source/library identity and are reconciled on a fresh selection, never added to a saved plan.
-    let animation_delivery =
-        if strategy == "apple-vid" && existing_marker.is_none() && failed_retry_context.is_none() {
-            fast_vid_original::archive_animations(
-                &src_dir,
-                &candidates,
-                &mut inventory.ignored,
-                None,
-                dry_run.0,
-            )?
-        } else {
-            fast_vid_original::ArchiveAnimations::default()
-        };
+    // Narrow VID only admits original animated GIF and HEVC MOV sources.
+    let animation_delivery = fast_vid_original::ArchiveAnimations::default();
     inventory.ignored.emit_markers_from_environment()?;
     runtime_cli::check_tool_runtime_after_failure()?;
     if !dry_run.0
@@ -9071,13 +9197,12 @@ fn fast_img_run_encode_job_inner(
             base_dir: Some(src_dir.to_path_buf()),
             flags: LosslessConvertFlags::APPLE_COMPAT
                 | if matches!(source_format, FormatKind::Jpeg | FormatKind::Jxl) {
-                    LosslessConvertFlags::REQUIRE_JPEG_RECONSTRUCTION
+                    jpeg_archive_encoding_flags()
                 } else {
-                    LosslessConvertFlags::empty()
+                    LosslessConvertFlags::ULTIMATE
                 }
                 | LosslessConvertFlags::DEFER_AAE_PUBLICATION
                 | LosslessConvertFlags::REQUIRE_OUTPUT_DELIVERY
-                | LosslessConvertFlags::ULTIMATE
                 | if fast_img_size_tolerance().is_some() {
                     LosslessConvertFlags::ALLOW_SIZE_TOLERANCE
                 } else {
@@ -10366,10 +10491,28 @@ fn fast_img_prepare_verified_source_deletion(
                 "fast-img final JXL delete proof timing"
             );
         }
+        let mut deferred = None;
         for result in results {
-            let (mut candidate, timings) = result?;
-            candidate.decoder_execution = timings.and_then(|timings| timings.decoder_execution);
-            verified.push(candidate);
+            match result {
+                Ok((mut candidate, timings)) => {
+                    candidate.decoder_execution =
+                        timings.and_then(|timings| timings.decoder_execution);
+                    verified.push(candidate);
+                }
+                Err(error)
+                    if error.chain().any(|cause| {
+                        cause.downcast_ref::<std::io::Error>().is_some_and(
+                            foundation::batch_control::is_final_verification_interruption,
+                        )
+                    }) =>
+                {
+                    let _ = deferred.get_or_insert(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if let Some(error) = deferred {
+            return Err(error);
         }
     }
     Ok(FastImgPreparedSourceDeletion {
@@ -14586,6 +14729,69 @@ fn fast_img_run_encode_phase(mut context: FastImgEncodeContext<'_>) -> anyhow::R
     Ok(())
 }
 
+fn fast_img_original_deferral_ready(
+    marker: &WorkingCopyMarker,
+    candidates: &[ModernLossyStaticCandidate],
+    choice: foundation::batch_control::FinalVerificationChoice,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        marker.tier2_cleanup_journal
+            && marker.tier2_in_progress
+            && marker.blake3_log.is_empty()
+            && marker.tier2_failed_sources.is_empty()
+            && !candidates.is_empty()
+            && candidates.len() == marker.tier2_imported_assets.len(),
+        "original-format deferred verification requires a complete journaled import"
+    );
+    marker
+        .validate_library_asset_receipts_unique()
+        .map_err(anyhow::Error::msg)?;
+    let assets = marker
+        .tier2_imported_assets
+        .iter()
+        .map(|asset| (asset.rel_path.as_str(), asset))
+        .collect::<BTreeMap<_, _>>();
+    let mut seen = BTreeSet::new();
+    for candidate in candidates {
+        let rel = fast_img_checked_rel_path(&candidate.rel_path)?;
+        anyhow::ensure!(
+            candidate.path == marker.src_dir.join(&rel) && seen.insert(candidate.rel_path.as_str()),
+            "original-format deferred inventory has an invalid or duplicate path"
+        );
+        let asset = assets
+            .get(candidate.rel_path.as_str())
+            .context("original-format UUID receipt is missing")?;
+        anyhow::ensure!(
+            !asset.quarantined
+                && asset.blake3 == candidate.blake3
+                && matches!(asset.sync_status.as_str(), "photos_local" | "uploaded")
+                && asset
+                    .photos_uuid
+                    .as_deref()
+                    .is_some_and(|uuid| !uuid.is_empty()),
+            "original-format UUID receipt does not bind the accepted source"
+        );
+        foundation::pipeline::verification::validate_no_symlink_components(&marker.src_dir, &rel)
+            .map_err(anyhow::Error::msg)?;
+        let metadata = std::fs::symlink_metadata(&candidate.path)?;
+        anyhow::ensure!(
+            metadata.is_file() && !metadata.file_type().is_symlink() && metadata.len() > 0,
+            "original-format source is unavailable for deferred verification"
+        );
+        if choice == foundation::batch_control::FinalVerificationChoice::Quick {
+            anyhow::ensure!(
+                std::fs::File::open(&candidate.path)?.metadata()?.is_file(),
+                "original-format source is not a readable regular file"
+            );
+        }
+    }
+    anyhow::ensure!(
+        !foundation::fast_img_store::tier2_cleanup_has_intents(marker)?,
+        "original-format cleanup has already started"
+    );
+    Ok(())
+}
+
 fn fast_img_deliver_modern_lossy_static_tier(
     marker: &mut WorkingCopyMarker,
     src_dir: &Path,
@@ -14600,6 +14806,14 @@ fn fast_img_deliver_modern_lossy_static_tier(
     marker.tier2_in_progress = true;
     write_marker_atomic(marker)?;
     let exact_failures = marker.tier2_cleanup_journal;
+    let original_choice_supported = exact_failures
+        && marker.blake3_log.is_empty()
+        && !foundation::fast_img_store::tier2_cleanup_has_intents(marker)?;
+    if original_choice_supported {
+        foundation::batch_control::acknowledge_original_verification_open()?;
+    } else if marker.blake3_log.is_empty() {
+        foundation::batch_control::acknowledge_final_verification_not_applicable()?;
+    }
     if exact_failures {
         let refreshed = foundation::fast_img::refresh_tier2_quarantine_receipts(marker)
             .context("recheck original-format Photos quarantine before source cleanup")?;
@@ -14660,6 +14874,29 @@ fn fast_img_deliver_modern_lossy_static_tier(
         anyhow::bail!(
             "fast-img tier-2 recovery has no persisted Photos custody proof; source files retained"
         );
+    }
+    let original_blocked = library_handle.import_error_count != 0
+        || !marker.tier2_failed_sources.is_empty()
+        || marker.tier2_imported_assets.iter().any(|asset| {
+            asset.quarantined
+                || !matches!(asset.sync_status.as_str(), "photos_local" | "uploaded")
+                || asset.photos_uuid.as_deref().is_none_or(str::is_empty)
+        });
+    if original_choice_supported && original_blocked {
+        foundation::batch_control::acknowledge_final_verification_not_applicable()?;
+    }
+    if original_choice_supported && !original_blocked {
+        if let Some(choice) = foundation::batch_control::final_verification_choice() {
+            fast_img_original_deferral_ready(marker, candidates, choice).context(
+                "original-format verification cannot be deferred safely; sources retained",
+            )?;
+            foundation::batch_control::acknowledge_final_verification(Some(choice))?;
+            println!(
+                "[TIER 2  ] final original-format verification deferred; imported UUIDs and original sources retained"
+            );
+            return Err(fast_img_result::OriginalVerificationDeferred.into());
+        }
+        foundation::batch_control::acknowledge_final_verification(None)?;
     }
     let quarantine_pending = marker
         .tier2_imported_assets
@@ -15030,10 +15267,7 @@ fn fast_img_record_local_gate_failures(
             .clone()
             .context("Gate 1 output lacks an explicit checkpoint path")?;
         let output_rel = fast_img_checked_rel_path(&out_rel_key)?;
-        for (root, path) in [
-            (&marker.src_dir, &source_rel),
-            (&marker.working_copy, &output_rel),
-        ] {
+        for (root, path) in [(&marker.src_dir, &source_rel)] {
             let mut current = root.clone();
             for part in std::iter::once(None).chain(path.components().map(Some)) {
                 if let Some(part) = part {
@@ -15063,13 +15297,29 @@ fn fast_img_record_local_gate_failures(
                         source.display()
                     )
                 })?;
+        foundation::pipeline::verification::validate_no_symlink_components(
+            &marker.working_copy,
+            &output_rel,
+        )
+        .map_err(anyhow::Error::msg)?;
         let output = marker.working_copy.join(output_rel);
-        anyhow::ensure!(
-            calculate_blake3_hash(&output)? == entry.out,
-            "Gate 1 isolation output changed after verification: {}",
-            output.display()
-        );
-        fast_img_remove_recorded_output(&marker.working_copy, &output, &entry.out)?;
+        match std::fs::symlink_metadata(&output) {
+            Ok(metadata) => {
+                anyhow::ensure!(
+                    metadata.is_file() && !metadata.file_type().is_symlink(),
+                    "Gate 1 isolation output is not a regular file: {}",
+                    output.display()
+                );
+                anyhow::ensure!(
+                    calculate_blake3_hash(&output)? == entry.out,
+                    "Gate 1 isolation output changed after verification: {}",
+                    output.display()
+                );
+                fast_img_remove_recorded_output(&marker.working_copy, &output, &entry.out)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("inspect isolated Gate 1 output"),
+        }
         println!(
             "{}",
             fast_img_file_failure_line(&rel, &format!("Gate 1 rejected this asset: {reason}"))
@@ -15202,7 +15452,146 @@ fn fast_img_fresh_final_local_checks(
     ))
 }
 
+fn fast_img_gate_was_only_interrupted(result: &GateResult) -> bool {
+    !result.passed
+        && result.checks.iter().any(|check| !check.passed)
+        && result
+            .checks
+            .iter()
+            .filter(|check| !check.passed)
+            .all(|check| {
+                check
+                    .actual
+                    .contains("final verification stopped at a safe boundary")
+                    && check.file_failure_reasons.values().all(|reason| {
+                        reason.contains("final verification stopped at a safe boundary")
+                    })
+            })
+}
+
+fn fast_img_deferred_readiness(
+    ctx: &PipelineCtx,
+    choice: foundation::batch_control::FinalVerificationChoice,
+) -> Option<GateResult> {
+    match choice {
+        foundation::batch_control::FinalVerificationChoice::Quick => {
+            Some(Gate1ImportReady.run(ctx))
+        }
+        foundation::batch_control::FinalVerificationChoice::Skip => None,
+    }
+}
+
+fn fast_img_finish_verification_deferral(
+    marker: &mut WorkingCopyMarker,
+    completed: Option<&FastImgCompletedCleanupReceipt>,
+    resume_stage: FastImgStageName,
+    choice: foundation::batch_control::FinalVerificationChoice,
+    readiness: Option<&GateResult>,
+) -> anyhow::Result<()> {
+    if let Some(completed) = completed {
+        marker.stage = completed.stage.clone();
+        marker.gate2_checks = completed.gate2.clone();
+        marker.gate3_checks = completed.gate3.clone();
+    } else {
+        marker.stage = resume_stage;
+        marker.gate1_checks = Gate1Checks::default();
+        marker.gate2_checks = Gate2Checks::default();
+        marker.gate3_checks = Gate3Checks::default();
+    }
+    marker.error = None;
+    write_marker_atomic(marker)?;
+    if let Some(ready) = readiness
+        && !ready.passed
+    {
+        anyhow::bail!(
+            "quick readiness failed: {}; sources and outputs retained",
+            marker_checks_from_result(ready)
+        );
+    }
+    foundation::batch_control::acknowledge_final_verification(Some(choice))?;
+    println!("[VERIFY  ] verification deferred by request; sources and outputs retained");
+    Err(fast_img_result::VerificationDeferred.into())
+}
+
 fn fast_img_run_verification_and_delivery_pipeline(
+    context: FastImgDeliveryContext<'_>,
+) -> anyhow::Result<()> {
+    let local_defer_allowed = !context.shortest_path.0
+        && !context.marker.blake3_log.is_empty()
+        && matches!(
+            context.marker.stage,
+            FastImgStageName::TranscodeComplete
+                | FastImgStageName::Gate1Failed
+                | FastImgStageName::Gate1Passed
+        )
+        && !context.retry_failed_sources_from_cleanup.0
+        && !context.resume_local_delivery_for_shortest_path.0
+        && context.marker.failed_retry_manifest_blake3.is_none()
+        && context.marker.photos_imported_assets.is_empty()
+        && context.marker.tier2_imported_assets.is_empty()
+        && !context.marker.tier2_in_progress
+        && context.marker.blake3_log.iter().all(|(rel, entry)| {
+            context
+                .current_source_hashes
+                .get(rel)
+                .is_some_and(|hash| hash == &entry.src)
+        });
+    let _local_choice =
+        local_defer_allowed.then(foundation::batch_control::FinalVerificationScope::new);
+    let result = fast_img_run_verification_and_delivery_pipeline_inner(FastImgDeliveryContext {
+        marker: &mut *context.marker,
+        source_jpegs: context.source_jpegs,
+        current_source_hashes: context.current_source_hashes,
+        src_dir: context.src_dir,
+        working_copy: context.working_copy,
+        saved_dir_timestamps: context.saved_dir_timestamps,
+        retry_failed_sources_from_cleanup: context.retry_failed_sources_from_cleanup,
+        resume_local_delivery_for_shortest_path: context.resume_local_delivery_for_shortest_path,
+        shortest_path: context.shortest_path,
+        reuse_marker_import_proof: context.reuse_marker_import_proof,
+        modern_lossy_candidates: context.modern_lossy_candidates,
+        remove_selected_root: context.remove_selected_root,
+        strategy: context.strategy,
+        removed_files: context.removed_files,
+    });
+    let interrupted = result.as_ref().err().is_some_and(|error| {
+        error.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(foundation::batch_control::is_final_verification_interruption)
+        })
+    });
+    if local_defer_allowed && interrupted && !foundation::batch_control::is_cancelled()? {
+        if let Some(choice) = foundation::batch_control::final_verification_choice() {
+            foundation::batch_control::close_final_verification_scope();
+            let expected = fast_img_effective_expected_count(
+                context.marker,
+                context.source_jpegs.len(),
+                context.resume_local_delivery_for_shortest_path.0,
+            );
+            let ctx = fast_img_pipeline_ctx(
+                context.marker,
+                expected,
+                None,
+                foundation::delivery_codec_strategy::strategy_to_format_kind(context.strategy),
+            );
+            let quick_result = fast_img_deferred_readiness(&ctx, choice);
+            if let Some(ready) = &quick_result {
+                print_gate_result("QUICK", ready);
+            }
+            return fast_img_finish_verification_deferral(
+                context.marker,
+                None,
+                FastImgStageName::TranscodeComplete,
+                choice,
+                quick_result.as_ref(),
+            );
+        }
+    }
+    result
+}
+
+fn fast_img_run_verification_and_delivery_pipeline_inner(
     context: FastImgDeliveryContext<'_>,
 ) -> anyhow::Result<()> {
     foundation::batch_control::checkpoint()?;
@@ -15263,13 +15652,47 @@ fn fast_img_run_verification_and_delivery_pipeline(
     }
 
     let output_format = foundation::delivery_codec_strategy::strategy_to_format_kind(strategy);
-    if !gate1_complete_or_later(&marker.stage) {
+    let local_only =
+        fast_img_post_gate1_policy(shortest_path) == FastImgPostGate1Policy::LocalOnlyDelivery;
+    if expected_count == 0 && modern_lossy_candidates.is_empty() {
+        foundation::batch_control::acknowledge_final_verification_not_applicable()?;
+    }
+    let _local_uncached = if local_only {
+        Some(foundation::common_utils::UncachedVerificationScope::new()?)
+    } else {
+        None
+    };
+    let mut local_metadata_inputs = None;
+    if !gate1_complete_or_later(&marker.stage)
+        || (local_only && marker.stage != FastImgStageName::CleanupComplete)
+        || (!local_only && !import_complete_or_later(&marker.stage))
+    {
         runtime_cli::check_tool_runtime_snapshot()?;
-        println!("[GATE 1  ] verifying local outputs");
+        marker.gate1_checks = Gate1Checks::default();
+        if local_only {
+            println!("[GATE 1  ] strict local output verification");
+        } else {
+            println!(
+                "[GATE 1  ] Photos import readiness: manifest and readable nonempty outputs; fresh hash, metadata, orientation and decode deferred to Gate 2"
+            );
+        }
         let mode = foundation::BatchErrorMode::current();
         let ctx = fast_img_pipeline_ctx(marker, expected_count, None, output_format);
-        let work = Gate1WorkProofs::default();
-        let mut gate1 = Gate1Local.run_with_error_mode_and_work(&ctx, mode, marker, &work);
+        let mut gate1 = if local_only {
+            let absent = marker
+                .blake3_log
+                .keys()
+                .filter(|rel| !current_source_hashes.contains_key(*rel))
+                .cloned()
+                .collect();
+            local_metadata_inputs = Some(FinalVerificationInputs::capture(&ctx, &absent)?);
+            Gate1Local.run_local_metadata(&ctx, mode)
+        } else {
+            Gate1ImportReady.run(&ctx)
+        };
+        if local_only && (gate1.passed || fast_img_gate_was_only_interrupted(&gate1)) {
+            foundation::batch_control::checkpoint()?;
+        }
         if gate1.passed {
             runtime_cli::check_tool_runtime_snapshot()?;
         } else {
@@ -15279,9 +15702,12 @@ fn fast_img_run_verification_and_delivery_pipeline(
         marker.apply_gate1(&gate1);
         write_marker_atomic(marker)?;
         if !gate1.passed && !mode.is_fail_fast() {
-            let failures = gate1.isolated_source_failures(&ctx).context(
-                "Gate 1 cannot safely isolate this failure; outputs and sources retained",
-            )?;
+            let failures = if local_only {
+                gate1.isolated_local_metadata_failures(&ctx)
+            } else {
+                gate1.isolated_readiness_failures(&ctx)
+            }
+            .context("Gate 1 cannot safely isolate this failure; outputs and sources retained")?;
             let isolated = fast_img_record_local_gate_failures(marker, failures)?;
             expected_count = fast_img_effective_expected_count(
                 marker,
@@ -15300,7 +15726,22 @@ fn fast_img_run_verification_and_delivery_pipeline(
                 );
             }
             let remaining = fast_img_pipeline_ctx(marker, expected_count, None, output_format);
-            gate1 = Gate1Local.run_with_error_mode_and_work(&remaining, mode, marker, &work);
+            gate1 = if local_only {
+                let absent = marker
+                    .blake3_log
+                    .keys()
+                    .filter(|rel| !current_source_hashes.contains_key(*rel))
+                    .cloned()
+                    .collect();
+                local_metadata_inputs =
+                    Some(FinalVerificationInputs::capture(&remaining, &absent)?);
+                Gate1Local.run_local_metadata(&remaining, mode)
+            } else {
+                Gate1ImportReady.run(&remaining)
+            };
+            if local_only && (gate1.passed || fast_img_gate_was_only_interrupted(&gate1)) {
+                foundation::batch_control::checkpoint()?;
+            }
             if gate1.passed {
                 runtime_cli::check_tool_runtime_snapshot()?;
             } else {
@@ -15355,6 +15796,31 @@ fn fast_img_run_verification_and_delivery_pipeline(
             current_source_hashes,
             strategy,
         )?;
+        if let Some(observed) = &local_metadata_inputs {
+            observed.verify_unchanged()?;
+        } else {
+            anyhow::ensure!(
+                marker.stage == FastImgStageName::CleanupComplete,
+                "local metadata verification has no current input observations"
+            );
+        }
+        anyhow::ensure!(
+            marker.gate1_checks.count.0
+                && marker.gate1_checks.size.0
+                && marker.gate1_checks.metadata.0,
+            "local cleanup requires completed structural and metadata checks"
+        );
+        // The typed per-file deletion proof above freshly checks bound hashes,
+        // reconstruction/decode and orientation before these receipts are set.
+        marker.gate1_checks.blake3 = true.into();
+        marker.gate1_checks.orient = true.into();
+        marker.gate1_checks.decode = true.into();
+        write_marker_atomic(marker)?;
+        foundation::batch_control::checkpoint()?;
+        if expected_count > 0 {
+            foundation::batch_control::acknowledge_final_verification(None)?;
+        }
+        foundation::batch_control::close_final_verification_scope();
         let (
             (source_deleted, source_already_deleted, source_dirs_pruned),
             (tier2_deleted, tier2_already_deleted, tier2_dirs_pruned),
@@ -15435,6 +15901,14 @@ fn fast_img_run_verification_and_delivery_pipeline(
 
     // Every cleanup attempt, including legacy Gate2/DeepScan/Gate3 resumes,
     // establishes new evidence. Persisted receipts never authorize this deletion.
+    let final_choice_allowed = expected_count > 0
+        && completed_cleanup.is_none()
+        && marker
+            .blake3_log
+            .keys()
+            .all(|rel| current_source_hashes.contains_key(rel));
+    let _final_choice_scope =
+        final_choice_allowed.then(foundation::batch_control::FinalVerificationScope::new);
     let _uncached_verification = foundation::common_utils::UncachedVerificationScope::new()?;
     let final_gate = (|| -> anyhow::Result<FastImgPreparedSourceDeletion> {
         foundation::batch_control::checkpoint()?;
@@ -15449,6 +15923,9 @@ fn fast_img_run_verification_and_delivery_pipeline(
             current_source_hashes,
             completed_cleanup.is_some(),
         )?;
+        if local.passed || fast_img_gate_was_only_interrupted(&local) {
+            foundation::batch_control::checkpoint()?;
+        }
         print_gate_result("GATE 2 local", &local);
         if !local.passed {
             runtime_cli::check_tool_runtime_after_failure()?;
@@ -15468,16 +15945,15 @@ fn fast_img_run_verification_and_delivery_pipeline(
                 .context("reverify and bind the resumed Photos delivery to its active library")?;
         }
         let final_candidates = build_fast_img_output_import_candidates(marker)?;
-        let (fresh_library, locations) = reverify_media_outputs_in_library_with_quarantine(
+        let fresh_result = reverify_media_outputs_in_library_with_quarantine(
             &final_candidates,
             &marker.photos_imported_assets,
             marker.photos_library_path.as_deref(),
-        )
-        .map_err(|error| {
-            anyhow::anyhow!(
-                "Gate 2 fresh Photos UUID/resource verification failed; sources retained: {error}"
-            )
-        })?;
+        );
+        let (fresh_library, locations) = fresh_result
+            .map_err(anyhow::Error::new)
+            .context("Gate 2 fresh Photos UUID/resource verification failed; sources retained")?;
+        foundation::batch_control::checkpoint()?;
         foundation::progress::with_final_sidecar_activity(|report| {
             fast_img_check_primary_delivery_admission(marker, source_jpegs, Some(report))
         })
@@ -15493,11 +15969,17 @@ fn fast_img_run_verification_and_delivery_pipeline(
         ));
         final_inputs.verify_unchanged()?;
         if gate2.passed {
+            foundation::batch_control::checkpoint()?;
+        }
+        if gate2.passed {
             runtime_cli::check_tool_runtime_snapshot()?;
         } else {
             runtime_cli::check_tool_runtime_after_failure()?;
         }
         print_gate_result("GATE 2", &gate2);
+        if gate2.passed {
+            marker.apply_gate1(&local);
+        }
         marker.apply_final_gate2(&gate2);
         if !gate2.passed {
             let detail = format!(
@@ -15519,6 +16001,24 @@ fn fast_img_run_verification_and_delivery_pipeline(
     let prepared_sources = match final_gate {
         Ok(prepared) => prepared,
         Err(error) => {
+            let requested_stop = error.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(foundation::batch_control::is_final_verification_interruption)
+            }) && foundation::batch_control::final_verification_choice()
+                .is_some()
+                && !foundation::batch_control::is_cancelled()?;
+            if requested_stop {
+                let choice = foundation::batch_control::final_verification_choice()
+                    .context("verification request disappeared")?;
+                return fast_img_finish_verification_deferral(
+                    marker,
+                    completed_cleanup.as_ref(),
+                    FastImgStageName::ImportComplete,
+                    choice,
+                    None,
+                );
+            }
             if let Some(completed) = &completed_cleanup {
                 // This historical receipt explains only sources already absent
                 // at startup. It never authorizes deletion of a pending source.
@@ -15538,7 +16038,21 @@ fn fast_img_run_verification_and_delivery_pipeline(
         }
     };
 
-    foundation::batch_control::checkpoint()?;
+    if let Err(error) = foundation::batch_control::checkpoint() {
+        if let Some(choice) = foundation::batch_control::final_verification_choice()
+            && foundation::batch_control::is_final_verification_interruption(&error)
+            && !foundation::batch_control::is_cancelled()?
+        {
+            return fast_img_finish_verification_deferral(
+                marker,
+                completed_cleanup.as_ref(),
+                FastImgStageName::ImportComplete,
+                choice,
+                None,
+            );
+        }
+        return Err(error.into());
+    }
     fast_img_apply_photos_directory_metadata(
         marker,
         saved_dir_timestamps,
@@ -15555,6 +16069,25 @@ fn fast_img_run_verification_and_delivery_pipeline(
             working_copy.display()
         )
     })?;
+    if let Err(error) = foundation::batch_control::checkpoint() {
+        if let Some(choice) = foundation::batch_control::final_verification_choice()
+            && foundation::batch_control::is_final_verification_interruption(&error)
+            && !foundation::batch_control::is_cancelled()?
+        {
+            return fast_img_finish_verification_deferral(
+                marker,
+                completed_cleanup.as_ref(),
+                FastImgStageName::ImportComplete,
+                choice,
+                None,
+            );
+        }
+        return Err(error.into());
+    }
+    if expected_count > 0 {
+        foundation::batch_control::acknowledge_final_verification(None)?;
+    }
+    drop(_final_choice_scope);
     anyhow::ensure!(
         marker.stage == FastImgStageName::Gate3Passed
             && fast_img_cleanup_complete_has_shortest_path_proof(marker),
@@ -17721,7 +18254,7 @@ mod fast_img_hardening_tests {
                 rel_path: rel.clone(),
                 blake3: entry.source_blake3.clone(),
                 photos_uuid: Some(format!("synthetic-{rel}")),
-                sync_status: "local".into(),
+                sync_status: "photos_local".into(),
                 quarantined: true,
                 ..Default::default()
             });
@@ -17740,6 +18273,42 @@ mod fast_img_hardening_tests {
         let resumed = scan(Some(&saved))?;
         assert_eq!(resumed.ignored.count(), 25);
         assert_eq!(resumed.modern_probe_failures.total, 0);
+        assert!(
+            super::fast_img_original_deferral_ready(
+                &marker,
+                &resumed.modern_lossy_candidates,
+                foundation::batch_control::FinalVerificationChoice::Quick,
+            )
+            .is_err(),
+            "quarantined originals cannot be reported as deferred"
+        );
+        let mut clean = marker.clone();
+        for asset in &mut clean.tier2_imported_assets {
+            asset.quarantined = false;
+        }
+        super::write_marker_atomic(&clean)?;
+        for choice in [
+            foundation::batch_control::FinalVerificationChoice::Quick,
+            foundation::batch_control::FinalVerificationChoice::Skip,
+        ] {
+            super::fast_img_original_deferral_ready(
+                &clean,
+                &resumed.modern_lossy_candidates,
+                choice,
+            )?;
+        }
+        assert!(source.join("already-1.gif").is_file());
+        let mut missing_uuid = clean.clone();
+        missing_uuid.tier2_imported_assets[0].photos_uuid = None;
+        assert!(
+            super::fast_img_original_deferral_ready(
+                &missing_uuid,
+                &resumed.modern_lossy_candidates,
+                foundation::batch_control::FinalVerificationChoice::Quick,
+            )
+            .is_err()
+        );
+        super::write_marker_atomic(&marker)?;
         let reused = super::fast_img_import_originals_with_failures(
             &mut marker.clone(),
             &source,
@@ -22738,6 +23307,71 @@ mod fast_img_hardening_tests {
         assert_eq!(fast_img_effective_encode_parallelism(3, 8, 2), (3, 2));
         assert_eq!(fast_img_effective_encode_parallelism(10, 4, 0), (4, 1));
         assert_eq!(fast_img_effective_encode_parallelism(0, 4, 2), (1, 2));
+    }
+
+    #[test]
+    fn deferred_request_does_not_hide_a_concurrent_gate_failure() {
+        let mut gate = super::GateResult {
+            passed: false,
+            checks: vec![foundation::pipeline::verification::CheckDetail {
+                name: "metadata",
+                passed: false,
+                expected: "metadata proof".into(),
+                actual: "final verification stopped at a safe boundary".into(),
+                affected_files: vec![PathBuf::from("a"), PathBuf::from("b")],
+                file_failure_reasons: BTreeMap::from([
+                    (
+                        PathBuf::from("a"),
+                        "final verification stopped at a safe boundary".into(),
+                    ),
+                    (PathBuf::from("b"), "real metadata mismatch".into()),
+                ]),
+                failure_scope: foundation::pipeline::verification::CheckFailureScope::Files,
+            }],
+        };
+        assert!(!super::fast_img_gate_was_only_interrupted(&gate));
+        let _ = gate.checks[0]
+            .file_failure_reasons
+            .remove(&PathBuf::from("b"));
+        assert!(super::fast_img_gate_was_only_interrupted(&gate));
+    }
+
+    #[test]
+    fn local_quick_checks_missing_output_while_skip_defers_without_readiness() -> anyhow::Result<()>
+    {
+        let root = TempDir::new()?;
+        let source = root.path().join("source");
+        let output = root.path().join("output");
+        std::fs::create_dir(&source)?;
+        std::fs::create_dir(&output)?;
+        std::fs::write(source.join("sample.jpg"), b"synthetic source")?;
+        let mut marker = WorkingCopyMarker::new(source.clone(), output.clone(), 1);
+        marker.blake3_log.insert(
+            "sample.jpg".into(),
+            Blake3Entry {
+                out_rel: Some("sample.JXL".into()),
+                src: "a".repeat(64),
+                out: "b".repeat(64),
+                library_asset: None,
+            },
+        );
+        let ctx = super::fast_img_pipeline_ctx(&marker, 1, None, Some(FormatKind::Jxl));
+        let quick = super::fast_img_deferred_readiness(
+            &ctx,
+            foundation::batch_control::FinalVerificationChoice::Quick,
+        )
+        .context("quick must perform readiness")?;
+        assert!(!quick.passed);
+        assert!(
+            super::fast_img_deferred_readiness(
+                &ctx,
+                foundation::batch_control::FinalVerificationChoice::Skip,
+            )
+            .is_none()
+        );
+        assert!(source.join("sample.jpg").exists());
+        assert!(!output.join("sample.JXL").exists());
+        Ok(())
     }
 
     #[test]

@@ -781,6 +781,10 @@ pub fn environment_log_receipt() -> Value {
     }
     let cjxl = crate::process_runner::cjxl_timeout().map(|duration| duration.as_secs());
     json!({
+        "video_coarse_search": {
+            "value": if crate::gpu_accel::hardware_search_allowed(std::env::var_os("PEMIA_GPU_SEARCH").as_deref()) { "auto" } else { "cpu" },
+            "source": source("PEMIA_GPU_SEARCH")
+        },
         "ffmpeg_timeout_seconds": timeout(
             crate::constants::ENV_MFB_FFMPEG_TIMEOUT_SECS, 30,
             crate::constants::VIDEO_PROCESS_HARD_TIMEOUT_SECS, crate::constants::FFMPEG_TIMEOUT_SECS,
@@ -848,7 +852,13 @@ impl LoadedConfig {
             pipeline,
             session_id.as_deref(),
             &mut std::io::stdout().lock(),
-        )
+        )?;
+        if session_id.as_deref().is_some_and(|id| !id.is_empty())
+            && matches!(pipeline, "img" | "vid")
+        {
+            crate::process_runner::enable_session_encoder_receipts();
+        }
+        Ok(())
     }
 }
 

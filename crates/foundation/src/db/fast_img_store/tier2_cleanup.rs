@@ -408,6 +408,24 @@ pub fn validate_tier2_cleanup_resume(marker: &WorkingCopyMarker) -> Result<BTree
     Ok(absent)
 }
 
+/// Whether any durable Tier-2 unlink intent, planned or removed, exists.
+/// Legacy tasks without a journal are ineligible for fresh deferral.
+///
+/// # Errors
+/// Rejects a missing store, changed checkpoint or invalid journal.
+pub fn tier2_cleanup_has_intents(marker: &WorkingCopyMarker) -> Result<bool> {
+    if !marker.tier2_cleanup_journal {
+        return Ok(true);
+    }
+    let conn = open_readonly()?.context("Tier-2 cleanup store is unavailable")?;
+    let key = key_for_canonical(&canonical_text(&marker.working_copy)?);
+    in_snapshot(&conn, |conn| {
+        let saved = read_snapshot(conn, &key)?.context("Tier-2 cleanup task was not committed")?;
+        ensure!(&saved == marker, "Tier-2 cleanup checkpoint changed");
+        Ok(!read_entries(conn, &key, marker)?.is_empty())
+    })
+}
+
 /// Count Tier-2 media whose unlink and any companion unlink were recorded.
 ///
 /// # Errors
@@ -866,6 +884,7 @@ mod tests {
         let key = key_for_canonical(text(&marker.working_copy)?);
         let conn = open_store_connection()?;
         assert!(!finish_digest(&conn, &key, &marker)?.unwrap().1);
+        assert!(!tier2_cleanup_has_intents(&marker)?);
         fs::rename(&media, media.with_extension("held"))?;
         assert!(validate_tier2_cleanup_resume(&marker).is_err());
         fs::rename(media.with_extension("held"), &media)?;
@@ -878,6 +897,12 @@ mod tests {
             journal.observe(&asset, Intent, Xmp, &sidecar, &xmp_hash)?;
             journal.observe(&asset, Intent, Media, &media, &source_hash)?;
             journal.observe(&asset, Ready, Media, &media, &source_hash)?;
+            assert!(tier2_cleanup_has_intents(&marker)?);
+            assert_eq!(count_recorded_tier2_unlinks(&marker)?, 0);
+            assert!(
+                media.is_file(),
+                "planned-only fixture must retain the source"
+            );
             fs::remove_file(&media)?;
             // Simulate losing power before recording the successful media unlink.
         }

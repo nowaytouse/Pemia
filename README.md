@@ -10,11 +10,11 @@ Pemia is a native macOS app for optimizing image, animation and video collection
 
 Open **Pemia.app**, select a file or folder and choose a media operation. **IMG** handles stills. **VID** handles animation and video. Advanced IMG and Advanced VID expose additional processing for inputs that require it.
 
-Choose the delivery profile on the home screen or in Settings. Apple Archive supports optional Apple Photos delivery. Distribution targets local or web delivery with AV1 video and AVIF animation. FluxDown uses a separate [real-time worker](integrations/media-router/) with its own input and receipt contract.
+Regular VID accepts verified animated GIF and HEVC video in a QuickTime MOV container. Eligible originals can go directly to Apple Photos. A filename extension alone cannot qualify a file. Choose Advanced VID for other supported moving media. The delivery profile selects the destination and applicable conversion policy. FluxDown uses a separate [real-time worker](integrations/media-router/).
 
 Choose **Meme mode (AVIF)** directly from the operation menu to make static images for sharing. It clears removable EXIF, XMP and IPTC metadata. The Photos checkbox selects the destination independently of the default delivery profile. After successful delivery verification, Pemia removes the corresponding local source.
 
-A successful conversion must meet its verification and size requirements. An original already suitable for delivery can keep its original bytes. A verified local IMG delivery can remove its corresponding source. Photos delivery and source cleanup have separate receipts. If verification is incomplete, consult the processing history before retrying.
+For staged Photos delivery, Gate 1 checks readiness for import. Gate 2 independently verifies the delivery before cleanup. A quick check or a skipped final check leaves the source and recovery evidence in place. Resume with strict verification to complete the outstanding checks. Local IMG delivery runs its final verification against local files. Processing history reports import, verification and cleanup separately.
 
 ## Logs and settings
 

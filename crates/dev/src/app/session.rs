@@ -354,6 +354,7 @@ impl AppSession {
             );
         }
         self.append_history_event("MFB_HISTORY_FAST_IMG_RESULT", report.clone())?;
+        self.tool_snapshots.record_original_result(&report)?;
         Ok(Some(report))
     }
 
@@ -592,6 +593,13 @@ impl AppSession {
     /// Returns failures to serialize, persist or write the final summary.
     pub fn finish_log(&self, summary: &PipelineSummary, size_summary: Option<&str>) -> Result<()> {
         self.append_history_event("MFB_HISTORY_SUMMARY", history_summary_payload(summary))?;
+        let mut policy = self.tool_snapshots.policy_summary()?;
+        policy["schema_version"] = serde_json::json!(1);
+        policy["count_scope"] = serde_json::json!("processor outcomes, not unique files");
+        policy["img"] = processor_history_counts(&summary.img, summary.has_image_stats());
+        policy["vid"] = processor_history_counts(&summary.vid, summary.has_video_stats());
+        let policy_line = format!("MFB_RUN_POLICY_REPORT={policy}");
+        println!("{policy_line}");
         let mut file = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -599,6 +607,7 @@ impl AppSession {
             .with_context(|| format!("open session log {}", self.session_log.display()))?;
         writeln!(file, "\n========================================")?;
         writeln!(file, "Final Statistics")?;
+        writeln!(file, "{policy_line}")?;
         writeln!(file, "========================================")?;
         writeln!(
             file,

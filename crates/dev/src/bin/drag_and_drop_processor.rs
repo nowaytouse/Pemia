@@ -91,7 +91,7 @@ struct Args {
     #[arg(long, value_name = "PATH")]
     backup: Option<PathBuf>,
 
-    #[arg(long)]
+    #[arg(long = "gui-archive", hide = true)]
     archive: bool,
 
     /// Import Fast IMG output or Fast VID originals into Photos. Local Fast VID keeps originals in place.
@@ -158,8 +158,8 @@ struct Args {
     #[arg(long, conflicts_with = "resume")]
     no_resume: bool,
 
-    #[arg(long)]
-    ultimate: bool,
+    #[arg(long = "gui-exploration", hide = true, require_equals = true)]
+    ultimate: Option<bool>,
 
     #[arg(long)]
     in_place: bool,
@@ -707,7 +707,7 @@ fn validate_media_options(args: &Args) -> Result<()> {
                 && !args.in_place
                 && !args.force
                 && !args.images_only
-                && !args.ultimate
+                && !args.ultimate.unwrap_or(false)
                 && !args.watch,
             "Fast VID requires a GIF or HEVC MOV strategy and does not accept conversion, watch or in-place switches"
         );
@@ -2647,7 +2647,7 @@ fn fast_img_launch_command(
         retry,
         args.no_resume,
         args.delivery_strategy(),
-        args.mode != LaunchMode::FastVid && (args.ultimate || DRAG_DROP_CHILD_ULTIMATE),
+        args.mode != LaunchMode::FastVid && (args.ultimate.unwrap_or(DRAG_DROP_CHILD_ULTIMATE)),
     ))?;
     if args.retry_failed {
         command.args.push("--retry-failed".into());
@@ -2788,7 +2788,7 @@ fn push_common_run_args(command: &mut Vec<String>, args: &Args, input: &Path) {
     } else if args.no_resume {
         command.push("--no-resume".to_string());
     }
-    if args.ultimate || DRAG_DROP_CHILD_ULTIMATE {
+    if args.ultimate.unwrap_or(DRAG_DROP_CHILD_ULTIMATE) {
         command.push("--ultimate".to_string());
     }
     if args.in_place {
@@ -3113,7 +3113,8 @@ fn build_runtime_dashboard(args: &Args) -> RuntimeDashboard {
         mode_label: mode_label(&args.mode).to_string(),
         target_type: target_type_label(args).to_string(),
         output_path: args.output.as_ref().map(|p| p.display().to_string()),
-        ultimate: (args.ultimate || DRAG_DROP_CHILD_ULTIMATE) && mode_supports_ultimate(&args.mode),
+        ultimate: (args.ultimate.unwrap_or(DRAG_DROP_CHILD_ULTIMATE))
+            && mode_supports_ultimate(&args.mode),
         watch: args.watch,
         cpu_percent: snapshot.as_ref().and_then(|s| s.cpu_percent),
         memory_percent: snapshot.as_ref().and_then(|s| s.memory_percent),
@@ -10041,12 +10042,28 @@ mod tests {
     }
 
     #[test]
+    fn explicit_gui_exploration_off_reaches_worker_and_dashboard() -> Result<()> {
+        for (setting, enabled) in [(None, true), (Some("--gui-exploration=false"), false)] {
+            let args = Args::try_parse_from(
+                ["pemia", "--mode", "images", "/input"]
+                    .into_iter()
+                    .chain(setting),
+            )?;
+            let mut command = Vec::new();
+            push_common_run_args(&mut command, &args, Path::new("/input"));
+            assert_eq!(command.iter().any(|arg| arg == "--ultimate"), enabled);
+            assert_eq!(build_runtime_dashboard(&args).ultimate, enabled);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn restore_jpeg_dashboard_uses_restore_semantics() {
         let args = Args::try_parse_from([
             "drag_and_drop_processor",
             "--mode",
             "restore-jpeg",
-            "--ultimate",
+            "--gui-exploration=true",
         ])
         .expect("parse restore-jpeg dashboard arguments");
 
@@ -11215,7 +11232,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
             migrate_fast_img_state: false,
             resume: false,
             no_resume: false,
-            ultimate: false,
+            ultimate: None,
             in_place: false,
             verbose: false,
             base_dir: None,
@@ -11340,7 +11357,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
                 migrate_fast_img_state: false,
                 resume: false,
                 no_resume: false,
-                ultimate: false,
+                ultimate: None,
                 in_place: false,
                 verbose: false,
                 base_dir: None,
@@ -11406,7 +11423,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
             migrate_fast_img_state: false,
             resume: false,
             no_resume: false,
-            ultimate: false,
+            ultimate: None,
             in_place: false,
             verbose: false,
             base_dir: None,
@@ -11494,7 +11511,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
                 migrate_fast_img_state: false,
                 resume: false,
                 no_resume: false,
-                ultimate: false,
+                ultimate: None,
                 in_place: false,
                 verbose: false,
                 base_dir: None,

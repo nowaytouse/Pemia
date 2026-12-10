@@ -174,20 +174,6 @@ impl IgnoredInventory {
         self.items.len()
     }
 
-    pub fn take_vid_animations(&mut self, mut select: impl FnMut(&Path) -> bool) -> Vec<PathBuf> {
-        let mut paths = Vec::new();
-        self.items.retain(|item| {
-            let path = Path::new(&item.absolute_path);
-            if item.reason == IgnoredReason::OutsideCurrentPolicyScope && select(path) {
-                paths.push(path.to_path_buf());
-                false
-            } else {
-                true
-            }
-        });
-        paths
-    }
-
     pub fn emit_markers_from_environment(&self) -> Result<()> {
         let run_id = environment_identity("MFB_RUN_ID")?;
         let invocation_id = environment_identity("MFB_INVOCATION_ID")?;

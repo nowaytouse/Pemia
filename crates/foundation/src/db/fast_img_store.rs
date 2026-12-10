@@ -90,8 +90,9 @@ pub(crate) fn tier2_library_hash(asset: &LibraryAssetRecord) -> Result<&str> {
     }
 }
 pub use tier2_cleanup::{
-    Tier2CleanupJournal, count_recorded_tier2_unlinks, validate_tier2_cleanup_resume,
-    verify_tier2_cleanup_complete, verify_tier2_cleanup_completion_count,
+    Tier2CleanupJournal, count_recorded_tier2_unlinks, tier2_cleanup_has_intents,
+    validate_tier2_cleanup_resume, verify_tier2_cleanup_complete,
+    verify_tier2_cleanup_completion_count,
 };
 #[cfg(test)]
 mod tests;

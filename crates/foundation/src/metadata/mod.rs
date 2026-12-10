@@ -79,6 +79,7 @@ const PNG_TO_XMP: &[(&str, &str)] = &[
     ("PNG:CreationTime", "XMP-xmp:CreateDate"),
     ("PNG:Software", "XMP-xmp:CreatorTool"),
     ("PNG:Title", "XMP-dc:Title"),
+    ("PNG:Comment", "XMP-exif:UserComment"),
     ("PNG:Source", "XMP-dc:Source"),
 ];
 

@@ -551,7 +551,7 @@ impl<'a> ExploreSession<'a> {
                 )
             })?
             .pure_media_size();
-        let gpu = crate::gpu_accel::GpuAccel::detect_with_retry();
+        let gpu = crate::gpu_accel::GpuAccel::for_coarse_search();
         let encoder_name = match encoder {
             VideoEncoder::Hevc => "hevc",
             VideoEncoder::Av1 => "av1",
@@ -666,15 +666,11 @@ impl<'a> ExploreSession<'a> {
         );
         crate::log_info!(
             crate::infra::static_logs::messages::LABEL_STRATEGY,
-            "GPU Coarse → CPU Fine"
-        );
-        crate::log_info!(
-            crate::infra::static_logs::messages::LABEL_PHASE_1,
-            "GPU finds rough boundary (FAST)"
-        );
-        crate::log_info!(
-            crate::infra::static_logs::messages::LABEL_PHASE_2,
-            "CPU finds precise CRF (ACCURATE)"
+            if self.has_gpu_encoder && self.gpu.is_available() {
+                "Hardware coarse search available for eligible inputs; CPU fine search and quality verification"
+            } else {
+                "CPU search; hardware coarse search disabled or unavailable"
+            }
         );
     }
 

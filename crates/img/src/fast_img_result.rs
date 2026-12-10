@@ -121,12 +121,40 @@ pub(super) enum DiscoveryOutcome {
     NoEligibleSources,
 }
 
+#[derive(Debug)]
+pub(super) struct VerificationDeferred;
+
+impl std::fmt::Display for VerificationDeferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "final verification deferred by request; originals retained"
+        )
+    }
+}
+impl std::error::Error for VerificationDeferred {}
+
+#[derive(Debug)]
+pub(super) struct OriginalVerificationDeferred;
+
+impl std::fmt::Display for OriginalVerificationDeferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "original-format verification deferred by request; original sources retained"
+        )
+    }
+}
+impl std::error::Error for OriginalVerificationDeferred {}
+
 #[derive(Debug, serde::Serialize)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "The serialized report records independent verification and cleanup receipts"
 )]
 struct Report {
+    verification_deferred: bool,
+    original_verification_deferred: bool,
     schema_version: u8,
     source_directory: std::path::PathBuf,
     output_directory: std::path::PathBuf,
@@ -134,6 +162,8 @@ struct Report {
     photos_quarantine_blocked: Option<usize>,
     photos_quarantine_locations: Option<PhotosQuarantineLocations>,
     primary_verification_complete: bool,
+    #[serde(skip)]
+    primary_readiness_complete: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     discovery_outcome: Option<DiscoveryOutcome>,
     succeeded: usize,
@@ -252,6 +282,12 @@ impl Report {
             gate3_complete_or_later(&marker.stage)
         } else {
             gate1_complete_or_later(&marker.stage)
+                && marker.gate1_checks.count.0
+                && marker.gate1_checks.size.0
+                && marker.gate1_checks.blake3.0
+                && marker.gate1_checks.metadata.0
+                && marker.gate1_checks.orient.0
+                && marker.gate1_checks.decode.0
         };
         let primary_succeeded = if delivered {
             marker.blake3_log.len()
@@ -491,10 +527,20 @@ impl Report {
             schema_version: 1,
             source_directory: std::path::absolute(&marker.src_dir)?,
             output_directory: std::path::absolute(&marker.working_copy)?,
+            verification_deferred: false,
+            original_verification_deferred: false,
             photos_delivery_deferred: false,
             photos_quarantine_blocked: None,
             photos_quarantine_locations: None,
-            primary_verification_complete: gate1_complete_or_later(&marker.stage),
+            primary_readiness_complete: gate1_complete_or_later(&marker.stage),
+            primary_verification_complete: !marker.blake3_log.is_empty()
+                && gate1_complete_or_later(&marker.stage)
+                && marker.gate1_checks.count.0
+                && marker.gate1_checks.size.0
+                && marker.gate1_checks.blake3.0
+                && marker.gate1_checks.metadata.0
+                && marker.gate1_checks.orient.0
+                && marker.gate1_checks.decode.0,
             discovery_outcome: None,
             succeeded,
             skipped,
@@ -523,8 +569,18 @@ impl Report {
     }
 
     fn record_execution(&mut self, execution: &anyhow::Result<()>, photos: bool) {
+        self.original_verification_deferred = photos
+            && execution
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.is::<OriginalVerificationDeferred>());
+        self.verification_deferred = !self.primary_cleanup_complete
+            && execution
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.is::<VerificationDeferred>());
         self.photos_delivery_deferred = photos
-            && self.primary_verification_complete
+            && self.primary_readiness_complete
             && !self.primary_cleanup_complete
             && self.unprocessed > 0
             && execution.as_ref().err().is_some_and(|error| {
@@ -842,6 +898,22 @@ mod tests {
     }
 
     #[test]
+    fn original_deferred_result_is_distinct_from_primary_deferral() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let marker = partial_marker(root.path(), 1);
+        let mut report = Report::from_marker(&marker, true, &[], 0, None)?;
+        report.record_execution(&Err(OriginalVerificationDeferred.into()), true);
+        assert!(report.original_verification_deferred);
+        assert!(!report.verification_deferred);
+        assert!(
+            serde_json::to_value(&report)?["original_verification_deferred"]
+                .as_bool()
+                .unwrap()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn failed_source_retention_is_not_inferred_from_retained_successes() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let marker = partial_marker(root.path(), 1);
@@ -876,7 +948,7 @@ mod tests {
         let deferred = Err(anyhow::Error::new(backend).context("import verifier failed"));
         report.record_execution(&deferred, true);
         assert!(report.photos_delivery_deferred);
-        assert!(report.primary_verification_complete);
+        assert!(!report.primary_verification_complete);
         assert_eq!(report.succeeded, 0);
         assert_eq!(report.unprocessed, 1);
         assert!(

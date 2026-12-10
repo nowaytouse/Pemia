@@ -85,94 +85,6 @@ fn inspect_originals<'a>(
     Ok(())
 }
 
-/// Apply the local archive or distribution profile to one immutable input inventory.
-pub(super) fn local_delivery(options: FastImgRunOptions<'_>) -> Result<()> {
-    use foundation::image::vid_delivery::{deliver_local, target};
-    validate_selection(options.input)?;
-    let distribution = options.strategy == "distribution-vid";
-    let scope = FastImgInputScope::observe(options.input, options.recursive.0)?;
-    anyhow::ensure!(
-        options
-            .planned_scope
-            .is_none_or(|expected| expected == scope.token()),
-        "VID selection changed after preview"
-    );
-    let root = scope.src_root.clone();
-    let (observed, witness) = scope.into_scan();
-    let selection = options.input.canonicalize()?;
-    let beside = std::env::var_os("PEMIA_OUTPUT_NEXT_TO_SOURCE").as_deref()
-        == Some(std::ffi::OsStr::new("1"));
-    let mut default_name = selection
-        .file_name()
-        .context("select a media folder below the volume root")?
-        .to_os_string();
-    default_name.push("_optimized");
-    let default_root = selection.with_file_name(default_name);
-    let mut counts = (0, 0, 0);
-    let mut ignored = Vec::new();
-    witness.verify_unchanged()?;
-    inspect_originals(&observed, |source| {
-        let path = source.path();
-        let result = (|| -> Result<Option<bool>> {
-            source.verify_regular_file_unchanged()?;
-            foundation::media_conversion_gate::reject_suspected_apate_wrapper(path)?;
-            if !distribution
-                && matches!(
-                    probe_original(FastVidOriginal::AppleVid, path)?,
-                    OriginalProbe::Eligible(_)
-                )
-            {
-                return Ok(Some(false));
-            }
-            let Some(kind) = target(path, distribution)? else {
-                return Ok(None);
-            };
-            if options.dry_run.0 {
-                return Ok(Some(false));
-            }
-            let relative = path.strip_prefix(&root)?;
-            let output = if beside {
-                path.to_owned()
-            } else {
-                default_root.join(relative)
-            }
-            .with_extension(kind.extension());
-            Ok(Some(deliver_local(path, &output, kind)?))
-        })();
-        match result {
-            Ok(Some(true)) => counts.0 += 1,
-            Ok(Some(false)) => counts.1 += 1,
-            Ok(None) => ignored.push((path.to_owned(), IgnoredReason::OutsideCurrentPolicyScope)),
-            Err(error) => {
-                counts.2 += 1;
-                report_failure(
-                    path,
-                    &fast_img_relative_key(path, &root, "VID").map_err(anyhow::Error::msg)?,
-                    &error.to_string(),
-                );
-            }
-        }
-        Ok(())
-    })?;
-    let ignored = IgnoredInventory::new(
-        &root,
-        ignored,
-        observed.len() - counts.0 - counts.1 - counts.2,
-    )?;
-    ignored.emit_markers_from_environment()?;
-    super::fast_img_result::print_processor_counts(
-        counts.0,
-        counts.1,
-        counts.2,
-        ignored.count(),
-        0,
-    );
-    if counts.2 > 0 {
-        return Err(super::fast_img_result::FileFailures::originals(counts.2).into());
-    }
-    Ok(())
-}
-
 #[derive(Clone, Copy, Default)]
 pub(super) struct ArchiveAnimations {
     pub(super) delivered: usize,
@@ -184,76 +96,6 @@ impl ArchiveAnimations {
     pub(super) const fn total(&self) -> usize {
         self.delivered + self.retained + self.failed
     }
-}
-
-pub(super) fn archive_animations(
-    root: &Path,
-    candidates: &[AdmittedImageFile],
-    ignored: &mut IgnoredInventory,
-    selected_library: Option<&Path>,
-    dry_run: bool,
-) -> Result<ArchiveAnimations> {
-    use foundation::image::vid_delivery::{Target, deliver_local, target};
-    let observed = candidates
-        .iter()
-        .map(|entry| (entry.path(), entry))
-        .collect::<BTreeMap<_, _>>();
-    let mut outcomes = ArchiveAnimations::default();
-    let mut errors = BTreeMap::new();
-    let animations = ignored.take_vid_animations(|path| match target(path, false) {
-        Ok(Some(Target::Gif)) => true,
-        Ok(_) => false,
-        Err(e) => {
-            errors.insert(path.to_owned(), e);
-            true
-        }
-    });
-    for path in animations {
-        foundation::batch_control::checkpoint()?;
-        let rel =
-            fast_img_relative_key(&path, root, "VID animation").map_err(anyhow::Error::msg)?;
-        let result = (|| -> Result<bool> {
-            if let Some(error) = errors.remove(&path) {
-                return Err(error);
-            }
-            let source = observed
-                .get(path.as_path())
-                .context("VID source not in selected inventory")?;
-            source.verify_regular_file_unchanged()?;
-            if dry_run {
-                return Ok(false);
-            }
-            let hash = source.content_blake3()?;
-            let stage = foundation::media_conversion_gate::private_media_tempdir("pemia-vid-")?;
-            let output = stage
-                .path()
-                .join(path.file_name().context("missing VID filename")?)
-                .with_extension("gif");
-            if !deliver_local(&path, &output, Target::Gif)? {
-                return Ok(false);
-            }
-            foundation::image::fast_img::import_verified_animation(
-                root,
-                &rel,
-                &hash,
-                &output,
-                selected_library,
-            )?;
-            Ok(true)
-        })();
-        match result {
-            Ok(true) => {
-                outcomes.delivered += 1;
-                tracing::info!(path = %rel, "GIF verified in Photos; modern animation retained");
-            }
-            Ok(false) => outcomes.retained += 1,
-            Err(error) => {
-                outcomes.failed += 1;
-                report_failure(&path, &rel, &format!("{error:#}"));
-            }
-        }
-    }
-    Ok(outcomes)
 }
 
 pub(super) fn verify_local(
@@ -576,6 +418,30 @@ mod tests {
             );
         }
         assert_eq!(fs::read_dir(&root)?.count(), inputs.len());
+        Ok(())
+    }
+
+    #[test]
+    fn apple_vid_admits_only_motion_gif_or_hevc_mov() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let animated = dir.path().join("animated.png");
+        let still = dir.path().join("still.gif");
+        let repeated = dir.path().join("repeated.gif");
+        let png = dir.path().join("static.png");
+        fs::write(&animated, [HEADER, FRAME, FRAME_2, b";"].concat())?;
+        fs::write(&still, [HEADER, FRAME, b";"].concat())?;
+        fs::write(&repeated, [HEADER, FRAME, FRAME, b";"].concat())?;
+        image::RgbaImage::new(1, 1).save(&png)?;
+        for excluded in [&still, &repeated, &png] {
+            assert!(matches!(
+                probe_original(FastVidOriginal::AppleVid, excluded)?,
+                OriginalProbe::Ignored(_)
+            ));
+        }
+        assert!(matches!(
+            probe_original(FastVidOriginal::AppleVid, &animated)?,
+            OriginalProbe::Eligible(_)
+        ));
         Ok(())
     }
 

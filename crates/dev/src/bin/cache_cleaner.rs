@@ -1428,8 +1428,11 @@ fn cache_status_with_options(
             integrity.status = "error";
             if error.is::<foundation::mfb_sqlite_store::MissingCoreDatabase>() {
                 phase = "core_database_missing";
+            } else if error.is::<foundation::mfb_sqlite_store::CoreFileIdentityMismatch>() {
+                phase = "core_file_identity_mismatch";
             }
             integrity.issue(phase, match phase {
+                "core_file_identity_mismatch" => "The saved file identity disagrees with the current database. Verify origin and create a private snapshot before rebinding.",
                 "core_database_missing" => "The previously initialized Core database is missing. Restore the verified original database before continuing.",
                 "schema" => "The store schema is missing, unreadable, or unsupported; inspection could not complete.",
                 "store_open" => "The store could not be opened read-only; inspection could not complete.",
@@ -4335,7 +4338,8 @@ mod tests {
     }
 
     #[test]
-    fn integrity_identifies_a_missing_registered_core_without_disclosing_paths() -> Result<()> {
+    fn integrity_distinguishes_missing_core_from_changed_identity_without_disclosing_paths()
+    -> Result<()> {
         let Some(fixture) = fast_img_state_test_root() else {
             return Ok(());
         };
@@ -4353,6 +4357,18 @@ mod tests {
         assert_eq!(issue.code, "core_database_missing");
         assert!(!issue.message.contains(fixture.to_str().unwrap()));
         assert!(!database.exists() && held.is_file());
+        fs::copy(&held, &database)?;
+        let inspection = cache_status_with_integrity(&root.join("cache"), true)?
+            .integrity
+            .context("missing integrity report for changed file identity")?;
+        assert_eq!(inspection.status, "error");
+        assert_eq!(inspection.issues.len(), 1);
+        assert_eq!(inspection.issues[0].code, "core_file_identity_mismatch");
+        assert!(
+            !inspection.issues[0]
+                .message
+                .contains(fixture.to_str().unwrap())
+        );
         Ok(())
     }
 

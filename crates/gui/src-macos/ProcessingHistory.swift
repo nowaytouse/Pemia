@@ -581,6 +581,8 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
     let primaryCleanupComplete: Bool
     let finalizationError: String?
     let photosDeliveryDeferred: Bool?
+    let verificationDeferred: Bool?
+    let originalVerificationDeferred: Bool?
     let primaryVerificationComplete: Bool?
     let retainedOnlyComplete: Bool?
     let photosQuarantineBlocked: Int?
@@ -608,6 +610,13 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
 
     var isDeferred: Bool { photosDeliveryDeferred == true }
     var isRetainedOnly: Bool { retainedOnlyComplete == true }
+    var confirmedPureOriginalDelivery: Bool {
+        guard encoded == 0, unprocessed == 0, succeeded > 0, primaryCleanupComplete,
+              finalizationError == nil, originalVerificationDeferred != true,
+              let original = originalDelivery else { return false }
+        return original.photosVerified == succeeded && original.sourceCleanupConfirmed == succeeded
+            && photosVerified == succeeded
+    }
     var isValid: Bool {
         guard schemaVersion == 1,
               let total = processingCountTotal(counts + [unprocessed]),
@@ -648,8 +657,25 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
                   failedSourcesRetained.map({ $0 <= sourceRetained }) != false else { return false }
         } else if retentionUnknownReason?.isEmpty != false { return false }
         if isDeferred {
-            guard primaryVerificationComplete == true, unprocessed > 0, !primaryCleanupComplete,
+            guard primaryVerificationComplete != nil, unprocessed > 0, !primaryCleanupComplete,
                   finalizationError?.isEmpty == false,
+                  let sourceDirectory, let outputDirectory,
+                  Self.absolute(sourceDirectory), Self.absolute(outputDirectory) else { return false }
+        }
+        if verificationDeferred == true {
+            guard !isDeferred, !isRetainedOnly, primaryVerificationComplete != nil,
+                  !primaryCleanupComplete, unprocessed > 0, finalizationError?.isEmpty == false,
+                  let sourceDirectory, let outputDirectory,
+                  Self.absolute(sourceDirectory), Self.absolute(outputDirectory) else { return false }
+        }
+        if originalVerificationDeferred == true {
+            guard verificationDeferred != true, !isDeferred, !isRetainedOnly,
+                  primaryVerificationComplete == false, primaryCleanupComplete, encoded == 0,
+                  succeeded == 0, failed == 0, unprocessed > 0,
+                  let original = originalDelivery, original.photosVerified == unprocessed,
+                  original.sourceCleanupConfirmed == 0, photosVerified == unprocessed,
+                  sourceRetained.map({ $0 >= unprocessed }) ?? false,
+                  retentionUnknownReason == nil, finalizationError?.isEmpty == false,
                   let sourceDirectory, let outputDirectory,
                   Self.absolute(sourceDirectory), Self.absolute(outputDirectory) else { return false }
         }
@@ -664,7 +690,7 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
         }
         if let quarantined = photosQuarantineBlocked {
             guard quarantined > 0, quarantined <= unprocessed, !isDeferred, !isRetainedOnly,
-                  primaryVerificationComplete == true,
+                  primaryVerificationComplete != nil,
                   !primaryCleanupComplete, succeeded == 0, failed == 0, unprocessed > 0,
                   encoded == unprocessed, photosVerified == unprocessed,
                   let retained = processingCountTotal([skipped, unprocessed]), sourceRetained == retained,
@@ -1382,7 +1408,7 @@ private struct HistoryFilePlan: Decodable {
             } else if position < args.count, args[position] == flag { return false }
         }
         // Only shared switches before the first worker-specific option can request in-place output.
-        let common = ["--recursive", "--force", "--archive", "--plain", "--resume", "--no-resume", "--ultimate", "--in-place", "--verbose"]
+        let common = ["--recursive", "--force", "--archive", "--gui-archive", "--gui-exploration=true", "--gui-exploration=false", "--plain", "--resume", "--no-resume", "--ultimate", "--in-place", "--verbose"]
         return args[position...].prefix(while: common.contains).contains("--in-place") == target.in_place
     }
 }
@@ -1823,7 +1849,7 @@ private struct HistoryEntry {
               context.matches(strategy: invocation.arguments[strategyIndex + 1]) else { return nil }
         return FastImgFailedRetrySelection(sourceDirectory: source, parentWorkingCopy: output,
             strategy: invocation.arguments[strategyIndex + 1], shortestPath: context.shortest_path,
-            archive: invocation.arguments.contains("--archive"))
+            archive: invocation.arguments.contains("--archive") || invocation.arguments.contains("--gui-archive"))
     }
     var recoveryCleanupReceipt: FastImgCleanupRecoveryResult? {
         guard !legacy, !cleanupRecoveryInvalid, !outputCleanupInvalid, !fastDeliveryInvalid,
@@ -1952,6 +1978,44 @@ private struct HistoryEntry {
         let counts = [media.succeeded, media.skipped, media.failed, media.ignored]
         return (0..<4).allSatisfy { index in counts[index] == processingCountTotal(fastDeliveries.map { $0.counts[index] }) }
     }
+    var verificationWasDeferred: Bool {
+        guard !legacy, issues.isEmpty, contradictoryFields.isEmpty, !fastDeliveryInvalid, !outputCleanupInvalid,
+              !workerExecutionEvidenceInvalid, !invocationEvidenceInvalid, !hasVerificationFailure,
+              workerExecutions.values.allSatisfy({ $0.last?.state == "exited" && $0.last?.signal == nil && $0.last?.exit_code == 2 }),
+              let context, context.checkpointedMedia, !context.dry_run,
+              context.inputs.count == 1, inputPlan == nil, let summary, summary.valid,
+              let media = singleFastMedia, media.complete, media.exit_code == 2,
+              finished?.outcome == "failed", finished?.error == "fast-img exited with code 2",
+              fastDeliveries.count == 1, let receipt = fastDeliveries.first,
+              receipt.verificationDeferred == true,
+              receipt.primaryVerificationComplete != nil,
+              !receipt.primaryCleanupComplete, receipt.unprocessed > 0,
+              receipt.sourceRetained.map({ $0 >= receipt.unprocessed }) ?? true,
+              receipt.failedSourceVerificationError == nil,
+              FastImgDeliveryReceipt.samePath(receipt.sourceDirectory, context.inputs.first),
+              media.unprocessed == receipt.unprocessed,
+              [media.succeeded, media.skipped, media.failed, media.ignored] == receipt.counts,
+              outputCleanups.count == 1, let cleanup = outputCleanups.first,
+              FastImgDeliveryReceipt.samePath(cleanup.output_path, receipt.outputDirectory),
+              cleanup.outcome == (context.shortest_path ? "verification_blocked" : "not_requested") else { return false }
+        return true
+    }
+
+    var originalVerificationWasDeferred: Bool {
+        guard !legacy, issues.isEmpty, contradictoryFields.isEmpty, !fastDeliveryInvalid, !outputCleanupInvalid,
+              !workerExecutionEvidenceInvalid, !invocationEvidenceInvalid, !hasVerificationFailure,
+              workerExecutions.values.allSatisfy({ $0.last?.state == "exited" && $0.last?.signal == nil && $0.last?.exit_code == 2 }),
+              let context, context.checkpointedMedia, !context.dry_run, context.shortest_path,
+              context.inputs.count == 1, inputPlan == nil, let summary, summary.valid,
+              let media = singleFastMedia, media.complete, media.exit_code == 2,
+              finished?.outcome == "failed", fastDeliveries.count == 1, let receipt = fastDeliveries.first,
+              receipt.originalVerificationDeferred == true,
+              FastImgDeliveryReceipt.samePath(receipt.sourceDirectory, context.inputs.first),
+              media.unprocessed == receipt.unprocessed,
+              [media.succeeded, media.skipped, media.failed, media.ignored] == receipt.counts else { return false }
+        return true
+    }
+
     var confirmedPhotosQuarantine: Int? {
         guard !legacy, issues.isEmpty, contradictoryFields.isEmpty, !hasVerificationFailure,
               !fastDeliveryInvalid, !outputCleanupInvalid,
@@ -2144,6 +2208,10 @@ private struct HistoryEntry {
             return finished?.outcome == "cancelled" ? "cleanup.recovery.stopped" : "cleanup.recovery.unconfirmed"
         }
         if hasVerificationFailure { return "result.unconfirmed" }
+        if finished?.outcome == "completed", context?.checkpointedMedia == true,
+           fastDeliveries.contains(where: { !$0.isRetainedOnly && !$0.confirmedPureOriginalDelivery && $0.primaryVerificationComplete != true }) {
+            return "result.unconfirmed"
+        }
         if finished?.outcome == "cancelled" { return "history.status.cancelled" }
         if independentVerificationUnavailable != nil { return "result.independent_verification.title" }
         if hasConfirmedEmptyDiscovery { return "result.no_eligible_sources" }
@@ -2151,6 +2219,11 @@ private struct HistoryEntry {
         if hasValidRetryFinalization { return "retry.finalized.title" }
         if hasValidRetryReuse { return "retry.reused.title" }
         if confirmedPhotosQuarantine != nil { return "result.final_photos_quarantine_title" }
+        if originalVerificationWasDeferred { return "verification.choice.original_deferred" }
+        if verificationWasDeferred {
+            return fastDeliveries.first?.sourceRetained == nil ? "verification.choice.deferred_unknown"
+                : (context?.shortest_path == true ? "verification.choice.deferred" : "verification.choice.deferred_local")
+        }
         if deliveryIsDeferred { return "result.delivery_deferred" }
         if hasPartialSuccess || hasMixedDeliveryFacts { return "history.status.partial" }
         if retainedOnlySourceCount != nil || localOriginalInspectionWithFileErrors { return "history.status.file_failures" }
@@ -2210,7 +2283,9 @@ private struct HistoryEntry {
         }
         if cleanupRecovery != nil || cleanupRecoveryInvalid { return .systemOrange }
         if hasVerificationFailure { return .systemRed }
-        if deliveryIsDeferred || confirmedPhotosQuarantine != nil || independentVerificationUnavailable != nil { return .systemOrange }
+        if finished?.outcome == "completed", context?.checkpointedMedia == true,
+           fastDeliveries.contains(where: { !$0.isRetainedOnly && !$0.confirmedPureOriginalDelivery && $0.primaryVerificationComplete != true }) { return .systemOrange }
+        if originalVerificationWasDeferred || verificationWasDeferred || deliveryIsDeferred || confirmedPhotosQuarantine != nil || independentVerificationUnavailable != nil { return .systemOrange }
         if hasPartialSuccess || hasMixedDeliveryFacts || retainedOnlySourceCount != nil || localOriginalInspectionWithFileErrors { return .systemOrange }
         if finished?.outcome == "failed" || hasFailures { return .systemRed }
         return needsAttention ? .systemOrange : .labelColor
@@ -8193,6 +8268,71 @@ func runProcessingHistorySelfTests() throws {
         && ProcessingHistoryPanel.render(deferredEntry).contains("/synthetic/output")
         && ProcessingHistoryPanel.render(deferredEntry).contains("synthetic Photos target unavailable"),
         "History lost deferred delivery evidence or claimed completed delivery")
+    var verificationReceipt = deferredReceipt
+    verificationReceipt["photos_delivery_deferred"] = false
+    verificationReceipt["verification_deferred"] = true
+    verificationReceipt["finalization_error"] = "final verification deferred by request; originals retained"
+    let blockedCleanup = try payload("MFB_HISTORY_OUTPUT_CLEANUP", ["schema_version": 1, "run_id": deferredRun,
+        "output_path": "/synthetic/output", "outcome": "verification_blocked", "error": NSNull()])
+    let verificationEntry = try parsed([deferredContext, payload("MFB_HISTORY_FAST_IMG_RESULT", verificationReceipt),
+        deliverySummary, blockedCleanup, deferredFinal]).entries[0]
+    try require(verificationEntry.verificationWasDeferred
+        && verificationEntry.statusKey == "verification.choice.deferred"
+        && verificationEntry.statusColor == .systemOrange
+        && ProcessingHistoryPanel.render(verificationEntry).contains(localized("verification.choice.deferred")),
+        "History did not retain deferred verification status")
+    var readinessVerificationReceipt = verificationReceipt
+    readinessVerificationReceipt["primary_verification_complete"] = false
+    let readinessEntry = try parsed([deferredContext, payload("MFB_HISTORY_FAST_IMG_RESULT", readinessVerificationReceipt),
+        deliverySummary, blockedCleanup, deferredFinal]).entries[0]
+    try require(readinessEntry.verificationWasDeferred && readinessEntry.statusKey == "verification.choice.deferred"
+        && readinessEntry.statusColor == .systemOrange,
+        "Readiness-only Photos receipt was rejected or reported as complete")
+    var readinessDeliveryReceipt = deferredReceipt
+    readinessDeliveryReceipt["primary_verification_complete"] = false
+    let readinessDeliveryEntry = try parsed([deferredContext, payload("MFB_HISTORY_FAST_IMG_RESULT", readinessDeliveryReceipt),
+        deliverySummary, deferredFinal]).entries[0]
+    try require(readinessDeliveryEntry.deliveryIsDeferred && readinessDeliveryEntry.statusColor == .systemOrange,
+        "Readiness-only Photos delivery failure was rejected or reported as complete")
+    var falseGreenReceipt = verificationReceipt
+    falseGreenReceipt.merge(["verification_deferred": false, "primary_verification_complete": false,
+        "primary_cleanup_complete": true, "succeeded": 3, "failed": 0, "unprocessed": 0,
+        "photos_verified": 3, "source_retained": 0, "failed_sources_retained": 0,
+        "failed_sources_verified": 0, "finalization_error": NSNull()] as [String: Any]) { _, new in new }
+    var falseGreenSummary = deferredSummary
+    falseGreenSummary["img"] = ["active": true, "succeeded": 3, "skipped": 0, "ignored": 0,
+        "failed": 0, "unprocessed": 0, "exit_code": 0]
+    let falseGreenEnd = try payload("MFB_HISTORY_FINISHED", ["schema_version": 1, "run_id": deferredRun,
+        "outcome": "completed", "error": NSNull()])
+    let falseGreenEntry = try parsed([deferredContext, payload("MFB_HISTORY_FAST_IMG_RESULT", falseGreenReceipt),
+        payload("MFB_HISTORY_SUMMARY", falseGreenSummary), falseGreenEnd]).entries[0]
+    try require(falseGreenEntry.statusKey == "result.unconfirmed" && falseGreenEntry.statusColor != .labelColor,
+        "Readiness-only history was presented as completed delivery")
+    var localVerificationReceipt = verificationReceipt
+    localVerificationReceipt["primary_verification_complete"] = false
+    let localContext = try payload("MFB_HISTORY_CONTEXT", ["schema_version": 1, "run_id": deferredRun,
+        "inputs": ["/synthetic/input"], "output": "/synthetic/output", "backup": NSNull(), "mode": "fast-img",
+        "dry_run": false, "in_place": false, "shortest_path": false])
+    let retainedCleanup = try payload("MFB_HISTORY_OUTPUT_CLEANUP", ["schema_version": 1, "run_id": deferredRun,
+        "output_path": "/synthetic/output", "outcome": "not_requested", "error": NSNull()])
+    let localEntry = try parsed([localContext, payload("MFB_HISTORY_FAST_IMG_RESULT", localVerificationReceipt),
+        deliverySummary, retainedCleanup, deferredFinal]).entries[0]
+    try require(localEntry.verificationWasDeferred && localEntry.statusKey == "verification.choice.deferred_local"
+        && localEntry.statusColor == .systemOrange, "History confused local deferred verification with Photos")
+    var originalDeferredReceipt = verificationReceipt
+    originalDeferredReceipt.merge(["verification_deferred": false, "original_verification_deferred": true,
+        "primary_verification_complete": false, "primary_cleanup_complete": true, "encoded": 0,
+        "photos_verified": 3, "failed": 0, "source_retained": 3, "failed_sources_retained": 0,
+        "failed_sources_verified": 0, "original_delivery": ["photos_verified": 3, "source_cleanup_confirmed": 0],
+        "finalization_error": "original-format verification deferred by request; original sources retained"] as [String: Any]) { _, new in new }
+    var originalSummary = deferredSummary
+    originalSummary["img"] = ["active": true, "succeeded": 0, "skipped": 0, "ignored": 0,
+        "failed": 0, "unprocessed": 3, "exit_code": 2]
+    let originalEntry = try parsed([deferredContext, payload("MFB_HISTORY_FAST_IMG_RESULT", originalDeferredReceipt),
+        payload("MFB_HISTORY_SUMMARY", originalSummary), deferredFinal]).entries[0]
+    try require(originalEntry.originalVerificationWasDeferred
+        && originalEntry.statusKey == "verification.choice.original_deferred" && originalEntry.statusColor == .systemOrange,
+        "History did not distinguish original-only deferred verification")
     var retainedOnly = deferredReceipt
     retainedOnly["skipped"] = 4
     retainedOnly["ignored"] = 9
@@ -8295,7 +8435,7 @@ func runProcessingHistorySelfTests() throws {
         "Historical quarantine hid its reason or became a retrospectively corroborated result")
     for (key, value) in [("run_id", "another-run" as Any), ("source_directory", "/synthetic/other" as Any),
                          ("output_directory", "/synthetic/other" as Any), ("failed_sources_verified", 0 as Any),
-                         ("primary_verification_complete", false as Any), ("unprocessed", 2 as Any)] {
+                         ("primary_verification_complete", NSNull() as Any), ("unprocessed", 2 as Any)] {
         var changed = deferredReceipt
         changed[key] = value
         let entry = try parsed([deferredContext, try payload("MFB_HISTORY_FAST_IMG_RESULT", changed),

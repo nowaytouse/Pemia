@@ -1533,9 +1533,8 @@ pub(crate) fn resolve_tool_path_with_health(
     name: &str,
     mut healthy: impl FnMut(&Path) -> bool,
 ) -> Option<PathBuf> {
-    // GUI-launched macOS apps often miss shell PATH. An explicit developer
-    // override and an explicitly selected PATH entry take priority over fixed
-    // install locations, so nightly or locally built tools can be used safely.
+    // Explicit selections win. Photos can use its project-managed Python
+    // installation even when the app inherits an older tool on PATH.
     let configured_override = crate::runtime_config::active()
         .and_then(|config| config.tools.paths.get(name))
         .map(|path| path.as_os_str().to_os_string());
@@ -1548,6 +1547,15 @@ pub(crate) fn resolve_tool_path_with_health(
     if let Some(path) = explicit_override.as_ref() {
         fallbacks.push(path.to_string_lossy().into_owned());
     } else {
+        if name == "osxphotos"
+            && let Ok(root) = crate::process_lock::inspect_mfb_root_path()
+        {
+            fallbacks.push(
+                root.join("tools/bin/osxphotos")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
         match which::which(name) {
             Ok(path) => fallbacks.push(path.to_string_lossy().into_owned()),
             Err(error) => crate::media_conversion_gate::delivery_runtime_batch_audit(
@@ -1592,7 +1600,7 @@ pub(crate) fn resolve_tool_path_with_health(
 
     for fallback in &fallbacks {
         let path = std::path::Path::new(fallback);
-        if path.is_file() {
+        if path.is_file() && (name != "osxphotos" || which::which(path).is_ok()) {
             let is_healthy = !is_multimedia_tool || healthy(path);
 
             if is_healthy {
@@ -2310,6 +2318,33 @@ mod tests {
     fn tool_override_env_name_is_stable_and_shell_safe() {
         assert_eq!(tool_override_env_name("avifenc"), "MFB_TOOL_AVIFENC");
         assert_eq!(tool_override_env_name("avif-enc"), "MFB_TOOL_AVIF_ENC");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn managed_osxphotos_precedes_path_but_respects_explicit_selection() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        if isolated_test_process() {
+            return Ok(());
+        }
+        let root = TempDir::new()?;
+        let _root = EnvGuard::set("MFB_HOME_ROOT", &root.path().to_string_lossy());
+        let managed = root.path().join("tools/bin/osxphotos");
+        let other = root.path().join("other/osxphotos");
+        for path in [&managed, &other] {
+            ensure_parent_dir_exists(path)?;
+            fs::write(path, b"#!/bin/sh\nexit 0\n")?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        }
+        let _path = EnvGuard::set("PATH", &other.parent().unwrap().to_string_lossy());
+        assert_eq!(resolve_tool_path("osxphotos").as_ref(), Some(&managed));
+        {
+            let _override = EnvGuard::set("MFB_TOOL_OSXPHOTOS", &other.to_string_lossy());
+            assert_eq!(resolve_tool_path("osxphotos").as_ref(), Some(&other));
+        }
+        fs::set_permissions(&managed, fs::Permissions::from_mode(0o600))?;
+        assert_eq!(resolve_tool_path("osxphotos").as_ref(), Some(&other));
+        Ok(())
     }
 
     #[cfg(unix)]

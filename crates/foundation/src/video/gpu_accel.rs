@@ -656,7 +656,20 @@ impl Default for GpuAccel {
     }
 }
 
+pub(crate) fn hardware_search_allowed(setting: Option<&std::ffi::OsStr>) -> bool {
+    setting.is_none_or(|value| value == "auto")
+}
+
 impl GpuAccel {
+    /// Only the initial search consults this preference. CPU mode avoids the hardware probe.
+    #[must_use]
+    pub(crate) fn for_coarse_search() -> Self {
+        if hardware_search_allowed(std::env::var_os("PEMIA_GPU_SEARCH").as_deref()) {
+            Self::detect_with_retry()
+        } else {
+            Self::default()
+        }
+    }
     /// Detects available GPU acceleration and returns a cached snapshot.
     ///
     /// Successful probes stay cached for the same executable and environment.
@@ -2623,7 +2636,7 @@ fn prepare_gpu_search(
 ) -> anyhow::Result<(GpuSearchPreparation, Vec<String>)> {
     use anyhow::bail;
 
-    let gpu = GpuAccel::detect_with_retry();
+    let gpu = GpuAccel::for_coarse_search();
     if !gpu.is_available() {
         let messages = gpu_unavailable_messages();
         let result = base_gpu_coarse_result(GpuType::None, encoder, 0, Vec::new(), input_size);
@@ -4540,6 +4553,14 @@ pub fn get_cpu_search_range_from_gpu(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hardware_search_is_automatic_unless_cpu_or_an_unknown_option_is_selected() {
+        assert!(hardware_search_allowed(None));
+        assert!(hardware_search_allowed(Some("auto".as_ref())));
+        assert!(!hardware_search_allowed(Some("cpu".as_ref())));
+        assert!(!hardware_search_allowed(Some("unknown".as_ref())));
+    }
 
     #[test]
     fn test_estimate_cpu_search_center() {

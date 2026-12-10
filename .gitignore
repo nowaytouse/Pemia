@@ -177,6 +177,7 @@ crates/dev/config/training_rules.local.json
 mutants.out/
 
 # Virtual Environments
+/.venv
 .venv_training/
 
 # Clippy logs

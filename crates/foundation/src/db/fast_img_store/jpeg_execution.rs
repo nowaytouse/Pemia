@@ -496,7 +496,7 @@ fn write_marker_with_execution(
         ensure!(payload.len() <= MAX_RECEIPT_BYTES, "Fast IMG execution payload exceeds limit");
         let key = receipt_key(kind, &receipt)?;
         let table = kind.table();
-        tx.execute(
+        let inserted = tx.execute(
             &format!("INSERT INTO {table}(task_key,source_rel,receipt_key,payload,payload_blake3)
              VALUES(?1,?2,?3,?4,?5) ON CONFLICT(task_key,source_rel,receipt_key) DO NOTHING"),
             params![receipt.task_key, receipt.source_rel, key.as_bytes().as_slice(), payload, blake3::hash(&payload).as_bytes().as_slice()],
@@ -510,7 +510,29 @@ fn write_marker_with_execution(
             actual == receipt,
             "Fast IMG execution receipt changed; transaction must roll back"
         );
-        tx.commit().context("Cannot commit Fast IMG execution and output together")
+        tx.commit().context("Cannot commit Fast IMG execution and output together")?;
+        if inserted == 0 {
+            return Ok(());
+        }
+        // Log the committed winner, separately from launches of exploratory candidates.
+        // The receipt key allows a local lookup without putting a media path in this event.
+        match kind {
+            Encoder::Jpeg => {
+                let switches = &receipt.encoder.argv[2..];
+                tracing::info!(target: "encoder_decision", receipt = %key.to_hex(),
+                    effort = numeric_flag(switches, JXL_ARG_EFFORT),
+                    "Committed reversible JPEG-to-JXL winner");
+            }
+            Encoder::Avif => {
+                let switches = &receipt.encoder.argv[..receipt.encoder.argv.len() - 2];
+                tracing::info!(target: "encoder_decision", receipt = %key.to_hex(),
+                    quality = numeric_flag(switches, AVIFENC_ARG_QUALITY),
+                    speed = numeric_flag(switches, AVIFENC_ARG_SPEED),
+                    lossless = switches.iter().any(|arg| arg == AVIFENC_ARG_LOSSLESS),
+                    "Committed AVIF winner");
+            }
+        }
+        Ok(())
     })().map_err(as_io)
 }
 

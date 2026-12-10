@@ -7,7 +7,9 @@ The hosted desktop build targets Apple Silicon on macOS 15 or later and uses Hom
 - The native macOS app adopts the Pemia name and separate artwork for image and video operations.
 - IMG and VID are the primary still and moving-media operations. Advanced modes remain available. Apple Archive and Distribution are desktop delivery profiles. FluxDown has a dedicated real-time worker.
 - File and GUI diagnostics have independent thresholds. Structured logs preserve complete events across rotation. Fresh installations use the Pemia state directory.
-- Existing animated GIF and HEVC MOV originals share one VID operation. Animation conversion compares the full timeline, frame delays and pixels. A retained original and a published smaller file have separate outcomes.
+- Regular VID admits verified animated GIF and HEVC MOV originals. Other supported moving formats belong to Advanced VID.
+- Photos import readiness and strict final verification have distinct receipts. Deferring final verification retains the working copy and source for strict resume. Processing history records effective settings and recognized encoder parameters.
+- Database Settings can create a private snapshot and repair a changed Core file identity after verifying the snapshot. The managed Photos helper and training environment use the selected Python 3.15 runtime.
 - Image delivery checks distinguish container-specific metadata from portable metadata and retain the source when a required verification fails.
 
 ## [0.12.0] — Desktop delivery and recovery

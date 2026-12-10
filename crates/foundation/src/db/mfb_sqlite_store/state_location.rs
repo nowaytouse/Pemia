@@ -42,6 +42,18 @@ impl std::fmt::Display for MissingCoreDatabase {
 
 impl std::error::Error for MissingCoreDatabase {}
 
+/// The root receipt identifies a different file; a content-bound repair is required.
+#[derive(Debug)]
+pub struct CoreFileIdentityMismatch;
+
+impl std::fmt::Display for CoreFileIdentityMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Invalid Core initialization authority or replaced database; state retained. Check the database in Settings to create a verified repair snapshot.")
+    }
+}
+
+impl std::error::Error for CoreFileIdentityMismatch {}
+
 #[derive(Debug, Serialize)]
 pub struct FormalStateMigrationReceipt {
     pub schema_version: u8,
@@ -369,7 +381,7 @@ impl InitialAuthority {
         if let Some(record) = &saved {
             ensure!(
                 initial_binding(database)? == record.binding,
-                "Invalid Core initialization authority or replaced database; state retained"
+                CoreFileIdentityMismatch
             );
         }
         let require_existing = database_present || saved.is_some();

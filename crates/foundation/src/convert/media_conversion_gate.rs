@@ -2734,34 +2734,44 @@ pub fn delivery_db_u64_to_usize_or_zero_with_notice(frames: u64, field: &'static
     }
 }
 
-/// Quality-model Python interpreter from env, or audited `python3` default.
+pub const PROJECT_PYTHON_VERSION: &str = include_str!("../../../../.python-version").trim_ascii();
+
+/// Reuse a matching environment or create a separate one beside an older ABI.
+#[must_use]
+pub fn project_python_environment(root: &std::path::Path) -> PathBuf {
+    let existing = root.join(".venv");
+    if existing
+        .join("bin")
+        .join(format!("python{PROJECT_PYTHON_VERSION}"))
+        .is_file()
+    {
+        existing
+    } else {
+        root.join(".venvs").join(PROJECT_PYTHON_VERSION)
+    }
+}
+
+/// Select the configured model interpreter, then the managed interpreter for this Python ABI.
 #[must_use]
 pub fn delivery_quality_model_python_command_or_default() -> String {
-    match std::env::var(crate::constants::ENV_MFB_QUALITY_MODEL_PYTHON) {
-        Ok(value) => {
-            let cmd = value.trim().to_string();
-            if !cmd.is_empty() {
-                return cmd;
-            }
-            delivery_runtime_batch_audit(
-                "delivery_quality_model",
-                "MFB_QUALITY_MODEL_PYTHON empty; using default python3 interpreter",
-            );
-        }
-        Err(std::env::VarError::NotPresent) => {
-            delivery_runtime_batch_audit(
-                "delivery_quality_model",
-                "MFB_QUALITY_MODEL_PYTHON unset; using default python3 interpreter",
-            );
-        }
-        Err(e) => {
-            delivery_runtime_batch_audit(
-                "delivery_quality_model",
-                format!("failed to read MFB_QUALITY_MODEL_PYTHON: {e}; using default python3"),
-            );
-        }
+    if let Ok(value) = std::env::var(crate::constants::ENV_MFB_QUALITY_MODEL_PYTHON)
+        && !value.trim().is_empty()
+    {
+        return value.trim().to_owned();
     }
-    "python3".to_string()
+    #[cfg(unix)]
+    {
+        let command = format!("python{PROJECT_PYTHON_VERSION}");
+        if let Ok(root) = crate::process_lock::inspect_mfb_root_path() {
+            let managed = project_python_environment(&root).join("bin").join(&command);
+            if managed.is_file() {
+                return managed.to_string_lossy().into_owned();
+            }
+        }
+        command
+    }
+    #[cfg(not(unix))]
+    String::from("python3")
 }
 
 /// Resolved `ImageMagick` CLI path, or the shared strict-gated unresolved path.

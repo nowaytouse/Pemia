@@ -1291,12 +1291,19 @@ fn perform_updates(project_root: &Path, style: &Style, force: bool) -> Result<()
 
     let req_path = project_root.join("crates/dev/scripts/requirements.txt");
     if req_path.is_file() {
-        let venv_py = home_root.join(".venv/bin/python");
-        let python = if venv_py.is_file() {
-            venv_py.to_string_lossy().to_string()
-        } else {
-            "python3".to_string()
-        };
+        let venv = foundation::media_conversion_gate::project_python_environment(&home_root);
+        let runtime = format!(
+            "python{}",
+            foundation::media_conversion_gate::PROJECT_PYTHON_VERSION
+        );
+        let python = venv.join("bin").join(&runtime);
+        if !python.is_file() {
+            let status = Command::new(&runtime)
+                .args(["-m", "venv"])
+                .arg(&venv)
+                .status()?;
+            anyhow::ensure!(status.success(), "could not provision {runtime}");
+        }
         run_update_step(
             "pip requirements",
             Command::new(&python)

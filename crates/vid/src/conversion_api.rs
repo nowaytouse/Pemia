@@ -1115,6 +1115,49 @@ pub fn auto_convert_with_cache(
             ignored: false,
         });
     }
+    // Original GIF and HEVC MOV use the same preservation policy in wide VID.
+    // Never let a cache or an encoding setting turn them into a different asset.
+    let original = if detected_input_format == foundation::image_detection::DetectedFormat::GIF {
+        true // The motion check above already rejected still GIFs.
+    } else {
+        foundation::ffprobe::validate_hevc_quicktime_mov(input).map_err(|err| {
+            VidQualityError::ConversionError(format!("MOV original verification failed: {err}"))
+        })?
+    };
+    if original {
+        let reason = "Verified animated GIF or HEVC MOV original retained without transcoding";
+        let copied = foundation::copy_original_on_skip(
+            input,
+            config.output_dir.as_deref(),
+            config.base_dir.as_deref(),
+        )
+        .map_err(|err| VidQualityError::GeneralError(err.to_string()))?;
+        let file_size = std::fs::metadata(input)
+            .map_err(|err| VidQualityError::ConversionError(err.to_string()))?
+            .len();
+        foundation::progress_mode::video_skipped(input, reason);
+        return Ok(ConversionOutput {
+            input_path: input.display().to_string(),
+            output_path: copied.as_deref().unwrap_or(input).display().to_string(),
+            strategy: ConversionStrategy {
+                target: TargetVideoFormat::Skip,
+                reason: reason.to_string(),
+                command: String::new(),
+                preserve_audio: false,
+                crf: 0.0,
+                lossless: false,
+            },
+            input_size: file_size,
+            output_size: 0,
+            size_ratio: 0.0,
+            success: true,
+            message: reason.into(),
+            final_crf: 0.0,
+            exploration_attempts: 0,
+            blake3: None,
+            ignored: false,
+        });
+    }
     let mut detection = crate::detection_api::detect_video_with_cache(input, cache)?;
 
     // Return on verified stills before any cached video probe can promote them.
@@ -3921,6 +3964,111 @@ mod tests {
         assert!(result.ignored);
         assert_eq!(result.output_path, "");
         assert_eq!(std::fs::read(&path)?, data);
+        Ok(())
+    }
+
+    #[test]
+    fn wide_vid_preserves_animated_gif_original() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("animated.mp4");
+        let header = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff";
+        let frame = b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00";
+        let other = b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00";
+        let data = [header.as_slice(), frame, other, b";"].concat();
+        std::fs::write(&path, &data)?;
+        let result = auto_convert_with_cache(&path, &ConversionConfig::default(), None)?;
+        assert!(result.success && !result.ignored);
+        assert_eq!(result.strategy.target, TargetVideoFormat::Skip);
+        assert_eq!(std::fs::read(&path)?, data);
+        Ok(())
+    }
+
+    #[test]
+    fn wide_vid_original_copy_preserves_plain_and_compound_xmp_after_extension_fix()
+    -> anyhow::Result<()> {
+        for compound in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let source_dir = directory.path().join("input");
+            let output_dir = directory.path().join("output");
+            std::fs::create_dir(&source_dir)?;
+            std::fs::create_dir(&output_dir)?;
+            let source = source_dir.join("animated.mp4");
+            let header = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff";
+            let first = b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00";
+            let second = b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00";
+            let bytes = [header.as_slice(), first, second, b";"].concat();
+            std::fs::write(&source, &bytes)?;
+            let xmp = source_dir.join(if compound {
+                "animated.mp4.xmp"
+            } else {
+                "animated.xmp"
+            });
+            let metadata = b"<xmp>synthetic</xmp>";
+            std::fs::write(&xmp, metadata)?;
+            let aae = source_dir.join("animated.AAE");
+            std::fs::write(&aae, b"synthetic adjustment")?;
+            let config = ConversionConfig {
+                output_dir: Some(output_dir.clone()),
+                base_dir: Some(source_dir.clone()),
+                ..Default::default()
+            };
+            let result = auto_convert_with_cache(&source, &config, None)?;
+            let output = std::path::PathBuf::from(result.output_path);
+            assert_eq!(output, output_dir.join("animated.gif"));
+            assert_eq!(std::fs::read(&output)?, bytes);
+            let expected = output_dir.join(if compound {
+                "animated.gif.xmp"
+            } else {
+                "animated.xmp"
+            });
+            assert_eq!(
+                foundation::metadata::find_xmp_sidecar(&output)?,
+                Some(expected.clone())
+            );
+            assert_eq!(std::fs::read(expected)?, metadata);
+            assert_eq!(
+                foundation::metadata::find_aae_sidecar(&output)?,
+                Some(output_dir.join("animated.AAE"))
+            );
+            assert_eq!(
+                std::fs::read(output_dir.join("animated.AAE"))?,
+                b"synthetic adjustment"
+            );
+            assert_eq!(std::fs::read(&source)?, bytes);
+            assert_eq!(std::fs::read(xmp)?, metadata);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wide_vid_original_copy_refuses_ambiguous_companion_and_keeps_adjacent_input()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("animated.mp4");
+        let header = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff";
+        let first = b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00";
+        let second = b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00";
+        let bytes = [header.as_slice(), first, second, b";"].concat();
+        std::fs::write(&source, &bytes)?;
+        std::fs::write(directory.path().join("animated.xmp"), b"synthetic")?;
+        std::fs::write(directory.path().join("animated.jpg"), b"other source")?;
+        let output_dir = directory.path().join("output");
+        std::fs::create_dir(&output_dir)?;
+        let config = ConversionConfig {
+            output_dir: Some(output_dir.clone()),
+            base_dir: Some(directory.path().to_path_buf()),
+            ..Default::default()
+        };
+        assert!(auto_convert_with_cache(&source, &config, None).is_err());
+        assert_eq!(std::fs::read(&source)?, bytes);
+        assert_eq!(std::fs::read_dir(&output_dir)?.count(), 0);
+        let adjacent = ConversionConfig {
+            output_dir: Some(directory.path().to_path_buf()),
+            ..Default::default()
+        };
+        let result = auto_convert_with_cache(&source, &adjacent, None)?;
+        assert_eq!(std::path::Path::new(&result.output_path), source);
+        assert_eq!(std::fs::read(&source)?, bytes);
         Ok(())
     }
 

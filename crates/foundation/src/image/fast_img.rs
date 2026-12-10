@@ -8590,6 +8590,7 @@ fn library_handle_from_media_output_probes_with_pixel_verifier(
     let mut imported_assets = Vec::new();
     let mut locations = PhotosQuarantineLocations::default();
     for target in import_targets {
+        crate::batch_control::checkpoint().map_err(ImgQualityError::IoError)?;
         let Some(candidate) = candidate_index.get(target.rel_path.as_str()) else {
             return Err(ImgQualityError::AnalysisError(format!(
                 "Photos verifier asset has no import candidate: {}",
@@ -9686,40 +9687,12 @@ fn format_pending_upload_states(
     }
 }
 
-fn osxphotos_candidate_paths(home: Option<&Path>) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(home) = home {
-        candidates.push(home.join(".local/bin/osxphotos"));
-        candidates.push(home.join(".cargo/bin/osxphotos"));
-    }
-    candidates.push(PathBuf::from("/opt/homebrew/bin/osxphotos"));
-    candidates.push(PathBuf::from("/usr/local/bin/osxphotos"));
-    candidates
-}
-
 fn resolve_osxphotos_command() -> Result<PathBuf> {
-    if crate::common_utils::explicit_tool_override("osxphotos").is_some() {
-        return crate::common_utils::resolve_tool_path("osxphotos").ok_or_else(|| {
-            ImgQualityError::AnalysisError(
-                "The selected osxphotos executable is unavailable".into(),
-            )
-        });
-    }
-    let home = std::env::var_os(crate::constants::ENV_HOME).map(PathBuf::from);
-    for candidate in osxphotos_candidate_paths(home.as_deref()) {
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-    if let Some(path) = crate::common_utils::resolve_tool_path("osxphotos") {
-        return Ok(path);
-    }
-    Err(ImgQualityError::AnalysisError(
-        "osxphotos not found; tried ~/.local/bin, ~/.cargo/bin, /opt/homebrew/bin, \
-         /usr/local/bin, and PATH. Install osxphotos or ensure its directory is visible to the \
-         app launch environment."
-            .to_string(),
-    ))
+    crate::common_utils::resolve_tool_path("osxphotos").ok_or_else(|| {
+        ImgQualityError::AnalysisError(
+            "Selected Photos helper is unavailable; check the osxphotos tool setting".into(),
+        )
+    })
 }
 
 fn resolve_osascript_command() -> PathBuf {
@@ -10786,15 +10759,6 @@ mod tests {
                 "true JPEG rejected because filename looked like {rel}"
             );
         }
-    }
-
-    #[test]
-    fn osxphotos_candidates_include_user_local_bin_for_gui_launches() {
-        let candidates = osxphotos_candidate_paths(Some(Path::new("/Users/example")));
-
-        assert!(candidates.contains(&PathBuf::from("/Users/example/.local/bin/osxphotos")));
-        assert!(candidates.contains(&PathBuf::from("/opt/homebrew/bin/osxphotos")));
-        assert!(candidates.contains(&PathBuf::from("/usr/local/bin/osxphotos")));
     }
 
     #[test]

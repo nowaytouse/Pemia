@@ -677,8 +677,19 @@ fn main() -> anyhow::Result<()> {
                     )?,
                 },
                 |file| {
-                    auto_convert_with_cache(file, &config, cache.as_ref())
-                        .map_err(|e: VidQualityError| anyhow::anyhow!(e))
+                    let result = auto_convert_with_cache(file, &config, cache.as_ref());
+                    if std::env::var_os("MFB_SESSION_ID").is_some() {
+                        let (route, target, crf) = match &result {
+                            Ok(output) if output.ignored => ("ignored", None, None),
+                            Ok(output) if !output.success => ("failed", None, None),
+                            Ok(output) if output.strategy.reason == "Verified animated GIF or HEVC MOV original retained without transcoding" => ("original", None, None),
+                            Ok(output) if output.strategy.target == vid::TargetVideoFormat::Skip || output.output_size == 0 => ("skipped", None, None),
+                            Ok(output) => ("encoded", Some(output.strategy.target), Some(output.final_crf)),
+                            Err(_) => ("failed", None, None),
+                        };
+                        println!("PEMIA_FILE_ROUTE={}", serde_json::json!({"route": route, "target": target, "final_crf": crf}));
+                    }
+                    result.map_err(|e: VidQualityError| anyhow::anyhow!(e))
                 },
             )?;
             foundation::progress_mode::xmp_merge_finalize();

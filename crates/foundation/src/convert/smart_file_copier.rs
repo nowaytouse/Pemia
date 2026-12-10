@@ -137,20 +137,36 @@ pub fn smart_copy_with_structure(
     base_dir: Option<&Path>,
     verbose: bool,
 ) -> Result<PathBuf> {
+    smart_copy_with_policy(source, output_dir, base_dir, verbose, false, None)
+}
+
+fn smart_copy_with_policy(
+    source: &Path,
+    output_dir: &Path,
+    base_dir: Option<&Path>,
+    verbose: bool,
+    force_immutable: bool,
+    requested_override: Option<&Path>,
+) -> Result<PathBuf> {
     use crate::metadata::MetadataLayerOutcome::PartialAudit;
 
     let source_format = crate::image::format_detect::detect_true_format(source)?;
-    let immutable = source_format == crate::image::format_detect::FormatKind::Unknown
+    let immutable = force_immutable
+        || source_format == crate::image::format_detect::FormatKind::Unknown
         || crate::image_formats::original_archive_reason(source)?.is_some()
         || crate::xmp_merger::protected_container_reason(source, source_format)?.is_some();
     let original_hash = crate::common_utils::calculate_blake3_hash(source)?;
     let file_name = source.file_name().context("Source file has no filename")?;
-    let requested_dest = crate::media_conversion_gate::resolve_output_dir_for_delivery(
-        source,
-        base_dir,
-        Some(output_dir),
-    )?
-    .join(file_name);
+    let requested_dest = if let Some(path) = requested_override {
+        path.to_owned()
+    } else {
+        crate::media_conversion_gate::resolve_output_dir_for_delivery(
+            source,
+            base_dir,
+            Some(output_dir),
+        )?
+        .join(file_name)
+    };
 
     if paths_alias(source, &requested_dest)? {
         return Err(anyhow::anyhow!(
@@ -159,7 +175,18 @@ pub fn smart_copy_with_structure(
         ));
     }
 
-    let dest = corrected_copy_destination(source, &requested_dest)?;
+    let dest = if force_immutable && source_format == crate::image::format_detect::FormatKind::Mov {
+        if requested_dest
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("mov"))
+        {
+            requested_dest.clone()
+        } else {
+            requested_dest.with_extension("mov")
+        }
+    } else {
+        corrected_copy_destination(source, &requested_dest)?
+    };
     if dest != requested_dest && paths_alias(source, &dest)? {
         return Err(anyhow::anyhow!(
             "Refusing to copy source onto itself: {}",
@@ -261,7 +288,41 @@ pub fn smart_copy_with_structure(
             && let Some(sidecar) = crate::metadata::find_xmp_sidecar(source)?
             && !paths_alias(source, &sidecar)?
         {
-            smart_copy_with_structure(&sidecar, output_dir, base_dir, verbose)?;
+            if force_immutable {
+                let source_name = source
+                    .file_name()
+                    .and_then(|v| v.to_str())
+                    .context("original name is not UTF-8")?;
+                let sidecar_stem = sidecar
+                    .file_stem()
+                    .and_then(|v| v.to_str())
+                    .context("XMP name is not UTF-8")?;
+                let extension = sidecar.extension().context("XMP has no extension")?;
+                let target = if sidecar_stem.eq_ignore_ascii_case(source_name) {
+                    let mut name = dest.as_os_str().to_os_string();
+                    name.push(".");
+                    name.push(extension);
+                    PathBuf::from(name)
+                } else {
+                    ensure_unique_companion_owner(source)?;
+                    ensure_unique_companion_owner(&dest)?;
+                    dest.with_extension(extension)
+                };
+                smart_copy_with_policy(
+                    &sidecar,
+                    output_dir,
+                    base_dir,
+                    verbose,
+                    true,
+                    Some(&target),
+                )?;
+                anyhow::ensure!(
+                    crate::metadata::find_xmp_sidecar(&dest)?.as_deref() == Some(target.as_path()),
+                    "copied XMP cannot be uniquely associated with the output"
+                );
+            } else {
+                smart_copy_with_structure(&sidecar, output_dir, base_dir, verbose)?;
+            }
         }
         crate::io_utils::sync_committed_file_and_parent(staged.path())?;
     }
@@ -411,6 +472,109 @@ pub fn paths_alias(source: &Path, destination: &Path) -> Result<bool> {
         })?;
         Ok(source_canonical == destination_canonical)
     }
+}
+
+fn ensure_unique_companion_owner(source: &Path) -> Result<()> {
+    let stem = source
+        .file_stem()
+        .and_then(|v| v.to_str())
+        .context("source stem is not UTF-8")?;
+    let parent = source.parent().context("source has no parent")?;
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path == source || entry.file_type()?.is_dir() {
+            continue;
+        }
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("xmp") || ext.eq_ignore_ascii_case("aae"))
+        {
+            continue;
+        }
+        if path
+            .file_stem()
+            .and_then(|v| v.to_str())
+            .is_some_and(|other| other.eq_ignore_ascii_case(stem))
+        {
+            anyhow::bail!(
+                "ambiguous sidecar ownership: another source has the same stem; originals retained"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Copy an original unchanged, preserving uniquely associated sidecars.
+/// Returns None when the source already is the requested delivery location.
+///
+/// # Errors
+/// Refuses ambiguous companions, incompatible output collisions, and incomplete copies.
+pub fn copy_original_on_skip(
+    source: &Path,
+    output_dir: Option<&Path>,
+    base_dir: Option<&Path>,
+) -> Result<Option<PathBuf>> {
+    let Some(output_dir) = output_dir else {
+        return Ok(None);
+    };
+    if source.parent() == Some(output_dir) && base_dir.is_none_or(|b| b == output_dir) {
+        anyhow::ensure!(
+            fs::symlink_metadata(source)?.is_file(),
+            "retained input must be a regular file"
+        );
+        return Ok(None);
+    }
+    let sidecars = crate::metadata::find_xmp_and_aae(source)?;
+    let xmp_hash = sidecars
+        .xmp
+        .as_ref()
+        .map(|path| crate::common_utils::calculate_blake3_hash(path))
+        .transpose()?;
+    let aae_hash = sidecars
+        .aae
+        .as_ref()
+        .map(|path| crate::common_utils::calculate_blake3_hash(path))
+        .transpose()?;
+    if sidecars.aae.is_some() {
+        ensure_unique_companion_owner(source)?;
+    }
+    if let Some(xmp) = &sidecars.xmp {
+        let compound = xmp
+            .file_stem()
+            .and_then(|v| v.to_str())
+            .zip(source.file_name().and_then(|v| v.to_str()))
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+        if !compound {
+            ensure_unique_companion_owner(source)?;
+        }
+    }
+    let dest = smart_copy_with_policy(source, output_dir, base_dir, false, true, None)?;
+    let current = crate::metadata::find_xmp_and_aae(source)?;
+    anyhow::ensure!(
+        current == sidecars,
+        "sidecar selection changed during original delivery; source retained"
+    );
+    if let (Some(xmp), Some(expected)) = (&sidecars.xmp, &xmp_hash) {
+        anyhow::ensure!(
+            &crate::common_utils::calculate_blake3_hash(xmp)? == expected,
+            "XMP changed during original delivery; source retained"
+        );
+    }
+    if let (Some(aae), Some(expected)) = (&sidecars.aae, &aae_hash) {
+        ensure_unique_companion_owner(&dest)?;
+        let target = crate::metadata::aae_sidecar_destination(aae, &dest)?;
+        anyhow::ensure!(
+            crate::metadata::find_aae_sidecar(&dest)?.is_none_or(|existing| existing == target),
+            "AAE output has an ambiguous companion; source retained"
+        );
+        crate::metadata::handle_aae_sidecar_with_proof(source, &dest, Some((aae, expected)))?;
+        anyhow::ensure!(
+            crate::metadata::find_aae_sidecar(&dest)?.as_deref() == Some(target.as_path()),
+            "copied AAE cannot be uniquely associated with the output"
+        );
+    }
+    Ok(Some(dest))
 }
 
 /// Copy the source file if conversion was skipped or failed.

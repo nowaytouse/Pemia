@@ -199,10 +199,39 @@ impl GateResult {
         &self,
         ctx: &PipelineCtx,
     ) -> anyhow::Result<BTreeMap<String, String>> {
+        self.isolated_source_failures_for(
+            ctx,
+            &["count", "size", "blake3", "metadata", "orient", "decode"],
+            &["count", "size", "blake3"],
+        )
+    }
+
+    /// Isolate a file-local metadata failure in the local-delivery gate.
+    pub fn isolated_local_metadata_failures(
+        &self,
+        ctx: &PipelineCtx,
+    ) -> anyhow::Result<BTreeMap<String, String>> {
+        self.isolated_source_failures_for(ctx, &["count", "size", "metadata"], &["count", "size"])
+    }
+
+    /// Isolate only explicitly file-local readiness failures with a complete mapping.
+    pub fn isolated_readiness_failures(
+        &self,
+        ctx: &PipelineCtx,
+    ) -> anyhow::Result<BTreeMap<String, String>> {
+        self.isolated_source_failures_for(ctx, &["count", "ready"], &["count"])
+    }
+
+    fn isolated_source_failures_for(
+        &self,
+        ctx: &PipelineCtx,
+        required: &[&str],
+        structural: &[&str],
+    ) -> anyhow::Result<BTreeMap<String, String>> {
         anyhow::ensure!(!self.passed, "a passing gate has no failures to isolate");
         anyhow::ensure!(
-            self.checks.len() == LOCAL_REQUIRED_CHECKS.len()
-                && LOCAL_REQUIRED_CHECKS.iter().all(|(name, _)| {
+            self.checks.len() == required.len()
+                && required.iter().all(|name| {
                     self.checks
                         .iter()
                         .filter(|check| check.name == *name)
@@ -215,11 +244,11 @@ impl GateResult {
             ctx.blake3_log.len() == ctx.expected_count && ctx.expected_count > 0,
             "source/output proof inventory is incomplete"
         );
-        for name in ["count", "size", "blake3"] {
+        for name in structural {
             anyhow::ensure!(
                 self.checks
                     .iter()
-                    .any(|check| check.name == name && check.passed),
+                    .any(|check| check.name == *name && check.passed),
                 "structural check {name} did not pass"
             );
         }
@@ -299,6 +328,8 @@ pub trait VerificationGate {
 }
 
 pub struct Gate1Local;
+/// Cheap manifest-bound admission for a subsequent Photos import.
+pub struct Gate1ImportReady;
 pub struct Gate2Import;
 pub struct Gate3Deep;
 /// Final custody checks, evaluated only after the caller refreshes local and Photos evidence.
@@ -327,6 +358,89 @@ const LOCAL_REQUIRED_CHECKS: [(&str, LocalCheckProbe); 6] = [
     }),
 ];
 
+impl VerificationGate for Gate1ImportReady {
+    fn name(&self) -> &'static str {
+        "Gate 1 — Photos import readiness"
+    }
+
+    fn run(&self, ctx: &PipelineCtx) -> GateResult {
+        let count = detail(
+            "count",
+            ctx.blake3_log.len() == ctx.expected_count,
+            format!("{} planned outputs", ctx.expected_count),
+            format!("{} manifest entries", ctx.blake3_log.len()),
+            Vec::new(),
+        );
+        if !count.passed {
+            return gate_result(vec![count]);
+        }
+        let mut outputs = BTreeSet::new();
+        let mut failures = Vec::new();
+        let mut reasons = BTreeMap::new();
+        let mut file_local = true;
+        let mut shared_error = None;
+        for (source, entry) in &ctx.blake3_log {
+            if let Err(error) = crate::batch_control::checkpoint() {
+                shared_error = Some(error.to_string());
+                break;
+            }
+            let checked = (|| -> anyhow::Result<PathBuf> {
+                validate_marker_relative_path("source path", source).map_err(anyhow::Error::msg)?;
+                let output = entry
+                    .out_rel
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("missing output mapping"))?;
+                validate_marker_relative_path("output path", output).map_err(anyhow::Error::msg)?;
+                let valid_hash = |hash: &str| {
+                    hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                };
+                anyhow::ensure!(
+                    valid_hash(&entry.src) && valid_hash(&entry.out),
+                    "invalid accepted manifest hash"
+                );
+                anyhow::ensure!(
+                    outputs.insert(output.to_owned()),
+                    "duplicate output mapping"
+                );
+                validate_no_symlink_components(&ctx.working_copy, Path::new(output))
+                    .map_err(anyhow::Error::msg)?;
+                Ok(ctx.working_copy.join(output))
+            })();
+            let output = match checked {
+                Ok(output) => output,
+                Err(error) => {
+                    shared_error = Some(error.to_string());
+                    break;
+                }
+            };
+            match crate::io_utils::open_regular_input_leaf(&output).and_then(|file| file.metadata())
+            {
+                Ok(metadata) if metadata.is_file() && metadata.len() > 0 => {}
+                Ok(_) => {
+                    failures.push(output.clone());
+                    reasons.insert(output, "output is empty or not a regular file".into());
+                }
+                Err(error) => {
+                    file_local &= error.kind() == std::io::ErrorKind::NotFound;
+                    failures.push(output.clone());
+                    reasons.insert(output, error.to_string());
+                }
+            }
+        }
+        file_local &= shared_error.is_none();
+        let mut ready = detail(
+            "ready",
+            failures.is_empty() && shared_error.is_none(),
+            "unique mapped readable nonempty outputs and accepted manifest".into(),
+            shared_error.unwrap_or_else(|| format!("{} output(s) unavailable", failures.len())),
+            failures,
+        );
+        ready = file_failures(ready, file_local);
+        ready.file_failure_reasons = reasons;
+        gate_result(vec![count, ready])
+    }
+}
+
 impl VerificationGate for Gate1Local {
     fn name(&self) -> &'static str {
         "Gate 1 — Pre-import local verification"
@@ -338,6 +452,31 @@ impl VerificationGate for Gate1Local {
 }
 
 impl Gate1Local {
+    /// Local delivery performs structural and metadata checks here; its typed
+    /// final source/output proof performs hash, decode and orientation checks.
+    #[must_use]
+    pub fn run_local_metadata(
+        &self,
+        ctx: &PipelineCtx,
+        error_mode: crate::BatchErrorMode,
+    ) -> GateResult {
+        let probes = [
+            LOCAL_REQUIRED_CHECKS[0],
+            LOCAL_REQUIRED_CHECKS[1],
+            LOCAL_REQUIRED_CHECKS[3],
+        ];
+        let activity = GateActivity::new(GateActivityKind::Local);
+        run_local_checks_with_probes(
+            &probes,
+            ctx,
+            || local_output_inventory(ctx, true),
+            |check, completed, total, state, files| {
+                activity.emit(check, completed, total, state, files);
+            },
+            error_mode,
+        )
+    }
+
     /// Resume only independently bound per-file work; aggregate gates stay fresh.
     #[must_use]
     pub fn run_with_error_mode_and_resume(
@@ -2466,6 +2605,144 @@ mod tests {
         let mut expected = vec![avif, jxl];
         expected.sort();
         assert_eq!(files, expected);
+    }
+
+    #[test]
+    fn photos_readiness_checkpoint_resumes_to_fresh_strict_mock_custody() {
+        const NAME: &str = "pipeline::verification::tests::photos_readiness_checkpoint_resumes_to_fresh_strict_mock_custody";
+        if !super::super::gate1_resume::isolate_final_verification_test(NAME).unwrap() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let src_dir = root.path().join("source");
+        let working_copy = root.path().join("output");
+        std::fs::create_dir(&src_dir).unwrap();
+        std::fs::create_dir(&working_copy).unwrap();
+        let source = src_dir.join("sample.jpg");
+        let output = working_copy.join("sample.JXL");
+        image::RgbImage::from_pixel(256, 256, image::Rgb([30, 50, 70]))
+            .save_with_format(&source, image::ImageFormat::Jpeg)
+            .unwrap();
+        let encoded =
+            std::process::Command::new(crate::common_utils::resolve_tool_path("cjxl").unwrap())
+                .args(["--lossless_jpeg=1", "--effort=1"])
+                .arg(&source)
+                .arg(&output)
+                .output()
+                .unwrap();
+        assert!(
+            encoded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&encoded.stderr)
+        );
+        crate::metadata::preserve_filesystem_for_delivery(&source, &output).unwrap();
+        let output_hash = calculate_blake3_hash(&output).unwrap();
+        let mut marker = super::WorkingCopyMarker::new(src_dir.clone(), working_copy.clone(), 1);
+        marker.blake3_log.insert(
+            "sample.jpg".into(),
+            Blake3Entry {
+                out_rel: Some("sample.JXL".into()),
+                src: calculate_blake3_hash(&source).unwrap(),
+                out: output_hash.clone(),
+                library_asset: Some(output_hash.clone()),
+            },
+        );
+        let mut ctx = PipelineCtx {
+            src_dir,
+            working_copy,
+            blake3_log: marker.blake3_log.clone(),
+            expected_count: 1,
+            library_handle: None,
+            metadata_policy: crate::metadata::MetadataOutputPolicy::Preserve,
+            output_format: Some(crate::image::format_detect::FormatKind::Jxl),
+        };
+        let ready = super::Gate1ImportReady.run(&ctx);
+        assert!(ready.passed, "{ready:?}");
+        marker.apply_gate1(&ready);
+        assert!(!marker.gate1_checks.metadata.0 && !marker.gate1_checks.decode.0);
+        marker.stage = super::FastImgStageName::ImportComplete;
+        let mut saved = serde_json::to_value(&marker).unwrap();
+        let _ = saved["gate1_checks"]
+            .as_object_mut()
+            .unwrap()
+            .remove("metadata");
+        let restored: super::WorkingCopyMarker = serde_json::from_value(saved).unwrap();
+        assert!(source.exists());
+        assert!(!restored.gate1_checks.decode.0 && !restored.gate2_checks.no_error.0);
+
+        let _scope = crate::common_utils::UncachedVerificationScope::new().unwrap();
+        let local = Gate1Local.run_fresh(&ctx, crate::BatchErrorMode::LogAndContinue, &restored);
+        assert!(local.passed, "{local:?}");
+        assert!(
+            !super::Gate2Final.run(&ctx).passed,
+            "missing mock custody must fail"
+        );
+        ctx.library_handle = Some(LibraryHandle {
+            imported_assets: vec![LibraryAssetRecord {
+                rel_path: "sample.JXL".into(),
+                blake3: output_hash,
+                sync_status: "photos_local".into(),
+                photos_uuid: Some("synthetic-uuid".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let strict = super::Gate2Final.run(&ctx);
+        assert!(strict.passed, "{strict:?}");
+        assert!(
+            source.exists(),
+            "mock verification must never delete the source"
+        );
+    }
+
+    #[test]
+    fn photos_readiness_is_compact_and_isolates_only_bound_outputs() {
+        let root = tempfile::tempdir().unwrap();
+        let mut ctx = ctx_with_library(2, vec![]);
+        ctx.working_copy = root.path().to_path_buf();
+        for stem in ["good", "bad"] {
+            ctx.blake3_log.insert(
+                format!("{stem}.jpg"),
+                Blake3Entry {
+                    out_rel: Some(format!("{stem}.jxl")),
+                    src: "a".repeat(64),
+                    out: "b".repeat(64),
+                    library_asset: None,
+                },
+            );
+        }
+        std::fs::write(
+            root.path().join("good.jxl"),
+            b"synthetic, deliberately not an image",
+        )
+        .unwrap();
+        let missing = super::Gate1ImportReady.run(&ctx);
+        assert!(!missing.passed);
+        assert_eq!(
+            missing
+                .checks
+                .iter()
+                .map(|check| check.name)
+                .collect::<Vec<_>>(),
+            vec!["count", "ready"]
+        );
+        let failed = missing.isolated_readiness_failures(&ctx).unwrap();
+        assert_eq!(failed.len(), 1);
+        assert!(failed.contains_key("bad.jpg"));
+
+        std::fs::write(root.path().join("bad.jxl"), b"also not an image").unwrap();
+        assert!(super::Gate1ImportReady.run(&ctx).passed);
+        assert!(
+            !Gate1Local.run(&ctx).passed,
+            "readiness must not stand in for strict checks"
+        );
+
+        ctx.blake3_log.get_mut("bad.jpg").unwrap().out_rel = Some("good.jxl".into());
+        let duplicate = super::Gate1ImportReady.run(&ctx);
+        assert!(!duplicate.passed);
+        assert!(duplicate.isolated_readiness_failures(&ctx).is_err());
+        ctx.blake3_log.get_mut("bad.jpg").unwrap().out_rel = None;
+        assert!(!super::Gate1ImportReady.run(&ctx).passed);
     }
 
     #[test]

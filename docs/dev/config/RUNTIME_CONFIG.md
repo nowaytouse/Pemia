@@ -131,10 +131,12 @@ Use `--avif-speed` with `img fast-img --strategy avif` or configuration inspecti
 The launcher exposes the corresponding `--img-avif-speed`. This setting sets the
 final comparison domain. Each Q candidate still needs its normal proof.
 
-CLI flags and GUI preferences enter the same typed resolver. Existing
-`--explore`, `--match-quality`, `--ultimate` and `--archive` interfaces are not
-retired by this work. Explicit typed search preferences control their own
-algorithm; they do not remove source admission, size or delivery checks.
+The desktop launcher receives exploration and archival preferences from Settings.
+Turning exploration off is an explicit choice that reaches the worker. Internal
+worker switches still implement these preferences. Source admission, output
+size and delivery verification remain independent. The performance preference
+`PEMIA_GPU_SEARCH` selects `auto` or `cpu` for video coarse search. Exact
+verification and JPEG reconstruction use their existing backends.
 
 An older JSON file with fixed JPEG search resolves to full comparison. The
 retired pixel search choices resolve to adaptive comparison. The effective
@@ -173,7 +175,10 @@ conflicting `--apple-compat` request is rejected. HEVC keeps Apple compatibility
 by default; `--no-apple-compat` still disables it. Video quality and preset are not exposed by the current
 CLI and therefore are not editable controls.
 Video encoder settings apply to standard `vid run` processing.
-`vid fast-vid INPUT` checks GIF frames and retains the files in place.
+`vid fast-vid INPUT` checks the selected original-media strategy and retains
+eligible files in place. The desktop VID operation admits animated GIF and HEVC
+video in a QuickTime MOV container. GIF signatures on static images, filename
+extensions and HEVC in other containers do not establish eligibility.
 `vid fast-vid --shortest-path INPUT` selects Apple Photos delivery and
 uses the shared Photos checkpoint and original-resource verification. This
 is the GUI's **Import into Photos** checkbox. For a verified GIF, a new task
@@ -779,20 +784,18 @@ assuming 4096 bytes. Admission workers share a sample for at most 250 ms,
 including failed samples; expired samples are re-probed. This corrects a 4x
 underestimate on 16 KiB systems without removing memory-pressure limits.
 
-Gate 1 performs cheap count/size/hash checks before expensive proofs and records
-each executed check's duration. In record mode, explicitly file-local metadata,
-or orientation failures do not prevent the remaining required checks.
-The initial failed Gate never passes: exact, unique source/output mappings and
-unchanged hashes must authorize recording each rejected asset as failed and removing
-only its owned output. The remaining subset then runs all six checks again before
-delivery; no source is removed by isolation. Fail-fast and shared tool, protocol,
-inventory, identity, persistence or cancellation failures still block delivery.
-Missing or ambiguous scope is shared, never inferred from a nonempty path list.
-Local progress reports these recoverable checks as `file_failures`, not a passed
-Gate or a shared terminal failure. The human summary uses `FILE_FAILURES` only
-after all six checks complete with identified file-local faults. GUI confirmation
-still requires the final delivery/retention receipt and successful survivor
-verification; shared `failed` events remain sticky even after a later PASS.
+The initial Photos gate checks the planned count, unique source/output mappings
+and readable nonempty output files. It lets import proceed without repeating the
+final decode. The strict Photos gate reads current local and library evidence
+before source cleanup. Local delivery combines structure and metadata checks
+with its final per-file hash and media proof. The performance difference depends
+on the number, size and formats of the files.
+
+Record mode can isolate an identified file-specific failure when the remaining
+source/output mapping is complete. The remaining items must pass their checks.
+Shared tool, inventory, identity, permission and persistence failures block the
+operation. An unverified source and its recovery state are retained. Processing
+history distinguishes accepted imports, strict verification and cleanup.
 Gate 2/3 shared custody and asset-relationship failures remain blocking; record mode
 does not waive them or turn unchecked assets into successful deliveries.
 An external decoder's nonzero exit alone does not prove a file-local defect: resource,
@@ -1377,7 +1380,9 @@ checks the recorded hash and identity before carrying out either operation.
 New Fast IMG JPEG-to-JXL encodes record the winning `cjxl` command when the
 published output is committed to the task checkpoint. The receipt records the
 winning effort, including its actual arguments, executable BLAKE3 and process
-exit status. The receipt
+exit status. Once the receipt transaction commits, the diagnostic log reports the
+winning JPEG effort or AVIF quality and speed with an opaque receipt ID. An
+idempotent retry does not emit another winner event. The receipt
 binds the source and published output paths and full hashes, processing
 contract, and the available launcher attempt identifiers. It records neither
 the full environment nor the invocation of any unobserved encoder.
@@ -2386,8 +2391,9 @@ and files that disappear before size measurement cannot supply a clean inventory
 
 ## Large-batch Local Verification and Recovery
 
-Fast IMG saves successful per-file Gate 1 checks in the dedicated rebuildable
-SQLite cache.
+The reusable local verifier can save successful per-file checks in a rebuildable
+SQLite cache. The Photos readiness pass does not need those expensive checks.
+Strict verification for cleanup disables proof reuse.
 Recovery rehashes the complete source, output and adjacent XMP contents before
 reusing embedded-metadata, orientation/reconstruction or decode evidence.
 The proof also binds the exact task, explicit output mapping, processing
@@ -2452,7 +2458,11 @@ away removes the evidence available to distinguish this situation from first use
 
 If the database still contains the origin record from the root receipt but its
 current file identity no longer matches, the normal open remains fail-closed.
-On macOS or Linux, an operator can repair that narrow case with
+In the desktop app, open the database settings, run **Check database**, then
+choose **Back up and repair database identity**. Choose a private location for
+the snapshot. This action verifies database lineage before updating the
+identity and retains the snapshot. Recovery of a missing database is separate.
+On macOS or Linux, an operator can also repair that narrow case with
 these two explicit steps. First create a standalone snapshot with
 `cache_cleaner --snapshot-core-origin-repair NEW_PATH --json`. That operation
 requires the production lease, checks the existing origin record, validates the

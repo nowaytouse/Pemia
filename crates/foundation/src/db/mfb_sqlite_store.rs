@@ -13,12 +13,13 @@ use crate::runtime_config::CachePolicy;
 
 mod state_location;
 pub use state_location::{
-    CoreBackupOrigin, FormalStateMigrationReceipt, FormalStateOriginRepairReceipt,
-    FormalStateOriginRepairSnapshot, FormalStateRecoveryPreview, FormalStateRecoveryReceipt,
-    MissingCoreDatabase, check_core_backup_origin, formal_store_path_at,
-    inspect_formal_state_recovery, is_core_root_receipt_name, migrate_formal_state_location,
-    recover_formal_state, repair_formal_state_origin, restore_formal_state_snapshot_to,
-    snapshot_formal_state_for_origin_repair, verify_formal_store_connection,
+    CoreBackupOrigin, CoreFileIdentityMismatch, FormalStateMigrationReceipt,
+    FormalStateOriginRepairReceipt, FormalStateOriginRepairSnapshot, FormalStateRecoveryPreview,
+    FormalStateRecoveryReceipt, MissingCoreDatabase, check_core_backup_origin,
+    formal_store_path_at, inspect_formal_state_recovery, is_core_root_receipt_name,
+    migrate_formal_state_location, recover_formal_state, repair_formal_state_origin,
+    restore_formal_state_snapshot_to, snapshot_formal_state_for_origin_repair,
+    verify_formal_store_connection,
 };
 
 /// Copy one committed SQLite snapshot, including explicit and implicit row identities.

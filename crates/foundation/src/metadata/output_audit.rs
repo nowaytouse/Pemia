@@ -1507,6 +1507,7 @@ mod tests {
         write_metadata_tag(&src, "-PNG:CreationTime#=2026-09-19T15:10:31.1234+02:00");
         write_metadata_tag(&src, "-PNG:Software=Synthetic image editor");
         write_metadata_tag(&src, "-PNG:Title=Synthetic title");
+        write_metadata_tag(&src, "-PNG:Comment=Synthetic archive comment");
         write_metadata_tag(&src, "-PNG:Source=Synthetic source");
         let encoded = crate::CjxlBuilder::new()
             .input(&src)
@@ -1529,6 +1530,10 @@ mod tests {
             .unwrap();
         assert!(written.status.success());
         crate::metadata::exif::preserve_internal(&src, &dst).unwrap();
+        assert_eq!(
+            preservable_tag_map(&dst).unwrap()["XMP-exif:UserComment"],
+            "Synthetic archive comment"
+        );
         assert_eq!(
             preservable_tag_map(&dst).unwrap()["XMP-xmp:CreateDate"],
             "2026:09:19 15:10:31.1234+02:00"

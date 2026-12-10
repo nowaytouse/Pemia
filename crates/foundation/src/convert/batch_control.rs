@@ -8,7 +8,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -16,6 +16,130 @@ const CONTROL_ENV: &str = "MFB_BATCH_CONTROL_FILE";
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 static ACTIVE: Mutex<usize> = Mutex::new(0);
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+static FINAL_VERIFICATION_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug)]
+struct FinalVerificationInterrupted;
+
+impl std::fmt::Display for FinalVerificationInterrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "final verification stopped at a safe boundary")
+    }
+}
+impl std::error::Error for FinalVerificationInterrupted {}
+
+/// Distinguish this request from unrelated interruption or cancellation.
+#[must_use]
+pub fn is_final_verification_interruption(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Interrupted
+        && error
+            .get_ref()
+            .is_some_and(<dyn std::error::Error + Send + Sync>::is::<FinalVerificationInterrupted>)
+}
+
+/// A request to end final verification without granting cleanup authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinalVerificationChoice {
+    Quick,
+    Skip,
+}
+
+/// Read a small regular file in the GUI's private control directory.
+/// Missing, malformed or inaccessible requests leave strict verification enabled.
+fn final_verification_choice_path() -> Option<PathBuf> {
+    let path = PathBuf::from(std::env::var_os("MFB_FAST_IMG_VERIFICATION_CHOICE_FILE")?);
+    let control = control_path().ok().flatten()?;
+    if !path.is_absolute() || path.parent()? != control.parent()? || path == control {
+        return None;
+    }
+    Some(path)
+}
+
+#[must_use]
+pub fn final_verification_choice() -> Option<FinalVerificationChoice> {
+    let path = final_verification_choice_path()?;
+    match read_control_text(&path).ok()?.trim() {
+        "quick" => Some(FinalVerificationChoice::Quick),
+        "skip" => Some(FinalVerificationChoice::Skip),
+        _ => None,
+    }
+}
+
+/// Publish the definitive outcome of a live verification request.
+pub fn acknowledge_final_verification(choice: Option<FinalVerificationChoice>) -> io::Result<()> {
+    let value = match choice {
+        Some(FinalVerificationChoice::Quick) => "accepted:quick",
+        Some(FinalVerificationChoice::Skip) => "accepted:skip",
+        None => "closed",
+    };
+    write_final_verification_ack(value)
+}
+
+/// Original-format import is running; its cleanup decision remains open.
+pub fn acknowledge_original_verification_open() -> io::Result<()> {
+    write_final_verification_ack("original_pending")
+}
+
+/// The selected task has no encoded-output verification gate to defer.
+pub fn acknowledge_final_verification_not_applicable() -> io::Result<()> {
+    write_final_verification_ack("not_applicable")
+}
+
+fn write_final_verification_ack(value: &str) -> io::Result<()> {
+    let Some(path) = final_verification_choice_path() else {
+        return Ok(());
+    };
+    let mut ack_name = path.as_os_str().to_os_string();
+    ack_name.push(".ack");
+    let ack = PathBuf::from(ack_name);
+    let mut temp_name = ack.as_os_str().to_os_string();
+    temp_name.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let temp = PathBuf::from(temp_name);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    let result = (|| {
+        file.write_all(value.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&temp, &ack)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+/// Limit cooperative interruption to the final verification phase.
+pub struct FinalVerificationScope;
+
+impl FinalVerificationScope {
+    pub fn new() -> Self {
+        FINAL_VERIFICATION_ACTIVE.store(true, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Default for FinalVerificationScope {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Close the choice window once cleanup is about to begin.
+pub fn close_final_verification_scope() {
+    FINAL_VERIFICATION_ACTIVE.store(false, Ordering::SeqCst);
+}
+
+impl Drop for FinalVerificationScope {
+    fn drop(&mut self) {
+        FINAL_VERIFICATION_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -181,6 +305,15 @@ fn enter(transaction: bool) -> io::Result<()> {
             .lock()
             .map_err(|_| io::Error::other("batch control lock poisoned"))?;
         let request = read_request(&path)?;
+        if request.state != State::Cancelled
+            && FINAL_VERIFICATION_ACTIVE.load(Ordering::SeqCst)
+            && final_verification_choice().is_some()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                FinalVerificationInterrupted,
+            ));
+        }
         match request.state {
             State::Running => {
                 if transaction {
@@ -202,7 +335,14 @@ fn enter(transaction: bool) -> io::Result<()> {
 
 /// Wait while the GUI requests pause; reject cancellation at a safe boundary.
 pub fn checkpoint() -> io::Result<()> {
-    enter(false)
+    enter(false)?;
+    if FINAL_VERIFICATION_ACTIVE.load(Ordering::SeqCst) && final_verification_choice().is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            FinalVerificationInterrupted,
+        ));
+    }
+    Ok(())
 }
 
 /// Start a file-level transaction. Keep the guard through durable delivery and
@@ -257,6 +397,76 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         false
+    }
+
+    #[test]
+    fn final_choice_subprocess() {
+        if std::env::var_os("MFB_FINAL_CHOICE_TEST_CHILD").is_none() {
+            return;
+        }
+        let choice =
+            PathBuf::from(std::env::var_os("MFB_FAST_IMG_VERIFICATION_CHOICE_FILE").unwrap());
+        assert_eq!(final_verification_choice(), None);
+        fs::write(&choice, "invalid").unwrap();
+        assert_eq!(final_verification_choice(), None);
+        fs::write(&choice, "quick").unwrap();
+        assert_eq!(
+            final_verification_choice(),
+            Some(FinalVerificationChoice::Quick)
+        );
+        assert!(checkpoint().is_ok());
+        {
+            let _scope = FinalVerificationScope::new();
+            assert_eq!(checkpoint().unwrap_err().kind(), io::ErrorKind::Interrupted);
+            fs::write(&choice, "skip").unwrap();
+            assert_eq!(
+                final_verification_choice(),
+                Some(FinalVerificationChoice::Skip)
+            );
+            assert_eq!(checkpoint().unwrap_err().kind(), io::ErrorKind::Interrupted);
+        }
+        assert!(checkpoint().is_ok());
+        acknowledge_final_verification(Some(FinalVerificationChoice::Quick)).unwrap();
+        assert_eq!(
+            fs::read_to_string(choice.with_file_name("choice.ack")).unwrap(),
+            "accepted:quick"
+        );
+        acknowledge_final_verification(None).unwrap();
+        assert_eq!(
+            fs::read_to_string(choice.with_file_name("choice.ack")).unwrap(),
+            "closed"
+        );
+        acknowledge_final_verification_not_applicable().unwrap();
+        assert_eq!(
+            fs::read_to_string(choice.with_file_name("choice.ack")).unwrap(),
+            "not_applicable"
+        );
+    }
+
+    #[test]
+    fn final_choice_only_interrupts_final_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let control = dir.path().join("control");
+        fs::write(&control, "running\ntest").unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "convert::batch_control::tests::final_choice_subprocess",
+            ])
+            .env("MFB_FINAL_CHOICE_TEST_CHILD", "1")
+            .env("MFB_BATCH_CONTROL_FILE", &control)
+            .env(
+                "MFB_FAST_IMG_VERIFICATION_CHOICE_FILE",
+                dir.path().join("choice"),
+            )
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 
     #[test]

@@ -46,26 +46,18 @@ pub fn project_root() -> Result<PathBuf> {
     bail!("could not locate repository root (missing Cargo.toml)")
 }
 
-pub fn preferred_training_python(_root: &Path) -> PathBuf {
-    if let Some(explicit) = optional_env("MFB_QUALITY_MODEL_PYTHON") {
-        return PathBuf::from(explicit);
-    }
-    let Ok(home_root) = foundation::process_lock::get_mfb_root() else {
-        return PathBuf::from("python3");
-    };
-    let venv = home_root.join(".venv/bin/python");
-    if venv.is_file() {
-        return venv;
-    }
-    PathBuf::from("python3")
+pub fn preferred_training_python() -> PathBuf {
+    PathBuf::from(
+        foundation::media_conversion_gate::delivery_quality_model_python_command_or_default(),
+    )
 }
 
 pub fn install_python_training_requirements(root: &Path) -> Result<()> {
-    let req_file = root.join("requirements-training.txt");
+    let req_file = root.join("crates/dev/scripts/requirements.txt");
     if !req_file.is_file() {
-        return Ok(());
+        bail!("Missing project Python requirements");
     }
-    let python = preferred_training_python(root);
+    let python = preferred_training_python();
     eprintln!(
         "  [PYTHON] Installing dependencies from {}...",
         req_file.display()
@@ -83,22 +75,30 @@ pub fn install_python_training_requirements(root: &Path) -> Result<()> {
 }
 
 pub fn ensure_python_training_requirements(root: &Path, install_missing: bool) -> Result<()> {
-    let python = preferred_training_python(root);
-    let check_cmd = Command::new(&python)
-        .args(["-c", "import lightgbm, sklearn, psycopg2"])
-        .output()
-        .context("python module check")?;
-    if !check_cmd.status.success() {
-        if install_missing {
-            install_python_training_requirements(root)?;
-        } else {
-            bail!(
-                "Missing python training requirements. Pass --install-missing-python-deps or run \
-                 pip install -r requirements-training.txt"
-            );
-        }
+    let python = preferred_training_python();
+    let check = || {
+        Command::new(&python)
+            .args([
+                "-c",
+                "import lightgbm, sklearn, psycopg2, hdbscan, pandas, numpy",
+            ])
+            .output()
+            .context("python module check")
+    };
+    if check()?.status.success() {
+        return Ok(());
     }
-    Ok(())
+    if install_missing {
+        install_python_training_requirements(root)?;
+        anyhow::ensure!(
+            check()?.status.success(),
+            "Installed Python training modules failed the import check"
+        );
+        return Ok(());
+    }
+    bail!(
+        "Missing Python training requirements. Pass --install-missing-python-deps to install them in the selected environment."
+    )
 }
 
 fn release_bin(root: &Path, name: &str) -> PathBuf {
@@ -208,7 +208,7 @@ pub fn run_python_script(
     args: &[&str],
     connstr: Option<&str>,
 ) -> Result<i32> {
-    let python = preferred_training_python(root);
+    let python = preferred_training_python();
     let script = root.join(script_rel);
     if !script.is_file() {
         bail!("python script not found: {}", script.display());
