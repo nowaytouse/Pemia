@@ -2450,6 +2450,25 @@ initial receipt only from the same database with its recorded identity.
 Unix also checks device and inode. Moving both the database and the receipt
 away removes the evidence available to distinguish this situation from first use.
 
+If the database still contains the origin record from the root receipt but its
+current file identity no longer matches, the normal open remains fail-closed.
+On macOS or Linux, an operator can repair that narrow case with
+these two explicit steps. First create a standalone snapshot with
+`cache_cleaner --snapshot-core-origin-repair NEW_PATH --json`. That operation
+requires the production lease, checks the existing origin record, validates the
+database, and writes a new verified snapshot outside managed storage. Then run
+`cache_cleaner --repair-core-origin SNAPSHOT --expected-origin-snapshot-blake3 DIGEST --yes --json`
+with its reported path and digest. Repair proves that the snapshot still matches
+the current committed database, including WAL contents. It takes SQLite's
+writer lock before comparing the backup and recording the repair, so a busy
+writer can finish without leaving a pending repair record. Repair rechecks schema,
+SQLite integrity, protected payloads and origin nonce. It updates only the
+file-bound origin marker and its root receipt; task rows and other database
+contents are retained. The snapshot is never modified. A durable preparation
+record lets the same command finish an interrupted metadata commit. If the
+snapshot is stale, unrelated, or any authority conflicts, repair refuses and
+retains the evidence.
+
 On macOS and Linux, run `cache_cleaner --migrate-core-state --yes --json` to relocate
 an existing Core database under the selected root. The operation requires the
 production lease. It retains a verified full rollback snapshot under

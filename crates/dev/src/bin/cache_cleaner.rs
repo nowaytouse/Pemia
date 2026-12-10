@@ -59,7 +59,7 @@ const ANIMATION_CACHE_EXTENSIONS: &[&str] =
     group(clap::ArgGroup::new("inspection").args(["stats", "history_stats"])),
     group(clap::ArgGroup::new("history_operation").args(["history_stats", "history_backup", "history_cleanup_preview", "history_cleanup", "history_prepare_readonly"])),
     group(clap::ArgGroup::new("core_recovery").args(["preview_core_recovery", "export_core_recovery", "recover_core_state"])
-        .conflicts_with_all(["migrate_core_state", "local_backup", "history_operation", "stats", "pruning_action", "check_integrity", "path", "postgres", "purge_animation_cache", "purge_session_state", "config", "no_config"])),
+        .conflicts_with_all(["migrate_core_state", "snapshot_core_origin_repair", "repair_core_origin", "local_backup", "history_operation", "stats", "pruning_action", "check_integrity", "path", "postgres", "purge_animation_cache", "purge_session_state", "config", "no_config"])),
     group(clap::ArgGroup::new("pruning_action").args(["prune", "preview_prune"]))
 )]
 struct Args {
@@ -96,6 +96,28 @@ struct Args {
 
     #[arg(long, requires_all = ["expected_snapshot_blake3", "yes"], help = "Restore the acknowledged historical snapshot to the missing active Core database; later changes will be lost")]
     recover_core_state: bool,
+
+    #[arg(long, value_name = "NEW_SNAPSHOT",
+        conflicts_with_all = ["core_recovery", "repair_core_origin", "migrate_core_state", "local_backup",
+            "history_operation", "stats", "pruning_action", "check_integrity", "path", "postgres",
+            "purge_animation_cache", "purge_session_state", "check_core_backup", "yes", "config", "no_config"],
+        help = "Create a standalone verified snapshot of the current Core database for identity repair; source data is not changed")]
+    snapshot_core_origin_repair: Option<PathBuf>,
+
+    #[arg(long, value_name = "SNAPSHOT", requires_all = ["expected_origin_snapshot_blake3", "yes"],
+        conflicts_with_all = ["core_recovery", "snapshot_core_origin_repair", "migrate_core_state", "local_backup", "history_operation",
+            "stats", "pruning_action", "check_integrity", "path", "postgres", "purge_animation_cache",
+            "purge_session_state", "check_core_backup", "config", "no_config"],
+        help = "Repair a mismatched Core file identity using the exact current database snapshot; requires its BLAKE3 and --yes")]
+    repair_core_origin: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_name = "DIGEST",
+        requires = "repair_core_origin",
+        help = "Expected BLAKE3 of the standalone Core snapshot used for identity repair"
+    )]
+    expected_origin_snapshot_blake3: Option<String>,
 
     #[arg(
         long,
@@ -1876,6 +1898,44 @@ fn run(args: Args) -> Result<()> {
                 receipt.sessions,
                 receipt.events,
                 receipt.output_rows
+            );
+        }
+        io::stdout().flush()?;
+        return Ok(());
+    }
+    if let Some(destination) = &args.snapshot_core_origin_repair {
+        let receipt =
+            foundation::mfb_sqlite_store::snapshot_formal_state_for_origin_repair(destination)?;
+        if args.json {
+            println!("{}", serde_json::to_string(&receipt)?);
+        } else {
+            println!(
+                "Verified Core repair snapshot: {} -> {} ({} bytes, schema {}).\nSnapshot BLAKE3: {}",
+                receipt.database.display(),
+                receipt.snapshot.display(),
+                receipt.bytes,
+                receipt.store_schema_version,
+                receipt.snapshot_blake3,
+            );
+        }
+        io::stdout().flush()?;
+        return Ok(());
+    }
+    if let Some(snapshot) = &args.repair_core_origin {
+        let expected = args
+            .expected_origin_snapshot_blake3
+            .as_deref()
+            .context("Core identity repair requires the snapshot digest")?;
+        let receipt = foundation::mfb_sqlite_store::repair_formal_state_origin(snapshot, expected)?;
+        if args.json {
+            println!("{}", serde_json::to_string(&receipt)?);
+        } else {
+            println!(
+                "Core database identity repaired without replacing task data.\nDatabase: {}\nVerified snapshot: {} ({})\nSchema: {}",
+                receipt.database.display(),
+                receipt.backup.display(),
+                receipt.backup_blake3,
+                receipt.store_schema_version,
             );
         }
         io::stdout().flush()?;
@@ -3733,6 +3793,55 @@ mod tests {
             vec!["/synthetic/input"],
         ] {
             assert!(Args::try_parse_from(command.into_iter().chain(flags)).is_err());
+        }
+    }
+
+    #[test]
+    fn core_origin_repair_requires_snapshot_digest_confirmation_and_is_exclusive() {
+        let snapshot = Args::try_parse_from([
+            "cache_cleaner",
+            "--snapshot-core-origin-repair",
+            "/synthetic/core-snapshot.sqlite",
+            "--json",
+        ])
+        .unwrap();
+        assert!(snapshot.snapshot_core_origin_repair.is_some());
+        for flag in ["--stats", "--yes", "--repair-core-origin"] {
+            assert!(
+                Args::try_parse_from([
+                    "cache_cleaner",
+                    "--snapshot-core-origin-repair",
+                    "/synthetic/core-snapshot.sqlite",
+                    flag,
+                    "/synthetic/other"
+                ])
+                .is_err()
+            );
+        }
+
+        let command = [
+            "cache_cleaner",
+            "--repair-core-origin",
+            "/synthetic/core.sqlite",
+            "--expected-origin-snapshot-blake3",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--yes",
+        ];
+        let args = Args::try_parse_from(command).unwrap();
+        assert!(args.repair_core_origin.is_some() && args.yes);
+        assert!(Args::try_parse_from(&command[..4]).is_err());
+        assert!(Args::try_parse_from(&command[..5]).is_err());
+        for flag in [
+            "--stats",
+            "--prune",
+            "--migrate-core-state",
+            "--local-backup",
+            "--check-core-backup",
+        ] {
+            assert!(
+                Args::try_parse_from(command.into_iter().chain([flag, "/synthetic/other"]))
+                    .is_err()
+            );
         }
     }
 
