@@ -6860,13 +6860,14 @@ fn run_fast_img_with_format_resolver(
         "a saved Fast IMG task appeared after launcher preflight; existing results were retained"
     );
     let failed_retry_context = foundation::fast_img_store::failed_retry_context(&working_copy)?;
-    if strategy == "apple-vid" && failed_retry_context.is_none() {
-        if let Some(marker) = &existing_marker {
-            anyhow::ensure!(
-                marker.has_admission_plan(),
-                "MFB_RESUME_INPUT_CHANGED: saved VID task lacks admission evidence required by the current GIF / HEVC MOV policy; retain it for recovery or start a separate new task"
-            );
-        }
+    if strategy == "apple-vid"
+        && failed_retry_context.is_none()
+        && let Some(marker) = &existing_marker
+    {
+        anyhow::ensure!(
+            marker.has_admission_plan(),
+            "MFB_RESUME_INPUT_CHANGED: saved VID task lacks admission evidence required by the current GIF / HEVC MOV policy; retain it for recovery or start a separate new task"
+        );
     }
     if let Some(context) = &failed_retry_context {
         let delivery = fast_img_failed_retry_delivery(shortest_path)?;
@@ -7474,7 +7475,7 @@ fn run_fast_img_with_format_resolver(
 
             runtime_cli::check_tool_runtime_after_failure()?;
             fast_img_check_primary_delivery_admission(&marker, &source_jpegs, None)?;
-            fast_img_run_verification_and_delivery_pipeline(FastImgDeliveryContext {
+            fast_img_run_verification_and_delivery_pipeline(&mut FastImgDeliveryContext {
                 marker: &mut marker,
                 source_jpegs: &source_jpegs,
                 current_source_hashes: &current_source_hashes,
@@ -15514,7 +15515,7 @@ fn fast_img_finish_verification_deferral(
 }
 
 fn fast_img_run_verification_and_delivery_pipeline(
-    context: FastImgDeliveryContext<'_>,
+    context: &mut FastImgDeliveryContext<'_>,
 ) -> anyhow::Result<()> {
     let local_defer_allowed = !context.shortest_path.0
         && !context.marker.blake3_log.is_empty()
@@ -15540,19 +15541,8 @@ fn fast_img_run_verification_and_delivery_pipeline(
         local_defer_allowed.then(foundation::batch_control::FinalVerificationScope::new);
     let result = fast_img_run_verification_and_delivery_pipeline_inner(FastImgDeliveryContext {
         marker: &mut *context.marker,
-        source_jpegs: context.source_jpegs,
-        current_source_hashes: context.current_source_hashes,
-        src_dir: context.src_dir,
-        working_copy: context.working_copy,
-        saved_dir_timestamps: context.saved_dir_timestamps,
-        retry_failed_sources_from_cleanup: context.retry_failed_sources_from_cleanup,
-        resume_local_delivery_for_shortest_path: context.resume_local_delivery_for_shortest_path,
-        shortest_path: context.shortest_path,
-        reuse_marker_import_proof: context.reuse_marker_import_proof,
-        modern_lossy_candidates: context.modern_lossy_candidates,
-        remove_selected_root: context.remove_selected_root,
-        strategy: context.strategy,
-        removed_files: context.removed_files,
+        removed_files: &mut *context.removed_files,
+        ..*context
     });
     let interrupted = result.as_ref().err().is_some_and(|error| {
         error.chain().any(|cause| {
@@ -15561,32 +15551,34 @@ fn fast_img_run_verification_and_delivery_pipeline(
                 .is_some_and(foundation::batch_control::is_final_verification_interruption)
         })
     });
-    if local_defer_allowed && interrupted && !foundation::batch_control::is_cancelled()? {
-        if let Some(choice) = foundation::batch_control::final_verification_choice() {
-            foundation::batch_control::close_final_verification_scope();
-            let expected = fast_img_effective_expected_count(
-                context.marker,
-                context.source_jpegs.len(),
-                context.resume_local_delivery_for_shortest_path.0,
-            );
-            let ctx = fast_img_pipeline_ctx(
-                context.marker,
-                expected,
-                None,
-                foundation::delivery_codec_strategy::strategy_to_format_kind(context.strategy),
-            );
-            let quick_result = fast_img_deferred_readiness(&ctx, choice);
-            if let Some(ready) = &quick_result {
-                print_gate_result("QUICK", ready);
-            }
-            return fast_img_finish_verification_deferral(
-                context.marker,
-                None,
-                FastImgStageName::TranscodeComplete,
-                choice,
-                quick_result.as_ref(),
-            );
+    if local_defer_allowed
+        && interrupted
+        && !foundation::batch_control::is_cancelled()?
+        && let Some(choice) = foundation::batch_control::final_verification_choice()
+    {
+        foundation::batch_control::close_final_verification_scope();
+        let expected = fast_img_effective_expected_count(
+            context.marker,
+            context.source_jpegs.len(),
+            context.resume_local_delivery_for_shortest_path.0,
+        );
+        let ctx = fast_img_pipeline_ctx(
+            context.marker,
+            expected,
+            None,
+            foundation::delivery_codec_strategy::strategy_to_format_kind(context.strategy),
+        );
+        let quick_result = fast_img_deferred_readiness(&ctx, choice);
+        if let Some(ready) = &quick_result {
+            print_gate_result("QUICK", ready);
         }
+        return fast_img_finish_verification_deferral(
+            context.marker,
+            None,
+            FastImgStageName::TranscodeComplete,
+            choice,
+            quick_result.as_ref(),
+        );
     }
     result
 }
@@ -15907,7 +15899,7 @@ fn fast_img_run_verification_and_delivery_pipeline_inner(
             .blake3_log
             .keys()
             .all(|rel| current_source_hashes.contains_key(rel));
-    let _final_choice_scope =
+    let final_choice_scope =
         final_choice_allowed.then(foundation::batch_control::FinalVerificationScope::new);
     let _uncached_verification = foundation::common_utils::UncachedVerificationScope::new()?;
     let final_gate = (|| -> anyhow::Result<FastImgPreparedSourceDeletion> {
@@ -16087,7 +16079,7 @@ fn fast_img_run_verification_and_delivery_pipeline_inner(
     if expected_count > 0 {
         foundation::batch_control::acknowledge_final_verification(None)?;
     }
-    drop(_final_choice_scope);
+    drop(final_choice_scope);
     anyhow::ensure!(
         marker.stage == FastImgStageName::Gate3Passed
             && fast_img_cleanup_complete_has_shortest_path_proof(marker),

@@ -573,12 +573,12 @@ impl Report {
             && execution
                 .as_ref()
                 .err()
-                .is_some_and(|error| error.is::<OriginalVerificationDeferred>());
+                .is_some_and(anyhow::Error::is::<OriginalVerificationDeferred>);
         self.verification_deferred = !self.primary_cleanup_complete
             && execution
                 .as_ref()
                 .err()
-                .is_some_and(|error| error.is::<VerificationDeferred>());
+                .is_some_and(anyhow::Error::is::<VerificationDeferred>);
         self.photos_delivery_deferred = photos
             && self.primary_readiness_complete
             && !self.primary_cleanup_complete

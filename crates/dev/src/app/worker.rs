@@ -188,12 +188,12 @@ impl ToolSnapshotBindings {
             )
             .ok()
         })();
-        if let Some(key) = parsed {
-            if profiles.launches.len() < 32 || profiles.launches.contains_key(&key) {
-                let count = profiles.launches.entry(key).or_default();
-                *count = count.saturating_add(1);
-                return Ok(());
-            }
+        if let Some(key) = parsed
+            && (profiles.launches.len() < 32 || profiles.launches.contains_key(&key))
+        {
+            let count = profiles.launches.entry(key).or_default();
+            *count = count.saturating_add(1);
+            return Ok(());
         }
         profiles.rejected_or_overflow = profiles.rejected_or_overflow.saturating_add(1);
         Ok(())
