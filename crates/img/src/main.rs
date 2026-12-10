@@ -6859,8 +6859,14 @@ fn run_fast_img_with_format_resolver(
     if options.strategy == "distribution-vid"
         || (options.strategy == "apple-vid" && !options.shortest_path.0)
     {
+        anyhow::ensure!(
+            !options.shortest_path.0,
+            "PEMIA_DELIVERY_MISMATCH: local VID strategy cannot perform a requested Photos import"
+        );
+        foundation::delivery_codec_strategy::check_photos_intent(false)?;
         return fast_vid_original::verify_local(options, FastVidOriginal::AppleVid);
     }
+    foundation::delivery_codec_strategy::check_photos_intent(options.shortest_path.0)?;
     if let Some(original) = options.local_vid_original() {
         return fast_vid_original::verify_local(options, original);
     }
@@ -6904,6 +6910,7 @@ fn run_fast_img_with_format_resolver(
         "select one delivery destination"
     );
     let mut retry_requested = retry.0;
+    let import_activity = foundation::image::PhotosImportActivity::snapshot();
 
     let src_dir = FastImgInputScope::source_root(input)?;
     src_dir
@@ -7623,6 +7630,7 @@ fn run_fast_img_with_format_resolver(
         ignored_count,
         animation_delivery,
         discovery_outcome,
+        import_activity.since(),
         execution,
     )
 }

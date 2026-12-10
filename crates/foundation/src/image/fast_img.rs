@@ -7293,6 +7293,9 @@ fn run_photos_import_applescript_with_dispatch(
                     super::photos_import_metrics::timer("osascript_process_and_import");
                 crate::process_runner::ManagedProcess::spawn(&mut command)
                     .and_then(|process| {
+                        if operation == "import" {
+                            super::photos_import_metrics::submitted_media(chunk.len());
+                        }
                         process.wait_liveness_timeout(
                             timeout,
                             timeout,
@@ -7332,6 +7335,16 @@ fn run_photos_import_applescript_with_dispatch(
         log_photos_resource_state(chunk_number, "after");
 
         let chunk_stdout = output.stdout.trim();
+        if operation == "import"
+            && chunk_stdout.lines().count() == chunk.len()
+            && chunk_stdout
+                .lines()
+                .map(osxphotos_uuid_from_photos_import_identifier)
+                .collect::<Result<BTreeSet<_>>>()
+                .is_ok_and(|ids| ids.len() == chunk.len())
+        {
+            super::photos_import_metrics::acknowledged_media(chunk.len());
+        }
         if !chunk_stdout.is_empty() {
             if !all_results.is_empty() {
                 all_results.push('\n');

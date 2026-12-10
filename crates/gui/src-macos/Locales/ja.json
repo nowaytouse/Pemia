@@ -1,4 +1,6 @@
 {
+  "result.photos_import_activity": "今回、読み込みツールに %@ 件を送信し、「写真」から %@ 件の識別子が返りました。",
+  "result.photos_existing_activity": "今回は新しく読み込んでいません。ライブラリに %@ 件の確認記録があります。",
   "home.selection.selected": "%1$@ 件選択中",
   "home.selection.remaining": "停止しました。選択した %1$@ 件は未処理です。",
   "home.delivery.help": "出力フォルダ、写真、または各元ファイルの隣への出力を選択します。",

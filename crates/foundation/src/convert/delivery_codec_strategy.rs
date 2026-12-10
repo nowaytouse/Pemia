@@ -121,6 +121,31 @@ pub enum RegularLocalDestination {
     InPlace,
 }
 
+/// Check the GUI's selected destination against the route at the execution boundary.
+/// Older direct callers have no separate GUI selection, but conflicting local routes still fail.
+///
+/// # Errors
+/// Returns an error if the configured destination disagrees with the requested worker.
+pub fn check_photos_intent(import: bool) -> Result<()> {
+    let actual = if import { "photos" } else { "local" };
+    if let Some(requested) = std::env::var_os("PEMIA_DELIVERY_INTENT") {
+        anyhow::ensure!(
+            requested == actual,
+            "PEMIA_DELIVERY_MISMATCH: configured destination={} executable route={actual}; processing stopped before delivery",
+            match requested.to_str() {
+                Some("photos") => "photos",
+                Some("local") => "local",
+                _ => "invalid",
+            }
+        );
+    }
+    anyhow::ensure!(
+        !import || RegularLocalDestination::requested()?.is_none(),
+        "PEMIA_DELIVERY_MISMATCH: Photos and a local destination were both requested"
+    );
+    Ok(())
+}
+
 impl RegularLocalDestination {
     /// # Errors
     /// Reject an unrecognized delivery choice before opening an output.

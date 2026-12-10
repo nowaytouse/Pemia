@@ -1,4 +1,6 @@
 {
+  "result.photos_import_activity": "Submitted %@ items to the import service this run. Photos returned identifiers for %@ items.",
+  "result.photos_existing_activity": "No new import was submitted this run. Existing library receipts cover %@ items.",
   "home.selection.selected": "%1$@ selected",
   "home.selection.remaining": "Stopped with %1$@ selected item(s) still unprocessed.",
   "home.delivery.help": "Choose an output folder, Photos, or a file beside each source.",

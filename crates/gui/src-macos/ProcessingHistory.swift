@@ -541,6 +541,18 @@ struct FastImgCleanupRecoverySelection: Equatable {
     }
 }
 
+struct PhotosImportActivity: Codable, Equatable {
+    let submitted: Int
+    let acknowledged: Int
+    var valid: Bool { submitted >= 0 && acknowledged >= 0 && acknowledged <= submitted }
+    func summary(verified: Int) -> String {
+        if submitted == 0, verified > 0 {
+            return localized("result.photos_existing_activity", String(verified))
+        }
+        return localized("result.photos_import_activity", String(submitted), String(acknowledged))
+    }
+}
+
 struct AdvancedPhotosReceipt: Decodable {
     static let prefix = "PEMIA_ADVANCED_PHOTOS_DELIVERY="
     let schema_version: Int
@@ -550,10 +562,12 @@ struct AdvancedPhotosReceipt: Decodable {
     let photos_verified: Int
     let source_deleted: Int
     let delete_requested: Bool
+    let photos_import_activity: PhotosImportActivity?
 
     var summary: String {
-        photos_verified == 0 ? localized("home.delivery.photos_empty")
+        let verified = photos_verified == 0 ? localized("home.delivery.photos_empty")
             : localized("home.delivery.photos_receipt", String(photos_verified), String(source_deleted))
+        return [verified, photos_import_activity?.summary(verified: photos_verified)].compactMap { $0 }.joined(separator: "\n")
     }
 
     static func decode(_ raw: String, input: String, deleteRequested: Bool, runID: String?) -> Self? {
@@ -561,7 +575,7 @@ struct AdvancedPhotosReceipt: Decodable {
         let data = Data(raw.dropFirst(prefix.count).utf8)
         guard data.count <= 4096,
               let fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              Set(fields.keys) == ["schema_version", "selected_input", "output_path", "run_id",
+              Set(fields.keys).subtracting(["photos_import_activity"]) == ["schema_version", "selected_input", "output_path", "run_id",
                                    "photos_verified", "source_deleted", "delete_requested"],
               let receipt = try? JSONDecoder().decode(Self.self, from: data),
               receipt.schema_version == 1, validHistoryIdentity(receipt.run_id),
@@ -570,6 +584,7 @@ struct AdvancedPhotosReceipt: Decodable {
               FastImgDeliveryReceipt.absolute(receipt.output_path),
               !FastImgDeliveryReceipt.samePath(receipt.output_path, receipt.selected_input),
               receipt.delete_requested == deleteRequested, receipt.photos_verified >= 0,
+              receipt.photos_import_activity?.valid != false,
               (0...receipt.photos_verified).contains(receipt.source_deleted),
               receipt.delete_requested || receipt.source_deleted == 0,
               runID.map({ $0 == receipt.run_id }) ?? (receipt.photos_verified == 0) else { return nil }
@@ -608,6 +623,7 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
     let unprocessed: Int
     let encoded: Int
     let photosVerified: Int
+    let photosImportActivity: PhotosImportActivity?
     let originalDelivery: OriginalDelivery?
     let sourceRetained: Int?
     let failedSourcesRetained: Int?
@@ -661,6 +677,7 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
     }
     var isValid: Bool {
         guard schemaVersion == 1,
+              photosImportActivity?.valid != false,
               let total = processingCountTotal(counts + [unprocessed]),
               let capacity = processingCountTotal([succeeded, unprocessed]),
               encoded >= 0, encoded <= capacity, photosVerified >= 0, photosVerified <= capacity else { return false }
@@ -5324,6 +5341,7 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
         if entry.historicalOutputCleanupInvalid { lines += ["", localized("cleanup.historical.invalid")] }
         else if let historical = entry.historicalOutputCleanup, historical.needsAttention { lines += ["", historical.detail(privacy: true)] }
         for receipt in entry.fastDeliveries where receipt.isDeferred { lines += ["", receipt.deferredDetails] }
+        if !entry.fastDeliveryInvalid { lines += entry.fastDeliveries.compactMap { $0.photosImportActivity?.summary(verified: $0.photosVerified) } }
         if let receipt = entry.advancedPhotosReceipt, !entry.advancedPhotosInvalid { lines += ["", receipt.summary] }
         for invocation in entry.invocations {
             if let error = invocation.binary.diagnostic { lines += ["", row("worker_observation_error", error)] }
@@ -5467,6 +5485,7 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
         if let receipt = entry.advancedPhotosReceipt, !entry.advancedPhotosInvalid { lines += ["", receipt.summary] }
         if entry.context?.checkpointedMedia == true {
             lines += storageFailureDetails(entry, privacy: false)
+            if !entry.fastDeliveryInvalid { lines += entry.fastDeliveries.compactMap { $0.photosImportActivity?.summary(verified: $0.photosVerified) } }
             if entry.fastDeliveryInvalid { lines += ["", localized("result.delivery_invalid")] }
             for receipt in entry.fastDeliveries where receipt.isDeferred {
                 lines += ["", localized("result.delivery_record_title"), receipt.deferredDetails]

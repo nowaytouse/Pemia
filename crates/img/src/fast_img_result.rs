@@ -162,6 +162,8 @@ struct Report {
     photos_quarantine_blocked: Option<usize>,
     photos_quarantine_locations: Option<PhotosQuarantineLocations>,
     primary_verification_complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    photos_import_activity: Option<foundation::image::PhotosImportActivity>,
     #[serde(skip)]
     primary_readiness_complete: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -548,6 +550,7 @@ impl Report {
                 && marker.gate1_checks.orient.0
                 && marker.gate1_checks.decode.0,
             discovery_outcome: None,
+            photos_import_activity: None,
             succeeded,
             skipped,
             ignored: 0,
@@ -650,6 +653,7 @@ pub(super) fn finish(
     ignored: usize,
     animations: super::fast_vid_original::ArchiveAnimations,
     discovery_outcome: Option<DiscoveryOutcome>,
+    import_activity: foundation::image::PhotosImportActivity,
     execution: anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let execution = execution.and_then(|()| {
@@ -677,7 +681,6 @@ pub(super) fn finish(
         Ok(()) => error,
         Err(execution) => error.context(format!("execution also failed: {execution:#}")),
     })?;
-    report.record_execution(&execution, photos);
     if execution.is_ok() {
         report.discovery_outcome = discovery_outcome;
     }
@@ -696,6 +699,22 @@ pub(super) fn finish(
             report.failed_sources_verified = None;
             report.retention_unknown_reason = Some("animation verification did not finish".into());
         }
+    }
+    let execution = execution.and_then(|()| {
+        if photos && report.failed == 0 && report.unprocessed == 0 && report.discovery_outcome.is_none() {
+            anyhow::ensure!(report.photos_verified > 0 && report.photos_verified == report.succeeded,
+                "PEMIA_DELIVERY_MISMATCH: Photos delivery requested but completed media lack matching library receipts (succeeded={}, skipped={}, verified={})",
+                report.succeeded, report.skipped, report.photos_verified);
+        }
+        Ok(())
+    });
+    report.record_execution(&execution, photos);
+    if photos {
+        report.photos_import_activity = Some(import_activity);
+        println!(
+            "[PHOTOS] this run: submitted={} acknowledged={}; checkpoint: verified={}",
+            import_activity.submitted, import_activity.acknowledged, report.photos_verified
+        );
     }
     let mut payload = serde_json::to_string(&report)?;
     if payload.len() > 16_384 && report.failed_source_proof.take().is_some() {
@@ -765,7 +784,18 @@ pub(super) fn finalize_sources<T, U>(
 mod tests {
     use super::*;
     use anyhow::Context;
-    use foundation::pipeline::verification::{Blake3Entry, SkippedSourceEntry};
+    use foundation::pipeline::verification::{Blake3Entry, Gate1Checks, SkippedSourceEntry};
+
+    fn verified_local_checks() -> Gate1Checks {
+        Gate1Checks {
+            count: true.into(),
+            size: true.into(),
+            blake3: true.into(),
+            metadata: true.into(),
+            orient: true.into(),
+            decode: true.into(),
+        }
+    }
 
     fn partial_marker(root: &std::path::Path, successes: usize) -> WorkingCopyMarker {
         let mut marker =
@@ -816,6 +846,7 @@ mod tests {
                 0,
                 crate::fast_vid_original::ArchiveAnimations::default(),
                 None,
+                foundation::image::PhotosImportActivity::default(),
                 Ok(()),
             )
             .err()
@@ -830,6 +861,7 @@ mod tests {
                 0,
                 crate::fast_vid_original::ArchiveAnimations::default(),
                 None,
+                foundation::image::PhotosImportActivity::default(),
                 Err(anyhow::anyhow!("backend unavailable")),
             )
             .err()
@@ -1078,6 +1110,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut marker = partial_marker(root.path(), 1);
         marker.stage = FastImgStageName::CleanupComplete;
+        marker.gate1_checks = verified_local_checks();
         std::fs::create_dir_all(&marker.src_dir)?;
         let source = marker.src_dir.join("invalid.jpg");
         std::fs::write(&source, b"original failed source")?;
@@ -1100,6 +1133,7 @@ mod tests {
                 0,
                 crate::fast_vid_original::ArchiveAnimations::default(),
                 None,
+                foundation::image::PhotosImportActivity::default(),
                 failure
             )
             .err()
@@ -1327,6 +1361,9 @@ mod tests {
             ),
             (0, 3, 1, 3)
         );
+        let local = Report::from_marker(&marker, false, &[], 0, None)?;
+        assert_eq!((local.succeeded, local.unprocessed), (0, 3));
+        marker.gate1_checks = verified_local_checks();
         let local = Report::from_marker(&marker, false, &[], 0, None)?;
         assert_eq!((local.succeeded, local.unprocessed), (3, 0));
         marker.skipped_sources = marker.failed_sources.clone();

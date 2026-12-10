@@ -46,6 +46,7 @@ pub mod fast_img;
 pub mod vid_delivery;
 
 mod photos_import_metrics;
+pub use photos_import_metrics::PhotosImportActivity;
 
 #[cfg(any(target_os = "macos", test))]
 mod photos_import_schedule;

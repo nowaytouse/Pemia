@@ -132,7 +132,9 @@ where
         entries,
         PhotosImportCheckpointUpdate::SubmissionIntent(request),
     )?;
-    send(request)
+    send(request)?;
+    photos_import_metrics::submitted_media(entries.len());
+    Ok(())
 }
 
 fn checkpoint_with_progress<C>(
@@ -639,6 +641,7 @@ fn finish_import(
 ) -> anyhow::Result<()> {
     let reply = client.finish_request()?;
     let pairs = committed_pairs(request, &reply)?;
+    photos_import_metrics::acknowledged_media(pairs.len());
     photos_import_metrics::swift_transaction(&reply)?;
     require_active_photos_library(library)?;
     for (entry, identifier) in pairs {
@@ -1116,6 +1119,7 @@ mod tests {
         }];
         let request = serde_json::json!({"version":1,"batchID":"synthetic-request"});
         let sends = Cell::new(0);
+        let activity = photos_import_metrics::PhotosImportActivity::snapshot();
         let error = begin_checkpointed_request(
             None,
             &entries,
@@ -1137,6 +1141,7 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("submission-index write failure"));
         assert_eq!(sends.get(), 0);
+        assert_eq!(activity.since().submitted, 0);
 
         let persisted = Cell::new(false);
         begin_checkpointed_request(
@@ -1161,6 +1166,8 @@ mod tests {
             },
         )?;
         assert_eq!(sends.get(), 1);
+        assert_eq!(activity.since().submitted, 1);
+        assert_eq!(activity.since().acknowledged, 0);
         Ok(())
     }
 

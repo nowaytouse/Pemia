@@ -697,7 +697,18 @@ impl Args {
     }
 }
 
+fn validate_photos_route(args: &Args) -> Result<()> {
+    anyhow::ensure!(
+        !args.shortest_path || matches!(args.mode, LaunchMode::FastImg | LaunchMode::FastVid),
+        "PEMIA_DELIVERY_MISMATCH: requested Photos import on a route without a Photos worker"
+    );
+    foundation::delivery_codec_strategy::check_photos_intent(
+        args.shortest_path || advanced_photos_requested(),
+    )
+}
+
 fn validate_media_options(args: &Args) -> Result<()> {
+    validate_photos_route(args)?;
     if advanced_photos_requested() {
         anyhow::ensure!(
             mode_uses_standard_pipeline(&args.mode)
@@ -1958,6 +1969,10 @@ fn finish_standard_workers(
             }
             let scoped = input_audit_session(session, index, plans.len());
             let Some(session) = scoped.as_ref() else {
+                anyhow::ensure!(
+                    !advanced_photos_requested(),
+                    "PEMIA_DELIVERY_MISMATCH: Photos import has no session for its delivery receipt"
+                );
                 continue;
             };
             if advanced_photos_requested() {
@@ -1969,7 +1984,8 @@ fn finish_standard_workers(
                 let run_id = session
                     .run_id()
                     .context("missing advanced Photos run identity")?;
-                let receipt = foundation::advanced_photos::finish(
+                let activity = foundation::image::PhotosImportActivity::snapshot();
+                let outcome = foundation::advanced_photos::finish(
                     &source,
                     output,
                     plan.delete_source,
@@ -1977,11 +1993,22 @@ fn finish_standard_workers(
                     plan.resume || plan.retry,
                     run_id,
                     &img::lossless_converter::verify_advanced_lossless_output,
-                )?;
+                );
+                let activity = activity.since();
+                println!(
+                    "[PHOTOS] this run: submitted={} acknowledged={}",
+                    activity.submitted, activity.acknowledged
+                );
+                let receipt = outcome?;
+                anyhow::ensure!(
+                    receipt.photos_verified != 0 || (scan.img_count == 0 && scan.vid_count == 0),
+                    "PEMIA_DELIVERY_MISMATCH: advanced Photos selection contained media but produced no verified delivery; originals retained"
+                );
                 let receipt = serde_json::json!({
                     "schema_version": 1, "selected_input": std::path::absolute(&plan.inputs[0])?,
                     "output_path": output, "run_id": run_id, "delete_requested": plan.delete_source,
                     "photos_verified": receipt.photos_verified, "source_deleted": receipt.source_deleted,
+                    "photos_import_activity": activity,
                 });
                 session.append_history_event("PEMIA_ADVANCED_PHOTOS_DELIVERY", receipt.clone())?;
                 println!(
@@ -2053,6 +2080,40 @@ fn finish_standard_workers(
 }
 
 /// A clean discovery with no admissions has neither a checkpoint nor an output to verify.
+fn verify_photos_worker_result(
+    report: Option<serde_json::Value>,
+    stats: &ProcessorStats,
+    photos: bool,
+) -> Result<Option<serde_json::Value>> {
+    if photos && stats.exit_code == 0 {
+        let current = report.as_ref().context(
+            "PEMIA_DELIVERY_MISMATCH: Photos worker exited successfully without a delivery receipt",
+        )?;
+        let activity: foundation::image::PhotosImportActivity =
+            serde_json::from_value(current["photos_import_activity"].clone()).context(
+                "PEMIA_DELIVERY_MISMATCH: Photos worker omitted valid current-run import activity",
+            )?;
+        anyhow::ensure!(
+            activity.acknowledged <= activity.submitted,
+            "PEMIA_DELIVERY_MISMATCH: Photos acknowledgements exceed submissions"
+        );
+        // Empty inventory is checked against the filesystem before finalization.
+        if current["discovery_outcome"].as_str() == Some("no_eligible_sources") {
+            anyhow::ensure!(
+                activity.submitted == 0,
+                "PEMIA_DELIVERY_MISMATCH: empty inventory conflicts with Photos submissions"
+            );
+        } else {
+            anyhow::ensure!(
+                stats.succeeded > 0
+                    && current["photos_verified"].as_u64() == Some(u64::try_from(stats.succeeded)?),
+                "PEMIA_DELIVERY_MISMATCH: Photos worker success lacks matching verified library items"
+            );
+        }
+    }
+    Ok(report)
+}
+
 fn fast_img_no_delivery_required(
     report: Option<&serde_json::Value>,
     stats: &ProcessorStats,
@@ -3862,11 +3923,13 @@ fn run_drag_drop_inner(
                             match session
                                 .expect("session")
                                 .record_fast_img_result(&text, &stats)
-                            {
+                                .and_then(|report| {
+                                    verify_photos_worker_result(report, &stats, args.shortest_path)
+                                }) {
                                 Err(error) => {
-                                    eprintln!("[ERROR] fast-img result history failed: {error:#}");
+                                    eprintln!("[ERROR] {error:#}");
                                     first_error =
-                                        Some(error.context("persist fast-img result receipt"));
+                                        Some(error.context("confirm fast-img result receipt"));
                                 }
                                 Ok(report) => {
                                     evidence_available = true;
@@ -4953,6 +5016,7 @@ fn start_leased_session<L>(
 fn main() -> Result<std::process::ExitCode> {
     let args = apply_mode_overrides(Args::parse());
     foundation::entry_guard::require_gui_worker()?;
+    validate_photos_route(&args)?;
     if args.plan_json {
         #[cfg(unix)]
         isolate_preflight_process_group()?;
@@ -5025,6 +5089,19 @@ fn main() -> Result<std::process::ExitCode> {
     let mut dir_lock = None;
 
     let mut run_result = (|| {
+        if args.shortest_path || advanced_photos_requested() {
+            println!(
+                "[PHOTOS] configured=photos route={} preview={} resume={} delete_after_verification={}",
+                if advanced_photos_requested() {
+                    "advanced"
+                } else {
+                    "regular"
+                },
+                args.dry_run,
+                args.retry || args.resume || args.retry_failed,
+                args.delete_source
+            );
+        }
         if args.inputs.is_empty() {
             return run_with_history(&args, Some(&session), || {
                 bail!("at least one input path is required")
@@ -5141,6 +5218,43 @@ mod tests {
     use dev::infra::process_stream::ProcessorByteTotals;
     use foundation::infra::runtime_config::RuntimeConfig;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn photos_route_rejects_silent_local_execution() -> Result<()> {
+        let args = Args::try_parse_from(["pemia", "--mode", "images", "--shortest-path"])?;
+        anyhow::ensure!(validate_photos_route(&args).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn photos_worker_cannot_claim_local_success_as_an_import() -> Result<()> {
+        let stats = ProcessorStats {
+            succeeded: 1,
+            ..Default::default()
+        };
+        let local = || Some(serde_json::json!({"photos_verified": 0}));
+        assert!(verify_photos_worker_result(None, &stats, true).is_err());
+        assert!(verify_photos_worker_result(local(), &stats, true).is_err());
+        verify_photos_worker_result(local(), &stats, false)?;
+        let receipt = |verified, sent, confirmed| {
+            Some(serde_json::json!({
+                "photos_verified": verified, "photos_import_activity": {"submitted": sent, "acknowledged": confirmed}
+            }))
+        };
+        assert!(verify_photos_worker_result(receipt(0, 1, 0), &stats, true).is_err());
+        assert!(verify_photos_worker_result(receipt(1, 0, 1), &stats, true).is_err());
+        assert!(
+            verify_photos_worker_result(
+                Some(serde_json::json!({"photos_verified": 1})),
+                &stats,
+                true
+            )
+            .is_err()
+        );
+        verify_photos_worker_result(receipt(1, 1, 1), &stats, true)?;
+        verify_photos_worker_result(receipt(1, 0, 0), &stats, true)?;
+        Ok(())
+    }
 
     #[test]
     fn advanced_photos_plan_separates_media_and_resumes_only_a_saved_generation() -> Result<()> {

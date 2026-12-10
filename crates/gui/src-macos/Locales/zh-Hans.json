@@ -1,4 +1,6 @@
 {
+  "result.photos_import_activity": "本次提交给导入工具 %@ 项，照片返回标识 %@ 项。",
+  "result.photos_existing_activity": "本次没有发起新导入，已有图库回执 %@ 项。",
   "home.selection.selected": "已选择 %1$@ 项",
   "home.selection.remaining": "已停止，另有 %1$@ 个所选项目尚未处理。",
   "home.delivery.help": "选择输出文件夹、照片图库，或在每个源文件旁生成结果。",

@@ -11,6 +11,7 @@ private var guiPreferences: UserDefaults { ApplicationSession.activePreferences 
 private func nativeChildEnvironment() -> [String: String] {
     var environment = ApplicationSession.current?.childEnvironment() ?? ProcessInfo.processInfo.environment
     environment.removeValue(forKey: "PEMIA_ADVANCED_PHOTOS")
+    environment.removeValue(forKey: "PEMIA_DELIVERY_INTENT")
     environment.removeValue(forKey: "PEMIA_REGULAR_LOCAL_DESTINATION")
     environment["FROM_APP"] = "1"
     let resources = ResourcePreferences(preferences: guiPreferences)
@@ -690,6 +691,9 @@ private struct ProcessorRequest {
     var localOutputParent: String?
     var outputEnvironment: [String: String] {
         var result = ["PEMIA_OUTPUT_NEXT_TO_SOURCE": saveBesideSource ? "1" : "0"]
+        if operationMode.checkpointedMedia || operationMode == .adjacent {
+            result["PEMIA_DELIVERY_INTENT"] = shortestPath || advancedPhotos ? "photos" : "local"
+        }
         // An empty parent explicitly selects the normal output next to the selected input.
         result["PEMIA_LOCAL_OUTPUT_PARENT"] = shortestPath || advancedPhotos ? "" : (localOutputParent ?? "")
         if advancedPhotos { result["PEMIA_ADVANCED_PHOTOS"] = "1" }
@@ -7369,6 +7373,7 @@ private func hasSeriousProcessingDiagnostic(_ line: String) -> Bool {
     let raw = body.replacingOccurrences(of: #"^(?:(?:\[ERROR\]|Error:|Analysis error:|IO error:)\s*)+"#,
         with: "", options: [.regularExpression, .caseInsensitive])
     return isReceiptStorageFailure(raw) || hasMandatoryVerificationFailure(raw)
+        || raw.hasPrefix("PEMIA_DELIVERY_MISMATCH:")
         || raw.range(of: #"(?i)^(?:\[FATAL\]|fatal(?: error)?:|thread .*panicked|panic:|No space left on device|Permission denied|database is (?:locked|corrupt)|SQLite.*(?:corrupt|malformed))"#,
                      options: .regularExpression) != nil
         || raw.hasPrefix("[LOG] final processing summary write failed:")
@@ -11004,7 +11009,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                 ? backupField.stringValue : nil,
             ultimate: ultimateCheck.state == .on,
             verbose: true,
-            shortestPath: shortestPathCheck.state == .on,
+            shortestPath: selectedOperation.checkpointedMedia && deliveryChoice.selectedSegment == 1,
             resume: developerMode && resumeCheck.state == .on,
             fresh: isFastImgPhotosSelection ? hasExplicitPhotosFreshSelection : developerMode && freshCheck.state == .on,
             archive: false,
@@ -12512,7 +12517,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             if lastRequest?.advancedPhotos == true && batchResults.mandatoryEvidenceConflict {
                 processEndedWithError = true
                 setLocalizedStatus("result.unconfirmed")
-                appendLog("[WARN] " + localized("home.delivery.photos_unconfirmed"), captureDiagnostics: false)
+                appendLog("[FAIL] " + localized("home.delivery.photos_unconfirmed"))
             } else if batchResults.hasFailure {
                 setLocalizedStatus(batchResults.hasPartialSuccess ? "result.partially_completed"
                     : (batchResults.hasFileFailures ? "result.finished_with_failures" : "result.stopped_with_error"))
@@ -12985,6 +12990,11 @@ private final class AppController: NSObject, NSWindowDelegate {
            !batchResults.advancedPhotosInvalid, terminalExit == 0, normalExit, !batchResults.mandatoryEvidenceConflict {
             batchOverviewDelivery.stringValue = receipt.summary
             batchOverviewDelivery.isHidden = emptyAdvancedPhotos
+        }
+        if photos, batchResults.fastDeliveries.count == 1, !batchResults.fastDeliveryInvalid,
+           let receipt = batchResults.fastDeliveries.first, let activity = receipt.photosImportActivity {
+            batchOverviewDelivery.stringValue = (batchOverviewDelivery.isHidden ? "" : batchOverviewDelivery.stringValue + "\n") + activity.summary(verified: receipt.photosVerified)
+            batchOverviewDelivery.isHidden = false
         }
         for label in [batchOverviewTitle, batchOverviewCounts, batchOverviewDelivery, batchOverviewCleanup] {
             label.toolTip = label.stringValue
@@ -15920,8 +15930,12 @@ private final class AppController: NSObject, NSWindowDelegate {
         }
         deliveryChoice.selectedSegment = 1
         deliveryChanged()
-        guard try request().shortestPath, try request().outputEnvironment["PEMIA_REGULAR_LOCAL_DESTINATION"] == nil else {
-            throw HostError(message: "Photos delivery inherited a local destination")
+        shortestPathCheck.state = .off
+        let visiblePhotos = try request()
+        guard visiblePhotos.shortestPath, visiblePhotos.outputEnvironment["PEMIA_DELIVERY_INTENT"] == "photos",
+              visiblePhotos.outputEnvironment["PEMIA_REGULAR_LOCAL_DESTINATION"] == nil,
+              try ProcessorCommand.arguments(from: visiblePhotos).contains("--shortest-path") else {
+            throw HostError(message: "The visible Photos destination did not select the import worker")
         }
         shortestPathCheck.state = originalPhotosState
         freshCheck.state = originalFreshState
