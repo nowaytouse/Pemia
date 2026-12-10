@@ -18,6 +18,31 @@ pub struct FinalDecodeReceipt {
     execution: FinalJpegDecode,
 }
 
+fn delivered_output(
+    marker: &WorkingCopyMarker,
+    source: &str,
+) -> Result<(String, std::path::PathBuf)> {
+    let rel = marker
+        .blake3_log
+        .get(source)
+        .and_then(|outcome| outcome.out_rel.as_ref())
+        .context("Final JPEG decode has no recorded output")?;
+    if marker.in_source_directory {
+        let published =
+            crate::pipeline::verification::in_place_delivery_relative_path(Path::new(rel))?;
+        let path = marker.src_dir.join(&published);
+        Ok((
+            published
+                .into_os_string()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("invalid in-place delivery name"))?,
+            path,
+        ))
+    } else {
+        Ok((rel.clone(), marker.working_copy.join(rel)))
+    }
+}
+
 impl FinalDecodeReceipt {
     pub(super) fn from_execution(
         marker: &WorkingCopyMarker,
@@ -30,11 +55,7 @@ impl FinalDecodeReceipt {
             schema_version: 1,
             task_key: task_key.to_owned(),
             source_relative: source.to_owned(),
-            output_relative: marker
-                .blake3_log
-                .get(source)
-                .and_then(|v| v.out_rel.clone())
-                .context("Final JPEG decode has no recorded output")?,
+            output_relative: delivered_output(marker, source)?.0,
             attempt: attempt.cloned(),
             execution: execution.clone(),
         };
@@ -51,7 +72,7 @@ impl FinalDecodeReceipt {
         let command = &proof.decoder;
         super::jpeg_execution::validate_invocation(command)?;
         let argv = &command.argv;
-        let expected_input = marker.working_copy.join(&self.output_relative);
+        let (expected_relative, expected_input) = delivered_output(marker, source)?;
         let temp = Path::new(&argv[1]);
         ensure!(
             self.schema_version == 1
@@ -59,7 +80,7 @@ impl FinalDecodeReceipt {
                 && self.source_relative == source
                 && marker.strategy == "jxl"
                 && marker.primary_cleanup_journal
-                && outcome.out_rel.as_deref() == Some(&self.output_relative)
+                && self.output_relative == expected_relative
                 && outcome.src == proof.source_blake3
                 && outcome.out == proof.output_blake3
                 && proof.source_blake3 == proof.reconstructed_blake3

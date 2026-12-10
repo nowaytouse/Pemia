@@ -1863,7 +1863,7 @@ pub fn convert_to_mp4_matched(
                     "   Skipping: {} pure media larger than input by {:.1}% (allowed growth: {} bytes)",
                     codec_name,
                     size_increase_pct,
-                    foundation::constants::DEFAULT_SIZE_TOLERANCE_BYTES
+                    foundation::exploration_policy::configured_size_tolerance_bytes()
                 );
             } else {
                 log_detail!(
@@ -2437,7 +2437,7 @@ pub fn convert_to_gif_apple_compat(input: &Path, options: &ConvertOptions) -> Re
             if options.allow_size_tolerance() {
                 log_detail!(
                     "   Skipping: GIF pure media larger than input by {size_increase_pct:.1}% (allowed growth: {} bytes)",
-                    foundation::constants::DEFAULT_SIZE_TOLERANCE_BYTES,
+                    foundation::exploration_policy::configured_size_tolerance_bytes(),
                 );
             } else {
                 log_detail!(

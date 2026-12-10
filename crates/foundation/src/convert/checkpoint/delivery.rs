@@ -100,6 +100,12 @@ pub struct DeliveryInputs {
 }
 
 impl DeliveryInputs {
+    /// Match the saved observation to its source root and relative path.
+    #[must_use]
+    pub fn matches_source(&self, root: &Path, relative: &Path) -> bool {
+        self.root == root && self.source.relative == relative
+    }
+
     /// Capture the source and the unique XMP/AAE selections from a checked index.
     ///
     /// # Errors

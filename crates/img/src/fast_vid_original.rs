@@ -102,6 +102,8 @@ pub(super) fn verify_local(
     options: FastImgRunOptions<'_>,
     original: FastVidOriginal,
 ) -> Result<()> {
+    use foundation::delivery_codec_strategy::RegularLocalDestination;
+    let destination = RegularLocalDestination::requested()?;
     let label = original.label();
     validate_selection(options.input)?;
     let scope = FastImgInputScope::observe(options.input, options.recursive.0)?;
@@ -115,6 +117,7 @@ pub(super) fn verify_local(
     let (observed, witness) = scope.into_scan();
     let mut ignored = Vec::new();
     let mut skipped = 0;
+    let mut eligible = Vec::new();
     let mut failed = 0;
     if options.dry_run.0 {
         println!("[DRY RUN ] Verify {label} originals and keep them in place.");
@@ -127,6 +130,9 @@ pub(super) fn verify_local(
             .map_err(anyhow::Error::from)
             .and_then(|()| probe_original(original, path))
         {
+            Ok(OriginalProbe::Eligible(format)) if destination.is_some() && !options.dry_run.0 => {
+                eligible.push((source, format));
+            }
             Ok(OriginalProbe::Eligible(_)) => {
                 skipped += 1;
                 println!(
@@ -147,18 +153,99 @@ pub(super) fn verify_local(
     }
     witness.verify_unchanged()?;
     validate_selection(options.input)?;
+    let mut delivered = 0;
+    if let Some(destination) = destination.filter(|_| !eligible.is_empty()) {
+        let output = match destination {
+            RegularLocalDestination::InPlace => root.clone(),
+            RegularLocalDestination::Adjacent => {
+                let path = foundation::pipeline::verification::resolve_fresh_working_copy_dir_for_delivery(options.input, false)?;
+                std::fs::create_dir(&path).context("create a new directory for VID originals")?;
+                path
+            }
+        };
+        println!("[DELIVER ] verified VID originals: {}", output.display());
+        let writer = foundation::metadata::ScannedCopyRoot::open(&output)?;
+        for (source, format) in eligible {
+            foundation::batch_control::checkpoint()?;
+            let rel = source.path().strip_prefix(&root)?;
+            match deliver_local_original(
+                source,
+                rel,
+                format,
+                &output,
+                &writer,
+                options.delete_source.0,
+            ) {
+                Ok(true) => delivered += 1,
+                Ok(false) => skipped += 1,
+                Err(error) => {
+                    report_failure(source.path(), &rel.to_string_lossy(), &error.to_string());
+                    failed += 1;
+                }
+            }
+        }
+    }
     let expected_ignored = observed
         .len()
-        .checked_sub(skipped + failed)
+        .checked_sub(delivered + skipped + failed)
         .context("overlapping Fast VID local verification results")?;
     let ignored = IgnoredInventory::new(&root, ignored, expected_ignored)?;
     ignored.emit_markers_from_environment()?;
-    super::fast_img_result::print_processor_counts(0, skipped, failed, ignored.count(), 0);
+    super::fast_img_result::print_processor_counts(delivered, skipped, failed, ignored.count(), 0);
     anyhow::ensure!(
         failed == 0,
         "Local {label} verification failed for {failed} file(s); originals retained."
     );
     Ok(())
+}
+
+fn deliver_local_original(
+    source: &AdmittedImageFile,
+    relative: &Path,
+    format: foundation::image::format_detect::FormatKind,
+    root: &Path,
+    writer: &foundation::metadata::ScannedCopyRoot,
+    delete: bool,
+) -> Result<bool> {
+    use foundation::metadata::find_xmp_and_aae;
+    use foundation::pipeline::verification::FinalInputObservation;
+    let extension = match format {
+        foundation::image::format_detect::FormatKind::Gif => "gif",
+        foundation::image::format_detect::FormatKind::Mov => "mov",
+        _ => anyhow::bail!("unrecognized VID original"),
+    };
+    let target = if relative
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
+    {
+        relative.to_owned()
+    } else {
+        relative.with_extension(extension)
+    };
+    let output = root.join(&target);
+    source.verify_regular_file_unchanged()?;
+    let original = FinalInputObservation::capture(source.path())?;
+    if source.path() == output {
+        // An already correctly named original is the only copy in this delivery mode.
+        return Ok(false);
+    }
+    let companions = find_xmp_and_aae(source.path())?;
+    let published = writer.publish(&target, &original)?;
+    for path in companions.xmp.iter().chain(companions.aae.iter()) {
+        let rel = target.with_extension(path.extension().context("invalid companion name")?);
+        writer.publish(&rel, &FinalInputObservation::capture(path)?)?;
+    }
+    if delete {
+        let delivery = FinalInputObservation::capture(&output)?;
+        anyhow::ensure!(
+            original.blake3() == delivery.blake3(),
+            "VID copy differs; source retained"
+        );
+        original.verify_unchanged()?;
+        source.verify_regular_file_unchanged()?;
+        foundation::conversion::safe_delete_original(source.path(), &output, 1)?;
+    }
+    Ok(published || delete)
 }
 
 /// An original-delivery task with receipts for its entire immutable plan only needs to reverify its
@@ -350,6 +437,55 @@ mod tests {
     const HEADER: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff";
     const FRAME: &[u8] = b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00";
     const FRAME_2: &[u8] = b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00";
+
+    #[test]
+    fn local_original_custody_uses_verified_content_and_explicit_deletion() -> Result<()> {
+        use foundation::image::format_detect::FormatKind;
+        use foundation::metadata::ScannedCopyRoot;
+
+        let temp = tempfile::tempdir()?;
+        let source_root = temp.path().join("input");
+        let output_root = temp.path().join("output");
+        fs::create_dir(&source_root)?;
+        fs::create_dir(&output_root)?;
+        let relative = Path::new("animated.mp4");
+        let input = source_root.join(relative);
+        let bytes = [HEADER, FRAME, FRAME_2, b";"].concat();
+        fs::write(&input, &bytes)?;
+        let admitted = AdmittedImageFile::from_metadata(&input, &fs::metadata(&input)?)?;
+        let writer = ScannedCopyRoot::open(&output_root)?;
+        let deliver = |delete| {
+            deliver_local_original(
+                &admitted,
+                relative,
+                FormatKind::Gif,
+                &output_root,
+                &writer,
+                delete,
+            )
+        };
+        let output = output_root.join("animated.gif");
+        fs::write(&output, b"occupied")?;
+        assert!(deliver(true).is_err());
+        assert_eq!(fs::read(&input)?, bytes);
+        assert_eq!(fs::read(&output)?, b"occupied");
+        fs::remove_file(&output)?;
+        assert!(deliver(false)?);
+        assert_eq!(fs::read(&input)?, fs::read(&output)?);
+        assert!(deliver(true)?);
+        assert!(!input.try_exists()?);
+        let retained = AdmittedImageFile::from_metadata(&output, &fs::metadata(&output)?)?;
+        assert!(!deliver_local_original(
+            &retained,
+            Path::new("animated.gif"),
+            FormatKind::Gif,
+            &output_root,
+            &writer,
+            true
+        )?);
+        assert_eq!(fs::read(output)?, bytes);
+        Ok(())
+    }
 
     #[test]
     fn valid_gifs_alone_enter_original_delivery_without_any_encoder_probe() -> Result<()> {

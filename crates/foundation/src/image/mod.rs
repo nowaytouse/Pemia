@@ -40,6 +40,8 @@ pub mod animated_image_quality_features;
 
 pub mod candidate_comparator;
 
+pub mod advanced_local_delete;
+pub mod advanced_photos;
 pub mod fast_img;
 pub mod vid_delivery;
 

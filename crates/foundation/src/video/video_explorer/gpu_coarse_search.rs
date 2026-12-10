@@ -3290,14 +3290,14 @@ impl<'a> CpuFineTuneSession<'a> {
         super::calc_change_pct_for_input_size(self.input_pure_media_size, size)
     }
 
-    const fn size_policy(&self) -> SizePolicy {
+    fn size_policy(&self) -> SizePolicy {
         SizePolicy::strict_or_allow_growth(
             self.allow_size_tolerance,
-            crate::constants::DEFAULT_SIZE_TOLERANCE_BYTES,
+            crate::exploration_policy::configured_size_tolerance_bytes(),
         )
     }
 
-    const fn candidate_fits(&self, size: u64) -> bool {
+    fn candidate_fits(&self, size: u64) -> bool {
         self.size_policy().fits(size, self.input_pure_media_size)
     }
 
@@ -5022,7 +5022,7 @@ impl<'a> CpuFineTuneSession<'a> {
         Ok(size)
     }
 
-    const fn classify_final_domain_size(&self, size: u64) -> ProbeOutcome<u64, String> {
+    fn classify_final_domain_size(&self, size: u64) -> ProbeOutcome<u64, String> {
         if self.candidate_fits(size) {
             ProbeOutcome::Fits(size)
         } else {
@@ -5400,7 +5400,7 @@ impl<'a> CpuFineTuneSession<'a> {
 
         let size_policy = SizePolicy::strict_or_allow_growth(
             allow_size_tolerance,
-            crate::constants::DEFAULT_SIZE_TOLERANCE_BYTES,
+            crate::exploration_policy::configured_size_tolerance_bytes(),
         );
 
         crate::log_info!(

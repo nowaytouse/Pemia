@@ -148,10 +148,8 @@ pub(crate) enum Commands {
     /// An explicitly enabled size budget allows growth up to the configured byte limit.
     /// Confirmed-lossy modern stills can be delivered to Photos in their original format.
     ///
-    /// Locked decisions: D1=Photos import only with shortest-path,
-    /// D2=abort on delete failure, D3=exact JBRD plus orientation audit,
-    /// D4=Rust-only, D5=subcommand,
-    /// D6=verified source delete mandatory, D7=content-based admission.
+    /// Sources are retained by default. Explicit source cleanup requires a fresh
+    /// delivery proof for the selected destination.
     #[command(name = "fast-img")]
     FastImg {
         /// Input directory or static image. JXL accepts JPEG, reconstructible JXL,
@@ -164,7 +162,7 @@ pub(crate) enum Commands {
         #[arg(short, long)]
         output: Option<PathBuf>,
 
-        /// Deprecated for fast-img; verified source cleanup is mandatory.
+        /// Delete source files only after successful delivery verification.
         #[arg(long, default_value_t = false)]
         delete_source: bool,
 

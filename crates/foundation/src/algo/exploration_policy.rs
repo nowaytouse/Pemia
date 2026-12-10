@@ -15,6 +15,14 @@ pub enum SizePolicy {
     AllowGrowth { max_extra_bytes: u64 },
 }
 
+/// VID selectors and final verification must use the same configured byte ceiling.
+#[must_use]
+pub fn configured_size_tolerance_bytes() -> u64 {
+    crate::runtime_config::active().map_or(crate::constants::DEFAULT_SIZE_TOLERANCE_BYTES, |cfg| {
+        cfg.img.size_tolerance_bytes
+    })
+}
+
 impl SizePolicy {
     /// A saved zero-byte budget permits equality; a disabled budget requires a smaller file.
     #[must_use]

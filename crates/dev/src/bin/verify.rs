@@ -681,7 +681,7 @@ fn verified_fast_img_aae_outputs(
     let Some(marker) = marker
         .and_then(|value| serde_json::from_value::<WorkingCopyMarker>(value.clone()).ok())
         .filter(|marker| {
-            marker.is_terminal()
+            marker.is_delivery_complete()
                 && marker.src_dir == source
                 && marker.working_copy == output
                 && marker.strategy == strategy
@@ -868,7 +868,7 @@ fn verify_vid_original_admissions(
         .context("unsupported Fast VID original strategy")?;
 
     anyhow::ensure!(
-        marker.is_terminal()
+        marker.is_delivery_complete()
             && marker.primary_source_count() == 0
             && marker.recorded_source_count() == 0
             && marker.photos_imported_assets.is_empty()
@@ -1000,7 +1000,7 @@ fn run_fast_img_delivery_check_for_scope(
         let marker = foundation::pipeline::verification::read_marker(&optimized_dir)
             .context(IntegrityUnavailableReason::Checkpoint)?;
         anyhow::ensure!(
-            marker.is_terminal()
+            marker.is_delivery_complete()
                 && marker.strategy == strategy
                 && marker.working_copy == optimized_dir,
             IntegrityUnavailableReason::Checkpoint
@@ -1325,12 +1325,74 @@ fn run_fast_img_delivery_check_for_scope(
     let mut tier2_recorded = 0;
     let mut tier2_pending = false;
     let mut tier2_unexpected_remaining = Vec::new();
+    let mut tier2_delivered_retained = 0;
     let mut tier2_missing_proof = Vec::new();
     let mut tier2_unresolved = Vec::new();
     let mut tier2_retained = 0;
     let mut tier2_failed_count = 0;
 
+    if let Some(marker) = marker_opt
+        .as_ref()
+        .filter(|m| m["in_source_directory"] == true)
+    {
+        use foundation::pipeline::verification::{
+            in_place_delivery_relative_path, validate_no_symlink_components,
+            verify_regular_file_blake3,
+        };
+        let outputs = marker["blake3_log"]
+            .as_object()
+            .context("missing in-place delivery manifest")?;
+        for entry in outputs.values() {
+            foundation::batch_control::checkpoint()?;
+            let relative = Path::new(
+                entry["out_rel"]
+                    .as_str()
+                    .context("missing in-place output path")?,
+            );
+            let target = in_place_delivery_relative_path(relative)?;
+            validate_no_symlink_components(&source_dir, &target).map_err(anyhow::Error::msg)?;
+            let delivered = source_dir.join(&target);
+            verify_regular_file_blake3(
+                &delivered,
+                entry["out"].as_str().context("missing delivery digest")?,
+            )?;
+            let staged = optimized_dir.join(relative);
+            let sidecars = foundation::metadata::find_xmp_and_aae(&staged)?;
+            for path in sidecars.xmp.iter().chain(sidecars.aae.iter()) {
+                let companion =
+                    target.with_extension(path.extension().context("missing sidecar extension")?);
+                validate_no_symlink_components(&source_dir, &companion)
+                    .map_err(anyhow::Error::msg)?;
+                let original =
+                    foundation::pipeline::verification::FinalInputObservation::capture(path)?;
+                verify_regular_file_blake3(&source_dir.join(companion), original.blake3())?;
+                original.verify_unchanged()?;
+            }
+        }
+    }
+
+    let retained_delivery = marker_opt.as_ref().is_some_and(|marker| {
+        marker["retained_delivery_complete"].as_bool() == Some(true)
+            && marker["delete_source"].as_bool() != Some(true)
+            && marker["tier2_in_progress"].as_bool() != Some(true)
+    });
     if let Some(ref m) = marker_opt {
+        if retained_delivery {
+            let typed: foundation::pipeline::verification::WorkingCopyMarker =
+                serde_json::from_value(m.clone())?;
+            for (rel, entry) in &typed.blake3_log {
+                foundation::pipeline::verification::validate_no_symlink_components(
+                    &source_dir,
+                    Path::new(rel),
+                )
+                .map_err(anyhow::Error::msg)?;
+                foundation::pipeline::verification::verify_regular_file_blake3(
+                    &source_dir.join(rel),
+                    &entry.src,
+                )
+                .context("retained source differs from its delivery receipt")?;
+            }
+        }
         recorded_source_jpegs = m
             .get("src_jpeg_count")
             .and_then(serde_json::Value::as_u64)
@@ -1386,6 +1448,18 @@ fn run_fast_img_delivery_check_for_scope(
                     }
                 })();
                 match source_status {
+                    Ok(true) if retained_delivery && has_uuid => {
+                        let expected = item
+                            .get("blake3")
+                            .and_then(serde_json::Value::as_str)
+                            .context("retained original has no source hash")?;
+                        foundation::pipeline::verification::verify_regular_file_blake3(
+                            &source_dir.join(rel),
+                            expected,
+                        )
+                        .context("retained original differs from its delivery receipt")?;
+                        tier2_delivered_retained += 1;
+                    }
                     Ok(true) => tier2_unexpected_remaining.push(rel.to_string()),
                     Ok(false) if !has_uuid => tier2_missing_proof.push(rel.to_string()),
                     Ok(false) => {}
@@ -1437,6 +1511,15 @@ fn run_fast_img_delivery_check_for_scope(
         };
 
         recorded_source_jpegs = u64::try_from(typed.primary_source_count())?;
+        if retained_delivery {
+            for admission in context.admissions().values().filter(|admission| {
+                admission.route == Some(FailedRetrySourceRoute::Primary)
+                    && typed.blake3_log.contains_key(&admission.source_rel)
+            }) {
+                verify_failed_retry_admission(&source_dir, admission)
+                    .context("retained retry source or companion changed")?;
+            }
+        }
         let receipts = typed
             .tier2_imported_assets
             .iter()
@@ -1458,6 +1541,11 @@ fn run_fast_img_delivery_check_for_scope(
                 receipts.contains(rel.as_str()),
                 typed.tier2_failed_sources.get(rel),
             ) {
+                (true, None) if retained_delivery => {
+                    if let Err(error) = verify_failed_retry_admission(&source_dir, admission) {
+                        tier2_unresolved.push((rel.as_str(), format!("{error:#}")));
+                    }
+                }
                 (true, None) if absent.contains(rel) => {
                     let verification = (|| -> Result<()> {
                         if let FailedRetrySidecar::Present { relative_path, .. } = &admission.xmp {
@@ -1498,7 +1586,7 @@ fn run_fast_img_delivery_check_for_scope(
                 )),
             }
         }
-        if !typed.is_terminal() && tier2_unresolved.is_empty() {
+        if !typed.is_delivery_complete() && tier2_unresolved.is_empty() {
             report.push_str(
                 "  - The failed-only child still has pending delivery or source cleanup\n",
             );
@@ -1532,7 +1620,7 @@ fn run_fast_img_delivery_check_for_scope(
             skipped_sources_present.push(path.clone());
         } else if failed_source_rels.contains(&rel) {
             failed_sources_present.push(path.clone());
-        } else {
+        } else if !(retained_delivery && successful_source_rels.contains(&rel)) {
             unexpected_source_true_jpegs.push(path.clone());
         }
     }
@@ -1589,8 +1677,10 @@ fn run_fast_img_delivery_check_for_scope(
     stats.optimized_files = optimized_outputs.len();
     stats.skipped_sources = skipped_source_rels.len();
     stats.failed_sources = failed_source_rels.len() + tier2_failed_count;
-    stats.source_remaining_files =
-        source_true_jpegs.len() + tier2_retained + tier2_unexpected_remaining.len();
+    stats.source_remaining_files = source_true_jpegs.len()
+        + tier2_retained
+        + tier2_delivered_retained
+        + tier2_unexpected_remaining.len();
     stats.source_probe_errors = source_probe_errors.len();
     stats.optimized_probe_errors = optimized_probe_errors.len();
     stats.extra = unexpected_outputs.len() + optimized_probe_errors.len();
@@ -1636,7 +1726,7 @@ fn run_fast_img_delivery_check_for_scope(
     integrity_failures += tier2_unresolved.len() + usize::from(tier2_pending);
     if routed_child
         .as_ref()
-        .is_some_and(|marker| !marker.is_terminal())
+        .is_some_and(|marker| !marker.is_delivery_complete())
     {
         integrity_failures += 1;
     }
@@ -1676,7 +1766,7 @@ fn run_fast_img_delivery_check_for_scope(
         && tier2_unresolved.is_empty()
         && routed_child
             .as_ref()
-            .is_none_or(|marker| marker.is_terminal())
+            .is_none_or(|marker| marker.is_delivery_complete())
         && source_probe_errors.is_empty()
         && optimized_probe_errors.is_empty();
     stats.count_matches_with_handoff = count_matches;
@@ -1918,16 +2008,22 @@ fn run_fast_img_delivery_check_for_scope(
             foundation::batch_control::checkpoint()?;
             report.push_str("  - Current Photos UUIDs and complete original-resource bytes were freshly verified\n");
         }
-        stats.tier2_verified_deleted =
+        stats.tier2_verified_deleted = if retained_delivery {
+            0
+        } else {
             foundation::fast_img_store::verify_tier2_cleanup_completion_count(&typed)
-                .context(IntegrityUnavailableReason::Checkpoint)?;
+                .context(IntegrityUnavailableReason::Checkpoint)?
+        };
         if original_admissions.is_some() {
             stats.optimized_files = tier2_recorded;
             stats.matched = tier2_recorded;
             stats.verified_deleted_sources = stats.tier2_verified_deleted;
         }
-        stats.tier2_verified_absent_without_unlink =
-            tier2_recorded.saturating_sub(stats.tier2_verified_deleted);
+        stats.tier2_verified_absent_without_unlink = if retained_delivery {
+            0
+        } else {
+            tier2_recorded.saturating_sub(stats.tier2_verified_deleted)
+        };
         report.push_str(&format!(
             "{} {delivery_name} DELIVERY INVARIANTS PASS\n",
             pick_symbol("✓", "[OK]")
@@ -1937,6 +2033,8 @@ fn run_fast_img_delivery_check_for_scope(
             report.push_str(&format!(
                 "  - Recorded local outputs absent now: {observed_absent_outputs}. Current Photos originals cover them.\n"
             ));
+        } else if retained_delivery {
+            report.push_str("  - Verified source files remain in place\n");
         } else if original_admissions.is_none() {
             report.push_str(&format!(
                 "  - All non-skipped/non-failed primary source {source_kind} were successfully deleted\n"
@@ -4465,6 +4563,32 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         assert_eq!(
             stats.count_status_label.as_deref(),
             Some("FAST_VID_HEVC_MOV_ORIGINAL_DELIVERY")
+        );
+        fs::write(source.join("clip.other"), b"synthetic original")?;
+        marker.stage = FastImgStageName::Gate3Passed;
+        marker.retained_delivery_complete = true;
+        write_marker_atomic(&marker)?;
+        let retained = run_fast_img_delivery_check_with(
+            &source,
+            &output,
+            &mut String::new(),
+            "videos_only",
+            "hevc-mov",
+            |_| Ok(()),
+        )?;
+        assert!(!retained.has_warnings);
+        assert_eq!(retained.source_remaining_files, 1);
+        fs::write(source.join("clip.other"), b"changed original")?;
+        assert!(
+            run_fast_img_delivery_check_with(
+                &source,
+                &output,
+                &mut String::new(),
+                "videos_only",
+                "hevc-mov",
+                |_| Ok(())
+            )
+            .is_err()
         );
         admission.xmp = None;
         assert!(!admission.matches_fast_vid_receipt(FastVidOriginal::HevcMov, &asset));

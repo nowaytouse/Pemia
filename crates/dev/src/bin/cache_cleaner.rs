@@ -63,6 +63,9 @@ const ANIMATION_CACHE_EXTENSIONS: &[&str] =
     group(clap::ArgGroup::new("pruning_action").args(["prune", "preview_prune"]))
 )]
 struct Args {
+    #[arg(long, requires_all = ["yes", "json"], conflicts_with_all = ["core_recovery", "migrate_core_state", "snapshot_core_origin_repair", "repair_core_origin", "check_core_backup", "local_backup", "history_operation", "stats", "pruning_action", "check_integrity", "path", "postgres", "purge_animation_cache", "purge_session_state", "config", "no_config"])]
+    reset_local_databases: bool,
+
     #[arg(long, requires_all = ["history_directory", "json"], conflicts_with_all = ["local_backup", "stats", "prune", "preview_prune", "check_integrity", "path", "postgres", "purge_animation_cache", "purge_session_state", "yes", "config", "no_config", "cache_max_bytes", "cache_ttl_seconds"], help = "Prepare existing History WAL access files for read-only readers without creating a database, migrating its schema or changing history rows")]
     history_prepare_readonly: bool,
 
@@ -1484,6 +1487,110 @@ fn open_active_cache_for_maintenance(
         .transpose()
 }
 
+/// Clear records in existing, recognized stores only. Keep each file and its identity.
+fn reset_local_databases(root: &Path) -> Result<serde_json::Value> {
+    use dev::infra::history_store::{HISTORY_DATABASE, inspect_history_store};
+    use foundation::mfb_sqlite_store::{CACHE_STORE_FILE_NAME, verify_formal_store_connection};
+
+    let cache = root.join("cache");
+    let history = root.join("logs");
+    let status = cache_status(&cache)?;
+    let history_exists = inspect_history_store(&history, false)?.exists;
+    let paths = [
+        core_store_for_cache(&cache)?,
+        history.join(HISTORY_DATABASE),
+        cache.join(CACHE_STORE_FILE_NAME),
+    ];
+    let tables: [&[&str]; 3] = [
+        &[
+            "fast_img_retry_sources",
+            "fast_img_retry_tasks",
+            "fast_img_photos_uncertain",
+            "fast_img_photos_entries",
+            "fast_img_photos_requests",
+            "fast_img_photos_receipts",
+            "fast_img_source_outcomes",
+            "fast_img_final_jpeg_decode",
+            "fast_img_migrations",
+            "fast_img_jpeg_execution",
+            "fast_img_avif_execution",
+            "fast_img_admission_aae",
+            "fast_img_admission_xmp",
+            "fast_img_admission",
+            "fast_img_pending_publications",
+            "fast_img_primary_results",
+            "fast_img_primary_cleanup",
+            "fast_img_tier2_cleanup",
+            "fast_img_tier2_failures",
+            "fast_img_tasks",
+            "blob_store",
+        ],
+        &[
+            "history_session_ownership_v1",
+            "history_output",
+            "history_events",
+            "history_sessions",
+            "history_removed_sessions_v1",
+        ],
+        &["blob_store"],
+    ];
+    let expected = [
+        status.database.is_some(),
+        history_exists,
+        status.rebuildable_database.is_some(),
+    ];
+    let mut stores = Vec::new();
+    for (index, path) in paths.iter().enumerate() {
+        managed_database_bytes(path)?;
+        anyhow::ensure!(
+            regular_file_size(path)?.is_some() == expected[index],
+            "database changed during reset"
+        );
+        if expected[index] {
+            let conn = open_cache_connection(path, false)?;
+            conn.execute_batch(
+                "PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA synchronous=FULL;",
+            )?;
+            stores.push((index, conn));
+        }
+    }
+    let mut transactions = Vec::new();
+    let mut counts = [0u64; 3];
+    for (index, conn) in &mut stores {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if *index == 0 {
+            verify_formal_store_connection(root, &paths[0], &tx)?;
+            validate_cache_schema(&tx)?;
+        } else if *index == 1 {
+            dev::infra::history_store::validate_history_reset_target(&tx)?;
+        } else if *index == 2 {
+            foundation::mfb_sqlite_store::validate_rebuildable_cache_schema(&tx)?;
+        }
+        let existing = tx.prepare("SELECT CASE WHEN type='table' THEN name ELSE 'unrecognized_schema_object' END FROM sqlite_schema WHERE type IN ('table','view','trigger') AND name NOT GLOB 'sqlite_*'")?
+            .query_map([], |row| row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        anyhow::ensure!(
+            existing
+                .iter()
+                .all(|name| tables[*index].contains(&name.as_str())
+                    || (*index == 0 && name == "store_metadata")
+                    || (*index == 2 && name == "cache_metadata")),
+            "database contains unrecognized objects; reset cancelled"
+        );
+        for table in tables[*index] {
+            if existing.iter().any(|name| name == table) {
+                counts[*index] += u64::try_from(tx.execute(&format!("DELETE FROM {table}"), [])?)?;
+            }
+        }
+        transactions.push((*index, tx));
+    }
+    for (index, tx) in transactions {
+        tx.commit().with_context(|| format!("reset commit failed for store {index}; earlier stores may already be empty, retry to finish"))?;
+    }
+    Ok(
+        serde_json::json!({"reset_local_databases":true, "core_rows":counts[0], "history_rows":counts[1], "cache_rows":counts[2]}),
+    )
+}
+
 fn purge_local_cache(cache_dir: &Path, target: Option<&Path>) -> Result<CacheStatus> {
     // Validate the entire managed scope before deleting; unknown namespaces/files are state, not cache.
     let before = cache_status(cache_dir)?;
@@ -1760,6 +1867,13 @@ fn run(args: Args) -> Result<()> {
             || args.history_prepare_readonly,
         "--history-directory requires an explicit History operation; no action taken"
     );
+    if args.reset_local_databases {
+        let _lease = foundation::production_lock::acquire_production_lease()
+            .context("finish the active media task before clearing local databases")?;
+        let receipt = reset_local_databases(&get_mfb_state_root()?)?;
+        println!("{}", serde_json::to_string(&receipt)?);
+        return Ok(());
+    }
     if args.history_prepare_readonly {
         let directory = args
             .history_directory
@@ -2333,6 +2447,50 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         None
+    }
+
+    #[test]
+    fn reset_local_databases_requires_consent_and_clears_only_managed_rows() -> Result<()> {
+        assert!(Args::try_parse_from(["cache_cleaner", "--reset-local-databases"]).is_err());
+        assert!(
+            Args::try_parse_from([
+                "cache_cleaner",
+                "--reset-local-databases",
+                "--yes",
+                "--json",
+                "--stats"
+            ])
+            .is_err()
+        );
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let cache = healthy_cache_fixture(root);
+        let logs = root.join("logs");
+        fs::create_dir(&logs)?;
+        dev::infra::history_store::append_history_event(
+            &logs,
+            "synthetic",
+            r#"MFB_HISTORY_CONTEXT={"schema_version":1}"#,
+        )?;
+        let other = root.join("unmanaged.sqlite");
+        fs::write(&other, b"unrelated fixture")?;
+        let hist = Connection::open(logs.join(dev::infra::history_store::HISTORY_DATABASE))?;
+        hist.execute_batch("CREATE TABLE private_data (v TEXT)")?;
+        assert!(reset_local_databases(root).is_err());
+        let core = Connection::open(cache.join("mfb_store.sqlite"))?;
+        assert_eq!(
+            core.query_row("SELECT count(*) FROM blob_store", [], |r| r
+                .get::<_, i64>(0))?,
+            4
+        );
+        hist.execute_batch("DROP TABLE private_data")?;
+        let receipt = reset_local_databases(root)?;
+        assert_eq!(receipt["core_rows"], 4);
+        // One event creates a session, its ownership row, and the event itself.
+        assert_eq!(receipt["history_rows"], 3);
+        assert_eq!(reset_local_databases(root)?["history_rows"], 0);
+        assert_eq!(fs::read(other)?, b"unrelated fixture");
+        Ok(())
     }
 
     #[test]

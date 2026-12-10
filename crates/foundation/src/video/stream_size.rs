@@ -624,7 +624,7 @@ pub fn can_compress_pure_video(
 
     let size_policy = crate::exploration_policy::SizePolicy::strict_or_allow_growth(
         allow_size_tolerance,
-        crate::constants::DEFAULT_SIZE_TOLERANCE_BYTES,
+        crate::exploration_policy::configured_size_tolerance_bytes(),
     );
     let result = size_policy.fits(output_pure_media_size, input_pure_media_size);
 

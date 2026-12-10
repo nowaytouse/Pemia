@@ -5069,6 +5069,20 @@ pub struct WorkingCopyMarker {
     /// Canonical Photos library selected for this marker's import custody proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub photos_library_path: Option<PathBuf>,
+    /// Explicit source-cleanup choice for this task. Missing legacy intent never authorizes deletion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_source: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_source_directory: bool,
+    /// Verified delivery finished while retaining the source files.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retained_delivery_complete: bool,
+    /// Conversion-time source and companion observations, scoped to one launcher run.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub advanced_source_inputs: BTreeMap<String, (String, crate::checkpoint::DeliveryInputs)>,
+    /// File-scoped advanced tasks may place their private output beside this one file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advanced_single_source: Option<String>,
     /// Naming policy bound before Photos import, so resume cannot change destinations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub photos_import_naming_policy: Option<String>,
@@ -5235,6 +5249,31 @@ pub fn validate_no_symlink_components(root: &Path, rel: &Path) -> Result<(), Str
 }
 
 impl WorkingCopyMarker {
+    pub fn validate_advanced_source_scope(&self) -> Result<(), String> {
+        if let Some(single) = &self.advanced_single_source {
+            if self.strategy != "advanced-photos" {
+                return Err("single-file scope belongs to another task".into());
+            }
+            validate_marker_relative_path("single source", single)?;
+            if Path::new(single).components().count() != 1
+                || self.blake3_log.keys().any(|key| key != single)
+                || self.advanced_source_inputs.keys().any(|key| key != single)
+            {
+                return Err("advanced single-file task contains another source".into());
+            }
+        }
+        if self.working_copy == self.src_dir || self.src_dir.starts_with(&self.working_copy) {
+            return Err("source and output roots overlap".into());
+        }
+        if self.working_copy.starts_with(&self.src_dir)
+            && (self.advanced_single_source.is_none()
+                || self.working_copy.parent() != Some(self.src_dir.as_path()))
+        {
+            return Err("nested output requires a single-file sibling task".into());
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn new(src_dir: PathBuf, working_copy: PathBuf, src_jpeg_count: usize) -> Self {
         Self {
@@ -5266,6 +5305,11 @@ impl WorkingCopyMarker {
             photos_library_path: None,
             photos_import_naming_policy: None,
             local_delivery_requested: false,
+            delete_source: None,
+            in_source_directory: false,
+            retained_delivery_complete: false,
+            advanced_source_inputs: BTreeMap::new(),
+            advanced_single_source: None,
             error: None,
             strategy: "jxl".to_string(),
             metadata_policy_version: 0,
@@ -5293,6 +5337,22 @@ impl WorkingCopyMarker {
     #[must_use]
     pub const fn is_terminal(&self) -> bool {
         matches!(self.stage, FastImgStageName::CleanupComplete) && !self.tier2_in_progress
+    }
+
+    /// Delivery may finish without deleting the source files.
+    #[must_use]
+    pub const fn is_delivery_complete(&self) -> bool {
+        self.is_terminal()
+            || (self.retained_delivery_complete
+                && !matches!(self.delete_source, Some(true))
+                && !self.tier2_in_progress
+                && matches!(
+                    self.stage,
+                    FastImgStageName::TranscodeComplete
+                        | FastImgStageName::Gate1Failed
+                        | FastImgStageName::Gate1Passed
+                        | FastImgStageName::Gate3Passed
+                ))
     }
 
     #[must_use]
@@ -5696,6 +5756,27 @@ pub fn working_copy_dir(src: &Path) -> PathBuf {
     src.with_file_name(format!("{name}_optimized"))
 }
 
+/// Give a local delivery and its sidecars a stable name distinct from the source stem.
+pub fn in_place_delivery_relative_path(staged: &Path) -> std::io::Result<PathBuf> {
+    if staged
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err(std::io::Error::other("invalid staged delivery path"));
+    }
+    let mut name = staged
+        .file_stem()
+        .ok_or_else(|| std::io::Error::other("missing output name"))?
+        .to_owned();
+    name.push(".pemia.");
+    name.push(
+        staged
+            .extension()
+            .ok_or_else(|| std::io::Error::other("missing output extension"))?,
+    );
+    Ok(staged.with_file_name(name))
+}
+
 /// Choose a fresh local delivery directory. A resumed job always keeps its saved directory.
 pub fn local_delivery_output_base(src: &Path) -> std::io::Result<PathBuf> {
     let selected = std::env::var_os("PEMIA_LOCAL_OUTPUT_PARENT");
@@ -6057,6 +6138,15 @@ fn resolve_working_copy_dir_inner(
 ) -> std::io::Result<PathBuf> {
     let base = if photos {
         photos_working_copy_base(src)?
+    } else if crate::delivery_codec_strategy::RegularLocalDestination::requested()
+        .map_err(std::io::Error::other)?
+        == Some(crate::delivery_codec_strategy::RegularLocalDestination::InPlace)
+    {
+        let private = photos_working_copy_base(src)?;
+        let name = private
+            .file_name()
+            .ok_or_else(|| std::io::Error::other("missing private output name"))?;
+        private.with_file_name(format!("in-place-{}", name.to_string_lossy()))
     } else {
         local_delivery_output_base(src)?
     };
@@ -6097,6 +6187,21 @@ pub(crate) fn validate_marker_structure(marker: &WorkingCopyMarker) -> std::io::
             "unsupported fast-img marker schema {}; expected {}",
             marker.schema, FAST_IMG_MARKER_SCHEMA_VERSION
         )));
+    }
+    if !marker.advanced_source_inputs.is_empty() && marker.strategy != "advanced-photos" {
+        return Err(std::io::Error::other(
+            "advanced source evidence belongs to a different task",
+        ));
+    }
+    for (relative, (run_id, inputs)) in &marker.advanced_source_inputs {
+        if !marker.blake3_log.contains_key(relative)
+            || run_id.is_empty()
+            || run_id.len() > 256
+            || !run_id.bytes().all(|byte| byte.is_ascii_graphic())
+            || !inputs.matches_source(&marker.src_dir, Path::new(relative))
+        {
+            return Err(std::io::Error::other("invalid advanced source evidence"));
+        }
     }
     marker
         .validate_photos_submission_history()
@@ -6144,13 +6249,9 @@ pub(crate) fn validate_marker_structure(marker: &WorkingCopyMarker) -> std::io::
     marker
         .validate_source_disposition_disjoint()
         .map_err(std::io::Error::other)?;
-    if marker.working_copy == marker.src_dir || marker.working_copy.starts_with(&marker.src_dir) {
-        return Err(std::io::Error::other(format!(
-            "fast-img marker output must not be inside source tree: source={} output={}",
-            marker.src_dir.display(),
-            marker.working_copy.display()
-        )));
-    }
+    marker
+        .validate_advanced_source_scope()
+        .map_err(std::io::Error::other)?;
     Ok(())
 }
 

@@ -1513,8 +1513,12 @@ fn fast_img_delivery_matches(
     delivered
         && report["source_directory"].as_str().map(Path::new) == Some(source)
         && report["output_directory"].as_str().map(Path::new) == Some(output)
-        && report["primary_verification_complete"].as_bool() == Some(true)
-        && report["primary_cleanup_complete"].as_bool() == Some(true)
+        && (report["primary_verification_complete"].as_bool() == Some(true)
+            || (photos
+                && encoded == 0
+                && report["retained_delivery_complete"].as_bool() == Some(true)))
+        && (report["primary_cleanup_complete"].as_bool() == Some(true)
+            || report["retained_delivery_complete"].as_bool() == Some(true))
 }
 
 /// Display evidence only; does not authorize output cleanup or retry.
@@ -1542,7 +1546,11 @@ pub fn fast_img_partial_delivery_presentation(
         let Some(verified) = original["photos_verified"].as_u64() else {
             return false;
         };
-        if verified == 0 || original["source_cleanup_confirmed"].as_u64() != Some(verified) {
+        if verified == 0
+            || (original["source_cleanup_confirmed"].as_u64() != Some(verified)
+                && !(report["retained_delivery_complete"].as_bool() == Some(true)
+                    && original["source_cleanup_confirmed"].as_u64() == Some(0)))
+        {
             return false;
         }
         verified

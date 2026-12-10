@@ -115,6 +115,25 @@ pub fn resolve_cli_img_static_delivery(
     ImgStaticDelivery::parse_cli_label(label).map_err(anyhow::Error::msg)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegularLocalDestination {
+    Adjacent,
+    InPlace,
+}
+
+impl RegularLocalDestination {
+    /// # Errors
+    /// Reject an unrecognized delivery choice before opening an output.
+    pub fn requested() -> Result<Option<Self>> {
+        match std::env::var_os("PEMIA_REGULAR_LOCAL_DESTINATION").as_deref() {
+            None => Ok(None),
+            Some(value) if value == "adjacent" => Ok(Some(Self::Adjacent)),
+            Some(value) if value == "in-place" => Ok(Some(Self::InPlace)),
+            Some(_) => anyhow::bail!("invalid regular local delivery destination"),
+        }
+    }
+}
+
 /// Original resources handled by Fast VID without encoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FastVidOriginal {
@@ -350,7 +369,7 @@ pub fn build_video_convert_options(flags: &RunDeliveryFlags) -> ConvertOptions {
 
     ConvertOptions {
         flags: convert_flags,
-        size_tolerance_bytes: crate::constants::DEFAULT_SIZE_TOLERANCE_BYTES,
+        size_tolerance_bytes: crate::exploration_policy::configured_size_tolerance_bytes(),
         output_dir: flags.output_dir.clone(),
         base_dir: flags.base_dir.clone(),
         codec: flags.codec,

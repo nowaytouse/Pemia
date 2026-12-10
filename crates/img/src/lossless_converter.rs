@@ -156,6 +156,7 @@ impl PixelAudit {
             source,
             distance,
             !(options.should_delete_original()
+                || options.in_place()
                 || options.archive()
                 || options.require_jpeg_reconstruction()
                 || options.require_output_delivery()),
@@ -2111,6 +2112,48 @@ pub fn verify_existing_jxl_replacement(input: &Path, output: &Path) -> anyhow::R
     );
     let (jpeg, _) = reconstruct_existing_jxl(input)?;
     verify_existing_jxl_candidate(input, jpeg.path(), output)
+}
+
+/// Verify a normalized JXL or a lossless still against its delivered pixels and metadata.
+/// Both the worker and the final delivery check use this proof before removing a source.
+///
+/// # Errors
+/// Returns an error if the input, output or their metadata cannot be proven equivalent.
+pub fn verify_advanced_lossless_output(source: &Path, output: &Path) -> anyhow::Result<()> {
+    use foundation::image::format_detect::{FormatKind, detect_true_format};
+    let _uncached = foundation::common_utils::UncachedVerificationScope::new()?;
+    anyhow::ensure!(
+        detect_true_format(output)? == FormatKind::Jxl,
+        "no strict proof for this output format"
+    );
+    let source_hash = foundation::common_utils::calculate_blake3_hash(source)?;
+    let output_hash = foundation::common_utils::calculate_blake3_hash(output)?;
+    if detect_true_format(source)? == FormatKind::Jxl {
+        anyhow::ensure!(
+            foundation::metadata::find_xmp_sidecar(source)?.is_none()
+                && foundation::metadata::find_aae_sidecar(source)?.is_none(),
+            "existing JXL companions require separate custody proof"
+        );
+        verify_existing_jxl_replacement(source, output)?;
+    } else {
+        anyhow::ensure!(
+            foundation::probe_fast_img_lossless_static(source)?,
+            "source is not a proven lossless still"
+        );
+        verify_fast_lossless_jxl_pixels(source, output)?;
+        foundation::image::orientation::verify_pixel_jxl_orientation_metadata(output)?;
+        foundation::metadata::verify_output_embedded_metadata(
+            source,
+            output,
+            foundation::metadata::MetadataOutputPolicy::PreserveSource,
+        )?;
+    }
+    anyhow::ensure!(
+        foundation::common_utils::calculate_blake3_hash(source)? == source_hash
+            && foundation::common_utils::calculate_blake3_hash(output)? == output_hash,
+        "source or output changed during lossless delivery verification"
+    );
+    Ok(())
 }
 
 /// Normalize an existing JXL with the same exact JPEG search used for new JPEG inputs.

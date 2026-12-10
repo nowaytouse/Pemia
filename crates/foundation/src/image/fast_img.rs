@@ -1730,6 +1730,13 @@ fn reverify_modern_lossy_static_photos_custody_excluding(
     )
 }
 
+pub fn reverify_tier2_photos_custody(
+    library_handle: &LibraryHandle,
+    mode: Tier2CleanupMode,
+) -> Result<()> {
+    reverify_tier2_photos_custody_excluding(library_handle, &BTreeSet::new(), mode)
+}
+
 fn reverify_tier2_photos_custody_excluding(
     library_handle: &LibraryHandle,
     deletion_targets: &BTreeSet<PathBuf>,
@@ -2731,6 +2738,17 @@ fn checkpoint_photos_library(marker: &WorkingCopyMarker) -> Result<Option<PathBu
     #[cfg(not(target_os = "macos"))]
     let discover = |_: Option<&Path>| active_photos_library_databases();
     checkpoint_photos_library_with(marker, discover)
+}
+
+/// Recheck that the task-bound Photos library is still the active library.
+pub fn verify_marker_active_photos_library(marker: &WorkingCopyMarker) -> Result<()> {
+    let selected = checkpoint_photos_library(marker)?;
+    if selected.is_none() || selected != marker.photos_library_path {
+        return Err(ImgQualityError::AnalysisError(
+            "Photos library binding changed; sources retained".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn require_selected_photos_database(
@@ -14680,8 +14698,23 @@ end mfbResolveAlbumComponent
                 assert_eq!(target, Some(library.as_path()));
                 Ok(BTreeSet::from([database]))
             })?,
-            Some(library)
+            Some(library.clone())
         );
+        let other = root.path().join("Other.photoslibrary");
+        std::fs::create_dir_all(other.join("database"))?;
+        std::fs::write(other.join("database/Photos.sqlite"), b"synthetic database")?;
+        unsafe { std::env::set_var("MFB_PHOTOS_LIBRARY_PATH", &other) };
+        let mismatch = checkpoint_photos_library_with(&marker, |_| {
+            panic!("mismatch must fail before discovery")
+        });
+        unsafe { std::env::remove_var("MFB_PHOTOS_LIBRARY_PATH") };
+        assert!(
+            mismatch
+                .unwrap_err()
+                .to_string()
+                .contains("binding mismatch")
+        );
+        assert_eq!(marker.photos_library_path, Some(library));
         Ok(())
     }
 

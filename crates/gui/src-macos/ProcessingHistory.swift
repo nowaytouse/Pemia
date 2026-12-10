@@ -42,6 +42,8 @@ private struct HistoryContext: Decodable, Equatable {
     let dry_run: Bool
     let in_place: Bool
     let shortest_path: Bool
+    var advanced_photos: Bool? = nil
+    var delete_source: Bool? = nil
     let version: String?
     let retry: Bool?
     let resume: Bool?
@@ -503,6 +505,7 @@ struct FastImgRetryReference: Decodable, Equatable {
 }
 
 struct FastImgFailedRetrySelection {
+    let deleteSource: Bool
     let sourceDirectory: String
     let parentWorkingCopy: String
     let strategy: String
@@ -535,6 +538,42 @@ struct FastImgCleanupRecoverySelection: Equatable {
         guard validFastImgCleanupPath(sourceDirectory) else { return false }
         var metadata = stat()
         return Darwin.lstat(sourceDirectory, &metadata) == -1 && errno == ENOENT
+    }
+}
+
+struct AdvancedPhotosReceipt: Decodable {
+    static let prefix = "PEMIA_ADVANCED_PHOTOS_DELIVERY="
+    let schema_version: Int
+    let selected_input: String
+    let output_path: String
+    let run_id: String
+    let photos_verified: Int
+    let source_deleted: Int
+    let delete_requested: Bool
+
+    var summary: String {
+        photos_verified == 0 ? localized("home.delivery.photos_empty")
+            : localized("home.delivery.photos_receipt", String(photos_verified), String(source_deleted))
+    }
+
+    static func decode(_ raw: String, input: String, deleteRequested: Bool, runID: String?) -> Self? {
+        guard raw.hasPrefix(prefix) else { return nil }
+        let data = Data(raw.dropFirst(prefix.count).utf8)
+        guard data.count <= 4096,
+              let fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              Set(fields.keys) == ["schema_version", "selected_input", "output_path", "run_id",
+                                   "photos_verified", "source_deleted", "delete_requested"],
+              let receipt = try? JSONDecoder().decode(Self.self, from: data),
+              receipt.schema_version == 1, validHistoryIdentity(receipt.run_id),
+              FastImgDeliveryReceipt.absolute(receipt.selected_input),
+              FastImgDeliveryReceipt.samePath(receipt.selected_input, input),
+              FastImgDeliveryReceipt.absolute(receipt.output_path),
+              !FastImgDeliveryReceipt.samePath(receipt.output_path, receipt.selected_input),
+              receipt.delete_requested == deleteRequested, receipt.photos_verified >= 0,
+              (0...receipt.photos_verified).contains(receipt.source_deleted),
+              receipt.delete_requested || receipt.source_deleted == 0,
+              runID.map({ $0 == receipt.run_id }) ?? (receipt.photos_verified == 0) else { return nil }
+        return receipt
     }
 }
 
@@ -579,6 +618,7 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
     let retentionUnknownReason: String?
     let discoveryOutcome: String?
     let primaryCleanupComplete: Bool
+    let retainedDeliveryComplete: Bool?
     let finalizationError: String?
     let photosDeliveryDeferred: Bool?
     let verificationDeferred: Bool?
@@ -611,10 +651,12 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
     var isDeferred: Bool { photosDeliveryDeferred == true }
     var isRetainedOnly: Bool { retainedOnlyComplete == true }
     var confirmedPureOriginalDelivery: Bool {
-        guard encoded == 0, unprocessed == 0, succeeded > 0, primaryCleanupComplete,
+        guard encoded == 0, unprocessed == 0, succeeded > 0,
+              primaryCleanupComplete || retainedDeliveryComplete == true,
               finalizationError == nil, originalVerificationDeferred != true,
               let original = originalDelivery else { return false }
-        return original.photosVerified == succeeded && original.sourceCleanupConfirmed == succeeded
+        return original.photosVerified == succeeded
+            && (original.sourceCleanupConfirmed == succeeded || retainedDeliveryComplete == true)
             && photosVerified == succeeded
     }
     var isValid: Bool {
@@ -635,7 +677,8 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
             guard original.photosVerified > 0, original.photosVerified <= photosVerified,
                   (0...original.photosVerified).contains(original.sourceCleanupConfirmed),
                   original.sourceCleanupConfirmed <= succeeded,
-                  original.photosVerified - original.sourceCleanupConfirmed <= unprocessed else { return false }
+                  retainedDeliveryComplete == true
+                    || original.photosVerified - original.sourceCleanupConfirmed <= unprocessed else { return false }
         }
         if let failuresOutsideRetryInventory, !(0...failed).contains(failuresOutsideRetryInventory) { return false }
         if let failedSourcesRetained, !(0...failed).contains(failedSourcesRetained) { return false }
@@ -656,6 +699,12 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
             guard sourceRetained >= 0, sourceRetained <= total, retentionUnknownReason == nil,
                   failedSourcesRetained.map({ $0 <= sourceRetained }) != false else { return false }
         } else if retentionUnknownReason?.isEmpty != false { return false }
+        if retainedDeliveryComplete == true {
+            guard !isDeferred, !isRetainedOnly,
+                  verificationDeferred != true, originalVerificationDeferred != true,
+                  unprocessed == 0, finalizationError == nil,
+                  encoded == 0 || primaryVerificationComplete == true else { return false }
+        }
         if isDeferred {
             guard primaryVerificationComplete != nil, unprocessed > 0, !primaryCleanupComplete,
                   finalizationError?.isEmpty == false,
@@ -713,7 +762,8 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
             && processingCountTotal([encoded, originalDelivery?.photosVerified ?? 0]) == succeeded
             && failedSourcesRetained == failed && failedSourcesVerified == failed
             && failedSourceVerificationError == nil && primaryVerificationComplete == true
-            && primaryCleanupComplete && finalizationError == nil && !isDeferred && !isRetainedOnly
+            && (primaryCleanupComplete || retainedDeliveryComplete == true)
+            && finalizationError == nil && !isDeferred && !isRetainedOnly
     }
     var workingCopyRetentionText: String? {
         guard let count = failuresOutsideRetryInventory, count > 0, hasMixedDeliveryFacts else { return nil }
@@ -1632,6 +1682,8 @@ private struct HistoryEntry {
     fileprivate var historicalOutputCleanupInvalid = false
     var fastDeliveries: [FastImgDeliveryReceipt] = []
     var fastDeliveryInvalid = false
+    var advancedPhotosReceipt: AdvancedPhotosReceipt?
+    var advancedPhotosInvalid = false
     var failedRetryRequest: FastImgRetryReference?
     var failedRetryReused: FastImgRetryReference?
     var failedRetryFinalized: FastImgRetryReference?
@@ -1841,13 +1893,16 @@ private struct HistoryEntry {
               let media = singleFastMedia, media.complete, media.failed.map({ $0 > 0 }) == true,
               media.unprocessed == 0, fastDeliveries.count == 1,
               let receipt = fastDeliveries.first, receipt.failed == media.failed,
-              receipt.allFailedSourcesEligibleForRetry, receipt.primaryCleanupComplete, receipt.finalizationError == nil,
+              receipt.allFailedSourcesEligibleForRetry, receipt.finalizationError == nil,
+              receipt.primaryCleanupComplete || (receipt.retainedDeliveryComplete == true && context.delete_source == false),
               let output = outputPaths, FastImgFailedRetryAvailable.path(output),
               let invocation = invocations.first(where: { $0.pipeline == "img" }),
               let strategyIndex = invocation.arguments.firstIndex(of: "--strategy"),
               invocation.arguments.indices.contains(strategyIndex + 1),
               context.matches(strategy: invocation.arguments[strategyIndex + 1]) else { return nil }
-        return FastImgFailedRetrySelection(sourceDirectory: source, parentWorkingCopy: output,
+        let deleteSource = context.delete_source == true
+        guard !deleteSource || invocation.arguments.contains("--delete-source") else { return nil }
+        return FastImgFailedRetrySelection(deleteSource: deleteSource, sourceDirectory: source, parentWorkingCopy: output,
             strategy: invocation.arguments[strategyIndex + 1], shortestPath: context.shortest_path,
             archive: invocation.arguments.contains("--archive") || invocation.arguments.contains("--gui-archive"))
     }
@@ -2178,7 +2233,8 @@ private struct HistoryEntry {
               proof.count_status == "MATCH", proof.source_count == 1, proof.failed_count == 0,
               FastImgDeliveryReceipt.samePath(proof.source_path, selected),
               FastImgDeliveryReceipt.samePath(proof.output_path, receipt.outputDirectory),
-              receipt.primaryVerificationComplete == true, receipt.primaryCleanupComplete,
+              receipt.primaryVerificationComplete == true,
+              receipt.primaryCleanupComplete || receipt.retainedDeliveryComplete == true,
               receipt.unprocessed == 0, receipt.failed == 0, receipt.ignored == 0,
               proof.optimized_count == receipt.succeeded, proof.skipped_count == receipt.skipped else { return false }
         return processingCountTotal([receipt.succeeded, receipt.skipped]) == 1
@@ -2208,6 +2264,13 @@ private struct HistoryEntry {
             return finished?.outcome == "cancelled" ? "cleanup.recovery.stopped" : "cleanup.recovery.unconfirmed"
         }
         if hasVerificationFailure { return "result.unconfirmed" }
+        if context?.advanced_photos == true, finished?.outcome == "completed",
+           (advancedPhotosReceipt == nil || advancedPhotosInvalid || historyRecordsIncomplete) {
+            return "result.unconfirmed"
+        }
+        if context?.advanced_photos == true, finished?.outcome == "completed",
+           advancedPhotosReceipt?.photos_verified == 0, !advancedPhotosInvalid,
+           issues.isEmpty, !hasFailures, !historyRecordsIncomplete { return "home.delivery.photos_empty" }
         if finished?.outcome == "completed", context?.checkpointedMedia == true,
            fastDeliveries.contains(where: { !$0.hasEmptyDiscovery && !$0.isRetainedOnly && !$0.confirmedPureOriginalDelivery && $0.primaryVerificationComplete != true }) {
             return "result.unconfirmed"
@@ -2272,7 +2335,7 @@ private struct HistoryEntry {
         return label + (auxiliaryAttention.isEmpty ? "" : " · " + auxiliaryAttention)
     }
     var needsAttention: Bool {
-        !["history.status.completed", "history.status.preview", "result.no_eligible_sources", "retry.reused.title", "retry.finalized.title",
+        !["history.status.completed", "history.status.preview", "result.no_eligible_sources", "home.delivery.photos_empty", "retry.reused.title", "retry.finalized.title",
           "cleanup.recovery.removed", "cleanup.recovery.already_absent"].contains(statusKey)
             || hasVerificationWarnings || hasCleanupAttention || hasOutputStorageAttention
     }
@@ -2603,7 +2666,19 @@ private enum HistoryStore {
                         throw HistoryParseError.invalid
                     }
                 }
-                if event.hasPrefix("MFB_HISTORY_CONTEXT=") {
+                if event.hasPrefix(AdvancedPhotosReceipt.prefix) {
+                    current.advancedPhotosInvalid = true
+                    guard current.advancedPhotosReceipt == nil, let context = current.context,
+                          context.advanced_photos == true, !context.dry_run, !context.in_place, !context.shortest_path,
+                          ["images", "videos"].contains(context.mode), context.inputs.count == 1,
+                          let deletion = context.delete_source, let runID = context.run_id,
+                          let receipt = AdvancedPhotosReceipt.decode(event, input: context.inputs[0],
+                              deleteRequested: deletion, runID: runID),
+                          context.output.map({ FastImgDeliveryReceipt.samePath($0, receipt.output_path) }) ?? true
+                    else { throw HistoryParseError.invalid }
+                    current.advancedPhotosReceipt = receipt
+                    current.advancedPhotosInvalid = false
+                } else if event.hasPrefix("MFB_HISTORY_CONTEXT=") {
                     let context = try decode(HistoryContext.self, from: event, prefix: "MFB_HISTORY_CONTEXT=")
                     guard context.schema_version == 1, !context.mode.isEmpty,
                           context.output_sequence.map({ $0 >= 0 }) ?? true,
@@ -5249,6 +5324,7 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
         if entry.historicalOutputCleanupInvalid { lines += ["", localized("cleanup.historical.invalid")] }
         else if let historical = entry.historicalOutputCleanup, historical.needsAttention { lines += ["", historical.detail(privacy: true)] }
         for receipt in entry.fastDeliveries where receipt.isDeferred { lines += ["", receipt.deferredDetails] }
+        if let receipt = entry.advancedPhotosReceipt, !entry.advancedPhotosInvalid { lines += ["", receipt.summary] }
         for invocation in entry.invocations {
             if let error = invocation.binary.diagnostic { lines += ["", row("worker_observation_error", error)] }
         }
@@ -5388,6 +5464,7 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
                 }
             }
         }
+        if let receipt = entry.advancedPhotosReceipt, !entry.advancedPhotosInvalid { lines += ["", receipt.summary] }
         if entry.context?.checkpointedMedia == true {
             lines += storageFailureDetails(entry, privacy: false)
             if entry.fastDeliveryInvalid { lines += ["", localized("result.delivery_invalid")] }
@@ -5477,6 +5554,8 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
         cleanupButton.isEnabled = single && selected?.context?.checkpointedMedia == true && (!privacyEnabled || selected?.hasCleanupAttention == true)
         retryFailedButton.isEnabled = single && canRetryFailed() && onRetryFailed != nil && selected?.failedRetrySelection != nil
         retryFailedButton.isHidden = ApplicationSession.current?.isDebug == true || onRetryFailed == nil
+        retryFailedButton.toolTip = localized("retry.history.action")
+        retryFailedButton.setAccessibilityHelp(retryFailedButton.toolTip)
         let selection = selectedEntries
         let count = selection.count
         let request = removalRequest(for: selection)
@@ -5505,7 +5584,8 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
               let selection = selected?.failedRetrySelection, let onRetryFailed, let window else { return }
         let alert = NSAlert()
         alert.messageText = localized("retry.history.title")
-        alert.informativeText = localized("retry.history.info") + "\n\n"
+        alert.informativeText = localized("retry.history.info") + "\n"
+            + localized(selection.deleteSource ? "retry.history.delete" : "retry.history.retain") + "\n\n"
             + localized("retry.parent", DisplayPrivacy.path(selection.parentWorkingCopy, hidden: privacyEnabled))
         alert.addButton(withTitle: localized("retry.only_failed"))
         alert.addButton(withTitle: localized("alert.cancel"))
@@ -7129,6 +7209,38 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
             else { throw HostError(message: "Retry history fixture has no entry") }
             return entry
         }
+        var parentContext = context
+        parentContext["output"] = parent
+        parentContext["delete_source"] = false
+        var parentInvocation = invocation
+        parentInvocation["arguments"] = ["fast-img", source, "--strategy", "jxl"]
+        var parentSummary = summary
+        parentSummary["img"] = ["active": true, "succeeded": 2, "skipped": 0, "ignored": 0,
+                                "failed": 1, "unprocessed": 0, "exit_code": 1]
+        let parentEnd = try event("MFB_HISTORY_FINISHED=", ["schema_version": 1, "run_id": run,
+            "outcome": "failed", "error": "synthetic failure", "completed_with_file_errors": true, "output_sequence": 0])
+        var parentReceipt: [String: Any] = ["schema_version": 1, "run_id": run,
+            "source_directory": source, "output_directory": parent, "succeeded": 2, "skipped": 0, "ignored": 0,
+            "failed": 1, "unprocessed": 0, "encoded": 2, "photos_verified": 2, "source_retained": 1,
+            "failed_sources_retained": 1, "failed_sources_verified": 1, "failed_source_verification_error": NSNull(),
+            "retention_unknown_reason": NSNull(), "primary_cleanup_complete": true, "primary_verification_complete": true,
+            "finalization_error": NSNull()]
+        let baseEvents = [try event("MFB_HISTORY_CONTEXT=", parentContext),
+                          try event("MFB_HISTORY_INVOCATION=", parentInvocation)]
+        let parentTail = [try event("MFB_HISTORY_SUMMARY=", parentSummary), parentEnd]
+        let cleanedParent = try parse(baseEvents + [try event(FastImgDeliveryReceipt.historyPrefix, parentReceipt)] + parentTail)
+        guard cleanedParent.failedRetrySelection?.deleteSource == false else {
+            throw HostError(message: "Synthetic parent did not preserve its no-delete retry intent")
+        }
+        parentReceipt["primary_cleanup_complete"] = false
+        parentReceipt["retained_delivery_complete"] = true
+        parentReceipt["source_retained"] = 3
+        let retainedParent = try parse(baseEvents + [try event(FastImgDeliveryReceipt.historyPrefix, parentReceipt)] + parentTail)
+        guard retainedParent.fastDeliveries.first?.retainedDeliveryComplete == true,
+              retainedParent.fastDeliveries.first?.allFailedSourcesEligibleForRetry == true,
+              retainedParent.failedRetrySelection?.deleteSource == false else {
+            throw HostError(message: "Retained parent lost the recorded no-delete intent for failed-only retry")
+        }
         let reuseEvent = try event(FastImgRetryReference.historyReusedPrefix, reused)
         let entry = try parse(before + [reuseEvent, try event("MFB_HISTORY_SUMMARY=", summary), finished])
         let reuseChecks: [(String, Bool)] = [
@@ -7951,6 +8063,30 @@ func runProcessingHistorySelfTests() throws {
     let cancelled = try payload("MFB_HISTORY_FINISHED", ["schema_version": 1, "outcome": "cancelled", "error": NSNull()])
     func parsed(_ events: [String]) throws -> HistoryAudit { HistoryStore.parse(data: try records(events), stamp: "test", audit: fixtureURL) }
     func require(_ condition: Bool, _ message: String) throws { if !condition { throw HostError(message: message) } }
+    do {
+        let run = "run-advanced-photos"
+        let advancedContext = try payload("MFB_HISTORY_CONTEXT", ["schema_version": 1, "run_id": run,
+            "inputs": ["/synthetic/input"], "output": "/synthetic/output", "mode": "images",
+            "dry_run": false, "in_place": false, "shortest_path": false, "advanced_photos": true, "delete_source": false])
+        let advancedFinished = try payload("MFB_HISTORY_FINISHED", ["schema_version": 1, "run_id": run,
+            "outcome": "completed", "error": NSNull()])
+        let advancedReceipt = try payload("PEMIA_ADVANCED_PHOTOS_DELIVERY", ["schema_version": 1, "run_id": run,
+            "selected_input": "/synthetic/input", "output_path": "/synthetic/output", "photos_verified": 2,
+            "source_deleted": 0, "delete_requested": false])
+        let missing = try parsed([advancedContext, advancedFinished]).entries[0]
+        try require(missing.statusKey == "result.unconfirmed", "History reported advanced Photos success without a receipt")
+        let valid = try parsed([advancedContext, advancedReceipt, advancedFinished]).entries[0]
+        try require(valid.advancedPhotosReceipt?.photos_verified == 2 && !valid.advancedPhotosInvalid,
+                    "History lost a valid advanced Photos receipt")
+        let emptyReceipt = try payload("PEMIA_ADVANCED_PHOTOS_DELIVERY", ["schema_version": 1, "run_id": run,
+            "selected_input": "/synthetic/input", "output_path": "/synthetic/output", "photos_verified": 0,
+            "source_deleted": 0, "delete_requested": false])
+        let empty = try parsed([advancedContext, emptyReceipt, advancedFinished]).entries[0]
+        try require(empty.statusKey == "home.delivery.photos_empty", "Empty advanced Photos history reported unfinished work")
+        let duplicate = try parsed([advancedContext, advancedReceipt, advancedReceipt, advancedFinished]).entries[0]
+        try require(duplicate.advancedPhotosInvalid && duplicate.statusKey == "result.unconfirmed",
+                    "History accepted duplicate advanced Photos receipts")
+    }
     var unstartedXMPEvents: [String] = []
     do {
         let run = "run-planned-img", hash = String(repeating: "b", count: 64), file = "/synthetic/input/a.png"

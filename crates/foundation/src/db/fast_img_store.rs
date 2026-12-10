@@ -1374,10 +1374,9 @@ fn write_snapshot_at_with_evidence(
         marker.working_copy == Path::new(wc) && marker.src_dir == Path::new(source),
         "Fast IMG snapshot paths differ from their canonical locators"
     );
-    ensure!(
-        wc != source && !Path::new(wc).starts_with(source) && !Path::new(source).starts_with(wc),
-        "Fast IMG source and output roots overlap"
-    );
+    marker
+        .validate_advanced_source_scope()
+        .map_err(anyhow::Error::msg)?;
     // Persist one canonical path authority. Display spellings must not create
     // a second task identity hidden inside the header JSON.
     let key = key_for_canonical(wc);
@@ -1399,8 +1398,14 @@ fn write_snapshot_at_with_evidence(
         ensure!(
             saved_source == source
                 && old.started_at == marker.started_at
-                && old.strategy == marker.strategy,
+                && old.strategy == marker.strategy
+                && old.advanced_single_source == marker.advanced_single_source,
             "Fast IMG output is reserved by a different task; saved state was not replaced"
+        );
+        ensure!(
+            old.delete_source == marker.delete_source
+                && old.in_source_directory == marker.in_source_directory,
+            "Fast IMG source-cleanup choice cannot change within a saved task"
         );
         finish::validate_write(old, marker, revision, finalization)?;
         preserve_history(old, marker, unsent)?;

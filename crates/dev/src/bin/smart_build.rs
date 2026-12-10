@@ -1418,6 +1418,12 @@ fn app_bundle_changed_bins(
         .collect()
 }
 
+fn foundation_dylib_current(project_root: &Path, artifact: &Path) -> bool {
+    artifact.is_file()
+        && get_mtime(artifact)
+            >= get_newest_binary_source_mtime(project_root, "crates/foundation", "foundation")
+}
+
 fn app_artifacts_current(project_root: &Path) -> Result<bool> {
     let app = project_root.join("Pemia.app");
     let resources = app.join("Contents/Resources");
@@ -1432,7 +1438,7 @@ fn app_artifacts_current(project_root: &Path) -> Result<bool> {
     let shared = foundation::process_lock::get_mfb_root()?
         .join("artifacts")
         .join(dylib_name);
-    Ok(dylib.is_file()
+    Ok(foundation_dylib_current(project_root, &dylib)
         && [
             shared,
             resources.join(dylib_name),
@@ -1507,7 +1513,7 @@ fn sync_foundation_dylib_artifact(
         .with_context(|| format!("create artifact dir {}", artifact_dir.display()))?;
     let artifact_dylib = artifact_dir.join(dylib_name);
 
-    if force || !target_dylib.is_file() {
+    if force || !foundation_dylib_current(project_root, &target_dylib) {
         println!(
             "{}Building foundation dylib (cdylib)...{}",
             style.cyan, style.reset

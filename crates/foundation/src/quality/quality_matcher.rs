@@ -2407,7 +2407,7 @@ pub fn should_keep_apple_fallback_hevc_output(request: AppleFallbackKeepRequest<
     }
     crate::exploration_policy::SizePolicy::strict_or_allow_growth(
         request.flags.outcome.allow_size_tolerance,
-        crate::constants::DEFAULT_SIZE_TOLERANCE_BYTES,
+        crate::exploration_policy::configured_size_tolerance_bytes(),
     )
     .fits(
         request.output_pure_media_size,

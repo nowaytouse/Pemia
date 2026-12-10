@@ -775,6 +775,23 @@ mod tests {
                 exit_code: 0,
             },
         };
+        // The durable marker lives in staging, but the final decoder must read the
+        // file actually delivered beside the source before unlink is authorized.
+        let mut in_place = marker.clone();
+        in_place.in_source_directory = true;
+        let bind = |decode: &crate::fast_img::FinalJpegDecode| {
+            super::super::final_decode::FinalDecodeReceipt::from_execution(
+                &in_place,
+                "in-place-attempt",
+                "test",
+                decode,
+                None,
+            )
+        };
+        assert!(bind(&receipt).is_err());
+        let mut published = receipt.clone();
+        published.decoder.argv[0] = text(&marker.src_dir.join("test.pemia.JXL"))?.into();
+        assert!(bind(&published).is_ok());
         let try_ready = |id: &str| -> Result<()> {
             let mut journal = PrimaryCleanupJournal::open(&marker)?;
             let attempt = super::super::JpegExecutionAttempt {

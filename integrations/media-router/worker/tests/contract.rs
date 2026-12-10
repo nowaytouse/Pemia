@@ -20,15 +20,13 @@ fn jpeg_contract_preserves_source_and_rejects_replacement() -> Result<(), Box<dy
             .arg(&output)
             .output()
     };
-    let optimized = run("jpeg-optimize")?;
-    assert!(optimized.status.success());
-    let action = serde_json::from_slice::<serde_json::Value>(&optimized.stdout)?;
-    if action["outcome"] == "optimized" {
-        assert!(fs::metadata(&output)?.len() < fs::metadata(&input)?.len());
-        assert!(run("jpeg-verify")?.status.success());
-        fs::remove_file(&output)?;
-    } else {
-        assert_eq!(action["outcome"], "source_retained");
+    for op in ["jpeg-optimize", "animation-optimize"] {
+        let frozen = run(op)?;
+        assert_eq!(frozen.status.code(), Some(2));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&frozen.stderr)?["error"],
+            "realtime_frozen"
+        );
         assert!(!output.exists());
     }
     let converted = run("jpeg-convert")?;

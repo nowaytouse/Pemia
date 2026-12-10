@@ -7,7 +7,7 @@
     "allow_database": false,
     "quality_heuristic": false,
     "allow_size_tolerance": false,
-    "size_tolerance_bytes": 524288,
+    "size_tolerance_bytes": 0,
     "avif_speed": 0,
     "jpeg_effort": 11,
     "jxl_distance": null,

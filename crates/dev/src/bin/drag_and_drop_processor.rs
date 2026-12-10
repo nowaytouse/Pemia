@@ -98,6 +98,10 @@ struct Args {
     #[arg(long = "shortest-path")]
     shortest_path: bool,
 
+    /// Delete source files after verified delivery.
+    #[arg(long = "delete-source")]
+    delete_source: bool,
+
     #[arg(long, conflicts_with = "no_resume")]
     retry: bool,
 
@@ -694,6 +698,16 @@ impl Args {
 }
 
 fn validate_media_options(args: &Args) -> Result<()> {
+    if advanced_photos_requested() {
+        anyhow::ensure!(
+            mode_uses_standard_pipeline(&args.mode)
+                && processing_filter(args) != ProcessingFilter::Both
+                && args.inputs.len() == 1
+                && !args.in_place
+                && !args.shortest_path,
+            "advanced Photos requires one selection and either advanced IMG or advanced VID"
+        );
+    }
     if args.mode == LaunchMode::FastVid {
         anyhow::ensure!(
             args.inputs.len() == 1,
@@ -721,7 +735,10 @@ fn validate_media_options(args: &Args) -> Result<()> {
                     && !args.retry
                     && !args.resume
                     && !args.retry_failed
-                    && !args.recover_photos_cleanup),
+                    && (!args.delete_source
+                        || foundation::delivery_codec_strategy::RegularLocalDestination::requested(
+                        )?
+                        .is_some()) && !args.recover_photos_cleanup),
             "local original inspection retains originals in place; output and recovery options require --shortest-path"
         );
     }
@@ -819,7 +836,9 @@ fn validate_media_options(args: &Args) -> Result<()> {
         "cache policy settings require media processing mode"
     );
     anyhow::ensure!(
-        args.photos.cli_arguments().is_empty() || args.uses_checkpoint(),
+        args.photos.cli_arguments().is_empty()
+            || args.uses_checkpoint()
+            || advanced_photos_requested(),
         "Photos import settings require --mode fast-img or --mode fast-vid --shortest-path"
     );
     anyhow::ensure!(
@@ -1265,8 +1284,92 @@ fn adjacent_output_dir(args: &Args) -> PathBuf {
     })
 }
 
+fn advanced_photos_requested() -> bool {
+    std::env::var_os("PEMIA_ADVANCED_PHOTOS").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+fn advanced_source_root(input: &Path) -> Result<PathBuf> {
+    let input = input.canonicalize()?;
+    if input.is_dir() {
+        Ok(input)
+    } else {
+        Ok(input
+            .parent()
+            .context("selected file has no parent")?
+            .to_owned())
+    }
+}
+
+/// Inspect generations without creating private state. The execution step reserves the
+/// chosen destination and verifies the checkpoint under an output lock.
+fn advanced_photos_output(input: &Path, filter: ProcessingFilter, resume: bool) -> Result<PathBuf> {
+    let input = input.canonicalize()?;
+    let private = foundation::pipeline::verification::photos_working_copy_base(&input)?;
+    let directory = private
+        .parent()
+        .context("missing private working directory")?;
+    let kind = match filter {
+        ProcessingFilter::ImagesOnly => "img",
+        ProcessingFilter::VideosOnly => "vid",
+        _ => bail!("advanced Photos requires a single media type"),
+    };
+    let key = blake3::hash(input.as_os_str().as_encoded_bytes()).to_hex();
+    let prefix = format!("advanced-{kind}-{key}-");
+    let mut latest = 0u64;
+    match fs::read_dir(directory) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name();
+                let Some(suffix) = name.to_str().and_then(|n| n.strip_prefix(&prefix)) else {
+                    continue;
+                };
+                let generation: u64 = suffix
+                    .parse()
+                    .context("invalid private delivery generation")?;
+                anyhow::ensure!(
+                    generation.to_string() == suffix
+                        && generation != 0
+                        && entry.file_type()?.is_dir(),
+                    "invalid private delivery directory"
+                );
+                latest = latest.max(generation);
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let generation = if resume {
+        anyhow::ensure!(
+            latest > 0,
+            "there is no saved advanced Photos delivery for this selection"
+        );
+        latest
+    } else {
+        latest
+            .checked_add(1)
+            .context("too many private delivery generations")?
+    };
+    Ok(directory.join(format!("{prefix}{generation}")))
+}
+
 fn bind_processing_output(args: &Args) -> Result<Args> {
     let mut bound = args.clone();
+    if advanced_photos_requested() {
+        let [input] = args.inputs.as_slice() else {
+            bail!("select one input per advanced Photos task")
+        };
+        anyhow::ensure!(
+            !args.in_place && !args.shortest_path && !args.watch && args.output.is_none(),
+            "advanced Photos manages its own private destination"
+        );
+        bound.output = Some(advanced_photos_output(
+            input,
+            processing_filter(args),
+            args.resume || args.retry,
+        )?);
+        return Ok(bound);
+    }
     if args.mode == LaunchMode::RestoreJpeg {
         anyhow::ensure!(
             args.inputs.len() == 1,
@@ -1279,9 +1382,11 @@ fn bind_processing_output(args: &Args) -> Result<Args> {
         && args.inputs.len() == 1
         && !args.in_place
         && args.output.is_none()
-        && fs::metadata(&args.inputs[0])
-            .with_context(|| format!("inspect input {}", args.inputs[0].display()))?
-            .is_dir()
+        && (args.delete_source
+            || std::env::var_os("PEMIA_OUTPUT_NEXT_TO_SOURCE").is_some()
+            || fs::metadata(&args.inputs[0])
+                .with_context(|| format!("inspect input {}", args.inputs[0].display()))?
+                .is_dir())
     {
         // All workers, verification and history must share the same chosen directory.
         let base = foundation::pipeline::verification::local_delivery_output_base(&args.inputs[0])?;
@@ -1526,7 +1631,10 @@ fn aggregate_content_scans(scans: &[ContentScan]) -> Result<ContentScan> {
 
 fn acquire_standard_input_locks(args: &Args, first_lock: Option<&DirLock>) -> Result<Vec<DirLock>> {
     let mut locks = Vec::new();
-    if args.in_place && mode_uses_standard_pipeline(&args.mode) && !args.dry_run {
+    if (args.in_place || args.delete_source)
+        && mode_uses_standard_pipeline(&args.mode)
+        && !args.dry_run
+    {
         for (index, input) in args.inputs.iter().enumerate() {
             if index == 0 && first_lock.is_some() {
                 continue;
@@ -1818,6 +1926,12 @@ fn run_post_adjacent_steps(
     )?;
     session.record_history_verification(&verify, target, &output, None)?;
     merge_verification_outcome(summary, &verify)?;
+    if args.delete_source {
+        anyhow::ensure!(
+            verify.warnings == Some(false),
+            "local verification has unresolved warnings; sources retained"
+        );
+    }
     Ok(AdjacentVerification::Verified)
 }
 
@@ -1846,19 +1960,73 @@ fn finish_standard_workers(
             let Some(session) = scoped.as_ref() else {
                 continue;
             };
-            if !fs::metadata(&plan.inputs[0])?.is_dir() {
+            if advanced_photos_requested() {
+                let source = advanced_source_root(&plan.inputs[0])?;
+                let output = plan
+                    .output
+                    .as_deref()
+                    .context("missing Photos delivery directory")?;
+                let run_id = session
+                    .run_id()
+                    .context("missing advanced Photos run identity")?;
+                let receipt = foundation::advanced_photos::finish(
+                    &source,
+                    output,
+                    plan.delete_source,
+                    summary.total_succeeded(),
+                    plan.resume || plan.retry,
+                    run_id,
+                    &img::lossless_converter::verify_advanced_lossless_output,
+                )?;
+                let receipt = serde_json::json!({
+                    "schema_version": 1, "selected_input": std::path::absolute(&plan.inputs[0])?,
+                    "output_path": output, "run_id": run_id, "delete_requested": plan.delete_source,
+                    "photos_verified": receipt.photos_verified, "source_deleted": receipt.source_deleted,
+                });
+                session.append_history_event("PEMIA_ADVANCED_PHOTOS_DELIVERY", receipt.clone())?;
+                println!(
+                    "PEMIA_ADVANCED_PHOTOS_DELIVERY={}",
+                    serde_json::to_string(&receipt)?
+                );
                 continue;
             }
-            match run_post_adjacent_steps(
-                plan,
-                project_root,
-                session,
-                scan,
-                summary,
-                completed_workers[index] == InputWorkerOutcome::ReportedConversion,
-            ) {
+            let verified = if fs::metadata(&plan.inputs[0])?.is_dir() {
+                run_post_adjacent_steps(
+                    plan,
+                    project_root,
+                    session,
+                    scan,
+                    summary,
+                    completed_workers[index] == InputWorkerOutcome::ReportedConversion,
+                )
+            } else if completed_workers[index] == InputWorkerOutcome::ReportedConversion {
+                // Single-file workers validate the committed output as part of conversion.
+                Ok(AdjacentVerification::Verified)
+            } else {
+                Ok(AdjacentVerification::NoOutputRequired)
+            };
+            match verified.and_then(|verification| {
+                if matches!(verification, AdjacentVerification::Verified) && plan.delete_source {
+                    let source = advanced_source_root(&plan.inputs[0])?;
+                    let output = plan
+                        .output
+                        .as_deref()
+                        .context("missing local delivery directory")?;
+                    let run_id = session
+                        .run_id()
+                        .context("local cleanup requires a current run identity")?;
+                    let count = foundation::advanced_local_delete::finish(
+                        &source,
+                        output,
+                        run_id,
+                        &img::lossless_converter::verify_advanced_lossless_output,
+                    )?;
+                    println!("[CLEANUP ] {count} verified source(s) removed");
+                }
+                Ok(verification)
+            }) {
                 Ok(AdjacentVerification::MissingOutput) => incomplete = true,
-                Ok(AdjacentVerification::Verified | AdjacentVerification::NoOutputRequired) => {}
+                Ok(AdjacentVerification::NoOutputRequired | AdjacentVerification::Verified) => {}
                 Err(error) => {
                     incomplete = true;
                     if drag_drop_error_should_abort(error_mode, &error) {
@@ -2058,7 +2226,7 @@ fn run_fast_img_post_success(
                 .warnings
                 .map(|w| if w { "WARNINGS" } else { "CLEAN" });
             summary.integrity_issue_count = verify.issue_count;
-            if !args.shortest_path {
+            if !args.shortest_path || !args.delete_source {
                 return Ok(OutputCleanupReceipt::not_requested(&cleanup_output_path));
             }
             if verify.warnings != Some(false) {
@@ -2442,7 +2610,10 @@ fn fast_img_retry_before_scan(args: &Args) -> Result<Option<FastImgRetryBeforeSc
         &parent,
         &failed_retry_delivery(args)?,
     )?;
-    if child.as_ref().is_some_and(|child| child.is_terminal()) {
+    if child
+        .as_ref()
+        .is_some_and(|child| child.is_delivery_complete())
+    {
         return Ok(Some(FastImgRetryBeforeScan::RecoverChild));
     }
     match fs::symlink_metadata(&parent.marker().src_dir) {
@@ -2687,6 +2858,9 @@ fn fast_img_launch_command(
         args.delivery_strategy(),
         args.mode != LaunchMode::FastVid && (args.ultimate.unwrap_or(DRAG_DROP_CHILD_ULTIMATE)),
     ))?;
+    if args.delete_source {
+        command.args.push("--delete-source".into());
+    }
     if args.retry_failed {
         command.args.push("--retry-failed".into());
         if let Some(parent) = &args.retry_failed_parent {
@@ -2831,6 +3005,9 @@ fn push_common_run_args(command: &mut Vec<String>, args: &Args, input: &Path) {
     }
     if args.in_place {
         command.push("--in-place".to_string());
+        if args.delete_source {
+            command.push("--delete-original".to_string());
+        }
     }
     if args.verbose || DRAG_DROP_CHILD_VERBOSE {
         command.push("--verbose".to_string());
@@ -2880,6 +3057,35 @@ fn rust_run_command(
         _ => None,
     });
     if matches!(bin, "img" | "vid") {
+        let advanced_photos = advanced_photos_requested();
+        let local_cleanup = !advanced_photos && !args.in_place && args.delete_source;
+        let output = args
+            .output
+            .as_ref()
+            .filter(|_| advanced_photos || local_cleanup);
+        let root = if advanced_photos || local_cleanup {
+            Some(advanced_source_root(
+                args.base_dir.as_deref().unwrap_or(input),
+            )?)
+        } else {
+            None
+        };
+        for (name, value) in [
+            ("PEMIA_ADVANCED_PHOTOS_OUTPUT", output),
+            ("PEMIA_ADVANCED_SOURCE_ROOT", root.as_ref()),
+        ] {
+            launch
+                .env_overrides
+                .push((name.into(), value.map(|p| p.to_string_lossy().into_owned())));
+        }
+        launch.env_overrides.push((
+            "PEMIA_ADVANCED_DELETE_SOURCE".into(),
+            (!args.in_place && args.delete_source).then(|| "1".into()),
+        ));
+        launch.env_overrides.push((
+            "PEMIA_VERIFY_IN_PLACE_REMOVAL".into(),
+            (args.in_place && args.delete_source).then(|| "1".into()),
+        ));
         launch.bind_standard_target(
             args.output.as_deref(),
             args.base_dir.as_deref(),
@@ -3007,6 +3213,9 @@ fn plan_cli_invocations(
                         "--recursive".into(),
                     ],
                 )?;
+                if args.delete_source {
+                    command.args.push("--delete-source".into());
+                }
                 push_img_policy_args(&mut command.args, args)?;
                 let input =
                     std::path::absolute(input).context("resolve local original selection")?;
@@ -3290,6 +3499,8 @@ fn run_with_history(
                 dry_run: args.dry_run,
                 in_place: args.in_place,
                 shortest_path: args.shortest_path,
+                advanced_photos: advanced_photos_requested(),
+                delete_source: args.delete_source,
                 retry: args.retry,
                 resume: args.resume,
                 no_resume: args.no_resume,
@@ -3379,6 +3590,42 @@ fn run_drag_drop_inner(
     }
 
     let _input_locks = acquire_standard_input_locks(args, dir_lock)?;
+    let mut _photos_leases = Vec::new();
+    if (advanced_photos_requested()
+        || (mode_uses_standard_pipeline(&args.mode) && !args.in_place && args.delete_source))
+        && !args.dry_run
+    {
+        for plan in plans {
+            let input = &plan.inputs[0];
+            let output = plan
+                .output
+                .as_deref()
+                .context("missing private Photos destination")?;
+            let resume = plan.resume || plan.retry;
+            let source = advanced_source_root(input)?;
+            if advanced_photos_requested() {
+                foundation::pipeline::verification::prepare_photos_working_copy_parent(
+                    &source, output,
+                )?;
+            }
+            let lease = foundation::process_lock::acquire_output_dir_lock(output)?;
+            if !resume {
+                fs::create_dir(output).context("reserve the new advanced delivery directory")?;
+            }
+            if advanced_photos_requested() {
+                foundation::advanced_photos::open(
+                    &source,
+                    output,
+                    input,
+                    !resume,
+                    plan.delete_source,
+                )?;
+            } else {
+                foundation::advanced_local_delete::open(&source, output, input, !resume)?;
+            }
+            _photos_leases.push(lease);
+        }
+    }
     let scans =
         if !args.dry_run && !args.inputs.is_empty() && mode_uses_standard_pipeline(&args.mode) {
             scan_standard_inputs(plans, session)?
@@ -4116,6 +4363,7 @@ fn initialize_launcher_runtime(args: &Args) -> Result<()> {
     let mut runtime = foundation::runtime_config::load(None, false)?;
     args.performance.apply_to(&mut runtime);
     args.cache.apply_to(&mut runtime);
+    args.photos.apply_to(&mut runtime);
     foundation::runtime_config::install(runtime.config)
 }
 
@@ -4385,13 +4633,14 @@ fn inspect_fast_img_retry_plan(args: &Args) -> Result<serde_json::Value> {
         .filter(|&count| count > 0);
     let inspectable_receipts = recorded_receipts.filter(|_| {
         !previous_delivery_conflict
-            && saved_previous
-                .is_some_and(|marker| marker.is_terminal() && marker.photos_library_path.is_some())
+            && saved_previous.is_some_and(|marker| {
+                marker.is_delivery_complete() && marker.photos_library_path.is_some()
+            })
     });
     let previous = saved_previous.map(|marker| serde_json::json!({
         "output_path": marker.working_copy,
         "stage": marker.stage.as_str(),
-        "terminal": marker.is_terminal(),
+        "terminal": marker.is_delivery_complete(),
         "recorded_failed_count": marker.failed_source_count(),
         "recorded_photos_receipts": recorded_receipts,
         "inspectable_photos_receipts": inspectable_receipts,
@@ -4403,7 +4652,7 @@ fn inspect_fast_img_retry_plan(args: &Args) -> Result<serde_json::Value> {
     } else {
         match saved_previous.filter(|marker| {
             !previous_delivery_conflict
-                && marker.is_terminal()
+                && marker.is_delivery_complete()
                 && marker.failed_source_count() > 0
                 && marker.source_disposition_is_complete()
                 && marker.processing_contract.is_some()
@@ -4462,7 +4711,7 @@ fn inspect_fast_img_retry_plan(args: &Args) -> Result<serde_json::Value> {
                         };
                         if !matches {
                             "conflict"
-                        } else if child.is_terminal() {
+                        } else if child.is_delivery_complete() {
                             "completed"
                         } else {
                             "existing"
@@ -4605,7 +4854,7 @@ fn inspect_fast_img_retry_plan(args: &Args) -> Result<serde_json::Value> {
                 let context = failed_retry_context(child)?
                     .context("missing failed-only admission manifest")?;
                 anyhow::ensure!(
-                    !marker.is_terminal()
+                    !marker.is_delivery_complete()
                         && context.parent() == parent.marker()
                         && context.admissions().len() == selected
                         && delivery_conflict(&marker, Some(&context))?.is_none(),
@@ -4892,6 +5141,50 @@ mod tests {
     use dev::infra::process_stream::ProcessorByteTotals;
     use foundation::infra::runtime_config::RuntimeConfig;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn advanced_photos_plan_separates_media_and_resumes_only_a_saved_generation() -> Result<()> {
+        const CHILD: &str = "PEMIA_TEST_ADVANCED_PHOTOS_PLAN";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let dir = PathBuf::from(root);
+            let input = dir.join("inputs/selected");
+            fs::create_dir_all(&input)?;
+            let args = Args::try_parse_from(["pemia", "--images-only", input.to_str().unwrap()])?;
+            validate_media_options(&args)?;
+            let first = bind_processing_output(&args)?.output.unwrap();
+            anyhow::ensure!(!first.starts_with(&input) && !first.try_exists()?);
+            anyhow::ensure!(
+                advanced_photos_output(&input, ProcessingFilter::ImagesOnly, true).is_err()
+            );
+            foundation::pipeline::verification::prepare_photos_working_copy_parent(&input, &first)?;
+            fs::create_dir(&first)?;
+            let second = advanced_photos_output(&input, ProcessingFilter::ImagesOnly, false)?;
+            anyhow::ensure!(first != second && !second.try_exists()?);
+            anyhow::ensure!(
+                advanced_photos_output(&input, ProcessingFilter::ImagesOnly, true)? == first
+            );
+            anyhow::ensure!(
+                advanced_photos_output(&input, ProcessingFilter::VideosOnly, true).is_err()
+            );
+            anyhow::ensure!(fs::read_dir(&input)?.next().is_none());
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().canonicalize()?;
+        let status = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "tests::advanced_photos_plan_separates_media_and_resumes_only_a_saved_generation",
+                "--nocapture",
+            ])
+            .env(CHILD, &path)
+            .env("PEMIA_ADVANCED_PHOTOS", "1")
+            .env("MFB_HOME_ROOT", path.join("private"))
+            .env_remove("MFB_LOG_DIR")
+            .status()?;
+        anyhow::ensure!(status.success(), "synthetic advanced Photos plan failed");
+        Ok(())
+    }
 
     #[test]
     fn partial_delivery_presentation_requires_current_complete_delivery_evidence() {
@@ -5261,6 +5554,17 @@ mod tests {
             );
             assert!(command.args.iter().any(|arg| arg == "--shortest-path"));
             assert!(command.args.iter().any(|arg| arg == "--no-resume"));
+            assert!(!command.args.iter().any(|arg| arg == "--delete-source"));
+            args.delete_source = true;
+            let (delete_command, _) =
+                fast_img_launch_command(&args, Path::new("/repo"), selection)?;
+            assert!(
+                delete_command
+                    .args
+                    .iter()
+                    .any(|arg| arg == "--delete-source")
+            );
+            args.delete_source = false;
             assert!(!output.exists());
             args.strategy = Some("avif".into());
             assert!(validate_media_options(&args).is_err());
@@ -5935,6 +6239,70 @@ mod tests {
         assert_eq!(report["proposed_output"].as_str(), child.to_str());
         assert_eq!(report["failed_only"]["state"], "conflict");
         assert_eq!(fs::read(child)?, b"preserve this unmanaged child path");
+        assert_eq!(foundation::fast_img_store::read_marker(&output)?, marker);
+        Ok(())
+    }
+
+    #[test]
+    fn retained_delivery_failed_retry_preview_binds_parent_and_forwards_selection() -> Result<()> {
+        if isolated_state_test() {
+            return Ok(());
+        }
+        use foundation::pipeline::verification::{
+            FastImgEncodingParameters, FastImgProcessingContract, FastImgStageName,
+            SkippedSourceEntry, WorkingCopyMarker,
+        };
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let _state = foundation::common_utils::EnvGuard::set(
+            foundation::constants::ENV_MFB_HOME_ROOT,
+            root.join("state").to_str().unwrap(),
+        );
+        let source = root.join("source");
+        let output = root.join("source_optimized");
+        fs::create_dir(&source)?;
+        let failed = source.join("failed.jpg");
+        fs::write(&failed, b"synthetic failed source")?;
+        let mut marker = WorkingCopyMarker::new(source.clone(), output.clone(), 1);
+        marker.stage = FastImgStageName::TranscodeComplete;
+        foundation::fast_img_store::FailedRetryDeliveryIntent::Local.bind_new_marker(&mut marker);
+        marker.delete_source = Some(false);
+        marker.retained_delivery_complete = true;
+        marker.processing_contract = Some(FastImgProcessingContract {
+            schema: 1,
+            size_tolerance_bytes: None,
+            tool_policy: ToolPolicy::Single,
+            fallback_policy: FallbackPolicy::Strict,
+            encoding: FastImgEncodingParameters::Jxl {
+                pixel_effort_ceiling: None,
+                jpeg_effort: 11,
+                jpeg_effort_search: foundation::runtime_config::JpegEffortSearch::Full,
+                archive: false,
+                allow_expert_options: false,
+            },
+        });
+        marker.failed_sources.insert(
+            "failed.jpg".into(),
+            SkippedSourceEntry {
+                src: blake3::hash(b"synthetic failed source")
+                    .to_hex()
+                    .to_string(),
+                reason: "synthetic failure".into(),
+            },
+        );
+        foundation::pipeline::verification::write_marker_atomic(&marker)?;
+        let mut args = Args::try_parse_from(["mfb", "--mode", "fast-img", "--plan-json"])?;
+        args.inputs = vec![source.clone()];
+        let preview = inspect_fast_img_retry_plan(&args)?;
+        assert_eq!(preview["failed_only"]["state"], "available");
+        args.retry_failed = true;
+        args.retry_failed_parent = Some(output.clone());
+        let retry = inspect_fast_img_retry_plan(&args)?;
+        assert_eq!(retry["decision"], "failed_only");
+        let (command, _) = fast_img_launch_command(&args, Path::new("/repo"), &source)?;
+        assert!(command.args.contains(&"--retry-failed".to_owned()));
+        assert!(!command.args.contains(&"--delete-source".to_owned()));
+        assert_eq!(fs::read(failed)?, b"synthetic failed source");
         assert_eq!(foundation::fast_img_store::read_marker(&output)?, marker);
         Ok(())
     }
@@ -11311,6 +11679,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
             backup: None,
             archive: true,
             shortest_path: false,
+            delete_source: false,
             retry: false,
             retry_failed: false,
             retry_failed_parent: None,
@@ -11436,6 +11805,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
                 backup,
                 archive: false,
                 shortest_path: false,
+                delete_source: false,
                 retry: false,
                 retry_failed: false,
                 retry_failed_parent: None,
@@ -11502,6 +11872,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
             backup: Some(PathBuf::from("/backup/Album")),
             archive: false,
             shortest_path: false,
+            delete_source: false,
             retry: false,
             retry_failed: false,
             retry_failed_parent: None,
@@ -11590,6 +11961,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
                 backup: None,
                 archive: false,
                 shortest_path: false,
+                delete_source: false,
                 retry: false,
                 retry_failed: false,
                 retry_failed_parent: None,

@@ -1312,7 +1312,7 @@ impl ConvertOptions {
 
     #[must_use]
     pub const fn should_delete_original(&self) -> bool {
-        self.delete_original() || self.in_place()
+        self.delete_original()
     }
 
     fn deliver_aae_before_cleanup(&self, input: &Path, output: &Path) -> std::io::Result<()> {
@@ -1387,7 +1387,7 @@ pub fn determine_output_path(
     if input_canonical == output_canonical || input == output {
         return Err(format!(
             "Input and output paths are identical: {}\nTip: use --output/-o for a different \
-             output dir, or --in-place to replace in place (deletes original)",
+             output directory",
             input.display()
         ));
     }
@@ -1451,7 +1451,7 @@ pub fn determine_output_path_with_base(
     if input_canonical == output_canonical || input == output {
         return Err(format!(
             "Input and output paths are identical: {}\nTip: use --output/-o for a different \
-             output dir, or --in-place to replace in place (deletes original)",
+             output directory",
             input.display()
         ));
     }
@@ -5302,7 +5302,7 @@ mod tests {
         let mut opts = ConvertOptions::default();
         opts.flags.set(ConvertFlags::IN_PLACE, true);
 
-        assert!(opts.should_delete_original());
+        assert!(!opts.should_delete_original());
     }
 
     #[test]

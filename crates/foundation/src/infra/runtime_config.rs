@@ -333,7 +333,7 @@ impl Default for ImgPolicy {
             allow_database: false,
             quality_heuristic: false,
             allow_size_tolerance: false,
-            size_tolerance_bytes: crate::constants::DEFAULT_SIZE_TOLERANCE_BYTES,
+            size_tolerance_bytes: 0,
             avif_quality: 100,
             avif_speed: 0,
             avif_metadata_policy: AvifMetadataPolicy::Clear,
@@ -1391,7 +1391,7 @@ mod tests {
         let mut sources = BTreeMap::new();
         let mut source_chain = BTreeMap::new();
         default_sources(&value, "", &mut sources, &mut source_chain);
-        assert_eq!(value["img"]["size_tolerance_bytes"], 524_288_u64);
+        assert_eq!(value["img"]["size_tolerance_bytes"], 0);
         assert_eq!(value["img"]["allow_size_tolerance"], false);
         assert_eq!(sources["img.size_tolerance_bytes"], "default");
         let file = tempfile::NamedTempFile::new()?;
@@ -1425,10 +1425,7 @@ mod tests {
         let old_config: RuntimeConfig = serde_json::from_value(
             json!({"config_version":1,"img":{"allow_size_tolerance":true}}),
         )?;
-        assert_eq!(
-            old_config.img.size_tolerance_bytes,
-            crate::constants::DEFAULT_SIZE_TOLERANCE_BYTES
-        );
+        assert_eq!(old_config.img.size_tolerance_bytes, 0);
         Ok(())
     }
 

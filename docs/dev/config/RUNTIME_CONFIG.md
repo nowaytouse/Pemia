@@ -641,7 +641,7 @@ remain subject to macOS behavior.
 | `img.allow_database` | `false` | Controls optional database access. Quality inference is frozen. Photos custody verification and explicit database maintenance retain their own settings. |
 | `img.quality_heuristic` | `false` | Frozen. The resolver converts previously saved `true` values to `false`. Delivery uses measured candidates and verification. |
 | `img.allow_size_tolerance` | `false` | Opt into per-image growth in IMG or Advanced IMG. Fast IMG checks the complete delivery size, and AVIF candidates also check the media payload. Advanced IMG measures the encoded media payload. |
-| `img.size_tolerance_bytes` | `524288` | Inclusive growth budget in bytes. Settings offers 512 KiB and 1 MiB presets and an exact byte field. Editing the budget alone does not enable it. A change to the active budget requires compatible checkpoint evidence. |
+| `img.size_tolerance_bytes` | `0` | Shared IMG/VID growth budget in bytes. Settings offers 512 KiB and 1 MiB presets and an exact byte field. Editing the budget alone does not enable it. A change to the active budget requires compatible checkpoint evidence. |
 | `img.jpeg_effort` | `11` | Upper E2–E11 bound for adaptive reversible JPEG comparison. |
 | `img.jxl_distance` | `null` | Optional maximum D for policy-eligible pixel exploration. |
 | `img.jxl_effort` | `null` | Optional E2–E10 ceiling for pixel effort exploration; default E10. |

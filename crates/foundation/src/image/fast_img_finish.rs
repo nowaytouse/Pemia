@@ -373,10 +373,9 @@ fn verify_output_photos_custody_with(
     quarantined: &mut impl FnMut(&Path, Option<(&Path, PhotosResource<'_>)>) -> super::Result<bool>,
     on_files: &mut dyn FnMut(usize, usize),
 ) -> Result<(Option<PathBuf>, BTreeMap<PathBuf, (String, String)>)> {
-    use crate::pipeline::verification::FastImgStageName;
     ensure!(
-        marker.stage == FastImgStageName::CleanupComplete && !marker.tier2_in_progress,
-        "output custody requires completed source cleanup"
+        marker.is_delivery_complete(),
+        "output custody requires a completed verified delivery"
     );
     marker
         .validate_library_asset_receipts_unique()

@@ -185,6 +185,7 @@ struct Report {
     failed_source_proof: Option<FailedSourceProof>,
     retention_unknown_reason: Option<String>,
     primary_cleanup_complete: bool,
+    retained_delivery_complete: bool,
     retained_only_complete: bool,
     finalization_error: Option<String>,
     #[serde(skip)]
@@ -317,7 +318,12 @@ impl Report {
             original_cleanup_confirmed <= original_photos_verified,
             "original-format cleanup exceeds verified Photos receipts"
         );
-        let succeeded = checked_add(primary_succeeded, original_cleanup_confirmed, "succeeded")?;
+        let original_succeeded = if marker.retained_delivery_complete {
+            original_photos_verified
+        } else {
+            original_cleanup_confirmed
+        };
+        let succeeded = checked_add(primary_succeeded, original_succeeded, "succeeded")?;
         // Count only explicit file failures; unresolved originals stay unprocessed.
         let anonymous_original_failures = match (routed, recorded_failures) {
             (None, Some(failures)) => failures
@@ -561,9 +567,11 @@ impl Report {
             failed_source_proof,
             retention_unknown_reason,
             primary_cleanup_complete: marker.stage == FastImgStageName::CleanupComplete,
+            retained_delivery_complete: marker.retained_delivery_complete,
             retained_only_complete,
             finalization_error: None,
-            settled_original_failures: (marker.is_terminal() && anonymous_original_failures == 0)
+            settled_original_failures: (marker.is_delivery_complete()
+                && anonymous_original_failures == 0)
                 .then_some(marker.tier2_failed_sources.len()),
         })
     }
@@ -621,7 +629,9 @@ impl Report {
                                 || (failures.originals > 0
                                     && self.settled_original_failures == Some(failures.originals)))
                             && self.unprocessed == 0
-                            && (self.primary_cleanup_complete || self.retained_only_complete)
+                            && (self.primary_cleanup_complete
+                                || self.retained_delivery_complete
+                                || self.retained_only_complete)
                             && self.failed_sources_verified == Some(self.failed)
                             && (!photos || self.photos_verified == self.succeeded)
                     });
@@ -905,10 +915,9 @@ mod tests {
         report.record_execution(&Err(OriginalVerificationDeferred.into()), true);
         assert!(report.original_verification_deferred);
         assert!(!report.verification_deferred);
-        assert!(
-            serde_json::to_value(&report)?["original_verification_deferred"]
-                .as_bool()
-                .unwrap()
+        assert_eq!(
+            serde_json::to_value(&report)?["original_verification_deferred"].as_bool(),
+            Some(true)
         );
         Ok(())
     }
@@ -1363,6 +1372,25 @@ mod tests {
         );
 
         marker.tier2_in_progress = false;
+        marker.stage = FastImgStageName::Gate3Passed;
+        marker.retained_delivery_complete = true;
+        let retained = Report::from_marker(&marker, true, &[], 0, None)?;
+        assert_eq!(
+            (
+                retained.succeeded,
+                retained.unprocessed,
+                retained.source_retained
+            ),
+            (1, 0, Some(1))
+        );
+        assert_eq!(
+            retained
+                .original_delivery
+                .map(|original| original.source_cleanup_confirmed),
+            Some(0)
+        );
+        marker.retained_delivery_complete = false;
+        marker.stage = FastImgStageName::CleanupComplete;
         let conflicting = Report::from_marker(&marker, true, &[], 0, None)?;
         assert_eq!((conflicting.succeeded, conflicting.unprocessed), (0, 1));
 

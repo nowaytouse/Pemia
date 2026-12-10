@@ -2350,21 +2350,14 @@ ignored: false,
     };
 
     if config.should_delete_original() {
-        if let Err(e) = foundation::conversion::safe_delete_original(
+        foundation::conversion::safe_delete_original(
             input,
             &output_path,
             foundation::MIN_OUTPUT_SIZE_BEFORE_DELETE_VIDEO,
-        ) {
-            foundation::media_conversion_gate::delivery_api_path_fallback_audit(
-                "delete_original_failed",
-                input,
-                e.to_string(),
-            );
-        } else {
-            foundation::log_detail!(
-                foundation::infra::static_logs::messages::ORIGINAL_DELETED_VERIFIED
-            );
-        }
+        )?;
+        foundation::log_detail!(
+            foundation::infra::static_logs::messages::ORIGINAL_DELETED_VERIFIED
+        );
     }
 
     foundation::log_detail!(&format!(
@@ -4009,7 +4002,7 @@ mod tests {
             std::fs::write(&aae, b"synthetic adjustment")?;
             let config = ConversionConfig {
                 output_dir: Some(output_dir.clone()),
-                base_dir: Some(source_dir.clone()),
+                base_dir: Some(source_dir),
                 ..Default::default()
             };
             let result = auto_convert_with_cache(&source, &config, None)?;

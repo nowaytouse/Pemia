@@ -10,9 +10,18 @@ private var isDebugWindow: Bool { ApplicationSession.current?.isDebug == true }
 private var guiPreferences: UserDefaults { ApplicationSession.activePreferences }
 private func nativeChildEnvironment() -> [String: String] {
     var environment = ApplicationSession.current?.childEnvironment() ?? ProcessInfo.processInfo.environment
+    environment.removeValue(forKey: "PEMIA_ADVANCED_PHOTOS")
+    environment.removeValue(forKey: "PEMIA_REGULAR_LOCAL_DESTINATION")
     environment["FROM_APP"] = "1"
     let resources = ResourcePreferences(preferences: guiPreferences)
     environment["PEMIA_GPU_SEARCH"] = resources.cpuOnlySearch ? "cpu" : "auto"
+    if let path = guiPreferences.string(forKey: "PemiaPhotosLibraryPath"), !path.isEmpty {
+        environment["MFB_PHOTOS_LIBRARY_PATH"] = path
+    } else {
+        environment.removeValue(forKey: "MFB_PHOTOS_LIBRARY_PATH")
+    }
+    let media = MediaSettings(preferences: guiPreferences)
+    environment["PEMIA_SIZE_TOLERANCE_BYTES"] = String(media.videoSizeToleranceBytes)
     return resources.applying(to: environment)
 }
 
@@ -658,6 +667,7 @@ private struct ProcessorRequest {
     var ultimate = true
     var verbose = false
     var shortestPath = false
+    var advancedPhotos = false
     var usesCheckpoint: Bool { operationMode.usesCheckpoint(importToPhotos: shortestPath) }
     var resume = false
     var fresh = false
@@ -667,6 +677,7 @@ private struct ProcessorRequest {
     var retryFailedParent: String? = nil
     var expectedFastImgOutput: String? = nil
     var recoverPhotosCleanup = false
+    var deleteSource = false
     var force = false
     var dryRun = false
     var plain = false
@@ -675,11 +686,14 @@ private struct ProcessorRequest {
     var photosContainer: PhotosAuditContainer?
     var mediaSettings = MediaSettings()
     var saveBesideSource = false
+    var regularLocalDestination: String?
     var localOutputParent: String?
     var outputEnvironment: [String: String] {
         var result = ["PEMIA_OUTPUT_NEXT_TO_SOURCE": saveBesideSource ? "1" : "0"]
         // An empty parent explicitly selects the normal output next to the selected input.
-        result["PEMIA_LOCAL_OUTPUT_PARENT"] = shortestPath ? "" : (localOutputParent ?? "")
+        result["PEMIA_LOCAL_OUTPUT_PARENT"] = shortestPath || advancedPhotos ? "" : (localOutputParent ?? "")
+        if advancedPhotos { result["PEMIA_ADVANCED_PHOTOS"] = "1" }
+        if !shortestPath && !advancedPhotos, let regularLocalDestination { result["PEMIA_REGULAR_LOCAL_DESTINATION"] = regularLocalDestination }
         return result
     }
 }
@@ -781,6 +795,7 @@ private struct FastImgConflictPreview: Decodable {
             arguments.append("--inspect-failed-inputs")
         }
         if request.shortestPath { arguments.append("--shortest-path") }
+        if request.deleteSource { arguments.append("--delete-source") }
         if let inspectSavedPhotos {
             guard request.shortestPath, FastImgFailedRetryAvailable.path(inspectSavedPhotos) else {
                 throw HostError(message: localized("preflight.fast.invalid"))
@@ -795,7 +810,7 @@ private struct FastImgConflictPreview: Decodable {
             arguments.append("--retry-failed")
             if let parent = request.retryFailedParent { arguments += ["--retry-failed-parent", parent] }
         }
-        arguments += try request.mediaSettings.arguments(operation: request.operationMode, processing: request.processingMode, importToPhotos: request.shortestPath)
+        arguments += try request.mediaSettings.processingArguments(operation: request.operationMode, processing: request.processingMode, importToPhotos: request.shortestPath || request.advancedPhotos)
         return arguments + ["--", request.targetPath]
     }
 
@@ -1267,6 +1282,7 @@ private struct MediaSettings {
     var fastImageFailure: FileFailurePolicy?
     var imageSizeTolerance: Bool?
     var imageSizeToleranceBytes: Int?
+    var videoSizeToleranceBytes: Int { imageSizeTolerance == true ? (imageSizeToleranceBytes ?? 0) : 0 }
     var videoFailure: FileFailurePolicy?
     var videoCodec: VideoCodec?
     var videoForceMsSsimLong: Bool?
@@ -1492,6 +1508,13 @@ private struct MediaSettings {
         return values[field]
     }
 
+    func processingArguments(operation: OperationMode, processing: ProcessingMode, importToPhotos: Bool) throws -> [String] {
+        var settings = self
+        settings.imageSizeTolerance = imageSizeTolerance ?? false
+        settings.imageSizeToleranceBytes = imageSizeTolerance == true ? (imageSizeToleranceBytes ?? 0) : 0
+        return try settings.arguments(operation: operation, processing: processing, importToPhotos: importToPhotos)
+    }
+
     func arguments(operation: OperationMode, processing: ProcessingMode, importToPhotos: Bool = false) throws -> [String] {
         let fastImages = operation.backendMode == "fast-img"
         let images = operation == .adjacent && processing != .videosOnly
@@ -1501,7 +1524,7 @@ private struct MediaSettings {
             if $0.isImageSizePolicy { return images || fastImages }
             if $0 == .externalToolSnapshot { return images || fastImages || operation == .restoreJpeg }
             if $0.isShared { return images || videos || operation.checkpointedMedia }
-            if $0.isPhotos { return operation.usesCheckpoint(importToPhotos: importToPhotos) }
+            if $0.isPhotos { return operation.usesCheckpoint(importToPhotos: importToPhotos) || (operation == .adjacent && importToPhotos) }
             return $0.isImage ? images : ($0.isFastImage ? fastImages : videos)
         }
         var pipelines: [ToolPipeline] = []
@@ -2689,6 +2712,9 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
     private let applied: () -> Void
     private let interfaceOnly: Bool
     private let profilePopup = NSPopUpButton()
+    private let verificationPopup = NSPopUpButton()
+    private let libraryPath = NSTextField(labelWithString: "")
+    private var selectedLibraryPath = ""
     private let guiLevelPopup = NSPopUpButton()
     private let fileLevelPopup = NSPopUpButton()
     private let previewToggle = NSButton(checkboxWithTitle: "", target: nil, action: nil)
@@ -2822,15 +2848,17 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         configureSearch()
         tabs.translatesAutoresizingMaskIntoConstraints = false
         tabs.delegate = self
-        installTab("general", grid: generalSettingsGrid())
-        let mediaSections = fastVidOriginals ? ["photos", "performance", "cache"]
-            : ["img", "vid", "photos", "performance"] + (developer ? ["developer"] : []) + ["cache"]
-        for section in interfaceOnly ? ["performance", "cache"] : mediaSections {
+        let mediaSections = fastVidOriginals ? ["general", "archive", "photos", "performance", "cache"]
+            : ["general", "archive", "img", "vid", "photos", "performance"] + (developer ? ["developer"] : []) + ["cache"]
+        for section in interfaceOnly ? ["general", "archive", "performance", "cache"] : mediaSections {
             let fields = MediaSetting.allCases.filter { field in
                 if [.imgHeuristic, .fastHeuristic].contains(field) { return false }
-                if interfaceOnly { return section == "cache" ? field.isCache : field == .externalToolSnapshot }
-                if field.isImageSizePolicy { return section == "img" && !videos && !fastVidOriginals }
-                if field == .externalToolSnapshot { return section == "performance" && !videos && !fastVidOriginals }
+                if field.isImageSizePolicy { return section == "general" }
+                if field == .externalToolSnapshot { return section == "archive" }
+                if interfaceOnly { return section == "cache" && field.isCache }
+                if [.imgFallback, .fastFallback, .imgToolPolicy, .fastToolPolicy].contains(field) {
+                    return section == "archive" && !videos && !fastVidOriginals && (fast ? field.isFastImage : field.isImage)
+                }
                 if fast && field.isFastImage && !field.appliesToFast(avif: avif) { return false }
                 if field == .performance { return section == "performance" }
                 if field.isCache { return section == "cache" }
@@ -2842,8 +2870,8 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
                 if field.isVideo { return section == "vid" && !fast }
                 return section == "img" && !videos && (fast ? field.isFastImage : field.isImage)
             }
-            if fields.isEmpty && section != "performance" { continue }
-            let grid = NSGridView()
+            if fields.isEmpty && !["general", "archive", "performance"].contains(section) { continue }
+            let grid = section == "general" ? generalSettingsGrid() : NSGridView()
             grid.rowSpacing = 8
             grid.columnSpacing = 12
             for field in fields {
@@ -2966,6 +2994,7 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
                 row.yPlacement = .center
             }
             if section == "performance" { addResourceControls(to: grid) }
+            if section == "archive" { addArchiveControls(to: grid) }
             if section == "img" {
                 if fast && avif {
                     avifMetadataSummary.font = .systemFont(ofSize: 11)
@@ -3002,6 +3031,11 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
             }
             if section == "cache" { addCacheRows(to: grid) }
             if section == "developer" {
+                let frozenTitle = localized("settings.frozen.title")
+                let notice = NSTextField(wrappingLabelWithString: localized("settings.frozen.detail"))
+                notice.setAccessibilityLabel(frozenTitle)
+                notice.setAccessibilityHelp(notice.stringValue)
+                grid.addRow(with: [NSTextField(labelWithString: frozenTitle), notice, NSView()]).yPlacement = .top
                 let edit = NSButton(title: localized("settings.tools.title"), target: self, action: #selector(editToolPaths))
                 edit.image = NSImage(systemSymbolName: "wrench.and.screwdriver", accessibilityDescription: nil)
                 edit.imagePosition = .imageLeading
@@ -3033,6 +3067,8 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         root.addArrangedSubview(status)
         status.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
         resetButton.title = localized("settings.reset")
+        resetButton.toolTip = localized("settings.reset.help")
+        resetButton.setAccessibilityHelp(resetButton.toolTip)
         resetButton.bezelStyle = .rounded
         resetButton.target = self
         resetButton.action = #selector(resetTab)
@@ -3075,7 +3111,6 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         lowMemoryToggle.title = localized("settings.low_memory")
         lowMemoryToggle.toolTip = localized("settings.low_memory.help")
         lowMemoryToggle.setAccessibilityHelp(lowMemoryToggle.toolTip)
-        grid.addRow(with: [NSView(), lowMemoryToggle]).yPlacement = .center
         cpuSearchToggle.title = localized("settings.cpu_search")
         cpuSearchToggle.toolTip = localized("settings.cpu_search.help")
         cpuSearchToggle.setAccessibilityHelp(cpuSearchToggle.toolTip)
@@ -3088,10 +3123,67 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
             field.toolTip = localized("settings.timeout.help", limit.secondsRange.lowerBound, limit.secondsRange.upperBound)
             field.setAccessibilityHelp(field.toolTip)
             field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            grid.addRow(with: [NSTextField(labelWithString: title), field]).yPlacement = .center
+            let row = grid.addRow(with: [NSTextField(labelWithString: title), field])
+            row.yPlacement = .center
+            row.isHidden = !developer
             timeoutFields[limit] = field
         }
         restoreResourceControls(ResourcePreferences(preferences: preferences))
+    }
+
+    private func addArchiveControls(to grid: NSGridView) {
+        profilePopup.setAccessibilityLabel(localized("settings.default_profile"))
+        grid.addRow(with: [NSTextField(labelWithString: localized("settings.default_profile")), profilePopup])
+        let choices = ["strict", "quick", "skip"]
+        verificationPopup.addItems(withTitles: choices.map { localized("verification.choice." + $0) })
+        verificationPopup.selectItem(at: choices.firstIndex(of: preferences.string(forKey: "PemiaVerificationChoice") ?? "strict") ?? 0)
+        verificationPopup.toolTip = localized("verification.choice.help")
+        verificationPopup.setAccessibilityLabel(localized("verification.choice.label"))
+        verificationPopup.setAccessibilityHelp(verificationPopup.toolTip)
+        grid.addRow(with: [NSTextField(labelWithString: localized("verification.choice.label")), verificationPopup])
+        selectedLibraryPath = preferences.string(forKey: "PemiaPhotosLibraryPath") ?? ""
+        libraryPath.lineBreakMode = .byTruncatingMiddle
+        libraryPath.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let choose = NSButton(title: localized("settings.archive.library_choose"), target: self, action: #selector(chooseLibrary))
+        let current = NSButton(title: localized("settings.archive.library_current"), target: self, action: #selector(useCurrentLibrary))
+        let controls = NSStackView(views: [libraryPath, choose, current])
+        controls.spacing = 6
+        grid.addRow(with: [NSTextField(labelWithString: localized("settings.archive.library")), controls])
+        let explanation = NSTextField(wrappingLabelWithString: localized("settings.archive.library_help"))
+        explanation.font = .systemFont(ofSize: 11)
+        explanation.textColor = .secondaryLabelColor
+        grid.addRow(with: [NSView(), explanation])
+        updateLibraryPathLabel()
+    }
+
+    private func updateLibraryPathLabel() {
+        libraryPath.stringValue = selectedLibraryPath.isEmpty ? localized("settings.archive.library_current") : selectedLibraryPath
+        libraryPath.toolTip = libraryPath.stringValue
+        libraryPath.setAccessibilityLabel(localized("settings.archive.library") + ": " + libraryPath.stringValue)
+    }
+
+    @objc private func chooseLibrary() {
+        let picker = NSOpenPanel()
+        picker.canChooseFiles = true
+        picker.canChooseDirectories = true
+        picker.allowsMultipleSelection = false
+        picker.treatsFilePackagesAsDirectories = false
+        picker.beginSheetModal(for: panel) { [weak self] response in
+            guard response == .OK, let self, let path = picker.url?.path else { return }
+            guard isPhotosLibraryPackagePath(path) else {
+                let alert = NSAlert()
+                alert.messageText = localized("settings.archive.library_invalid")
+                alert.beginSheetModal(for: self.panel)
+                return
+            }
+            self.selectedLibraryPath = path
+            self.updateLibraryPathLabel()
+        }
+    }
+
+    @objc private func useCurrentLibrary() {
+        selectedLibraryPath = ""
+        updateLibraryPathLabel()
     }
 
     private func restoreResourceControls(_ values: ResourcePreferences) {
@@ -3103,6 +3195,10 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
     private func resourceDraft() throws -> ResourcePreferences {
         var values = ResourcePreferences()
         values.lowMemory = lowMemoryToggle.state == .on
+        if let selection = popups[.performance]?.selectedItem?.representedObject as? String,
+           selection != displayed[.performance] {
+            values.lowMemory = selection == "tight"
+        }
         values.cpuOnlySearch = cpuSearchToggle.state == .on
         for limit in MediaTimeLimit.allCases {
             values.timeouts[limit] = try limit.parse(timeoutFields[limit]?.stringValue ?? "")
@@ -3158,7 +3254,6 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         previewToggle.toolTip = localized("option.dry_run.help")
         previewToggle.setAccessibilityHelp(previewToggle.toolTip)
         let fields: [(String, NSControl, NSView)] = [
-            ("settings.default_profile", profilePopup, profilePopup),
             ("settings.gui_log_level", guiLevelPopup, guiLevelPopup),
             ("settings.file_log_level", fileLevelPopup, fileLevelPopup),
             ("field.appearance", appearancePopup, appearancePopup),
@@ -3193,7 +3288,8 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         version.textColor = .secondaryLabelColor
         let licenses = NSButton(title: localized("settings.about.licenses"), target: self, action: #selector(showLicenses))
         let guide = NSButton(title: localized("button.help"), target: self, action: #selector(showFullGuide))
-        let details = NSStackView(views: [logo, name, version, guide, licenses])
+        let github = NSButton(title: "GitHub", target: self, action: #selector(openGitHub))
+        let details = NSStackView(views: [logo, name, version, guide, licenses, github])
         details.orientation = .vertical
         details.alignment = .centerX
         details.spacing = 8
@@ -3201,6 +3297,10 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         grid.column(at: 0).width = 0
         grid.column(at: 1).xPlacement = .fill
         return grid
+    }
+
+    @objc private func openGitHub() {
+        if let url = URL(string: "https://github.com/nowaytouse/Pemia") { NSWorkspace.shared.open(url) }
     }
 
     @objc private func showFullGuide() {
@@ -3275,6 +3375,8 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
             developerPreferenceKey: .flag(preferences.bool(forKey: developerPreferenceKey)),
             previewPreferenceKey: .flag(preferences.bool(forKey: developerPreferenceKey) && preferences.bool(forKey: previewPreferenceKey)),
             DeliveryProfile.key: .text(DeliveryProfile.saved(preferences).rawValue),
+            "PemiaVerificationChoice": .text(["strict", "quick", "skip"].contains(preferences.string(forKey: "PemiaVerificationChoice") ?? "") ? preferences.string(forKey: "PemiaVerificationChoice")! : "strict"),
+            "PemiaPhotosLibraryPath": .text(preferences.string(forKey: "PemiaPhotosLibraryPath") ?? ""),
             DiagnosticLevel.guiKey: .text(DiagnosticLevel.saved(DiagnosticLevel.guiKey, preferences).rawValue),
             DiagnosticLevel.fileKey: .text(DiagnosticLevel.saved(DiagnosticLevel.fileKey, preferences).rawValue),
             zoomPreferenceKey: .number(savedInterfaceZoom(preferences)),
@@ -3293,6 +3395,8 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
             developerPreferenceKey: .flag(developerCheck.state == .on),
             previewPreferenceKey: .flag(developerCheck.state == .on && previewToggle.state == .on),
             DeliveryProfile.key: .text(DeliveryProfile.allCases[profilePopup.indexOfSelectedItem].rawValue),
+            "PemiaVerificationChoice": .text(["strict", "quick", "skip"][max(0, verificationPopup.indexOfSelectedItem)]),
+            "PemiaPhotosLibraryPath": .text(selectedLibraryPath),
             zoomPreferenceKey: .number(zoomSlider.integerValue), ResourcePreferences.lowMemoryKey: .flag(resources.lowMemory),
             ResourcePreferences.cpuOnlySearchKey: .flag(resources.cpuOnlySearch),
         ]
@@ -3368,7 +3472,9 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         case let .setting(field):
             let section = fieldSections[field] ?? field.section
             return field.title + " · " + localized("settings.section.\(section)")
-        case let .general(key): return localized(key) + " · " + localized("settings.section.general")
+        case let .general(key):
+            let section = ["settings.default_profile", "settings.archive.library", "verification.choice.label"].contains(key) ? "archive" : "general"
+            return localized(key) + " · " + localized("settings.section.\(section)")
         case let .resource(key): return localized(key) + " · " + localized("settings.section.performance")
         case .about: return localized("settings.section.about")
         case .cache: return localized("settings.section.cache")
@@ -3394,9 +3500,9 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
                           "settings.cache.database", "settings.cache.journal", "settings.cache.pages", "settings.cache.backup",
                           "settings.history.path", "settings.history.backup", "settings.history.backup_help",
                           "settings.history.overview", "settings.history.check", "settings.history.check_help"].map { localized($0) }.joined(separator: " ")
-        for key in ["field.appearance", "field.language", "settings.zoom", "option.developer", "settings.default_profile", "settings.gui_log_level", "settings.file_log_level"]
+        for key in ["field.appearance", "field.language", "settings.zoom", "option.developer", "settings.default_profile", "settings.archive.library", "verification.choice.label", "settings.gui_log_level", "settings.file_log_level"]
             where matches(searchTitle(.general(key))) { result.append(.general(key)) }
-        for key in ["settings.low_memory", "settings.cpu_search"] + MediaTimeLimit.allCases.map(\.labelKey)
+        for key in ["settings.cpu_search"] + (developer ? MediaTimeLimit.allCases.map(\.labelKey) : [])
             where matches(searchTitle(.resource(key))) { result.append(.resource(key)) }
         if matches(localized("settings.section.about") + " " + localized("settings.about.licenses")) {
             result.append(.about)
@@ -3451,9 +3557,9 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
             let control: NSView? = (textFields[field] as NSView?) ?? popups[field] ?? toggles[field]
             if let control { panel.makeFirstResponder(control) }
         case let .general(key):
-            tabs.selectTabViewItem(withIdentifier: "general")
+            tabs.selectTabViewItem(withIdentifier: ["settings.default_profile", "settings.archive.library", "verification.choice.label"].contains(key) ? "archive" : "general")
             let controls: [String: NSControl] = ["field.appearance": appearancePopup, "field.language": languagePopup,
-                "settings.zoom": zoomSlider, "option.developer": developerCheck, "settings.default_profile": profilePopup, "settings.gui_log_level": guiLevelPopup, "settings.file_log_level": fileLevelPopup]
+                "settings.zoom": zoomSlider, "option.developer": developerCheck, "settings.default_profile": profilePopup, "settings.archive.library": libraryPath, "verification.choice.label": verificationPopup, "settings.gui_log_level": guiLevelPopup, "settings.file_log_level": fileLevelPopup]
             if let control = controls[key] { panel.makeFirstResponder(control) }
         case let .resource(key):
             tabs.selectTabViewItem(withIdentifier: "performance")
@@ -3585,6 +3691,9 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         grid.addRow(with: [NSView(), NSStackView(views: [cacheRefresh, cacheCheck, cacheBackup])]).yPlacement = .center
         grid.addRow(with: [NSView(), cacheRecover]).yPlacement = .center
         grid.addRow(with: [NSView(), NSStackView(views: [cachePrune, cacheClear])]).yPlacement = .center
+        let clearSelected = NSButton(title: localized("settings.cache.clear_selected"), target: self, action: #selector(clearSelectedCache))
+        let resetDatabases = NSButton(title: localized("settings.cache.reset_all"), target: self, action: #selector(resetLocalDatabases))
+        grid.addRow(with: [NSView(), NSStackView(views: [clearSelected, resetDatabases])]).yPlacement = .center
         let historyPath = NSTextField(labelWithString: historyBackupDirectory.path)
         historyPath.isSelectable = true
         historyPath.lineBreakMode = .byTruncatingMiddle
@@ -3978,6 +4087,83 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         }
     }
 
+    @objc private func clearSelectedCache() {
+        guard !isDebugWindow, !cacheBusy else { return }
+        let picker = NSOpenPanel()
+        picker.canChooseDirectories = true
+        picker.canChooseFiles = true
+        picker.allowsMultipleSelection = false
+        picker.beginSheetModal(for: panel) { [weak self] response in
+            guard response == .OK, let self, let path = picker.url?.path, !self.cacheBusy else { return }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = localized("settings.cache.clear_selected")
+            alert.informativeText = localized("settings.cache.clear_selected_detail", path)
+            alert.addButton(withTitle: localized("settings.cache.clear"))
+            alert.addButton(withTitle: localized("alert.cancel"))
+            alert.beginSheetModal(for: self.panel) { [weak self] response in
+                if response == .alertFirstButtonReturn { self?.runDatabaseCleanup(arguments: ["--yes", "--json", "--", path], reset: false) }
+            }
+        }
+    }
+
+    @objc private func resetLocalDatabases() {
+        guard !isDebugWindow, !cacheBusy else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = localized("settings.cache.reset_all")
+        alert.informativeText = localized("settings.cache.reset_all_detail")
+        alert.addButton(withTitle: localized("settings.cache.reset_all"))
+        alert.addButton(withTitle: localized("alert.cancel"))
+        alert.beginSheetModal(for: panel) { [weak self] response in
+            if response == .alertFirstButtonReturn { self?.runDatabaseCleanup(arguments: ["--reset-local-databases", "--yes", "--json"], reset: true) }
+        }
+    }
+
+    private func runDatabaseCleanup(arguments: [String], reset: Bool) {
+        guard !isDebugWindow, !cacheBusy else { return }
+        cacheActivity = .writing
+        cacheMessage.stringValue = localized("settings.cache.clearing")
+        cacheMessageRow?.isHidden = false
+        updatePanelSize()
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let result = Result { () -> String in
+                guard let binary = ProcessorLocator.resolveTool(named: "cache_cleaner") else { throw HostError(message: localized("settings.cache.backend_missing")) }
+                let data = try settingsToolOutput(binary, arguments: arguments, timeout: nil)
+                if reset {
+                    guard let receipt = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          receipt["reset_local_databases"] as? Bool == true,
+                          let core = receipt["core_rows"] as? Int, core >= 0,
+                          let history = receipt["history_rows"] as? Int, history >= 0,
+                          let cache = receipt["cache_rows"] as? Int, cache >= 0 else { throw HostError(message: localized("settings.cache.invalid")) }
+                    return localized("settings.cache.reset_all_done", String(core), String(history), String(cache))
+                }
+                let status = try LocalCacheStatus.decode(data)
+                return localized("settings.cache.cleared", String(status.removedRows), String(status.removedFiles))
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.cacheActivity = .idle
+                self.cacheLoaded = false
+                self.cacheStore = nil
+                self.cacheClear.isEnabled = false
+                self.cachePrune.isEnabled = false
+                self.cacheBackup.isEnabled = false
+                self.cacheRecover.isEnabled = false
+                for label in self.cacheLabels.values { label.stringValue = localized("settings.cache.not_loaded"); label.toolTip = nil }
+                if reset {
+                    self.historyOverview.stringValue = localized("settings.cache.not_loaded")
+                    self.historyIntegrity.stringValue = localized("settings.cache.not_loaded")
+                }
+                switch result {
+                case .success(let message): self.cacheMessage.stringValue = message; self.cacheMessage.textColor = .secondaryLabelColor
+                case .failure(let error): self.cacheMessage.stringValue = error.localizedDescription; self.cacheMessage.textColor = .systemRed
+                }
+                self.updatePanelSize()
+            }
+        }
+    }
+
     private func updateCache(action: LocalCacheAction, policyArguments: [String]? = nil) {
         guard !cacheBusy else { return }
         let settings = draft()
@@ -4262,6 +4448,8 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         if popups[.externalToolSnapshot] != nil, displayed[.externalToolSnapshot] == nil {
             displayed[.externalToolSnapshot] = "false"
         }
+        displayed[.imgSizeTolerance] = settings.values[.imgSizeTolerance] ?? "false"
+        displayed[.imgSizeToleranceBytes] = settings.values[.imgSizeToleranceBytes] ?? "0"
         for (field, text) in textFields {
             text.stringValue = displayed[field] ?? ""
             if field.isCache {
@@ -4339,6 +4527,10 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
             if field == .vidCodec { continue } // The delivery profile owns this choice.
             if field.usesInheritedChoice {
                 let choice = popup.selectedItem?.representedObject as? String
+                if field == .imgSizeTolerance, choice == "false", restored.imageSizeTolerance == nil {
+                    settings.values[field] = nil
+                    continue
+                }
                 settings.values[field] = choice == "__automatic__" ? nil : choice
                 continue
             }
@@ -4354,6 +4546,10 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
     }
 
     private func isApplicable(_ field: MediaSetting) -> Bool {
+        if [.photosRoot, .photosAlbum, .fastErrorMode].contains(field) && !developer { return false }
+        if field == .imgSizeToleranceBytes {
+            return (popups[.imgSizeTolerance]?.selectedItem?.representedObject as? String) == "true"
+        }
         if fast && field.isFastImage && !field.appliesToFast(avif: avif) { return false }
         if field == .imgJpegEffort || field == .fastJpegEffort {
             let searchField: MediaSetting = field == .imgJpegEffort ? .imgJpegSearch : .fastJpegSearch
@@ -4492,9 +4688,19 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
     @objc private func resetTab() {
         var settings = draft()
         let section = tabs.selectedTabViewItem?.identifier as? String
-        if section == "general" { restoreInterfacePreferences(defaults: true); return }
+        if section == "general" {
+            let profile = profilePopup.indexOfSelectedItem
+            restoreInterfacePreferences(defaults: true)
+            profilePopup.selectItem(at: profile)
+        }
+        if section == "archive" {
+            profilePopup.selectItem(at: 0)
+            verificationPopup.selectItem(at: 0)
+            selectedLibraryPath = ""
+            updateLibraryPathLabel()
+        }
         if section == "performance" { restoreResourceControls(ResourcePreferences()) }
-        for field in rows.keys where field.section == section || (section == "img" && field.isFastImage && !field.isDeveloper) {
+        for field in rows.keys where fieldSections[field] == section {
             settings.values.removeValue(forKey: field)
         }
         if section == "developer" {
@@ -4702,7 +4908,7 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
 
     private func validateExternalToolSnapshotForSelfTest() throws {
         let field = MediaSetting.externalToolSnapshot
-        guard let popup = popups[field], fieldSections[field] == "performance",
+        guard let popup = popups[field], fieldSections[field] == "archive",
               popup.accessibilityLabel() == field.title,
               matchingSettings(field.title).contains(.setting(field)) else {
             throw HostError(message: "External tool pinning is missing from searchable Settings")
@@ -4844,11 +5050,18 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
             guard popups[.imgSizeTolerance] != nil, textFields[.imgSizeToleranceBytes] != nil else {
                 throw HostError(message: "Image size policy is missing from Settings")
             }
+            let defaultArguments = try MediaSettings().processingArguments(operation: .fastImgJxl, processing: .imagesOnly, importToPhotos: false)
+            guard defaultArguments.contains("--img-allow-size-tolerance=false"),
+                  let index = defaultArguments.firstIndex(of: "--img-size-tolerance-bytes"),
+                  defaultArguments.indices.contains(index + 1), defaultArguments[index + 1] == "0",
+                  MediaSettings().videoSizeToleranceBytes == 0 else {
+                throw HostError(message: "Default growth limit was not passed to image processing")
+            }
             var budget = MediaSettings()
             budget.values = [.imgSizeToleranceBytes: String(Int.max)]
             restore(budget)
             guard draft().imageSizeToleranceBytes == Int.max, steppers[.imgSizeToleranceBytes] == nil,
-                  draft().imageSizeTolerance == nil else {
+                  draft().imageSizeTolerance == nil, budget.videoSizeToleranceBytes == 0 else {
                 throw HostError(message: "Image growth limit lost precision or enabled tolerance")
             }
             budget.values[.imgSizeToleranceBytes] = "0"
@@ -4856,6 +5069,8 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
             guard draft().imageSizeToleranceBytes == 0 else {
                 throw HostError(message: "Zero image growth budget was not preserved")
             }
+            budget.values = [.imgSizeTolerance: "true", .imgSizeToleranceBytes: "4096"]
+            guard budget.videoSizeToleranceBytes == 4096 else { throw HostError(message: "Video growth budget was not shared") }
             for invalid in ["-1", "1.5", "9223372036854775808"] {
                 budget.values[.imgSizeToleranceBytes] = invalid
                 do { try budget.validate() }
@@ -4897,7 +5112,7 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         }
         tabs.selectTabViewItem(withIdentifier: "img")
         resetTab()
-        guard draft().values == [.vidCodec: "av1", .vidErrorMode: "fail-fast"], popups[effort]?.indexOfSelectedItem == 0 else {
+        guard draft().values == [fallback: "strict", .vidCodec: "av1", .vidErrorMode: "fail-fast"], popups[effort]?.indexOfSelectedItem == 0 else {
             throw HostError(message: "Resetting image settings changed video settings")
         }
         for index in 0..<tabs.numberOfTabViewItems {
@@ -5009,7 +5224,7 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         }
         if !videos {
             let tool: MediaSetting = fast ? .fastToolPolicy : .imgToolPolicy
-            guard popups[tool] != nil, fieldSections[tool] == "img",
+            guard popups[tool] != nil, fieldSections[tool] == "archive",
                   inherited[tool] == (fast ? "fallback" : "single") else {
                 throw HostError(message: "Image tool policy is missing or inherited from another pipeline")
             }
@@ -5169,7 +5384,7 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         }
         for limit in MediaTimeLimit.allCases {
             guard timeoutFields[limit]?.accessibilityLabel() == localized(limit.labelKey),
-                  matchingSettings(localized(limit.labelKey)).contains(.resource(limit.labelKey)),
+                  matchingSettings(localized(limit.labelKey)).contains(.resource(limit.labelKey)) == developer,
                   try limit.parse(" ") == nil,
                   try limit.parse(String(limit.secondsRange.upperBound)) == limit.secondsRange.upperBound,
                   (try? limit.parse(String(limit.secondsRange.lowerBound - 1))) == nil,
@@ -6162,8 +6377,15 @@ private enum ProcessorCommand {
         guard !request.targetPath.isEmpty else {
             throw HostError(message: localized("error.select_target"))
         }
+        if request.deleteSource {
+            guard request.operationMode.checkpointedMedia || request.operationMode == .adjacent
+            else { throw HostError(message: localized("error.option_unavailable")) }
+        }
 
         let capabilities = request.operationMode.capabilities(importToPhotos: request.shortestPath)
+        guard !request.advancedPhotos || (request.operationMode == .adjacent && !request.shortestPath && !request.inPlace) else {
+            throw HostError(message: localized("error.option_unavailable"))
+        }
         guard !request.shortestPath || capabilities.supportsShortestPath else {
             throw HostError(message: localized("error.option_unavailable"))
         }
@@ -6246,6 +6468,7 @@ private enum ProcessorCommand {
         if request.dryRun { arguments.append("--dry-run") }
         if request.plain { arguments.append("--plain") }
         if request.inPlace { arguments.append("--in-place") }
+        if request.deleteSource { arguments.append("--delete-source") }
         if request.watch { arguments.append("--watch") }
         if request.shortestPath {
             arguments.append("--shortest-path")
@@ -6259,7 +6482,7 @@ private enum ProcessorCommand {
             arguments += [container.kind.argument, container.id]
         }
         if let backup = request.backupPath { arguments += ["--backup", backup] }
-        arguments += try request.mediaSettings.arguments(operation: request.operationMode, processing: request.processingMode, importToPhotos: request.shortestPath)
+        arguments += try request.mediaSettings.processingArguments(operation: request.operationMode, processing: request.processingMode, importToPhotos: request.shortestPath || request.advancedPhotos)
         arguments.append(request.targetPath)
         return arguments
     }
@@ -7204,6 +7427,8 @@ private struct BatchResults {
     private(set) var transportGapNotice: String?
     private(set) var fastDeliveries: [FastDelivery] = []
     private(set) var fastDeliveryInvalid = false
+    private(set) var advancedPhotosReceipt: AdvancedPhotosReceipt?
+    private(set) var advancedPhotosInvalid = false
     private(set) var outputCleanups: [OutputCleanupReceipt] = []
     private(set) var outputCleanupInvalid = false
     private var workerExitCodes: [Int] = []
@@ -7217,6 +7442,28 @@ private struct BatchResults {
     private(set) var failedRetryFinalized: FastImgRetryReference?
     private(set) var failedRetryInvalid = false
     var hasFastDelivery: Bool { fastDeliveryInvalid || !fastDeliveries.isEmpty }
+
+    mutating func ingestAdvancedPhotos(_ raw: String, request: ProcessorRequest?, runID: String?) -> Bool {
+        let prefix = AdvancedPhotosReceipt.prefix
+        guard raw.hasPrefix(prefix) else { return false }
+        guard !advancedPhotosInvalid, advancedPhotosReceipt == nil,
+              let request, request.advancedPhotos, !request.dryRun,
+              let receipt = AdvancedPhotosReceipt.decode(raw, input: request.targetPath,
+                  deleteRequested: request.deleteSource, runID: runID) else {
+            advancedPhotosInvalid = true
+            mandatoryEvidenceConflict = true
+            advancedPhotosReceipt = nil
+            return true
+        }
+        advancedPhotosReceipt = receipt
+        return true
+    }
+
+    mutating func requireAdvancedPhotosReceipt(runEvidenceValid: Bool = true) {
+        if advancedPhotosReceipt == nil || advancedPhotosInvalid || controlRecordsMissing || !runEvidenceValid {
+            mandatoryEvidenceConflict = true
+        }
+    }
 
     mutating func ingestRetryReference(_ line: String, requested: Bool, source: String?, parent: String?, strategy: String?, photos: Bool?, runID: String?) -> Bool {
         let raw = LogTone.message(line)
@@ -7436,7 +7683,7 @@ private struct BatchResults {
                   && $0.verificationDeferred != true && $0.originalVerificationDeferred != true && !$0.isDeferred
                   && $0.finalizationError == nil && $0.failedSourcesRetained == $0.failed
                   && $0.failedSourcesVerified == $0.failed && $0.failedSourceVerificationError == nil
-                  && ($0.failed == 0 || $0.primaryCleanupComplete || $0.isRetainedOnly) }),
+                  && ($0.failed == 0 || $0.primaryCleanupComplete || $0.retainedDeliveryComplete == true || $0.isRetainedOnly) }),
               workerExitCodes.count == fastDeliveries.count,
               zip(workerExitCodes, fastDeliveries).allSatisfy({ code, report in code == (report.failed > 0 ? 1 : 0) }),
               let successes = fastDeliveryCount(\.succeeded),
@@ -8104,6 +8351,7 @@ private func isPhotosUUID(_ value: String) -> Bool {
 
 private func processingRequiresPhotosAutomation(_ request: ProcessorRequest) -> Bool {
     !request.dryRun && (request.operationMode == .iCloudImport
+        || request.advancedPhotos
         || (request.usesCheckpoint && request.shortestPath)
         || (request.operationMode == .restoreJpeg && isPhotosLibraryPath(request.targetPath)))
 }
@@ -8203,7 +8451,7 @@ private final class ProcessLogBackpressure: @unchecked Sendable {
             guard let failure = try? HistoryFileFailure.decode(raw) else { return .control }
             return hasSeriousProcessingDiagnostic(failure.message) ? .control : .diagnostic
         }
-        if raw.hasPrefix("MFB_") || raw.hasPrefix("[PHOTOS PROFILE]")
+        if raw.hasPrefix("MFB_") || raw.hasPrefix(AdvancedPhotosReceipt.prefix) || raw.hasPrefix("[PHOTOS PROFILE]")
             || raw.hasPrefix("[PHOTOS PROGRESS]") || countStatusValue(in: raw) != nil
             || raw.hasPrefix("Integrity:") || raw.hasPrefix("Integrity Issues:")
             || raw.hasPrefix("[GATE") {
@@ -8908,6 +9156,20 @@ private final class NativeHost {
 }
 
 @MainActor
+private final class TargetDropView: NSVisualEffectView {
+    var onDrop: (([String]) -> Void)?
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        sender.draggingPasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) ? .copy : []
+    }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        guard !urls.isEmpty else { return false }
+        onDrop?(urls.map(\.path))
+        return true
+    }
+}
+
+@MainActor
 private final class AppController: NSObject, NSWindowDelegate {
     private let host = NativeHost()
     private let preferences: UserDefaults
@@ -8926,11 +9188,17 @@ private final class AppController: NSObject, NSWindowDelegate {
     private let photosScopeLabel = NSTextField(labelWithString: "")
     private let metadataSafetyLabel = NSTextField(wrappingLabelWithString: "")
     private let targetField = NSTextField()
+    private var selectedTargets: [String] = []
+    private var pendingTargets: [String] = []
+    private var stoppedPendingTargets = 0
     private let backupLabel = NSTextField(labelWithString: "")
     private let backupField = NSTextField()
     private let profilePopup = NSPopUpButton()
     private let profileLabel = NSTextField(labelWithString: "")
     private let saveBesideCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
+    private let deliveryLabel = NSTextField(labelWithString: "")
+    private let deliveryChoice = NSSegmentedControl(labels: ["", "", ""], trackingMode: .selectOne, target: nil, action: nil)
+    private let deleteSourceCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let processingPopup = NSPopUpButton()
     private let operationPopup = NSPopUpButton()
     private let processingLevelLabel = NSTextField(labelWithString: "")
@@ -9252,7 +9520,9 @@ private final class AppController: NSObject, NSWindowDelegate {
         window.tabbingMode = .disallowed
         window.delegate = self
 
-        let root = NSVisualEffectView()
+        let root = TargetDropView()
+        root.registerForDraggedTypes([.fileURL])
+        root.onDrop = { [weak self] paths in self?.acceptTargets(paths) }
         root.material = .windowBackground
         root.blendingMode = .behindWindow
         root.state = .active
@@ -9288,7 +9558,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         targetField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         chooseButton.target = self
         chooseButton.action = #selector(chooseTarget)
-        let targetRow = NSStackView(views: [targetField, targetPrivacyLabel, chooseButton])
+        let targetRow = NSStackView(views: [targetField, targetPrivacyLabel])
         targetPrivacyLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
         targetPrivacyLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         targetRow.orientation = .horizontal
@@ -9335,11 +9605,23 @@ private final class AppController: NSObject, NSWindowDelegate {
         advancedProcessing.selectedSegment = 0
         advancedProcessing.target = self
         advancedProcessing.action = #selector(advancedProcessingChanged)
+        let modeRow = NSStackView(views: [advancedProcessing, chooseButton])
+        modeRow.orientation = .horizontal
+        modeRow.alignment = .centerY
+        modeRow.spacing = 8
+        deliveryChoice.target = self
+        deliveryChoice.action = #selector(deliveryChanged)
+        deliveryChoice.selectedSegment = 0
+        deleteSourceCheck.target = self
+        deleteSourceCheck.action = #selector(deleteSourceChanged)
+        deleteSourceCheck.state = preferences.bool(forKey: "PemiaDeleteSourceAfterProof") ? .on : .off
         let grid = NSGridView(views: [
-            [processingLevelLabel, advancedProcessing],
+            [processingLevelLabel, modeRow],
             [operationLabel, operationPopup],
             [mediaLabel, processingPopup],
             [profileLabel, profilePopup],
+            [deliveryLabel, deliveryChoice],
+            [NSTextField(labelWithString: ""), deleteSourceCheck],
         ])
         processingLevelRow = grid.row(at: 0)
         profileRow = grid.row(at: 3)
@@ -9390,8 +9672,8 @@ private final class AppController: NSObject, NSWindowDelegate {
         resumeCheck.setButtonType(.radio)
         freshCheck.setButtonType(.radio)
         optionColumns = [
-            [ultimateCheck, freshCheck, resumeCheck, saveBesideCheck],
-            [shortestPathCheck, forceCheck, plainCheck, inPlaceCheck],
+            [ultimateCheck, freshCheck, resumeCheck],
+            [forceCheck, plainCheck],
             [verboseCheck, retryCheck, watchCheck],
         ].map { controls -> NSStackView in
             let column = NSStackView(views: controls)
@@ -9449,10 +9731,11 @@ private final class AppController: NSObject, NSWindowDelegate {
         stopButton.target = self
         stopButton.action = #selector(stopProcessing)
         pauseButton.isEnabled = false
+        pauseButton.isHidden = true
         stopButton.isEnabled = false
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        for view in [pauseButton, stopButton, runButton] { primaryActions.addArrangedSubview(view) }
+        for view in [pauseButton, runButton] { primaryActions.addArrangedSubview(view) }
         for view in [settingsButton, preflightButton, diagnosticsButton, spacer, primaryActions] { actionRow.addArrangedSubview(view) }
         let compactSpacer = NSView()
         compactSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -9616,7 +9899,11 @@ private final class AppController: NSObject, NSWindowDelegate {
 
     private func configureHost() {
         host.onLog = { [weak self] text in self?.appendLog(text) }
-        host.onCompletion = { [weak self] result in self?.processingCompleted(result) }
+        host.onCompletion = { [weak self] result in
+            guard let self else { return }
+            self.processingCompleted(result)
+            self.continueSelectedTargets(after: result)
+        }
         resultNotifier.onUnreadChanged = { [weak self] in self?.refreshUnreadResults() }
         resultNotifier.onOpenResult = { [weak self] in self?.activate(); self?.openHistory() }
         resultNotifier.onDiagnostic = { [weak self] message in
@@ -9680,10 +9967,10 @@ private final class AppController: NSObject, NSWindowDelegate {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
+        panel.allowsMultipleSelection = true
         panel.resolvesAliases = true
         panel.title = localized("panel.select.title")
-        if panel.runModal() == .OK, let path = panel.url?.path { acceptTarget(path) }
+        if panel.runModal() == .OK { acceptTargets(panel.urls.map(\.path)) }
     }
 
     @objc private func chooseBackup() {
@@ -9699,13 +9986,19 @@ private final class AppController: NSObject, NSWindowDelegate {
         }
     }
 
-    private func acceptTarget(_ path: String) {
+    private func acceptTarget(_ path: String) { acceptTargets([path]) }
+
+    private func acceptTargets(_ paths: [String]) {
+        guard let path = paths.first else { return }
         guard configurationControlsEnabled else {
             appendLog("✗ \(localized("error.task_running"))")
             return
         }
         selectedPhotosContainer = nil
+        selectedTargets = paths
+        pendingTargets = []
         targetField.stringValue = path
+        chooseButton.title = paths.count > 1 ? localized("home.selection.selected", String(paths.count)) : localized("button.choose")
         configurationChanged()
     }
 
@@ -9823,6 +10116,16 @@ private final class AppController: NSObject, NSWindowDelegate {
                 preferences.set(destination.path, forKey: outputParentPreferenceKey)
             }
         }
+        configurationChanged()
+    }
+
+    @objc private func deleteSourceChanged() {
+        preferences.set(deleteSourceCheck.state == .on, forKey: "PemiaDeleteSourceAfterProof")
+        configurationChanged()
+    }
+
+    @objc private func deliveryChanged() {
+        shortestPathCheck.state = deliveryChoice.selectedSegment == 1 && selectedOperation != .adjacent ? .on : .off
         configurationChanged()
     }
 
@@ -10017,6 +10320,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             selected.retryFailed = true; selected.retryFailedParent = selection.parentWorkingCopy
             selected.retry = false; selected.resume = false; selected.fresh = false
             selected.archive = selection.archive
+            selected.deleteSource = selection.deleteSource
             previewFastImg(selected) { [weak self] in self?.startHere($0) }
         } catch {
             setProcessing(false)
@@ -10071,9 +10375,13 @@ private final class AppController: NSObject, NSWindowDelegate {
     @objc private func stopProcessing() {
         guard host.isRunning else { return }
         do {
+            stoppedPendingTargets = pendingTargets.count
+            if stoppedPendingTargets > 0 { appendLog(localized("home.selection.remaining", String(stoppedPendingTargets))) }
+            pendingTargets = []
             try host.setControlState("cancelled")
             pauseButton.isEnabled = false
             stopButton.isEnabled = false
+            runButton.isEnabled = false
             refreshProcessingStatus()
             appendLog(statusLabel.stringValue)
         } catch { present(error) }
@@ -10234,6 +10542,10 @@ private final class AppController: NSObject, NSWindowDelegate {
                                 return
                             }
                             guard options.indices.contains(selected), let output = options[selected].output else {
+                                if !self.pendingTargets.isEmpty {
+                                    self.appendLog(localized("home.selection.remaining", String(self.pendingTargets.count + 1)))
+                                    self.pendingTargets = []
+                                }
                                 self.setLocalizedStatus("status.resume_choice_cancelled")
                                 return
                             }
@@ -10255,6 +10567,10 @@ private final class AppController: NSObject, NSWindowDelegate {
                         }
                         launch(approved)
                     } catch {
+                        if !self.pendingTargets.isEmpty {
+                            self.appendLog(localized("home.selection.remaining", String(self.pendingTargets.count + 1)))
+                            self.pendingTargets = []
+                        }
                         self.setLocalizedStatus("preflight.fast.unavailable")
                         if !self.privacyEnabled { self.present(error) }
                     }
@@ -10374,18 +10690,55 @@ private final class AppController: NSObject, NSWindowDelegate {
     }
 
     @objc private func runHere() {
+        if host.isRunning { stopProcessing(); return }
         if isDebugWindow {
             if !privacyEnabled { inspectInput() }
             return
         }
         guard !restoreFixture, !host.isRunning, !historyRemovalInProgress else { return }
         invalidatePreflight()
+        if selectedTargets.count > 1, let first = selectedTargets.first { targetField.stringValue = first }
+        stoppedPendingTargets = 0
+        pendingTargets = selectedTargets.first == targetField.stringValue ? Array(selectedTargets.dropFirst()) : []
         do {
             let request = try request()
             if request.usesCheckpoint, !request.dryRun {
                 previewFastImg(request) { [weak self] in self?.startHere($0) }
             } else { startHere(request) }
         } catch { present(error) }
+    }
+
+    private func continueSelectedTargets(after result: Result<String, Error>) {
+        guard !pendingTargets.isEmpty else { return }
+        guard case .success = result, !host.isRunning, !batchResults.hasFailure, !batchResults.hasUnprocessed,
+              !batchResults.mandatoryEvidenceConflict, !batchResults.fastDeliveryInvalid,
+              host.controlState != "cancelled", !closeWhenFinished,
+              lastRequest?.advancedPhotos != true || (batchResults.advancedPhotosReceipt != nil && !batchResults.advancedPhotosInvalid),
+              !(lastRequest?.usesCheckpoint ?? false) || batchResults.fastDeliveryIsConfirmed(
+                photos: lastRequest?.shortestPath ?? false, processExit: host.lastExitStatus, exitedNormally: host.lastExitWasNormal)
+                || batchResults.emptyDiscoveryIsConfirmed(selection: lastRequest?.targetPath,
+                    runID: workerExecution.singleSuccessfulImageRunID, processExit: host.lastExitStatus,
+                    exitedNormally: host.lastExitWasNormal) else {
+            let count = pendingTargets.count
+            pendingTargets = []
+            let remaining = localized("home.selection.remaining", String(count))
+            appendLog(remaining)
+            setStatus(statusLabel.stringValue + " · " + remaining)
+            return
+        }
+        let path = pendingTargets.removeFirst()
+        targetField.stringValue = path
+        do {
+            let next = try request()
+            if next.usesCheckpoint && !next.dryRun {
+                previewFastImg(next) { [weak self] in self?.startHere($0) }
+            } else { startHere(next) }
+        } catch {
+            let count = pendingTargets.count + 1
+            pendingTargets = []
+            appendLog(localized("home.selection.remaining", String(count)))
+            present(error)
+        }
     }
 
     private func startHere(_ request: ProcessorRequest) {
@@ -10398,7 +10751,10 @@ private final class AppController: NSObject, NSWindowDelegate {
             clearBatchLog()
             try host.setControlState("running")
             let choices = ["strict", "quick", "skip"]
-            try host.setVerificationChoice(choices[safe: verificationChoicePopup.indexOfSelectedItem] ?? "strict")
+            let savedChoice = preferences.string(forKey: "PemiaVerificationChoice") ?? "strict"
+            let choice = choices.contains(savedChoice) ? savedChoice : "strict"
+            verificationChoicePopup.selectItem(at: choices.firstIndex(of: choice) ?? 0)
+            try host.setVerificationChoice(choice)
             setProcessing(true)
             if request.retryFailed { appendLog(localized("retry.history.start")) }
             else { appendLog("▶︎ \(try host.requestDescription(for: request))") }
@@ -10449,7 +10805,7 @@ private final class AppController: NSObject, NSWindowDelegate {
     private func applyCapabilityState() {
         let capabilities = selectedOperation.capabilities(importToPhotos: shortestPathCheck.state == .on)
         let photosOriginals = selectedOperation.isFastVid && shortestPathCheck.state == .on
-        verificationChoiceRow.isHidden = !([OperationMode.fastImgJxl, .fastImgAvif].contains(selectedOperation) || photosOriginals)
+        verificationChoiceRow.isHidden = configurationControlsEnabled || !([OperationMode.fastImgJxl, .fastImgAvif].contains(selectedOperation) || photosOriginals)
         verificationChoicePopup.toolTip = localized(photosOriginals ? "verification.choice.video_help"
             : (shortestPathCheck.state == .on ? "verification.choice.help" : "verification.choice.local_help"))
         verificationChoicePopup.setAccessibilityHelp(verificationChoicePopup.toolTip)
@@ -10478,11 +10834,24 @@ private final class AppController: NSObject, NSWindowDelegate {
         verboseCheck.state = .on
         verboseCheck.isEnabled = false
         profilePopup.isEnabled = configurationControlsEnabled && !stickerMode
-        processingLevelRow?.isHidden = stickerMode
+        processingLevelRow?.isHidden = false
+        processingLevelLabel.isHidden = stickerMode
+        advancedProcessing.isHidden = stickerMode
         profileRow?.isHidden = stickerMode
         let distribution = !stickerMode && DeliveryProfile.saved(preferences) == .distribution
         if distribution { shortestPathCheck.state = .off }
         let isVID = selectedOperation.isFastVid
+        let deliveryAvailable = selectedOperation == .adjacent || selectedOperation.checkpointedMedia
+        deliveryChoice.isHidden = !deliveryAvailable
+        deliveryLabel.isHidden = !deliveryAvailable
+        deleteSourceCheck.isHidden = !deliveryAvailable
+        deliveryChoice.isEnabled = configurationControlsEnabled && deliveryAvailable
+        deliveryChoice.setEnabled(selectedOperation == .adjacent || (capabilities.supportsShortestPath && !distribution), forSegment: 1)
+        deliveryChoice.setEnabled(deliveryAvailable, forSegment: 2)
+        if shortestPathCheck.state == .on { deliveryChoice.selectedSegment = 1 }
+        else if deliveryChoice.selectedSegment == 1 && selectedOperation != .adjacent { deliveryChoice.selectedSegment = 0 }
+        deleteSourceCheck.isEnabled = configurationControlsEnabled
+            && (selectedOperation == .adjacent || selectedOperation.checkpointedMedia)
         let outputParent = preferences.string(forKey: outputParentPreferenceKey)
         let isAdvancedDirectory = selectedOperation == .adjacent && inPlaceCheck.state != .on
             && !targetField.stringValue.isEmpty && URL(fileURLWithPath: targetField.stringValue).hasDirectoryPath
@@ -10511,10 +10880,11 @@ private final class AppController: NSObject, NSWindowDelegate {
         resumeCheck.isHidden = true
         freshCheck.isHidden = true
         retryCheck.isHidden = true
-        shortestPathCheck.isHidden = !capabilities.supportsShortestPath || distribution
+        shortestPathCheck.isHidden = true
         for control in [forceCheck, plainCheck, inPlaceCheck] {
             control.isHidden = !developerMode || !capabilities.supportsStandardOptions
         }
+        inPlaceCheck.isHidden = true
         watchCheck.isHidden = !developerMode || selectedOperation.isFastVid
         watchCheck.isEnabled = configurationControlsEnabled && !watchCheck.isHidden
         if watchCheck.isHidden { watchCheck.state = .off }
@@ -10601,7 +10971,8 @@ private final class AppController: NSObject, NSWindowDelegate {
                 ? "operation.restore_jpeg_audit" : "operation.restore_jpeg")
         }
         let runKey: String
-        if canResumeConfirmedPhotosQuarantine { runKey = "alert.resume.selected" }
+        if !configurationControlsEnabled { runKey = "button.stop" }
+        else if canResumeConfirmedPhotosQuarantine { runKey = "alert.resume.selected" }
         else if !restoresJpeg { runKey = "button.run" }
         else if dryRunCheck.state == .on {
             runKey = isPhotosRestoreAudit ? "button.preview_audit_restore_jpeg" : "button.preview_restore_jpeg"
@@ -10641,7 +11012,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             force: forceCheck.state == .on,
             dryRun: dryRunCheck.state == .on,
             plain: plainCheck.state == .on,
-            inPlace: inPlaceCheck.state == .on,
+            inPlace: selectedOperation == .adjacent && deliveryChoice.selectedSegment == 2,
             watch: watchCheck.state == .on,
             photosContainer: selectedPhotosContainer,
             mediaSettings: MediaSettings(preferences: preferences),
@@ -10649,13 +11020,12 @@ private final class AppController: NSObject, NSWindowDelegate {
         if canResumeConfirmedPhotosQuarantine {
             applyResumeDecision(fresh: false, to: &request, updateOptions: false)
         }
-        if !saveBesideCheck.isHidden {
-            if selectedOperation.isFastVid {
-                request.saveBesideSource = saveBesideCheck.state == .on
-            } else {
-                request.localOutputParent = preferences.string(forKey: outputParentPreferenceKey)
-            }
+        request.advancedPhotos = selectedOperation == .adjacent && deliveryChoice.selectedSegment == 1
+        request.saveBesideSource = selectedOperation.isFastVid && deliveryChoice.selectedSegment == 2
+        if selectedOperation.checkpointedMedia && !request.shortestPath {
+            request.regularLocalDestination = deliveryChoice.selectedSegment == 2 ? "in-place" : "adjacent"
         }
+        request.deleteSource = deleteSourceCheck.isEnabled && deleteSourceCheck.state == .on
         if selectedOperation == .adjacent && processing != .imagesOnly {
             request.mediaSettings.videoCodec = DeliveryProfile.saved(preferences) == .distribution ? .av1 : .hevc
         }
@@ -10729,6 +11099,10 @@ private final class AppController: NSObject, NSWindowDelegate {
         if text.hasSuffix("\n"), !rawLines.isEmpty { rawLines.removeLast() }
         for line in rawLines {
             let control = LogTone.message(line)
+            if batchResults.ingestAdvancedPhotos(control, request: lastRequest, runID: workerExecution.confirmedRunID) {
+                if developerMode { displayLines.append(line) }
+                continue
+            }
             if control.hasPrefix(FastImgConflictPreview.LocalCounts.prefix) {
                 if let counts = FastImgConflictPreview.LocalCounts.description(control, for: lastRequest) {
                     let notice = "[RESULT] " + counts
@@ -11592,10 +11966,12 @@ private final class AppController: NSObject, NSWindowDelegate {
                                                            album: "Synthetic Album", preserveTree: false)
         let launchArgs = try ProcessorCommand.arguments(from: request)
         let previewArgs = try FastImgConflictPreview.arguments(for: request)
-        let mediaArgs = ["--img-config", config.path, "--photos-backend", "native",
+        let mediaArgs = ["--img-allow-size-tolerance=false", "--img-size-tolerance-bytes", "0",
+                         "--img-config", config.path, "--photos-backend", "native",
                          "--photos-import-root", "Synthetic Root", "--photos-album-name", "Synthetic Album",
                          "--preserve-folder-structure=false"]
-        guard let outputIndex = launchArgs.firstIndex(of: "--output"), launchArgs[safe: outputIndex + 1] == child,
+        guard !request.deleteSource, !launchArgs.contains("--delete-source"), !previewArgs.contains("--delete-source"),
+              let outputIndex = launchArgs.firstIndex(of: "--output"), launchArgs[safe: outputIndex + 1] == child,
               previewArgs == ["--plan-json", "--mode", "fast-img", "--strategy", "jxl", "--shortest-path",
                               "--retry-failed", "--retry-failed-parent", saved] + mediaArgs + ["--", source],
               Array(launchArgs.suffix(mediaArgs.count + 1)) == mediaArgs + [source] else {
@@ -11990,6 +12366,7 @@ private final class AppController: NSObject, NSWindowDelegate {
     private var hasStartedMediaEvidence: Bool {
         batchResults.totals.values.contains { $0.contains { $0 != nil } }
             || batchResults.pendingTotals.values.contains { $0 != nil } || batchResults.hasFastDelivery
+            || batchResults.advancedPhotosReceipt != nil || batchResults.advancedPhotosInvalid
             || batchResults.invalid || batchResults.fastDeliveryInvalid || batchResults.controlRecordsMissing
             || batchResults.mandatoryEvidenceConflict || batchResults.outputCleanupInvalid
             || fileProgress.invalid || photosImportProgress.invalid || gateActivity.invalid
@@ -12082,6 +12459,9 @@ private final class AppController: NSObject, NSWindowDelegate {
             return
         }
         if case .failure = result { processEndedWithError = true } else { processEndedWithError = false }
+        if lastRequest?.advancedPhotos == true, lastRequest?.dryRun == false, case .success = result {
+            batchResults.requireAdvancedPhotosReceipt(runEvidenceValid: !workerExecution.invalid)
+        }
         let resumeChoicePending: Bool
         if case .failure = result, !startupAdmissionHasConflict,
            sawResumeDecision || sawFailedRetryDecision, let request = lastRequest {
@@ -12106,6 +12486,10 @@ private final class AppController: NSObject, NSWindowDelegate {
                 lastRequest = retry
             }
             setLocalizedStatus(batchResults.mandatoryEvidenceConflict ? "result.unconfirmed" : "status.stopped")
+            if stoppedPendingTargets > 0 {
+                setStatus(statusLabel.stringValue + " · " + localized("home.selection.remaining", String(stoppedPendingTargets)))
+                stoppedPendingTargets = 0
+            }
             appendLog(statusLabel.stringValue + countSummary)
             if closeWhenFinished { NSApp.terminate(nil) }
             return
@@ -12125,11 +12509,19 @@ private final class AppController: NSObject, NSWindowDelegate {
                 appendLog(localized("retry.reused.info"), captureDiagnostics: false)
                 return
             }
-            if batchResults.hasFailure {
+            if lastRequest?.advancedPhotos == true && batchResults.mandatoryEvidenceConflict {
+                processEndedWithError = true
+                setLocalizedStatus("result.unconfirmed")
+                appendLog("[WARN] " + localized("home.delivery.photos_unconfirmed"), captureDiagnostics: false)
+            } else if batchResults.hasFailure {
                 setLocalizedStatus(batchResults.hasPartialSuccess ? "result.partially_completed"
                     : (batchResults.hasFileFailures ? "result.finished_with_failures" : "result.stopped_with_error"))
                 appendLog("[FAIL] \(statusLabel.stringValue)" + countSummary,
                           captureDiagnostics: latestDiagnostics.failure == nil)
+            } else if lastRequest?.advancedPhotos == true, batchResults.totals.isEmpty,
+                      batchResults.advancedPhotosReceipt?.photos_verified == 0 {
+                setLocalizedStatus("home.delivery.photos_empty")
+                appendLog("[DONE] " + statusLabel.stringValue)
             } else if batchResults.isIncomplete
                 || (batchResults.hasUnprocessed && host.controlState != "paused")
                 || (batchResults.totals.isEmpty
@@ -12379,7 +12771,8 @@ private final class AppController: NSObject, NSWindowDelegate {
         let expectsFastDelivery = lastRequest.map {
             !$0.dryRun && $0.usesCheckpoint
         } ?? batchResults.hasFastDelivery
-        guard !host.isRunning, !batchResults.totals.isEmpty || batchResults.hasFastDelivery || expectsFastDelivery || processEndedWithError else {
+        guard !host.isRunning, !batchResults.totals.isEmpty || batchResults.hasFastDelivery || expectsFastDelivery
+                || batchResults.advancedPhotosReceipt != nil || processEndedWithError else {
             batchOverview.isHidden = true
             return
         }
@@ -12470,6 +12863,9 @@ private final class AppController: NSObject, NSWindowDelegate {
                 $0.finalizationError == nil && $0.failedSourceVerificationError == nil && $0.retentionUnknownReason == nil
             }
             && (!batchResults.totals.isEmpty || (!batchResults.fastDeliveryInvalid && !batchResults.fastDeliveries.isEmpty))
+        let emptyAdvancedPhotos = lastRequest?.advancedPhotos == true && batchResults.totals.isEmpty
+            && batchResults.advancedPhotosReceipt?.photos_verified == 0 && terminalExit == 0 && normalExit
+            && !batchResults.mandatoryEvidenceConflict
         let pending = processingCountTotal(Array(batchResults.pendingTotals.values))
         let failures = processingCountTotal(batchResults.totals.values.map { $0[2] })
         let title: String
@@ -12486,6 +12882,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         }
         else if uncertain { title = localized("result.unconfirmed") }
         else if emptyDiscovery { title = localized("result.no_eligible_sources") }
+        else if emptyAdvancedPhotos { title = localized("home.delivery.photos_empty") }
         else if deferred { title = localized("result.delivery_deferred") }
         else if quarantineBlocked { title = localized("result.final_photos_quarantine_title") }
         else if pending.map({ $0 > 0 }) ?? true { title = localized("result.unfinished") }
@@ -12504,7 +12901,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             : countsNeedReview ? .systemOrange
             : uncertain ? .systemRed : deferred || originalDeferred || verificationDeferred || quarantineBlocked ? .systemOrange
             : batchResults.hasFailure ? (hasConfirmedFileFailures || mixedFacts ? .systemOrange : .systemRed) : .labelColor
-        batchOverviewCounts.stringValue = interrupted ? localized("result.files_not_summarized")
+        batchOverviewCounts.stringValue = emptyAdvancedPhotos ? "" : interrupted ? localized("result.files_not_summarized")
             : logDetailsExpanded ? batchResults.summary ?? localized("result.incomplete")
             : batchResults.compactSummary
         let value = { (number: Int?) in number.map(String.init) ?? localized("result.unknown") }
@@ -12584,6 +12981,11 @@ private final class AppController: NSObject, NSWindowDelegate {
             batchOverviewCleanup.textColor = cleanupNeedsAttention ? .systemOrange : .labelColor
             batchOverviewCleanup.isHidden = !logDetailsExpanded && !cleanupNeedsAttention
         }
+        if lastRequest?.advancedPhotos == true, let receipt = batchResults.advancedPhotosReceipt,
+           !batchResults.advancedPhotosInvalid, terminalExit == 0, normalExit, !batchResults.mandatoryEvidenceConflict {
+            batchOverviewDelivery.stringValue = receipt.summary
+            batchOverviewDelivery.isHidden = emptyAdvancedPhotos
+        }
         for label in [batchOverviewTitle, batchOverviewCounts, batchOverviewDelivery, batchOverviewCleanup] {
             label.toolTip = label.stringValue
             label.setAccessibilityLabel(label.stringValue)
@@ -12598,6 +13000,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         else if preparationStopped { setLocalizedStatus("result.photos_preparation_stopped") }
         else if uncertain { setLocalizedStatus("result.unconfirmed") }
         else if emptyDiscovery { setLocalizedStatus("result.no_eligible_sources") }
+        else if emptyAdvancedPhotos { setLocalizedStatus("home.delivery.photos_empty") }
         else if deferred { setLocalizedStatus("result.delivery_deferred") }
         else if quarantineBlocked { setLocalizedStatus("result.final_photos_quarantine_title") }
         else if mixedFacts { setStatus(title) }
@@ -12652,7 +13055,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                 guiPreferences.set(url.path, forKey: "MFBGuiCoreBinary")
                 self.show()
             }
-        } else if let url = URL(string: "https://github.com/nowaytouse/modern-format-boost/releases/tag/nightly") {
+        } else if let url = URL(string: "https://github.com/nowaytouse/Pemia/releases/tag/nightly") {
             NSWorkspace.shared.open(url)
         }
     }
@@ -12699,13 +13102,23 @@ private final class AppController: NSObject, NSWindowDelegate {
         advancedProcessing.setAccessibilityLabel(processingLevelLabel.stringValue)
         advancedProcessing.toolTip = localized("processing.scope.help")
         advancedProcessing.setAccessibilityHelp(advancedProcessing.toolTip)
+        deliveryLabel.stringValue = localized("home.delivery.title")
+        deliveryChoice.setLabel(localized("home.delivery.adjacent"), forSegment: 0)
+        deliveryChoice.setLabel(localized("home.delivery.photos"), forSegment: 1)
+        deliveryChoice.setLabel(localized("home.delivery.in_place"), forSegment: 2)
+        deliveryChoice.setAccessibilityLabel(deliveryLabel.stringValue)
+        deliveryChoice.toolTip = localized("home.delivery.help")
+        deliveryChoice.setAccessibilityHelp(deliveryChoice.toolTip)
+        deleteSourceCheck.title = localized("home.delivery.delete_source")
+        deleteSourceCheck.toolTip = localized("home.delivery.delete_source.help")
+        deleteSourceCheck.setAccessibilityHelp(deleteSourceCheck.toolTip)
         mediaLabel.stringValue = localized("field.media")
         operationLabel.stringValue = localized("field.operation")
         photosScopeLabel.stringValue = localized("field.photos_scope")
         processingPopup.setAccessibilityLabel(mediaLabel.stringValue)
         operationPopup.setAccessibilityLabel(operationLabel.stringValue)
         photosScopeButton.setAccessibilityLabel(photosScopeLabel.stringValue)
-        chooseButton.title = localized("button.choose")
+        chooseButton.title = selectedTargets.count > 1 ? localized("home.selection.selected", String(selectedTargets.count)) : localized("button.choose")
         backupButton.title = localized("button.choose")
         chooseButton.toolTip = localized("button.choose_target")
         backupButton.toolTip = localized("button.choose_backup")
@@ -12743,6 +13156,8 @@ private final class AppController: NSObject, NSWindowDelegate {
         replaceTitles(processingPopup, with: [
             localized("media.both.scope"), localized("media.images.scope"), localized("media.videos.scope"),
         ])
+        processingPopup.item(at: 0)?.isEnabled = false
+        processingPopup.item(at: 0)?.isHidden = true
         refreshOperationPopup()
         refreshCountStatus()
         refreshFileProgress()
@@ -12839,7 +13254,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         if processing { invalidatePreflight() }
         configurationControlsEnabled = !processing
         for control in [
-            chooseButton, backupButton, operationPopup, runButton, settingsButton,
+            chooseButton, backupButton, operationPopup, settingsButton,
         ] {
             control.isEnabled = !processing
         }
@@ -12849,8 +13264,12 @@ private final class AppController: NSObject, NSWindowDelegate {
 
         }
         historyPanel?.refreshRemovalAvailability()
-        pauseButton.isEnabled = processing && host.controlState != "cancelled"
+        pauseButton.isHidden = !processing
+        runButton.isEnabled = processing || (!historyRemovalInProgress && !restoreFixture)
+        runButton.title = localized(processing ? "button.stop" : "button.run")
+        runButton.setAccessibilityLabel(runButton.title)
         stopButton.isEnabled = processing && host.controlState != "cancelled"
+        pauseButton.isEnabled = processing && host.controlState != "cancelled"
         pauseButton.title = localized("button.pause")
         if processing {
             if processingStartedAt == nil {
@@ -12876,6 +13295,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             if let activity = processingActivity { ProcessInfo.processInfo.endActivity(activity) }
             processingActivity = nil
             progressIndicator.stopAnimation(nil)
+            updateMetadataSafetyNotice()
             fileProgress = FileStageProgress()
             gateActivity = GateCheckActivity()
             refreshFileProgress()
@@ -13228,6 +13648,26 @@ private final class AppController: NSObject, NSWindowDelegate {
         let batch = #"MFB_BATCH_RESULT={"schema_version":1,"media":"img","succeeded":1829,"skipped":0,"failed":1,"ignored":2693,"unprocessed":0,"exit_code":1}"#
         func line(_ fields: [String: Any]) throws -> String {
             "MFB_FAST_IMG_RESULT=" + String(decoding: try JSONSerialization.data(withJSONObject: fields), as: UTF8.self)
+        }
+        var retainedReceipt = receipt
+        retainedReceipt.merge(["succeeded": 3, "skipped": 0, "ignored": 0, "failed": 0,
+            "unprocessed": 0, "encoded": 0, "photos_verified": 3, "source_retained": 3,
+            "failed_sources_retained": 0, "failed_sources_verified": 0,
+            "primary_cleanup_complete": false, "primary_verification_complete": false,
+            "retained_delivery_complete": true,
+            "original_delivery": ["photos_verified": 3, "source_cleanup_confirmed": 0]]) { _, new in new }
+        guard let retained = try FastImgDeliveryReceipt.decode(line(retainedReceipt)),
+              retained.confirmedPureOriginalDelivery else {
+            throw HostError(message: "Verified original delivery with retained sources was not recognized")
+        }
+        retainedReceipt["retained_delivery_complete"] = false
+        guard (try? FastImgDeliveryReceipt.decode(line(retainedReceipt))) == nil else {
+            throw HostError(message: "Unproven retained original delivery was accepted")
+        }
+        retainedReceipt["retained_delivery_complete"] = true
+        retainedReceipt["unprocessed"] = 1
+        guard (try? FastImgDeliveryReceipt.decode(line(retainedReceipt))) == nil else {
+            throw HostError(message: "Unfinished retained delivery was accepted")
         }
         let diskFull = "database or disk is full"
         let commitError = "Cannot commit Fast IMG state; prior committed task retained: " + diskFull + ": Error code 13: " + diskFull
@@ -15093,6 +15533,17 @@ private final class AppController: NSObject, NSWindowDelegate {
               chooseButton.accessibilityLabel() != backupButton.accessibilityLabel() else {
             throw HostError(message: "Source and backup pickers lack distinct accessibility names")
         }
+        let previousTarget = targetField.stringValue
+        acceptTargets(["/synthetic/first.jpg", "/synthetic/folder"])
+        guard selectedTargets == ["/synthetic/first.jpg", "/synthetic/folder"],
+              targetField.stringValue == "/synthetic/first.jpg",
+              chooseButton.title == localized("home.selection.selected", "2") else {
+            throw HostError(message: "Multiple selected files and folders were not retained")
+        }
+        selectedTargets = []
+        targetField.stringValue = previousTarget
+        chooseButton.title = localized("button.choose")
+        configurationChanged()
         guard !logDetailsExpanded, logScroll.isHidden, latestDiagnosticsRow.isHidden,
               logDetailsButton.accessibilityLabel() == localized("log.details.show") else {
             throw HostError(message: "Ordinary startup did not collapse technical processing details")
@@ -15378,6 +15829,17 @@ private final class AppController: NSObject, NSWindowDelegate {
               !batchResults.hasFailure, !batchResults.hasUnprocessed else {
             throw HostError(message: "Batch counters leaked into a new run")
         }
+        let priorRequest = lastRequest
+        var unconfirmedAdvanced = ProcessorRequest(targetPath: "/synthetic/missing-receipt", processingMode: .imagesOnly,
+            operationMode: .adjacent)
+        unconfirmedAdvanced.advancedPhotos = true
+        lastRequest = unconfirmedAdvanced
+        processingCompleted(.success(localized("status.completed")))
+        guard batchResults.mandatoryEvidenceConflict, statusLabel.stringValue == localized("result.unconfirmed") else {
+            throw HostError(message: "Missing advanced Photos receipt reached the success presentation")
+        }
+        lastRequest = priorRequest
+        clearBatchLog()
         let attribution = try bundledLicenseText()
         guard attribution.contains("Pemia"), attribution.contains("Apache") else {
             throw HostError(message: "Bundled attribution is incomplete")
@@ -15429,6 +15891,42 @@ private final class AppController: NSObject, NSWindowDelegate {
               !defaultArguments.contains("--no-resume"), !defaultArguments.contains("--resume"),
               !defaultArguments.contains("--retry"), !defaultArguments.contains("--watch")
         else { throw HostError(message: "Default checkbox flags disagree with the command") }
+        guard !defaultArguments.contains("--delete-source"), deleteSourceCheck.state == .off,
+              deliveryChoice.isEnabled(forSegment: 2) else {
+            throw HostError(message: "Default delivery did not retain sources or enable beside-source delivery")
+        }
+        deleteSourceCheck.state = .on
+        deleteSourceChanged()
+        let deletion = try request()
+        let originalDeliverySegment = deliveryChoice.selectedSegment
+        let originalPhotosState = shortestPathCheck.state
+        let originalFreshState = freshCheck.state
+        guard try ProcessorCommand.arguments(from: deletion).contains("--delete-source"),
+              try FastImgConflictPreview.arguments(for: deletion).contains("--delete-source"),
+              preferences.bool(forKey: "PemiaDeleteSourceAfterProof") else {
+            throw HostError(message: "Explicit source deletion was not preserved through preview and processing")
+        }
+        deleteSourceCheck.state = .off
+        deleteSourceChanged()
+        deliveryChoice.selectedSegment = 0
+        deliveryChanged()
+        guard try request().outputEnvironment["PEMIA_REGULAR_LOCAL_DESTINATION"] == "adjacent" else {
+            throw HostError(message: "Adjacent delivery did not reach the worker")
+        }
+        deliveryChoice.selectedSegment = 2
+        deliveryChanged()
+        guard try request().outputEnvironment["PEMIA_REGULAR_LOCAL_DESTINATION"] == "in-place" else {
+            throw HostError(message: "Beside-source delivery did not reach the worker")
+        }
+        deliveryChoice.selectedSegment = 1
+        deliveryChanged()
+        guard try request().shortestPath, try request().outputEnvironment["PEMIA_REGULAR_LOCAL_DESTINATION"] == nil else {
+            throw HostError(message: "Photos delivery inherited a local destination")
+        }
+        shortestPathCheck.state = originalPhotosState
+        freshCheck.state = originalFreshState
+        deliveryChoice.selectedSegment = originalDeliverySegment
+        configurationChanged()
         let originalFrame = window.frame
         setDeveloperMode(true)
         guard try ProcessorCommand.arguments(from: request()).contains("--no-resume") else {
@@ -15549,7 +16047,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         }
         operationPopup.select(gifItem)
         operationChanged()
-        guard !shortestPathCheck.isHidden, shortestPathCheck.isEnabled,
+        guard !deliveryChoice.isHidden, deliveryChoice.isEnabled(forSegment: 1),
               shortestPathCheck.state == .on, try request().usesCheckpoint else {
             throw HostError(message: "GIF Photos selection is not visible or does not match the import request")
         }
@@ -15583,8 +16081,8 @@ private final class AppController: NSObject, NSWindowDelegate {
             operationPopup.select(sticker)
             operationChanged()
             guard profileRow?.isHidden == true, !profilePopup.isEnabled,
-                  processingLevelRow?.isHidden == true, !advancedProcessing.isEnabled,
-                  !shortestPathCheck.isHidden, shortestPathCheck.isEnabled else {
+                  processingLevelRow?.isHidden == false, advancedProcessing.isHidden, !advancedProcessing.isEnabled,
+                  !deliveryChoice.isHidden, deliveryChoice.isEnabled(forSegment: 1) else {
                 throw HostError(message: "Sticker mode exposed an unrelated control")
             }
             for importToPhotos in [false, true] {
@@ -15631,7 +16129,7 @@ private final class AppController: NSObject, NSWindowDelegate {
               runningStatus.hasPrefix(localized("status.running_elapsed", "")),
               statusLabel.toolTip == runningStatus, statusRecoveryButton.isHidden,
               targetField.stringValue == runningTarget,
-              !verboseCheck.isEnabled, !runButton.isEnabled, !dryRunCheck.isEnabled,
+              !verboseCheck.isEnabled, runButton.isEnabled, !dryRunCheck.isEnabled,
               !settingsButton.isEnabled,
               optionControls.allSatisfy({ !$0.0.isEnabled })
         else { throw HostError(message: "Background status or running controls lost their state") }
@@ -15923,11 +16421,64 @@ private func runSelfTest() -> Int32 {
         )
         let expected = [
             "--images-only", "--mode", "fast-img", "--strategy", "jxl",
-            "--verbose", "--shortest-path", "--resume", "/tmp/media",
+            "--verbose", "--shortest-path", "--resume", "--img-allow-size-tolerance=false", "--img-size-tolerance-bytes", "0", "/tmp/media",
         ]
         guard try ProcessorCommand.arguments(from: request) == expected else {
             fputs("native-host self-test argument mapping failed\n", stderr)
             return 1
+        }
+        for processing in [ProcessingMode.imagesOnly, .videosOnly] {
+            var advancedPhotos = ProcessorRequest(targetPath: "/synthetic/input", processingMode: processing,
+                operationMode: .adjacent)
+            advancedPhotos.advancedPhotos = true
+            advancedPhotos.mediaSettings.values[.photosBackend] = "native"
+            let arguments = try ProcessorCommand.arguments(from: advancedPhotos)
+            guard advancedPhotos.outputEnvironment["PEMIA_ADVANCED_PHOTOS"] == "1",
+                  arguments.contains("--photos-backend"), processingRequiresPhotosAutomation(advancedPhotos),
+                  !arguments.contains("--shortest-path"), !arguments.contains("--in-place"),
+                  !arguments.contains("--delete-original"), !arguments.contains("--delete-source") else {
+                throw HostError(message: "Advanced Photos request lost its destination, settings or source retention")
+            }
+            advancedPhotos.deleteSource = true
+            guard try ProcessorCommand.arguments(from: advancedPhotos).contains("--delete-source") else {
+                throw HostError(message: "Advanced Photos source deletion was not explicit")
+            }
+            advancedPhotos.advancedPhotos = false
+            guard advancedPhotos.outputEnvironment["PEMIA_ADVANCED_PHOTOS"] == nil else {
+                throw HostError(message: "Advanced Photos selection leaked to a local request")
+            }
+        }
+        var advancedReceiptRequest = ProcessorRequest(targetPath: "/synthetic/input", processingMode: .imagesOnly,
+            operationMode: .adjacent)
+        advancedReceiptRequest.advancedPhotos = true
+        let advancedReceipt = #"PEMIA_ADVANCED_PHOTOS_DELIVERY={"schema_version":1,"selected_input":"/synthetic/input","output_path":"/synthetic/output","run_id":"run-1","photos_verified":3,"source_deleted":0,"delete_requested":false}"#
+        var delivered = BatchResults()
+        guard delivered.ingestAdvancedPhotos(advancedReceipt, request: advancedReceiptRequest, runID: "run-1"),
+              delivered.advancedPhotosReceipt?.photos_verified == 3, !delivered.advancedPhotosInvalid else {
+            throw HostError(message: "Advanced Photos receipt was not accepted")
+        }
+        _ = delivered.ingestAdvancedPhotos(advancedReceipt, request: advancedReceiptRequest, runID: "run-1")
+        guard delivered.advancedPhotosInvalid, delivered.mandatoryEvidenceConflict else {
+            throw HostError(message: "Duplicate advanced Photos receipt was accepted")
+        }
+        for bad in [advancedReceipt.replacingOccurrences(of: #""source_deleted":0"#, with: #""source_deleted":1"#),
+                    advancedReceipt.replacingOccurrences(of: "/synthetic/input", with: "/synthetic/other")] {
+            var invalid = BatchResults()
+            _ = invalid.ingestAdvancedPhotos(bad, request: advancedReceiptRequest, runID: "run-1")
+            guard invalid.advancedPhotosInvalid, invalid.mandatoryEvidenceConflict else {
+                throw HostError(message: "Conflicting advanced Photos evidence was accepted")
+            }
+        }
+        var missingAdvancedReceipt = BatchResults()
+        missingAdvancedReceipt.requireAdvancedPhotosReceipt()
+        guard missingAdvancedReceipt.mandatoryEvidenceConflict else {
+            throw HostError(message: "Missing advanced Photos receipt was reported as success")
+        }
+        let emptyAdvancedReceipt = advancedReceipt.replacingOccurrences(of: #""photos_verified":3"#, with: #""photos_verified":0"#)
+        var emptyAdvanced = BatchResults()
+        _ = emptyAdvanced.ingestAdvancedPhotos(emptyAdvancedReceipt, request: advancedReceiptRequest, runID: nil)
+        guard emptyAdvanced.advancedPhotosReceipt?.summary == localized("home.delivery.photos_empty") else {
+            throw HostError(message: "Empty advanced Photos delivery fabricated a new item")
         }
         let standard = ProcessorRequest(
             targetPath: "/tmp", processingMode: .imagesOnly, operationMode: .adjacent,
@@ -16194,7 +16745,7 @@ private func runSelfTest() -> Int32 {
         }
         guard try ProcessorCommand.arguments(from: standard) == [
             "--images-only", "--gui-exploration=true", "--gui-archive", "--force", "--dry-run",
-            "--plain", "--in-place", "--watch", "/tmp",
+            "--plain", "--in-place", "--watch", "--img-allow-size-tolerance=false", "--img-size-tolerance-bytes", "0", "/tmp",
         ] else {
             fputs("native-host self-test standard flags or quiet default failed\n", stderr)
             return 1

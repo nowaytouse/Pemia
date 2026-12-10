@@ -145,6 +145,46 @@ fn failed_retry_is_independent_idempotent_and_preserves_parent_after_cleanup() -
 }
 
 #[test]
+fn retained_delivery_can_create_failed_retry_without_touching_successes() -> Result<()> {
+    if crate::common_utils::isolated_test_process() {
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    let _env = crate::common_utils::EnvGuard::set(
+        crate::constants::ENV_MFB_HOME_ROOT,
+        root.path().join("state").to_str().unwrap(),
+    );
+    let (parent_marker, parent, admission) = fixture_with(root.path(), |marker| {
+        marker.stage = FastImgStageName::Gate1Passed;
+        marker.delete_source = Some(false);
+        marker.retained_delivery_complete = true;
+    })?;
+    let delivered = parent_marker.src_dir.join("delivered.jpg");
+    std::fs::write(&delivered, b"delivered source")?;
+    let tools = FailedRetryToolAuthority {
+        manifest_path: root
+            .path()
+            .canonicalize()?
+            .join("current-runtime/manifest.json"),
+        identity: blake3::hash(b"current runtime").to_hex().to_string(),
+    };
+    let child = create_or_resume_failed_retry(
+        &parent,
+        &[admission],
+        &FailedRetryDeliveryIntent::Local,
+        Some(&tools),
+    )?;
+    assert_eq!(child.delete_source, Some(false));
+    assert_eq!(std::fs::read(&delivered)?, b"delivered source");
+    assert_eq!(read_marker(&parent_marker.working_copy)?, parent_marker);
+    assert_eq!(
+        failed_retry_context(&child.working_copy)?.unwrap().parent(),
+        &parent_marker
+    );
+    Ok(())
+}
+
+#[test]
 fn failed_retry_unlink_rejects_two_matching_but_changed_aae_copies() -> Result<()> {
     use crate::fast_img::{IntegrityResult, safe_delete_jpeg_source_observed};
     use crate::fast_img_store::{
@@ -410,6 +450,38 @@ fn failed_retry_preserves_complete_ancestry_without_inventing_old_coverage() -> 
     changed.error = Some("attempt to rewrite child now used as parent".into());
     assert!(write_marker(&changed).is_err());
     inspect_integrity(&open_store_connection()?)?;
+    Ok(())
+}
+
+#[test]
+fn photos_retry_inherits_parent_library_and_rejects_other_target() -> Result<()> {
+    if crate::common_utils::isolated_test_process() {
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    let _env = crate::common_utils::EnvGuard::set(
+        crate::constants::ENV_MFB_HOME_ROOT,
+        root.path().join("state").to_str().unwrap(),
+    );
+    let base = root.path().canonicalize()?;
+    let library = base.join("original.photoslibrary");
+    let (_, parent, admission) = fixture_with(root.path(), |marker| {
+        marker.photos_library_path = Some(library.clone());
+    })?;
+    let request = FailedRetryDeliveryIntent::Photos {
+        library_path: None,
+        naming_policy: "[null,\"Current album\",true]".into(),
+    };
+    let other = FailedRetryDeliveryIntent::Photos {
+        library_path: Some(base.join("other.photoslibrary")),
+        naming_policy: "[null,\"Current album\",true]".into(),
+    };
+    assert!(
+        create_or_resume_failed_retry(&parent, std::slice::from_ref(&admission), &other, None)
+            .is_err()
+    );
+    let child = create_or_resume_failed_retry(&parent, &[admission], &request, None)?;
+    assert_eq!(child.photos_library_path, Some(library));
     Ok(())
 }
 

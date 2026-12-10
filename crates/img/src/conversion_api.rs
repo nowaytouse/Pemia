@@ -549,6 +549,24 @@ fn finalize_conversion_output(
         if let Some(integrity) = jpeg_integrity.as_ref() {
             foundation::metadata::handle_aae_sidecar(input_path, output_path)?;
             foundation::fast_img::safe_delete_jpeg_source(input_path, output_path, integrity)?;
+        } else if std::env::var_os("PEMIA_VERIFY_IN_PLACE_REMOVAL").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+            && foundation::image::format_detect::detect_true_format(output_path)?
+                == foundation::image::format_detect::FormatKind::Jxl
+        {
+            use foundation::pipeline::verification::FinalInputObservation;
+            let source = FinalInputObservation::capture(input_path)?;
+            let delivery = FinalInputObservation::capture(output_path)?;
+            crate::lossless_converter::verify_advanced_lossless_output(input_path, output_path)
+                .map_err(|error| ImgQualityError::ConversionError(error.to_string()))?;
+            foundation::metadata::verify_exact_metadata_copy(input_path, output_path)?;
+            foundation::checkpoint::safe_delete_original_observed(
+                input_path,
+                output_path,
+                foundation::MIN_OUTPUT_SIZE_BEFORE_DELETE_IMAGE,
+                &source,
+                &delivery,
+            )?;
         } else {
             foundation::conversion::safe_delete_original(
                 input_path,

@@ -781,6 +781,8 @@ pub struct RunContext {
     pub dry_run: bool,
     pub in_place: bool,
     pub shortest_path: bool,
+    pub advanced_photos: bool,
+    pub delete_source: bool,
     pub retry: bool,
     pub resume: bool,
     pub no_resume: bool,
@@ -816,6 +818,7 @@ pub fn run_with_history(
                 "backup": serde_json::to_value(backup).context("encode history backup path")?,
                 "mode": context.mode, "dry_run": context.dry_run, "in_place": context.in_place,
                 "shortest_path": context.shortest_path, "version": env!("CARGO_PKG_VERSION"),
+                "advanced_photos": context.advanced_photos, "delete_source": context.delete_source,
                 "retry": context.retry, "resume": context.resume, "no_resume": context.no_resume,
                 "output_sequence": history_store::session_output_cursor(&session.log_dir, &session.stamp)?,
             }))

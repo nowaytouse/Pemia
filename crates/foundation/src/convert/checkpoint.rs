@@ -1573,6 +1573,34 @@ pub fn verify_output_integrity(output: &Path, min_size: u64) -> Result<(), Strin
 /// Returns an error if the source file does not exist, is not a regular file,
 /// or is protected.
 pub fn safe_delete_original(input: &Path, output: &Path, min_output_size: u64) -> io::Result<()> {
+    safe_delete_original_checked(input, output, min_output_size, None)
+}
+
+/// Delete only while the caller's already verified source and output observations remain current.
+pub fn safe_delete_original_observed(
+    input: &Path,
+    output: &Path,
+    min_output_size: u64,
+    source: &crate::pipeline::verification::FinalInputObservation,
+    delivery: &crate::pipeline::verification::FinalInputObservation,
+) -> io::Result<()> {
+    if source.path() != input || delivery.path() != output {
+        return Err(io::Error::other(
+            "delete proof paths differ from the observed files",
+        ));
+    }
+    safe_delete_original_checked(input, output, min_output_size, Some((source, delivery)))
+}
+
+fn safe_delete_original_checked(
+    input: &Path,
+    output: &Path,
+    min_output_size: u64,
+    expected: Option<(
+        &crate::pipeline::verification::FinalInputObservation,
+        &crate::pipeline::verification::FinalInputObservation,
+    )>,
+) -> io::Result<()> {
     use crate::pipeline::verification::FinalInputObservation;
 
     if let Err(reason) = verify_output_integrity(output, min_output_size) {
@@ -1613,11 +1641,30 @@ pub fn safe_delete_original(input: &Path, output: &Path, min_output_size: u64) -
 
     let source = FinalInputObservation::capture(input)?;
     let delivery = FinalInputObservation::capture(output)?;
+    if let Some((expected_source, expected_delivery)) = expected {
+        expected_source.verify_unchanged()?;
+        expected_delivery.verify_unchanged()?;
+    }
     if let Some(proof) = verify_strict_delete_proof(input, output)? {
         source.verify_unchanged()?;
         delivery.verify_unchanged()?;
+        if let Some((expected_source, expected_delivery)) = expected {
+            expected_source.verify_unchanged()?;
+            expected_delivery.verify_unchanged()?;
+        }
         return crate::image::fast_img::safe_delete_jpeg_source(input, output, &proof)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
+    }
+
+    if std::env::var_os("PEMIA_VERIFY_IN_PLACE_REMOVAL").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        if expected.is_none() && source.blake3() != delivery.blake3() {
+            return Err(io::Error::other(
+                "this in-place conversion has no independently verified source-removal proof; original retained",
+            ));
+        }
+        crate::metadata::verify_exact_metadata_copy(input, output)?;
     }
 
     let companions = crate::metadata::find_xmp_and_aae(input)?;
@@ -1707,6 +1754,10 @@ pub fn safe_delete_original(input: &Path, output: &Path, min_output_size: u64) -
     }
     if let Some(copy) = &destination {
         copy.verify_unchanged()?;
+    }
+    if let Some((expected_source, expected_delivery)) = expected {
+        expected_source.verify_unchanged()?;
+        expected_delivery.verify_unchanged()?;
     }
     fs::remove_file(input)?;
     if let Some(packet) = xmp {

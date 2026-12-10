@@ -199,6 +199,23 @@ fn resolve_runtime(cli: &Cli) -> anyhow::Result<foundation::runtime_config::Load
     cli.performance.apply_to(&mut loaded);
     cli.execution.apply_to(&mut loaded);
     cli.cache.apply_to(&mut loaded);
+    if let Some(raw) = std::env::var_os("PEMIA_SIZE_TOLERANCE_BYTES") {
+        let bytes = raw
+            .to_str()
+            .context("invalid size allowance")?
+            .parse::<u64>()
+            .context("size allowance must be a nonnegative byte count")?;
+        loaded.config.img.allow_size_tolerance = bytes > 0;
+        loaded.config.img.size_tolerance_bytes = bytes;
+        for field in ["img.allow_size_tolerance", "img.size_tolerance_bytes"] {
+            foundation::runtime_config::record_source(
+                &mut loaded.sources,
+                &mut loaded.source_chain,
+                field,
+                "GUI",
+            );
+        }
+    }
     if let Some(codec) = cli.codec {
         loaded.config.vid.codec = codec;
         foundation::runtime_config::record_source(
@@ -372,6 +389,8 @@ fn main() -> anyhow::Result<()> {
     .transpose()?;
     validate_command_strategy(&cli.command)?;
     let runtime = resolve_runtime(&cli)?;
+    let configured_size_growth =
+        runtime.config.img.allow_size_tolerance && runtime.config.img.size_tolerance_bytes > 0;
     let configured_codec = runtime.config.vid.codec;
     let force_ms_ssim_long = runtime.config.vid.force_ms_ssim_long;
     if matches!(&cli.command, Commands::Run { .. }) {
@@ -463,7 +482,9 @@ fn main() -> anyhow::Result<()> {
 
             let apple_compat =
                 resolve_run_apple_compat(apple_compat, no_apple_compat, configured_codec);
-            let allow_size_tolerance = allow_size_tolerance && !no_allow_size_tolerance;
+            let allow_size_tolerance = (allow_size_tolerance || configured_size_growth)
+                && !no_allow_size_tolerance
+                && foundation::exploration_policy::configured_size_tolerance_bytes() > 0;
             let resume = foundation::checkpoint::resolve_resume_choice(
                 &input,
                 output.as_deref(),
@@ -666,7 +687,7 @@ fn main() -> anyhow::Result<()> {
                         &input,
                     ),
                     resume,
-                    source_may_be_removed: delete_original || in_place,
+                    source_may_be_removed: delete_original,
                     prune_empty_source_dirs: delete_original,
                     error_mode: foundation::BatchErrorMode::current(),
                     force: config.force(),
@@ -677,6 +698,12 @@ fn main() -> anyhow::Result<()> {
                     )?,
                 },
                 |file| {
+                    let snapshot = foundation::advanced_photos::SourceSnapshot::from_environment(file)?;
+                    if let Some(snapshot) = &snapshot {
+                        anyhow::ensure!(!config.delete_original() && !config.in_place() && config.output_dir.is_some(),
+                            "advanced Photos conversion requires a separate output and retained source");
+                        snapshot.require_output_root(config.output_dir.as_deref())?;
+                    }
                     let result = auto_convert_with_cache(file, &config, cache.as_ref());
                     if std::env::var_os("MFB_SESSION_ID").is_some() {
                         let (route, target, crf) = match &result {
@@ -689,7 +716,12 @@ fn main() -> anyhow::Result<()> {
                         };
                         println!("PEMIA_FILE_ROUTE={}", serde_json::json!({"route": route, "target": target, "final_crf": crf}));
                     }
-                    result.map_err(|e: VidQualityError| anyhow::anyhow!(e))
+                    let output = result.map_err(|e: VidQualityError| anyhow::anyhow!(e))?;
+                    if let Some(snapshot) = snapshot && output.success && !output.ignored && output.output_size > 0
+                        && output.strategy.target != vid::TargetVideoFormat::Skip {
+                        snapshot.record(std::path::Path::new(&output.output_path))?;
+                    }
+                    Ok(output)
                 },
             )?;
             foundation::progress_mode::xmp_merge_finalize();

@@ -46,16 +46,13 @@ fn run() -> Result<()> {
         .first()
         .and_then(|arg| arg.to_str())
         .context("missing operation")?;
+    if matches!(operation, "jpeg-optimize" | "animation-optimize") {
+        eprintln!(r#"{{"error":"realtime_frozen"}}"#);
+        std::process::exit(2);
+    }
     let input = Path::new(args.get(1).context("missing input")?);
     let output = || args.get(2).map(Path::new).context("missing output");
     let value = match operation {
-        "jpeg-optimize" if args.len() == 3 => {
-            let outcome = match fluxdown_media_jpeg::optimize(input, output()?)? {
-                fluxdown_media_jpeg::Outcome::Optimized => "optimized",
-                fluxdown_media_jpeg::Outcome::NotSmaller => "source_retained",
-            };
-            serde_json::json!({ "outcome": outcome })
-        }
         "jpeg-convert" if args.len() == 3 => {
             fluxdown_media_jpeg::convert(input, output()?)?;
             serde_json::Value::Null
@@ -80,7 +77,7 @@ fn run() -> Result<()> {
                 ..Default::default()
             },
         )?,
-        "exact-gif" | "animation-optimize" if args.len() == 3 => animation::explore_gif(
+        "exact-gif" if args.len() == 3 => animation::explore_gif(
             input,
             output()?,
             &GifOptions {
@@ -89,7 +86,7 @@ fn run() -> Result<()> {
                 search_seconds: 5,
                 limit_search_work: true,
                 exact_fidelity: true,
-                require_smaller: operation == "animation-optimize",
+                require_smaller: false,
                 ..Default::default()
             },
         )?,
@@ -101,11 +98,6 @@ fn run() -> Result<()> {
         "restore-ugoira" if args.len() == 3 => animation::restore_ugoira(input, output()?)?,
         _ => bail!("invalid operation or argument count"),
     };
-    let result = if operation == "animation-optimize" && value["status"] == "converted" {
-        serde_json::json!({ "outcome": "optimized", "source_bytes": value["source_bytes"], "output_bytes": value["output_bytes"] })
-    } else {
-        value
-    };
-    println!("{}", serde_json::to_string(&result)?);
+    println!("{}", serde_json::to_string(&value)?);
     Ok(())
 }

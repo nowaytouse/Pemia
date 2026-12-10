@@ -241,7 +241,7 @@ fn relative(value: &str) -> Result<&Path> {
 
 fn validate_parent(marker: &WorkingCopyMarker) -> Result<()> {
     ensure!(
-        marker.is_terminal() && marker.failed_source_count() > 0,
+        marker.is_delivery_complete() && marker.failed_source_count() > 0,
         "Only a completed task with retained failures can create a failed-only child"
     );
     ensure!(
@@ -670,7 +670,7 @@ fn validate_child_results(
             "Retry source has both a converted output and a Photos original receipt"
         );
     }
-    if routed && child.is_terminal() {
+    if routed && child.is_delivery_complete() {
         ensure!(
             child.source_disposition_is_complete()
                 && child
@@ -813,6 +813,8 @@ pub(super) fn context_for(
                         && current.working_copy == child_path(&parent, &row.request, true)?))
                 && current.src_dir == parent.src_dir
                 && current.strategy == parent.strategy
+                && current.delete_source == parent.delete_source
+                && current.in_source_directory == parent.in_source_directory
                 && current.processing_contract == parent.processing_contract
                 && current.metadata_policy_version == metadata_policy_version(&current)?,
             "Retry task identity, output or processing intent differs from its recorded admission"
@@ -1012,6 +1014,11 @@ fn create_or_resume_failed_retry_at(
         let mut values=BTreeMap::new();
         for value in supplied {ensure!(values.insert(value.source_rel.clone(),value.clone()).is_none(),"Duplicate failed retry source");}
         validate_admissions(&parent.marker,&values)?;
+        if let FailedRetryDeliveryIntent::Photos { library_path: Some(selected), .. } = delivery
+            && let Some(bound) = &parent.marker.photos_library_path
+        {
+            ensure!(selected == bound, "Photos library binding mismatch with the saved parent; sources retained");
+        }
         if let Some(key) = child_for_request(&tx, &parent.request)? {
             let marker=read_snapshot(&tx,&key)?.context("Existing failed child is missing")?;
             let context=context_for(&tx,&key,&marker)?.context("Existing child lost its retry manifest")?;
@@ -1032,11 +1039,16 @@ fn create_or_resume_failed_retry_at(
             ensure!(child.primary_source_count() == child.src_jpeg_count || matches!(delivery, FailedRetryDeliveryIntent::Photos { .. }),
                 "Original-format failed-only sources require Photos delivery");
         }
+        child.delete_source=parent.marker.delete_source;
+        child.in_source_directory = parent.marker.in_source_directory;
         child.primary_cleanup_journal=parent.marker.primary_cleanup_journal;
         child.tier2_cleanup_journal=parent.marker.tier2_cleanup_journal || child.primary_source_count() < child.src_jpeg_count;
         child.processing_contract.clone_from(&parent.marker.processing_contract);
         child.metadata_policy_version=metadata_policy_version(&child)?;
         delivery.bind_new_marker(&mut child);
+        if matches!(delivery, FailedRetryDeliveryIntent::Photos { library_path: None, .. }) {
+            child.photos_library_path.clone_from(&parent.marker.photos_library_path);
+        }
         child.tool_snapshot_manifest=tools.map(|tools|tools.manifest_path.clone());
         child.tool_snapshot_identity=tools.map(|tools|tools.identity.clone());
         child.tool_snapshot_disabled=tool_snapshot_disabled;

@@ -475,6 +475,14 @@ where
                 _ => false,
             };
             if reusable {
+                let checked = crate::advanced_photos::SourceSnapshot::from_environment(file)
+                    .and_then(|snapshot| {
+                        snapshot.map_or(Ok(()), |snapshot| snapshot.require_recorded())
+                    });
+                if let Err(error) = checked {
+                    checkpoint_failure(file, &std::io::Error::other(error), false);
+                    return;
+                }
                 if crate::progress_mode::is_verbose_mode() {
                     crate::log_info!(
                         crate::infra::static_logs::messages::LABEL_CHECKPOINT,

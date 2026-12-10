@@ -355,6 +355,16 @@ fn backup_row_count(snapshot: &Transaction<'_>, query: &str) -> Result<u64> {
     u64::try_from(count).context("history storage row count or byte length is negative")
 }
 
+/// Validate the existing store under the same write lock used to clear its records.
+pub fn validate_history_reset_target(transaction: &Transaction<'_>) -> Result<()> {
+    let version = schema_version(transaction)?;
+    ensure!(
+        (1..=SCHEMA_VERSION).contains(&version),
+        "unrecognized history schema version"
+    );
+    validate_backup_schema(transaction, version)
+}
+
 fn validate_backup_schema(snapshot: &Transaction<'_>, version: i64) -> Result<()> {
     for table in ["history_sessions", "history_events"]
         .into_iter()

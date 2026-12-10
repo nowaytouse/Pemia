@@ -273,6 +273,8 @@ mod algo;
 mod convert;
 mod db;
 pub mod image;
+pub use image::advanced_local_delete;
+pub use image::advanced_photos;
 #[macro_use]
 pub mod infra;
 mod media;
