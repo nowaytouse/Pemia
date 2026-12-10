@@ -802,6 +802,7 @@ pub(crate) fn release_unsent_photos_submission(
             true,
             (None, None, Some(ordinal)),
             None,
+            None,
         )?;
         tx.commit()?;
         *marker = next;
@@ -1062,6 +1063,14 @@ fn preserve_history(
     next: &WorkingCopyMarker,
     unsent: Option<usize>,
 ) -> Result<()> {
+    ensure!(
+        old.photos_album_identifiers
+            .iter()
+            .all(|(name, id)| next.photos_album_identifiers.get(name) == Some(id))
+            && (old.photos_album_identifiers.is_empty()
+                || old.photos_library_path == next.photos_library_path),
+        "Saved Photos album identity changed; existing task retained"
+    );
     match (
         old.photos_submission_history(),
         next.photos_submission_history(),
@@ -1271,6 +1280,56 @@ fn write_receipts(
     Ok(())
 }
 
+/// Whether a legacy Photos task has an unambiguous scope for explicit cleanup consent.
+#[must_use]
+pub const fn legacy_cleanup_authorization_available(marker: &WorkingCopyMarker) -> bool {
+    marker.delete_source.is_none()
+        && marker.photos_library_path.is_some()
+        && !marker.local_delivery_requested
+        && marker.failed_retry_manifest_blake3.is_none()
+        && !marker.is_delivery_complete()
+}
+
+/// Record an explicit cleanup choice for an unfinished legacy task.
+/// The full saved snapshot must still match the caller's locked observation.
+pub fn authorize_legacy_source_cleanup(marker: &mut WorkingCopyMarker) -> io::Result<()> {
+    (|| -> Result<()> {
+        ensure!(
+            legacy_cleanup_authorization_available(marker),
+            "legacy cleanup authorization requires an unfinished task bound to a Photos library"
+        );
+        migration::reject_unmigrated_for_working_copy(&marker.working_copy)?;
+        let wc = canonical_text(&marker.working_copy)?;
+        let source = canonical_text(&marker.src_dir)?;
+        let mut conn = open_store_connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut expected = marker.clone();
+        expected.working_copy = PathBuf::from(&wc);
+        expected.src_dir = PathBuf::from(&source);
+        let saved = read_snapshot(&tx, &key_for_canonical(&wc))?.context("missing legacy task")?;
+        ensure!(
+            saved == expected,
+            "legacy task changed before cleanup authorization"
+        );
+        let mut next = saved.clone();
+        next.delete_source = Some(true);
+        write_snapshot_at_with_evidence(
+            &tx,
+            &next,
+            &wc,
+            &source,
+            true,
+            (None, None, None),
+            None,
+            Some(&saved),
+        )?;
+        tx.commit().context("cannot commit cleanup authorization")?;
+        *marker = next;
+        Ok(())
+    })()
+    .map_err(as_io)
+}
+
 /// Caller must own an IMMEDIATE transaction, including when migrating legacy state.
 fn write_snapshot(conn: &Connection, marker: &WorkingCopyMarker) -> Result<()> {
     write_observed_snapshot(conn, marker, None)
@@ -1294,6 +1353,7 @@ fn write_observed_snapshot(
         true,
         (None, None, None),
         observation,
+        None,
     )
 }
 
@@ -1324,6 +1384,7 @@ fn write_snapshot_at_with_finish(
         validate_retry,
         (finalization, new_admissions, None),
         None,
+        None,
     )
 }
 
@@ -1339,6 +1400,7 @@ fn write_snapshot_at_with_evidence(
         Option<usize>,
     ),
     observation: Option<(&str, &PrimaryResultObservation)>,
+    legacy_authorization: Option<&WorkingCopyMarker>,
 ) -> Result<()> {
     ensure!(
         !conn.is_autocommit(),
@@ -1403,7 +1465,10 @@ fn write_snapshot_at_with_evidence(
             "Fast IMG output is reserved by a different task; saved state was not replaced"
         );
         ensure!(
-            old.delete_source == marker.delete_source
+            (old.delete_source == marker.delete_source
+                || (old.delete_source.is_none()
+                    && marker.delete_source == Some(true)
+                    && legacy_authorization == Some(old)))
                 && old.in_source_directory == marker.in_source_directory,
             "Fast IMG source-cleanup choice cannot change within a saved task"
         );

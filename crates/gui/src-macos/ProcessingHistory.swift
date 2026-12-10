@@ -5457,6 +5457,12 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
         for (key, media) in entry.mediaForDisplay {
             lines.append(localized("history.media.\(key)"))
             if let media, !media.active { lines.append(localized("history.not_run")); continue }
+            if media?.succeeded == nil && media?.skipped == nil && media?.failed == nil
+                && media?.ignored == nil && media?.unprocessed == nil {
+                lines.append("  " + localized("history.no_count_receipt"))
+                if let exit = media?.exit_code { lines.append("  " + row("exit", String(exit))) }
+                continue
+            }
             lines += ["  " + localized("result.counts", count(media?.succeeded), count(media?.skipped),
                                       count(media?.failed), count(media?.ignored)),
                       "  " + localized("result.unprocessed", count(media?.unprocessed)),
@@ -9564,7 +9570,9 @@ func runProcessingHistorySelfTests() throws {
         "mode": "standard", "dry_run": true, "in_place": false, "shortest_path": false]
     let preview = try parsed([try payload("MFB_HISTORY_CONTEXT", previewValue), completed])
     try require(preview.entries[0].statusKey == "history.status.preview" && !preview.entries[0].needsAttention
-                && preview.entries[0].succeededLabel == localized("result.unknown"), "Preview invented media counts or failure")
+                && preview.entries[0].succeededLabel == localized("result.unknown")
+                && ProcessingHistoryPanel.render(preview.entries[0]).contains(localized("history.no_count_receipt")),
+                "Preview invented media counts or lost the missing-receipt explanation")
     var warningPreviewSummary = summaryValue
     warningPreviewSummary["integrity"] = ["state": "WARNINGS", "issue_count": 0]
     let warningPreview = try parsed([try payload("MFB_HISTORY_CONTEXT", previewValue),

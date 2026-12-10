@@ -472,6 +472,7 @@ where
     // A resumed child can itself have an unacknowledged request. Its own
     // append-only history is subject to the same gate as the parent's history.
     ancestors.push(marker.clone());
+    let album_identifiers = marker.photos_album_identifiers.clone();
     let assets = reconcile_with(
         &ancestors,
         &admitted,
@@ -484,10 +485,12 @@ where
         &mut |entry| {
             let candidate = super::photos_import_candidate_from_pending(entry);
             let candidates = std::slice::from_ref(&candidate);
+            let entries = super::photos_import_candidate_manifest_entries(candidates);
+            let targets = super::album_binding::targets(&entries, &album_identifiers)?;
             let output = super::run_photos_import_applescript_session_mode_in_library(
                 "failed-only prior submission reconciliation",
-                &super::photos_import_candidate_manifest_entries(candidates),
-                "reconcile_all",
+                &targets,
+                "reconcile_all_by_id",
                 library,
             )?;
             super::photos_reconciled_candidate_ids(candidates, &output)?

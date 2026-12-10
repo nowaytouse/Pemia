@@ -368,6 +368,14 @@ impl PipelineSummary {
         })
     }
 
+    /// True when at least one processor supplied a file count, even if aggregate totals are unknown.
+    #[must_use]
+    pub fn has_file_count_receipt(&self) -> bool {
+        [&self.img, &self.vid].iter().any(|stats| {
+            stats.reported.iter().any(|reported| *reported) || stats.unprocessed.is_some()
+        })
+    }
+
     #[must_use]
     pub fn has_image_stats(&self) -> bool {
         self.image_seen() || self.img.total() > 0 || self.img.exit_code != 0
@@ -457,6 +465,15 @@ fn totals_as_stats(summary: &PipelineSummary) -> ProcessorStats {
 pub fn print_summary_report(summary: &PipelineSummary) {
     draw_separator("Task Summary");
 
+    if !summary.has_file_count_receipt() {
+        println!("No file count receipt was recorded.");
+        if let Some(state) = summary.integrity_state {
+            println!("Integrity: {state}");
+        }
+        println!();
+        flush();
+        return;
+    }
     let rate = summary.success_rate();
 
     if colors_enabled() {
@@ -505,6 +522,10 @@ pub fn print_summary_report(summary: &PipelineSummary) {
             println!("   {BOLD}{GRAY}Integrity:{RESET} [{color}]{state}{RESET}");
         }
     } else {
+        if summary.has_image_stats() && summary.has_video_stats() {
+            print_plain_processor_summary("Images", &summary.img);
+            print_plain_processor_summary("Videos", &summary.vid);
+        }
         println!(
             "[Summary] succeeded={} failed={} skipped={} ignored={}",
             summary
@@ -536,7 +557,35 @@ pub fn print_summary_report(summary: &PipelineSummary) {
     flush();
 }
 
+fn print_plain_processor_summary(label: &str, stats: &ProcessorStats) {
+    if !stats.reported.iter().any(|reported| *reported) && stats.unprocessed.is_none() {
+        println!("{label}: no file count receipt");
+        return;
+    }
+    let count = |index: usize, value: usize| {
+        if stats.reported[index] {
+            value.to_string()
+        } else {
+            "?".to_owned()
+        }
+    };
+    println!(
+        "{label}: succeeded={} skipped={} ignored={} failed={} unprocessed={}",
+        count(0, stats.succeeded),
+        count(1, stats.skipped),
+        count(2, stats.ignored),
+        count(3, stats.failed),
+        stats
+            .unprocessed
+            .map_or_else(|| "?".to_owned(), |n| n.to_string())
+    );
+}
+
 fn print_summary_row(label: &str, stats: &ProcessorStats) {
+    if !stats.reported.iter().any(|reported| *reported) && stats.unprocessed.is_none() {
+        println!("  {label:<16} no file count receipt");
+        return;
+    }
     let count = |index: usize, value: usize| {
         if stats.reported[index] {
             value.to_string()
@@ -733,6 +782,30 @@ mod tests {
             assert!(!panel.contains("did not complete"));
             assert!(!panel.contains("PROCESSING FAILED"));
         }
+    }
+
+    #[test]
+    fn file_count_receipt_distinguishes_absent_partial_and_mixed_evidence() {
+        let mut summary = PipelineSummary::default();
+        summary.add_image_stats(&ProcessorStats {
+            exit_code: 1,
+            ..ProcessorStats::default()
+        });
+        assert!(!summary.has_file_count_receipt());
+        summary.add_video_stats(&ProcessorStats {
+            succeeded: 3,
+            reported: [true, false, false, false],
+            ..ProcessorStats::default()
+        });
+        assert!(summary.has_file_count_receipt());
+        assert_eq!(summary.vid.succeeded, 3);
+        assert_eq!(summary.total_count(0), None);
+        let mut pending = PipelineSummary::default();
+        pending.add_image_stats(&ProcessorStats {
+            unprocessed: Some(0),
+            ..ProcessorStats::default()
+        });
+        assert!(pending.has_file_count_receipt());
     }
 
     #[test]

@@ -629,6 +629,7 @@ fn select_img_startup_tools(command: &Commands) -> anyhow::Result<Option<ImgTool
             retry_failed,
             retry_failed_parent,
             shortest_path,
+            delete_source,
             archive,
             allow_expert_options,
             strategy,
@@ -668,6 +669,16 @@ fn select_img_startup_tools(command: &Commands) -> anyhow::Result<Option<ImgTool
                     &delivery,
                 )?;
                 fast_img_validate_failed_retry_input(input, parent.marker())?;
+                let in_source_directory =
+                    foundation::delivery_codec_strategy::RegularLocalDestination::requested()?
+                        == Some(
+                            foundation::delivery_codec_strategy::RegularLocalDestination::InPlace,
+                        );
+                anyhow::ensure!(
+                    parent.marker().in_source_directory == in_source_directory,
+                    resume_admission::SettingsError::DestinationChanged
+                );
+                fast_img_check_saved_cleanup(parent.marker(), *delete_source)?;
                 let contract =
                     fast_img_active_processing_contract(strategy, *archive, *allow_expert_options)?;
                 fast_img_validate_processing_contract(parent.marker(), &contract)?;
@@ -700,6 +711,13 @@ fn select_img_startup_tools(command: &Commands) -> anyhow::Result<Option<ImgTool
                     fast_img_require_retry_checkpoint(*retry, saved.as_ref())?;
                     saved
                         .map(|marker| {
+                            let in_source_directory = foundation::delivery_codec_strategy::RegularLocalDestination::requested()?
+                                == Some(foundation::delivery_codec_strategy::RegularLocalDestination::InPlace);
+                            anyhow::ensure!(marker.in_source_directory == in_source_directory,
+                                resume_admission::SettingsError::DestinationChanged);
+                            if !fast_img_legacy_cleanup_authorization_requested(&marker, RetryFlag(*retry), DeleteSourceFlag(*delete_source), ShortestPathFlag(*shortest_path), DryRunFlag(*dry_run)) {
+                                fast_img_check_saved_cleanup(&marker, *delete_source)?;
+                            }
                             let contract = fast_img_active_processing_contract(
                                 strategy,
                                 *archive,
@@ -5040,10 +5058,14 @@ fn fast_img_missing_source_retry_selection(
         return Ok(None);
     };
     fast_img_validate_failed_retry_input(options.input, parent.marker())?;
+    let in_source_directory =
+        foundation::delivery_codec_strategy::RegularLocalDestination::requested()?
+            == Some(foundation::delivery_codec_strategy::RegularLocalDestination::InPlace);
     anyhow::ensure!(
-        parent.marker().delete_source.unwrap_or(false) == options.delete_source.0,
-        "saved task has a different destination or source-cleanup choice; sources retained"
+        parent.marker().in_source_directory == in_source_directory,
+        resume_admission::SettingsError::DestinationChanged
     );
+    fast_img_check_saved_cleanup(parent.marker(), options.delete_source.0)?;
     let contract = fast_img_active_processing_contract(
         options.strategy,
         options.archive,
@@ -5343,10 +5365,14 @@ fn run_fast_img_failed_retry(options: FastImgRunOptions<'_>) -> anyhow::Result<(
         &delivery,
     )?;
     fast_img_validate_failed_retry_input(options.input, parent.marker())?;
+    let in_source_directory =
+        foundation::delivery_codec_strategy::RegularLocalDestination::requested()?
+            == Some(foundation::delivery_codec_strategy::RegularLocalDestination::InPlace);
     anyhow::ensure!(
-        parent.marker().delete_source.unwrap_or(false) == options.delete_source.0,
-        "saved task has a different destination or source-cleanup choice; sources retained"
+        parent.marker().in_source_directory == in_source_directory,
+        resume_admission::SettingsError::DestinationChanged
     );
+    fast_img_check_saved_cleanup(parent.marker(), options.delete_source.0)?;
     let contract = fast_img_active_processing_contract(
         options.strategy,
         options.archive,
@@ -5378,10 +5404,7 @@ fn run_fast_img_failed_retry(options: FastImgRunOptions<'_>) -> anyhow::Result<(
             &delivery,
         )?;
         fast_img_validate_failed_retry_input(options.input, parent.marker())?;
-        anyhow::ensure!(
-            parent.marker().delete_source.unwrap_or(false) == options.delete_source.0,
-            "saved task has a different destination or source-cleanup choice; sources retained"
-        );
+        fast_img_check_saved_cleanup(parent.marker(), options.delete_source.0)?;
         let contract = fast_img_active_processing_contract(
             options.strategy,
             options.archive,
@@ -6390,6 +6413,27 @@ struct FastImgMarkerContext<'a> {
     strategy: &'a str,
 }
 
+const fn fast_img_legacy_cleanup_authorization_requested(
+    marker: &WorkingCopyMarker,
+    retry: RetryFlag,
+    delete: DeleteSourceFlag,
+    photos: ShortestPathFlag,
+    dry_run: DryRunFlag,
+) -> bool {
+    retry.0
+        && delete.0
+        && photos.0
+        && !dry_run.0
+        && foundation::fast_img_store::legacy_cleanup_authorization_available(marker)
+}
+
+fn fast_img_check_saved_cleanup(marker: &WorkingCopyMarker, requested: bool) -> anyhow::Result<()> {
+    if marker.delete_source.unwrap_or(false) != requested {
+        return Err(resume_admission::SettingsError::CleanupChanged.into());
+    }
+    Ok(())
+}
+
 fn fast_img_reconcile_saved_marker(
     existing_marker: &mut Option<WorkingCopyMarker>,
     context: &FastImgMarkerContext<'_>,
@@ -6950,10 +6994,18 @@ fn run_fast_img_with_format_resolver(
     fast_img_require_retry_checkpoint(retry_requested, existing_marker.as_ref())?;
     if let Some(marker) = &existing_marker {
         anyhow::ensure!(
-            marker.delete_source.unwrap_or(false) == delete_source.0
-                && marker.in_source_directory == in_source_directory,
-            "saved task has a different destination or source-cleanup choice; sources retained"
+            marker.in_source_directory == in_source_directory,
+            resume_admission::SettingsError::DestinationChanged
         );
+        if !fast_img_legacy_cleanup_authorization_requested(
+            marker,
+            RetryFlag(retry_requested),
+            delete_source,
+            shortest_path,
+            dry_run,
+        ) {
+            fast_img_check_saved_cleanup(marker, delete_source.0)?;
+        }
     }
     anyhow::ensure!(
         planned_scope.is_none() || existing_marker.is_none(),
@@ -7063,6 +7115,24 @@ fn run_fast_img_with_format_resolver(
             selected.path(),
             &selected.content_blake3(),
         )?;
+    }
+    if let Some(marker) = &mut existing_marker
+        && fast_img_legacy_cleanup_authorization_requested(
+            marker,
+            RetryFlag(retry_requested),
+            delete_source,
+            shortest_path,
+            dry_run,
+        )
+    {
+        anyhow::ensure!(
+            marker.src_dir == src_dir && marker.working_copy == working_copy,
+            "MFB_RESUME_INPUT_CHANGED: saved task scope differs; sources retained"
+        );
+        foundation::fast_img_store::authorize_legacy_source_cleanup(marker)?;
+        println!(
+            "[RESUME  ] explicit source-cleanup choice recorded for this legacy task; fresh verification remains required"
+        );
     }
     let (candidates, remove_selected_root, directory_witness) = if let Some(context) =
         &failed_retry_context
@@ -11208,10 +11278,15 @@ fn read_existing_fast_img_marker(
 ) -> anyhow::Result<Option<WorkingCopyMarker>> {
     match read_marker(working_copy) {
         Ok(marker) => {
-            foundation::fast_img::validate_saved_delivery(
+            if let Some(reason) = foundation::fast_img::saved_delivery_conflict(
                 &marker,
                 &fast_img_failed_retry_delivery(shortest_path)?,
-            )?;
+            )? {
+                return Err(anyhow::Error::new(
+                    resume_admission::SettingsError::DestinationChanged,
+                )
+                .context(reason));
+            }
             Ok(Some(marker))
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -18882,6 +18957,124 @@ mod fast_img_hardening_tests {
     }
 
     #[test]
+    fn legacy_photos_resume_records_explicit_choice_before_scanning() -> anyhow::Result<()> {
+        if isolated_failed_retry_test()? {
+            return Ok(());
+        }
+        let temp = TempDir::new()?;
+        let _env = fast_img_marker_state_test_env(temp.path());
+        let root = temp.path().canonicalize()?;
+        let input = root.join("input");
+        let output = root.join("output");
+        std::fs::create_dir(&input)?;
+        std::fs::create_dir(&output)?;
+        let library = root.join("synthetic.photoslibrary");
+        std::fs::create_dir_all(library.join("database"))?;
+        std::fs::write(library.join("database/Photos.sqlite"), b"synthetic")?;
+        let _library = foundation::common_utils::EnvGuard::set(
+            "MFB_PHOTOS_LIBRARY_PATH",
+            library.to_str().unwrap(),
+        );
+        let source = input.join("source.jpg");
+        write_real_jpeg(&source, [1, 2, 3])?;
+        let before = std::fs::read(&source)?;
+        let mut marker = WorkingCopyMarker::new(input.clone(), output.clone(), 203);
+        marker.stage = FastImgStageName::Gate3Passed;
+        marker.photos_library_path = Some(root.join("synthetic.photoslibrary"));
+        marker.tool_snapshot_manifest = Some(root.join("synthetic-tool-manifest.json"));
+        marker.tool_snapshot_identity = Some("b".repeat(64));
+        marker.processing_contract = Some(super::fast_img_active_processing_contract(
+            "jxl", false, false,
+        )?);
+        for i in 0..203 {
+            marker.failed_sources.insert(
+                format!("failed-{i}.jpg"),
+                SkippedSourceEntry {
+                    src: "a".repeat(64),
+                    reason: "synthetic failure".into(),
+                },
+            );
+        }
+        foundation::pipeline::verification::write_marker_atomic(&marker)?;
+        let cli = Cli::try_parse_from([
+            std::ffi::OsString::from("img"),
+            std::ffi::OsString::from("fast-img"),
+            input.as_os_str().to_owned(),
+            "--output".into(),
+            output.as_os_str().to_owned(),
+            "--shortest-path".into(),
+            "--retry".into(),
+            "--delete-source".into(),
+        ])?;
+        let prepared = std::cell::Cell::new(false);
+        super::prepare_img_startup_with(
+            &cli.command,
+            |_, _| {
+                prepared.set(true);
+                Ok(())
+            },
+            |_| Ok(()),
+        )?;
+        assert!(prepared.get());
+        assert_eq!(super::read_marker(&output)?.delete_source, None);
+        let invalid_selection = super::run_fast_img_with_format_resolver(
+            FastImgRunOptions {
+                input: &source,
+                planned_scope: None,
+                output_dir: Some(&output),
+                delete_source: DeleteSourceFlag(true),
+                dry_run: DryRunFlag(false),
+                recursive: RecursiveFlag(true),
+                shortest_path: ShortestPathFlag(true),
+                retry: RetryFlag(true),
+                retry_failed: RetryFlag(false),
+                retry_failed_parent: None,
+                fresh: FreshFlag(false),
+                archive: false,
+                allow_expert_options: false,
+                strategy: "jxl",
+                extreme_precision: false,
+            },
+            |_| anyhow::bail!("invalid file selection reached scan"),
+        );
+        assert!(invalid_selection.is_err());
+        assert_eq!(super::read_marker(&output)?.delete_source, None);
+        let reached = std::cell::Cell::new(false);
+        let error = super::run_fast_img_with_format_resolver(
+            FastImgRunOptions {
+                input: &input,
+                planned_scope: None,
+                output_dir: Some(&output),
+                delete_source: DeleteSourceFlag(true),
+                dry_run: DryRunFlag(false),
+                recursive: RecursiveFlag(true),
+                shortest_path: ShortestPathFlag(true),
+                retry: RetryFlag(true),
+                retry_failed: RetryFlag(false),
+                retry_failed_parent: None,
+                fresh: FreshFlag(false),
+                archive: false,
+                allow_expert_options: false,
+                strategy: "jxl",
+                extreme_precision: false,
+            },
+            |_| {
+                reached.set(true);
+                anyhow::bail!("synthetic stop after resume admission")
+            },
+        )
+        .unwrap_err();
+        assert!(reached.get(), "{error:#}");
+        assert!(format!("{error:#}").contains("synthetic stop after resume admission"));
+        let saved = super::read_marker(&output)?;
+        assert_eq!(saved.delete_source, Some(true));
+        assert_eq!(saved.stage, FastImgStageName::Gate3Passed);
+        assert_eq!(saved.failed_source_count(), 203);
+        assert_eq!(std::fs::read(&source)?, before);
+        Ok(())
+    }
+
+    #[test]
     fn fast_img_refuses_late_files_after_launcher_scope_observation() -> anyhow::Result<()> {
         if isolated_failed_retry_test()? {
             return Ok(());
@@ -23272,6 +23465,27 @@ mod fast_img_hardening_tests {
             &marker,
             ShortestPathFlag(false)
         ));
+    }
+
+    #[test]
+    fn saved_cleanup_choice_conflicts_are_distinct_and_fail_closed() {
+        let mut marker = WorkingCopyMarker::new(
+            PathBuf::from("/synthetic/source"),
+            PathBuf::from("/synthetic/output"),
+            0,
+        );
+        assert!(super::fast_img_check_saved_cleanup(&marker, false).is_ok());
+        assert!(
+            super::fast_img_check_saved_cleanup(&marker, true)
+                .unwrap_err()
+                .to_string()
+                .contains("MFB_RESUME_CLEANUP_CONFLICT")
+        );
+        marker.delete_source = Some(true);
+        assert!(super::fast_img_check_saved_cleanup(&marker, true).is_ok());
+        assert!(super::fast_img_check_saved_cleanup(&marker, false).is_err());
+        marker.delete_source = Some(false);
+        assert!(super::fast_img_check_saved_cleanup(&marker, true).is_err());
     }
 
     #[test]

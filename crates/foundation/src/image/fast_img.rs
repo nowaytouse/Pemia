@@ -3734,7 +3734,9 @@ pub fn import_modern_lossy_static_tier_checkpointed_with_failures(
     marker: &mut WorkingCopyMarker,
     candidates: &[super::modern_lossy_static::ModernLossyStaticCandidate],
 ) -> Result<Tier2ImportReport> {
-    if marker.failed_retry_manifest_blake3.is_some() && !candidates.is_empty() {
+    if (marker.photos_library_path.is_none() || marker.failed_retry_manifest_blake3.is_some())
+        && !candidates.is_empty()
+    {
         bind_marker_to_selected_photos_library(marker)?;
     }
     let source = marker.src_dir.clone();
@@ -4166,6 +4168,17 @@ fn import_modern_lossy_static_tier_with_checkpoint(
         }
     }
 
+    if let Some(marker) = checkpoint.as_deref_mut() {
+        let entries = original_photos_checkpoint_plan(marker, &import_candidates)?
+            .pending_entries
+            .into_iter()
+            .map(|entry| (entry.path, entry.album_name))
+            .collect::<Vec<_>>();
+        if !entries.is_empty() && marker.photos_library_path.as_deref() != selected.as_deref() {
+            bind_marker_to_selected_photos_library(marker)?;
+        }
+        album_binding::prepare(marker, &entries, selected.as_deref())?;
+    }
     let held = if let Some(marker) = checkpoint.as_deref_mut() {
         reconcile_uncertain_tier2_imports(
             marker,
@@ -4356,7 +4369,12 @@ fn reconcile_uncertain_tier2_imports(
             continue;
         }
         let candidate = photos_import_candidate_from_pending(&entry);
-        match reconcile_exact_original(&candidate, selected_library, selected_library) {
+        match reconcile_exact_original(
+            &candidate,
+            selected_library,
+            selected_library,
+            Some(&marker.photos_album_identifiers),
+        ) {
             Ok(Some(asset)) => {
                 let handle = LibraryHandle {
                     imported_assets: vec![asset],
@@ -4847,13 +4865,21 @@ fn reconcile_single_modern_lossy_candidate(
     selected_library: Option<&Path>,
     direct_library: Option<&Path>,
     require_unique: bool,
+    album_identifiers: Option<&BTreeMap<String, String>>,
 ) -> Result<Option<LibraryAssetRecord>> {
     let candidates = std::slice::from_ref(candidate);
-    let manifest_entries = photos_import_candidate_manifest_entries(candidates);
+    let mut manifest_entries = photos_import_candidate_manifest_entries(candidates);
+    if let Some(bindings) = album_identifiers {
+        manifest_entries = album_binding::targets(&manifest_entries, bindings)?;
+    }
     let stdout = run_photos_import_applescript_session_mode_in_library(
         "tier-2 media reconciliation",
         &manifest_entries,
-        "reconcile_all",
+        if album_identifiers.is_some() {
+            "reconcile_all_by_id"
+        } else {
+            "reconcile_all"
+        },
         selected_library,
     )?;
     let candidate_ids = photos_reconciled_candidate_ids(candidates, &stdout)?;
@@ -4904,16 +4930,24 @@ fn reconcile_exact_original(
     candidate: &PhotosImportCandidate,
     selected_library: Option<&Path>,
     direct_library: Option<&Path>,
+    album_identifiers: Option<&BTreeMap<String, String>>,
 ) -> Result<Option<LibraryAssetRecord>> {
     let _uncached = crate::common_utils::UncachedVerificationScope::new()?;
     crate::pipeline::verification::verify_regular_file_blake3(&candidate.path, &candidate.blake3)?;
-    reconcile_single_modern_lossy_candidate(candidate, selected_library, direct_library, true)
+    reconcile_single_modern_lossy_candidate(
+        candidate,
+        selected_library,
+        direct_library,
+        true,
+        album_identifiers,
+    )
 }
 
 fn reconcile_single_modern_lossy_candidate_with_recovery(
     candidate: &PhotosImportCandidate,
     selected_library: Option<&Path>,
     direct_library: Option<&Path>,
+    album_identifiers: Option<&BTreeMap<String, String>>,
 ) -> Result<Option<LibraryAssetRecord>> {
     let mut poisoned_attempts = 0usize;
     loop {
@@ -4922,6 +4956,7 @@ fn reconcile_single_modern_lossy_candidate_with_recovery(
             selected_library,
             direct_library,
             false,
+            album_identifiers,
         ) {
             Ok(asset) => return Ok(asset),
             Err(err) => {
@@ -5045,6 +5080,14 @@ fn import_or_reconcile_single_modern_lossy_candidate(
     mut permit: Option<submission_checkpoint::AppleScriptSubmissionPermit>,
 ) -> Result<LibraryHandle> {
     let direct_library = selected_library;
+    let album_identifiers = checkpoint.as_deref().map(|marker| {
+        marker
+            .photos_album_identifiers
+            .get(&candidate.album_name)
+            .map(|id| (candidate.album_name.clone(), id.clone()))
+            .into_iter()
+            .collect::<BTreeMap<_, _>>()
+    });
     if let Some(progress) = &mut progress {
         progress.phase(crate::progress::PhotosImportPhase::Reconciling)?;
     }
@@ -5052,6 +5095,7 @@ fn import_or_reconcile_single_modern_lossy_candidate(
         candidate,
         selected_library,
         direct_library,
+        album_identifiers.as_ref(),
     )? {
         if let Some(progress) = &mut progress {
             progress.phase(crate::progress::PhotosImportPhase::Verifying)?;
@@ -5077,10 +5121,18 @@ fn import_or_reconcile_single_modern_lossy_candidate(
                     enriched,
                     permit.take(),
                     |manifest_entry, before_spawn| {
+                        let mut entries = vec![manifest_entry];
+                        if let Some(bindings) = &album_identifiers {
+                            entries = album_binding::targets(&entries, bindings)?;
+                        }
                         run_photos_import_applescript_with_dispatch(
                             "media",
-                            std::slice::from_ref(&manifest_entry),
-                            "import",
+                            &entries,
+                            if album_identifiers.is_some() {
+                                "import_by_id"
+                            } else {
+                                "import"
+                            },
                             selected_library,
                             before_spawn,
                         )
@@ -5127,12 +5179,18 @@ fn import_or_reconcile_single_modern_lossy_candidate(
                     progress.phase(crate::progress::PhotosImportPhase::Reconciling)?;
                 }
                 let reconciled = if reconcile_exact {
-                    reconcile_exact_original(candidate, selected_library, direct_library)
+                    reconcile_exact_original(
+                        candidate,
+                        selected_library,
+                        direct_library,
+                        album_identifiers.as_ref(),
+                    )
                 } else {
                     reconcile_single_modern_lossy_candidate_with_recovery(
                         candidate,
                         selected_library,
                         direct_library,
+                        album_identifiers.as_ref(),
                     )
                 };
                 let reconciled = if reconcile_exact {
@@ -5251,6 +5309,20 @@ on run argv
     set digestPauseSecs to (item 5 of argv) as integer
     set hardTimeoutSecs to (item 6 of argv) as integer
     set operationMode to item 7 of argv
+    set resolveById to false
+    if operationMode is "prepare_albums_by_id" then
+        set operationMode to "prepare_albums"
+        set resolveById to true
+    else if operationMode is "import_by_id" then
+        set operationMode to "import"
+        set resolveById to true
+    else if operationMode is "reconcile_by_id" then
+        set operationMode to "reconcile"
+        set resolveById to true
+    else if operationMode is "reconcile_all_by_id" then
+        set operationMode to "reconcile_all"
+        set resolveById to true
+    end if
     if batchSize < 1 then
         error "Photos import batch size must be at least 1"
     end if
@@ -5267,13 +5339,13 @@ on run argv
         error "Photos import manifest expected path/album line pairs"
     end if
     set createMissing to operationMode is "prepare_albums" or operationMode is "import"
-    if not createMissing and operationMode is not "reconcile" and operationMode is not "reconcile_all" then
+    if not createMissing and operationMode is not "reconcile" and operationMode is not "reconcile_all" and operationMode is not "lookup_album_ids" then
         error "Photos import received an invalid operation"
     end if
     with timeout of hardTimeoutSecs seconds
         try
             if operationMode is "import" then tell application "Photos" to launch
-            set albumTargets to my mfbResolveManifestAlbums(manifestLines, createMissing)
+            set albumTargets to my mfbResolveManifestAlbums(manifestLines, createMissing, resolveById)
         on error errMsg number errNum
             if operationMode is "import" and errNum is -1743 then
                 error "MFB_APPLEEVENT_DENIED_BEFORE_MEDIA_SUBMISSION" number -1743
@@ -5288,7 +5360,8 @@ on run argv
             repeat with lineIndex from 1 to (count of manifestLines) by 2
                 set rawPath to item lineIndex of manifestLines
                 set {targetAlbum, targetAlbumId} to item ((lineIndex + 1) div 2) of albumTargets
-                if operationMode is "prepare_albums" then
+                if operationMode is "prepare_albums" or operationMode is "lookup_album_ids" then
+                    if targetAlbumId is missing value then error "Photos destination album is missing; no media submitted"
                     set end of resultIds to targetAlbumId
                 else if operationMode is "reconcile_all" then
                     set end of resultIds to my mfbFindExistingImportIds(rawPath, targetAlbum)
@@ -5348,17 +5421,21 @@ on run argv
     return resultText
 end run
 
-on mfbResolveManifestAlbums(manifestLines, createMissing)
+on mfbResolveManifestAlbums(manifestLines, createMissing, resolveById)
     set previousName to missing value
     set albumTargets to {}
     repeat with lineIndex from 2 to (count of manifestLines) by 2
         set albumName to item lineIndex of manifestLines
         considering case
             if albumName is not previousName then
-                set targetAlbum to my mfbResolveAlbum(my mfbAlbumPathItems(albumName), createMissing)
-                set targetAlbumId to missing value
-                if targetAlbum is not missing value then
-                    tell application "Photos" to set targetAlbumId to id of targetAlbum as text
+                if resolveById then
+                    set {targetAlbum, targetAlbumId} to my mfbResolveAlbumById(albumName)
+                else
+                    set targetAlbum to my mfbResolveAlbum(my mfbAlbumPathItems(albumName), createMissing)
+                    set targetAlbumId to missing value
+                    if targetAlbum is not missing value then
+                        tell application "Photos" to set targetAlbumId to id of targetAlbum as text
+                    end if
                 end if
                 set previousName to albumName
             end if
@@ -5367,6 +5444,18 @@ on mfbResolveManifestAlbums(manifestLines, createMissing)
     end repeat
     return albumTargets
 end mfbResolveManifestAlbums
+
+on mfbResolveAlbumById(albumIdentifier)
+    if albumIdentifier is "" then error "Photos destination album identifier is empty"
+    tell application "Photos"
+        set targetAlbum to album id albumIdentifier
+        set actualId to id of targetAlbum as text
+    end tell
+    considering case
+        if actualId is not albumIdentifier then error "Photos destination album identifier changed; no media submitted"
+    end considering
+    return {targetAlbum, actualId}
+end mfbResolveAlbumById
 
 on mfbImportFileList(fileList, rawPaths, targetAlbum, skipDuplicateCheck, batchNumber)
     set firstPath to item 1 of rawPaths
@@ -5498,6 +5587,12 @@ where
         &mut reverify_modern_lossy_static_photos_custody,
         write_marker_atomic,
     )?;
+    let album_entries = plan
+        .pending_entries
+        .iter()
+        .map(|entry| (entry.path.clone(), entry.album_name.clone()))
+        .collect::<Vec<_>>();
+    album_binding::prepare(marker, &album_entries, selected_library)?;
     retry_checkpoint::reconcile(
         marker,
         &plan.pending_entries,
@@ -5511,11 +5606,13 @@ where
     if failed_only {
         plan = photos_import_checkpoint_plan(marker, &mut is_quarantined)?;
     }
+    let album_identifiers = marker.photos_album_identifiers.clone();
     let mut reconcile_imports = |entries: &[(PathBuf, String)]| {
+        let targets = album_binding::targets(entries, &album_identifiers)?;
         run_photos_import_applescript_session_mode_in_library(
             "media reconciliation",
-            entries,
-            "reconcile",
+            &targets,
+            "reconcile_by_id",
             selected_library,
         )
     };
@@ -5546,10 +5643,11 @@ where
     }
     let mut run_import_batch =
         |batch_entries: &[(PathBuf, String)], before_spawn: &mut dyn FnMut() -> Result<()>| {
+            let targets = album_binding::targets(batch_entries, &album_identifiers)?;
             run_photos_import_applescript_with_dispatch(
                 "fast-img",
-                batch_entries,
-                "import",
+                &targets,
+                "import_by_id",
                 selected_library,
                 before_spawn,
             )
@@ -7265,12 +7363,15 @@ fn run_photos_import_applescript_with_dispatch(
             })?;
 
         let timeout = photos_import_session_timeout(batch_count)?;
-        let timeout =
-            if matches!(operation, "reconcile" | "reconcile_all") && manifest_entries.len() == 1 {
-                timeout.min(FAST_IMG_SYSTEM_COMMAND_TIMEOUT)
-            } else {
-                timeout
-            };
+        let timeout = if matches!(
+            operation,
+            "reconcile" | "reconcile_all" | "reconcile_by_id" | "reconcile_all_by_id"
+        ) && manifest_entries.len() == 1
+        {
+            timeout.min(FAST_IMG_SYSTEM_COMMAND_TIMEOUT)
+        } else {
+            timeout
+        };
         let osascript = resolve_osascript_command();
         let mut command = std::process::Command::new(&osascript);
         command
@@ -7293,7 +7394,7 @@ fn run_photos_import_applescript_with_dispatch(
                     super::photos_import_metrics::timer("osascript_process_and_import");
                 crate::process_runner::ManagedProcess::spawn(&mut command)
                     .and_then(|process| {
-                        if operation == "import" {
+                        if matches!(operation, "import" | "import_by_id") {
                             super::photos_import_metrics::submitted_media(chunk.len());
                         }
                         process.wait_liveness_timeout(
@@ -7322,7 +7423,7 @@ fn run_photos_import_applescript_with_dispatch(
             // The actual osascript diagnostic is authoritative here, rather
             // than text from a downstream verifier or from an input filename.
             // The guarded request contains only one Photos media import.
-            if operation == "import"
+            if matches!(operation, "import" | "import_by_id")
                 && manifest_entries.len() == 1
                 && photos_applescript_reported_unsent(&output.stderr)
             {
@@ -7335,7 +7436,7 @@ fn run_photos_import_applescript_with_dispatch(
         log_photos_resource_state(chunk_number, "after");
 
         let chunk_stdout = output.stdout.trim();
-        if operation == "import"
+        if matches!(operation, "import" | "import_by_id")
             && chunk_stdout.lines().count() == chunk.len()
             && chunk_stdout
                 .lines()
@@ -7425,7 +7526,7 @@ fn arm_applescript_submission(
 }
 
 fn pause_between_photos_chunks(operation: &str, completed: usize, total: usize) -> bool {
-    operation == "import" && completed < total
+    matches!(operation, "import" | "import_by_id") && completed < total
 }
 
 fn photos_import_session_timeout(batch_count: usize) -> Result<Duration> {
@@ -10389,6 +10490,9 @@ pub use finish_checkpoint::{
 
 #[path = "photos_submission.rs"]
 mod submission_checkpoint;
+
+#[path = "photos_album_binding.rs"]
+mod album_binding;
 
 #[path = "photos_retry.rs"]
 pub(super) mod retry_checkpoint;
@@ -13893,6 +13997,65 @@ on mfbUniqueAlbumMatch({selector}
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn photos_manifest_id_resolution_never_falls_back_to_a_name() {
+        let (_, resolver) = FAST_IMG_PHOTOS_IMPORT_APPLESCRIPT
+            .split_once("on mfbResolveManifestAlbums(")
+            .unwrap();
+        let (resolver, _) = resolver.split_once("end mfbResolveManifestAlbums").unwrap();
+        // Replace the unused name-mode Photos tell so this test never opens Photos.
+        let resolver = resolver.replace(
+            "tell application \"Photos\" to set targetAlbumId to id of targetAlbum as text",
+            "set targetAlbumId to my syntheticId(targetAlbum)",
+        );
+        let script = format!(
+            r#"
+on run
+    set targets to my mfbResolveManifestAlbums({{"/a", "id-one", "/b", "id-one", "/c", "id-two"}}, true, true)
+    if targets is not {{{{"object-id-one", "id-one"}}, {{"object-id-one", "id-one"}}, {{"object-id-two", "id-two"}}}} then error "wrong ID target"
+    try
+        my mfbResolveManifestAlbums({{"/a", "missing"}}, true, true)
+    on error detail
+        if detail is "missing ID" then return
+        error detail
+    end try
+    error "missing ID accepted"
+end run
+on mfbResolveManifestAlbums({resolver}end mfbResolveManifestAlbums
+on mfbResolveAlbumById(albumIdentifier)
+    if albumIdentifier is "missing" then error "missing ID"
+    return {{"object-" & albumIdentifier, albumIdentifier}}
+end mfbResolveAlbumById
+on mfbResolveAlbum(pathItems, createMissing)
+    error "ID mode fell back to a name"
+end mfbResolveAlbum
+on mfbAlbumPathItems(albumName)
+    error "ID mode parsed a name"
+end mfbAlbumPathItems
+on syntheticId(targetAlbum)
+    error "unexpected name target"
+end syntheticId
+"#
+        );
+        let result = std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", &script])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let (_, by_id) = FAST_IMG_PHOTOS_IMPORT_APPLESCRIPT
+            .split_once("on mfbResolveAlbumById(")
+            .unwrap();
+        let (by_id, _) = by_id.split_once("end mfbResolveAlbumById").unwrap();
+        assert!(by_id.contains("album id albumIdentifier"));
+        assert!(!by_id.contains("mfbResolveAlbum("));
+        assert!(!by_id.contains("on error"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn photos_album_traversal_retains_scoped_parents_without_accessing_photos() {
         let (_, walker) = FAST_IMG_PHOTOS_IMPORT_APPLESCRIPT
             .split_once("on mfbResolveAlbum(")
@@ -13995,7 +14158,10 @@ end mfbResolveAlbumComponent
         let (preflight, import) = FAST_IMG_PHOTOS_IMPORT_APPLESCRIPT
             .split_once("set importedIds to {}")
             .unwrap();
-        assert!(preflight.contains("mfbResolveManifestAlbums(manifestLines, createMissing)"));
+        assert!(
+            preflight
+                .contains("mfbResolveManifestAlbums(manifestLines, createMissing, resolveById)")
+        );
         assert!(preflight.contains("MFB_PHOTOS_UNAVAILABLE_BEFORE_MEDIA_SUBMISSION"));
         assert!(!import.contains("MFB_PHOTOS_UNAVAILABLE_BEFORE_MEDIA_SUBMISSION"));
         assert!(import.contains("targetAlbumId is not currentAlbumId"));
@@ -14043,7 +14209,17 @@ end mfbResolveAlbumComponent
     fn only_media_submission_waits_between_applescript_chunks() {
         assert!(pause_between_photos_chunks("import", 1, 2));
         assert!(!pause_between_photos_chunks("import", 2, 2));
-        for operation in ["prepare_albums", "reconcile", "reconcile_all"] {
+        assert!(pause_between_photos_chunks("import_by_id", 1, 2));
+        assert!(!pause_between_photos_chunks("import_by_id", 2, 2));
+        for operation in [
+            "prepare_albums",
+            "prepare_albums_by_id",
+            "lookup_album_ids",
+            "reconcile",
+            "reconcile_all",
+            "reconcile_by_id",
+            "reconcile_all_by_id",
+        ] {
             assert!(!pause_between_photos_chunks(operation, 1, 2));
         }
     }

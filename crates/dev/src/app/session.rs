@@ -617,42 +617,52 @@ impl AppSession {
         writeln!(file, "Verbose Log: {}", self.verbose_log.display())?;
         let label =
             |count: Option<usize>| count.map_or_else(|| "unknown".to_owned(), |n| n.to_string());
-        for (media, stats, active) in [
-            ("Images", &summary.img, summary.has_image_stats()),
-            ("Videos", &summary.vid, summary.has_video_stats()),
-        ] {
-            if active {
-                writeln!(
-                    file,
-                    "{media}: {} succeeded, {} skipped, {} ignored, {} failed, {} unprocessed",
-                    label(stats.reported[0].then_some(stats.succeeded)),
-                    label(stats.reported[1].then_some(stats.skipped)),
-                    label(stats.reported[2].then_some(stats.ignored)),
-                    label(stats.reported[3].then_some(stats.failed)),
-                    label(stats.unprocessed)
-                )?;
+        if !summary.has_file_count_receipt() {
+            writeln!(file, "No file count receipt was recorded.")?;
+        } else {
+            for (media, stats, active) in [
+                ("Images", &summary.img, summary.has_image_stats()),
+                ("Videos", &summary.vid, summary.has_video_stats()),
+            ] {
+                if active {
+                    if !stats.reported.iter().any(|reported| *reported)
+                        && stats.unprocessed.is_none()
+                    {
+                        writeln!(file, "{media}: no file count receipt")?;
+                        continue;
+                    }
+                    writeln!(
+                        file,
+                        "{media}: {} succeeded, {} skipped, {} ignored, {} failed, {} unprocessed",
+                        label(stats.reported[0].then_some(stats.succeeded)),
+                        label(stats.reported[1].then_some(stats.skipped)),
+                        label(stats.reported[2].then_some(stats.ignored)),
+                        label(stats.reported[3].then_some(stats.failed)),
+                        label(stats.unprocessed)
+                    )?;
+                }
             }
+            writeln!(
+                file,
+                "Total: {} succeeded, {} skipped, {} ignored, {} failed, {} unprocessed",
+                label(summary.total_count(0)),
+                label(summary.total_count(1)),
+                label(summary.total_count(2)),
+                label(summary.total_count(3)),
+                label(summary.total_unprocessed())
+            )?;
+            writeln!(
+                file,
+                "Count scope: processor outcomes, not unique files or Photos assets"
+            )?;
+            writeln!(
+                file,
+                "Conversion Success Rate: {}",
+                summary
+                    .success_rate()
+                    .map_or_else(|| "N/A".to_owned(), |rate| rate.to_string())
+            )?;
         }
-        writeln!(
-            file,
-            "Total: {} succeeded, {} skipped, {} ignored, {} failed, {} unprocessed",
-            label(summary.total_count(0)),
-            label(summary.total_count(1)),
-            label(summary.total_count(2)),
-            label(summary.total_count(3)),
-            label(summary.total_unprocessed())
-        )?;
-        writeln!(
-            file,
-            "Count scope: processor outcomes, not unique files or Photos assets"
-        )?;
-        writeln!(
-            file,
-            "Conversion Success Rate: {}",
-            summary
-                .success_rate()
-                .map_or_else(|| "N/A".to_owned(), |rate| rate.to_string())
-        )?;
         if let Some(state) = summary.integrity_state {
             writeln!(
                 file,
@@ -1016,6 +1026,26 @@ pub fn history_summary_payload(summary: &PipelineSummary) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_counts_are_described_without_inventing_totals() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let session = AppSession::start_in(temp.path())?;
+        let mut summary = PipelineSummary::default();
+        summary.add_image_stats(&ProcessorStats {
+            exit_code: 1,
+            ..ProcessorStats::default()
+        });
+        session.finish_log(&summary, None)?;
+        let log = fs::read_to_string(session.session_log())?;
+        assert!(log.contains("No file count receipt was recorded."));
+        assert!(!log.contains("Total: unknown"));
+        assert!(!log.contains("Conversion Success Rate: N/A"));
+        let receipt = history_summary_payload(&summary);
+        assert!(receipt["img"]["succeeded"].is_null());
+        assert_eq!(receipt["img"]["exit_code"], 1);
+        Ok(())
+    }
 
     #[test]
     fn project_label_archives_canonical_session_artifacts_without_worker_output() -> Result<()> {

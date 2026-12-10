@@ -8,6 +8,17 @@ All benchmark media is generated; no private originals belong in this repository
 
 ## Implemented Architecture
 
+- Checkpointed imports save each destination album's Photos identifier in the
+  task before submitting media. Both backends reuse the identifier after an
+  interruption, including after an album rename. A removed album or ambiguous
+  initial path stops the affected delivery. For older tasks, a fingerprinted
+  native request can establish the original destination. A historical name
+  alone cannot establish which of two same-named albums received a submission.
+- An unfinished legacy Photos task can record a newly confirmed source-cleanup
+  choice on explicit resume. The confirmation applies prospectively. Each
+  deletion still requires current custody evidence. Completed tasks and
+  previously recorded cleanup choices retain their original contract.
+
 - One persistent, versioned Swift PhotoKit helper and one writer. File-backed
   resources are grouped into transactions; album membership is added once per
   album per transaction. Placeholder identifiers bind to manifest entry IDs,

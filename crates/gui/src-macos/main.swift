@@ -716,6 +716,10 @@ private struct FastImgConflictPreview: Decodable {
         let inspectable_photos_receipts: Int?
         let failed_retry_parent_output: String?
         let delivery_conflict: Bool?
+        let saved_delete_source: Bool?
+        let saved_in_source_directory: Bool?
+        let cleanup_conflict: Bool?
+        let legacy_cleanup_authorization_available: Bool?
     }
     struct FailedOnly: Decodable {
         enum State: String, Decodable { case available, existing, completed, conflict }
@@ -781,6 +785,15 @@ private struct FastImgConflictPreview: Decodable {
     let occupied_outputs: [Occupied]
     let unknown: [String]
 
+    static func failureStatus(_ error: Error) -> String? {
+        guard let message = (error as? HostError)?.message else { return nil }
+        let prefixes = ["MFB_RESUME_DESTINATION_CONFLICT:", "Error: MFB_RESUME_DESTINATION_CONFLICT:"]
+        guard message.split(separator: "\n").contains(where: { line in
+            prefixes.contains(where: { line.hasPrefix($0) })
+        }) else { return nil }
+        return localized("admission.resume_destination_changed")
+    }
+
     static func decision(for request: ProcessorRequest) -> Decision {
         if request.retryFailed { return .failedOnly }
         if request.fresh { return .fresh }
@@ -824,6 +837,18 @@ private struct FastImgConflictPreview: Decodable {
               ["currently_verified_completed", "currently_verified_reusable"]
                   .allSatisfy({ fields[$0] is NSNull }) else { throw error }
         let plan = try JSONDecoder().decode(Self.self, from: data)
+        if let rawPrevious = fields["previous"] as? [String: Any] {
+            let cleanupKeys: Set<String> = ["saved_delete_source", "saved_in_source_directory", "cleanup_conflict"]
+            if !cleanupKeys.isDisjoint(with: rawPrevious.keys) {
+                guard cleanupKeys.isSubset(of: Set(rawPrevious.keys)), let previous = plan.previous,
+                      previous.saved_in_source_directory != nil, let conflict = previous.cleanup_conflict,
+                      conflict == ((previous.saved_delete_source ?? false) != request.deleteSource) else { throw error }
+                if previous.legacy_cleanup_authorization_available == true {
+                    guard previous.saved_delete_source == nil, plan.photos, !previous.terminal,
+                          previous.failed_retry_parent_output == nil else { throw error }
+                }
+            }
+        }
         var expectedFields: Set<String> = ["schema_version", "kind", "input_path", "source_root", "strategy", "photos",
             "decision", "proposed_output", "fresh_output", "previous", "failed_only", "occupied_outputs",
             "currently_verified_completed", "currently_verified_reusable", "potential_duplicate_photos", "unknown"]
@@ -967,7 +992,7 @@ private struct FastImgConflictPreview: Decodable {
 
     func localReusePreview(for request: ProcessorRequest) -> ProcessorRequest? {
         guard [.fastImgJxl, .fastImgAvif].contains(request.operationMode),
-              let previous, previous.delivery_conflict != true else { return nil }
+              let previous, previous.delivery_conflict != true, previous.cleanup_conflict != true else { return nil }
         var check = request
         check.dryRun = true
         check.watch = false
@@ -6533,6 +6558,8 @@ private struct ImgStartupAdmission {
             case resumeConfigUnknown = "resume_config_unknown"
             case resumeConfigChanged = "resume_config_changed"
             case resumeToolModeChanged = "resume_tool_mode_changed"
+            case resumeCleanupChanged = "resume_cleanup_changed"
+            case resumeDestinationChanged = "resume_destination_changed"
             case admissionFailed = "admission_failed"
         }
         let schema_version: Int
@@ -6578,7 +6605,7 @@ private struct ImgStartupAdmission {
     var allowsIndependentTask: Bool {
         guard !invalid else { return false }
         switch event?.cause_code {
-        case .resumeConfigUnknown, .resumeConfigChanged, .resumeToolModeChanged: return true
+        case .resumeConfigUnknown, .resumeConfigChanged, .resumeToolModeChanged, .resumeCleanupChanged, .resumeDestinationChanged: return true
         default: return false
         }
     }
@@ -6588,6 +6615,8 @@ private struct ImgStartupAdmission {
         case .resumeConfigUnknown: return localized("admission.resume_unknown")
         case .resumeConfigChanged: return localized("admission.resume_changed")
         case .resumeToolModeChanged: return localized("admission.resume_tool_mode_changed")
+        case .resumeCleanupChanged: return localized("admission.resume_cleanup_changed")
+        case .resumeDestinationChanged: return localized("admission.resume_destination_changed")
         default: return localized("admission.stopped")
         }
     }
@@ -10576,8 +10605,13 @@ private final class AppController: NSObject, NSWindowDelegate {
                             self.appendLog(localized("home.selection.remaining", String(self.pendingTargets.count + 1)))
                             self.pendingTargets = []
                         }
-                        self.setLocalizedStatus("preflight.fast.unavailable")
-                        if !self.privacyEnabled { self.present(error) }
+                        if let status = FastImgConflictPreview.failureStatus(error) {
+                            self.setStatus(status)
+                            if !self.privacyEnabled { self.present(HostError(message: status)) }
+                        } else {
+                            self.setLocalizedStatus("preflight.fast.unavailable")
+                            if !self.privacyEnabled { self.present(error) }
+                        }
                     }
                 }
             }
@@ -10651,6 +10685,11 @@ private final class AppController: NSObject, NSWindowDelegate {
             + (preview.photos ? "\n\n" + localized("preflight.fast.photos") : "")
             + (preview.fresh_unavailable_reason != nil ? "\n\n" + localized("preflight.fast.fresh_unavailable") : "")
             + (preview.previous?.delivery_conflict == true ? "\n\n" + localized("preflight.fast.delivery_conflict") : "")
+            + (preview.previous?.cleanup_conflict == true ? "\n\n" + localized(
+                preview.previous?.saved_delete_source == true ? "preflight.fast.cleanup_delete" :
+                    preview.previous?.saved_delete_source == false ? "preflight.fast.cleanup_keep" :
+                    preview.previous?.legacy_cleanup_authorization_available == true
+                        ? "preflight.fast.cleanup_legacy" : "preflight.fast.cleanup_legacy_keep") : "")
             + (preview.failed_only?.state == .conflict ? "\n\n" + localized("preflight.fast.conflict") : "")
             + (preview.decision == .continue && preview.previous == nil ? "\n\n" + localized("preflight.fast.no_checkpoint") : "")
         let details = NSTextView(frame: NSRect(x: 0, y: 0, width: 430, height: 112))
@@ -10679,11 +10718,17 @@ private final class AppController: NSObject, NSWindowDelegate {
         }
         if [.automatic, .continue].contains(preview.decision), let previous = preview.previous,
            previous.delivery_conflict != true,
+           !(previous.cleanup_conflict == true && (previous.saved_delete_source != nil
+                || previous.legacy_cleanup_authorization_available != true)),
            !previous.terminal || previous.recorded_failed_count == 0 || previous.failed_retry_parent_output != nil {
             let verifyingChild = previous.terminal && previous.failed_retry_parent_output != nil
-            choices.append((verifyingChild ? "preflight.fast.show_saved" : "alert.resume.selected", .continue, previous.output_path))
+            let title = previous.cleanup_conflict == true && previous.saved_delete_source == nil
+                ? "preflight.fast.continue_legacy_delete" : (verifyingChild ? "preflight.fast.show_saved" : "alert.resume.selected")
+            choices.append((title, .continue, previous.output_path))
         }
-        if [.automatic, .failedOnly].contains(preview.decision), let child = preview.failed_only, child.state != .conflict {
+        if [.automatic, .failedOnly].contains(preview.decision),
+           preview.previous?.cleanup_conflict != true,
+           let child = preview.failed_only, child.state != .conflict {
             choices.append((child.state == .completed ? "preflight.fast.show_saved" : "retry.only_failed", .failedOnly, child.output_path))
         }
         if let fresh = preview.fresh_output,
@@ -11710,6 +11755,9 @@ private final class AppController: NSObject, NSWindowDelegate {
         func decode() throws -> FastImgConflictPreview {
             try FastImgConflictPreview.decode(JSONSerialization.data(withJSONObject: fields), for: request)
         }
+        guard FastImgConflictPreview.failureStatus(HostError(message: "Error: MFB_RESUME_DESTINATION_CONFLICT: synthetic")) == localized("admission.resume_destination_changed"),
+              FastImgConflictPreview.failureStatus(HostError(message: "/synthetic/MFB_RESUME_DESTINATION_CONFLICT: filename")) == nil
+        else { throw HostError(message: "Preflight conflict was not safely localized") }
         let preview = try decode()
         let choices = fastImgPreviewChoices(preview)
         let report = fastImgPreviewAlert(preview, inspection: true)
@@ -11952,6 +12000,45 @@ private final class AppController: NSObject, NSWindowDelegate {
             fields["decision"] = "automatic"
             request.retry = false
         }
+        let deliveryFixture = fields["previous"]
+        fields["proposed_output"] = child
+        for savedDelete: Any in [true, false, NSNull()] {
+            request.deleteSource = (savedDelete as? Bool) != true
+            fields["previous"] = ["output_path": child, "stage": "gate2_failed", "terminal": false,
+                "recorded_failed_count": 0, "failed_retry_parent_output": NSNull(), "delivery_conflict": false,
+                "saved_delete_source": savedDelete, "saved_in_source_directory": false, "cleanup_conflict": true,
+                "legacy_cleanup_authorization_available": savedDelete is NSNull]
+            let mismatch = try decode()
+            let titles = fastImgPreviewChoices(mismatch).map(\.title)
+            if savedDelete is NSNull {
+                guard titles.contains("preflight.fast.continue_legacy_delete"),
+                      fastImgPreviewAlert(mismatch, inspection: false).informativeText.contains(localized("preflight.fast.cleanup_legacy"))
+                else { throw HostError(message: "Legacy Photos deletion was not explicitly confirmed") }
+            } else {
+                guard !fastImgPreviewChoices(mismatch).contains(where: { $0.decision == .continue }),
+                      fastImgPreviewAlert(mismatch, inspection: false).informativeText.contains(
+                        localized((savedDelete as? Bool) == true ? "preflight.fast.cleanup_delete" : "preflight.fast.cleanup_keep"))
+                else { throw HostError(message: "Changed deletion setting offered continuation") }
+            }
+        }
+        fields["photos"] = false
+        guard var legacyPrevious = fields["previous"] as? [String: Any] else {
+            throw HostError(message: "Missing legacy preview fixture")
+        }
+        legacyPrevious["legacy_cleanup_authorization_available"] = false
+        fields["previous"] = legacyPrevious
+        fields["unknown"] = ["current_media_verification"]
+        request.shortestPath = false
+        let legacyLocal = try decode()
+        guard !fastImgPreviewChoices(legacyLocal).contains(where: { $0.decision == .continue }),
+              fastImgPreviewAlert(legacyLocal, inspection: false).informativeText.contains(localized("preflight.fast.cleanup_legacy_keep"))
+        else { throw HostError(message: "Local legacy deletion offered an unsupported authorization") }
+        fields["photos"] = true
+        fields["unknown"] = ["current_media_verification", "photos_duplicate_count"]
+        request.shortestPath = true
+        request.deleteSource = false
+        guard (try? decode()) == nil else { throw HostError(message: "Preview accepted contradictory cleanup evidence") }
+        fields["previous"] = deliveryFixture
         fields["proposed_output"] = child
         guard (try? decode()) == nil else { throw HostError(message: "Delivery conflict bound the stale child") }
         fields["proposed_output"] = fresh
@@ -11997,7 +12084,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         for language in ["en", "zh-Hans", "ja"] {
             guard let path = Bundle.main.path(forResource: language, ofType: "lproj"), let bundle = Bundle(path: path)
             else { throw HostError(message: "Missing startup admission locale") }
-            for suffix in ["invalid", "resume_unknown", "resume_changed", "resume_tool_mode_changed", "tool_mode_info", "stopped", "fresh_info", "photos_warning", "start_fresh", "cancelled"] {
+            for suffix in ["invalid", "resume_unknown", "resume_changed", "resume_tool_mode_changed", "resume_cleanup_changed", "resume_destination_changed", "tool_mode_info", "stopped", "fresh_info", "photos_warning", "start_fresh", "cancelled"] {
                 let key = "admission." + suffix
                 guard bundle.localizedString(forKey: key, value: nil, table: nil) != key
                 else { throw HostError(message: "Missing startup admission translation: \(key)") }
@@ -12067,7 +12154,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         }
         setProcessing(false)
 
-        for cause in ["resume_config_unknown", "resume_config_changed", "admission_failed"] {
+        for cause in ["resume_config_unknown", "resume_config_changed", "resume_cleanup_changed", "resume_destination_changed", "admission_failed"] {
             var changed = fields; changed["cause_code"] = cause
             var state = ImgStartupAdmission()
             guard state.ingest(try encoded(changed), request: initial, hasMediaEvidence: false),

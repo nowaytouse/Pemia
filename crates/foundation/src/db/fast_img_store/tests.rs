@@ -17,6 +17,55 @@ fn state_guard(root: &Path) -> crate::common_utils::EnvGuard {
 }
 
 #[test]
+fn legacy_cleanup_authorization_requires_exact_unfinished_snapshot() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let _store = crate::mfb_sqlite_store::set_test_store_path_for_tests(root.join("state.sqlite"));
+    let source = root.join("source");
+    fs::create_dir(&source)?;
+    let mut marker = WorkingCopyMarker::new(source, root.join("output"), 203);
+    marker.stage = FastImgStageName::Gate3Passed;
+    assert!(!legacy_cleanup_authorization_available(&marker));
+    assert!(authorize_legacy_source_cleanup(&mut marker).is_err());
+    marker.photos_library_path = Some(root.join("synthetic.photoslibrary"));
+    assert!(legacy_cleanup_authorization_available(&marker));
+    let mut local = marker.clone();
+    local.local_delivery_requested = true;
+    assert!(!legacy_cleanup_authorization_available(&local));
+    let mut child = marker.clone();
+    child.failed_retry_manifest_blake3 = Some("a".repeat(64));
+    assert!(!legacy_cleanup_authorization_available(&child));
+    let mut completed = marker.clone();
+    completed.stage = FastImgStageName::CleanupComplete;
+    assert!(!legacy_cleanup_authorization_available(&completed));
+    for i in 0..203 {
+        marker.failed_sources.insert(
+            format!("source-{i}.jpg"),
+            crate::pipeline::verification::SkippedSourceEntry {
+                src: digest(b"synthetic"),
+                reason: "synthetic failure".into(),
+            },
+        );
+    }
+    assert!(!marker.is_delivery_complete());
+    write_marker(&marker)?;
+    let mut unauthorized = marker.clone();
+    unauthorized.delete_source = Some(true);
+    assert!(write_marker(&unauthorized).is_err());
+    let mut stale = marker.clone();
+    stale.started_at = "different".into();
+    assert!(authorize_legacy_source_cleanup(&mut stale).is_err());
+    assert_eq!(read_marker(&marker.working_copy)?.delete_source, None);
+    authorize_legacy_source_cleanup(&mut marker)?;
+    assert_eq!(read_marker(&marker.working_copy)?.delete_source, Some(true));
+    assert!(authorize_legacy_source_cleanup(&mut marker).is_err());
+    let mut changed = marker.clone();
+    changed.delete_source = Some(false);
+    assert!(write_marker(&changed).is_err());
+    Ok(())
+}
+
+#[test]
 fn historical_source_evidence_binds_exact_receipts_and_keeps_legacy_unknown() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().canonicalize()?;

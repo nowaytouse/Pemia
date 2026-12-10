@@ -4687,7 +4687,7 @@ fn inspect_fast_img_retry_plan(args: &Args) -> Result<serde_json::Value> {
     if let Some(reason) = conflict
         && (decision != "automatic" || fresh_output.is_none())
     {
-        bail!("{reason}");
+        bail!("MFB_RESUME_DESTINATION_CONFLICT: {reason}");
     }
     let previous_delivery_conflict = conflict.is_some();
     let recorded_receipts = saved_previous
@@ -4709,6 +4709,10 @@ fn inspect_fast_img_retry_plan(args: &Args) -> Result<serde_json::Value> {
         "inspectable_photos_receipts": inspectable_receipts,
         "failed_retry_parent_output": previous_context.as_ref().map(|context| &context.parent().working_copy),
         "delivery_conflict": previous_delivery_conflict,
+        "saved_delete_source": marker.delete_source,
+        "legacy_cleanup_authorization_available": args.shortest_path && !previous_delivery_conflict && foundation::fast_img_store::legacy_cleanup_authorization_available(marker),
+        "saved_in_source_directory": marker.in_source_directory,
+        "cleanup_conflict": marker.delete_source.unwrap_or(false) != args.delete_source,
     }));
     let failed_parent = if args.retry_failed {
         explicit_parent
@@ -4766,7 +4770,7 @@ fn inspect_fast_img_retry_plan(args: &Args) -> Result<serde_json::Value> {
                                 if let Some(reason) = conflict
                                     && args.retry_failed
                                 {
-                                    bail!("{reason}");
+                                    bail!("MFB_RESUME_DESTINATION_CONFLICT: {reason}");
                                 }
                                 conflict.is_none()
                             }
@@ -6622,6 +6626,32 @@ mod tests {
             Ok((source, output, child.working_copy))
         };
 
+        let legacy_source = root.join("legacy-source");
+        fs::create_dir_all(&legacy_source)?;
+        let legacy_output = root.join("legacy-output");
+        let mut legacy = WorkingCopyMarker::new(legacy_source.clone(), legacy_output, 0);
+        legacy.stage = FastImgStageName::Gate3Passed;
+        legacy.photos_library_path = Some(library.clone());
+        foundation::pipeline::verification::write_marker_atomic(&legacy)?;
+        let mut legacy_args = request("CLI Album")?;
+        legacy_args.inputs = vec![legacy_source];
+        assert_eq!(
+            inspect_fast_img_retry_plan(&legacy_args)?["previous"]["legacy_cleanup_authorization_available"],
+            true
+        );
+        {
+            let _other = EnvGuard::set("MFB_PHOTOS_LIBRARY_PATH", other_library.to_str().unwrap());
+            assert_eq!(
+                inspect_fast_img_retry_plan(&legacy_args)?["previous"]["legacy_cleanup_authorization_available"],
+                false
+            );
+        }
+        legacy_args.shortest_path = false;
+        assert_eq!(
+            inspect_fast_img_retry_plan(&legacy_args)?["previous"]["legacy_cleanup_authorization_available"],
+            false
+        );
+
         let (source, parent, child) = checkpoint("optional", "2099-01-01T00:00:00Z")?;
         let mut args = request("CLI Album")?;
         args.inputs = vec![source];
@@ -6676,6 +6706,17 @@ mod tests {
         let report = inspect_fast_img_retry_plan(&args)?;
         assert_eq!(report["proposed_output"].as_str(), child.to_str());
         assert_eq!(report["previous"]["delivery_conflict"], false);
+        assert!(report["previous"]["saved_delete_source"].is_null());
+        assert_eq!(report["previous"]["saved_in_source_directory"], false);
+        assert_eq!(report["previous"]["cleanup_conflict"], false);
+        let mut cleanup_request = args.clone();
+        cleanup_request.delete_source = true;
+        let cleanup_preview = inspect_fast_img_retry_plan(&cleanup_request)?;
+        assert_eq!(cleanup_preview["previous"]["cleanup_conflict"], true);
+        assert_eq!(
+            cleanup_preview["proposed_output"],
+            report["proposed_output"]
+        );
         {
             let _other = EnvGuard::set("MFB_PHOTOS_LIBRARY_PATH", other_library.to_str().unwrap());
             let report = inspect_fast_img_retry_plan(&args)?;
@@ -6690,7 +6731,7 @@ mod tests {
                 inspect_fast_img_retry_plan(&selected)
                     .unwrap_err()
                     .to_string()
-                    .contains("different requested delivery target")
+                    .contains("MFB_RESUME_DESTINATION_CONFLICT:")
             );
         }
         args.retry = true;

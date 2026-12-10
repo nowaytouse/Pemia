@@ -331,6 +331,7 @@ fn discover_open_databases_with(
 struct ImportTask {
     identity: String,
     pending_journals: BTreeMap<PathBuf, String>,
+    album_identifiers: BTreeMap<String, String>,
     expected: usize,
     relocated_originals: bool,
 }
@@ -385,6 +386,7 @@ fn import_task(
         .to_hex()
         .to_string(),
         pending_journals,
+        album_identifiers: marker.photos_album_identifiers.clone(),
         expected: marker.expected_output_count(),
         relocated_originals: false,
     })
@@ -399,6 +401,12 @@ pub(super) fn try_import_originals(
     let profile = photos_import_metrics::Profile::start("native");
     let result = (|| -> anyhow::Result<Option<LibraryHandle>> {
         let mut plan = super::original_photos_checkpoint_plan(marker, candidates)?;
+        let entries = plan
+            .pending_entries
+            .iter()
+            .map(|entry| (entry.path.clone(), entry.album_name.clone()))
+            .collect::<Vec<_>>();
+        super::album_binding::prepare(marker, &entries, library)?;
         super::retry_checkpoint::reconcile(
             marker,
             &plan.pending_entries,
@@ -521,9 +529,13 @@ pub(super) fn candidate_marker(
             }
             Err(error) => return Err(error.into()),
         };
-        super::bind_photos_library_proof(&mut marker, library)?;
-        super::bind_photos_import_naming_policy(&mut marker)?;
-        super::write_marker_atomic(&marker)?;
+        if library.is_none() {
+            super::bind_marker_to_selected_photos_library(&mut marker)?;
+        } else {
+            super::bind_photos_library_proof(&mut marker, library)?;
+            super::bind_photos_import_naming_policy(&mut marker)?;
+            super::write_marker_atomic(&marker)?;
+        }
         Ok(marker)
     })();
     task.map_err(|error| ImgQualityError::AnalysisError(format!("original checkpoint: {error:#}")))
@@ -547,22 +559,38 @@ pub(super) fn try_import_candidates(
             .push(candidate.clone());
     }
     let mut imported = Vec::new();
+    let mut imported_natively = false;
+    let mut active_library = library.map(Path::to_owned);
     for ((source, album), candidates) in groups {
         let mut marker = candidate_marker(&source, &("media-output", album), library)?;
-        let Some(mut handle) =
-            try_import_originals(&mut marker, &candidates, &BTreeMap::new(), library)?
-        else {
-            if !imported.is_empty() {
-                return Err(ImgQualityError::AnalysisError("native backend became unavailable after verified imports; receipts retained, no backend switch".into()));
+        let selected = marker.photos_library_path.clone();
+        if active_library.is_some() && active_library != selected {
+            return Err(ImgQualityError::AnalysisError(
+                "Photos library changed between album groups; receipts retained".into(),
+            ));
+        }
+        active_library.clone_from(&selected);
+        let mut handle = match try_import_originals(&mut marker, &candidates, &BTreeMap::new(), selected.as_deref())? {
+            Some(handle) => {
+                imported_natively |= !handle.imported_assets.is_empty();
+                handle
             }
-            return Ok(None);
+            None if !imported_natively => {
+                super::import_or_reconcile_modern_lossy_static_candidates(&candidates, selected.as_deref(), Some(&mut marker), &BTreeMap::new())?
+            }
+            None => return Err(ImgQualityError::AnalysisError("native backend became unavailable after verified imports; receipts retained, no backend switch".into())),
         };
+        if handle.import_error_count != 0 {
+            return Err(ImgQualityError::AnalysisError(
+                "Photos original delivery incomplete; verified receipts retained".into(),
+            ));
+        }
         imported.append(&mut handle.imported_assets);
     }
     Ok(Some(LibraryHandle {
         imported_assets: imported,
         import_error_count: 0,
-        photos_library_path: library.map(Path::to_path_buf),
+        photos_library_path: active_library,
     }))
 }
 
@@ -932,15 +960,20 @@ where
         .iter()
         .map(|(album, path)| (path.clone(), album.clone()))
         .collect::<Vec<_>>();
+    let album_targets = super::album_binding::targets(&album_entries, &task.album_identifiers)?;
     let album_reply = run_photos_import_applescript_session_mode_in_library(
         "native album preparation",
-        &album_entries,
-        "prepare_albums",
+        &album_targets,
+        "prepare_albums_by_id",
         library,
     )?;
     let album_ids = album_reply.lines().map(str::trim).collect::<Vec<_>>();
     anyhow::ensure!(
-        album_ids.len() == albums.len() && album_ids.iter().all(|id| !id.is_empty()),
+        album_ids.len() == albums.len()
+            && album_ids
+                .iter()
+                .zip(&album_targets)
+                .all(|(id, (_, expected))| *id == expected.as_str()),
         "Photos album preparation incomplete"
     );
     let albums = albums
@@ -1728,6 +1761,7 @@ mod tests {
             &ImportTask {
                 identity: "cancelled-test".into(),
                 pending_journals: BTreeMap::new(),
+                album_identifiers: BTreeMap::new(),
                 expected: 1,
                 relocated_originals: false,
             },

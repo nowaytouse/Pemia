@@ -5086,6 +5086,13 @@ pub struct WorkingCopyMarker {
     /// Naming policy bound before Photos import, so resume cannot change destinations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub photos_import_naming_policy: Option<String>,
+    /// Photos collection identifiers for the logical destinations of this task.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_unique_marker_map"
+    )]
+    pub(crate) photos_album_identifiers: BTreeMap<String, String>,
     /// Positive local-delivery intent recorded at initial admission. Historical
     /// checkpoints without this field may predate either delivery route.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -5304,6 +5311,7 @@ impl WorkingCopyMarker {
             }),
             photos_library_path: None,
             photos_import_naming_policy: None,
+            photos_album_identifiers: BTreeMap::new(),
             local_delivery_requested: false,
             delete_source: None,
             in_source_directory: false,
@@ -6181,6 +6189,14 @@ fn resolve_working_copy_dir_inner(
     }
 }
 
+pub(crate) fn valid_photos_album_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 1024
+        && id.trim() == id
+        && !id.chars().any(char::is_control)
+        && !matches!(id, "missing value" | "MFB_NOT_FOUND")
+}
+
 pub(crate) fn validate_marker_structure(marker: &WorkingCopyMarker) -> std::io::Result<()> {
     if marker.schema != FAST_IMG_MARKER_SCHEMA_VERSION {
         return Err(std::io::Error::other(format!(
@@ -6206,6 +6222,21 @@ pub(crate) fn validate_marker_structure(marker: &WorkingCopyMarker) -> std::io::
     marker
         .validate_photos_submission_history()
         .map_err(std::io::Error::other)?;
+    if !marker.photos_album_identifiers.is_empty() {
+        let mut ids = BTreeSet::new();
+        if marker.photos_library_path.is_none()
+            || marker.photos_album_identifiers.iter().any(|(name, id)| {
+                name.is_empty()
+                    || name.contains(['\n', '\r', '\0'])
+                    || !valid_photos_album_id(id)
+                    || !ids.insert(id)
+            })
+        {
+            return Err(std::io::Error::other(
+                "invalid or unbound Photos album identifiers",
+            ));
+        }
+    }
     if let Some(contract) = &marker.processing_contract {
         contract
             .validate(&marker.strategy)
