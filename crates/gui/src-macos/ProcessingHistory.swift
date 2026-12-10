@@ -2209,7 +2209,7 @@ private struct HistoryEntry {
         }
         if hasVerificationFailure { return "result.unconfirmed" }
         if finished?.outcome == "completed", context?.checkpointedMedia == true,
-           fastDeliveries.contains(where: { !$0.isRetainedOnly && !$0.confirmedPureOriginalDelivery && $0.primaryVerificationComplete != true }) {
+           fastDeliveries.contains(where: { !$0.hasEmptyDiscovery && !$0.isRetainedOnly && !$0.confirmedPureOriginalDelivery && $0.primaryVerificationComplete != true }) {
             return "result.unconfirmed"
         }
         if finished?.outcome == "cancelled" { return "history.status.cancelled" }
@@ -2284,7 +2284,7 @@ private struct HistoryEntry {
         if cleanupRecovery != nil || cleanupRecoveryInvalid { return .systemOrange }
         if hasVerificationFailure { return .systemRed }
         if finished?.outcome == "completed", context?.checkpointedMedia == true,
-           fastDeliveries.contains(where: { !$0.isRetainedOnly && !$0.confirmedPureOriginalDelivery && $0.primaryVerificationComplete != true }) { return .systemOrange }
+           fastDeliveries.contains(where: { !$0.hasEmptyDiscovery && !$0.isRetainedOnly && !$0.confirmedPureOriginalDelivery && $0.primaryVerificationComplete != true }) { return .systemOrange }
         if originalVerificationWasDeferred || verificationWasDeferred || deliveryIsDeferred || confirmedPhotosQuarantine != nil || independentVerificationUnavailable != nil { return .systemOrange }
         if hasPartialSuccess || hasMixedDeliveryFacts || retainedOnlySourceCount != nil || localOriginalInspectionWithFileErrors { return .systemOrange }
         if finished?.outcome == "failed" || hasFailures { return .systemRed }
@@ -9010,7 +9010,8 @@ func runProcessingHistorySelfTests() throws {
         let noEligible = try parsed(discoveryEvents + [noCleanupEvent, noEligibleSummary, end]).entries[0]
         let missingCleanup = try parsed(discoveryEvents + [noEligibleSummary, end]).entries[0]
         try require(noEligible.statusKey == "result.no_eligible_sources" && !noEligible.needsAttention
-                    && noEligible.cleanupRecoverySelection == nil && missingCleanup.statusKey == "result.unconfirmed",
+                    && noEligible.statusColor == .labelColor && noEligible.cleanupRecoverySelection == nil
+                    && missingCleanup.statusKey == "result.unconfirmed" && missingCleanup.needsAttention,
                     "A no-op single-file scan lost its parent-scoped receipt or claimed unobserved cleanup")
         let ordinaryDeliveryFields: [String: Any] = [
             "schema_version": 1, "source_directory": source.path, "output_directory": output.path,

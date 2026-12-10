@@ -811,7 +811,7 @@ impl ChildConfigMarker {
             let fields = environment
                 .as_object()
                 .context("invalid environment receipt")?;
-            let names = [
+            let required = [
                 "ffmpeg_timeout_seconds",
                 "ffprobe_timeout_seconds",
                 "cjxl_timeout_seconds",
@@ -819,11 +819,14 @@ impl ChildConfigMarker {
                 "gui_log_level",
                 "file_log_level",
             ];
+            let video_search = fields
+                .contains_key("video_coarse_search")
+                .then_some("video_coarse_search");
             anyhow::ensure!(
-                fields.len() == names.len(),
+                fields.len() == required.len() + usize::from(video_search.is_some()),
                 "invalid environment receipt fields"
             );
-            for name in names {
+            for name in required.into_iter().chain(video_search) {
                 let item = fields
                     .get(name)
                     .and_then(serde_json::Value::as_object)
@@ -834,6 +837,7 @@ impl ChildConfigMarker {
                     .context("missing environment receipt value")?;
                 let valid = match name {
                     "low_memory_requested" => value.is_boolean(),
+                    "video_coarse_search" => matches!(value.as_str(), Some("auto" | "cpu")),
                     "gui_log_level" | "file_log_level" => value.as_str().is_some_and(|level| {
                         matches!(
                             level,
@@ -2571,6 +2575,16 @@ mod tests {
         let mut with_environment = valid.clone();
         with_environment["environment"] = foundation::runtime_config::environment_log_receipt();
         assert!(ChildConfigMarker::parse(&with_environment.to_string(), "img").is_ok());
+        let mut legacy = with_environment.clone();
+        legacy["environment"]
+            .as_object_mut()
+            .unwrap()
+            .remove("video_coarse_search");
+        assert!(ChildConfigMarker::parse(&legacy.to_string(), "img").is_ok());
+        let mut invalid_search = with_environment.clone();
+        invalid_search["environment"]["video_coarse_search"]["value"] =
+            serde_json::json!("unknown");
+        assert!(ChildConfigMarker::parse(&invalid_search.to_string(), "img").is_err());
         with_environment["environment"]["gui_log_level"]["value"] =
             serde_json::json!("/private/secret");
         assert!(ChildConfigMarker::parse(&with_environment.to_string(), "img").is_err());
