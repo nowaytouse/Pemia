@@ -388,9 +388,9 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cc"
-version = "1.12.0"
+version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95e45cf2980b2d467be49a9ed942c9179b701063a7ca3d037de7ee9bd67f8d66"
+checksum = "53b4e5299ae8fd0d9e848f3efafd5b4feed729b8c731df9d62375cb1efdc3f4e"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -520,13 +520,13 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
 name = "console"
-version = "0.16.6"
-source = "git+https://github.com/console-rs/console#9d86aa7c792bcc14da614a7ce4b18a16567bf653"
+version = "0.16.7"
+source = "git+https://github.com/console-rs/console#c8926bf0bfdcee131f13a33bda98ded61b3fe799"
 dependencies = [
  "encode_unicode",
  "libc",
  "unicode-width",
- "windows-sys 0.61.2",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -624,8 +624,8 @@ dependencies = [
 
 [[package]]
 name = "ctrlc"
-version = "3.5.3"
-source = "git+https://github.com/Detegr/rust-ctrlc#25cc451ef2f92335bc68af864e0c91ed9dd0d545"
+version = "3.5.4"
+source = "git+https://github.com/Detegr/rust-ctrlc#d9b499d1353ad5fd7fd8b8c181eaea1a1014cafb"
 dependencies = [
  "dispatch2",
  "nix",
@@ -869,9 +869,9 @@ dependencies = [
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.16"
+version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
+checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
 
 [[package]]
 name = "flate2"
@@ -1219,7 +1219,7 @@ dependencies = [
 [[package]]
 name = "indicatif"
 version = "0.18.6"
-source = "git+https://github.com/console-rs/indicatif#426b2f7031a1f354abf636ed7994db2bba3edcd8"
+source = "git+https://github.com/console-rs/indicatif#9b5fcce8fc5b6255d052244721215614fd669ba6"
 dependencies = [
  "console",
  "portable-atomic",
@@ -3324,8 +3324,8 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "which"
-version = "8.0.6"
-source = "git+https://github.com/harryfei/which-rs#3deb15d9a38d869cac040c9141e0ed7b6768f791"
+version = "8.0.7"
+source = "git+https://github.com/harryfei/which-rs#74cacac6e206e60d8c08e37eda8107d916a66364"
 dependencies = [
  "libc",
 ]
