@@ -971,6 +971,11 @@ fn main_inner() -> anyhow::Result<()> {
                     && error.is::<fast_img_result::PhotosQuarantineBlocked>()
                 {
                     println!("[WARN] {error:#}");
+                } else if error.chain().count() == 1
+                    && (error.is::<fast_img_result::VerificationDeferred>()
+                        || error.is::<fast_img_result::OriginalVerificationDeferred>())
+                {
+                    println!("[VERIFY  ] {error}");
                 } else {
                     eprintln!("Error: {error:#}");
                 }

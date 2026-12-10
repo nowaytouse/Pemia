@@ -1198,6 +1198,44 @@ impl std::fmt::Display for FastImgPartialDelivery {
 }
 impl std::error::Error for FastImgPartialDelivery {}
 
+/// Keep the persisted worker-exit text readable by existing history readers.
+#[derive(Debug)]
+struct RequestedVerificationDeferral;
+
+impl std::fmt::Display for RequestedVerificationDeferral {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("fast-img exited with code 2")
+    }
+}
+
+impl std::error::Error for RequestedVerificationDeferral {}
+
+impl RequestedVerificationDeferral {
+    fn from_receipt(
+        report: &serde_json::Value,
+        stats: &ProcessorStats,
+        source: &Path,
+        output: &Path,
+    ) -> Option<Self> {
+        let pending = u64::try_from(stats.unprocessed?).ok()?;
+        (stats.exit_code == 2
+            && stats.failed == 0
+            && stats.counts_complete()
+            && pending > 0
+            && (report["verification_deferred"] == true
+                || report["original_verification_deferred"] == true)
+            && report.get("failed_source_verification_error")?.is_null()
+            && report.get("photos_quarantine_blocked")?.is_null()
+            && report.get("retention_unknown_reason")?.is_null()
+            && report["source_retained"]
+                .as_u64()
+                .is_some_and(|count| count >= pending)
+            && report["source_directory"].as_str().map(Path::new) == Some(source)
+            && report["output_directory"].as_str().map(Path::new) == Some(output))
+        .then_some(Self)
+    }
+}
+
 fn print_batch_result(media: Option<ResultMedia>, stats: &ProcessorStats, dry_run: bool) {
     if !dry_run && let Some(media) = media {
         println!("{}", batch_result_line(media.key(), stats));
@@ -3553,6 +3591,7 @@ fn run_drag_drop_inner(
                     let mut failed_sources_verified = None;
                     let mut retained_only_verified = false;
                     let mut quarantine_blocked = None;
+                    let mut requested_deferral = None;
                     let mut evidence_available = false;
                     let mut no_delivery_required = false;
                     let mut presentation = None;
@@ -3584,6 +3623,14 @@ fn run_drag_drop_inner(
                                 }
                                 Ok(report) => {
                                     evidence_available = true;
+                                    requested_deferral = report.as_ref().and_then(|receipt| {
+                                        RequestedVerificationDeferral::from_receipt(
+                                            receipt,
+                                            &stats,
+                                            &source_root,
+                                            &output,
+                                        )
+                                    });
                                     no_delivery_required = fast_img_no_delivery_required(
                                         report.as_ref(),
                                         &stats,
@@ -3697,6 +3744,9 @@ fn run_drag_drop_inner(
                         }
                         Ok(()) if only_worker_exit && quarantine_blocked.is_some() => {
                             first_error = quarantine_blocked.map(Into::into);
+                        }
+                        Ok(()) if only_worker_exit && requested_deferral.is_some() => {
+                            first_error = requested_deferral.map(Into::into);
                         }
                         Ok(()) => {
                             if only_worker_exit && let Some(outcome) = presentation {
@@ -4776,7 +4826,11 @@ fn main() -> Result<std::process::ExitCode> {
         report_drag_drop_failure(&run_result);
     }
     match run_result {
-        Err(error) if error.chain().count() == 1 && error.is::<FastImgPartialDelivery>() => {
+        Err(error)
+            if error.chain().count() == 1
+                && (error.is::<FastImgPartialDelivery>()
+                    || error.is::<RequestedVerificationDeferral>()) =>
+        {
             Ok(std::process::ExitCode::FAILURE)
         }
         Err(error) if dev::infra::rich_panel::completed_file_failure_count(&error).is_some() => {
@@ -4792,6 +4846,12 @@ fn report_drag_drop_failure(result: &Result<()>) {
             return;
         }
         let completed_failures = dev::infra::rich_panel::completed_file_failure_count(err);
+        if err.chain().count() == 1 && err.is::<RequestedVerificationDeferral>() {
+            println!(
+                "[VERIFICATION DEFERRED] Final verification was deferred by request. Resume the task for strict verification and cleanup."
+            );
+            return;
+        }
         if err.chain().count() == 1
             && let Some(outcome) = err.downcast_ref::<FastImgPartialDelivery>()
         {
@@ -7209,6 +7269,38 @@ mod tests {
         assert_eq!(resolved.config.img.avif_speed, 10);
         assert_eq!(resolved.sources["img.avif_speed"], "CLI");
         Ok(())
+    }
+
+    #[test]
+    fn user_deferral_requires_retention_evidence_and_no_real_failures() {
+        let source = Path::new("/fixture/source");
+        let output = Path::new("/fixture/output");
+        let mut stats = ProcessorStats {
+            exit_code: 2,
+            reported: [true; 4],
+            unprocessed: Some(1),
+            ..ProcessorStats::default()
+        };
+        let mut receipt = serde_json::json!({
+            "source_directory":source, "output_directory":output, "verification_deferred":true,
+            "source_retained":1, "failed_source_verification_error":null,
+            "photos_quarantine_blocked":null, "retention_unknown_reason":null
+        });
+        assert!(
+            RequestedVerificationDeferral::from_receipt(&receipt, &stats, source, output).is_some()
+        );
+        assert!(
+            RequestedVerificationDeferral::from_receipt(&receipt, &stats, output, source).is_none()
+        );
+        stats.failed = 1;
+        assert!(
+            RequestedVerificationDeferral::from_receipt(&receipt, &stats, source, output).is_none()
+        );
+        stats.failed = 0;
+        receipt["source_retained"] = serde_json::Value::Null;
+        assert!(
+            RequestedVerificationDeferral::from_receipt(&receipt, &stats, source, output).is_none()
+        );
     }
 
     #[test]
