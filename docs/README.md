@@ -11,6 +11,9 @@
 | [docs/assets/](assets/) | Documentation and application branding assets |
 | [crates/](../crates/) | Rust workspace and native macOS app sources |
 | [static2jxl](../integrations/static2jxl/) | Standalone C converter, build files and precision tests. The Pemia app uses its own verified IMG workflow. |
+
+The static2jxl snapshot is placed alongside Pixly in the historical timeline at the project owner's direction. Its original creation date is unknown; the existing import commit `ba6708bd` records its 2026-12-04 import.
+
 | [vendor/](../vendor/) | Vendored components and their licenses |
 
 Local task notes, generated App bundles, test media and run evidence stay in
