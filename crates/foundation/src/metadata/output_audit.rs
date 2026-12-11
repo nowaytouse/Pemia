@@ -57,7 +57,8 @@ pub fn has_embedded_icc_profile(path: &Path) -> io::Result<bool> {
         None,
         None,
         false,
-    )?;
+    )?
+    .files;
     Ok(!tags.is_empty())
 }
 
@@ -183,17 +184,17 @@ fn verify_output_embedded_metadata_with_discovery(
                 source_format,
                 FormatKind::Jpeg | FormatKind::Jxl | FormatKind::Png
             ) && output_format == FormatKind::Jxl;
-            let ([mut src_tags, mut dst_tags, mut source_xmp, output_xmp], reused_xmp_layers) =
-                preservable_delivery_tag_maps(
-                    [
-                        src,
-                        dst,
-                        src_sidecar.as_deref().unwrap_or(src),
-                        dst_sidecar.as_deref().unwrap_or(dst),
-                    ],
-                    paired_jxl_custody.then_some(source_format),
-                    src_sidecar.as_deref(),
-                )?;
+            let (observed, reused_xmp_layers) = preservable_delivery_tag_maps(
+                [
+                    src,
+                    dst,
+                    src_sidecar.as_deref().unwrap_or(src),
+                    dst_sidecar.as_deref().unwrap_or(dst),
+                ],
+                paired_jxl_custody.then_some(source_format),
+                src_sidecar.as_deref(),
+            )?;
+            let [mut src_tags, mut dst_tags, mut source_xmp, output_xmp] = observed.files;
             if source_format == FormatKind::Tiff && output_format == FormatKind::Jxl {
                 exclude_proven_primary_tiff_strip(src, &mut src_tags)?;
             }
@@ -264,14 +265,15 @@ fn verify_output_embedded_metadata_with_discovery(
                     &mut dst_tags,
                     &mut reconstruction,
                 )?;
+                verify_reconstruction_only_metadata(
+                    src,
+                    dst,
+                    &mut src_tags,
+                    &dst_tags,
+                    &observed.jpeg_source_fields,
+                    &mut reconstruction,
+                )?;
             }
-            verify_reconstruction_only_metadata(
-                src,
-                dst,
-                &mut src_tags,
-                &dst_tags,
-                &mut reconstruction,
-            )?;
             let mut mismatches = if matches!(policy, MetadataOutputPolicy::Preserve) {
                 preserve_mismatches(&src_tags, &dst_tags)
             } else {
@@ -373,7 +375,8 @@ fn verify_jpeg_xmp_layers(
         Some([src, dst]),
         sidecar,
         true,
-    )?;
+    )?
+    .files;
     let sidecar = sidecar.map(|path| (path, overlay.get("XMP:XMP").map(String::as_str)));
     if let Some(reason) =
         original_xmp_packet_mismatch(&source, &output, sidecar, [src, dst], reconstruction)?
@@ -400,10 +403,12 @@ fn verify_reconstruction_only_metadata(
     dst: &Path,
     src_tags: &mut BTreeMap<String, String>,
     dst_tags: &BTreeMap<String, String>,
+    jpeg_source_fields: &BTreeMap<String, String>,
     reconstruction: &mut Option<(String, String)>,
 ) -> io::Result<()> {
-    use crate::image::format_detect::{FormatKind, detect_true_format};
-
+    if jpeg_source_fields.is_empty() {
+        return Ok(());
+    }
     let (missing, unexpected) = unmatched_metadata_instances(src_tags, dst_tags);
     if missing.is_empty() {
         return Ok(());
@@ -413,27 +418,12 @@ fn verify_reconstruction_only_metadata(
         .iter()
         .map(|(key, _)| metadata_comparison_key(key))
         .collect::<BTreeSet<_>>();
-    if detect_true_format(src).map_err(|e| io::Error::other(e.to_string()))? != FormatKind::Jpeg
-        || detect_true_format(dst).map_err(|e| io::Error::other(e.to_string()))? != FormatKind::Jxl
-    {
-        return Ok(());
-    }
-    // Request physical provenance only on the exceptional missing-tag path.
-    // The leading colon keeps all group families, including the empty primary
-    // instance, so no heuristic is needed to recover the field's identity.
-    let [located] = metadata_tag_maps_with_groups(
-        [src],
-        PRESERVABLE_TAG_ARGS,
-        "JPEG metadata provenance",
-        "-G:0:1:4:5",
-    )?;
-    let reconstruction_tags = located
+    let reconstruction_tags = jpeg_source_fields
         .iter()
-        .filter_map(|(location, value)| {
-            let key = jpeg_reconstruction_tag_key(location)?;
+        .filter_map(|(key, value)| {
             (missing_keys.contains(key.as_str())
-                && !contradictory.contains(&metadata_comparison_key(&key))
-                && src_tags.get(&key) == Some(value))
+                && !contradictory.contains(&metadata_comparison_key(key))
+                && src_tags.get(key) == Some(value))
             .then_some(key)
         })
         .collect::<Vec<_>>();
@@ -455,7 +445,7 @@ fn verify_reconstruction_only_metadata(
         "JPEG-only metadata preserved via verified byte-exact JPEG reconstruction"
     );
     for key in reconstruction_tags {
-        src_tags.remove(&key);
+        src_tags.remove(key);
     }
     Ok(())
 }
@@ -511,7 +501,7 @@ fn jpeg_reconstruction_tag_key(location: &str) -> Option<String> {
         || general.is_empty()
         || specific.is_empty()
         || tag.is_empty()
-        || matches!(general, "EXIF" | "XMP" | "ICC_Profile")
+        || matches!(general, "ExifTool" | "EXIF" | "XMP" | "ICC_Profile")
         || (!instance.is_empty()
             && !instance.strip_prefix("Copy").is_some_and(|number| {
                 !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
@@ -828,12 +818,19 @@ fn preservable_delivery_tag_maps(
     paths: [&Path; 4],
     paired_source_format: Option<FormatKind>,
     xmp_sidecar: Option<&Path>,
-) -> io::Result<([BTreeMap<String, String>; 4], bool)> {
+) -> io::Result<(ObservedMetadata<4>, bool)> {
     const START: &str = "ExifIFD:OtherImageStart";
     if paired_source_format.is_none() {
-        return preservable_tag_maps(paths).map(|maps| (maps, false));
+        let files = preservable_tag_maps(paths)?;
+        return Ok((
+            ObservedMetadata {
+                files,
+                jpeg_source_fields: BTreeMap::new(),
+            },
+            false,
+        ));
     }
-    let mut maps = metadata_tag_maps_with_exif_custody(
+    let mut observed = metadata_tag_maps_with_exif_custody(
         paths,
         PRESERVABLE_TAG_ARGS,
         "preservable",
@@ -842,6 +839,7 @@ fn preservable_delivery_tag_maps(
         xmp_sidecar,
         true,
     )?;
+    let maps = &mut observed.files;
     // ExifTool reports an address in the surrounding container. Verify the TIFF
     // reference and its contents before discarding that derived address.
     if let (Some(a), Some(b)) = (maps[0].get(START), maps[1].get(START))
@@ -900,7 +898,7 @@ fn preservable_delivery_tag_maps(
     {
         return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
     }
-    for map in &mut maps {
+    for map in maps {
         map.retain(|key, _| {
             !preserve_audit_excludes_tag(key)
                 && !matches!(
@@ -909,7 +907,7 @@ fn preservable_delivery_tag_maps(
                 )
         });
     }
-    Ok((maps, reused_xmp_layers))
+    Ok((observed, reused_xmp_layers))
 }
 
 fn embedded_other_image_extent(
@@ -1035,7 +1033,17 @@ fn metadata_tag_maps_with_groups<const N: usize>(
     label: &str,
     groups: &str,
 ) -> io::Result<[BTreeMap<String, String>; N]> {
-    metadata_tag_maps_with_exif_custody(paths, tag_args, label, groups, None, None, true)
+    Ok(
+        metadata_tag_maps_with_exif_custody(paths, tag_args, label, groups, None, None, true)?
+            .files,
+    )
+}
+
+struct ObservedMetadata<const N: usize> {
+    files: [BTreeMap<String, String>; N],
+    // Values eligible for byte-exact JPEG reconstruction, taken from the current
+    // paired source record before physical provenance is normalized away.
+    jpeg_source_fields: BTreeMap<String, String>,
 }
 
 fn metadata_tag_maps_with_exif_custody<const N: usize>(
@@ -1046,9 +1054,12 @@ fn metadata_tag_maps_with_exif_custody<const N: usize>(
     pair: Option<[&Path; 2]>,
     xmp_sidecar: Option<&Path>,
     include_binary_payloads: bool,
-) -> io::Result<[BTreeMap<String, String>; N]> {
+) -> io::Result<ObservedMetadata<N>> {
     let mut requested = BTreeMap::<std::path::PathBuf, Vec<usize>>::new();
-    let mut maps = std::array::from_fn(|_| BTreeMap::new());
+    let mut observed = ObservedMetadata {
+        files: std::array::from_fn(|_| BTreeMap::new()),
+        jpeg_source_fields: BTreeMap::new(),
+    };
     let mut has_png = false;
     for (index, path) in paths.iter().enumerate() {
         let format = detect_true_format(path).map_err(io::Error::other)?;
@@ -1061,7 +1072,7 @@ fn metadata_tag_maps_with_exif_custody<const N: usize>(
         }
     }
     if requested.is_empty() {
-        return Ok(maps);
+        return Ok(observed);
     }
     let mut builder = crate::ExiftoolBuilder::new();
     builder.schema = Some(super::exif::png_text_schema()?);
@@ -1071,7 +1082,7 @@ fn metadata_tag_maps_with_exif_custody<const N: usize>(
         // One -q removes the per-file summary, preserving warning/error tags.
         .arg("-q")
         .arg(if pair.is_some() && groups == "-G1:4" {
-            "-G:1:4:5"
+            "-G:0:1:4:5"
         } else {
             groups
         })
@@ -1151,9 +1162,21 @@ fn metadata_tag_maps_with_exif_custody<const N: usize>(
         return Err(io::Error::other(diagnostic));
     }
     let mut records: Vec<UniqueRecord> = records?;
-    if pair.is_some() && groups == "-G1:4" {
+    if let Some([src, _]) = pair
+        && groups == "-G1:4"
+    {
+        let source_arg = exiftool_path_arg(src);
         for UniqueRecord(object) in &mut records {
-            normalize_located_metadata(object)?;
+            let collect = tag_args == PRESERVABLE_TAG_ARGS
+                && object
+                    .get("SourceFile")
+                    .and_then(Value::as_str)
+                    .map(Path::new)
+                    == Some(Path::new(source_arg.as_ref()));
+            normalize_located_metadata(
+                object,
+                collect.then_some(&mut observed.jpeg_source_fields),
+            )?;
         }
     }
     let requested_paths = requested.keys().cloned().collect();
@@ -1176,10 +1199,10 @@ fn metadata_tag_maps_with_exif_custody<const N: usize>(
             .get(&path)
             .ok_or_else(|| io::Error::other("unexpected metadata response path"))?;
         for &index in indices {
-            maps[index] = map.clone();
+            observed.files[index] = map.clone();
         }
     }
-    Ok(maps)
+    Ok(observed)
 }
 
 fn preserve_audit_excludes_tag(key: &str) -> bool {
@@ -1353,7 +1376,10 @@ impl<'de> serde::Deserialize<'de> for UniqueRecord {
 // APP1 XMP before EXIF-embedded XMP, while libjxl writes the EXIF box first.
 // Preserve packet order within each carrier and bind the complete payload to
 // its carrier so a real substitution cannot pass as an ordering difference.
-fn normalize_located_metadata(object: &mut serde_json::Map<String, Value>) -> io::Result<()> {
+fn normalize_located_metadata(
+    object: &mut serde_json::Map<String, Value>,
+    mut jpeg_source_fields: Option<&mut BTreeMap<String, String>>,
+) -> io::Result<()> {
     let mut packets = BTreeMap::new();
     let mut normalized = serde_json::Map::new();
     for (key, value) in std::mem::take(object) {
@@ -1362,12 +1388,13 @@ fn normalize_located_metadata(object: &mut serde_json::Map<String, Value>) -> io
             continue;
         }
         let parts = key.split(':').collect::<Vec<_>>();
-        let [group, copy, path, tag] = parts.as_slice() else {
+        let [family, group, copy, path, tag] = parts.as_slice() else {
             return Err(io::Error::other(
                 "metadata member missing physical grouping",
             ));
         };
-        if group.is_empty()
+        if family.is_empty()
+            || group.is_empty()
             || tag.is_empty()
             || (*group == "XMP" && *tag == "XMP" && path.is_empty())
         {
@@ -1386,6 +1413,12 @@ fn normalize_located_metadata(object: &mut serde_json::Map<String, Value>) -> io
         } else {
             return Err(io::Error::other("invalid metadata instance number"));
         };
+        if let Some(fields) = jpeg_source_fields.as_deref_mut()
+            && let Some(key) = jpeg_reconstruction_tag_key(&key)
+            && let Some(value) = rendered_metadata_value(&key, &value)
+        {
+            fields.insert(key, value);
+        }
         if *group == "XMP" && *tag == "XMP" {
             let carrier = match *path {
                 "JPEG-APP1-XMP"
@@ -1776,15 +1809,20 @@ fn metadata_object_map(obj: &serde_json::Map<String, Value>) -> BTreeMap<String,
         {
             continue;
         }
-        let rendered = match value {
-            Value::Null => continue,
-            Value::String(s) if s.trim().is_empty() && !key.starts_with("PNG:") => continue,
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        };
-        map.insert(key.clone(), rendered);
+        if let Some(rendered) = rendered_metadata_value(key, value) {
+            map.insert(key.clone(), rendered);
+        }
     }
     map
+}
+
+fn rendered_metadata_value(key: &str, value: &Value) -> Option<String> {
+    match value {
+        Value::Null => None,
+        Value::String(s) if s.trim().is_empty() && !key.starts_with("PNG:") => None,
+        Value::String(s) => Some(s.clone()),
+        other => Some(other.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -2382,20 +2420,20 @@ mod tests {
     fn xmp_packets_at_different_locations_cannot_substitute_for_each_other() {
         let read = |record: Value| {
             let mut fields = record.as_object().unwrap().clone();
-            normalize_located_metadata(&mut fields).unwrap();
+            normalize_located_metadata(&mut fields, None).unwrap();
             fields
         };
         let source = read(serde_json::json!({
-            "XMP::JPEG-APP1-XMP:XMP": "native",
-            "XMP:Copy1:JPEG-APP1-IFD0-XMP:XMP": "nested"
+            "XMP:XMP::JPEG-APP1-XMP:XMP": "native",
+            "XMP:XMP:Copy1:JPEG-APP1-IFD0-XMP:XMP": "nested"
         }));
         let right = read(serde_json::json!({
-            "XMP::JXL-JP2-BrotliEXIF-IFD0-XMP:XMP": "nested",
-            "XMP:Copy1:JXL-JP2-BrotliXMP:XMP": "native"
+            "XMP:XMP::JXL-JP2-BrotliEXIF-IFD0-XMP:XMP": "nested",
+            "XMP:XMP:Copy1:JXL-JP2-BrotliXMP:XMP": "native"
         }));
         let swapped = read(serde_json::json!({
-            "XMP::JXL-JP2-BrotliEXIF-IFD0-XMP:XMP": "native",
-            "XMP:Copy1:JXL-JP2-BrotliXMP:XMP": "nested"
+            "XMP:XMP::JXL-JP2-BrotliEXIF-IFD0-XMP:XMP": "native",
+            "XMP:XMP:Copy1:JXL-JP2-BrotliXMP:XMP": "nested"
         }));
         assert_eq!(source, right);
         assert_ne!(source, swapped);
@@ -2440,6 +2478,9 @@ mod tests {
         let src = temp.path().join("two-carriers.jpg");
         let dst = temp.path().join("two-carriers.jxl");
         write_minimal_jpeg(&src);
+        // JPEG-only APP13 and XMP which exceeds ExifTool's list limit must
+        // pass together, including when a sidecar is appended for delivery.
+        write_metadata_tag(&src, "-IPTC:Caption-Abstract=synthetic archival caption");
         let base = std::fs::read(&src).unwrap();
         let rdf = |props: &str| {
             format!(
@@ -3167,8 +3208,10 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         crate::fast_img::verify_jxl_roundtrip_integrity(&src, &dst).unwrap();
-        let src_tags = preservable_tag_map(&src).unwrap();
-        let dst_tags = preservable_tag_map(&dst).unwrap();
+        let (observed, _) =
+            preservable_delivery_tag_maps([&src, &dst, &src, &dst], Some(FormatKind::Jpeg), None)
+                .unwrap();
+        let [src_tags, dst_tags, _, _] = observed.files;
         assert!(src_tags.contains_key("Photoshop:IPTCDigest"));
         assert!(
             src_tags.keys().any(|tag| tag.starts_with("IPTC2:")),
@@ -3180,8 +3223,15 @@ mod tests {
             .filter(|(key, _)| key.starts_with("IPTC2:"))
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
-        verify_reconstruction_only_metadata(&src, &dst, &mut repeated_iptc, &dst_tags, &mut None)
-            .unwrap();
+        verify_reconstruction_only_metadata(
+            &src,
+            &dst,
+            &mut repeated_iptc,
+            &dst_tags,
+            &observed.jpeg_source_fields,
+            &mut None,
+        )
+        .unwrap();
         assert!(
             preserve_source_mismatches(&repeated_iptc, &dst_tags).is_empty(),
             "reconstruction-owned second IPTC instance must pass"
@@ -3195,6 +3245,7 @@ mod tests {
             &dst,
             &mut expected_iptc,
             &contradictory_iptc,
+            &observed.jpeg_source_fields,
             &mut None,
         )
         .unwrap();
@@ -3204,8 +3255,15 @@ mod tests {
                 .any(|mismatch| mismatch.contains("wrong-source"))
         );
         let mut invented = BTreeMap::from([("IPTC999:Imaginary".into(), "not in source".into())]);
-        verify_reconstruction_only_metadata(&src, &dst, &mut invented, &dst_tags, &mut None)
-            .unwrap();
+        verify_reconstruction_only_metadata(
+            &src,
+            &dst,
+            &mut invented,
+            &dst_tags,
+            &observed.jpeg_source_fields,
+            &mut None,
+        )
+        .unwrap();
         assert!(invented.contains_key("IPTC999:Imaginary"));
         verify_output_embedded_metadata(&src, &dst, MetadataOutputPolicy::Preserve)
             .expect("APP13 retained by exact JPEG reconstruction must pass metadata gate");
@@ -3240,6 +3298,7 @@ mod tests {
             &dst,
             &mut missing_native,
             &native_output,
+            &observed.jpeg_source_fields,
             &mut None,
         )
         .unwrap();
@@ -3251,8 +3310,15 @@ mod tests {
         let mut contradictory = dst_tags;
         contradictory.insert("Photoshop:IPTCDigest".into(), "different".into());
         let mut expected = src_tags;
-        verify_reconstruction_only_metadata(&src, &dst, &mut expected, &contradictory, &mut None)
-            .unwrap();
+        verify_reconstruction_only_metadata(
+            &src,
+            &dst,
+            &mut expected,
+            &contradictory,
+            &observed.jpeg_source_fields,
+            &mut None,
+        )
+        .unwrap();
         assert!(
             preserve_mismatches(&expected, &contradictory)
                 .iter()
@@ -3410,8 +3476,10 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let src_tags = preservable_tag_map(&src).unwrap();
-        let dst_tags = preservable_tag_map(&dst).unwrap();
+        let (observed, _) =
+            preservable_delivery_tag_maps([&src, &dst, &src, &dst], Some(FormatKind::Jpeg), None)
+                .unwrap();
+        let [src_tags, dst_tags, _, _] = observed.files;
         assert_eq!(
             src_tags
                 .get("Samsung:SamsungCaptureInfo")
@@ -3451,8 +3519,15 @@ mod tests {
         let mut contradictory = dst_tags.clone();
         contradictory.insert("Samsung:SamsungCaptureInfo".into(), "Other".into());
         let mut expected = src_tags.clone();
-        verify_reconstruction_only_metadata(&src, &dst, &mut expected, &contradictory, &mut None)
-            .unwrap();
+        verify_reconstruction_only_metadata(
+            &src,
+            &dst,
+            &mut expected,
+            &contradictory,
+            &observed.jpeg_source_fields,
+            &mut None,
+        )
+        .unwrap();
         assert!(
             preserve_mismatches(&expected, &contradictory)
                 .iter()
@@ -3466,8 +3541,15 @@ mod tests {
             "Samsung:OtherVendorTag".into(),
             "must remain checked".into(),
         );
-        verify_reconstruction_only_metadata(&src, &dst, &mut expected, &missing_native, &mut None)
-            .unwrap();
+        verify_reconstruction_only_metadata(
+            &src,
+            &dst,
+            &mut expected,
+            &missing_native,
+            &observed.jpeg_source_fields,
+            &mut None,
+        )
+        .unwrap();
         let mismatches = preserve_mismatches(&expected, &missing_native);
         assert!(mismatches.iter().any(|m| m.contains("Artist")));
         assert!(mismatches.iter().any(|m| m.contains("OtherVendorTag")));

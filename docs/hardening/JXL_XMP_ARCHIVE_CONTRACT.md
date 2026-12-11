@@ -40,6 +40,9 @@ their existing rules.
 ExifTool Family 4 `CopyN` values distinguish occurrences within one dump, not
 identities across containers. Compare Family 1 plus tag with value multiplicity
 preserved. Do not remove IFD1 resolution metadata to accommodate ordinal changes.
+For JPEG-only fields, retain the physical location and occurrence from the same
+read that compares the source, JXL and any sidecar. A source-only metadata dump
+cannot establish that a warning-producing field survived delivery.
 An appended sidecar does not replace reconstruction-owned XMP: the primary native
 packet must match, every exposed packet must belong to the paired source or
 sidecar, the final overlay must retain the complete current sidecar, and a fresh
