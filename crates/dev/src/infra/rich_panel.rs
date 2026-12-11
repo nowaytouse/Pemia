@@ -386,6 +386,16 @@ impl PipelineSummary {
         self.video_seen() || self.vid.total() > 0 || self.vid.exit_code != 0
     }
 
+    #[must_use]
+    pub fn missing_count_message(&self) -> &'static str {
+        if self.img.no_counts_stop_reason().is_some() || self.vid.no_counts_stop_reason().is_some()
+        {
+            "Source cleanup paused for a pending Photos repair. No final file counts were reported."
+        } else {
+            "No file count receipt was recorded."
+        }
+    }
+
     fn image_seen(&self) -> bool {
         self.img_events > 0
             || self.img.reported.iter().any(|reported| *reported)
@@ -433,6 +443,8 @@ fn add_processor_stats(total: &mut ProcessorStats, next: &ProcessorStats, first:
     if !next.only_prelaunch_rejections && (total.only_prelaunch_rejections || next.exit_code != 0) {
         total.exit_code = next.exit_code;
     }
+    // A group of workers cannot attest to one worker's reason for stopping.
+    total.stop = super::process_stream::WorkerStop::NotReported;
     total.only_prelaunch_rejections &= next.only_prelaunch_rejections;
 }
 
@@ -466,7 +478,7 @@ pub fn print_summary_report(summary: &PipelineSummary) {
     draw_separator("Task Summary");
 
     if !summary.has_file_count_receipt() {
-        println!("No file count receipt was recorded.");
+        println!("{}", summary.missing_count_message());
         if let Some(state) = summary.integrity_state {
             println!("Integrity: {state}");
         }

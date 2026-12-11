@@ -388,10 +388,14 @@ fn inspect_absence(root: &Path, source: &str, entries: &SourceEntries) -> Result
 
 /// Return absent, journal-verified original-format sources for retry admission.
 pub fn validate_tier2_cleanup_resume(marker: &WorkingCopyMarker) -> Result<BTreeSet<String>> {
-    ensure!(
-        !super::photos_repair_active(marker),
-        "Source cleanup cannot resume during an unresolved Photos repair"
-    );
+    super::require_resolved_photos_repair(marker)?;
+    inspect_tier2_cleanup_absence(marker)
+}
+
+/// Read original-format unlink evidence even when Photos recovery is pending.
+pub(super) fn inspect_tier2_cleanup_absence(
+    marker: &WorkingCopyMarker,
+) -> Result<BTreeSet<String>> {
     let mut absent = BTreeSet::new();
     if !marker.tier2_cleanup_journal || marker.tier2_imported_assets.is_empty() {
         return Ok(absent);
@@ -530,10 +534,7 @@ pub struct Tier2CleanupJournal<'a> {
 
 impl<'a> Tier2CleanupJournal<'a> {
     pub fn open(marker: &'a WorkingCopyMarker) -> Result<Self> {
-        ensure!(
-            !super::photos_repair_active(marker),
-            "Source cleanup is blocked while Photos repair remains unresolved"
-        );
+        super::require_resolved_photos_repair(marker)?;
         ensure!(
             marker.tier2_cleanup_journal
                 && marker.tier2_in_progress

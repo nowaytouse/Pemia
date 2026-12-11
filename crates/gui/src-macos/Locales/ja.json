@@ -1,4 +1,9 @@
 {
+  "result.repair_before_cleanup.title": "写真の再読み込みを確認するため削除を保留",
+  "result.repair_before_cleanup.detail": "承認済みの再読み込み記録があります。同じタスクを再開すると、前回の送信結果と元ファイルの削除条件を確認します。今回は最終確認の記録がありません。",
+  "result.no_file_counts.verification": "今回は最終確認の記録がありません。",
+  "result.no_file_counts.title": "件数の報告前に処理が停止",
+  "result.no_file_counts.detail": "%1$@ は終了コード %2$@ で停止し、今回はファイルの処理件数を記録できませんでした。",
   "result.photos_repair_failure.title": "写真の再読み込みが未完了です",
   "result.photos_finalization.title": "写真の最終確認が未完了です",
   "result.photos_finalization.detail": "最終確認が途中で停止したため、クリーンアップを保留しました。",

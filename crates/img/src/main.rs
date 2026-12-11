@@ -41,7 +41,7 @@ use foundation::fast_img_store::{
     AvifEncoderInvocation, FailedRetryAdmission, FailedRetryContext, FailedRetryDeliveryIntent,
     FailedRetrySourceRoute, FastImgAdmissionPlan, FastImgAdmissionRoute, FastImgAdmissionSidecar,
     FastImgSourceAdmission, JpegEncoderInvocation, JpegExecutionAttempt,
-    ReconstructedJpegExecution,
+    ReconstructedJpegExecution, check_admission_resume as fast_img_check_admission_resume,
 };
 use foundation::image::format_detect::FormatKind;
 use foundation::infra::static_logs::{
@@ -990,6 +990,12 @@ fn main_inner() -> anyhow::Result<()> {
                 .context("fast-img command omitted its run options")?;
             options.planned_scope = cli.planned_fast_img_scope.as_deref();
             if let Err(error) = run_fast_img(options) {
+                if error.is::<foundation::unified_error::PendingPhotosRepairCleanup>() {
+                    println!(
+                        "{}",
+                        foundation::unified_error::PendingPhotosRepairCleanup::RECEIPT
+                    );
+                }
                 if error.chain().count() == 1 && error.is::<fast_img_result::FileFailures>() {
                     println!("[WARN] {error:#}");
                     std::process::exit(1);
@@ -5954,94 +5960,6 @@ fn fast_img_check_primary_delivery_admission(
     Ok(())
 }
 
-fn fast_img_check_admission_resume(
-    marker: &WorkingCopyMarker,
-    current: &FastImgAdmissionPlan,
-) -> anyhow::Result<()> {
-    let Some(saved) = foundation::fast_img_store::read_admission_plan(marker)? else {
-        return Ok(());
-    };
-    if marker.strategy == "apple-vid" {
-        for (rel, entry) in &saved {
-            anyhow::ensure!(
-                entry.route == FastImgAdmissionRoute::Original && current.contains_key(rel),
-                "MFB_RESUME_INPUT_CHANGED: saved VID admission cannot be verified against the current GIF / HEVC MOV policy for {rel}; retain the saved task and review its recovery evidence"
-            );
-        }
-    }
-    for (rel, entry) in current {
-        anyhow::ensure!(
-            saved.get(rel).is_some_and(|saved| {
-                saved.source_blake3 == entry.source_blake3 && saved.route == entry.route
-            }),
-            "MFB_RESUME_INPUT_CHANGED: Fast IMG admission route or bytes changed for {rel}; use --no-resume for an isolated new task"
-        );
-        anyhow::ensure!(
-            saved
-                .get(rel)
-                .and_then(|saved| saved.xmp.as_ref())
-                .is_none_or(|saved_xmp| Some(saved_xmp) == entry.xmp.as_ref()),
-            "MFB_RESUME_INPUT_CHANGED: Fast IMG admitted XMP changed for {rel}; use --no-resume for an isolated new task"
-        );
-        anyhow::ensure!(
-            saved
-                .get(rel)
-                .and_then(|saved| saved.aae.as_ref())
-                .is_none_or(|expected| Some(expected) == entry.aae.as_ref()),
-            "MFB_RESUME_INPUT_CHANGED: Fast IMG admitted AAE changed for {rel}; use --no-resume for an isolated new task"
-        );
-    }
-
-    let missing_primary = saved.iter().any(|(rel, entry)| {
-        entry.route != FastImgAdmissionRoute::Original && !current.contains_key(rel)
-    });
-    if missing_primary {
-        let current_primary = current
-            .iter()
-            .filter(|(_, entry)| entry.route != FastImgAdmissionRoute::Original)
-            .map(|(rel, entry)| (rel.clone(), entry.source_blake3.clone()))
-            .collect();
-        let cleanup_started =
-            foundation::fast_img_store::validate_primary_cleanup_resume(marker, &current_primary)?;
-        for (rel, entry) in &saved {
-            if entry.route == FastImgAdmissionRoute::Original || current.contains_key(rel) {
-                continue;
-            }
-            anyhow::ensure!(
-                entry.route == FastImgAdmissionRoute::Primary
-                    && cleanup_started
-                    && marker
-                        .blake3_log
-                        .get(rel)
-                        .is_some_and(|output| output.src == entry.source_blake3),
-                "MFB_RESUME_INPUT_CHANGED: Fast IMG admitted primary is missing without matching cleanup evidence: {rel}"
-            );
-        }
-    }
-    let missing_original = saved.iter().any(|(rel, entry)| {
-        entry.route == FastImgAdmissionRoute::Original && !current.contains_key(rel)
-    });
-    if missing_original {
-        let absent = foundation::fast_img_store::validate_tier2_cleanup_resume(marker)?;
-        let original_hashes = marker
-            .tier2_imported_assets
-            .iter()
-            .map(|asset| (asset.rel_path.as_str(), asset.blake3.as_str()))
-            .collect::<BTreeMap<_, _>>();
-        for (rel, entry) in &saved {
-            if entry.route != FastImgAdmissionRoute::Original || current.contains_key(rel) {
-                continue;
-            }
-            anyhow::ensure!(
-                absent.contains(rel)
-                    && original_hashes.get(rel.as_str()) == Some(&entry.source_blake3.as_str()),
-                "MFB_RESUME_INPUT_CHANGED: Fast IMG admitted original is missing without matching cleanup evidence: {rel}"
-            );
-        }
-    }
-    Ok(())
-}
-
 const fn fast_img_tier2_source_format(strategy: &str, format: FormatKind) -> bool {
     match strategy.as_bytes() {
         b"jxl" => foundation::image::modern_lossy_static::is_modern_static_image_format(format),
@@ -7346,7 +7264,7 @@ fn run_fast_img_with_format_resolver(
                 marker.stage,
                 FastImgStageName::Gate1Passed | FastImgStageName::Gate3Passed
             ) {
-            foundation::fast_img_store::validate_primary_cleanup_resume(
+            foundation::fast_img_store::inspect_primary_cleanup_evidence(
                 marker,
                 &current_source_hashes,
             )?
@@ -14982,6 +14900,7 @@ fn fast_img_deliver_modern_lossy_static_tier(
     if candidates.is_empty() && !marker.tier2_in_progress {
         return Ok((0, 0, 0));
     }
+    foundation::fast_img_store::require_resolved_photos_repair(marker)?;
     foundation::fast_img::bind_marker_to_selected_photos_library(marker)?;
     marker.tier2_in_progress = true;
     write_marker_atomic(marker)?;
@@ -15452,6 +15371,7 @@ fn fast_img_finalize_sources(
     prepared_sources: FastImgPreparedSourceDeletion,
 ) -> anyhow::Result<((usize, usize, usize), (usize, usize, usize))> {
     runtime_cli::check_tool_runtime_snapshot()?;
+    foundation::fast_img_store::require_resolved_photos_repair(marker)?;
     if marker.delete_source != Some(true) {
         prepared_sources
             .final_inputs
@@ -22585,6 +22505,35 @@ mod fast_img_hardening_tests {
         marker.apply_final_gate2(&prior);
         std::fs::remove_file(sources.join("0.jpg"))?;
         let initial = BTreeMap::from([("1.jpg".into(), marker.blake3_log["1.jpg"].src.clone())]);
+        let current = [sources.join("1.jpg")];
+        let context = super::FastImgMarkerContext {
+            src_dir: &sources,
+            working_copy: &outputs,
+            source_jpegs: &current,
+            source_hashes: &initial,
+            modern_lossy_candidates: &[],
+            remove_selected_root: false,
+            strategy: "jxl",
+        };
+        let mut saved = Some(marker);
+        super::fast_img_reconcile_saved_marker(
+            &mut saved,
+            &context,
+            super::DryRunFlag(false),
+            true,
+        )?;
+        let retry = super::fast_img_prepare_retry_plan(
+            &mut saved,
+            &context,
+            super::ShortestPathFlag(true),
+            true,
+            true,
+            super::DryRunFlag(false),
+        )?
+        .context("pending source recovery must reach the final gate")?;
+        let mut marker = saved.unwrap();
+        let (stage, _, _) = retry.check_local_resume(&mut marker, &context, true, true)?;
+        assert_eq!(stage, FastImgStageName::Gate3Passed);
         assert!(super::fast_img_completed_cleanup_receipt(&marker, &initial, false).is_some());
         let (fresh, inputs) = super::fast_img_fresh_final_local_checks(
             &marker,

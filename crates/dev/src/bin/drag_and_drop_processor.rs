@@ -7907,6 +7907,54 @@ mod tests {
     }
 
     #[test]
+    fn photos_repair_stop_reaches_batch_and_history_without_inventing_counts() -> Result<()> {
+        use dev::infra::process_stream::{ingest_stats_line, parse_stats_from_output};
+        use foundation::unified_error::PendingPhotosRepairCleanup;
+
+        let marker = PendingPhotosRepairCleanup::RECEIPT;
+        let mut stats = parse_stats_from_output(&format!("[SCAN] 32 candidates\n{marker}"));
+        stats.exit_code = 2;
+        let live: serde_json::Value = serde_json::from_str(
+            batch_result_line("img", &stats)
+                .strip_prefix("MFB_BATCH_RESULT=")
+                .unwrap(),
+        )?;
+        let saved = processor_history_counts(&stats, true);
+        assert_eq!(live["stop_reason"], PendingPhotosRepairCleanup::REASON);
+        assert_eq!(live["stop_reason"], saved["stop_reason"]);
+        for field in ["succeeded", "skipped", "failed", "ignored", "unprocessed"] {
+            assert!(live[field].is_null() && saved[field].is_null());
+        }
+        assert!(
+            processor_history_counts(&stats, false)
+                .get("stop_reason")
+                .is_none()
+        );
+        let ignored = |stats: &ProcessorStats| {
+            processor_history_counts(stats, true)
+                .get("stop_reason")
+                .is_none()
+        };
+        for code in [0, 1, -1] {
+            assert!(ignored(&ProcessorStats {
+                exit_code: code,
+                ..stats.clone()
+            }));
+        }
+        let mut contradictory = stats.clone();
+        ingest_stats_line(&mut contradictory, "Failed: 4");
+        assert!(ignored(&contradictory));
+        ingest_stats_line(&mut stats, marker);
+        assert!(ignored(&stats));
+        let lookalike = parse_stats_from_output(&format!("file: {marker}"));
+        assert!(ignored(&ProcessorStats {
+            exit_code: 2,
+            ..lookalike
+        }));
+        Ok(())
+    }
+
+    #[test]
     fn photos_repair_blocker_requires_consistent_delivery_evidence() {
         let temp = tempfile::tempdir().unwrap();
         let session = AppSession::start_in(temp.path())
@@ -8822,6 +8870,24 @@ mod tests {
         );
     }
 
+    fn assert_standard_worker_environment(command: &LaunchCommand) {
+        let mut overrides = command
+            .env_overrides
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_deref()))
+            .collect::<Vec<_>>();
+        overrides.sort_unstable();
+        assert_eq!(
+            overrides,
+            [
+                ("PEMIA_ADVANCED_DELETE_SOURCE", None),
+                ("PEMIA_ADVANCED_PHOTOS_OUTPUT", None),
+                ("PEMIA_ADVANCED_SOURCE_ROOT", None),
+                ("PEMIA_VERIFY_IN_PLACE_REMOVAL", None),
+            ]
+        );
+    }
+
     #[test]
     fn media_settings_are_typed_scoped_and_forwarded() {
         let args = apply_mode_overrides(
@@ -8893,11 +8959,11 @@ mod tests {
                 .windows(2)
                 .any(|pair| pair == ["--error-mode", "log-and-continue"])
         );
-        assert!(command.env_overrides.is_empty());
+        assert_standard_worker_environment(&command);
         let video =
             rust_run_command(Path::new("/repo"), "vid", &args, Path::new("/tmp/video")).unwrap();
         assert!(!video.args.contains(&"--config".to_owned()));
-        assert!(video.env_overrides.is_empty());
+        assert_standard_worker_environment(&video);
         assert!(Args::try_parse_from(["mfb", "--img-jpeg-effort", "12", "/tmp/media"]).is_err());
         assert!(
             Args::try_parse_from(["mfb", "--img-fallback-policy", "silent", "/tmp/media"]).is_err()
@@ -9222,11 +9288,9 @@ mod tests {
                 .any(|pair| pair == ["--tool", &video_value])
         );
         assert!(!commands[1].args.contains(&image_value));
-        assert!(
-            commands
-                .iter()
-                .all(|command| command.env_overrides.is_empty())
-        );
+        for command in &commands {
+            assert_standard_worker_environment(command);
+        }
         assert!(!image_tool.exists() && !video_tool.exists());
         let mut fast = args.clone();
         fast.mode = LaunchMode::FastImg;
@@ -9442,7 +9506,7 @@ mod tests {
                 .windows(2)
                 .any(|pair| pair == ["--error-mode", "fail-fast"])
         );
-        assert!(command.env_overrides.is_empty());
+        assert_standard_worker_environment(&command);
         args.mode = LaunchMode::Images;
         args.vid_config = Some(temp.path().join("absent-unused-video.json"));
         assert!(standard_error_modes(&args).is_ok());
@@ -9865,9 +9929,27 @@ mod tests {
                 "--shortest-path",
                 source.to_str().context("UTF-8 fixture source")?,
             ])?;
+            let receipt = serde_json::json!({
+                "schema_version": 1, "succeeded": 1, "skipped": 0, "ignored": 0, "failed": 0,
+                "unprocessed": 0, "encoded": 1, "photos_verified": 1, "source_retained": 1,
+                "photos_import_activity": {"submitted": 1, "acknowledged": 1},
+                "source_directory": source, "output_directory": resolve_fast_img_output_for_run(&args, &source)?,
+                "primary_verification_complete": true, "primary_cleanup_complete": false
+            });
+            let worker_receipt = std::env::current_exe()?.with_file_name("img.receipt");
+            fs::write(worker_receipt, format!("MFB_FAST_IMG_RESULT={receipt}\n"))?;
             let session = AppSession::start_in(&root.join("logs"))?;
             let error = run_drag_drop(&args, Some(&session), None).unwrap_err();
-            assert!(format!("{error:#}").contains("current Photos original-resource custody"));
+            assert!(
+                format!("{error:#}").contains("current Photos original-resource custody"),
+                "{error:#}"
+            );
+            let deliveries = history_payloads(&session, "MFB_HISTORY_FAST_IMG_RESULT");
+            assert_eq!(deliveries.len(), 1);
+            assert_eq!(
+                deliveries[0]["photos_import_activity"],
+                receipt["photos_import_activity"]
+            );
 
             let summaries = history_payloads(&session, "MFB_HISTORY_SUMMARY");
             let [summary] = summaries.as_slice() else {
@@ -9913,7 +9995,7 @@ mod tests {
         for (name, script) in [
             (
                 "img",
-                "#!/bin/sh\nprintf 'Succeeded: 1\nFailed: 0\nSkipped: 0\nIgnored: 0\nUnprocessed: 0\n'\n",
+                "#!/bin/sh\nprintf 'Succeeded: 1\nFailed: 0\nSkipped: 0\nIgnored: 0\nUnprocessed: 0\n'\ncat \"$0.receipt\"\n",
             ),
             (
                 "verify",
@@ -9971,8 +10053,9 @@ mod tests {
         });
         session.finish_log(&summary, None).unwrap();
         let log = fs::read_to_string(session.session_log()).unwrap();
-        assert!(log.contains("Total: unknown succeeded, unknown skipped, unknown ignored, unknown failed, unknown unprocessed"));
-        assert!(log.contains("Conversion Success Rate: N/A"));
+        assert!(log.contains("No file count receipt was recorded."));
+        assert!(!log.contains("Total:"));
+        assert!(!log.contains("Conversion Success Rate:"));
         assert!(!log.contains("Session completed."));
         assert!(!log.contains("1 failed"));
     }

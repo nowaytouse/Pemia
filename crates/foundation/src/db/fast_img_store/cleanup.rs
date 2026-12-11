@@ -283,11 +283,27 @@ pub fn validate_primary_cleanup_resume(
     marker: &WorkingCopyMarker,
     current_sources: &BTreeMap<String, String>,
 ) -> Result<bool> {
-    ensure!(
-        !super::photos_repair_active(marker),
-        "Source cleanup cannot resume during an unresolved Photos repair"
-    );
+    super::require_resolved_photos_repair(marker)?;
+    inspect_primary_cleanup_evidence(marker, current_sources)
+}
+
+/// Read prior unlink evidence before retrying Photos repair or planning new work.
+/// This check grants no permission to unlink.
+pub fn inspect_primary_cleanup_evidence(
+    marker: &WorkingCopyMarker,
+    current_sources: &BTreeMap<String, String>,
+) -> Result<bool> {
     if !marker.primary_cleanup_journal {
+        if super::photos_repair_active(marker)
+            && let Some(rel) = marker
+                .blake3_log
+                .keys()
+                .find(|rel| !current_sources.contains_key(*rel))
+        {
+            bail!(
+                "Photos repair cannot account for missing source {rel}: this older checkpoint has no per-file cleanup journal; restore the source before continuing"
+            );
+        }
         return Ok(false);
     }
     let entries = load_entries(marker)?;
@@ -360,10 +376,7 @@ pub struct PrimaryCleanupJournal<'a> {
 
 impl<'a> PrimaryCleanupJournal<'a> {
     pub fn open(marker: &'a WorkingCopyMarker) -> Result<Self> {
-        ensure!(
-            !super::photos_repair_active(marker),
-            "Source cleanup is blocked while Photos repair remains unresolved"
-        );
+        super::require_resolved_photos_repair(marker)?;
         ensure!(
             marker.primary_cleanup_journal && gate1_complete_or_later(&marker.stage),
             "Primary cleanup requires a committed journal and delivery checkpoint"

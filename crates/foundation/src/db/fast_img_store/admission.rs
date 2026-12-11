@@ -548,6 +548,94 @@ pub fn read_admission_plan(marker: &WorkingCopyMarker) -> io::Result<Option<Fast
     .map_err(as_io)
 }
 
+/// Match a fresh selection to its saved admission, including journaled removals.
+pub fn check_admission_resume(
+    marker: &WorkingCopyMarker,
+    current: &FastImgAdmissionPlan,
+) -> Result<()> {
+    let Some(saved) = read_admission_plan(marker)? else {
+        return Ok(());
+    };
+    if marker.strategy == "apple-vid" {
+        for (rel, entry) in &saved {
+            ensure!(
+                entry.route == FastImgAdmissionRoute::Original && current.contains_key(rel),
+                "MFB_RESUME_INPUT_CHANGED: saved VID admission cannot be verified against the current GIF / HEVC MOV policy for {rel}; retain the saved task and review its recovery evidence"
+            );
+        }
+    }
+    for (rel, entry) in current {
+        ensure!(
+            saved.get(rel).is_some_and(|saved| {
+                saved.source_blake3 == entry.source_blake3 && saved.route == entry.route
+            }),
+            "MFB_RESUME_INPUT_CHANGED: Fast IMG admission route or bytes changed for {rel}; use --no-resume for an isolated new task"
+        );
+        ensure!(
+            saved
+                .get(rel)
+                .and_then(|saved| saved.xmp.as_ref())
+                .is_none_or(|saved_xmp| Some(saved_xmp) == entry.xmp.as_ref()),
+            "MFB_RESUME_INPUT_CHANGED: Fast IMG admitted XMP changed for {rel}; use --no-resume for an isolated new task"
+        );
+        ensure!(
+            saved
+                .get(rel)
+                .and_then(|saved| saved.aae.as_ref())
+                .is_none_or(|expected| Some(expected) == entry.aae.as_ref()),
+            "MFB_RESUME_INPUT_CHANGED: Fast IMG admitted AAE changed for {rel}; use --no-resume for an isolated new task"
+        );
+    }
+
+    let missing_primary = saved.iter().any(|(rel, entry)| {
+        entry.route != FastImgAdmissionRoute::Original && !current.contains_key(rel)
+    });
+    if missing_primary {
+        let current_primary = current
+            .iter()
+            .filter(|(_, entry)| entry.route != FastImgAdmissionRoute::Original)
+            .map(|(rel, entry)| (rel.clone(), entry.source_blake3.clone()))
+            .collect();
+        let cleanup_started = super::inspect_primary_cleanup_evidence(marker, &current_primary)?;
+        for (rel, entry) in &saved {
+            if entry.route == FastImgAdmissionRoute::Original || current.contains_key(rel) {
+                continue;
+            }
+            ensure!(
+                entry.route == FastImgAdmissionRoute::Primary
+                    && cleanup_started
+                    && marker
+                        .blake3_log
+                        .get(rel)
+                        .is_some_and(|output| output.src == entry.source_blake3),
+                "MFB_RESUME_INPUT_CHANGED: Fast IMG admitted primary is missing without matching cleanup evidence: {rel}"
+            );
+        }
+    }
+    let missing_original = saved.iter().any(|(rel, entry)| {
+        entry.route == FastImgAdmissionRoute::Original && !current.contains_key(rel)
+    });
+    if missing_original {
+        let absent = super::tier2_cleanup::inspect_tier2_cleanup_absence(marker)?;
+        let original_hashes = marker
+            .tier2_imported_assets
+            .iter()
+            .map(|asset| (asset.rel_path.as_str(), asset.blake3.as_str()))
+            .collect::<BTreeMap<_, _>>();
+        for (rel, entry) in &saved {
+            if entry.route != FastImgAdmissionRoute::Original || current.contains_key(rel) {
+                continue;
+            }
+            ensure!(
+                absent.contains(rel)
+                    && original_hashes.get(rel.as_str()) == Some(&entry.source_blake3.as_str()),
+                "MFB_RESUME_INPUT_CHANGED: Fast IMG admitted original is missing without matching cleanup evidence: {rel}"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{inspect_integrity, read_marker, row_count, write_marker};

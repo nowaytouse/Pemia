@@ -42,12 +42,12 @@ pub use crate::mfb_sqlite_store::{
 };
 pub use admission::{
     FastImgAdmissionPlan, FastImgAdmissionRoute, FastImgAdmissionSidecar, FastImgSourceAdmission,
-    admitted_primary_aae, initialize_with_admission, read_admission_plan,
+    admitted_primary_aae, check_admission_resume, initialize_with_admission, read_admission_plan,
     verify_single_source_scope,
 };
 pub use cleanup::{
     PrimaryCleanupJournal, PrimaryCleanupScope, exists as cleanup_entry_exists,
-    has_started_local_cleanup, validate_primary_cleanup_resume,
+    has_started_local_cleanup, inspect_primary_cleanup_evidence, validate_primary_cleanup_resume,
 };
 pub use finish::{
     FailedRetryFinishSnapshot, finalize_failed_retry_finish, inspect_failed_retry_finish,
@@ -1062,6 +1062,14 @@ pub fn photos_repair_active(marker: &WorkingCopyMarker) -> bool {
         .photos_repair_history
         .iter()
         .any(|r| r.replacement.is_none() && !r.restored)
+}
+
+/// A pending repair authorizes receipt recovery only. Source cleanup must wait.
+pub fn require_resolved_photos_repair(marker: &WorkingCopyMarker) -> Result<()> {
+    if photos_repair_active(marker) {
+        return Err(crate::unified_error::PendingPhotosRepairCleanup.into());
+    }
+    Ok(())
 }
 
 /// Commit a verified replacement only against the exact approved old receipt.

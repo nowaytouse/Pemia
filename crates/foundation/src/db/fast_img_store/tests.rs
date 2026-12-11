@@ -28,6 +28,20 @@ fn photos_repair_preserves_receipts_and_rejects_stale_snapshots() -> Result<()> 
     let stale = marker.clone();
     begin_photos_repair(&mut marker, &["synthetic-primary-uuid".into()])?;
     assert!(photos_repair_active(&marker));
+    // A legacy marker may resume recovery with its sources present. The old
+    // gate alone cannot explain a missing file when there is no unlink journal.
+    let source_hashes = marker
+        .blake3_log
+        .iter()
+        .map(|(rel, entry)| (rel.clone(), entry.src.clone()))
+        .collect();
+    assert!(!inspect_primary_cleanup_evidence(&marker, &source_hashes)?);
+    let missing = inspect_primary_cleanup_evidence(&marker, &BTreeMap::new()).unwrap_err();
+    assert!(
+        missing
+            .to_string()
+            .contains("older checkpoint has no per-file cleanup journal")
+    );
     let mut with_prior_cleanup_intent = marker.clone();
     with_prior_cleanup_intent.primary_cleanup_journal = true;
     with_prior_cleanup_intent.tier2_cleanup_journal = true;

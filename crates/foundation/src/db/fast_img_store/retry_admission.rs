@@ -250,7 +250,7 @@ pub fn inspect_failed_retry_inputs(
         .iter()
         .map(|asset| &asset.rel_path)
         .collect();
-    let tier2_absent = super::validate_tier2_cleanup_resume(marker)?;
+    let tier2_absent = super::tier2_cleanup::inspect_tier2_cleanup_absence(marker)?;
     for (rel, admission) in context.admissions() {
         crate::batch_control::checkpoint()?;
         let source = marker.src_dir.join(relative(rel)?);

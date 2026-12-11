@@ -24,7 +24,10 @@ All benchmark media is generated; no private originals belong in this repository
   covers the entire delivery before cleanup. Repair reconciles the returned asset
   in the bound library using the same managed-original provenance rules as final
   verification. Reports distinguish saved receipts, submissions in the current run,
-  and the final verification outcome.
+  and the final verification outcome. When a previous run already removed some
+  sources, resume checks their individual cleanup journal entries before handling
+  pending repairs. New deletions wait until repair and final verification succeed.
+  A worker that stops before reporting counts leaves them unset in the saved report.
 - An unfinished legacy Photos task can record a newly confirmed source-cleanup
   choice on explicit resume. The confirmation applies prospectively. Each
   deletion still requires current custody evidence. Completed tasks and

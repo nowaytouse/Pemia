@@ -1,4 +1,9 @@
 {
+  "result.repair_before_cleanup.title": "Cleanup paused for Photos reconciliation",
+  "result.repair_before_cleanup.detail": "This task has an approved Photos reimport to reconcile. Resume the same task to check previous submissions and verify which sources can be removed. This run has no final verification receipt.",
+  "result.no_file_counts.verification": "No final verification receipt was recorded for this run.",
+  "result.no_file_counts.title": "Processor stopped before reporting counts",
+  "result.no_file_counts.detail": "%1$@ exited with code %2$@ before reporting file counts.",
   "result.photos_repair_failure.title": "Photos reimport incomplete",
   "result.photos_finalization.title": "Final Photos verification incomplete",
   "result.photos_finalization.detail": "Final verification stopped before cleanup.",

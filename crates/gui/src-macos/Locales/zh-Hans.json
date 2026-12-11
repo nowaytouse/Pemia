@@ -1,4 +1,9 @@
 {
+  "result.repair_before_cleanup.title": "清理已暂停 · 图库补导尚未核对",
+  "result.repair_before_cleanup.detail": "任务中还有已批准的补导记录。选择「继续上次任务」可先核对上次提交的项目，再重新验证删源条件。本轮没有最终核验回执。",
+  "result.no_file_counts.verification": "本次没有最终核验回执。",
+  "result.no_file_counts.title": "处理器在返回计数前退出",
+  "result.no_file_counts.detail": "%1$@ 已退出（状态码 %2$@），本次没有文件结果计数。",
   "result.photos_repair_failure.title": "照片补导未完成",
   "result.photos_finalization.title": "照片交付的最终核验未完成",
   "result.photos_finalization.detail": "本次最终核验中止，清理已暂停。",

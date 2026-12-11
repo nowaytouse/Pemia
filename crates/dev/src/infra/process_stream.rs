@@ -14,6 +14,15 @@ pub enum ChildProcessObservation {
     Exited { pid: u32, status: ExitStatus },
 }
 
+/// A single structured worker stop. Conflicting or unrecognized records are never presented as a known cause.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WorkerStop {
+    #[default]
+    NotReported,
+    PhotosRepairPending,
+    Ambiguous,
+}
+
 /// Statistics collected from process output.
 #[derive(Debug, Clone, Default)]
 pub struct ProcessorStats {
@@ -22,6 +31,7 @@ pub struct ProcessorStats {
     pub ignored: usize,
     pub failed: usize,
     pub exit_code: i32,
+    pub stop: WorkerStop,
     /// Every recorded outcome in this group was refused by the launcher before spawning a worker.
     pub only_prelaunch_rejections: bool,
     /// Observed counters in succeeded, skipped, ignored, failed order.
@@ -105,6 +115,7 @@ impl ProcessorStats {
             failed: 1,
             exit_code: -1,
             only_prelaunch_rejections: true,
+            stop: WorkerStop::NotReported,
             reported: [true; 4],
             unprocessed: Some(0),
             unprocessed_invalid: false,
@@ -114,6 +125,17 @@ impl ProcessorStats {
             }),
             converted_bytes_invalid: false,
         }
+    }
+
+    /// Only a normal early worker stop can explain a wholly absent count receipt.
+    #[must_use]
+    pub fn no_counts_stop_reason(&self) -> Option<&'static str> {
+        (self.exit_code == 2
+            && self.stop == WorkerStop::PhotosRepairPending
+            && self.reported == [false; 4]
+            && self.unprocessed.is_none()
+            && !self.unprocessed_invalid)
+            .then_some(foundation::unified_error::PendingPhotosRepairCleanup::REASON)
     }
 
     #[must_use]
@@ -241,6 +263,16 @@ fn is_video_progress_overlay(stats: &[&str]) -> bool {
 pub fn ingest_stats_line(stats: &mut ProcessorStats, line: &str) {
     let clean = strip_ansi_escapes(line);
     let mut text = clean.trim();
+    if text.starts_with("PEMIA_WORKER_STOP=") {
+        stats.stop = if stats.stop == WorkerStop::NotReported
+            && text == foundation::unified_error::PendingPhotosRepairCleanup::RECEIPT
+        {
+            WorkerStop::PhotosRepairPending
+        } else {
+            WorkerStop::Ambiguous
+        };
+        return;
+    }
     if let Some(payload) = text.strip_prefix("MFB_CONVERTED_BYTES=") {
         if stats.converted_bytes_invalid {
             return;

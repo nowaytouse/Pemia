@@ -157,6 +157,23 @@ pub use crate::types::{CrfError, IterationError, SsimError};
 
 // ─── Unified Error Types ─────────────────────────────────────────────────────
 
+/// A persisted Photos repair must be reconciled before another source can be removed.
+#[derive(Debug)]
+pub struct PendingPhotosRepairCleanup;
+
+impl PendingPhotosRepairCleanup {
+    pub const RECEIPT: &'static str = "PEMIA_WORKER_STOP=photos_repair_pending";
+    pub const REASON: &'static str = "photos_repair_pending";
+}
+
+impl fmt::Display for PendingPhotosRepairCleanup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Source cleanup cannot resume during an unresolved Photos repair")
+    }
+}
+
+impl std::error::Error for PendingPhotosRepairCleanup {}
+
 /// Temporary Photos target-proof failure; no new native import was submitted.
 #[derive(Debug)]
 pub struct PhotosDeliveryDeferred {

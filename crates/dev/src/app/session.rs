@@ -698,7 +698,7 @@ impl AppSession {
         let label =
             |count: Option<usize>| count.map_or_else(|| "unknown".to_owned(), |n| n.to_string());
         if !summary.has_file_count_receipt() {
-            writeln!(file, "No file count receipt was recorded.")?;
+            writeln!(file, "{}", summary.missing_count_message())?;
         } else {
             for (media, stats, active) in [
                 ("Images", &summary.img, summary.has_image_stats()),
@@ -1013,7 +1013,7 @@ pub fn processor_history_counts(stats: &ProcessorStats, active: bool) -> serde_j
         });
     let count =
         |index: usize, value| (active && stats.reported[index] && inventory_valid).then_some(value);
-    serde_json::json!({
+    let mut fields = serde_json::json!({
         "active": active,
         "succeeded": count(0, stats.succeeded),
         "skipped": count(1, stats.skipped),
@@ -1022,7 +1022,11 @@ pub fn processor_history_counts(stats: &ProcessorStats, active: bool) -> serde_j
         "unprocessed": stats.unprocessed.filter(|_| active && inventory_valid),
         // A signal has no OS exit code. Its identity belongs to the process receipt.
         "exit_code": (active && stats.exit_code >= 0).then_some(stats.exit_code),
-    })
+    });
+    if active && let Some(reason) = stats.no_counts_stop_reason() {
+        fields["stop_reason"] = reason.into();
+    }
+    fields
 }
 
 /// Byte measurements for conversions in this run, shared by the live and archived summaries.

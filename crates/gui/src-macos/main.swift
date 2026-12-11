@@ -7431,12 +7431,16 @@ private struct BatchResults {
         let exitCode: Int?
 
         let admission: String?
+        let stopReason: String?
+        var exitWithoutCounts: WorkerExitWithoutCounts? {
+            WorkerExitWithoutCounts(pipeline: media, code: exitCode, counts: counts + [unprocessed], reason: stopReason)
+        }
         var counts: [Int?] { [succeeded, skipped, failed, ignored] }
         var rejectedBeforeSpawn: Bool {
             admission == "rejected_before_spawn" && exitCode == nil && counts == [0, 0, 1, 0] && unprocessed == 0
         }
         var countsAreValid: Bool {
-            if admission != nil && !rejectedBeforeSpawn { return false }
+            if admission != nil && !rejectedBeforeSpawn || stopReason != nil && exitWithoutCounts == nil { return false }
             var total = 0
             for value in counts + [unprocessed] {
                 guard let value else { continue }
@@ -7470,6 +7474,14 @@ private struct BatchResults {
     private(set) var outputCleanups: [OutputCleanupReceipt] = []
     private(set) var outputCleanupInvalid = false
     private var workerExitCodes: [Int] = []
+    private var uncountedWorker: WorkerExitWithoutCounts?
+    var exitWithoutCounts: WorkerExitWithoutCounts? {
+        guard !invalid, !controlRecordsMissing, !mandatoryEvidenceConflict, !fastDeliveryInvalid, !advancedPhotosInvalid,
+              unavailableVerification == nil, completedFileErrors == nil, photosQuarantineBlocked == nil,
+              !outputCleanupInvalid, fastDeliveries.isEmpty, advancedPhotosReceipt == nil,
+              outputCleanups.allSatisfy({ $0.outcome == "verification_blocked" || $0.outcome == "not_requested" }) else { return nil }
+        return uncountedWorker
+    }
     private var completedFileErrors: Int?
     private var photosQuarantineBlocked: Int?
     private var unavailableVerification: (runID: String, reason: IndependentVerificationUnavailable)?
@@ -7887,6 +7899,7 @@ private struct BatchResults {
         if controlRecordsMissing { return localized("result.control_records_missing") }
         if invalid { return localized("result.invalid") }
         guard !totals.isEmpty else { return nil }
+        if let stop = exitWithoutCounts { return stop.exitText }
         if isIncomplete { return localized("result.incomplete") }
         let count = { (value: Int?) in value.map(String.init) ?? localized("result.unknown") }
         let counts = (0..<4).map { field in
@@ -7934,6 +7947,9 @@ private struct BatchResults {
             invalid = true
             mandatoryEvidenceConflict = true
         }
+        let worker = forFastVideo && event.stopReason == WorkerExitWithoutCounts.pendingRepair ? "img" : event.media
+        uncountedWorker = totals.isEmpty ? WorkerExitWithoutCounts(pipeline: worker, code: event.exitCode,
+            counts: event.counts + [event.unprocessed], reason: event.stopReason) : nil
         fastVideo = forFastVideo
         hasFailure = hasFailure || (event.exitCode.map { $0 != 0 } ?? false) || (event.failed ?? 0) > 0
         hasFileFailures = hasFileFailures || (event.failed ?? 0) > 0
@@ -7968,6 +7984,7 @@ private struct BatchResults {
         let tag = (event.failed ?? 0) > 0 ? "FAIL"
             : (event.exitCode != 0 || event.counts.contains { $0 == nil } || (event.unprocessed ?? 0) > 0 ? "WARN" : "SUMMARY")
         let mediaLabel = forFastVideo && !invalid ? "VID" : event.media.uppercased()
+        if let stop = uncountedWorker { return "[FAIL] " + stop.exitText }
         if event.rejectedBeforeSpawn { return "[\(tag)] \(mediaLabel): \(summary)" }
         return "[\(tag)] \(mediaLabel): \(summary) (exit=\(count(event.exitCode)))"
     }
@@ -13022,7 +13039,9 @@ private final class AppController: NSObject, NSWindowDelegate {
             }
             refreshDiagnostics()
             let interrupted = interruptedWithoutFileSummary(cancelled: false)
-            let failureMessage = repairFailure.map { localized($0.incompletePhotosTitleKey) }
+            let uncountedExit = confirmedUncountedExit(host.lastExitStatus, normal: host.lastExitWasNormal)
+            let failureMessage = uncountedExit.map { localized($0.titleKey) + "\n" + $0.detail }
+                ?? repairFailure.map { localized($0.incompletePhotosTitleKey) }
                 ?? (mixedFacts && batchResults.fastDeliveries.count == 1
                 ? localized("result.mixed_delivery_facts", String(batchResults.fastDeliveries[0].photosVerified),
                             String(batchResults.fastDeliveries[0].failed))
@@ -13044,6 +13063,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                       captureDiagnostics: repairFailure == nil && !mixedFacts && !quarantineBlocked && !localGIFFailures && latestDiagnostics.failure == nil)
             setProcessing(false)
             if interrupted { setLocalizedStatus("result.process_terminated") }
+            else if let stop = uncountedExit { setLocalizedStatus(stop.titleKey) }
             else if repairFailure != nil || mixedFacts || originalDeferred || verificationDeferred { setStatus(failureMessage) }
             else if batchResults.hasPartialSuccess { setLocalizedStatus("result.partially_completed") }
             else if batchResults.hasFileFailures { setLocalizedStatus("result.finished_with_failures") }
@@ -13162,6 +13182,17 @@ private final class AppController: NSObject, NSWindowDelegate {
             && !batchResults.isIncomplete && !batchResults.mandatoryEvidenceConflict && !batchResults.outputCleanupInvalid
     }
 
+    private func confirmedUncountedExit(_ code: Int32?, normal: Bool) -> WorkerExitWithoutCounts? {
+        guard normal, code == 1, let request = lastRequest, !request.dryRun, !workerExecution.invalid,
+              let stop = batchResults.exitWithoutCounts,
+              stop.reason == nil || (request.shortestPath && request.deleteSource && request.usesCheckpoint && stop.pipeline == "img") else { return nil }
+        if let observed = workerExecution.latest {
+            guard observed.state == "exited", observed.signal == nil, observed.exit_code.map(Int.init) == stop.code,
+                  observed.pipeline == stop.pipeline else { return nil }
+        }
+        return stop
+    }
+
     private func refreshBatchOverview(processExit: Int32? = nil, exitedNormally: Bool? = nil) {
         if lastRequest?.recoverPhotosCleanup == true || startupAdmissionIsIsolated {
             batchOverview.isHidden = true
@@ -13178,6 +13209,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         let photos = lastRequest?.shortestPath ?? false
         let terminalExit = processExit ?? host.lastExitStatus ?? (deliveryFixture ? 1 : nil)
         let normalExit = exitedNormally ?? (deliveryFixture || host.lastExitWasNormal)
+        let uncountedExit = confirmedUncountedExit(terminalExit, normal: normalExit)
         let cancelled = host.controlState == "cancelled" && terminalExit == 130
         let interrupted = interruptedWithoutFileSummary(cancelled: cancelled)
         let unavailableVerification = expectsFastDelivery && !cancelled
@@ -13277,6 +13309,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         else if cancelled { title = localized("status.stopped") }
         else if unavailableVerification != nil { title = localized("result.independent_verification.title") }
         else if interrupted { title = localized("result.process_terminated") }
+        else if let stop = uncountedExit { title = localized(stop.titleKey) }
         else if countsNeedReview { title = localized("result.counts_need_review") }
         else if preparationStopped { title = localized("result.photos_preparation_stopped") }
         else if originalDeferred { title = localized("verification.choice.original_deferred") }
@@ -13303,7 +13336,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             : cancelled ? .labelColor
             : unavailableVerification != nil ? .systemOrange
             : interrupted ? .systemOrange
-            : countsNeedReview ? .systemOrange
+            : uncountedExit != nil ? (uncountedExit?.reason == nil ? .systemRed : .systemOrange) : countsNeedReview ? .systemOrange
             : uncertain ? .systemRed : deferred || originalDeferred || verificationDeferred || quarantineBlocked || custodyFailed ? .systemOrange
             : batchResults.hasFailure ? (hasConfirmedFileFailures || mixedFacts ? .systemOrange : .systemRed) : .labelColor
         batchOverviewCounts.stringValue = emptyAdvancedPhotos ? "" : interrupted ? localized("result.files_not_summarized")
@@ -13311,6 +13344,12 @@ private final class AppController: NSObject, NSWindowDelegate {
             : batchResults.compactSummary
         let value = { (number: Int?) in number.map(String.init) ?? localized("result.unknown") }
         batchOverviewDelivery.isHidden = !batchResults.hasFastDelivery
+        if let stop = uncountedExit {
+            batchOverviewCounts.stringValue = stop.exitText
+            batchOverviewDelivery.stringValue = stop.detail
+            batchOverviewDelivery.isHidden = false
+            batchOverviewDelivery.maximumNumberOfLines = 0
+        }
         if let skipped = localGIFsKept, skipped > 0 {
             batchOverviewDelivery.stringValue = localized("result.vid_kept_count", String(skipped))
             batchOverviewDelivery.isHidden = false
@@ -13420,6 +13459,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         else if cancelled { setLocalizedStatus("status.stopped") }
         else if unavailableVerification != nil { setLocalizedStatus("result.independent_verification.title") }
         else if interrupted { setLocalizedStatus("result.process_terminated") }
+        else if let stop = uncountedExit { setLocalizedStatus(stop.titleKey) }
         else if countsNeedReview { setLocalizedStatus("result.counts_need_review") }
         else if preparationStopped { setLocalizedStatus("result.photos_preparation_stopped") }
         else if uncertain { setLocalizedStatus("result.unconfirmed") }
@@ -14148,6 +14188,46 @@ private final class AppController: NSObject, NSWindowDelegate {
               batchOverviewDelivery.stringValue.contains(localized("result.photos_repair_failure.facts", "3209", "210", "3413")),
               batchOverviewDelivery.stringValue.contains(localized("result.photos_import_activity", "1", "1")) else {
             throw HostError(message: "The Photos repair overview did not distinguish saved receipts from this run's import")
+        }
+        do {
+            let savedRequest = lastRequest
+            defer { lastRequest = savedRequest; clearBatchLog() }
+            lastRequest?.deleteSource = true
+            let nullResult = #"MFB_BATCH_RESULT={"schema_version":1,"media":"img","succeeded":null,"skipped":null,"failed":null,"ignored":null,"unprocessed":null,"exit_code":2}"#
+            for known in [true, false] {
+                clearBatchLog()
+                let line = known ? String(nullResult.dropLast()) + #","stop_reason":"photos_repair_pending"}"# : nullResult
+                appendLog(line)
+                refreshBatchOverview(processExit: 1, exitedNormally: true)
+                guard batchOverviewTitle.stringValue == localized(known ? "result.repair_before_cleanup.title" : "result.no_file_counts.title"),
+                      batchOverviewCounts.stringValue == localized("result.no_file_counts.detail", "IMG", "2"),
+                      !batchOverviewDelivery.isHidden, batchResults.summary == batchOverviewCounts.stringValue,
+                      batchOverviewDelivery.stringValue == localized(known ? "result.repair_before_cleanup.detail" : "history.no_count_receipt") else {
+                    throw HostError(message: "Count-less worker exit lost reason or fabricated counts")
+                }
+            }
+            clearBatchLog()
+            lastRequest = ProcessorRequest(targetPath: "/synthetic/results", processingMode: .videosOnly,
+                                           operationMode: .fastVid, shortestPath: true, deleteSource: true)
+            let vidResult = String(nullResult.dropLast()).replacingOccurrences(of: #""media":"img""#, with: #""media":"vid""#)
+                + #","stop_reason":"photos_repair_pending"}"#
+            appendLog(vidResult)
+            refreshBatchOverview(processExit: 1, exitedNormally: true)
+            guard batchOverviewTitle.stringValue == localized("result.repair_before_cleanup.title"),
+                  batchOverviewCounts.stringValue == localized("result.no_file_counts.detail", "IMG", "2") else {
+                throw HostError(message: "Fast VID lost the confirmed exit of its shared IMG worker")
+            }
+            lastRequest?.shortestPath = false
+            guard confirmedUncountedExit(1, normal: true) == nil else { throw HostError(message: "A local operation claimed Photos cleanup") }
+            lastRequest = savedRequest
+            clearBatchLog()
+            appendLog(vidResult)
+            guard confirmedUncountedExit(1, normal: true) == nil else { throw HostError(message: "Ordinary VID counts claimed a Photos repair reason") }
+            appendLog(#"MFB_GUI_TRANSPORT_GAP={"schema_version":1,"control_records":1,"diagnostic_records":0}"#)
+            refreshBatchOverview(processExit: 1, exitedNormally: true)
+            guard batchOverviewTitle.stringValue != localized("result.no_file_counts.title") else {
+                throw HostError(message: "Lost control records were treated as a confirmed worker stop")
+            }
         }
         var fullState = receipt
         fullState.merge(["succeeded": 0, "failed": 0, "ignored": 0, "unprocessed": 1, "encoded": 1,

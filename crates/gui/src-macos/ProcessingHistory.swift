@@ -170,6 +170,28 @@ struct HistoryFileFailure: Codable, Hashable {
     }
 }
 
+struct WorkerExitWithoutCounts {
+    static let pendingRepair = "photos_repair_pending"
+    static let legacyRepairError = "Error: Source cleanup cannot resume during an unresolved Photos repair"
+    let pipeline: String
+    let code: Int
+    let reason: String?
+
+    init?(pipeline: String, code: Int?, counts: [Int?], reason: String?) {
+        guard ["img", "vid"].contains(pipeline), let code, (1...255).contains(code), counts.count == 5,
+              counts.allSatisfy({ $0 == nil }), reason == nil || (reason == Self.pendingRepair && code == 2) else { return nil }
+        self.pipeline = pipeline
+        self.code = code
+        self.reason = reason
+    }
+
+    var titleKey: String { reason == Self.pendingRepair ? "result.repair_before_cleanup.title" : "result.no_file_counts.title" }
+    var exitText: String { localized("result.no_file_counts.detail", pipeline.uppercased(), String(code)) }
+    var detail: String {
+        reason == Self.pendingRepair ? localized("result.repair_before_cleanup.detail") : localized("history.no_count_receipt")
+    }
+}
+
 private struct HistoryMedia: Decodable, Equatable {
     let active: Bool
     let succeeded: Int?
@@ -178,8 +200,11 @@ private struct HistoryMedia: Decodable, Equatable {
     let failed: Int?
     let unprocessed: Int?
     var exit_code: Int?
+    var stop_reason: String? = nil
 
     var valid: Bool {
+        if let stop_reason, (!active || WorkerExitWithoutCounts(pipeline: "img", code: exit_code,
+                counts: [succeeded, skipped, failed, ignored, unprocessed], reason: stop_reason) == nil) { return false }
         if !active {
             return [succeeded, skipped, ignored, failed, unprocessed, exit_code].allSatisfy { $0 == nil }
         }
@@ -2168,6 +2193,28 @@ private struct HistoryEntry {
         return true
     }
 
+    var legacyPendingRepairStop = false
+    var exitWithoutCounts: WorkerExitWithoutCounts? {
+        guard !legacy, issues.isEmpty, !historyRecordsIncomplete, contradictoryFields.isEmpty, !fastDeliveryInvalid,
+              !outputCleanupInvalid, !invocationEvidenceInvalid, !workerExecutionEvidenceInvalid, !hasVerificationFailure,
+              !hasOutputStorageAttention, finished?.verification_unavailable == nil, finished?.photos_quarantine_blocked == nil,
+              finished?.completed_with_file_errors != true, let context, !context.dry_run,
+              finished?.outcome == "failed", let summary, summary.valid,
+              summary.img.active != summary.vid.active, fastDeliveries.isEmpty,
+              advancedPhotosReceipt == nil, !advancedPhotosInvalid,
+              outputCleanups.allSatisfy({ $0.outcome == "verification_blocked" || $0.outcome == "not_requested" }) else { return nil }
+        let media = summary.img.active ? summary.img : summary.vid
+        let pipeline = summary.img.active ? "img" : "vid"
+        let worker = context.fastVideo && context.checkpointedMedia ? "img" : pipeline
+        guard workerExecutions.values.allSatisfy({ $0.last?.state == "exited" && $0.last?.signal == nil
+                  && $0.last?.pipeline == worker && $0.last?.exit_code.map(Int.init) == media.exit_code }) else { return nil }
+        let reason = media.stop_reason ?? (legacyPendingRepairStop ? WorkerExitWithoutCounts.pendingRepair : nil)
+        guard reason == nil || (context.checkpointedMedia && context.shortest_path && context.delete_source == true
+                                && (pipeline == "img" || context.fastVideo)) else { return nil }
+        return WorkerExitWithoutCounts(pipeline: worker, code: media.exit_code,
+            counts: [media.succeeded, media.skipped, media.failed, media.ignored, media.unprocessed], reason: reason)
+    }
+
     var confirmedPhotosRepairFailure: FastImgDeliveryReceipt? {
         guard !legacy, issues.isEmpty, contradictoryFields.isEmpty, !fastDeliveryInvalid, !outputCleanupInvalid,
               !hasVerificationFailure, !workerExecutionEvidenceInvalid, !invocationEvidenceInvalid,
@@ -2388,6 +2435,7 @@ private struct HistoryEntry {
         if cleanupRecovery != nil || cleanupRecoveryInvalid {
             return finished?.outcome == "cancelled" ? "cleanup.recovery.stopped" : "cleanup.recovery.unconfirmed"
         }
+        if let stop = exitWithoutCounts { return stop.titleKey }
         if let receipt = confirmedPhotosRepairFailure {
             return receipt.incompletePhotosTitleKey
         }
@@ -2474,6 +2522,7 @@ private struct HistoryEntry {
             return ["removed", "already_absent"].contains(receipt.outcome) ? .labelColor : .systemOrange
         }
         if cleanupRecovery != nil || cleanupRecoveryInvalid { return .systemOrange }
+        if let stop = exitWithoutCounts { return stop.reason == nil ? .systemRed : .systemOrange }
         if confirmedPhotosRepairFailure != nil { return .systemOrange }
         if hasVerificationFailure { return .systemRed }
         if finished?.outcome == "completed", context?.checkpointedMedia == true,
@@ -2534,7 +2583,7 @@ private struct HistoryEntry {
 }
 
 private struct HistoryAudit {
-    let entries: [HistoryEntry]
+    var entries: [HistoryEntry]
     let hasEnd: Bool
 
     var evidenceWeight: Int {
@@ -3672,7 +3721,7 @@ private enum HistoryStore {
         func media(_ value: HistoryMedia) -> [String: Any] {
             ["active": value.active, "succeeded": nullable(value.succeeded), "skipped": nullable(value.skipped),
              "ignored": nullable(value.ignored), "failed": nullable(value.failed), "unprocessed": nullable(value.unprocessed),
-             "exit_code": nullable(value.exit_code)]
+             "exit_code": nullable(value.exit_code), "stop_reason": nullable(value.stop_reason)]
         }
         func verification(_ value: HistoryVerification) -> [String: Any] {
             ["schema_version": value.schema_version, "has_warnings": value.has_warnings, "issue_count": value.issue_count,
@@ -3687,6 +3736,7 @@ private enum HistoryStore {
             "output": nullable(context.output), "backup": nullable(context.backup), "mode": context.mode,
             "dry_run": context.dry_run, "in_place": context.in_place, "shortest_path": context.shortest_path,
             "version": nullable(context.version), "retry": nullable(context.retry), "resume": nullable(context.resume),
+            "delete_source": nullable(context.delete_source),
             "no_resume": nullable(context.no_resume), "output_sequence": nullable(context.output_sequence), "run_id": nullable(context.run_id)]
         let summaryObject: [String: Any]? = entry.summary.map { value in
             ["schema_version": value.schema_version, "count_scope": value.count_scope, "img": media(value.img), "vid": media(value.vid),
@@ -3838,7 +3888,29 @@ private enum HistoryStore {
                 issue = localized("history.issue.encoding"); break
             }
         }
-        let parsed = parse(records: records, stamp: stamp, audit: url)
+        var parsed = parse(records: records, stamp: stamp, audit: url)
+        if issue == nil {
+            for index in parsed.entries.indices {
+                let entry = parsed.entries[index]
+                guard let stop = entry.exitWithoutCounts, stop.reason == nil, stop.code == 2, stop.pipeline == "img",
+                      entry.context?.mode == "fast-img", entry.context?.shortest_path == true, entry.context?.delete_source == true,
+                      entry.invocations.count == 1, let invocation = entry.invocations.first,
+                      entry.outputStorage[invocation.invocation_id]?.capture_complete == true,
+                      entry.outputStorage[invocation.invocation_id]?.state == "committed",
+                      entry.workerExecutions[invocation.invocation_id]?.last?.exit_code == 2,
+                      let start = entry.context?.output_sequence, let end = entry.finished?.output_sequence, end > start else { continue }
+                // Query only the last captured row in this run. Never search filenames or earlier runs for a reason.
+                let last = try statement(database, "SELECT pipeline='IMG' AND line=? FROM history_output WHERE session_id=? AND sequence>? AND sequence<=? ORDER BY sequence DESC LIMIT 1")
+                defer { sqlite3_finalize(last) }
+                let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+                guard WorkerExitWithoutCounts.legacyRepairError.withCString({ sqlite3_bind_text(last, 1, $0, -1, transient) }) == SQLITE_OK,
+                      stamp.withCString({ sqlite3_bind_text(last, 2, $0, -1, transient) }) == SQLITE_OK,
+                      sqlite3_bind_int64(last, 3, start) == SQLITE_OK, sqlite3_bind_int64(last, 4, end) == SQLITE_OK else { throw databaseError(database) }
+                let result = sqlite3_step(last)
+                guard result == SQLITE_ROW || result == SQLITE_DONE else { throw databaseError(database) }
+                parsed.entries[index].legacyPendingRepairStop = result == SQLITE_ROW && sqlite3_column_int(last, 0) == 1
+            }
+        }
         guard let issue else { return parsed }
         var entries = parsed.entries
         entries[entries.count - 1].historyRecordsIncomplete = true
@@ -5414,12 +5486,15 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
         for (key, media) in entry.mediaForDisplay {
             lines.append(localized("history.media.\(key)"))
             if media?.active == false { lines.append(localized("history.not_run")); continue }
+            if let stop = entry.exitWithoutCounts { lines += [stop.exitText, stop.detail]; continue }
             lines += [localized("result.counts", count(media?.succeeded), count(media?.skipped),
                 count(media?.failed), count(media?.ignored)), localized("result.unprocessed", count(media?.unprocessed)),
                 row("exit", count(media?.exit_code))]
         }
-        lines += [row("sources", localized("privacy.display.hidden")), row("output", localized("privacy.display.hidden")),
-            row("integrity", entry.summary?.integrity.state ?? unknown), row("issues", count(entry.summary?.integrity.issue_count))]
+        lines += [row("sources", localized("privacy.display.hidden")), row("output", localized("privacy.display.hidden"))]
+        if entry.exitWithoutCounts == nil || entry.summary?.integrity.state != nil || entry.summary?.integrity.issue_count != nil {
+            lines += [row("integrity", entry.summary?.integrity.state ?? unknown), row("issues", count(entry.summary?.integrity.issue_count))]
+        }
         for verification in entry.inputVerifications.isEmpty ? [entry.verification].compactMap({ $0 }) : Array(entry.inputVerifications.values) {
             lines += [row("source_inventory", String(verification.source_count)),
                 row("optimized_inventory", String(verification.optimized_count)), row("failed_inventory", String(verification.failed_count)),
@@ -5581,6 +5656,7 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
         for (key, media) in entry.mediaForDisplay {
             lines.append(localized("history.media.\(key)"))
             if let media, !media.active { lines.append(localized("history.not_run")); continue }
+            if let stop = entry.exitWithoutCounts { lines += [stop.exitText, stop.detail]; continue }
             if media?.succeeded == nil && media?.skipped == nil && media?.failed == nil
                 && media?.ignored == nil && media?.unprocessed == nil {
                 lines.append("  " + localized("history.no_count_receipt"))
@@ -5595,6 +5671,9 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
         lines += ["", localized("history.verification")]
         if let retained = entry.retainedOnlySourceCount {
             lines.append(localized("result.retained_only_facts", String(retained)))
+        } else if entry.exitWithoutCounts != nil && entry.summary?.integrity.state == nil
+                    && entry.summary?.integrity.issue_count == nil && entry.verification == nil {
+            lines.append(localized("result.no_file_counts.verification"))
         } else {
             lines += [row("integrity", entry.summary?.integrity.state ?? unknown),
                       row("issues", count(entry.summary?.integrity.issue_count))]
@@ -10380,6 +10459,48 @@ func runProcessingHistorySelfTests() throws {
                 && (entry.stamp == "unavailable" ? finished?["verification_unavailable"] as? String == "checkpoint"
                     && entry.statusKey == "result.independent_verification.title" : finished?["verification_unavailable"] is NSNull),
                 "Cold history and diagnostic export disagreed on terminal evidence for \(entry.stamp)")
+        }
+    }
+    do {
+        let dir = directory.appendingPathComponent("uncounted-photos-repair")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let db = dir.appendingPathComponent("history.sqlite3")
+        let header = try payload("MFB_HISTORY_CONTEXT", ["schema_version": 1, "inputs": ["/synthetic/input"], "mode": "fast-img",
+            "shortest_path": true, "delete_source": true, "in_place": false, "dry_run": false, "output_sequence": 0])
+        let exit = try payload("MFB_HISTORY_WORKER_EXECUTION", exitValue.merging(["exit_code": 2]) { _, new in new })
+        let terminal = try payload("MFB_HISTORY_FINISHED", ["schema_version": 1, "outcome": "failed", "error": "fast-img exited with code 2", "output_sequence": 1])
+        let allNull: [String: Any] = ["active": true, "exit_code": 2, "succeeded": NSNull(), "skipped": NSNull(),
+                                      "failed": NSNull(), "ignored": NSNull(), "unprocessed": NSNull()]
+        func stopped(_ media: [String: Any]) throws -> [String] {
+            [header, launch, spawn, exit, storage, try payload("MFB_HISTORY_SUMMARY", summaryValue.merging(["img": media]) { _, new in new }), terminal]
+        }
+        let old = try stopped(allNull)
+        let typed = try stopped(allNull.merging(["stop_reason": WorkerExitWithoutCounts.pendingRepair]) { _, new in new })
+        let sharedMedia = allNull.merging(["stop_reason": WorkerExitWithoutCounts.pendingRepair]) { _, new in new }
+        let videoSummary = try payload("MFB_HISTORY_SUMMARY", summaryValue.merging(["img": inactive, "vid": sharedMedia]) { _, new in new })
+        let video = [header.replacingOccurrences(of: "fast-img", with: "fast-vid-apple-vid"), launch, spawn, exit, storage, videoSummary, terminal]
+        let wrong = [header.replacingOccurrences(of: "fast-img", with: "standard"), launch, spawn, exit, videoSummary, terminal]
+        try writeDatabase([("legacy", old), ("unrelated", old), ("new", typed), ("shared", video), ("wrong", wrong)], schema: 3, destination: db)
+        var writer: OpaquePointer?
+        guard sqlite3_open_v2(db.path, &writer, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let writer else { throw HostError(message: "open synthetic repair output") }
+        let inserted = sqlite3_exec(writer, "INSERT INTO history_output(session_id,ts,pipeline,line) VALUES ('legacy','test','IMG','Error: Source cleanup cannot resume during an unresolved Photos repair')", nil, nil, nil)
+        sqlite3_close(writer)
+        try require(inserted == SQLITE_OK, "store the synthetic terminal line")
+        let cases = try HistoryStore.load(directory: dir).entries
+        try require(cases.count == 5, "lost synthetic repair history")
+        for entry in cases {
+            if entry.stamp == "wrong" {
+                try require(entry.exitWithoutCounts == nil, "Ordinary VID claimed a Photos cleanup repair")
+                continue
+            }
+            let known = entry.stamp != "unrelated"
+            try require(entry.statusKey == (known ? "result.repair_before_cleanup.title" : "result.no_file_counts.title"),
+                "Cold history classified the wrong count-less worker exit: " + entry.stamp + " " + entry.statusKey)
+            for privacy in [false, true] {
+                let detail = ProcessingHistoryPanel.render(entry, privacy: privacy)
+                try require(detail.contains(localized("result.no_file_counts.detail", "IMG", "2"))
+                    && detail.contains(localized("result.repair_before_cleanup.detail")) == known, "Historical stop lost scope or reason")
+            }
         }
     }
     let firstContext = try payload("MFB_HISTORY_CONTEXT", outputContext)

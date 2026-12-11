@@ -1324,6 +1324,13 @@ mod tests {
 
     #[test]
     fn selective_repair_resumes_committed_request_without_resending() -> anyhow::Result<()> {
+        use crate::fast_img_store::{
+            FastImgAdmissionPlan, FastImgAdmissionRoute, FastImgAdmissionSidecar,
+            FastImgSourceAdmission, PrimaryCleanupJournal, PrimaryCleanupScope,
+            check_admission_resume, initialize_with_admission,
+        };
+        use crate::image::fast_img::{SourceUnlinkEvent, SourceUnlinkKind};
+        use crate::pipeline::verification::FastImgStageName;
         let root = tempfile::tempdir()?;
         let source = root.path().join("source");
         let working = root.path().join("working");
@@ -1334,14 +1341,45 @@ mod tests {
         let _store = crate::mfb_sqlite_store::set_test_store_path_for_tests(
             root.path().join("state.sqlite"),
         );
-        let mut marker = WorkingCopyMarker::new(source, working.clone(), 3);
+        let mut marker = WorkingCopyMarker::new(source, working.clone(), 10);
+        marker.delete_source = Some(true);
+        marker.primary_cleanup_journal = true;
+        marker.tier2_cleanup_journal = true;
         marker.photos_library_path = Some(library.clone());
         marker
             .photos_album_identifiers
             .insert("Bound album".into(), "album-id".into());
         let digest = blake3::hash(b"synthetic bytes").to_hex().to_string();
+        let xmp_hash = blake3::hash(b"synthetic XMP").to_hex().to_string();
+        let mut plan = FastImgAdmissionPlan::new();
+        for index in 0..10 {
+            let rel = format!("{index}.jpg");
+            std::fs::write(marker.src_dir.join(&rel), b"synthetic bytes")?;
+            let xmp = if index < 3 {
+                FastImgAdmissionSidecar::Absent
+            } else {
+                let relative_path = format!("{index}.xmp");
+                std::fs::write(marker.src_dir.join(&relative_path), b"synthetic XMP")?;
+                FastImgAdmissionSidecar::Present {
+                    relative_path,
+                    blake3: xmp_hash.clone(),
+                }
+            };
+            plan.insert(
+                rel,
+                FastImgSourceAdmission {
+                    route: FastImgAdmissionRoute::Primary,
+                    source_blake3: digest.clone(),
+                    xmp: Some(xmp),
+                    aae: None,
+                },
+            );
+        }
+        initialize_with_admission(&mut marker, &plan)?;
+        marker.stage = FastImgStageName::Gate3Passed;
+        marker.encoded_count = 10;
         let mut entries = Vec::new();
-        for index in 0..3 {
+        for index in 0..10 {
             let source_rel = format!("{index}.jpg");
             let rel_path = format!("{index}.jxl");
             let path = working.join(&rel_path);
@@ -1370,46 +1408,101 @@ mod tests {
             });
         }
         super::super::write_marker_atomic(&marker)?;
+        {
+            let mut journal = PrimaryCleanupJournal::open(&marker)?;
+            for index in 3..10 {
+                let rel = format!("{index}.jpg");
+                let media = marker.src_dir.join(&rel);
+                let xmp = media.with_extension("xmp");
+                let entries = [
+                    (SourceUnlinkKind::Media, &media, &digest),
+                    (SourceUnlinkKind::Xmp, &xmp, &xmp_hash),
+                ];
+                let mut observe =
+                    journal.observe(&media, PrimaryCleanupScope::MediaAndCompanion)?;
+                for (kind, path, hash) in &entries {
+                    observe(SourceUnlinkEvent::Intent, *kind, path, hash)?;
+                }
+                observe(
+                    SourceUnlinkEvent::Ready,
+                    SourceUnlinkKind::Media,
+                    &media,
+                    &digest,
+                )?;
+                for (kind, path, hash) in &entries {
+                    std::fs::remove_file(path)?;
+                    observe(SourceUnlinkEvent::Removed, *kind, path, hash)?;
+                }
+                plan.remove(&rel);
+            }
+        }
         let old = marker.photos_imported_assets[1].clone();
-        let healthy = [
-            marker.photos_imported_assets[0].clone(),
-            marker.photos_imported_assets[2].clone(),
-        ];
-        crate::fast_img_store::begin_photos_repair(&mut marker, &["old-1".into()])?;
+        let healthy = marker.photos_imported_assets[0].clone();
+        let second = marker.photos_imported_assets[2].clone();
+        crate::fast_img_store::begin_photos_repair(&mut marker, &["old-1".into(), "old-2".into()])?;
         let repair_entry = entries[1].clone();
         let (task, _) = repair_task(&marker, repair_entry.clone(), "old-1", &library)?;
-        let request = import_request(
-            std::slice::from_ref(&repair_entry),
-            0,
-            &BTreeMap::from([("Bound album".to_string(), "album-id")]),
-            &[],
-            &root.path().join("journal"),
-        )?;
         let sends = Cell::new(0);
-        begin_checkpointed_request(
-            Some(&library),
-            std::slice::from_ref(&repair_entry),
-            &request,
-            &mut |selected, update| match update {
-                PhotosImportCheckpointUpdate::SubmissionIntent(request) => {
-                    super::super::submission_checkpoint::record_native(
-                        &mut marker,
-                        selected,
-                        request,
-                        PhotosSubmissionKind::Encoded,
-                        None,
-                    )
-                }
-                PhotosImportCheckpointUpdate::Verified(_) => unreachable!(),
-            },
-            |_| {
-                sends.set(sends.get() + 1);
-                Ok(())
-            },
-        )?;
+        let submit = |marker: &mut WorkingCopyMarker,
+                      task: &ImportTask,
+                      entry: &PhotosImportPendingEntry|
+         -> anyhow::Result<_> {
+            let request = import_request(
+                std::slice::from_ref(entry),
+                0,
+                &BTreeMap::from([("Bound album".to_string(), "album-id")]),
+                &[],
+                &root.path().join(&task.identity),
+            )?;
+            begin_checkpointed_request(
+                Some(&library),
+                std::slice::from_ref(entry),
+                &request,
+                &mut |selected, update| match update {
+                    PhotosImportCheckpointUpdate::SubmissionIntent(request) => {
+                        super::super::submission_checkpoint::record_native(
+                            marker,
+                            selected,
+                            request,
+                            PhotosSubmissionKind::Encoded,
+                            None,
+                        )
+                    }
+                    PhotosImportCheckpointUpdate::Verified(_) => unreachable!(),
+                },
+                |_| {
+                    sends.set(sends.get() + 1);
+                    Ok(())
+                },
+            )?;
+            Ok(request)
+        };
+        let request = submit(&mut marker, &task, &repair_entry)?;
         assert_eq!(sends.get(), 1);
         // Simulate termination after Photos commits but before the receipt is written.
         let mut marker = crate::pipeline::verification::read_marker(&working)?;
+        // The resume scanner must reconcile prior removals before the pending import.
+        let before_review = marker.clone();
+        let (resumed, _) = repair_task(&marker, repair_entry.clone(), "old-1", &library)?;
+        assert_eq!(
+            resumed.pending_journals.keys().collect::<Vec<_>>(),
+            [&root.path().join(&task.identity).join("batch-0.json")]
+        );
+        check_admission_resume(&marker, &plan)?;
+        assert!(PrimaryCleanupJournal::open(&marker).is_err());
+        let mut unaccounted = plan.clone();
+        unaccounted.remove("0.jpg");
+        let err = check_admission_resume(&marker, &unaccounted).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("missing without a matching cleanup intent")
+        );
+        assert_eq!(
+            crate::pipeline::verification::read_marker(&working)?,
+            before_review
+        );
+        assert_eq!(sends.get(), 1);
+        assert!(marker.src_dir.join("1.jpg").is_file());
         let journal = serde_json::json!({"version": 1, "batchID": "batch-0", "state": "committed",
             "request": request, "identities": [{"entryID": "1.jxl", "localIdentifier": "new-1/L0/001"}]});
         let pending = BTreeMap::from([(repair_entry.rel_path.clone(), repair_entry)]);
@@ -1515,10 +1608,55 @@ mod tests {
             &mut progress,
         )?;
         assert_eq!(sends.get(), 1);
+        let mut saved = crate::pipeline::verification::read_marker(&working)?;
+        assert!(crate::fast_img_store::photos_repair_active(&saved));
+        assert!(PrimaryCleanupJournal::open(&saved).is_err());
+        assert!(saved.photos_repair_history[0].replacement.is_some());
+        assert!(saved.photos_repair_history[1].replacement.is_none());
+        assert_eq!(saved.photos_imported_assets[2], second);
+        check_admission_resume(&saved, &plan)?;
+        let entry = &entries[2];
+        let (second_task, _) = repair_task(&saved, entry.clone(), "old-2", &library)?;
+        assert!(second_task.pending_journals.is_empty());
+        let request = submit(&mut saved, &second_task, entry)?;
+        let reply = serde_json::json!({"version":1, "batchID":"batch-0", "state":"committed",
+            "request":request, "identities":[{"entryID":"2.jxl", "localIdentifier":"new-2/L0/001"}]});
+        let second_original = originals.join("second-original.jxl");
+        std::fs::write(&second_original, b"synthetic bytes")?;
+        let second_probe = FastImgLibraryAssetProbe {
+            uuid: "new-2".into(),
+            path: second_original,
+            ..probe.clone()
+        };
+        let assets = verify_checkpoint_window(
+            std::slice::from_ref(entry),
+            &committed_pairs(&request, &reply)?,
+            &mut |_| Ok(vec![second_probe.clone()]),
+            &mut super::super::path_has_quarantine_xattr,
+            |_| second_task.original_scope(Some(&library)),
+            &mut |_, _| Ok(()),
+            &mut PhotosImportProgress::new(["2.jxl"])?,
+        )?;
+        crate::fast_img_store::repair_commit_verified(&mut saved, &second, &assets[0])?;
         let saved = crate::pipeline::verification::read_marker(&working)?;
+        assert_eq!(sends.get(), 2);
+        let history = saved.photos_submission_history().unwrap();
+        assert_eq!(
+            history
+                .intents
+                .iter()
+                .map(|intent| intent.output_rel.as_str())
+                .collect::<Vec<_>>(),
+            ["1.jxl", "2.jxl"]
+        );
         assert!(!crate::fast_img_store::photos_repair_active(&saved));
-        assert_eq!(saved.photos_imported_assets[0], healthy[0]);
-        assert_eq!(saved.photos_imported_assets[2], healthy[1]);
+        PrimaryCleanupJournal::open(&saved)?;
+        assert!(saved.src_dir.join("1.jpg").is_file() && saved.src_dir.join("2.jpg").is_file());
+        assert_eq!(saved.photos_imported_assets[0], healthy);
+        assert_eq!(
+            saved.photos_imported_assets[2].photos_uuid.as_deref(),
+            Some("new-2")
+        );
         assert_eq!(
             saved.photos_imported_assets[1].photos_uuid.as_deref(),
             Some("new-1")
