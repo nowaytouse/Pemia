@@ -3237,6 +3237,211 @@ pub fn preflight_saved_photos_identifiers(marker: &WorkingCopyMarker) -> anyhow:
     )
 }
 
+/// Snapshot the exact absent primary UUIDs in the task's bound library.
+/// Presence is not a custody proof, and unsupported layouts cannot authorize repair.
+pub fn saved_missing_photos_identifiers(
+    marker: &WorkingCopyMarker,
+) -> anyhow::Result<Option<Vec<String>>> {
+    let library = marker
+        .photos_library_path
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("saved Photos task has no bound library"))?;
+    let selected = selected_photos_library(Some(library))?
+        .ok_or_else(|| anyhow::anyhow!("saved Photos task has no selected library"))?;
+    let pairs = photos_import_report_pairs_from_persisted_assets(&marker.photos_imported_assets)?;
+    let uuids = fast_img_import_probe_targets(&pairs)?
+        .into_iter()
+        .map(|target| target.osxphotos_uuid)
+        .collect::<Vec<_>>();
+    photos_original_lookup::inventory_saved_identifiers(
+        &uuids,
+        &selected,
+        fast_img_icloud_upload_verify_attempts(),
+        || std::thread::sleep(fast_img_icloud_upload_verify_delay()),
+    )
+}
+
+/// Repair only an explicitly approved missing-UUID inventory. A running repair
+/// resumes from its durable selection and never expands to newly absent UUIDs.
+#[cfg(target_os = "macos")]
+pub fn repair_saved_photos_identifiers(
+    marker: &mut WorkingCopyMarker,
+    approved: &[String],
+) -> anyhow::Result<()> {
+    use crate::pipeline::verification::{PhotosSubmissionBackend, PhotosSubmissionKind};
+    let _lock = acquire_photos_import_lock()?;
+    validate_fast_img_marker_path_contract(marker)?;
+    let selected = checkpoint_photos_library(marker)?
+        .ok_or_else(|| anyhow::anyhow!("repair requires the task's bound Photos library"))?;
+    require_active_photos_library(Some(&selected))?;
+    let active = crate::fast_img_store::photos_repair_active(marker);
+    let mut selected_assets = if active {
+        anyhow::ensure!(
+            approved.is_empty(),
+            "an active repair cannot accept a new selection"
+        );
+        marker
+            .photos_repair_history
+            .iter()
+            .filter(|record| record.replacement.is_none() && !record.restored)
+            .map(|record| record.old_receipt.clone())
+            .collect::<Vec<_>>()
+    } else {
+        let approved_set = approved.iter().cloned().collect::<BTreeSet<_>>();
+        anyhow::ensure!(
+            !approved_set.is_empty() && approved_set.len() == approved.len(),
+            "repair selection is empty or ambiguous"
+        );
+        let mut assets = Vec::new();
+        for asset in &marker.photos_imported_assets {
+            let id = asset
+                .photos_uuid
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("receipt missing UUID"))?;
+            if approved_set.contains(osxphotos_uuid_from_photos_import_identifier(id)?) {
+                assets.push(asset.clone());
+            }
+        }
+        anyhow::ensure!(
+            assets.len() == approved_set.len(),
+            "repair selection does not match saved receipts"
+        );
+        assets
+    };
+    let mut entries = Vec::new();
+    for asset in &selected_assets {
+        let mut matches = marker
+            .blake3_log
+            .iter()
+            .filter(|(source, entry)| marker_entry_out_rel(source, entry) == asset.rel_path);
+        let (source, entry) = matches
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("repair receipt has no output"))?;
+        anyhow::ensure!(
+            matches.next().is_none()
+                && entry.library_asset.as_deref() == Some(entry.out.as_str())
+                && asset.blake3 == entry.out,
+            "repair output receipt is ambiguous or changed"
+        );
+        let path = marker.working_copy.join(&asset.rel_path);
+        let mut file = crate::io_utils::open_regular_nofollow(&path)?;
+        let mut hash = blake3::Hasher::new();
+        hash.update_reader(&mut file)?;
+        anyhow::ensure!(
+            hash.finalize().to_hex().as_str() == entry.out,
+            "repair staging output hash changed"
+        );
+        let album_name = fast_img_optimized_import_album_name(marker, &asset.rel_path);
+        // A historical native request is sufficient to recover a missing album ID,
+        // but a name lookup is not sufficient to choose a repair destination.
+        let has_native_binding = marker.photos_submission_history().is_some_and(|history| {
+            history.intents.iter().enumerate().any(|(i, intent)| {
+                !history.confirmed_unsent.contains(&i)
+                    && intent.kind == PhotosSubmissionKind::Encoded
+                    && intent.source_rel == *source
+                    && intent.output_rel == asset.rel_path
+                    && intent.output_blake3 == entry.out
+                    && intent.album_name == album_name
+                    && intent.photos_library_path.as_deref() == Some(selected.as_path())
+                    && matches!(&intent.backend, PhotosSubmissionBackend::Native { .. })
+            })
+        });
+        anyhow::ensure!(
+            marker.photos_album_identifiers.contains_key(&album_name) || has_native_binding,
+            "repair has no prior bound album identifier"
+        );
+        entries.push(PhotosImportPendingEntry {
+            source_rel: source.clone(),
+            rel_path: asset.rel_path.clone(),
+            path,
+            album_name,
+            blake3_entry: entry.clone(),
+        });
+    }
+    let destinations = entries
+        .iter()
+        .map(|e| (e.path.clone(), e.album_name.clone()))
+        .collect::<Vec<_>>();
+    album_binding::prepare(marker, &destinations, Some(&selected))?;
+    album_binding::targets(&destinations, &marker.photos_album_identifiers)?;
+    if !active {
+        let actual = photos_original_lookup::inventory_saved_identifiers(
+            &photos_import_report_pairs_from_persisted_assets(&marker.photos_imported_assets)?
+                .iter()
+                .map(|(_, id)| osxphotos_uuid_from_photos_import_identifier(id).map(str::to_owned))
+                .collect::<Result<Vec<_>>>()?,
+            &selected,
+            1,
+            || unreachable!(),
+        )?
+        .ok_or_else(|| {
+            anyhow::anyhow!("Photos layout cannot establish exact missing identifiers")
+        })?;
+        let actual = actual.into_iter().collect::<BTreeSet<_>>();
+        let consent = approved.iter().cloned().collect::<BTreeSet<_>>();
+        if !actual.is_subset(&consent) {
+            // No submission has been made. Ask for consent against the new inventory.
+            return Err(MissingPhotosIdentifiers {
+                requested: marker.photos_imported_assets.len(),
+                missing: actual.len(),
+            }
+            .into());
+        }
+        let restored = selected_assets
+            .iter()
+            .filter(|asset| {
+                asset
+                    .photos_uuid
+                    .as_deref()
+                    .and_then(|id| osxphotos_uuid_from_photos_import_identifier(id).ok())
+                    .is_some_and(|id| !actual.contains(id))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if !restored.is_empty() {
+            reverify_checkpointed_photos_assets(
+                marker,
+                &restored,
+                &mut |ids| query_selected_photos_asset_probes(ids, Some(&selected)),
+                &mut path_has_quarantine_xattr,
+            )?;
+        }
+        selected_assets.retain(|asset| !restored.contains(asset));
+        entries.retain(|entry| {
+            selected_assets
+                .iter()
+                .any(|asset| asset.rel_path == entry.rel_path)
+        });
+        if actual.is_empty() {
+            return Ok(());
+        }
+        native_checkpoint::require_repair_backend()?;
+        crate::fast_img_store::begin_photos_repair(
+            marker,
+            &actual.into_iter().collect::<Vec<_>>(),
+        )?;
+    }
+    for (entry, old) in entries.into_iter().zip(&selected_assets) {
+        let mut file = crate::io_utils::open_regular_nofollow(&entry.path)?;
+        let mut hash = blake3::Hasher::new();
+        hash.update_reader(&mut file)?;
+        anyhow::ensure!(
+            hash.finalize().to_hex().as_str() == entry.blake3_entry.out,
+            "repair staging output changed before submission"
+        );
+        native_checkpoint::repair_one(marker, entry, old, &selected)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn repair_saved_photos_identifiers(
+    _marker: &mut WorkingCopyMarker,
+    _approved: &[String],
+) -> anyhow::Result<()> {
+    anyhow::bail!("Photos repair requires macOS and the PhotoKit helper")
+}
+
 fn check_saved_photos_identifiers(
     assets: &[LibraryAssetRecord],
     library: &Path,

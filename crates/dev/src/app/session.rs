@@ -313,6 +313,12 @@ impl AppSession {
             "unsupported fast-img result schema"
         );
         let missing_identifiers = report.get("final_photos_identifiers_missing");
+        if let Some(declined) = report.get("photos_repair_declined") {
+            anyhow::ensure!(
+                declined.as_bool() == Some(true) && missing_identifiers.is_some(),
+                "Photos repair decision has no matching missing-identifier report"
+            );
+        }
         if let Some(value) = missing_identifiers {
             let requested = value["requested"]
                 .as_u64()

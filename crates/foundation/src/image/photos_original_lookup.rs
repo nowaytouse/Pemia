@@ -195,14 +195,14 @@ impl Reader {
 
     /// A missing identifier can block a long resumed Gate 2. Check the full set
     /// in one fresh snapshot before any decoder or file hashes, without granting custody.
-    fn missing_identifiers(&self, uuids: &[String]) -> Result<Option<usize>> {
+    fn missing_identifiers(&self, uuids: &[String]) -> Result<Option<Vec<String>>> {
         self.with_snapshot(|conn, unsupported| {
             if unsupported.is_some() {
                 return Ok(None); // Use the ordinary verifier for older layouts.
             }
             let mut statement =
                 conn.prepare_cached("SELECT ZUUID FROM ZASSET WHERE ZUUID=?1 LIMIT 2")?;
-            let mut missing = 0;
+            let mut missing = Vec::new();
             for uuid in uuids {
                 let mut rows = statement.query([uuid])?;
                 if let Some(row) = rows.next()? {
@@ -211,7 +211,7 @@ impl Reader {
                         "Photos custody query returned an ambiguous or unexpected UUID"
                     );
                 } else {
-                    missing += 1;
+                    missing.push(uuid.clone());
                 }
             }
             Ok(Some(missing))
@@ -219,35 +219,48 @@ impl Reader {
     }
 }
 
-pub(super) fn check_saved_identifiers(
+/// Inventory the final snapshot of a bounded retry. None means the schema is
+/// unsupported and cannot establish absence.
+pub(super) fn inventory_saved_identifiers(
     uuids: &[String],
     library: &Path,
     attempts: usize,
     mut wait: impl FnMut(),
-) -> Result<()> {
+) -> Result<Option<Vec<String>>> {
     validate_uuids(uuids)?;
     let reader = Reader::open(library)?;
     let mut retries = attempts.saturating_sub(1);
     loop {
         crate::batch_control::checkpoint()?;
         let Some(missing) = reader.missing_identifiers(uuids)? else {
-            return Ok(());
+            return Ok(None);
         };
-        if missing == 0 {
-            return Ok(());
+        if missing.is_empty() || retries == 0 {
+            return Ok(Some(missing));
         }
-        if retries == 0 {
-            return Err(MissingPhotosIdentifiers {
-                requested: uuids.len(),
-                missing,
-            }
-            .into());
-        }
-        tracing::info!(target: "photos_import", retries, missing, requested=uuids.len(),
+        tracing::info!(target: "photos_import", retries, missing=missing.len(), requested=uuids.len(),
             "Waiting for saved Photos identifiers before final verification");
         retries -= 1;
         wait();
     }
+}
+
+pub(super) fn check_saved_identifiers(
+    uuids: &[String],
+    library: &Path,
+    attempts: usize,
+    wait: impl FnMut(),
+) -> Result<()> {
+    if let Some(missing) = inventory_saved_identifiers(uuids, library, attempts, wait)?
+        && !missing.is_empty()
+    {
+        return Err(MissingPhotosIdentifiers {
+            requested: uuids.len(),
+            missing: missing.len(),
+        }
+        .into());
+    }
+    Ok(())
 }
 
 fn unsupported_layout(conn: &Connection) -> Result<Option<&'static str>> {
@@ -418,11 +431,18 @@ mod tests {
         let error = check_saved_identifiers(&uuids, &library, 2, || waits += 1).unwrap_err();
         let absent = error.downcast::<MissingPhotosIdentifiers>()?;
         assert_eq!((absent.requested, absent.missing, waits), (3, 2, 1));
-        check_saved_identifiers(&uuids, &library, 2, || {
+        assert_eq!(
+            inventory_saved_identifiers(&uuids, &library, 1, || unreachable!())?.unwrap(),
+            vec!["UUID-B", "UUID-C"]
+        );
+        let final_missing = inventory_saved_identifiers(&uuids, &library, 2, || {
             writer
-                .execute_batch("INSERT INTO ZASSET(Z_PK,ZUUID) VALUES (2,'UUID-B'),(3,'UUID-C')")
+                .execute_batch("INSERT INTO ZASSET(Z_PK,ZUUID) VALUES (2,'UUID-B')")
                 .unwrap();
         })?;
+        assert_eq!(final_missing.unwrap(), vec!["UUID-C"]);
+        writer.execute_batch("INSERT INTO ZASSET(Z_PK,ZUUID) VALUES (3,'UUID-C')")?;
+        check_saved_identifiers(&uuids, &library, 1, || unreachable!())?;
         // Presence alone conveys no custody. The newly visible rows have no original resources.
         assert!(query(&uuids, &library).is_err());
         writer.execute("INSERT INTO ZASSET(Z_PK,ZUUID) VALUES (4,'UUID-B')", [])?;

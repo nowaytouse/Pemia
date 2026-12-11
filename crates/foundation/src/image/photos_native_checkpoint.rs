@@ -392,6 +392,123 @@ fn import_task(
     })
 }
 
+/// Run one repair in an isolated, deterministic journal namespace. The old
+/// receipt stays authoritative until the newly returned original is verified.
+pub(super) fn repair_one(
+    marker: &mut WorkingCopyMarker,
+    entry: PhotosImportPendingEntry,
+    old: &super::LibraryAssetRecord,
+    library: &Path,
+) -> Result<()> {
+    let result = (|| -> anyhow::Result<()> {
+        let old_uuid = old
+            .photos_uuid
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("repair receipt has no UUID"))?;
+        let identity = blake3::hash(&serde_json::to_vec(&(
+            "primary-photos-repair-v1",
+            &marker.started_at,
+            marker.src_dir.canonicalize()?,
+            marker.working_copy.canonicalize()?,
+            library.canonicalize()?,
+            &entry.source_rel,
+            &entry.rel_path,
+            &entry.blake3_entry.out,
+            old_uuid,
+        ))?)
+        .to_hex()
+        .to_string();
+        let plan = PhotosImportCheckpointPlan {
+            pending_entries: vec![entry],
+            proven_assets: Vec::new(),
+        };
+        let mut task = import_task(marker, Some(library), PhotosSubmissionKind::Encoded, &plan)?;
+        task.identity = identity;
+        task.expected = 1;
+        let directory = crate::process_lock::get_mfb_root()?
+            .join("photos-native")
+            .join(&task.identity);
+        // The store can restore a journal path using an earlier spelling of
+        // the state root. Keep every intent under this exact repair identity,
+        // even if its old location is gone: missing evidence must block resend.
+        task.pending_journals.retain(|path, _| {
+            path.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new(&task.identity))
+        });
+        // A journal without the pre-send marker intent cannot establish authority.
+        match std::fs::read_dir(&directory) {
+            Ok(files) => {
+                for file in files {
+                    let path = file?.path();
+                    anyhow::ensure!(
+                        task.pending_journals.contains_key(&path),
+                        "repair journal has no matching durable submission intent"
+                    );
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        if task.pending_journals.is_empty() {
+            let uuid = osxphotos_uuid_from_photos_import_identifier(old_uuid)?.to_owned();
+            let absence = super::photos_original_lookup::inventory_saved_identifiers(
+                &[uuid],
+                library,
+                1,
+                || unreachable!(),
+            )?
+            .ok_or_else(|| anyhow::anyhow!("Photos layout cannot establish repair absence"))?;
+            if absence.is_empty() {
+                super::reverify_checkpointed_photos_assets(
+                    marker,
+                    std::slice::from_ref(old),
+                    &mut |ids| super::query_selected_photos_asset_probes(ids, Some(library)),
+                    &mut super::path_has_quarantine_xattr,
+                )?;
+                crate::fast_img_store::repair_retire_restored(marker, old)?;
+                return Ok(());
+            }
+        }
+        let imported = try_import_inner(
+            &task,
+            &plan,
+            &mut |ids| super::query_selected_photos_asset_probes(ids, Some(library)),
+            &mut super::path_has_quarantine_xattr,
+            Some(library),
+            &mut |entries, update| match update {
+                PhotosImportCheckpointUpdate::SubmissionIntent(request) => {
+                    super::submission_checkpoint::record_native(
+                        marker,
+                        entries,
+                        request,
+                        PhotosSubmissionKind::Encoded,
+                        None,
+                    )
+                }
+                PhotosImportCheckpointUpdate::Verified(assets) => {
+                    if assets.len() != 1 {
+                        return Err(ImgQualityError::AnalysisError(
+                            "repair verification returned an unexpected receipt count".into(),
+                        ));
+                    }
+                    crate::fast_img_store::repair_commit_verified(marker, old, &assets[0]).map_err(
+                        |error| {
+                            ImgQualityError::AnalysisError(format!(
+                                "repair receipt commit failed: {error:#}"
+                            ))
+                        },
+                    )
+                }
+            },
+        )?;
+        anyhow::ensure!(
+            imported.is_some(),
+            "PhotoKit helper is required for durable repair"
+        );
+        Ok(())
+    })();
+    result.map_err(|error| native_import_error(error, "PhotoKit repair"))
+}
+
 pub(super) fn try_import_originals(
     marker: &mut WorkingCopyMarker,
     candidates: &[super::PhotosImportCandidate],
@@ -622,6 +739,35 @@ fn resource_matches(
     Ok(recorded == expected)
 }
 
+fn configured_backend() -> anyhow::Result<String> {
+    let backend = if let Some(config) = crate::infra::runtime_config::active() {
+        match config.photos.backend {
+            crate::infra::runtime_config::PhotosBackend::Auto => "auto".to_string(),
+            crate::infra::runtime_config::PhotosBackend::Native => "photokit".to_string(),
+            crate::infra::runtime_config::PhotosBackend::Applescript => "applescript".to_string(),
+        }
+    } else {
+        std::env::var("MFB_PHOTOS_IMPORT_BACKEND").unwrap_or_else(|_| "auto".into())
+    };
+    anyhow::ensure!(
+        ["auto", "photokit", "applescript"].contains(&backend.as_str()),
+        "invalid MFB_PHOTOS_IMPORT_BACKEND"
+    );
+    Ok(backend)
+}
+
+pub(super) fn require_repair_backend() -> anyhow::Result<()> {
+    anyhow::ensure!(
+        configured_backend()? != "applescript",
+        "select the automatic or PhotoKit importer to repair missing Photos items"
+    );
+    anyhow::ensure!(
+        helper_app()?.is_some_and(|app| app.is_dir()),
+        "open the Pemia app containing the PhotoKit import helper to repair missing items"
+    );
+    Ok(())
+}
+
 fn helper_app() -> anyhow::Result<Option<PathBuf>> {
     if let Some(path) = std::env::var_os("MFB_PHOTOS_NATIVE_HELPER_APP") {
         return Ok(Some(PathBuf::from(path)));
@@ -798,19 +944,7 @@ where
     C: for<'a> FnMut(&[PhotosImportPendingEntry], PhotosImportCheckpointUpdate<'a>) -> Result<()>,
 {
     let direct_library = |_: &str| library.filter(|_| task.relocated_originals);
-    let backend = if let Some(config) = crate::infra::runtime_config::active() {
-        match config.photos.backend {
-            crate::infra::runtime_config::PhotosBackend::Auto => "auto".to_string(),
-            crate::infra::runtime_config::PhotosBackend::Native => "photokit".to_string(),
-            crate::infra::runtime_config::PhotosBackend::Applescript => "applescript".to_string(),
-        }
-    } else {
-        std::env::var("MFB_PHOTOS_IMPORT_BACKEND").unwrap_or_else(|_| "auto".into())
-    };
-    anyhow::ensure!(
-        ["auto", "photokit", "applescript"].contains(&backend.as_str()),
-        "invalid MFB_PHOTOS_IMPORT_BACKEND"
-    );
+    let backend = configured_backend()?;
     let state = crate::process_lock::get_mfb_root()?.join("photos-native");
     let journals = state.join(&task.identity);
     let mut journal_files = match std::fs::read_dir(&journals) {
@@ -1139,6 +1273,220 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::os::unix::process::ExitStatusExt as _;
+
+    #[test]
+    fn selective_repair_resumes_committed_request_without_resending() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("source");
+        let working = root.path().join("working");
+        let library = root.path().join("synthetic.photoslibrary");
+        std::fs::create_dir_all(&source)?;
+        std::fs::create_dir_all(&working)?;
+        std::fs::create_dir_all(&library)?;
+        let _store = crate::mfb_sqlite_store::set_test_store_path_for_tests(
+            root.path().join("state.sqlite"),
+        );
+        let mut marker = WorkingCopyMarker::new(source, working.clone(), 3);
+        marker.photos_library_path = Some(library.clone());
+        marker
+            .photos_album_identifiers
+            .insert("Bound album".into(), "album-id".into());
+        let digest = blake3::hash(b"synthetic bytes").to_hex().to_string();
+        let mut entries = Vec::new();
+        for index in 0..3 {
+            let source_rel = format!("{index}.jpg");
+            let rel_path = format!("{index}.gif");
+            let path = working.join(&rel_path);
+            std::fs::write(&path, b"synthetic bytes")?;
+            let hash = super::super::Blake3Entry {
+                src: digest.clone(),
+                out: digest.clone(),
+                out_rel: Some(rel_path.clone()),
+                library_asset: Some(digest.clone()),
+            };
+            marker.blake3_log.insert(source_rel.clone(), hash.clone());
+            marker
+                .photos_imported_assets
+                .push(super::super::LibraryAssetRecord {
+                    rel_path: rel_path.clone(),
+                    blake3: digest.clone(),
+                    photos_uuid: Some(format!("old-{index}")),
+                    ..Default::default()
+                });
+            entries.push(PhotosImportPendingEntry {
+                source_rel,
+                rel_path,
+                path,
+                album_name: "Bound album".into(),
+                blake3_entry: hash,
+            });
+        }
+        super::super::write_marker_atomic(&marker)?;
+        let old = marker.photos_imported_assets[1].clone();
+        let healthy = [
+            marker.photos_imported_assets[0].clone(),
+            marker.photos_imported_assets[2].clone(),
+        ];
+        crate::fast_img_store::begin_photos_repair(&mut marker, &["old-1".into()])?;
+        let repair_entry = entries[1].clone();
+        let request = import_request(
+            std::slice::from_ref(&repair_entry),
+            0,
+            &BTreeMap::from([("Bound album".to_string(), "album-id")]),
+            &[],
+            &root.path().join("journal"),
+        )?;
+        let sends = Cell::new(0);
+        begin_checkpointed_request(
+            Some(&library),
+            std::slice::from_ref(&repair_entry),
+            &request,
+            &mut |selected, update| match update {
+                PhotosImportCheckpointUpdate::SubmissionIntent(request) => {
+                    super::super::submission_checkpoint::record_native(
+                        &mut marker,
+                        selected,
+                        request,
+                        PhotosSubmissionKind::Encoded,
+                        None,
+                    )
+                }
+                PhotosImportCheckpointUpdate::Verified(_) => unreachable!(),
+            },
+            |_| {
+                sends.set(sends.get() + 1);
+                Ok(())
+            },
+        )?;
+        assert_eq!(sends.get(), 1);
+        // Simulate termination after Photos commits but before the receipt is written.
+        let mut marker = crate::pipeline::verification::read_marker(&working)?;
+        let journal = serde_json::json!({"version": 1, "batchID": "batch-0", "state": "committed",
+            "request": request, "identities": [{"entryID": "1.gif", "localIdentifier": "new-1/L0/001"}]});
+        let pending = BTreeMap::from([(repair_entry.rel_path.clone(), repair_entry)]);
+        let (recovered, pairs) = journal_pending_entries(
+            &request,
+            committed_pairs(&request, &journal)?,
+            &pending,
+            &BTreeMap::new(),
+            false,
+        )?;
+        let original = root.path().join("photos-original.gif");
+        std::fs::write(&original, b"synthetic bytes")?;
+        let probe = FastImgLibraryAssetProbe {
+            uuid: "new-1".into(),
+            path: original,
+            ismissing: false,
+            iscloudasset: true,
+            incloud: Some(true),
+        };
+        let mut progress = PhotosImportProgress::new(["1.gif"])?;
+        verify_checkpoint_window(
+            &recovered,
+            &pairs,
+            &mut |_| Ok(vec![probe.clone()]),
+            &mut |_| Ok(false),
+            |_| None,
+            &mut |_, update| match update {
+                PhotosImportCheckpointUpdate::Verified(assets) => {
+                    crate::fast_img_store::repair_commit_verified(&mut marker, &old, &assets[0])
+                        .map_err(|error| ImgQualityError::AnalysisError(error.to_string()))
+                }
+                PhotosImportCheckpointUpdate::SubmissionIntent(_) => {
+                    panic!("recovery must not send")
+                }
+            },
+            &mut progress,
+        )?;
+        assert_eq!(sends.get(), 1);
+        let saved = crate::pipeline::verification::read_marker(&working)?;
+        assert!(!crate::fast_img_store::photos_repair_active(&saved));
+        assert_eq!(saved.photos_imported_assets[0], healthy[0]);
+        assert_eq!(saved.photos_imported_assets[2], healthy[1]);
+        assert_eq!(
+            saved.photos_imported_assets[1].photos_uuid.as_deref(),
+            Some("new-1")
+        );
+        assert_eq!(saved.photos_repair_history[0].old_receipt, old);
+        Ok(())
+    }
+
+    #[test]
+    fn repair_journal_recovers_one_exact_output_and_checks_original_bytes() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let staging = root.path().join("selected.gif");
+        let original = root.path().join("photos-original.gif");
+        std::fs::write(&staging, b"repair synthetic bytes")?;
+        std::fs::write(&original, b"repair synthetic bytes")?;
+        let mut hash = super::super::Blake3Entry::default();
+        hash.out = blake3::hash(b"repair synthetic bytes").to_hex().to_string();
+        let entry = PhotosImportPendingEntry {
+            source_rel: "selected.jpg".into(),
+            rel_path: "selected.gif".into(),
+            path: staging,
+            album_name: "Bound album".into(),
+            blake3_entry: hash,
+        };
+        let request = serde_json::json!({"version": 1, "batchID": "repair-1", "assets": [
+            {"entryID": entry.rel_path, "resources": [resource(&entry)?]}
+        ]});
+        let journal = serde_json::json!({"version": 1, "batchID": "repair-1", "state": "committed",
+            "request": request, "identities": [{"entryID": entry.rel_path, "localIdentifier": "new-id/L0/001"}]});
+        let pairs = committed_pairs(&request, &journal)?;
+        let pending = BTreeMap::from([(entry.rel_path.clone(), entry)]);
+        let (entries, recovered) =
+            journal_pending_entries(&request, pairs, &pending, &BTreeMap::new(), false)?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            recovered,
+            vec![("selected.gif".into(), "new-id/L0/001".into())]
+        );
+        let probe = FastImgLibraryAssetProbe {
+            uuid: "new-id".into(),
+            path: original.clone(),
+            ismissing: false,
+            iscloudasset: true,
+            incloud: Some(true),
+        };
+        let checkpointed = Cell::new(false);
+        let mut progress = PhotosImportProgress::new(["selected.gif"])?;
+        let proof = verify_checkpoint_window(
+            &entries,
+            &recovered,
+            &mut |_| Ok(vec![probe.clone()]),
+            &mut |_| Ok(false),
+            |_| None,
+            &mut |_, update| {
+                assert!(matches!(update, PhotosImportCheckpointUpdate::Verified(_)));
+                checkpointed.set(true);
+                Ok(())
+            },
+            &mut progress,
+        )?;
+        assert!(checkpointed.get());
+        assert_eq!(proof[0].photos_uuid.as_deref(), Some("new-id"));
+        std::fs::write(&original, b"altered bytes")?;
+        let mut progress = PhotosImportProgress::new(["selected.gif"])?;
+        assert!(
+            verify_checkpoint_window(
+                &entries,
+                &recovered,
+                &mut |_| Ok(vec![probe.clone()]),
+                &mut |_| Ok(false),
+                |_| None,
+                &mut |_, _| panic!("changed original must not commit"),
+                &mut progress
+            )
+            .is_err()
+        );
+        let mut changed = request;
+        changed["assets"][0]["resources"][0]["blake3"] = serde_json::json!("changed");
+        assert!(
+            journal_pending_entries(&changed, recovered, &pending, &BTreeMap::new(), false)
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn native_request_is_persisted_before_send_and_write_failure_prevents_submission()

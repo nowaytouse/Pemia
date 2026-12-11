@@ -58,6 +58,19 @@ pub struct LibraryAssetRecord {
     pub gif_photos_quarantine_blake3: Option<String>,
 }
 
+/// Audit trail for a user-approved repair of one missing primary Photos asset.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PhotosRepairRecord {
+    pub old_receipt: LibraryAssetRecord,
+    pub replacement: Option<LibraryAssetRecord>,
+    #[serde(default)]
+    pub restored: bool,
+    pub submission_count: usize,
+    pub library: PathBuf,
+    pub albums_blake3: String,
+}
+
 impl LibraryAssetRecord {
     /// Match original or XMP-enriched Photos bytes to the admitted sidecar.
     #[must_use]
@@ -5062,6 +5075,9 @@ pub struct WorkingCopyMarker {
     /// Primary fast-img Photos assets, including UUIDs needed for fresh resume verification.
     #[serde(default)]
     pub photos_imported_assets: Vec<LibraryAssetRecord>,
+    /// Repair records remain audit evidence after the current receipt is replaced.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) photos_repair_history: Vec<PhotosRepairRecord>,
     /// Append-only evidence survives failure isolation, cleanup, and retry.
     /// Missing historical coverage is retained rather than upgraded on read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5303,6 +5319,7 @@ impl WorkingCopyMarker {
             tier2_imported_assets: Vec::new(),
             tier2_in_progress: false,
             photos_imported_assets: Vec::new(),
+            photos_repair_history: Vec::new(),
             photos_submission_history: Some(PhotosSubmissionHistory {
                 schema: 1,
                 complete_from_creation: true,

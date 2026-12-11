@@ -17,6 +17,71 @@ fn state_guard(root: &Path) -> crate::common_utils::EnvGuard {
 }
 
 #[test]
+fn photos_repair_preserves_receipts_and_rejects_stale_snapshots() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let _store = crate::mfb_sqlite_store::set_test_store_path_for_tests(root.join("state.sqlite"));
+    let mut marker = complete_marker(&root)?;
+    marker.photos_imported_assets[0].photos_uuid = Some("synthetic-primary-uuid/L0/001".into());
+    write_marker(&marker)?;
+    let original = marker.photos_imported_assets[0].clone();
+    let stale = marker.clone();
+    begin_photos_repair(&mut marker, &["synthetic-primary-uuid".into()])?;
+    assert!(photos_repair_active(&marker));
+    let mut with_prior_cleanup_intent = marker.clone();
+    with_prior_cleanup_intent.primary_cleanup_journal = true;
+    with_prior_cleanup_intent.tier2_cleanup_journal = true;
+    assert!(validate_primary_cleanup_resume(&with_prior_cleanup_intent, &BTreeMap::new()).is_err());
+    assert!(validate_tier2_cleanup_resume(&with_prior_cleanup_intent).is_err());
+    assert_eq!(
+        read_marker(&marker.working_copy)?.photos_imported_assets[0],
+        original
+    );
+    assert!(write_marker(&stale).is_err());
+    let mut replacement = original.clone();
+    replacement.photos_uuid = Some("replacement/L0/001".into());
+    let mut bad = replacement.clone();
+    bad.blake3 = digest(b"wrong output");
+    assert!(repair_commit_verified(&mut marker, &original, &bad).is_err());
+    assert_eq!(
+        read_marker(&marker.working_copy)?.photos_imported_assets[0],
+        original
+    );
+    repair_commit_verified(&mut marker, &original, &replacement)?;
+    assert!(!photos_repair_active(&marker));
+    let saved = read_marker(&marker.working_copy)?;
+    assert_eq!(saved.photos_imported_assets[0], replacement);
+    assert_eq!(saved.photos_repair_history[0].old_receipt, original);
+    assert_eq!(saved.delete_source, stale.delete_source);
+    let mut refreshed = saved;
+    refreshed.photos_imported_assets[0].sync_status = "icloud".into();
+    write_marker(&refreshed)?;
+    let mut stale_uuid = refreshed.clone();
+    stale_uuid.photos_imported_assets[0].photos_uuid = original.photos_uuid.clone();
+    assert!(write_marker(&stale_uuid).is_err());
+    assert!(write_marker(&stale).is_err());
+    assert!(repair_commit_verified(&mut marker, &original, &replacement).is_err());
+    Ok(())
+}
+
+#[test]
+fn restored_photos_repair_keeps_old_receipt() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let _store = crate::mfb_sqlite_store::set_test_store_path_for_tests(root.join("state.sqlite"));
+    let mut marker = complete_marker(&root)?;
+    write_marker(&marker)?;
+    let old = marker.photos_imported_assets[0].clone();
+    begin_photos_repair(&mut marker, &[old.photos_uuid.clone().unwrap()])?;
+    repair_retire_restored(&mut marker, &old)?;
+    assert!(!photos_repair_active(&marker));
+    let saved = read_marker(&marker.working_copy)?;
+    assert_eq!(saved.photos_imported_assets[0], old);
+    assert!(saved.photos_repair_history[0].restored);
+    Ok(())
+}
+
+#[test]
 fn legacy_cleanup_authorization_requires_exact_unfinished_snapshot() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().canonicalize()?;

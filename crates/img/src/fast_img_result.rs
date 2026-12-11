@@ -147,6 +147,21 @@ impl std::fmt::Display for OriginalVerificationDeferred {
 }
 impl std::error::Error for OriginalVerificationDeferred {}
 
+#[derive(Debug)]
+pub(super) struct PhotosRepairDeclined(pub foundation::fast_img::MissingPhotosIdentifiers);
+
+impl std::fmt::Display for PhotosRepairDeclined {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Photos repair deferred by user; sources and checkpoint retained")
+    }
+}
+
+impl std::error::Error for PhotosRepairDeclined {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 #[derive(Debug, serde::Serialize)]
 struct MissingPhotosIdentifiersReport {
     requested: usize,
@@ -198,6 +213,8 @@ struct Report {
     finalization_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     final_photos_identifiers_missing: Option<MissingPhotosIdentifiersReport>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    photos_repair_declined: bool,
     #[serde(skip)]
     settled_original_failures: Option<usize>,
 }
@@ -582,6 +599,7 @@ impl Report {
             retained_only_complete,
             finalization_error: None,
             final_photos_identifiers_missing: None,
+            photos_repair_declined: false,
             settled_original_failures: (marker.is_delivery_complete()
                 && anonymous_original_failures == 0)
                 .then_some(marker.tier2_failed_sources.len()),
@@ -647,6 +665,10 @@ impl Report {
                         })
                 })
         });
+        self.photos_repair_declined = self.final_photos_identifiers_missing.is_some()
+            && execution
+                .as_ref()
+                .is_err_and(anyhow::Error::is::<PhotosRepairDeclined>);
         self.finalization_error = execution.as_ref().err().and_then(|error| {
             let isolated_file_failures =
                 error
@@ -754,8 +776,13 @@ pub(super) fn finish(
         report.unprocessed,
     );
     if let Some(missing) = &report.final_photos_identifiers_missing {
+        let next = if report.photos_repair_declined {
+            "repair deferred by user; resume the saved task to choose again"
+        } else {
+            "resume the saved task in Pemia to review repair options"
+        };
         println!(
-            "[RESULT  ] Photos custody incomplete: {} of {} saved identifiers missing; identifier matches are not current byte verification; check and restore missing items before resuming",
+            "[RESULT  ] Photos custody incomplete: {} of {} saved identifiers missing; {next}",
             missing.missing, missing.requested
         );
         println!(
@@ -1178,6 +1205,18 @@ mod tests {
             true,
         );
         assert!(report.final_photos_identifiers_missing.is_some());
+        assert!(!report.photos_repair_declined);
+        let declined = PhotosRepairDeclined(foundation::fast_img::MissingPhotosIdentifiers {
+            requested: 3,
+            missing: 2,
+        });
+        report.record_execution(
+            &Err(anyhow::Error::new(declined).context("resumed Gate 2")),
+            true,
+        );
+        let json = serde_json::to_value(&report)?;
+        assert_eq!(json["photos_repair_declined"], true);
+        assert_eq!(json["final_photos_identifiers_missing"]["missing"], 2);
         Ok(())
     }
 

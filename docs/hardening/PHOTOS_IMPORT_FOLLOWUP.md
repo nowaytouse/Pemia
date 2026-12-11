@@ -16,8 +16,12 @@ All benchmark media is generated; no private originals belong in this repository
   alone cannot establish which of two same-named albums received a submission.
 - On a resumed primary import, Gate 2 checks the saved identifiers against the bound
   Photos library before repeating local byte and pixel proofs. A missing identifier
-  stops cleanup and the receipt records how many were absent. Matching identifiers
-  still require the ordinary fresh original-resource checks before deletion.
+  pauses cleanup and prompts the GUI user to reimport just the missing items, recheck
+  the library after a manual restore, or keep the files and end this run. Repair
+  targets the recorded library and album identifier and checks the working copy against
+  its saved digest before submission. On interruption, the same task reconciles its
+  saved repair journal before sending more media. Strict final verification still
+  covers the entire delivery before cleanup.
 - An unfinished legacy Photos task can record a newly confirmed source-cleanup
   choice on explicit resume. The confirmation applies prospectively. Each
   deletion still requires current custody evidence. Completed tasks and

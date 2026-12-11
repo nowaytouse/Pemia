@@ -15789,6 +15789,96 @@ fn fast_img_finish_verification_deferral(
     Err(fast_img_result::VerificationDeferred.into())
 }
 
+/// An explicit recheck repeats only the library inventory. Consent belongs to the last set shown.
+fn fast_img_choose_photos_repair(
+    requested: usize,
+    mut inventory: impl FnMut() -> anyhow::Result<Option<Vec<String>>>,
+    mut ask: impl FnMut(
+        usize,
+        usize,
+    ) -> std::io::Result<Option<foundation::batch_control::PhotosRepairDecision>>,
+) -> anyhow::Result<Option<Vec<String>>> {
+    use foundation::batch_control::PhotosRepairDecision;
+    let mut reviewed = false;
+    loop {
+        let missing = inventory()?.unwrap_or_default();
+        if missing.is_empty() {
+            return Ok(reviewed.then(Vec::new));
+        }
+        let counts = foundation::fast_img::MissingPhotosIdentifiers {
+            requested,
+            missing: missing.len(),
+        };
+        println!(
+            "[PHOTOS  ] review required: {} of {} saved identifiers missing",
+            counts.missing, requested
+        );
+        match ask(requested, counts.missing)? {
+            Some(PhotosRepairDecision::Repair) => return Ok(Some(missing)),
+            Some(PhotosRepairDecision::Keep) => {
+                return Err(fast_img_result::PhotosRepairDeclined(counts).into());
+            }
+            Some(PhotosRepairDecision::Recheck) => reviewed = true,
+            None => return Err(counts.into()),
+        }
+    }
+}
+
+/// First reconcile any approved submission that may already have reached Photos.
+fn fast_img_review_saved_photos(marker: &mut WorkingCopyMarker) -> anyhow::Result<()> {
+    use foundation::fast_img::{repair_saved_photos_identifiers, saved_missing_photos_identifiers};
+
+    let pending = foundation::fast_img_store::photos_repair_active(marker);
+    if marker.photos_imported_assets.is_empty() || marker.photos_library_path.is_none() {
+        anyhow::ensure!(
+            !pending,
+            "pending Photos repair has no bound receipts; sources retained"
+        );
+        return Ok(());
+    }
+    if pending {
+        println!("[PHOTOS  ] resuming previously approved repair in the bound library");
+        runtime_cli::check_tool_runtime_snapshot()?;
+        repair_saved_photos_identifiers(marker, &[])?;
+    }
+    let mut reviewed = pending;
+    loop {
+        let Some(missing) = fast_img_choose_photos_repair(
+            marker.photos_imported_assets.len(),
+            || saved_missing_photos_identifiers(marker),
+            foundation::batch_control::request_photos_repair,
+        )?
+        else {
+            break;
+        };
+        reviewed = true;
+        if missing.is_empty() {
+            break;
+        }
+        runtime_cli::check_tool_runtime_snapshot()?;
+        let result = repair_saved_photos_identifiers(marker, &missing);
+        if result
+            .as_ref()
+            .is_err_and(anyhow::Error::is::<foundation::fast_img::MissingPhotosIdentifiers>)
+            && !foundation::fast_img_store::photos_repair_active(marker)
+        {
+            println!(
+                "[PHOTOS  ] missing items changed before submission; review the current selection"
+            );
+            continue;
+        }
+        result.context("repair missing Photos originals in the bound destination")?;
+        break;
+    }
+    if reviewed {
+        println!("[PHOTOS  ] continuing with fresh final verification");
+        if let Err(error) = foundation::batch_control::notify_photos_repair_verifying() {
+            tracing::warn!(%error, "could not update Photos repair progress in the GUI");
+        }
+    }
+    Ok(())
+}
+
 fn fast_img_run_verification_and_delivery_pipeline(
     context: &mut FastImgDeliveryContext<'_>,
 ) -> anyhow::Result<()> {
@@ -16201,8 +16291,8 @@ fn fast_img_run_verification_and_delivery_pipeline_inner(
     let final_gate = (|| -> anyhow::Result<FastImgPreparedSourceDeletion> {
         foundation::batch_control::checkpoint()?;
         if resuming_completed_import {
-            foundation::fast_img::preflight_saved_photos_identifiers(marker)
-                .context("Gate 2 saved Photos identifier preflight failed; sources retained")?;
+            fast_img_review_saved_photos(marker)
+                .context("Gate 2 saved Photos identifier review; sources retained")?;
         }
         println!(
             "[GATE 2  ] final verification: fresh local checks, then current Photos resources"
@@ -16237,11 +16327,22 @@ fn fast_img_run_verification_and_delivery_pipeline_inner(
                 .context("reverify and bind the resumed Photos delivery to its active library")?;
         }
         let final_candidates = build_fast_img_output_import_candidates(marker)?;
-        let fresh_result = reverify_media_outputs_in_library_with_quarantine(
-            &final_candidates,
-            &marker.photos_imported_assets,
-            marker.photos_library_path.as_deref(),
-        );
+        let read_current_originals = |marker: &WorkingCopyMarker| {
+            reverify_media_outputs_in_library_with_quarantine(
+                &final_candidates,
+                &marker.photos_imported_assets,
+                marker.photos_library_path.as_deref(),
+            )
+        };
+        let mut fresh_result = read_current_originals(marker);
+        // A Photos item can disappear after the inventory. Offer the same decision once,
+        // then re-read every original; the earlier local observations are checked below.
+        if let Err(foundation::unified_error::ImgQualityError::Other(error)) = &fresh_result
+            && error.is::<foundation::fast_img::MissingPhotosIdentifiers>()
+        {
+            fast_img_review_saved_photos(marker)?;
+            fresh_result = read_current_originals(marker);
+        }
         let (fresh_library, locations) = fresh_result
             .map_err(anyhow::Error::new)
             .context("Gate 2 fresh Photos UUID/resource verification failed; sources retained")?;
@@ -25038,6 +25139,43 @@ mod fast_img_hardening_tests {
         )?;
 
         assert_eq!(handle.imported_assets.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn photos_repair_review_uses_only_the_last_inventory() -> anyhow::Result<()> {
+        use foundation::batch_control::PhotosRepairDecision::{Keep, Recheck, Repair};
+        let mut snapshots = [
+            vec!["first".into(), "restored".into()],
+            vec!["first".into()],
+        ]
+        .into_iter();
+        let mut decisions = [Recheck, Repair].into_iter();
+        let mut dialog_counts = Vec::new();
+        let approved = super::fast_img_choose_photos_repair(
+            3,
+            || Ok(snapshots.next()),
+            |total, missing| {
+                dialog_counts.push((total, missing));
+                Ok(decisions.next())
+            },
+        )?;
+        assert_eq!(dialog_counts, [(3, 2), (3, 1)]);
+        assert_eq!(approved, Some(vec!["first".into()]));
+
+        let mut restored = [vec!["restored".into()], Vec::new()].into_iter();
+        let checked = super::fast_img_choose_photos_repair(
+            3,
+            || Ok(restored.next()),
+            |_, _| Ok(Some(Recheck)),
+        )?;
+        assert_eq!(checked, Some(Vec::new()));
+        let missing = || Ok(Some(vec!["absent".into()]));
+        let kept =
+            super::fast_img_choose_photos_repair(3, missing, |_, _| Ok(Some(Keep))).unwrap_err();
+        assert!(kept.is::<super::fast_img_result::PhotosRepairDeclined>());
+        let no_gui = super::fast_img_choose_photos_repair(3, missing, |_, _| Ok(None)).unwrap_err();
+        assert!(no_gui.is::<foundation::fast_img::MissingPhotosIdentifiers>());
         Ok(())
     }
 

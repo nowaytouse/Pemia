@@ -641,6 +641,10 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
         let missing: Int
     }
     let finalPhotosIdentifiersMissing: MissingPhotosIdentifiers?
+    let photosRepairDeclined: Bool?
+    var missingPhotosStatusKey: String {
+        photosRepairDeclined == true && failed == 0 ? "photos.repair.kept_title" : "result.final_photos_custody_failed"
+    }
     let photosDeliveryDeferred: Bool?
     let verificationDeferred: Bool?
     let originalVerificationDeferred: Bool?
@@ -686,6 +690,7 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
               let total = processingCountTotal(counts + [unprocessed]),
               let capacity = processingCountTotal([succeeded, unprocessed]),
               encoded >= 0, encoded <= capacity, photosVerified >= 0, photosVerified <= capacity else { return false }
+        if photosRepairDeclined == true && finalPhotosIdentifiersMissing == nil { return false }
         if let identifiers = finalPhotosIdentifiersMissing {
             guard identifiers.requested <= photosVerified,
                   identifiers.missing > 0, identifiers.missing <= identifiers.requested,
@@ -2301,7 +2306,7 @@ private struct HistoryEntry {
         if cleanupRecovery != nil || cleanupRecoveryInvalid {
             return finished?.outcome == "cancelled" ? "cleanup.recovery.stopped" : "cleanup.recovery.unconfirmed"
         }
-        if finalPhotosCustodyFailed { return "result.final_photos_custody_failed" }
+        if finalPhotosCustodyFailed, let receipt = fastDeliveries.first { return receipt.missingPhotosStatusKey }
         if hasVerificationFailure { return "result.unconfirmed" }
         if context?.advanced_photos == true, finished?.outcome == "completed",
            (advancedPhotosReceipt == nil || advancedPhotosInvalid || historyRecordsIncomplete) {
@@ -5363,7 +5368,17 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
         if entry.historicalOutputCleanupInvalid { lines += ["", localized("cleanup.historical.invalid")] }
         else if let historical = entry.historicalOutputCleanup, historical.needsAttention { lines += ["", historical.detail(privacy: true)] }
         for receipt in entry.fastDeliveries where receipt.isDeferred { lines += ["", receipt.deferredDetails] }
-        if !entry.fastDeliveryInvalid { lines += entry.fastDeliveries.compactMap { $0.photosImportActivity?.summary(verified: $0.photosVerified) } }
+        if !entry.fastDeliveryInvalid {
+            for receipt in entry.fastDeliveries {
+                if let identifiers = receipt.finalPhotosIdentifiersMissing {
+                    lines += ["", localized(receipt.photosRepairDeclined == true ? "result.photos_repair_declined" : "result.final_photos_custody_failed_detail",
+                                           String(identifiers.missing), String(identifiers.requested))]
+                }
+                if let activity = receipt.photosImportActivity {
+                    lines.append(activity.summary(verified: receipt.finalPhotosIdentifiersMissing == nil ? receipt.photosVerified : 0))
+                }
+            }
+        }
         if let receipt = entry.advancedPhotosReceipt, !entry.advancedPhotosInvalid { lines += ["", receipt.summary] }
         for invocation in entry.invocations {
             if let error = invocation.binary.diagnostic { lines += ["", row("worker_observation_error", error)] }
@@ -5525,8 +5540,8 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
                 let confirmedQuarantine = entry.confirmedPhotosQuarantine
                 for receipt in entry.fastDeliveries {
                     if let identifiers = receipt.finalPhotosIdentifiersMissing {
-                        lines += ["", localized("result.final_photos_custody_failed"),
-                                  localized("result.final_photos_custody_failed_detail", String(identifiers.missing), String(identifiers.requested))]
+                        lines += ["", localized(receipt.missingPhotosStatusKey),
+                                  localized(receipt.photosRepairDeclined == true ? "result.photos_repair_declined" : "result.final_photos_custody_failed_detail", String(identifiers.missing), String(identifiers.requested))]
                     }
                     if receipt.finalPhotosIdentifiersMissing == nil, let original = receipt.originalDelivery {
                         lines += ["", localized("result.delivery_record_title"), original.summary]
@@ -8441,6 +8456,27 @@ func runProcessingHistorySelfTests() throws {
     try require(missingIdentifiersEntry.finalPhotosCustodyFailed
         && missingIdentifiersEntry.statusKey == "result.final_photos_custody_failed",
         "History lost the known Photos identifier blocker when other counts were incomplete")
+    let declinedReceipt = missingIdentifiersReceipt.merging(["photos_repair_declined": true]) { _, new in new }
+    let declined = try FastImgDeliveryReceipt.decode(payload("MFB_FAST_IMG_RESULT", declinedReceipt))
+    try require(declined?.photosRepairDeclined == true && declined?.finalPhotosIdentifiersMissing?.missing == 2,
+        "Declined Photos repair was lost from the saved delivery record")
+    let declinedEntry = try parsed([deferredContext,
+        payload("MFB_HISTORY_FAST_IMG_RESULT", declinedReceipt), deferredFinal]).entries[0]
+    let declinedText = localized("result.photos_repair_declined", "2", "3")
+    try require(declinedEntry.finalPhotosCustodyFailed
+        && ProcessingHistoryPanel.render(declinedEntry).contains(declinedText)
+        && ProcessingHistoryPanel.render(declinedEntry, privacy: true).contains(declinedText),
+        "Declined Photos repair was lost in normal or private history")
+    try require(declinedEntry.statusKey == "result.final_photos_custody_failed",
+        "Choosing to keep files hid an independent file failure")
+    let keptReceipt = declinedReceipt.merging(["failed": 0, "source_retained": 3,
+        "failed_sources_retained": 0, "failed_sources_verified": 0]) { _, new in new }
+    let keptEntry = try parsed([deferredContext, payload("MFB_HISTORY_FAST_IMG_RESULT", keptReceipt), deferredFinal]).entries[0]
+    try require(keptEntry.statusKey == "photos.repair.kept_title",
+        "A deliberate decision to keep files was not shown in the history title")
+    let invalidDeclined = deferredReceipt.merging(["photos_repair_declined": true]) { _, new in new }
+    try require((try? FastImgDeliveryReceipt.decode(payload("MFB_FAST_IMG_RESULT", invalidDeclined))) == nil,
+        "Declined Photos repair was accepted without missing identifiers")
     let deliveryEvent = try payload("MFB_HISTORY_FAST_IMG_RESULT", deferredReceipt)
     let pathProof: [String: Any] = ["invocation_id": "synthetic-call-1",
         "verified_relative_paths": ["nested/映像.jpg"]]

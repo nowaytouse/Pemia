@@ -283,6 +283,10 @@ pub fn validate_primary_cleanup_resume(
     marker: &WorkingCopyMarker,
     current_sources: &BTreeMap<String, String>,
 ) -> Result<bool> {
+    ensure!(
+        !super::photos_repair_active(marker),
+        "Source cleanup cannot resume during an unresolved Photos repair"
+    );
     if !marker.primary_cleanup_journal {
         return Ok(false);
     }
@@ -356,6 +360,10 @@ pub struct PrimaryCleanupJournal<'a> {
 
 impl<'a> PrimaryCleanupJournal<'a> {
     pub fn open(marker: &'a WorkingCopyMarker) -> Result<Self> {
+        ensure!(
+            !super::photos_repair_active(marker),
+            "Source cleanup is blocked while Photos repair remains unresolved"
+        );
         ensure!(
             marker.primary_cleanup_journal && gate1_complete_or_later(&marker.stage),
             "Primary cleanup requires a committed journal and delivery checkpoint"

@@ -8780,12 +8780,63 @@ private enum ProcessorReadiness: Equatable, Sendable {
     }
 }
 
+private struct PhotosRepairRequest: Decodable, Equatable {
+    let token: String
+    let requested: Int
+    let missing: Int
+
+    static func parse(_ data: Data) -> PhotosRepairRequest? {
+        guard let request = try? JSONDecoder().decode(Self.self, from: data),
+              request.token.utf8.count == 32,
+              request.token.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              request.requested > 0, request.missing > 0, request.missing <= request.requested
+        else { return nil }
+        return request
+    }
+}
+
+private enum PhotosRepairChoice: String {
+    case repair, recheck, stop
+
+    static func from(_ response: NSApplication.ModalResponse) -> Self {
+        switch response {
+        case .alertFirstButtonReturn: return .repair
+        case .alertSecondButtonReturn: return .recheck
+        default: return .stop
+        }
+    }
+}
+
+@MainActor
+private func makePhotosRepairAlert(for request: PhotosRepairRequest) -> NSAlert {
+    let alert = NSAlert()
+    alert.alertStyle = .warning
+    alert.messageText = localized("photos.repair.title")
+    alert.informativeText = localized("photos.repair.info", String(request.missing), String(request.requested))
+    alert.addButton(withTitle: localized("photos.repair.action", String(request.missing)))
+    alert.addButton(withTitle: localized("photos.repair.recheck"))
+    alert.addButton(withTitle: localized("photos.repair.stop"))
+    alert.buttons[0].keyEquivalent = ""
+    alert.buttons[1].keyEquivalent = "\r"
+    alert.buttons[2].keyEquivalent = "\u{1b}"
+    alert.window.defaultButtonCell = alert.buttons[1].cell as? NSButtonCell
+    return alert
+}
+
 @MainActor
 private final class NativeHost {
     private let readOnly: Bool
     init(readOnly: Bool = isDebugWindow) { self.readOnly = readOnly }
     var onLog: ((String) -> Void)?
     var onCompletion: ((Result<String, Error>) -> Void)?
+    var onPhotosRepairRequest: ((PhotosRepairRequest) -> Bool)?
+    var onPhotosRepairDismiss: (() -> Void)?
+    var onPhotosRepairVerifying: (() -> Void)?
+    private var photosRepairVerificationAnnounced = false
+    private var photosRepairTimer: Timer?
+    private var photosRepairActive: PhotosRepairRequest?
+    private var photosRepairObserved: PhotosRepairRequest?
+    private var photosRepairSeen = Set<String>()
     private var activeProcess: Process?
     private var pendingLaunch = false
     private var launchGeneration = UUID()
@@ -8836,6 +8887,7 @@ private final class NativeHost {
         }
         controlState = state
         controlToken = token
+        if state == "cancelled" { stopPhotosRepairPolling() }
         if state == "cancelled", pendingLaunch {
             pendingLaunch = false
             launchGeneration = UUID()
@@ -8975,6 +9027,13 @@ private final class NativeHost {
             controlFile = directory.appendingPathComponent("control")
             try setControlState("running")
             environment["MFB_BATCH_CONTROL_FILE"] = controlFile!.path
+            if request.usesCheckpoint && request.shortestPath && !request.dryRun {
+                environment["PEMIA_PHOTOS_REPAIR_DIALOG"] = "1"
+                environment["PEMIA_PHOTOS_REPAIR_HOST_PID"] = String(ProcessInfo.processInfo.processIdentifier)
+            } else {
+                environment.removeValue(forKey: "PEMIA_PHOTOS_REPAIR_DIALOG")
+                environment.removeValue(forKey: "PEMIA_PHOTOS_REPAIR_HOST_PID")
+            }
             try setVerificationChoice(verificationChoice)
             environment["MFB_FAST_IMG_VERIFICATION_CHOICE_FILE"] = directory.appendingPathComponent("verification-choice").path
             process.environment = environment
@@ -8986,11 +9045,13 @@ private final class NativeHost {
             return
         }
         activeProcess = process
+        if request.usesCheckpoint && request.shortestPath && !request.dryRun { startPhotosRepairPolling() }
         let readers = DispatchGroup()
         stream(stdout.fileHandleForReading, prefix: "", group: readers)
         stream(stderr.fileHandleForReading, prefix: "ERR: ", group: readers)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             process.waitUntilExit()
+            DispatchQueue.main.async { self?.stopPhotosRepairPolling() }
             readers.wait()
             let status = process.terminationStatus
             let exitedNormally = process.terminationReason == .exit
@@ -9003,7 +9064,69 @@ private final class NativeHost {
         return String(decoding: try JSONEncoder().encode(ProcessorCommand.arguments(from: request)), as: UTF8.self)
     }
 
+    private func startPhotosRepairPolling() {
+        photosRepairSeen.removeAll()
+        photosRepairTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.pollPhotosRepairRequest() }
+        }
+    }
+
+    private func pollPhotosRepairRequest() {
+        guard activeProcess != nil, controlState != "cancelled",
+              let directory = controlFile?.deletingLastPathComponent() else { return }
+        if !photosRepairVerificationAnnounced,
+           (try? String(contentsOf: directory.appendingPathComponent("photos-repair-phase"), encoding: .utf8)) == "verifying" {
+            photosRepairVerificationAnnounced = true
+            onPhotosRepairVerifying?()
+        }
+        let current = (try? Data(contentsOf: directory.appendingPathComponent("photos-repair-request")))
+            .flatMap(PhotosRepairRequest.parse)
+        if let observed = photosRepairObserved, observed != current {
+            photosRepairObserved = nil
+            photosRepairActive = nil
+            onPhotosRepairDismiss?()
+        }
+        guard photosRepairActive == nil, let request = current, !photosRepairSeen.contains(request.token) else { return }
+        photosRepairVerificationAnnounced = false
+        photosRepairObserved = request
+        if onPhotosRepairRequest?(request) == true {
+            photosRepairActive = request
+            photosRepairSeen.insert(request.token)
+        }
+    }
+
+    @discardableResult
+    func respondToPhotosRepair(_ request: PhotosRepairRequest, choice: PhotosRepairChoice) throws -> Bool {
+        guard activeProcess != nil, controlState != "cancelled", photosRepairActive == request,
+              let directory = controlFile?.deletingLastPathComponent(),
+              let data = try? Data(contentsOf: directory.appendingPathComponent("photos-repair-request")),
+              PhotosRepairRequest.parse(data) == request else {
+            if photosRepairActive == request {
+                photosRepairActive = nil
+                photosRepairObserved = nil
+                onPhotosRepairDismiss?()
+            }
+            return false
+        }
+        let file = directory.appendingPathComponent("photos-repair-response")
+        try Data("\(request.token) \(choice.rawValue)".utf8).write(to: file, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        photosRepairActive = nil
+        photosRepairObserved = nil
+        return true
+    }
+
+    private func stopPhotosRepairPolling() {
+        photosRepairTimer?.invalidate()
+        photosRepairTimer = nil
+        photosRepairVerificationAnnounced = false
+        photosRepairActive = nil
+        photosRepairObserved = nil
+        onPhotosRepairDismiss?()
+    }
+
     private func removeControlFile() {
+        stopPhotosRepairPolling()
         guard let controlFile else { return }
         do { try FileManager.default.removeItem(at: controlFile.deletingLastPathComponent()) }
         catch { onLog?(localized("error.control_cleanup", error.localizedDescription)) }
@@ -9011,11 +9134,83 @@ private final class NativeHost {
     }
 
     func validateControlForSelfTest() throws {
+        let valid = Data("{\"token\":\"0123456789abcdef0123456789abcdef\",\"requested\":4,\"missing\":2}".utf8)
+        guard let repair = PhotosRepairRequest.parse(valid), repair.missing == 2,
+              PhotosRepairRequest.parse(Data("{\"token\":\"BAD\",\"requested\":4,\"missing\":2}".utf8)) == nil,
+              PhotosRepairRequest.parse(Data("{\"token\":\"0123456789abcdef0123456789abcdef\",\"requested\":1,\"missing\":2}".utf8)) == nil
+        else { throw HostError(message: "Invalid Photos repair request handling") }
+        let alert = makePhotosRepairAlert(for: repair)
+        guard alert.buttons.count == 3,
+              alert.buttons.map(\.title) == [localized("photos.repair.action", "2"), localized("photos.repair.recheck"), localized("photos.repair.stop")],
+              alert.buttons[1].keyEquivalent == "\r", alert.buttons[2].keyEquivalent == "\u{1b}",
+              alert.window.defaultButtonCell === alert.buttons[1].cell,
+              PhotosRepairChoice.from(.alertFirstButtonReturn) == .repair,
+              PhotosRepairChoice.from(.alertSecondButtonReturn) == .recheck,
+              PhotosRepairChoice.from(.alertThirdButtonReturn) == .stop,
+              PhotosRepairChoice.from(.cancel) == .stop else {
+            throw HostError(message: "Photos repair actions or keyboard defaults were not preserved")
+        }
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("mfb-control-test-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
         controlFile = directory.appendingPathComponent("control")
-        defer { removeControlFile() }
+        defer { activeProcess = nil; removeControlFile() }
+        activeProcess = Process()
+        var offered: [PhotosRepairRequest] = []
+        onPhotosRepairRequest = { offered.append($0); return true }
+        let requestFile = directory.appendingPathComponent("photos-repair-request")
+        let responseFile = directory.appendingPathComponent("photos-repair-response")
+        try valid.write(to: requestFile, options: .atomic)
+        pollPhotosRepairRequest()
+        pollPhotosRepairRequest()
+        guard offered == [repair] else { throw HostError(message: "Photos repair request was not offered exactly once") }
+        try respondToPhotosRepair(repair, choice: .repair)
+        guard try String(contentsOf: responseFile, encoding: .utf8) == "\(repair.token) repair" else {
+            throw HostError(message: "Photos repair response did not match its request")
+        }
+        var verificationNotices = 0
+        onPhotosRepairVerifying = { verificationNotices += 1 }
+        try Data("verifying".utf8).write(to: directory.appendingPathComponent("photos-repair-phase"), options: .atomic)
+        pollPhotosRepairRequest()
+        pollPhotosRepairRequest()
+        guard verificationNotices == 1 else { throw HostError(message: "Photos repair verification phase was not delivered exactly once") }
+        onPhotosRepairVerifying = nil
+        guard offered.count == 1 else { throw HostError(message: "Stale Photos repair request was reused") }
+        let nextData = Data("{\"token\":\"1123456789abcdef0123456789abcdef\",\"requested\":4,\"missing\":1}".utf8)
+        guard let next = PhotosRepairRequest.parse(nextData) else { throw HostError(message: "Invalid test request") }
+        try nextData.write(to: requestFile, options: .atomic)
+        pollPhotosRepairRequest()
+        try respondToPhotosRepair(repair, choice: .stop)
+        guard try String(contentsOf: responseFile, encoding: .utf8) == "\(repair.token) repair" else {
+            throw HostError(message: "Stale Photos repair response was accepted")
+        }
+        try respondToPhotosRepair(next, choice: .stop)
+        guard try String(contentsOf: responseFile, encoding: .utf8) == "\(next.token) stop" else {
+            throw HostError(message: "Photos repair stop response was not written")
+        }
+        let recheckData = Data("{\"token\":\"2123456789abcdef0123456789abcdef\",\"requested\":4,\"missing\":1}".utf8)
+        guard let recheck = PhotosRepairRequest.parse(recheckData) else { throw HostError(message: "Invalid recheck test request") }
+        try recheckData.write(to: requestFile, options: .atomic)
+        pollPhotosRepairRequest()
+        guard try respondToPhotosRepair(recheck, choice: .recheck),
+              try String(contentsOf: responseFile, encoding: .utf8) == "\(recheck.token) recheck" else {
+            throw HostError(message: "Photos recheck response was not written")
+        }
+        let vanishedData = Data("{\"token\":\"3123456789abcdef0123456789abcdef\",\"requested\":4,\"missing\":1}".utf8)
+        guard let vanished = PhotosRepairRequest.parse(vanishedData) else { throw HostError(message: "Invalid vanished test request") }
+        try vanishedData.write(to: requestFile, options: .atomic)
+        pollPhotosRepairRequest()
+        var dismissals = 0
+        onPhotosRepairDismiss = { dismissals += 1 }
+        try FileManager.default.removeItem(at: requestFile)
+        pollPhotosRepairRequest()
+        guard dismissals == 1, try !respondToPhotosRepair(vanished, choice: .repair),
+              try String(contentsOf: responseFile, encoding: .utf8) == "\(recheck.token) recheck" else {
+            throw HostError(message: "Vanished Photos request remained active or was answered")
+        }
+        onPhotosRepairDismiss = nil
+        activeProcess = nil
+        onPhotosRepairRequest = nil
         try setVerificationChoice("quick")
         let choiceFile = directory.appendingPathComponent("verification-choice")
         guard try String(contentsOf: choiceFile, encoding: .utf8) == "quick" else {
@@ -9220,6 +9415,10 @@ private final class AppController: NSObject, NSWindowDelegate {
     private let host = NativeHost()
     private let preferences: UserDefaults
     private let window: NSWindow
+    private var photosRepairAlert: NSAlert?
+    private var photosRepairWaitingToken: String?
+    private var photosRepairStatusKey: String?
+    private var photosRepairAttention: Int?
     private let titleLabel = NSTextField(labelWithString: "Pemia")
     private let logo = NSImageView()
     private var logoSize: [NSLayoutConstraint] = []
@@ -9548,6 +9747,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             setLocalizedStatus(host.isPaused ? "status.paused" : "status.pausing")
             return
         }
+        if let photosRepairStatusKey { setLocalizedStatus(photosRepairStatusKey); return }
         let elapsed = floor(max(0, ProcessInfo.processInfo.systemUptime - startedAt.uptime))
         let end = startedAt.date.addingTimeInterval(elapsed)
         if let duration = elapsedFormatter.string(from: startedAt.date, to: end) {
@@ -9943,7 +10143,64 @@ private final class AppController: NSObject, NSWindowDelegate {
         updateLogPresentation()
     }
 
+    private func showPhotosRepairStatus(_ key: String) {
+        photosRepairStatusKey = key
+        setLocalizedStatus(key)
+        let message = localized(key)
+        appendLog(message)
+        announce(message)
+    }
+
     private func configureHost() {
+        host.onPhotosRepairRequest = { [weak self] request in
+            guard let self else { return false }
+            if self.photosRepairWaitingToken != request.token {
+                self.photosRepairWaitingToken = request.token
+                self.showPhotosRepairStatus("photos.repair.waiting")
+                if !NSApp.isActive { self.photosRepairAttention = NSApp.requestUserAttention(.informationalRequest) }
+            }
+            guard self.window.attachedSheet == nil else { return false }
+            let alert = makePhotosRepairAlert(for: request)
+            self.photosRepairAlert = alert
+            alert.beginSheetModal(for: self.window) { [weak self] response in
+                guard let self, self.photosRepairAlert === alert else { return }
+                self.photosRepairAlert = nil
+                self.photosRepairWaitingToken = nil
+                if let attention = self.photosRepairAttention { NSApp.cancelUserAttentionRequest(attention); self.photosRepairAttention = nil }
+                do {
+                    let choice = PhotosRepairChoice.from(response)
+                    guard try self.host.respondToPhotosRepair(request, choice: choice) else {
+                        self.photosRepairStatusKey = nil
+                        self.refreshProcessingStatus()
+                        return
+                    }
+                    if choice == .stop { self.photosRepairStatusKey = nil; self.refreshProcessingStatus() }
+                    else {
+                        let key = choice == .repair ? "photos.repair.in_progress" : "photos.repair.rechecking"
+                        self.showPhotosRepairStatus(key)
+                    }
+                }
+                catch {
+                    // A failed response must not silently grant permission or strand the batch.
+                    self.appendLog(error.localizedDescription)
+                    self.stopProcessing()
+                }
+            }
+            return true
+        }
+        host.onPhotosRepairVerifying = { [weak self] in
+            guard let self else { return }
+            self.showPhotosRepairStatus("photos.repair.verifying")
+        }
+        host.onPhotosRepairDismiss = { [weak self] in
+            guard let self else { return }
+            self.photosRepairWaitingToken = nil
+            self.photosRepairStatusKey = nil
+            if let attention = self.photosRepairAttention { NSApp.cancelUserAttentionRequest(attention); self.photosRepairAttention = nil }
+            guard let alert = self.photosRepairAlert else { return }
+            self.photosRepairAlert = nil
+            self.window.endSheet(alert.window, returnCode: .cancel)
+        }
         host.onLog = { [weak self] text in self?.appendLog(text) }
         host.onCompletion = { [weak self] result in
             guard let self else { return }
@@ -10500,7 +10757,7 @@ private final class AppController: NSObject, NSWindowDelegate {
 
     private func previewFastImg(_ request: ProcessorRequest, context: String? = nil,
                                 afterMigration: Bool = false, inspectSavedPhotos: String? = nil,
-                                inspectFailedInputs: Bool = false,
+                                inspectFailedInputs: Bool = false, returnToConflict: ProcessorRequest? = nil,
                                 launch: ((ProcessorRequest) -> Void)? = nil) {
         guard !host.isRunning, !historyRemovalInProgress, configurationControlsEnabled else { return }
         do {
@@ -10584,7 +10841,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                             if canInspectFresh && selected == options.count, let previous = preview.previous {
                                 var freshRequest = request
                                 self.applyResumeDecision(fresh: true, to: &freshRequest, updateOptions: false)
-                                self.previewFastImg(freshRequest, context: context, inspectSavedPhotos: previous.output_path, launch: launch)
+                                self.previewFastImg(freshRequest, context: context, inspectSavedPhotos: previous.output_path, returnToConflict: request, launch: launch)
                                 return
                             }
                             guard options.indices.contains(selected), let output = options[selected].output else {
@@ -10613,6 +10870,26 @@ private final class AppController: NSObject, NSWindowDelegate {
                         }
                         launch(approved)
                     } catch {
+                        if inspectSavedPhotos != nil,
+                           FastImgConflictPreview.failureStatus(error) == localized("result.saved_photos_identifiers_missing") {
+                            self.setLocalizedStatus("result.saved_photos_identifiers_missing")
+                            let alert = NSAlert()
+                            alert.alertStyle = .warning
+                            alert.messageText = localized("photos.repair.title")
+                            alert.informativeText = localized(returnToConflict == nil
+                                ? "photos.repair.inspector_help" : "photos.repair.conflict_help")
+                            alert.addButton(withTitle: localized(returnToConflict == nil ? "alert.ok" : "photos.repair.return_conflict"))
+                            if returnToConflict != nil { alert.addButton(withTitle: localized("alert.cancel")) }
+                            let response = alert.runModal()
+                            if response == .alertFirstButtonReturn, let original = returnToConflict, let launch,
+                               self.preflightGeneration == generation, !self.host.isRunning, !self.historyRemovalInProgress {
+                                self.previewFastImg(original, context: context, launch: launch)
+                            } else if !self.pendingTargets.isEmpty {
+                                self.appendLog(localized("home.selection.remaining", String(self.pendingTargets.count + 1)))
+                                self.pendingTargets = []
+                            }
+                            return
+                        }
                         if !self.pendingTargets.isEmpty {
                             self.appendLog(localized("home.selection.remaining", String(self.pendingTargets.count + 1)))
                             self.pendingTargets = []
@@ -11767,7 +12044,9 @@ private final class AppController: NSObject, NSWindowDelegate {
         func decode() throws -> FastImgConflictPreview {
             try FastImgConflictPreview.decode(JSONSerialization.data(withJSONObject: fields), for: request)
         }
-        guard FastImgConflictPreview.failureStatus(HostError(message: "Error: MFB_RESUME_DESTINATION_CONFLICT: synthetic")) == localized("admission.resume_destination_changed"),
+        guard FastImgConflictPreview.failureStatus(HostError(message: "MFB_SAVED_PHOTOS_IDENTIFIERS_MISSING: synthetic")) == localized("result.saved_photos_identifiers_missing"),
+              FastImgConflictPreview.failureStatus(HostError(message: "/synthetic/MFB_SAVED_PHOTOS_IDENTIFIERS_MISSING: filename")) == nil,
+              FastImgConflictPreview.failureStatus(HostError(message: "Error: MFB_RESUME_DESTINATION_CONFLICT: synthetic")) == localized("admission.resume_destination_changed"),
               FastImgConflictPreview.failureStatus(HostError(message: "/synthetic/MFB_RESUME_DESTINATION_CONFLICT: filename")) == nil
         else { throw HostError(message: "Preflight conflict was not safely localized") }
         let preview = try decode()
@@ -12975,7 +13254,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         let pending = processingCountTotal(Array(batchResults.pendingTotals.values))
         let failures = processingCountTotal(batchResults.totals.values.map { $0[2] })
         let title: String
-        if custodyFailed { title = localized("result.final_photos_custody_failed") }
+        if custodyFailed, let receipt = batchResults.fastDeliveries.first { title = localized(receipt.missingPhotosStatusKey) }
         else if batchResults.mandatoryEvidenceConflict { title = batchResults.integritySummary ?? localized("result.unconfirmed") }
         else if cancelled { title = localized("status.stopped") }
         else if unavailableVerification != nil { title = localized("result.independent_verification.title") }
@@ -13041,7 +13320,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                 }
             }
             if custodyFailed, let identifiers = batchResults.fastDeliveries.first?.finalPhotosIdentifiersMissing {
-                batchOverviewDelivery.stringValue = localized("result.final_photos_custody_failed_detail", String(identifiers.missing), String(identifiers.requested))
+                batchOverviewDelivery.stringValue = localized(batchResults.fastDeliveries.first?.photosRepairDeclined == true ? "result.photos_repair_declined" : "result.final_photos_custody_failed_detail", String(identifiers.missing), String(identifiers.requested))
                 batchOverviewDelivery.isHidden = false
             } else if mixedFacts {
                 batchOverviewDelivery.isHidden = true
@@ -13107,7 +13386,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         }
         batchOverview.isHidden = false
         fileProgressRow.isHidden = true
-        if custodyFailed { setLocalizedStatus("result.final_photos_custody_failed") }
+        if custodyFailed, let receipt = batchResults.fastDeliveries.first { setLocalizedStatus(receipt.missingPhotosStatusKey) }
         else if batchResults.mandatoryEvidenceConflict { setStatus(title) }
         else if cancelled { setLocalizedStatus("status.stopped") }
         else if unavailableVerification != nil { setLocalizedStatus("result.independent_verification.title") }

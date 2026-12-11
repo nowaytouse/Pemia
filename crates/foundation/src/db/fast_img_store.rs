@@ -803,6 +803,7 @@ pub(crate) fn release_unsent_photos_submission(
             (None, None, Some(ordinal)),
             None,
             None,
+            None,
         )?;
         tx.commit()?;
         *marker = next;
@@ -981,6 +982,211 @@ pub fn write_marker(marker: &WorkingCopyMarker) -> io::Result<()> {
             .context("Cannot commit Fast IMG state; prior committed task retained")
     })()
     .map_err(as_io)
+}
+
+/// Persist explicit repair intent without withdrawing existing delivery evidence.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn begin_photos_repair(
+    marker: &mut WorkingCopyMarker,
+    confirmed_uuids: &[String],
+) -> Result<()> {
+    ensure!(
+        !confirmed_uuids.is_empty(),
+        "No missing Photos identifiers were confirmed"
+    );
+    let ids: BTreeSet<_> = confirmed_uuids.iter().collect();
+    ensure!(
+        ids.len() == confirmed_uuids.len(),
+        "Duplicate missing Photos identifier"
+    );
+    repair_transaction(marker, |next| {
+        ensure!(
+            !photos_repair_active(next),
+            "A Photos repair is already pending"
+        );
+        let library = next
+            .photos_library_path
+            .clone()
+            .context("Photos repair requires a bound library")?;
+        let albums_blake3 = blake3::hash(&canonical_bytes(&next.photos_album_identifiers)?)
+            .to_hex()
+            .to_string();
+        for id in confirmed_uuids {
+            let mut matches = next.photos_imported_assets.iter().filter(|r| {
+                r.photos_uuid
+                    .as_deref()
+                    .and_then(|full| full.split('/').next())
+                    == Some(id.as_str())
+            });
+            let receipt = matches
+                .next()
+                .context("Confirmed missing Photos identifier has no primary receipt")?
+                .clone();
+            ensure!(
+                matches.next().is_none(),
+                "Missing Photos identifier matches multiple receipts"
+            );
+            let mut outputs = next.blake3_log.iter().filter(|(source, entry)| {
+                let output = entry.out_rel.clone().unwrap_or_else(|| {
+                    PathBuf::from(source)
+                        .with_extension("JXL")
+                        .to_string_lossy()
+                        .into_owned()
+                });
+                output == receipt.rel_path && entry.out == receipt.blake3
+            });
+            ensure!(
+                outputs.next().is_some() && outputs.next().is_none(),
+                "Photos repair receipt does not match exactly one saved output"
+            );
+            let submission_count = next
+                .photos_submission_history()
+                .map_or(0, |h| h.intents.len());
+            next.photos_repair_history
+                .push(crate::pipeline::verification::PhotosRepairRecord {
+                    old_receipt: receipt,
+                    replacement: None,
+                    restored: false,
+                    submission_count,
+                    library: library.clone(),
+                    albums_blake3: albums_blake3.clone(),
+                });
+        }
+        Ok(())
+    })
+}
+
+#[must_use]
+pub fn photos_repair_active(marker: &WorkingCopyMarker) -> bool {
+    marker
+        .photos_repair_history
+        .iter()
+        .any(|r| r.replacement.is_none() && !r.restored)
+}
+
+/// Commit a verified replacement only against the exact approved old receipt.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn repair_commit_verified(
+    marker: &mut WorkingCopyMarker,
+    old_receipt: &LibraryAssetRecord,
+    replacement: &LibraryAssetRecord,
+) -> Result<()> {
+    repair_transaction(marker, |next| {
+        let record = next
+            .photos_repair_history
+            .iter_mut()
+            .find(|r| r.old_receipt == *old_receipt && r.replacement.is_none() && !r.restored)
+            .context("No pending Photos repair matches the original receipt")?;
+        ensure!(
+            next.photos_library_path.as_ref() == Some(&record.library)
+                && blake3::hash(&canonical_bytes(&next.photos_album_identifiers)?)
+                    .to_hex()
+                    .as_str()
+                    == record.albums_blake3,
+            "Photos repair library or album identity changed"
+        );
+        ensure!(
+            replacement.rel_path == old_receipt.rel_path
+                && replacement.blake3 == old_receipt.blake3
+                && replacement
+                    .photos_uuid
+                    .as_ref()
+                    .is_some_and(|id| !id.is_empty())
+                && replacement.photos_uuid != old_receipt.photos_uuid
+                && !replacement.quarantined,
+            "Replacement Photos receipt does not match the approved output"
+        );
+        let current = next
+            .photos_imported_assets
+            .iter_mut()
+            .find(|r| r.rel_path == old_receipt.rel_path)
+            .context("Original Photos receipt disappeared")?;
+        ensure!(
+            *current == *old_receipt,
+            "Original Photos receipt changed before replacement"
+        );
+        *current = replacement.clone();
+        record.replacement = Some(replacement.clone());
+        Ok(())
+    })
+}
+
+/// Retire a repair only after the caller has freshly verified the old receipt.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn repair_retire_restored(
+    marker: &mut WorkingCopyMarker,
+    old_receipt: &LibraryAssetRecord,
+) -> Result<()> {
+    repair_transaction(marker, |next| {
+        let index = next
+            .photos_repair_history
+            .iter()
+            .position(|r| r.old_receipt == *old_receipt && r.replacement.is_none() && !r.restored)
+            .context("No pending Photos repair matches the restored receipt")?;
+        let record = &next.photos_repair_history[index];
+        ensure!(
+            next.photos_imported_assets.iter().any(|r| r == old_receipt),
+            "Original Photos receipt changed"
+        );
+        ensure!(
+            next.photos_library_path.as_ref() == Some(&record.library)
+                && blake3::hash(&canonical_bytes(&next.photos_album_identifiers)?)
+                    .to_hex()
+                    .as_str()
+                    == record.albums_blake3,
+            "Photos repair library or album identity changed"
+        );
+        let intents = next
+            .photos_submission_history()
+            .map_or(&[] as &[PhotosSubmissionIntent], |h| h.intents.as_slice());
+        ensure!(
+            record.submission_count <= intents.len()
+                && !intents[record.submission_count..]
+                    .iter()
+                    .any(|intent| intent.output_rel == old_receipt.rel_path),
+            "A replacement may already have been submitted; recovery must reconcile its journal"
+        );
+        next.photos_repair_history[index].restored = true;
+        Ok(())
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn repair_transaction(
+    marker: &mut WorkingCopyMarker,
+    change: impl FnOnce(&mut WorkingCopyMarker) -> Result<()>,
+) -> Result<()> {
+    migration::reject_unmigrated_for_working_copy(&marker.working_copy)?;
+    let wc = canonical_text(&marker.working_copy)?;
+    let source = canonical_text(&marker.src_dir)?;
+    let mut expected = marker.clone();
+    expected.working_copy = PathBuf::from(&wc);
+    expected.src_dir = PathBuf::from(&source);
+    let mut conn = open_store_connection()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let saved =
+        read_snapshot(&tx, &key_for_canonical(&wc))?.context("Photos repair task is missing")?;
+    ensure!(
+        saved == expected,
+        "Photos repair task changed; no stale snapshot was committed"
+    );
+    let mut next = saved.clone();
+    change(&mut next)?;
+    write_snapshot_at_with_evidence(
+        &tx,
+        &next,
+        &wc,
+        &source,
+        true,
+        (None, None, None),
+        None,
+        None,
+        Some(&saved),
+    )?;
+    tx.commit()
+        .context("Cannot commit Photos repair; previous state retained")?;
+    *marker = next;
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1322,6 +1528,7 @@ pub fn authorize_legacy_source_cleanup(marker: &mut WorkingCopyMarker) -> io::Re
             (None, None, None),
             None,
             Some(&saved),
+            None,
         )?;
         tx.commit().context("cannot commit cleanup authorization")?;
         *marker = next;
@@ -1354,6 +1561,7 @@ fn write_observed_snapshot(
         (None, None, None),
         observation,
         None,
+        None,
     )
 }
 
@@ -1385,6 +1593,7 @@ fn write_snapshot_at_with_finish(
         (finalization, new_admissions, None),
         None,
         None,
+        None,
     )
 }
 
@@ -1401,6 +1610,7 @@ fn write_snapshot_at_with_evidence(
     ),
     observation: Option<(&str, &PrimaryResultObservation)>,
     legacy_authorization: Option<&WorkingCopyMarker>,
+    repair_authorization: Option<&WorkingCopyMarker>,
 ) -> Result<()> {
     ensure!(
         !conn.is_autocommit(),
@@ -1474,6 +1684,35 @@ fn write_snapshot_at_with_evidence(
         );
         finish::validate_write(old, marker, revision, finalization)?;
         preserve_history(old, marker, unsent)?;
+        if repair_authorization != Some(old) {
+            ensure!(
+                old.photos_repair_history == marker.photos_repair_history,
+                "Photos repair history is protected against stale snapshots"
+            );
+            for record in &old.photos_repair_history {
+                let rel = &record.old_receipt.rel_path;
+                let identity = |asset: &LibraryAssetRecord| {
+                    (
+                        asset.rel_path.clone(),
+                        asset.blake3.clone(),
+                        asset.photos_uuid.clone(),
+                    )
+                };
+                ensure!(
+                    old.photos_imported_assets
+                        .iter()
+                        .find(|r| &r.rel_path == rel)
+                        .map(identity)
+                        == marker
+                            .photos_imported_assets
+                            .iter()
+                            .find(|r| &r.rel_path == rel)
+                            .map(identity),
+                    "Photos repair receipt identity cannot be overwritten by a stale snapshot"
+                );
+            }
+        }
+
         ensure!(
             old.tier2_failed_sources
                 .iter()
