@@ -316,6 +316,7 @@ impl AppSession {
         if report.get("final_photos_quarantine_observation").is_some()
             || report.get("photos_repair_failure").is_some()
             || report.get("photos_source_cleanup_stopped").is_some()
+            || report.get("photos_final_metadata_failure").is_some()
         {
             anyhow::ensure!(
                 stats.exit_code == 2
@@ -351,6 +352,25 @@ impl AppSession {
                     && report["photos_repair_failure"].is_null()
                     && report["primary_verification_complete"] == true,
                 "final Photos quarantine observation conflicts with delivery evidence"
+            );
+        }
+        if let Some(value) = report.get("photos_final_metadata_failure") {
+            let counts: foundation::pipeline::verification::MetadataVerificationCounts =
+                serde_json::from_value(value.clone())
+                    .context("invalid final metadata check counts")?;
+            let encoded = report["encoded"]
+                .as_u64()
+                .context("missing encoded count")?;
+            anyhow::ensure!(
+                counts.confirms_failure(usize::try_from(encoded)?)
+                    && report["photos_import_activity"].is_object()
+                    && report["photos_verified"] == report["encoded"]
+                    && report["primary_verification_complete"] == false
+                    && report["retained_delivery_complete"].as_bool() != Some(true)
+                    && report["photos_repair_failure"].is_null()
+                    && report["final_photos_quarantine_observation"].is_null()
+                    && report["photos_source_cleanup_stopped"].is_null(),
+                "final metadata counts conflict with Photos delivery evidence"
             );
         }
         if let Some(stopped) = report.get("photos_source_cleanup_stopped") {

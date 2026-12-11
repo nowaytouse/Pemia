@@ -79,8 +79,36 @@ const PNG_TO_XMP: &[(&str, &str)] = &[
     ("PNG:CreationTime", "XMP-xmp:CreateDate"),
     ("PNG:Software", "XMP-xmp:CreatorTool"),
     ("PNG:Title", "XMP-dc:Title"),
+    ("PNG:Description", "XMP-dc:Description"),
+    ("PNG:Author", "XMP-dc:Creator"),
+    ("PNG:Copyright", "XMP-dc:Rights"),
     ("PNG:Comment", "XMP-exif:UserComment"),
     ("PNG:Source", "XMP-dc:Source"),
+    // These are literal PNG text keywords. They must never set EXIF orientation or pixel layout.
+    (
+        "PNG:EXIFOrientation",
+        "XMP-pemiaPNG:TextEXIFOrientationValue",
+    ),
+    ("PNG:Datecreate", "XMP-pemiaPNG:TextDatecreateValue"),
+    ("PNG:Datemodify", "XMP-pemiaPNG:TextDatemodifyValue"),
+    ("PNG:Datetimestamp", "XMP-pemiaPNG:TextDatetimestampValue"),
+    ("PNG:Parameters", "XMP-pemiaPNG:TextParametersValue"),
+    ("PNG:Disclaimer", "XMP-pemiaPNG:TextDisclaimerValue"),
+    ("PNG:PNGWarning", "XMP-pemiaPNG:TextPNGWarningValue"),
+    ("PNG:ExifColorSpace", "XMP-pemiaPNG:TextExifColorSpaceValue"),
+    (
+        "PNG:ExifExifImageLength",
+        "XMP-pemiaPNG:TextExifExifImageLengthValue",
+    ),
+    (
+        "PNG:ExifExifImageWidth",
+        "XMP-pemiaPNG:TextExifExifImageWidthValue",
+    ),
+    ("PNG:ExifExifOffset", "XMP-pemiaPNG:TextExifExifOffsetValue"),
+    (
+        "PNG:ExifPhotometricInterpretation",
+        "XMP-pemiaPNG:TextExifPhotometricInterpretationValue",
+    ),
 ];
 
 pub(crate) const MICROSOFT_PHOTO_URI_WARNING: &str =

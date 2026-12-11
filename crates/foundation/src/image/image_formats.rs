@@ -1192,8 +1192,22 @@ pub mod jxl {
     /// # Errors
     /// Rejects incomplete, animated, XYB, non-modular or auxiliary-channel codestreams.
     pub fn static_pixel_color_encoding(path: &Path) -> Result<Option<[u8; 4]>> {
+        use ::jxl_oxide::color::{ColourEncoding, Primaries, WhitePoint};
+
         let image = open_static_pixel_image(path, true)?;
-        Ok(image.image_header().metadata.colour_encoding.cicp())
+        let ColourEncoding::Enum(color) = &image.image_header().metadata.colour_encoding else {
+            return Ok(None);
+        };
+        // A P3 primary triangle is shared by DCI-P3 (11) and Display P3 (12).
+        // The JXL white point distinguishes them. BT.709 and BT.2020 require D65.
+        let primaries = match (&color.primaries, color.white_point) {
+            (Primaries::P3, WhitePoint::D65) => 12,
+            (Primaries::P3, WhitePoint::Dci) => 11,
+            (Primaries::Srgb, WhitePoint::D65) => 1,
+            (Primaries::Bt2100, WhitePoint::D65) => 9,
+            _ => return Ok(None),
+        };
+        Ok(color.tf.cicp().map(|transfer| [primaries, transfer, 0, 1]))
     }
 
     fn open_static_pixel_image(path: &Path, modular_only: bool) -> Result<::jxl_oxide::JxlImage> {

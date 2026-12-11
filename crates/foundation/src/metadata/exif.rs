@@ -236,7 +236,11 @@ pub(super) fn rehydrate_jxl_internal_metadata_without_orientation(
         ))
     })?;
     let mut builder = crate::ExiftoolBuilder::new();
-    append_jxl_metadata_rehydrate_without_orientation_args(&mut builder, src, !jxl_already_has_icc);
+    append_jxl_metadata_rehydrate_without_orientation_args(
+        &mut builder,
+        src,
+        !jxl_already_has_icc,
+    )?;
     builder.input(dst);
 
     let output = builder.build().output()?;
@@ -377,11 +381,37 @@ fn should_run_structural_repair(
         && stderr_triggers_structural_repair(stderr)
 }
 
+// Register literal PNG fields as strings so ExifTool also reads date-like values verbatim.
+pub(super) fn png_text_schema() -> io::Result<tempfile::NamedTempFile> {
+    use std::io::Write;
+    let file = tempfile::NamedTempFile::new()?;
+    let mut config = io::BufWriter::new(file.as_file());
+    config.write_all(
+        br"%Image::ExifTool::UserDefined = (
+    'Image::ExifTool::XMP::Main' => {
+        pemiaPNG => { SubDirectory => { TagTable => 'Image::ExifTool::UserDefined::PngText' } },
+    },
+);
+%Image::ExifTool::UserDefined::PngText = (
+    GROUPS => { 0 => 'XMP', 1 => 'XMP-pemiaPNG', 2 => 'Image' },
+    NAMESPACE => { pemiaPNG => 'https://github.com/nowaytouse/Pemia/ns/png-text/1.0/' },
+    WRITABLE => 'string',
+    map { $_ => {} } qw(",
+    )?;
+    for (png, _) in super::PNG_TO_XMP {
+        write!(config, " Text{}Value", png.trim_start_matches("PNG:"))?;
+    }
+    config.write_all(b"));\n1;\n")?;
+    config.flush()?;
+    drop(config);
+    Ok(file)
+}
+
 fn append_source_metadata_copy_args(
     builder: &mut crate::ExiftoolBuilder,
     src: &Path,
     is_jxl_output: bool,
-) {
+) -> io::Result<()> {
     builder.tags_from_file(src);
     if is_jxl_output {
         use crate::image::format_detect::{FormatKind, detect_true_format};
@@ -391,9 +421,15 @@ fn append_source_metadata_copy_args(
             // Rebuilding a sparse ExifIFD must not invent version, components or color tags.
             builder.arg("-api").arg("NoMandatory=1");
             if format == FormatKind::Png {
+                builder.schema = Some(png_text_schema()?);
                 // Copy first so an existing source XMP value takes precedence.
                 for (png, xmp) in super::PNG_TO_XMP {
                     builder.arg(format!("-{xmp}<{png}"));
+                    if !xmp.starts_with("XMP-pemiaPNG:") {
+                        // If the standard XMP field already belongs to the source, keep its PNG text independently.
+                        let tag = png.trim_start_matches("PNG:");
+                        builder.arg(format!(r#"-XMP-pemiaPNG:Text{tag}Value<${{{png}; $_ = undef unless defined $self->GetValue("{xmp}")}}"#));
+                    }
                 }
             }
         }
@@ -405,13 +441,14 @@ fn append_source_metadata_copy_args(
         builder.arg("--Orientation");
         crate::image::orientation::append_strip_residual_orientation_args(builder);
     }
+    Ok(())
 }
 
 fn append_jxl_metadata_rehydrate_without_orientation_args(
     builder: &mut crate::ExiftoolBuilder,
     src: &Path,
     copy_icc_profile: bool,
-) {
+) -> io::Result<()> {
     builder
         .arg("-charset")
         .arg("filename=utf8")
@@ -420,18 +457,23 @@ fn append_jxl_metadata_rehydrate_without_orientation_args(
         .arg("-api")
         .arg("LargeFileSupport=1")
         .overwrite_original();
-    append_source_metadata_copy_args(builder, src, true);
+    append_source_metadata_copy_args(builder, src, true)?;
     if copy_icc_profile {
         builder.arg("-ICC_Profile<ICC_Profile");
     }
     // Loading MWG makes `-all:all` copy writable composite tags and synthesize
     // XMP fields that were absent from the source; rehydrate physical tags only.
     builder.arg("-api").arg("LargeFileSupport=1");
+    Ok(())
 }
 
 /// CONTRACT: argv fragment for the nuclear rebuild pass (`-all=` then restore
 /// from `@` + source).
-fn append_nuclear_repair_exiftool(builder: &mut crate::ExiftoolBuilder, src: &Path, dst_ext: &str) {
+fn append_nuclear_repair_exiftool(
+    builder: &mut crate::ExiftoolBuilder,
+    src: &Path,
+    dst_ext: &str,
+) -> io::Result<()> {
     builder
         .arg("-charset")
         .arg("filename=utf8")
@@ -446,8 +488,9 @@ fn append_nuclear_repair_exiftool(builder: &mut crate::ExiftoolBuilder, src: &Pa
         .arg("-all:all")
         .arg(crate::constants::EXIFTOOL_ARG_UNSAFE)
         .arg(crate::constants::EXIFTOOL_ARG_ICC_PROFILE);
-    append_source_metadata_copy_args(builder, src, dst_ext.eq_ignore_ascii_case("jxl"));
+    append_source_metadata_copy_args(builder, src, dst_ext.eq_ignore_ascii_case("jxl"))?;
     builder.arg(crate::constants::EXIFTOOL_ARG_ICC_PROFILE);
+    Ok(())
 }
 
 // Rationale: This function handles complex, sequential initialization or
@@ -524,7 +567,7 @@ fn preserve_internal_core(src: &Path, dst: &Path) -> io::Result<()> {
         .arg("-api")
         .arg("LargeFileSupport=1")
         .overwrite_original();
-    append_source_metadata_copy_args(&mut builder, src, is_jxl_output);
+    append_source_metadata_copy_args(&mut builder, src, is_jxl_output)?;
 
     if !jxl_already_has_icc {
         // Non-JXL OR JXL without embedded ICC: inject via ExifTool as fallback
@@ -583,7 +626,7 @@ fn preserve_internal_core(src: &Path, dst: &Path) -> io::Result<()> {
                     );
 
                     let mut repair_builder = crate::ExiftoolBuilder::new();
-                    append_nuclear_repair_exiftool(&mut repair_builder, src, &ext);
+                    append_nuclear_repair_exiftool(&mut repair_builder, src, &ext)?;
                     repair_builder.input(dst);
 
                     output = repair_builder.build().output()?;

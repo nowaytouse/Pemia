@@ -8053,6 +8053,17 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("photos_source_cleanup_stopped");
+        let mut metadata = payload.clone();
+        metadata["primary_verification_complete"] = false.into();
+        metadata["photos_import_activity"] = serde_json::json!({"submitted": 3, "acknowledged": 3});
+        metadata["photos_final_metadata_failure"] =
+            serde_json::json!({"expected": 3, "verified": 2, "failed": 1});
+        assert!(record(&metadata).unwrap().is_some());
+        for (field, bad) in [("verified", 3), ("expected", 4), ("failed", 0)] {
+            let mut conflict = metadata.clone();
+            conflict["photos_final_metadata_failure"][field] = bad.into();
+            assert!(record(&conflict).is_err(), "{field}");
+        }
         payload["final_photos_quarantine_observation"] =
             serde_json::json!({"affected": 2, "working_copies": 1, "photos_originals": 2});
         assert!(record(&payload).unwrap().is_some());

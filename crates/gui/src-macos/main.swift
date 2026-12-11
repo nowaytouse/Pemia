@@ -14224,6 +14224,24 @@ private final class AppController: NSObject, NSWindowDelegate {
             let savedRequest = lastRequest
             defer { lastRequest = savedRequest; clearBatchLog() }
             lastRequest?.deleteSource = true
+            var metadataStop = repairRecord
+            metadataStop.removeValue(forKey: "photos_repair_failure")
+            metadataStop.merge(["succeeded": 0, "skipped": 0, "failed": 1, "ignored": 2, "unprocessed": 3,
+                "encoded": 3, "photos_verified": 3, "source_retained": 4,
+                "primary_verification_complete": false, "photos_import_activity": ["submitted": 3, "acknowledged": 3],
+                "photos_final_metadata_failure": ["expected": 3, "verified": 2, "failed": 1],
+                "finalization_error": "synthetic-private-tag"
+            ] as [String: Any]) { _, new in new }
+            clearBatchLog()
+            appendLog(try line(metadataStop))
+            appendLog(#"MFB_BATCH_RESULT={"schema_version":1,"media":"img","succeeded":0,"skipped":0,"failed":1,"ignored":2,"unprocessed":3,"exit_code":2}"#)
+            refreshBatchOverview(processExit: 1, exitedNormally: true)
+            guard batchOverviewTitle.stringValue == localized("result.final_metadata.title"),
+                  batchOverviewDelivery.stringValue.contains(localized("result.final_metadata.counts", "3", "2", "1")),
+                  batchOverviewDelivery.stringValue.contains(localized("result.photos_import_activity", "3", "3")),
+                  !batchOverviewDelivery.stringValue.contains("synthetic-private-tag") else {
+                throw HostError(message: "Final metadata verification lost its measured counts or exposed a private diagnostic")
+            }
             var cleanupStop = repairRecord
             cleanupStop.removeValue(forKey: "photos_repair_failure")
             cleanupStop["photos_source_cleanup_stopped"] = true

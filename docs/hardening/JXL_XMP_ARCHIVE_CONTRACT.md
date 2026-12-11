@@ -101,6 +101,13 @@ metadata:
   resulting JXL is a pixel-equivalent still derivative and is never described
   as a reconstruction of the original video container.
 
+PNG text fields with standard equivalents use writable metadata fields in the JXL.
+When the PNG and its embedded XMP name different software, both values must survive.
+Supported literal text keywords such as `EXIF:Orientation` and `parameters` are
+stored in the `pemiaPNG` XMP namespace and checked on readback. Literal orientation
+text carries no display rotation. An appended sidecar must match its own final
+XML box, and the output must also preserve the original PNG metadata.
+
 Archive fallback copies stage metadata and XMP independently before publishing
 without replacing an existing path. Reusing an existing destination requires
 both identical delivered bytes and the expected filesystem metadata (permissions,

@@ -755,6 +755,7 @@ impl ToolBuilder for SipsBuilder {
 #[derive(Debug, Default)]
 pub struct ExiftoolBuilder {
     base: crate::builder_base::BaseBuilder,
+    pub(crate) schema: Option<tempfile::NamedTempFile>,
     overwrite_original: bool,
     use_stdin: bool,
 }
@@ -829,6 +830,9 @@ impl ToolBuilder for ExiftoolBuilder {
 
     fn build(&self) -> Command {
         let mut cmd = self.get_resolved_command();
+        if let Some(schema) = &self.schema {
+            cmd.arg("-config").arg(schema.path());
+        }
         if self.overwrite_original {
             cmd.arg(constants::EXIFTOOL_ARG_OVERWRITE_ORIGINAL);
         }

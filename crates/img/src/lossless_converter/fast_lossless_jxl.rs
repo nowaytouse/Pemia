@@ -48,6 +48,42 @@ fn png_header(path: &Path) -> Result<png::Info<'static>> {
     Ok(info)
 }
 
+// A decoder may represent the same CICP declaration solely inside an ICC profile.
+fn icc_cicp(profile: &[u8]) -> Option<[u8; 4]> {
+    let word = |bytes: &[u8]| usize::try_from(u32::from_be_bytes(bytes.try_into().ok()?)).ok();
+    if word(profile.get(..4)?)? != profile.len() || profile.get(36..40)? != b"acsp" {
+        return None;
+    }
+    let count = word(profile.get(128..132)?)?;
+    let end = 132usize.checked_add(count.checked_mul(12)?)?;
+    let mut tags = profile
+        .get(132..end)?
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .filter(|entry| &entry[..4] == b"cicp");
+    let tag = tags.next()?;
+    let offset = word(&tag[4..8])?;
+    if tags.next().is_some() || offset < end || !offset.is_multiple_of(4) || word(&tag[8..])? != 12
+    {
+        return None;
+    }
+    let data = profile.get(offset..)?.get(..12)?;
+    if &data[..8] != b"cicp\0\0\0\0" || data[11] > 1 {
+        return None;
+    }
+    data[8..].try_into().ok()
+}
+
+fn png_cicp(cicp: png::CodingIndependentCodePoints) -> [u8; 4] {
+    [
+        cicp.color_primaries,
+        cicp.transfer_function,
+        cicp.matrix_coefficients,
+        u8::from(cicp.is_video_full_range_image),
+    ]
+}
+
 // The PNG reference keeps its native integer precision. avifdec uses its sample-transform
 // aware 16-bit mode. dwebp exports all VP8L channels but omits the source ICC.
 struct SourceRaster {
@@ -125,16 +161,20 @@ impl SourceRaster {
             );
         }
         if let Some(cicp) = source.coding_independent_code_points {
-            let expected = [
-                cicp.color_primaries,
-                cicp.transfer_function,
-                cicp.matrix_coefficients,
-                u8::from(cicp.is_video_full_range_image),
-            ];
+            let expected = png_cicp(cicp);
+            let decoded = output.coding_independent_code_points.map(png_cicp);
+            // The original ICC witness was checked byte-for-byte above. Use its
+            // tag only when the independently decoded PNG also carries those exact bytes.
+            let profile = source
+                .icc_profile
+                .as_deref()
+                .filter(|bytes| Some(*bytes) == output.icc_profile.as_deref())
+                .and_then(icc_cicp);
+            let evidence = [decoded, codestream_cicp, profile];
             ensure!(
-                output.coding_independent_code_points == Some(cicp)
-                    || codestream_cicp == Some(expected),
-                "JXL decoded color space does not match source CICP"
+                evidence.contains(&Some(expected))
+                    && evidence.iter().flatten().all(|v| *v == expected),
+                "JXL decoded color space does not match source CICP: source={expected:?}, decoded PNG={decoded:?}, JXL={codestream_cicp:?}, preserved ICC={profile:?}"
             );
         }
         if let Some(intent) = source.srgb {
@@ -357,6 +397,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cicp_evidence_requires_a_single_well_formed_icc_tag() {
+        let mut profile = [0u8; 168];
+        profile[..4].copy_from_slice(&168u32.to_be_bytes());
+        profile[36..40].copy_from_slice(b"acsp");
+        profile[128..132].copy_from_slice(&1u32.to_be_bytes());
+        profile[132..136].copy_from_slice(b"cicp");
+        profile[136..140].copy_from_slice(&156u32.to_be_bytes());
+        profile[140..144].copy_from_slice(&12u32.to_be_bytes());
+        profile[156..160].copy_from_slice(b"cicp");
+        profile[164..].copy_from_slice(&[12, 13, 0, 1]);
+        assert_eq!(icc_cicp(&profile), Some([12, 13, 0, 1]));
+        assert!(icc_cicp(&profile[..167]).is_none());
+        profile[160] = 1;
+        assert!(icc_cicp(&profile).is_none());
+        profile[160] = 0;
+        profile.copy_within(132..144, 144);
+        profile[128..132].copy_from_slice(&2u32.to_be_bytes());
+        assert!(icc_cicp(&profile).is_none());
+    }
+
+    #[test]
     fn complete_file_requires_at_least_one_byte_saved() {
         assert!(!fast_lossless_jxl_fits(42, 42));
         assert!(fast_lossless_jxl_fits(42, 41));
@@ -405,7 +466,10 @@ mod tests {
             "could not encode two-frame JXL fixture"
         );
         let err = verify_fast_lossless_jxl_pixels(&first, &candidate).unwrap_err();
-        assert!(err.to_string().contains("complete single-image"));
+        assert!(
+            err.to_string().contains("single-image pixel contract"),
+            "unexpected rejection of animated JXL: {err}"
+        );
         Ok(())
     }
 
@@ -446,12 +510,22 @@ mod tests {
         info.color_type = png::ColorType::Rgb;
         info.icc_profile = Some(profile.into());
         let source = dir.path().join("custom.png");
-        let mut png = png::Encoder::with_info(File::create(&source)?, info)?.write_header()?;
+        let mut png =
+            png::Encoder::with_info(File::create(&source)?, info.clone())?.write_header()?;
+        png.write_chunk(png::chunk::cICP, &[1, 13, 0, 1])?;
         png.write_image_data(b"RGB")?;
         png.finish()?;
         let candidate = dir.path().join("custom.jxl");
         encode_fast_lossless_jxl(&source, &candidate, &ConvertOptions::default())?;
         verify_fast_lossless_jxl_pixels(&source, &candidate)?;
+        // Identical sample bytes and ICC, but the PNG declares different primaries.
+        let conflict = dir.path().join("conflicting.png");
+        let mut png = png::Encoder::with_info(File::create(&conflict)?, info)?.write_header()?;
+        png.write_chunk(png::chunk::cICP, &[12, 13, 0, 1])?;
+        png.write_image_data(b"RGB")?;
+        png.finish()?;
+        let err = verify_fast_lossless_jxl_pixels(&conflict, &candidate).unwrap_err();
+        assert!(err.to_string().contains("does not match source CICP"));
         // Exactly the same visible samples, but the baseline has another profile.
         assert!(verify_fast_lossless_jxl_pixels(&source, &reference).is_err());
         Ok(())
@@ -481,7 +555,24 @@ mod tests {
         );
         assert_eq!(read_exif_orientation(&source)?, 6);
         encode_fast_lossless_jxl(&source, &output, &ConvertOptions::default())?;
+        assert_eq!(
+            foundation::image_formats::jxl::static_pixel_color_encoding(&output)?,
+            Some([12, 13, 0, 1])
+        );
         verify_fast_lossless_jxl_pixels(&source, &output)?;
+        let dci = dir.path().join("dci-white-point.png");
+        let mut png = png::Encoder::new(File::create(&dci)?, 1, 2);
+        png.set_color(png::ColorType::Rgb);
+        let mut writer = png.write_header()?;
+        writer.write_chunk(png::chunk::cICP, &[11, 13, 0, 1])?;
+        writer.write_image_data(&[90, 31, 22, 15, 70, 202])?;
+        writer.finish()?;
+        assert!(
+            verify_fast_lossless_jxl_pixels(&dci, &output)
+                .unwrap_err()
+                .to_string()
+                .contains("does not match source CICP")
+        );
         Ok(())
     }
 

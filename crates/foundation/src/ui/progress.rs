@@ -113,6 +113,16 @@ pub(crate) enum GateActivityKind {
     SourceCleanup,
 }
 
+impl GateActivityKind {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Local => "Gate 1",
+            Self::PhotosCustody | Self::PhotosSidecars | Self::PhotosRelationships => "Gate 2",
+            Self::SourceCleanup => "Source cleanup",
+        }
+    }
+}
+
 pub(crate) struct GateActivity {
     stage_id: Option<String>,
     gate: GateActivityKind,

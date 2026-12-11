@@ -1559,7 +1559,13 @@ Fresh runs select an available `_optimized` or numbered `_optimized_N` output.
 Existing files, directories, symbolic links and saved reservations occupy their
 paths. Continuing a saved task uses its recorded working copy, including a
 numbered one.
-The latter applies to a completed checkpoint with recorded failures and complete
+When a log-and-continue run reached delivery with every primary input accounted
+for and at least one saved output, Continue rechecks those outputs and retains
+the recorded file failures. A missing or changed output before Photos submission
+can return to the processing queue. Use **Retry failed files** after delivery completes
+to run a new attempt for the retained files. An interrupted encoding stage or
+a run with no primary output can still retry its failures on Continue.
+**Retry failed files** applies to a completed checkpoint with recorded failures and complete
 source dispositions. It creates a child attempt without resetting the completed
 parent's outcomes, gates or receipts. Successful parent media are outside the
 child's work set, including when their sources and local outputs have already

@@ -6615,9 +6615,16 @@ fn fast_img_try_finish_tier2_delivery(
     Ok(true)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastImgPrimaryResume {
+    Continue,
+    RetryFailures,
+    RecheckGate1,
+}
+
 struct FastImgRetryPlan {
     failed_from_cleanup: bool,
-    failed_before_cleanup: bool,
+    primary: FastImgPrimaryResume,
     resume_local_delivery: bool,
 }
 
@@ -6644,10 +6651,14 @@ impl FastImgRetryPlan {
         )?;
         let mut stage = if self.resume_local_delivery {
             FastImgStageName::Gate1Passed
+        } else if self.primary == FastImgPrimaryResume::RecheckGate1 {
+            FastImgStageName::TranscodeComplete
         } else {
             retry_resume_stage(&marker.stage, retry_requested)
         };
-        let refresh_metadata = encode_complete_or_later(&stage) && !gate1_complete_or_later(&stage);
+        let refresh_metadata = self.primary != FastImgPrimaryResume::RecheckGate1
+            && encode_complete_or_later(&stage)
+            && !gate1_complete_or_later(&stage);
         let outputs = if cleanup_started {
             anyhow::ensure!(
                 fast_img_marker_outputs_current(marker)?,
@@ -6681,26 +6692,48 @@ fn fast_img_prepare_retry_plan(
         );
     }
     let failed_from_cleanup = false;
-    let failed_before_cleanup = if let Some(marker) = existing_marker.as_mut()
+    let mut primary = FastImgPrimaryResume::Continue;
+    if let Some(marker) = existing_marker.as_mut()
         && marker.stage != FastImgStageName::CleanupComplete
         && retry_requested
         && !primary_cleanup_started
         && !marker.failed_sources.is_empty()
         && !fast_img_may_have_primary_photos_submission(marker)
     {
-        println!(
-            "[RESUME  ] retrying {} retained source failure(s) before cleanup",
-            marker.failed_sources.len()
-        );
-        marker.stage = FastImgStageName::OutputPrepared;
-        marker.error = None;
-        marker.gate1_checks = Gate1Checks::default();
-        marker.gate2_checks = Gate2Checks::default();
-        marker.gate3_checks = Gate3Checks::default();
-        true
-    } else {
-        false
-    };
+        // Continuing delivery should not start another attempt for sources that
+        // already have a final disposition. Changed or missing outputs are still
+        // checked individually by the ordinary resume path.
+        let continue_delivery = matches!(
+            marker.stage,
+            FastImgStageName::TranscodeComplete
+                | FastImgStageName::Gate1Failed
+                | FastImgStageName::Gate1Passed
+        ) && !foundation::BatchErrorMode::current().is_fail_fast()
+            && !marker.blake3_log.is_empty()
+            && marker.source_disposition_is_complete()
+            && fast_img_marker_recorded_source_hashes(marker)? == *context.source_hashes;
+        if continue_delivery {
+            if marker.stage == FastImgStageName::Gate1Failed {
+                primary = FastImgPrimaryResume::RecheckGate1;
+            }
+            println!(
+                "[RESUME  ] continuing delivery · {} saved output(s) to recheck · {} previously failed source(s) retained · choose “Retry failed files” after this task completes to retry them",
+                marker.blake3_log.len(),
+                marker.failed_sources.len()
+            );
+        } else {
+            println!(
+                "[RESUME  ] retrying {} retained source failure(s) before cleanup",
+                marker.failed_sources.len()
+            );
+            marker.stage = FastImgStageName::OutputPrepared;
+            marker.error = None;
+            marker.gate1_checks = Gate1Checks::default();
+            marker.gate2_checks = Gate2Checks::default();
+            marker.gate3_checks = Gate3Checks::default();
+            primary = FastImgPrimaryResume::RetryFailures;
+        }
+    }
 
     let resume_local_delivery = if let Some(marker) = existing_marker.as_mut()
         && marker.is_terminal()
@@ -6780,7 +6813,7 @@ fn fast_img_prepare_retry_plan(
 
     Ok(Some(FastImgRetryPlan {
         failed_from_cleanup,
-        failed_before_cleanup,
+        primary,
         resume_local_delivery,
     }))
 }
@@ -7336,7 +7369,8 @@ fn run_fast_img_with_format_resolver(
             return Ok(());
         };
         let retry_failed_sources_from_cleanup = retry_plan.failed_from_cleanup;
-        let retry_failed_sources_before_cleanup = retry_plan.failed_before_cleanup;
+        let retry_failed_sources_before_cleanup =
+            retry_plan.primary == FastImgPrimaryResume::RetryFailures;
         let resume_local_delivery_for_shortest_path = retry_plan.resume_local_delivery;
         if let Some(marker) = &existing_marker
             && foundation::pipeline::verification::stage_requires_retry(&marker.stage)
@@ -7531,6 +7565,11 @@ fn run_fast_img_with_format_resolver(
                     shortest_path,
                     strategy,
                 })?;
+            } else if retry_plan.primary == FastImgPrimaryResume::RecheckGate1 {
+                println!(
+                    "[RESUME  ] rechecked {} saved output(s) · continuing at Gate 1 without encoding",
+                    marker.blake3_log.len()
+                );
             }
 
             let directory_metadata = if shortest_path.0 {
@@ -14142,11 +14181,7 @@ impl FastImgEncodeContext<'_> {
             if !retry_failed_sources_from_cleanup
                 && let Some(entry) = marker.failed_sources.get(&rel_key)
             {
-                println!(
-                    "[SKIP    ] {rel_key} retained: failed (no retry): {}",
-                    entry.reason
-                );
-                tracing::warn!(
+                tracing::debug!(
                     target: "fast_img",
                     rel = %rel_key,
                     reason = %entry.reason,
@@ -14213,13 +14248,11 @@ impl FastImgEncodeContext<'_> {
                             entry.out = hash;
                             entry.out_rel = Some(resume_out_rel_key.clone());
                         }
-                        let encode_label = if strategy == "avif" {
-                            "MEME MODE"
-                        } else {
-                            "ENCODE"
-                        };
-                        println!(
-                            "[{encode_label}] reused verified output for {rel_key} -> {resume_out_rel_key}"
+                        tracing::debug!(
+                            target: "fast_img",
+                            source_rel = %rel_key,
+                            output_rel = %resume_out_rel_key,
+                            "reused verified checkpoint output without encoding"
                         );
                         completed_from_resume += 1;
                         continue;
@@ -14621,12 +14654,21 @@ fn fast_img_run_encode_phase(mut context: FastImgEncodeContext<'_>) -> anyhow::R
     };
     let source_kind = "static image";
     let pending = jobs.len();
-    let encode_progress = foundation::progress::FileStageProgress::new(
-        u64::try_from(pending).context("fast-img pending count exceeds u64")?,
-        foundation::progress::FileProgressStage::FastImgEncode,
-    );
-    let mut classified = 0u64;
+    if completed_from_resume != 0 {
+        println!(
+            "[RESUME  ] reused {completed_from_resume}/{total} verified output(s) without encoding · {pending} queued for processing"
+        );
+    }
     if pending > 0 {
+        let encode_progress = foundation::progress::FileStageProgress::new(
+            u64::try_from(pending).context("fast-img pending count exceeds u64")?,
+            foundation::progress::FileProgressStage::FastImgEncode,
+        );
+        let mut classified = 0u64;
+        let retrying = jobs
+            .iter()
+            .filter(|job| retry.is_some() || marker.failed_sources.contains_key(&job.rel_key))
+            .count();
         let thread_config = foundation::thread_manager::get_balanced_thread_config(
             foundation::thread_manager::WorkloadType::Image,
         );
@@ -14636,12 +14678,13 @@ fn fast_img_run_encode_phase(mut context: FastImgEncodeContext<'_>) -> anyhow::R
             thread_config.child_threads,
         );
         println!(
-            "[{encode_label}] pending {pending}/{total} · skipped {completed_from_resume} · parallel {parallel_tasks} × {child_threads} threads"
+            "[{encode_label}] {pending} queued · {retrying} previously failed · parallel {parallel_tasks} × {child_threads} threads"
         );
         tracing::info!(
             target: "fast_img",
             pending,
-            skipped = completed_from_resume,
+            reused = completed_from_resume,
+            retrying,
             total,
             parallel_tasks,
             child_threads,
@@ -14798,11 +14841,7 @@ fn fast_img_run_encode_phase(mut context: FastImgEncodeContext<'_>) -> anyhow::R
             );
         }
     } else {
-        encode_progress.finish();
         marker.encoded_count = completed_from_resume;
-        println!(
-            "[{encode_label}] 0 pending · reused {completed_from_resume}/{total} verified outputs"
-        );
         let (resume_source_bytes, resume_output_bytes) =
             fast_img_marker_delivery_byte_totals(marker, src_dir)?;
         print_fast_img_session_size_summary(
@@ -16238,11 +16277,14 @@ fn fast_img_run_verification_and_delivery_pipeline_inner(
             marker.gate2_checks = Gate2Checks::default();
             marker.gate3_checks = Gate3Checks::default();
             marker.apply_final_gate2(&local);
-            anyhow::bail!(
-                "Gate 2 fresh local verification failed: {}; wc preserved at {}",
-                marker_checks_from_result(&local),
-                working_copy.display()
-            );
+            return Err(fast_img_result::final_local_failure(
+                &local,
+                format!(
+                    "Gate 2 fresh local verification failed: {}; wc preserved at {}",
+                    marker_checks_from_result(&local),
+                    working_copy.display()
+                ),
+            ));
         }
         let mut prepared_sources =
             fast_img_prepare_verified_source_deletion(marker, src_dir, strategy)?;
@@ -21540,16 +21582,28 @@ mod fast_img_hardening_tests {
 
     #[test]
     fn resume_reused_fast_img_output_keeps_recorded_collision_path() -> anyhow::Result<()> {
-        if isolated_failed_retry_test()? {
-            return Ok(());
-        }
         if !foundation::ExiftoolBuilder::check_available()
             || !foundation::common_utils::is_command_available(foundation::constants::TOOL_CJXL)
         {
             return Ok(());
         }
+        if isolated_failed_retry_test_with_output(|stdout| {
+            assert!(stdout.contains("reused 1/2 verified output(s) without encoding"));
+            assert!(stdout.contains("1 previously failed source(s) retained"));
+            assert!(stdout.contains(r#""stage":"fast_img_source_hashing""#));
+            assert!(!stdout.contains("[ENCODE]"));
+            assert!(!stdout.contains(r#""stage":"fast_img_encode""#));
+            Ok(())
+        })? {
+            return Ok(());
+        }
         let root = TempDir::new()?;
         let _env = fast_img_marker_state_test_env(root.path());
+        let _session = TestEnvGuard::set("MFB_SESSION_ID", "synthetic-resume");
+        let _mode = TestEnvGuard::set(
+            foundation::constants::ENV_MFB_ERROR_MODE,
+            "log-and-continue",
+        );
         let src_root = root.path().join("Photos");
         let wc = root.path().join("Photos_optimized");
         let src = src_root.join("a.jpg");
@@ -21557,10 +21611,21 @@ mod fast_img_hardening_tests {
         std::fs::create_dir_all(&src_root)?;
         std::fs::create_dir_all(&wc)?;
         write_smaller_reconstructible_fixture(&src, &out)?;
-        let current_source_hashes =
-            fast_img_source_hash_set(&src_root, std::slice::from_ref(&src))?;
+        let retained = src_root.join("retained.jpg");
+        write_jpeg(&retained, b"incomplete synthetic source")?;
+        let sources = [src, retained.clone()];
+        let current_source_hashes = fast_img_source_hash_set(&src_root, &sources)?;
         let out_hash = foundation::common_utils::calculate_blake3_hash(&out)?;
-        let mut marker = WorkingCopyMarker::new(src_root.clone(), wc.clone(), 1);
+        let mut marker = WorkingCopyMarker::new(src_root.clone(), wc.clone(), sources.len());
+        marker.stage = FastImgStageName::Gate1Failed;
+        marker.encoded_count = 1;
+        marker.failed_sources.insert(
+            "retained.jpg".to_owned(),
+            SkippedSourceEntry {
+                src: current_source_hashes["retained.jpg"].clone(),
+                reason: "incomplete synthetic source".to_owned(),
+            },
+        );
         marker.blake3_log.insert(
             "a.jpg".to_string(),
             Blake3Entry {
@@ -21570,18 +21635,55 @@ mod fast_img_hardening_tests {
                     .cloned()
                     .context("missing source hash")?,
                 out: out_hash.clone(),
-                library_asset: Some(out_hash),
+                library_asset: None,
             },
         );
-
+        let input = super::FastImgMarkerContext {
+            src_dir: &src_root,
+            working_copy: &wc,
+            source_jpegs: &sources,
+            source_hashes: &current_source_hashes,
+            modern_lossy_candidates: &[],
+            remove_selected_root: false,
+            strategy: "jxl",
+        };
+        let mut saved = Some(marker);
+        let plan = super::fast_img_prepare_retry_plan(
+            &mut saved,
+            &input,
+            ShortestPathFlag(true),
+            true,
+            false,
+            super::DryRunFlag(false),
+        )?
+        .context("expected a saved retry plan")?;
+        assert_eq!(plan.primary, super::FastImgPrimaryResume::RecheckGate1);
+        let mut marker = saved.context("missing saved checkpoint")?;
+        let (stage, refresh, _) = plan.check_local_resume(&mut marker, &input, true, false)?;
+        assert_eq!(stage, FastImgStageName::TranscodeComplete);
+        assert!(!refresh);
+        let mut interrupted = marker.clone();
+        interrupted.stage = FastImgStageName::OutputPrepared;
+        let retry = super::fast_img_prepare_retry_plan(
+            &mut Some(interrupted),
+            &input,
+            ShortestPathFlag(true),
+            true,
+            false,
+            super::DryRunFlag(false),
+        )?
+        .context("expected interrupted encoding to remain resumable")?;
+        assert_eq!(retry.primary, super::FastImgPrimaryResume::RetryFailures);
         fast_img_run_encode_phase(FastImgEncodeContext {
             marker: &mut marker,
-            source_jpegs: std::slice::from_ref(&src),
+            source_jpegs: &sources,
             current_source_hashes: &current_source_hashes,
             scan_failures: &BTreeMap::new(),
             src_dir: &src_root,
             working_copy: &wc,
-            retry_failed_sources_from_cleanup: RetryFlag(false),
+            retry_failed_sources_from_cleanup: RetryFlag(
+                plan.primary == super::FastImgPrimaryResume::RetryFailures,
+            ),
             archive: ArchiveFlag(false),
             allow_expert_options: ExpertOptionsFlag(false),
             shortest_path: ShortestPathFlag(false),
@@ -21593,10 +21695,21 @@ mod fast_img_hardening_tests {
             .get("a.jpg")
             .context("missing reused marker entry")?;
         assert_eq!(entry.out_rel.as_deref(), Some("a.JXL"));
+        assert_eq!(entry.out, out_hash);
+        assert_eq!(marker.failed_sources.len(), 1);
+        assert!(retained.is_file());
         assert!(
             !wc.join("a (1).JXL").exists(),
             "resume reuse must not move proof to a fresh collision reservation"
         );
+        std::fs::remove_file(&out)?;
+        let mut stage = marker.stage.clone();
+        assert_eq!(
+            super::fast_img_reconcile_resume_outputs(&mut marker, &mut stage)?,
+            super::FastImgResumeOutputs::Rebuild
+        );
+        assert_eq!(stage, FastImgStageName::OutputPrepared);
+        assert!(marker.failed_sources.contains_key("retained.jpg"));
         Ok(())
     }
 
@@ -23823,6 +23936,7 @@ mod fast_img_hardening_tests {
                 expected: "metadata proof".into(),
                 actual: "final verification stopped at a safe boundary".into(),
                 affected_files: vec![PathBuf::from("a"), PathBuf::from("b")],
+                metadata_counts: None,
                 file_failure_reasons: BTreeMap::from([
                     (
                         PathBuf::from("a"),
@@ -26976,7 +27090,7 @@ esac
                 DryRunFlag(false),
             )?
             .unwrap();
-            assert!(!plan.failed_before_cleanup);
+            assert_ne!(plan.primary, super::FastImgPrimaryResume::RetryFailures);
             let mut saved = saved.unwrap();
             assert_eq!(saved, pending);
             let expected_stage = super::retry_resume_stage(&saved.stage, true);

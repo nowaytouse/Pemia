@@ -665,6 +665,16 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
     let finalizationError: String?
     let photosRepairFailure: String?
     var photosSourceCleanupStopped: Bool?
+    struct MetadataCounts: Codable, Equatable {
+        let expected: Int
+        let verified: Int
+        let failed: Int
+
+        func confirmsFailure(expectedCount: Int) -> Bool {
+            expected == expectedCount && failed > 0 && failed <= expected && verified == expected - failed
+        }
+    }
+    let photosFinalMetadataFailure: MetadataCounts?
     struct MissingPhotosIdentifiers: Codable, Equatable {
         let requested: Int
         let missing: Int
@@ -747,6 +757,25 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
             && photosRepairDeclined != true && finalPhotosIdentifiersMissing == nil
             && finalPhotosQuarantineCount == nil
     }
+    private var finalMetadataFacts: Bool {
+        genericPhotosFinalizationFailure && primaryVerificationComplete == false && encoded > 0
+            && photosVerified == encoded && retainedDeliveryComplete != true
+    }
+    private var finalMetadataCounts: MetadataCounts? {
+        guard finalMetadataFacts else { return nil }
+        if let counts = photosFinalMetadataFailure { return counts }
+        // Older workers only supplied a diagnostic header. Its suffix can contain private tags or paths.
+        guard let finalizationError else { return nil }
+        let prefix = "Gate 2 fresh local verification failed: metadata expected=\(encoded) exact filesystem and embedded source/output metadata copies actual="
+        guard finalizationError.hasPrefix(prefix),
+              finalizationError.range(of: #"; [a-z][a-z0-9_]* expected="#, options: .regularExpression) == nil,
+              let header = finalizationError.dropFirst(prefix.count).split(separator: ";", maxSplits: 1).first else { return nil }
+        let counts = header.split(separator: " ")
+        guard counts.count == 4, let verified = Int(counts[0]), let failed = Int(counts[2]),
+              failed > 0, failed <= encoded, verified == encoded - failed,
+              header == "\(verified) verified, \(failed) failed" else { return nil }
+        return MetadataCounts(expected: encoded, verified: verified, failed: failed)
+    }
     private var finalizationDetails: String {
         localized("result.photos_finalization.detail") + "\n"
             + localized("result.photos_finalization.facts", String(photosVerified), String(failed)) + "\n"
@@ -758,6 +787,7 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
     }
     var incompletePhotosTitleKey: String {
         if photosSourceCleanupStopped == true { return "result.source_cleanup_stopped.title" }
+        if finalMetadataCounts != nil { return "result.final_metadata.title" }
         return finalPhotosQuarantineObservation != nil ? "result.final_photos_quarantine_title"
             : (repairFailurePhase != nil ? "result.photos_repair_failure.title" : "result.photos_finalization.title")
     }
@@ -769,6 +799,13 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
                     localized(cleanupStoppedOnAdmittedXmp ? "result.source_cleanup_stopped.xmp" : "result.source_cleanup_stopped.action")]
                 .compactMap { $0 }.joined(separator: "\n")
         }
+        if let counts = finalMetadataCounts {
+            return [localized("result.final_metadata.counts", String(encoded), String(counts.verified), String(counts.failed)),
+                    photosImportActivity?.summary(verified: photosVerified),
+                    localized("result.photos_finalization.facts", String(photosVerified), String(failed)),
+                    sourceRetained.map { localized("result.source_cleanup_stopped.retained", String($0)) }]
+                .compactMap { $0 }.joined(separator: "\n")
+        }
         return mixedQuarantineDetails ?? (repairFailurePhase != nil ? repairFailureDetails : finalizationDetails)
     }
     var isValid: Bool {
@@ -778,6 +815,7 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
               let capacity = processingCountTotal([succeeded, unprocessed]),
               encoded >= 0, encoded <= capacity, photosVerified >= 0, photosVerified <= capacity else { return false }
         if let photosSourceCleanupStopped, !photosSourceCleanupStopped || !primaryPhotosCleanupFacts { return false }
+        if let counts = photosFinalMetadataFailure, !finalMetadataFacts || !counts.confirmsFailure(expectedCount: encoded) { return false }
         if let phase = photosRepairFailure {
             guard ["preparation", "reconciliation", "receipt_commit"].contains(phase),
                   photosVerified > 0, !primaryCleanupComplete, finalizationError?.isEmpty == false,
@@ -8726,6 +8764,38 @@ func runProcessingHistorySelfTests() throws {
     let repairSummary = try payload("MFB_HISTORY_SUMMARY", deferredSummary.merging(["img": repairCounts]) { _, new in new })
     let repairCleanup = try payload("MFB_HISTORY_OUTPUT_CLEANUP", ["schema_version": 1, "run_id": deferredRun,
         "output_path": "/synthetic/output", "outcome": "verification_blocked", "error": NSNull()])
+    do {
+        let header = "Gate 2 fresh local verification failed: metadata expected=3 exact filesystem and embedded source/output metadata copies actual="
+        let detail = header + "2 verified, 1 failed; first synthetic-private-value"
+        let fields = deferredReceipt.merging(["photos_verified": 3, "photos_import_activity": ["submitted": 0, "acknowledged": 0],
+            "photos_delivery_deferred": false, "primary_verification_complete": false, "finalization_error": detail
+        ] as [String: Any]) { _, new in new }
+        let entry = try parsed([deferredContext, payload("MFB_HISTORY_FAST_IMG_RESULT", fields), repairCleanup,
+            payload("MFB_HISTORY_SUMMARY", deferredSummary), deferredFinal]).entries[0]
+        try require(entry.statusKey == "result.final_metadata.title"
+            && entry.confirmedPhotosRepairFailure?.incompletePhotosDetails.contains(localized("result.final_metadata.counts", "3", "2", "1")) == true
+            && entry.confirmedPhotosRepairFailure?.incompletePhotosDetails.contains(localized("result.photos_existing_activity", "3")) == true
+            && entry.confirmedPhotosRepairFailure?.incompletePhotosDetails.contains("synthetic-private-value") == false,
+            "Final metadata failure lost the measured counts, reused Photos receipts, or privacy boundary")
+        let counts = ["expected": 3, "verified": 2, "failed": 1]
+        let structured = fields.merging(["photos_final_metadata_failure": counts, "finalization_error": "synthetic changed wording"] as [String: Any]) { _, new in new }
+        let saved = try parsed([deferredContext, payload("MFB_HISTORY_FAST_IMG_RESULT", structured), repairCleanup,
+            payload("MFB_HISTORY_SUMMARY", deferredSummary), deferredFinal]).entries[0]
+        try require(saved.statusKey == entry.statusKey && saved.confirmedPhotosRepairFailure?.incompletePhotosDetails == entry.confirmedPhotosRepairFailure?.incompletePhotosDetails,
+                    "Structured final metadata counts depended on diagnostic wording")
+        for contradiction in [["verified": 3], ["expected": 4], ["failed": 0]] {
+            let badCounts = counts.merging(contradiction) { _, new in new }
+            let badReceipt = fields.merging(["photos_final_metadata_failure": badCounts]) { _, new in new }
+            try require((try? decodeRepair(badReceipt)) == nil, "Contradictory structured counts fell back to the legacy diagnostic")
+        }
+        for error in [header + "3 verified, 1 failed", header + "3 verified, 0 failed", "source cleanup: " + detail,
+                      detail + "; orient expected=3 orientations actual=1 mismatch",
+                      detail + "; decode expected=complete actual=stopped; wc preserved at /synthetic/output"] {
+            let result = try decodeRepair(fields.merging(["finalization_error": error]) { _, new in new })
+            try require(result?.incompletePhotosTitleKey == "result.photos_finalization.title",
+                        "Malformed or unrelated evidence was attributed to final metadata verification")
+        }
+    }
     for sample in [structuredRepairReceipt, historicalRepairReceipt] {
         let report = try payload("MFB_HISTORY_FAST_IMG_RESULT", sample)
         let entry = try parsed([deferredContext, report, repairCleanup, repairSummary, deferredFinal]).entries[0]

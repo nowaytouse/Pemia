@@ -150,6 +150,25 @@ pub struct PipelineCtx {
     pub output_format: Option<crate::image::format_detect::FormatKind>,
 }
 
+/// Measured source/output pairs. Presentation evidence never authorizes cleanup.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MetadataVerificationCounts {
+    pub expected: usize,
+    pub verified: usize,
+    pub failed: usize,
+}
+
+impl MetadataVerificationCounts {
+    #[must_use]
+    pub const fn confirms_failure(self, expected: usize) -> bool {
+        self.expected == expected
+            && self.failed > 0
+            && self.failed <= expected
+            && self.verified == expected - self.failed
+    }
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct CheckDetail {
     pub name: &'static str,
@@ -157,6 +176,8 @@ pub struct CheckDetail {
     pub expected: String,
     pub actual: String,
     pub affected_files: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata_counts: Option<MetadataVerificationCounts>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub file_failure_reasons: BTreeMap<PathBuf, String>,
     pub failure_scope: CheckFailureScope,
@@ -480,6 +501,7 @@ impl Gate1Local {
         ];
         let activity = GateActivity::new(GateActivityKind::Local);
         run_local_checks_with_probes(
+            GateActivityKind::Local,
             &probes,
             ctx,
             || local_output_inventory(ctx, true),
@@ -570,6 +592,7 @@ impl Gate1Local {
             Ok(None) => {
                 let activity = GateActivity::new(kind);
                 run_local_checks(
+                    kind,
                     ctx,
                     || local_output_inventory(ctx, scoped_inventory),
                     |check, completed, total, state, files| {
@@ -639,6 +662,7 @@ impl Gate1Local {
         });
         crate::ui::progress::emit_log_phase(crate::ui::progress::LogPhase::Verification);
         run_local_checks_with_probes(
+            kind,
             &probes,
             ctx,
             || local_output_inventory(ctx, scoped_inventory),
@@ -658,6 +682,7 @@ impl Gate1Local {
         crate::ui::progress::emit_log_phase(crate::ui::progress::LogPhase::Verification);
         let activity = GateActivity::new(GateActivityKind::Local);
         run_local_checks(
+            GateActivityKind::Local,
             ctx,
             || collect_delivery_output_files(&ctx.working_copy, None),
             |check, completed, total, state, files| {
@@ -708,8 +733,8 @@ fn finish_local_proof_phase(checked: CheckDetail, resume: &Gate1ProofCache<'_>) 
         return detail(
             "decode",
             false,
-            "decoded outputs and unchanged Gate 1 verification inputs/tools".into(),
-            format!("shared Gate 1 completion guard failed: {error}"),
+            "decoded outputs and unchanged local verification inputs/tools".into(),
+            format!("shared local verification completion guard failed: {error}"),
             Vec::new(),
         );
     }
@@ -717,6 +742,7 @@ fn finish_local_proof_phase(checked: CheckDetail, resume: &Gate1ProofCache<'_>) 
 }
 
 fn run_local_checks(
+    gate: GateActivityKind,
     ctx: &PipelineCtx,
     inventory: impl FnOnce() -> anyhow::Result<Vec<PathBuf>>,
     emit: impl FnMut(
@@ -728,10 +754,18 @@ fn run_local_checks(
     ),
     error_mode: crate::BatchErrorMode,
 ) -> GateResult {
-    run_local_checks_with_probes(&LOCAL_REQUIRED_CHECKS, ctx, inventory, emit, error_mode)
+    run_local_checks_with_probes(
+        gate,
+        &LOCAL_REQUIRED_CHECKS,
+        ctx,
+        inventory,
+        emit,
+        error_mode,
+    )
 }
 
 fn run_local_checks_with_probes<F>(
+    gate: GateActivityKind,
     probes: &[(&'static str, F)],
     ctx: &PipelineCtx,
     inventory: impl FnOnce() -> anyhow::Result<Vec<PathBuf>>,
@@ -763,10 +797,11 @@ where
         }
     };
     // Reject cheap structural failures before launching metadata/decoder tools.
-    run_required_checks(probes, ctx, &jxl_files, emit, error_mode)
+    run_required_checks(gate, probes, ctx, &jxl_files, emit, error_mode)
 }
 
 fn run_required_checks<F>(
+    gate: GateActivityKind,
     probes: &[(&'static str, F)],
     ctx: &PipelineCtx,
     files: &[PathBuf],
@@ -827,7 +862,16 @@ where
                 Vec::new(),
             )
         };
-        tracing::info!(target: "verification_gate", gate = "local", check = check.name,
+        if check.name == "metadata" && !check.passed {
+            for (path, reason) in &check.file_failure_reasons {
+                crate::media_conversion_gate::delivery_pipeline_path_audit(
+                    "fast_img_local_metadata",
+                    path,
+                    format!("{} metadata verification failed: {reason}", gate.label()),
+                );
+            }
+        }
+        tracing::info!(target: "verification_gate", gate = gate.label(), check = check.name,
             duration_ms = started.elapsed().as_secs_f64() * 1000.0, passed = check.passed,
             "required check completed");
         let passed = check.passed;
@@ -848,8 +892,8 @@ where
                 file_progress,
             );
             if !can_continue {
-                tracing::info!(target: "verification_gate", deferred_checks = probes.len() - checks.len(),
-                    "remaining checks not run after shared or fail-fast failure; import and cleanup blocked");
+                tracing::info!(target: "verification_gate", gate = gate.label(), deferred_checks = probes.len() - checks.len(),
+                    "remaining checks deferred after shared or fail-fast failure");
                 break;
             }
         }
@@ -1282,6 +1326,7 @@ impl Gate2Final {
         });
         let activity = GateActivity::new(GateActivityKind::PhotosCustody);
         let outputs = run_local_checks_with_probes(
+            GateActivityKind::PhotosCustody,
             &probes,
             ctx,
             || local_output_inventory(ctx, true),
@@ -1340,6 +1385,7 @@ const fn detail(
         expected,
         actual,
         affected_files,
+        metadata_counts: None,
         file_failure_reasons: BTreeMap::new(),
         failure_scope: CheckFailureScope::Shared,
     }
@@ -1392,9 +1438,9 @@ fn check_blake3_logged_outputs(
                 Err(err) => {
                     hash_read_errors += 1;
                     crate::media_conversion_gate::delivery_pipeline_path_audit(
-                        "fast_img_gate1_blake3_src",
+                        "fast_img_local_blake3_src",
                         &src,
-                        format!("source BLAKE3 read failed during Gate 1 proof: {err}"),
+                        format!("source BLAKE3 read failed during local verification: {err}"),
                     );
                     false
                 }
@@ -1408,9 +1454,9 @@ fn check_blake3_logged_outputs(
                 Err(err) => {
                     hash_read_errors += 1;
                     crate::media_conversion_gate::delivery_pipeline_path_audit(
-                        "fast_img_gate1_blake3_out",
+                        "fast_img_local_blake3_out",
                         &out,
-                        format!("output BLAKE3 read failed during Gate 1 proof: {err}"),
+                        format!("output BLAKE3 read failed during local verification: {err}"),
                     );
                     false
                 }
@@ -1518,11 +1564,6 @@ fn check_meme_metadata_with_probe(
                 if first_mismatch.is_none() {
                     first_mismatch = Some(err.to_string());
                 }
-                crate::media_conversion_gate::delivery_pipeline_path_audit(
-                    "fast_img_gate1_meme_cleared_metadata",
-                    &out,
-                    format!("Meme Mode cleared-metadata verification failed during Gate 1: {err}"),
-                );
                 file_failure_reasons.insert(out.clone(), err.to_string());
                 failures.push(out);
             }
@@ -1646,11 +1687,6 @@ fn check_exact_metadata_with_probe(
                 if first_mismatch.is_none() {
                     first_mismatch = Some(err.to_string());
                 }
-                crate::media_conversion_gate::delivery_pipeline_path_audit(
-                    "fast_img_gate1_metadata",
-                    &out,
-                    format!("metadata verification failed during Gate 1: {err}"),
-                );
                 file_failure_reasons.insert(out.clone(), err.to_string());
                 failures.push(out);
             }
@@ -1678,6 +1714,11 @@ fn check_exact_metadata_with_probe(
         ),
         file_local,
     );
+    result.metadata_counts = Some(MetadataVerificationCounts {
+        expected: ctx.expected_count,
+        verified,
+        failed: mismatch_count,
+    });
     result.file_failure_reasons = file_failure_reasons;
     result
 }
@@ -1732,9 +1773,9 @@ fn check_nonzero_size(expected: usize, files: &[PathBuf]) -> CheckDetail {
             Ok(metadata) => metadata.len() == 0,
             Err(err) => {
                 crate::media_conversion_gate::delivery_pipeline_path_audit(
-                    "fast_img_gate1_size",
+                    "fast_img_local_size",
                     path,
-                    format!("metadata read failed during Gate 1 size check: {err}"),
+                    format!("metadata read failed during local size check: {err}"),
                 );
                 true
             }
@@ -1839,14 +1880,14 @@ fn check_orientation_policy_with_resume(
             }
             let reconstructed = if source_format == FormatKind::Jxl {
                 let jpeg = crate::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
-                    "fast_img_gate1_reconstruct_source",
+                    "fast_img_local_reconstruct_source",
                     Some("mfb_gate1_source"),
                     Some(".jpg"),
                 )?;
                 crate::image::jxl_utils::run_exact_jpeg_reconstruction(
                     source,
                     jpeg.path(),
-                    "Fast IMG Gate 1 source JPEG reconstruction",
+                    "Fast IMG local source JPEG reconstruction",
                 )
                 .map_err(std::io::Error::other)?;
                 crate::image::jxl_utils::verify_reconstructed_jpeg_bytes(source, jpeg.path())
@@ -1961,7 +2002,7 @@ where
                     Err(err) => {
                         file_local &= err.kind() == std::io::ErrorKind::InvalidData;
                         crate::media_conversion_gate::delivery_pipeline_path_audit(
-                            "fast_img_gate1_orientation_reconstruction",
+                            "fast_img_local_orientation_reconstruction",
                             path,
                             format!(
                                 "Orientation tag lacks the required source-specific proof: {err}"
@@ -1976,9 +2017,9 @@ where
             Err(err) => {
                 file_local = false;
                 crate::media_conversion_gate::delivery_pipeline_path_audit(
-                    "fast_img_gate1_orientation_probe",
+                    "fast_img_local_orientation_probe",
                     path,
-                    format!("orientation probe failed during Gate 1 orientation check: {err}"),
+                    format!("orientation probe failed during local orientation check: {err}"),
                 );
                 probe_errors.push(format!("{}: {err}", path.display()));
                 failures.push(path.clone());
@@ -2583,12 +2624,13 @@ mod tests {
         assert!(
             result
                 .actual
-                .contains("shared Gate 1 completion guard failed")
+                .contains("shared local verification completion guard failed")
         );
         let mut states = Vec::new();
         let probe =
             |_: &PipelineCtx, _: &[PathBuf], _: &mut dyn FnMut(usize, usize)| result.clone();
         let gate = super::run_required_checks(
+            super::GateActivityKind::Local,
             &[("decode", probe)],
             &ctx,
             &[output],
@@ -2803,6 +2845,7 @@ mod tests {
         let ctx = ctx_with_library(1, vec![]);
         let mut events = vec![];
         let result = super::run_required_checks(
+            super::GateActivityKind::Local,
             &probes,
             &ctx,
             &[],
@@ -2825,6 +2868,7 @@ mod tests {
         events.clear();
         assert!(
             super::run_required_checks(
+                super::GateActivityKind::Local,
                 &[("count", &probe), ("size", &probe)],
                 &ctx,
                 &[],
@@ -2845,6 +2889,7 @@ mod tests {
         events.clear();
         assert!(
             !super::run_required_checks::<super::LocalCheckProbe>(
+                super::GateActivityKind::Local,
                 &[],
                 &ctx,
                 &[],
@@ -2894,6 +2939,7 @@ mod tests {
         ] {
             let mut events = Vec::new();
             let result = super::run_required_checks(
+                super::GateActivityKind::Local,
                 &probes,
                 &ctx,
                 &[],
@@ -2936,6 +2982,7 @@ mod tests {
         };
         let mut events = Vec::new();
         let result = super::run_required_checks(
+            super::GateActivityKind::Local,
             &probes,
             &ctx,
             &[],
@@ -2963,6 +3010,7 @@ mod tests {
         };
         events.clear();
         let result = super::run_required_checks(
+            super::GateActivityKind::Local,
             &probes,
             &ctx,
             &[],
@@ -3015,6 +3063,15 @@ mod tests {
                 reason(out),
             ))
         });
+        assert_eq!(
+            exact.metadata_counts,
+            Some(super::MetadataVerificationCounts {
+                expected: 2,
+                verified: 0,
+                failed: 2
+            })
+        );
+        assert!(clear.metadata_counts.is_none());
         for metadata in [exact, clear] {
             let mut checks = super::LOCAL_REQUIRED_CHECKS
                 .iter()
@@ -3174,6 +3231,7 @@ mod tests {
         };
         let mut events = Vec::new();
         let result = super::run_required_checks(
+            super::GateActivityKind::Local,
             &[("decode", probe)],
             &ctx,
             &[],
@@ -3222,6 +3280,7 @@ mod tests {
         ctx.working_copy = root.path().join("missing");
         let mut events = vec![];
         let result = super::run_local_checks(
+            super::GateActivityKind::Local,
             &ctx,
             || {
                 Err(std::io::Error::new(
@@ -3253,6 +3312,7 @@ mod tests {
             ctx.working_copy = working_copy;
             events.clear();
             let result = super::run_local_checks(
+                super::GateActivityKind::Local,
                 &ctx,
                 || super::collect_delivery_output_files(&ctx.working_copy, None),
                 |name, n, total, state, _| events.push((name, n, total, state)),
@@ -3765,6 +3825,33 @@ mod tests {
             "metadata gate must expose exact-copy mismatch: {}",
             result.actual
         );
+        for (gate, label) in [
+            (super::GateActivityKind::Local, "Gate 1"),
+            (super::GateActivityKind::PhotosCustody, "Gate 2"),
+        ] {
+            let log = tempfile::NamedTempFile::new().unwrap();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(std::sync::Mutex::new(log.reopen().unwrap()))
+                .finish();
+            let probe =
+                |_: &PipelineCtx, _: &[PathBuf], _: &mut dyn FnMut(usize, usize)| result.clone();
+            tracing::subscriber::with_default(subscriber, || {
+                let checked = super::run_required_checks(
+                    gate,
+                    &[("metadata", probe)],
+                    &ctx,
+                    &[],
+                    |_, _, _, _, _| {},
+                    crate::BatchErrorMode::LogAndContinue,
+                );
+                assert!(!checked.passed);
+            });
+            let lines = std::fs::read_to_string(log.path()).unwrap();
+            assert!(lines.contains(&format!("{label} metadata verification failed")));
+        }
 
         ctx.expected_count = 2;
         let mut incomplete_attempts = Vec::new();
@@ -7761,6 +7848,7 @@ mod fast_gate_policy_tests {
                 expected: "expected detail".to_string(),
                 actual: "actual detail".to_string(),
                 affected_files: Vec::new(),
+                metadata_counts: None,
                 file_failure_reasons: std::collections::BTreeMap::new(),
                 failure_scope: super::CheckFailureScope::Shared,
             }],

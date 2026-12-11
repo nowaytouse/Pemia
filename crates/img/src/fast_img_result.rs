@@ -11,8 +11,8 @@ use foundation::fast_img_store::{
     FailedRetryAdmission, FailedRetryContext, FailedRetrySourceRoute, verify_failed_retry_admission,
 };
 use foundation::pipeline::verification::{
-    FastImgStageName, GateResult, WorkingCopyMarker, gate1_complete_or_later,
-    gate3_complete_or_later, retained_source_blake3, write_marker_atomic,
+    FastImgStageName, GateResult, MetadataVerificationCounts, WorkingCopyMarker,
+    gate1_complete_or_later, gate3_complete_or_later, retained_source_blake3, write_marker_atomic,
 };
 use foundation::unified_error::{PhotosDeliveryDeferred, PhotosRepairFailure};
 use std::collections::{BTreeMap, BTreeSet};
@@ -92,6 +92,34 @@ impl std::fmt::Display for PhotosQuarantineBlocked {
 }
 
 impl std::error::Error for PhotosQuarantineBlocked {}
+
+#[derive(Debug)]
+struct FinalMetadataFailure {
+    counts: MetadataVerificationCounts,
+    diagnostic: String,
+}
+
+impl std::fmt::Display for FinalMetadataFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.diagnostic)
+    }
+}
+impl std::error::Error for FinalMetadataFailure {}
+
+pub(super) fn final_local_failure(result: &GateResult, diagnostic: String) -> anyhow::Error {
+    let mut failed = result.checks.iter().filter(|check| !check.passed);
+    if !result.passed
+        && let Some(check) = failed.next()
+        && check.name == "metadata"
+        && failed.next().is_none()
+        && let Some(counts) = check.metadata_counts
+        && counts.confirms_failure(counts.expected)
+        && counts.failed == check.affected_files.len()
+    {
+        return FinalMetadataFailure { counts, diagnostic }.into();
+    }
+    anyhow::Error::msg(diagnostic)
+}
 
 pub(super) fn final_quarantine_count(result: &GateResult) -> Option<usize> {
     let required = [
@@ -230,6 +258,8 @@ struct Report {
     photos_repair_failure: Option<PhotosRepairFailure>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     photos_source_cleanup_stopped: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    photos_final_metadata_failure: Option<MetadataVerificationCounts>,
     #[serde(skip)]
     settled_original_failures: Option<usize>,
 }
@@ -618,6 +648,7 @@ impl Report {
             photos_repair_declined: false,
             photos_repair_failure: None,
             photos_source_cleanup_stopped: false,
+            photos_final_metadata_failure: None,
             settled_original_failures: (marker.is_delivery_complete()
                 && anonymous_original_failures == 0)
                 .then_some(marker.tier2_failed_sources.len()),
@@ -708,6 +739,18 @@ impl Report {
                     && !self.original_verification_deferred
             })
             .and_then(PhotosRepairFailure::from_error);
+        self.photos_final_metadata_failure = execution
+            .as_ref()
+            .err()
+            .and_then(|error| error.downcast_ref::<FinalMetadataFailure>())
+            .map(|failure| failure.counts)
+            .filter(|counts| {
+                photos
+                    && !self.primary_verification_complete
+                    && !self.primary_cleanup_complete
+                    && self.encoded == self.photos_verified
+                    && counts.confirms_failure(self.encoded)
+            });
         self.photos_source_cleanup_stopped = photos
             && self.primary_verification_complete
             && !self.primary_cleanup_complete
@@ -1381,6 +1424,7 @@ mod tests {
                 } else {
                     vec![]
                 },
+                metadata_counts: None,
                 file_failure_reasons: std::collections::BTreeMap::default(),
                 failure_scope: CheckFailureScope::Shared,
             })
@@ -1391,6 +1435,52 @@ mod tests {
         assert_eq!(final_quarantine_count(&gate), None);
         gate.checks.pop();
         assert_eq!(final_quarantine_count(&gate), None);
+    }
+
+    #[test]
+    fn final_metadata_report_uses_the_completed_check() -> anyhow::Result<()> {
+        use foundation::pipeline::verification::{CheckDetail, CheckFailureScope};
+        let root = tempfile::tempdir()?;
+        let mut report = Report::from_marker(&partial_marker(root.path(), 1), true, &[], 0, None)?;
+        report.encoded = 3;
+        report.photos_verified = 3;
+        report.primary_verification_complete = false;
+        let counts = MetadataVerificationCounts {
+            expected: 3,
+            verified: 2,
+            failed: 1,
+        };
+        let check = CheckDetail {
+            name: "metadata",
+            passed: false,
+            expected: String::new(),
+            actual: "private detail".into(),
+            affected_files: vec!["synthetic.jxl".into()],
+            metadata_counts: Some(counts),
+            file_failure_reasons: BTreeMap::new(),
+            failure_scope: CheckFailureScope::Files,
+        };
+        let mut gate = GateResult {
+            passed: false,
+            checks: vec![check.clone()],
+        };
+        report.record_execution(
+            &Err(final_local_failure(&gate, "any diagnostic".into())),
+            true,
+        );
+        assert_eq!(report.photos_final_metadata_failure, Some(counts));
+        report.photos_verified -= 1;
+        report.record_execution(
+            &Err(final_local_failure(&gate, "any diagnostic".into())),
+            true,
+        );
+        assert_eq!(report.photos_final_metadata_failure, None);
+        gate.checks.push(check);
+        assert!(
+            !final_local_failure(&gate, "other checks also failed".into())
+                .is::<FinalMetadataFailure>()
+        );
+        Ok(())
     }
 
     #[test]
