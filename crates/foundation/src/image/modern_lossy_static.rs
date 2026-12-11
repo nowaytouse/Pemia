@@ -149,11 +149,7 @@ fn probe_static(
         if super::png_validation::parse_apng_animation(&read_static_probe_input(path)?)?.is_some() {
             return Ok(StaticProbe::Retained(ModernRetention::StaticNotConfirmed));
         }
-        if !crate::image::png_validation::is_true_png(path)? {
-            return Err(ImgQualityError::AnalysisError(
-                "static PNG failed validation".into(),
-            ));
-        }
+        crate::image::png_validation::validate_png_content(path)?;
         if crate::image::png_validation::png_heuristic_enabled() {
             detect_compression(&detected, path)?
         } else {
@@ -650,6 +646,31 @@ mod tests {
         bytes.pop();
         std::fs::write(&file, bytes)?;
         assert!(probe_fast_img_lossless_static(&file).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn lossless_png_reports_decoder_or_validator_reason() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("synthetic.png");
+        image::RgbaImage::new(3, 5).save_with_format(&file, image::ImageFormat::Png)?;
+        let mut bytes = std::fs::read(&file)?;
+        let idat = bytes.windows(4).position(|bytes| bytes == b"IDAT").unwrap();
+        let len = u32::from_be_bytes(bytes[idat - 4..idat].try_into().unwrap()) as usize;
+        bytes[idat + 4..idat + 4 + len].fill(0);
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&bytes[idat..idat + 4 + len]);
+        bytes[idat + 4 + len..idat + 8 + len].copy_from_slice(&hasher.finalize().to_be_bytes());
+        std::fs::write(&file, &bytes)?;
+        assert!(super::super::png_validation::parse_apng_animation(&bytes)?.is_none());
+        let message = probe_fast_img_lossless_static(&file)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("forensic validation failed")
+                || message.contains("PNG decode probe failed"),
+            "unexpected error: {message}"
+        );
         Ok(())
     }
 

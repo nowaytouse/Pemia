@@ -16133,7 +16133,8 @@ fn fast_img_run_verification_and_delivery_pipeline_inner(
 
     let import_candidates = build_fast_img_output_import_candidates(marker)?;
     foundation::batch_control::checkpoint()?;
-    let mut library_handle = if import_complete_or_later(&marker.stage) {
+    let resuming_completed_import = import_complete_or_later(&marker.stage);
+    let mut library_handle = if resuming_completed_import {
         anyhow::ensure!(
             fast_img_marker_has_complete_import_proof(marker),
             "fast-img resume marker has no complete Photos UUID proof; refusing automatic re-import or source deletion"
@@ -16199,6 +16200,10 @@ fn fast_img_run_verification_and_delivery_pipeline_inner(
     let _uncached_verification = foundation::common_utils::UncachedVerificationScope::new()?;
     let final_gate = (|| -> anyhow::Result<FastImgPreparedSourceDeletion> {
         foundation::batch_control::checkpoint()?;
+        if resuming_completed_import {
+            foundation::fast_img::preflight_saved_photos_identifiers(marker)
+                .context("Gate 2 saved Photos identifier preflight failed; sources retained")?;
+        }
         println!(
             "[GATE 2  ] final verification: fresh local checks, then current Photos resources"
         );

@@ -787,6 +787,10 @@ private struct FastImgConflictPreview: Decodable {
 
     static func failureStatus(_ error: Error) -> String? {
         guard let message = (error as? HostError)?.message else { return nil }
+        let missingPrefixes = ["MFB_SAVED_PHOTOS_IDENTIFIERS_MISSING:", "Error: MFB_SAVED_PHOTOS_IDENTIFIERS_MISSING:"]
+        if message.split(separator: "\n").contains(where: { line in missingPrefixes.contains(where: { line.hasPrefix($0) }) }) {
+            return localized("result.saved_photos_identifiers_missing")
+        }
         let prefixes = ["MFB_RESUME_DESTINATION_CONFLICT:", "Error: MFB_RESUME_DESTINATION_CONFLICT:"]
         guard message.split(separator: "\n").contains(where: { line in
             prefixes.contains(where: { line.hasPrefix($0) })
@@ -7679,6 +7683,14 @@ private struct BatchResults {
         return count
     }
 
+    func finalPhotosCustodyFailed(source: String?, processExit: Int32?, exitedNormally: Bool) -> Bool {
+        guard processExit == 1, exitedNormally, !fastDeliveryInvalid, !mandatoryEvidenceConflict, !outputCleanupInvalid,
+              fastDeliveries.count == 1, let receipt = fastDeliveries.first,
+              receipt.finalPhotosIdentifiersMissing != nil,
+              FastDelivery.samePath(receipt.sourceDirectory, source) else { return false }
+        return true
+    }
+
     func photosPreparationStopped(source: String?, pendingCount: Int?, processExit: Int32?, exitedNormally: Bool) -> Bool {
         guard processExit == 1, exitedNormally, !mandatoryEvidenceConflict,
               hasCompleteCountReport, !fastDeliveryInvalid, !outputCleanupInvalid,
@@ -12917,6 +12929,8 @@ private final class AppController: NSObject, NSWindowDelegate {
         let quarantineBlocked = !cancelled && photos
             && batchResults.confirmedPhotosQuarantine(source: lastRequest?.targetPath,
                 processExit: terminalExit, exitedNormally: normalExit) != nil
+        let custodyFailed = !cancelled && photos && batchResults.finalPhotosCustodyFailed(
+            source: lastRequest?.targetPath, processExit: terminalExit, exitedNormally: normalExit)
         let preparationStopped = !cancelled && photos
             && batchResults.photosPreparationStopped(source: lastRequest?.targetPath,
                 pendingCount: photosImportProgress.preparationStopPendingCount,
@@ -12929,7 +12943,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         }
         let originalDelivery = batchResults.fastDeliveryInvalid ? []
             : batchResults.fastDeliveries.compactMap(\.originalDelivery)
-        batchOverviewDelivery.maximumNumberOfLines = deferred || quarantineReason != nil
+        batchOverviewDelivery.maximumNumberOfLines = deferred || custodyFailed || quarantineReason != nil
             || unavailableVerification != nil || !originalDelivery.isEmpty ? 0 : 2
         let retainedOnly = confirmed && batchResults.fastDeliveries.allSatisfy(\.isRetainedOnly)
         let localGIFsKept = !cancelled
@@ -12947,7 +12961,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             logView.textStorage?.setAttributedString(privacyEnabled ? privateLogPresentation : fullLogPresentation)
         }
         let uncertain = batchResults.isIncomplete || batchResults.mandatoryEvidenceConflict
-            || ((expectsFastDelivery || batchResults.hasFastDelivery) && !confirmed && !emptyDiscovery && !mixedFacts && !deferred && !originalDeferred && !verificationDeferred && !quarantineBlocked)
+            || ((expectsFastDelivery || batchResults.hasFastDelivery) && !confirmed && !emptyDiscovery && !mixedFacts && !deferred && !originalDeferred && !verificationDeferred && !quarantineBlocked && !custodyFailed)
             || (processEndedWithError && batchResults.totals.isEmpty)
         let countsNeedReview = normalExit && !batchResults.hasCompleteCountReport
             && !batchResults.fastDeliveryInvalid
@@ -12961,7 +12975,8 @@ private final class AppController: NSObject, NSWindowDelegate {
         let pending = processingCountTotal(Array(batchResults.pendingTotals.values))
         let failures = processingCountTotal(batchResults.totals.values.map { $0[2] })
         let title: String
-        if batchResults.mandatoryEvidenceConflict { title = batchResults.integritySummary ?? localized("result.unconfirmed") }
+        if custodyFailed { title = localized("result.final_photos_custody_failed") }
+        else if batchResults.mandatoryEvidenceConflict { title = batchResults.integritySummary ?? localized("result.unconfirmed") }
         else if cancelled { title = localized("status.stopped") }
         else if unavailableVerification != nil { title = localized("result.independent_verification.title") }
         else if interrupted { title = localized("result.process_terminated") }
@@ -12991,7 +13006,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             : unavailableVerification != nil ? .systemOrange
             : interrupted ? .systemOrange
             : countsNeedReview ? .systemOrange
-            : uncertain ? .systemRed : deferred || originalDeferred || verificationDeferred || quarantineBlocked ? .systemOrange
+            : uncertain ? .systemRed : deferred || originalDeferred || verificationDeferred || quarantineBlocked || custodyFailed ? .systemOrange
             : batchResults.hasFailure ? (hasConfirmedFileFailures || mixedFacts ? .systemOrange : .systemRed) : .labelColor
         batchOverviewCounts.stringValue = emptyAdvancedPhotos ? "" : interrupted ? localized("result.files_not_summarized")
             : logDetailsExpanded ? batchResults.summary ?? localized("result.incomplete")
@@ -13025,7 +13040,10 @@ private final class AppController: NSObject, NSWindowDelegate {
                     batchOverviewDelivery.stringValue += "\n" + localized("result.final_photos_quarantine_resume")
                 }
             }
-            if mixedFacts {
+            if custodyFailed, let identifiers = batchResults.fastDeliveries.first?.finalPhotosIdentifiersMissing {
+                batchOverviewDelivery.stringValue = localized("result.final_photos_custody_failed_detail", String(identifiers.missing), String(identifiers.requested))
+                batchOverviewDelivery.isHidden = false
+            } else if mixedFacts {
                 batchOverviewDelivery.isHidden = true
             } else if retainedOnly {
                 batchOverviewDelivery.stringValue = localized("result.retained_only_facts",
@@ -13061,7 +13079,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             batchOverviewDelivery.isHidden = true
             batchOverviewCleanup.isHidden = true
         }
-        if !originalDelivery.isEmpty {
+        if !originalDelivery.isEmpty && !custodyFailed {
             batchOverviewDelivery.stringValue += "\n" + originalDelivery.map(\.summary).joined(separator: "\n")
             batchOverviewDelivery.isHidden = false
         }
@@ -13080,7 +13098,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         }
         if photos, batchResults.fastDeliveries.count == 1, !batchResults.fastDeliveryInvalid,
            let receipt = batchResults.fastDeliveries.first, let activity = receipt.photosImportActivity {
-            batchOverviewDelivery.stringValue = (batchOverviewDelivery.isHidden ? "" : batchOverviewDelivery.stringValue + "\n") + activity.summary(verified: receipt.photosVerified)
+            batchOverviewDelivery.stringValue = (batchOverviewDelivery.isHidden ? "" : batchOverviewDelivery.stringValue + "\n") + activity.summary(verified: custodyFailed ? 0 : receipt.photosVerified)
             batchOverviewDelivery.isHidden = false
         }
         for label in [batchOverviewTitle, batchOverviewCounts, batchOverviewDelivery, batchOverviewCleanup] {
@@ -13089,7 +13107,8 @@ private final class AppController: NSObject, NSWindowDelegate {
         }
         batchOverview.isHidden = false
         fileProgressRow.isHidden = true
-        if batchResults.mandatoryEvidenceConflict { setStatus(title) }
+        if custodyFailed { setLocalizedStatus("result.final_photos_custody_failed") }
+        else if batchResults.mandatoryEvidenceConflict { setStatus(title) }
         else if cancelled { setLocalizedStatus("status.stopped") }
         else if unavailableVerification != nil { setLocalizedStatus("result.independent_verification.title") }
         else if interrupted { setLocalizedStatus("result.process_terminated") }
@@ -13782,6 +13801,22 @@ private final class AppController: NSObject, NSWindowDelegate {
                 throw HostError(message: "An ordinary filename was disclosed as a storage or Photos incident")
             }
         }
+        var missingCustody = receipt
+        missingCustody.merge(["source_directory": "/synthetic/results", "output_directory": "/synthetic/outputs",
+                              "primary_cleanup_complete": false, "finalization_error": "synthetic custody failure",
+                              "final_photos_identifiers_missing": ["requested": 1163, "missing": 2]]) { _, new in new }
+        var custodyResults = BatchResults()
+        _ = try custodyResults.ingestFastDelivery(line(missingCustody))
+        guard custodyResults.finalPhotosCustodyFailed(source: missingCustody["source_directory"] as? String,
+                    processExit: 1, exitedNormally: true),
+              custodyResults.fastDeliveries.first?.finalPhotosIdentifiersMissing?.missing == 2,
+              !custodyResults.controlRecordsMissing else {
+            throw HostError(message: "Missing Photos identifiers were lost or treated as missing control records")
+        }
+        missingCustody["final_photos_identifiers_missing"] = ["requested": 2, "missing": 3]
+        var invalidCustody = BatchResults()
+        _ = try invalidCustody.ingestFastDelivery(line(missingCustody))
+        guard invalidCustody.fastDeliveryInvalid else { throw HostError(message: "Invalid custody counts were accepted") }
         var fullState = receipt
         fullState.merge(["succeeded": 0, "failed": 0, "ignored": 0, "unprocessed": 1, "encoded": 1,
                          "photos_verified": 1, "failed_sources_retained": 0, "failed_sources_verified": 0,

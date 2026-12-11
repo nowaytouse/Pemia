@@ -2079,6 +2079,16 @@ fn finish_standard_workers(
     first_error.map_or(Ok(()), Err)
 }
 
+fn saved_photos_inspection<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.chain().any(|cause| cause.is::<foundation::fast_img::MissingPhotosIdentifiers>()) => {
+            Err(error.context("MFB_SAVED_PHOTOS_IDENTIFIERS_MISSING: saved Photos identifiers are missing from the selected library"))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
 /// A clean discovery with no admissions has neither a checkpoint nor an output to verify.
 fn verify_photos_worker_result(
     report: Option<serde_json::Value>,
@@ -4846,12 +4856,12 @@ fn inspect_fast_img_retry_plan(args: &Args) -> Result<serde_json::Value> {
         let recorded = inspectable_receipts.context("Photos inspection requires a completed task with matching library and recorded originals")?;
         let verified = if delivery_conflict(marker, previous_context.as_ref())?.is_none() {
             if decision == "fresh" {
-                foundation::fast_img::inspect_saved_photos_overlap(marker, input).ok().map(|(verified, count)| {
+                saved_photos_inspection(foundation::fast_img::inspect_saved_photos_overlap(marker, input))?.map(|(verified, count)| {
                     overlap = count;
                     verified
                 })
             } else {
-                foundation::fast_img::inspect_saved_photos_originals(marker).ok()
+                saved_photos_inspection(foundation::fast_img::inspect_saved_photos_originals(marker))?
             }
         } else {
             None
@@ -7869,6 +7879,75 @@ mod tests {
         ] {
             assert!(session.record_fast_img_result(&invalid, &stats).is_err());
         }
+        assert_eq!(
+            history_payloads(&session, "MFB_HISTORY_FAST_IMG_RESULT").len(),
+            1
+        );
+    }
+
+    #[test]
+    fn saved_photos_inspection_distinguishes_missing_identifiers() {
+        let missing = foundation::unified_error::UnifiedError::from(anyhow::Error::new(
+            foundation::fast_img::MissingPhotosIdentifiers {
+                requested: 3,
+                missing: 1,
+            },
+        ));
+        let error = saved_photos_inspection::<()>(Err(anyhow::Error::new(missing))).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("MFB_SAVED_PHOTOS_IDENTIFIERS_MISSING:")
+        );
+        assert!(
+            saved_photos_inspection::<()>(Err(anyhow::anyhow!("unrelated")))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn photos_identifier_blocker_requires_validated_counts_and_preserves_archive_retention() {
+        let temp = tempfile::tempdir().unwrap();
+        let session = AppSession::start_in(temp.path())
+            .unwrap()
+            .for_run()
+            .unwrap();
+        let mut stats = ProcessorStats {
+            succeeded: 3,
+            exit_code: 2,
+            unprocessed: Some(0),
+            reported: [true; 4],
+            ..ProcessorStats::default()
+        };
+        let mut payload = serde_json::json!({
+            "schema_version": 1, "succeeded": 3, "failed": 0, "skipped": 0, "ignored": 0, "unprocessed": 0,
+            "photos_verified": 3, "original_delivery": {"photos_verified": 3, "source_cleanup_confirmed": 0},
+            "retained_delivery_complete": true, "primary_cleanup_complete": true,
+            "finalization_error": "missing Photos identifiers", "final_photos_identifiers_missing": {"requested": 3, "missing": 2}
+        });
+        assert!(
+            session
+                .record_fast_img_result(&format!("MFB_FAST_IMG_RESULT={payload}"), &stats)
+                .unwrap()
+                .is_some()
+        );
+        stats.reported[0] = false;
+        assert!(
+            session
+                .record_fast_img_result(&format!("MFB_FAST_IMG_RESULT={payload}"), &stats)
+                .is_err()
+        );
+        let records = history_payloads(&session, "MFB_HISTORY_FAST_IMG_RESULT");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["final_photos_identifiers_missing"]["missing"], 2);
+        stats.reported[0] = true;
+        payload["final_photos_identifiers_missing"]["missing"] = 4.into();
+        assert!(
+            session
+                .record_fast_img_result(&format!("MFB_FAST_IMG_RESULT={payload}"), &stats)
+                .is_err()
+        );
         assert_eq!(
             history_payloads(&session, "MFB_HISTORY_FAST_IMG_RESULT").len(),
             1

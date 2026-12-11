@@ -33,6 +33,33 @@ const RESOURCE_SQL: &str = "SELECT ZLOCALAVAILABILITY FROM ZINTERNALRESOURCE
     WHERE ZASSET=?1 AND ZDATASTORESUBTYPE=1 LIMIT 2";
 const CLOUD_SQL: &str = "SELECT ZCLOUDLOCALSTATE FROM ZCLOUDMASTER WHERE Z_PK=?1";
 
+#[derive(Debug)]
+pub(super) struct AssetRowAbsent;
+
+impl std::fmt::Display for AssetRowAbsent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Photos custody UUID is not yet present in the selected library")
+    }
+}
+impl std::error::Error for AssetRowAbsent {}
+
+/// Counts describe an indexed identity lookup. They do not prove original bytes.
+#[derive(Debug)]
+pub struct MissingPhotosIdentifiers {
+    pub requested: usize,
+    pub missing: usize,
+}
+impl std::fmt::Display for MissingPhotosIdentifiers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} of {} saved Photos identifiers are absent from the bound library; final verification incomplete, sources retained",
+            self.missing, self.requested
+        )
+    }
+}
+impl std::error::Error for MissingPhotosIdentifiers {}
+
 fn has_table(conn: &Connection, name: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
@@ -136,6 +163,16 @@ impl Reader {
     }
 
     fn query_validated(&self, uuids: &[String]) -> Result<Lookup> {
+        self.with_snapshot(|conn, unsupported| match unsupported {
+            Some(reason) => Ok(Lookup::UnsupportedLayout(reason)),
+            None => query_originals(conn, &self.library, uuids),
+        })
+    }
+
+    fn with_snapshot<T>(
+        &self,
+        inspect: impl FnOnce(&Connection, Option<&'static str>) -> Result<T>,
+    ) -> Result<T> {
         self.verify_database_identity()?;
         // Reuse the connection and SQL, never a transaction snapshot or an asset row.
         let transaction = self.connection.unchecked_transaction()?;
@@ -149,14 +186,67 @@ impl Reader {
         } else {
             unsupported_layout(&transaction)?
         };
-        let lookup = match unsupported {
-            Some(reason) => Lookup::UnsupportedLayout(reason),
-            None => query_originals(&transaction, &self.library, uuids)?,
-        };
+        let lookup = inspect(&transaction, unsupported)?;
         transaction.commit()?;
         self.verify_database_identity()?;
         self.schema.set(Some((version, unsupported)));
         Ok(lookup)
+    }
+
+    /// A missing identifier can block a long resumed Gate 2. Check the full set
+    /// in one fresh snapshot before any decoder or file hashes, without granting custody.
+    fn missing_identifiers(&self, uuids: &[String]) -> Result<Option<usize>> {
+        self.with_snapshot(|conn, unsupported| {
+            if unsupported.is_some() {
+                return Ok(None); // Use the ordinary verifier for older layouts.
+            }
+            let mut statement =
+                conn.prepare_cached("SELECT ZUUID FROM ZASSET WHERE ZUUID=?1 LIMIT 2")?;
+            let mut missing = 0;
+            for uuid in uuids {
+                let mut rows = statement.query([uuid])?;
+                if let Some(row) = rows.next()? {
+                    ensure!(
+                        row.get_ref(0)?.as_str()? == uuid && rows.next()?.is_none(),
+                        "Photos custody query returned an ambiguous or unexpected UUID"
+                    );
+                } else {
+                    missing += 1;
+                }
+            }
+            Ok(Some(missing))
+        })
+    }
+}
+
+pub(super) fn check_saved_identifiers(
+    uuids: &[String],
+    library: &Path,
+    attempts: usize,
+    mut wait: impl FnMut(),
+) -> Result<()> {
+    validate_uuids(uuids)?;
+    let reader = Reader::open(library)?;
+    let mut retries = attempts.saturating_sub(1);
+    loop {
+        crate::batch_control::checkpoint()?;
+        let Some(missing) = reader.missing_identifiers(uuids)? else {
+            return Ok(());
+        };
+        if missing == 0 {
+            return Ok(());
+        }
+        if retries == 0 {
+            return Err(MissingPhotosIdentifiers {
+                requested: uuids.len(),
+                missing,
+            }
+            .into());
+        }
+        tracing::info!(target: "photos_import", retries, missing, requested=uuids.len(),
+            "Waiting for saved Photos identifiers before final verification");
+        retries -= 1;
+        wait();
     }
 }
 
@@ -210,9 +300,7 @@ fn query_originals(conn: &Connection, selected: &Path, uuids: &[String]) -> Resu
     let mut probes = Vec::with_capacity(uuids.len());
     for uuid in uuids {
         let mut rows = assets.query([uuid])?;
-        let row = rows
-            .next()?
-            .context("Photos custody UUID is not yet present in the selected library")?;
+        let row = rows.next()?.ok_or(AssetRowAbsent)?;
         let asset: i64 = row.get(0)?;
         let actual_uuid: String = row.get(1)?;
         let directory: String = row.get(2)?;
@@ -322,6 +410,29 @@ mod tests {
     }
 
     #[test]
+    fn saved_identifier_inventory_counts_all_missing_and_observes_restoration() -> Result<()> {
+        let (_root, library) = fixture()?;
+        let writer = Connection::open(library.join("database/Photos.sqlite"))?;
+        let uuids = ["UUID-A", "UUID-B", "UUID-C"].map(str::to_owned);
+        let mut waits = 0;
+        let error = check_saved_identifiers(&uuids, &library, 2, || waits += 1).unwrap_err();
+        let absent = error.downcast::<MissingPhotosIdentifiers>()?;
+        assert_eq!((absent.requested, absent.missing, waits), (3, 2, 1));
+        check_saved_identifiers(&uuids, &library, 2, || {
+            writer
+                .execute_batch("INSERT INTO ZASSET(Z_PK,ZUUID) VALUES (2,'UUID-B'),(3,'UUID-C')")
+                .unwrap();
+        })?;
+        // Presence alone conveys no custody. The newly visible rows have no original resources.
+        assert!(query(&uuids, &library).is_err());
+        writer.execute("INSERT INTO ZASSET(Z_PK,ZUUID) VALUES (4,'UUID-B')", [])?;
+        let conflict = check_saved_identifiers(&uuids, &library, 1, || unreachable!()).unwrap_err();
+        assert!(!conflict.is::<MissingPhotosIdentifiers>());
+        assert!(conflict.to_string().contains("ambiguous"));
+        Ok(())
+    }
+
+    #[test]
     fn indexed_original_custody_needs_no_album_tables_and_keeps_bytes() -> Result<()> {
         let (_root, library) = fixture()?;
         let database = library.join("database/Photos.sqlite");
@@ -402,7 +513,12 @@ mod tests {
         std::fs::write(&original, b"exact-original")?;
         let writer = Connection::open(&database)?;
         writer.execute("DELETE FROM ZASSET", [])?;
-        assert!(inspect().is_err());
+        let error = inspect().unwrap_err();
+        let absent = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<MissingPhotosIdentifiers>())
+            .context("missing identifiers lost their diagnostic during manual inspection")?;
+        assert_eq!((absent.requested, absent.missing), (1, 1));
         assert_eq!(active_checks, 4);
         assert_eq!(
             crate::fast_img_store::read_marker(&marker.working_copy)?,

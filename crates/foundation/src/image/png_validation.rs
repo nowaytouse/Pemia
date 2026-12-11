@@ -270,8 +270,14 @@ pub fn parse_apng_animation(data: &[u8]) -> Result<Option<ApngAnimationInfo>> {
                 }
             }
             b"IEND" => {
-                if !payload.is_empty() || !saw_idat || next != data.len() {
-                    return Err(invalid_png("PNG has an invalid or non-final IEND chunk"));
+                if !payload.is_empty() {
+                    return Err(invalid_png("PNG IEND chunk must be empty"));
+                }
+                if !saw_idat {
+                    return Err(invalid_png("PNG IEND appeared before any IDAT chunk"));
+                }
+                if next != data.len() {
+                    return Err(invalid_png("PNG has trailing data after IEND"));
                 }
                 saw_iend = true;
             }
@@ -328,10 +334,10 @@ pub(crate) fn is_apng_on_open_file(path: &Path, file: &mut std::fs::File) -> Res
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 enum PngValidationOutcome {
     Confirmed,
-    Rejected,
+    Rejected(ImgQualityError),
     ToolUnavailable,
 }
 
@@ -350,24 +356,23 @@ pub fn is_true_png(path: &Path) -> Result<bool> {
         return Ok(false);
     }
 
+    Ok(validate_png_content(path).is_ok())
+}
+
+/// Preserve the validator's diagnostic for callers that need to report why a
+/// magic-identified PNG was rejected. Never admit a failed decode by signature.
+pub(crate) fn validate_png_content(path: &Path) -> Result<()> {
     match try_pngcheck_validation(path) {
-        PngValidationOutcome::Confirmed => Ok(true),
-        PngValidationOutcome::Rejected => Ok(false),
-        // Authoritative tool unavailable: the decoder probe is the remaining
-        // structural validator. A failed decode is a rejected/malformed PNG —
-        // magic bytes must never re-admit it.
-        PngValidationOutcome::ToolUnavailable => match png_libpng_decode_probe(path) {
-            Ok(()) => Ok(true),
-            Err(err) => {
-                tracing::debug!(
-                    target: "png_validation",
-                    path = %path.display(),
-                    error = %err,
-                    "PNG decode probe failed; rejecting magic-only admission (fail-closed)"
-                );
-                Ok(false)
-            }
-        },
+        PngValidationOutcome::Confirmed => Ok(()),
+        PngValidationOutcome::Rejected(err) => Err(err),
+        PngValidationOutcome::ToolUnavailable => png_libpng_decode_probe(path).inspect_err(|err| {
+            tracing::debug!(
+                target: "png_validation",
+                path = %path.display(),
+                error = %err,
+                "PNG decode probe failed; rejecting magic-only admission (fail-closed)"
+            );
+        }),
     }
 }
 
@@ -404,7 +409,7 @@ fn try_pngcheck_validation(path: &Path) -> PngValidationOutcome {
                     error = %message,
                     "PNG rejected by authoritative validator"
                 );
-                PngValidationOutcome::Rejected
+                PngValidationOutcome::Rejected(err)
             }
         }
     }
@@ -483,6 +488,33 @@ mod tests {
         sequence_gap[payload_start + 26..payload_start + 30]
             .copy_from_slice(&hasher.finalize().to_be_bytes());
         assert!(parse_apng_animation(&sequence_gap).is_err());
+
+        let mut trailing = ONE_BY_ONE_RGBA_PNG.to_vec();
+        trailing.push(0);
+        assert!(
+            parse_apng_animation(&trailing)
+                .unwrap_err()
+                .to_string()
+                .contains("trailing data after IEND")
+        );
+
+        let mut missing_idat = ONE_BY_ONE_RGBA_PNG.to_vec();
+        missing_idat.drain(33..55);
+        assert!(
+            parse_apng_animation(&missing_idat)
+                .unwrap_err()
+                .to_string()
+                .contains("before any IDAT")
+        );
+
+        let mut nonempty_iend = ONE_BY_ONE_RGBA_PNG[..ONE_BY_ONE_RGBA_PNG.len() - 12].to_vec();
+        nonempty_iend.extend(chunk(*b"IEND", b"x"));
+        assert!(
+            parse_apng_animation(&nonempty_iend)
+                .unwrap_err()
+                .to_string()
+                .contains("IEND chunk must be empty")
+        );
     }
 
     #[test]

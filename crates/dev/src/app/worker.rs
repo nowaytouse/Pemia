@@ -144,11 +144,14 @@ impl ToolSnapshotBindings {
         let original = report
             .get("original_delivery")
             .filter(|value| !value.is_null());
-        let safe = serde_json::json!({
+        let mut safe = serde_json::json!({
             "encoded": report.get("encoded").and_then(serde_json::Value::as_u64).filter(|encoded| report.get("succeeded").and_then(serde_json::Value::as_u64).is_some_and(|total| *encoded <= total)),
             "original_photos_verified": original.and_then(|value| value.get("photos_verified")).and_then(serde_json::Value::as_u64),
             "original_cleanup_confirmed": original.and_then(|value| value.get("source_cleanup_confirmed")).and_then(serde_json::Value::as_u64),
         });
+        if let Some(blocker) = report.get("final_photos_identifiers_missing") {
+            safe["final_photos_identifiers_missing"] = blocker.clone();
+        }
         self.original_results
             .lock()
             .map_err(|_| anyhow::anyhow!("original results lock poisoned"))?

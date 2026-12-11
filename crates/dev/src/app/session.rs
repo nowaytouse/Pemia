@@ -309,7 +309,33 @@ impl AppSession {
         let report: serde_json::Value =
             serde_json::from_str(payload).context("decode fast-img result for history")?;
         anyhow::ensure!(
-            report["schema_version"] == 1 && stats.counts_complete(),
+            report["schema_version"] == 1,
+            "unsupported fast-img result schema"
+        );
+        let missing_identifiers = report.get("final_photos_identifiers_missing");
+        if let Some(value) = missing_identifiers {
+            let requested = value["requested"]
+                .as_u64()
+                .context("invalid Photos identifier request count")?;
+            let missing = value["missing"]
+                .as_u64()
+                .context("invalid missing Photos identifier count")?;
+            anyhow::ensure!(
+                value.as_object().is_some_and(|object| object.len() == 2)
+                    && report["photos_verified"]
+                        .as_u64()
+                        .is_some_and(|total| requested <= total)
+                    && missing > 0
+                    && missing <= requested
+                    && stats.exit_code != 0
+                    && report["finalization_error"]
+                        .as_str()
+                        .is_some_and(|error| !error.is_empty()),
+                "invalid final Photos identifier blocker"
+            );
+        }
+        anyhow::ensure!(
+            stats.counts_complete(),
             "fast-img history requires complete current result counts"
         );
         for (key, expected) in [
@@ -346,9 +372,10 @@ impl AppSession {
                         .is_some_and(|total| verified <= total)
                     && cleaned <= u64::try_from(stats.succeeded)?
                     && verified.checked_sub(cleaned).is_some_and(|pending| {
-                        report["unprocessed"]
-                            .as_u64()
-                            .is_some_and(|total| pending <= total)
+                        report["retained_delivery_complete"].as_bool() == Some(true)
+                            || report["unprocessed"]
+                                .as_u64()
+                                .is_some_and(|total| pending <= total)
                     }),
                 "original-format delivery counts conflict with the current worker result"
             );

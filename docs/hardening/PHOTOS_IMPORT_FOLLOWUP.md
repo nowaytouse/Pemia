@@ -14,6 +14,10 @@ All benchmark media is generated; no private originals belong in this repository
   initial path stops the affected delivery. For older tasks, a fingerprinted
   native request can establish the original destination. A historical name
   alone cannot establish which of two same-named albums received a submission.
+- On a resumed primary import, Gate 2 checks the saved identifiers against the bound
+  Photos library before repeating local byte and pixel proofs. A missing identifier
+  stops cleanup and the receipt records how many were absent. Matching identifiers
+  still require the ordinary fresh original-resource checks before deletion.
 - An unfinished legacy Photos task can record a newly confirmed source-cleanup
   choice on explicit resume. The confirmation applies prospectively. Each
   deletion still requires current custody evidence. Completed tasks and

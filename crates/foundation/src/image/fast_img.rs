@@ -21,6 +21,7 @@
 
 #[path = "photos_original_lookup.rs"]
 mod photos_original_lookup;
+pub use photos_original_lookup::MissingPhotosIdentifiers;
 
 use crate::infra::runtime_config::AvifMetadataPolicy;
 use crate::infra::static_logs::{FileFailurePhase, log_file_failure_with_source_hash};
@@ -3218,6 +3219,39 @@ fn photos_import_report_pairs_from_persisted_assets(
         .collect()
 }
 
+/// Inspect saved identifiers before expensive local proofs on a resumed Photos task.
+/// A successful inventory never certifies an original or authorizes deletion.
+pub fn preflight_saved_photos_identifiers(marker: &WorkingCopyMarker) -> anyhow::Result<()> {
+    let Some(library) = marker.photos_library_path.as_deref() else {
+        return Ok(());
+    };
+    if marker.photos_imported_assets.is_empty() {
+        return Ok(());
+    }
+    let selected = selected_photos_library(Some(library))?
+        .ok_or_else(|| anyhow::anyhow!("saved Photos task has no selected library"))?;
+    check_saved_photos_identifiers(
+        &marker.photos_imported_assets,
+        &selected,
+        fast_img_icloud_upload_verify_attempts(),
+    )
+}
+
+fn check_saved_photos_identifiers(
+    assets: &[LibraryAssetRecord],
+    library: &Path,
+    attempts: usize,
+) -> anyhow::Result<()> {
+    let pairs = photos_import_report_pairs_from_persisted_assets(assets)?;
+    let uuids = fast_img_import_probe_targets(&pairs)?
+        .into_iter()
+        .map(|t| t.osxphotos_uuid)
+        .collect::<Vec<_>>();
+    photos_original_lookup::check_saved_identifiers(&uuids, library, attempts, || {
+        std::thread::sleep(fast_img_icloud_upload_verify_delay());
+    })
+}
+
 /// Re-query previously imported Photos UUIDs without importing the files again.
 pub fn reverify_media_outputs_with_library_verifier(
     candidates: &[PhotosImportCandidate],
@@ -3282,7 +3316,7 @@ pub fn reverify_media_outputs_in_library_with_quarantine(
         let quarantine_probe = path_has_quarantine_xattr;
         #[cfg(not(target_os = "macos"))]
         let quarantine_probe = |path: &Path| Ok(path_has_quarantine_xattr(path));
-        let (mut handle, locations) = library_handle_from_media_output_probes_with_pixel_verifier(
+        let proof = library_handle_from_media_output_probes_with_pixel_verifier(
             candidates,
             &report_pairs,
             |uuids| query_selected_photos_asset_probes(uuids, selected.as_deref()),
@@ -3309,7 +3343,16 @@ pub fn reverify_media_outputs_in_library_with_quarantine(
                 },
             }),
             crate::image::orientation::verify_orientation_pixel_diff,
-        )?;
+        );
+        // An asset can disappear after preflight (or during a new import). Count the
+        // whole saved set in a fresh snapshot; a partial window cannot describe the batch.
+        if let Err(ImgQualityError::Other(cause)) = &proof
+            && cause.is::<photos_original_lookup::AssetRowAbsent>()
+            && let Some(library) = selected.as_deref()
+        {
+            check_saved_photos_identifiers(persisted_assets, library, 1)?;
+        }
+        let (mut handle, locations) = proof?;
         handle.photos_library_path = selected;
         Ok((handle, locations))
     })();
@@ -9090,7 +9133,13 @@ fn complete_photos_original_lookup(
     library: &Path,
 ) -> Result<Vec<FastImgLibraryAssetProbe>> {
     match lookup.map_err(|error| {
-        ImgQualityError::AnalysisError(format!("Photos original-resource query failed: {error:#}"))
+        if error.is::<photos_original_lookup::AssetRowAbsent>() {
+            ImgQualityError::Other(error)
+        } else {
+            ImgQualityError::AnalysisError(format!(
+                "Photos original-resource query failed: {error:#}"
+            ))
+        }
     })? {
         photos_original_lookup::Lookup::Probes(probes) => Ok(probes),
         photos_original_lookup::Lookup::UnsupportedLayout(reason) => {

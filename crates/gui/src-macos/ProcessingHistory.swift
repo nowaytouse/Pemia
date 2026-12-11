@@ -636,6 +636,11 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
     let primaryCleanupComplete: Bool
     let retainedDeliveryComplete: Bool?
     let finalizationError: String?
+    struct MissingPhotosIdentifiers: Codable, Equatable {
+        let requested: Int
+        let missing: Int
+    }
+    let finalPhotosIdentifiersMissing: MissingPhotosIdentifiers?
     let photosDeliveryDeferred: Bool?
     let verificationDeferred: Bool?
     let originalVerificationDeferred: Bool?
@@ -681,6 +686,12 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
               let total = processingCountTotal(counts + [unprocessed]),
               let capacity = processingCountTotal([succeeded, unprocessed]),
               encoded >= 0, encoded <= capacity, photosVerified >= 0, photosVerified <= capacity else { return false }
+        if let identifiers = finalPhotosIdentifiersMissing {
+            guard identifiers.requested <= photosVerified,
+                  identifiers.missing > 0, identifiers.missing <= identifiers.requested,
+                  finalizationError?.isEmpty == false,
+                  !isDeferred, !isRetainedOnly else { return false }
+        }
         if discoveryOutcome != nil {
             guard hasEmptyDiscovery, succeeded == 0, failed == 0, skipped == 0, unprocessed == 0,
                   encoded == 0, photosVerified == 0, sourceRetained == 0,
@@ -719,7 +730,7 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
         if retainedDeliveryComplete == true {
             guard !isDeferred, !isRetainedOnly,
                   verificationDeferred != true, originalVerificationDeferred != true,
-                  unprocessed == 0, finalizationError == nil,
+                  unprocessed == 0, (finalizationError == nil || finalPhotosIdentifiersMissing != nil),
                   encoded == 0 || primaryVerificationComplete == true else { return false }
         }
         if isDeferred {
@@ -2088,6 +2099,16 @@ private struct HistoryEntry {
         return true
     }
 
+    var finalPhotosCustodyFailed: Bool {
+        guard !legacy, !fastDeliveryInvalid, !outputCleanupInvalid, !hasVerificationFailure, contradictoryFields.isEmpty,
+              let context, context.checkpointedMedia, context.shortest_path,
+              context.inputs.count == 1, finished?.outcome == "failed",
+              fastDeliveries.count == 1, let receipt = fastDeliveries.first,
+              receipt.finalPhotosIdentifiersMissing != nil,
+              FastImgDeliveryReceipt.samePath(receipt.sourceDirectory, context.inputs.first) else { return false }
+        return true
+    }
+
     var confirmedPhotosQuarantine: Int? {
         guard !legacy, issues.isEmpty, contradictoryFields.isEmpty, !hasVerificationFailure,
               !fastDeliveryInvalid, !outputCleanupInvalid,
@@ -2280,6 +2301,7 @@ private struct HistoryEntry {
         if cleanupRecovery != nil || cleanupRecoveryInvalid {
             return finished?.outcome == "cancelled" ? "cleanup.recovery.stopped" : "cleanup.recovery.unconfirmed"
         }
+        if finalPhotosCustodyFailed { return "result.final_photos_custody_failed" }
         if hasVerificationFailure { return "result.unconfirmed" }
         if context?.advanced_photos == true, finished?.outcome == "completed",
            (advancedPhotosReceipt == nil || advancedPhotosInvalid || historyRecordsIncomplete) {
@@ -2365,7 +2387,7 @@ private struct HistoryEntry {
         if hasVerificationFailure { return .systemRed }
         if finished?.outcome == "completed", context?.checkpointedMedia == true,
            fastDeliveries.contains(where: { !$0.hasEmptyDiscovery && !$0.isRetainedOnly && !$0.confirmedPureOriginalDelivery && $0.primaryVerificationComplete != true }) { return .systemOrange }
-        if originalVerificationWasDeferred || verificationWasDeferred || deliveryIsDeferred || confirmedPhotosQuarantine != nil || independentVerificationUnavailable != nil { return .systemOrange }
+        if originalVerificationWasDeferred || verificationWasDeferred || deliveryIsDeferred || finalPhotosCustodyFailed || confirmedPhotosQuarantine != nil || independentVerificationUnavailable != nil { return .systemOrange }
         if hasPartialSuccess || hasMixedDeliveryFacts || retainedOnlySourceCount != nil || localOriginalInspectionWithFileErrors { return .systemOrange }
         if finished?.outcome == "failed" || hasFailures { return .systemRed }
         return needsAttention ? .systemOrange : .labelColor
@@ -5491,7 +5513,9 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
         if let receipt = entry.advancedPhotosReceipt, !entry.advancedPhotosInvalid { lines += ["", receipt.summary] }
         if entry.context?.checkpointedMedia == true {
             lines += storageFailureDetails(entry, privacy: false)
-            if !entry.fastDeliveryInvalid { lines += entry.fastDeliveries.compactMap { $0.photosImportActivity?.summary(verified: $0.photosVerified) } }
+            if !entry.fastDeliveryInvalid { lines += entry.fastDeliveries.compactMap { receipt in
+                receipt.photosImportActivity?.summary(verified: receipt.finalPhotosIdentifiersMissing == nil ? receipt.photosVerified : 0)
+            } }
             if entry.fastDeliveryInvalid { lines += ["", localized("result.delivery_invalid")] }
             for receipt in entry.fastDeliveries where receipt.isDeferred {
                 lines += ["", localized("result.delivery_record_title"), receipt.deferredDetails]
@@ -5500,7 +5524,11 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
             if !entry.fastDeliveryInvalid {
                 let confirmedQuarantine = entry.confirmedPhotosQuarantine
                 for receipt in entry.fastDeliveries {
-                    if let original = receipt.originalDelivery {
+                    if let identifiers = receipt.finalPhotosIdentifiersMissing {
+                        lines += ["", localized("result.final_photos_custody_failed"),
+                                  localized("result.final_photos_custody_failed_detail", String(identifiers.missing), String(identifiers.requested))]
+                    }
+                    if receipt.finalPhotosIdentifiersMissing == nil, let original = receipt.originalDelivery {
                         lines += ["", localized("result.delivery_record_title"), original.summary]
                     }
                     guard let quarantined = receipt.finalPhotosQuarantineCount else { continue }
@@ -8404,6 +8432,15 @@ func runProcessingHistorySelfTests() throws {
         "failed": 1, "unprocessed": 3, "exit_code": 2]
     let deferredFinal = try payload("MFB_HISTORY_FINISHED", ["schema_version": 1, "run_id": deferredRun,
         "outcome": "failed", "error": "fast-img exited with code 2"])
+    let missingIdentifiersReceipt = deferredReceipt.merging([
+        "photos_delivery_deferred": false, "photos_verified": 3, "finalization_error": "synthetic missing identifiers",
+        "final_photos_identifiers_missing": ["requested": 3, "missing": 2]
+    ] as [String: Any]) { _, new in new }
+    let missingIdentifiersEntry = try parsed([deferredContext,
+        payload("MFB_HISTORY_FAST_IMG_RESULT", missingIdentifiersReceipt), deferredFinal]).entries[0]
+    try require(missingIdentifiersEntry.finalPhotosCustodyFailed
+        && missingIdentifiersEntry.statusKey == "result.final_photos_custody_failed",
+        "History lost the known Photos identifier blocker when other counts were incomplete")
     let deliveryEvent = try payload("MFB_HISTORY_FAST_IMG_RESULT", deferredReceipt)
     let pathProof: [String: Any] = ["invocation_id": "synthetic-call-1",
         "verified_relative_paths": ["nested/映像.jpg"]]

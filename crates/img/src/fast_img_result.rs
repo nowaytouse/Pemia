@@ -148,6 +148,12 @@ impl std::fmt::Display for OriginalVerificationDeferred {
 impl std::error::Error for OriginalVerificationDeferred {}
 
 #[derive(Debug, serde::Serialize)]
+struct MissingPhotosIdentifiersReport {
+    requested: usize,
+    missing: usize,
+}
+
+#[derive(Debug, serde::Serialize)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "The serialized report records independent verification and cleanup receipts"
@@ -190,6 +196,8 @@ struct Report {
     retained_delivery_complete: bool,
     retained_only_complete: bool,
     finalization_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    final_photos_identifiers_missing: Option<MissingPhotosIdentifiersReport>,
     #[serde(skip)]
     settled_original_failures: Option<usize>,
 }
@@ -573,6 +581,7 @@ impl Report {
             retained_delivery_complete: marker.retained_delivery_complete,
             retained_only_complete,
             finalization_error: None,
+            final_photos_identifiers_missing: None,
             settled_original_failures: (marker.is_delivery_complete()
                 && anonymous_original_failures == 0)
                 .then_some(marker.tier2_failed_sources.len()),
@@ -622,6 +631,22 @@ impl Report {
             .map(|locations| locations.affected);
         // A typed final Gate 2 result includes a fresh local recheck even after the checkpoint rolls back.
         self.primary_verification_complete |= self.photos_quarantine_blocked.is_some();
+        self.final_photos_identifiers_missing = execution.as_ref().err().and_then(|error| {
+            error
+                .chain()
+                .find_map(|cause| {
+                    cause.downcast_ref::<foundation::fast_img::MissingPhotosIdentifiers>()
+                })
+                .and_then(|missing| {
+                    (photos
+                        && (1..=missing.requested).contains(&missing.missing)
+                        && missing.requested <= self.photos_verified)
+                        .then_some(MissingPhotosIdentifiersReport {
+                            requested: missing.requested,
+                            missing: missing.missing,
+                        })
+                })
+        });
         self.finalization_error = execution.as_ref().err().and_then(|error| {
             let isolated_file_failures =
                 error
@@ -728,11 +753,27 @@ pub(super) fn finish(
         report.ignored,
         report.unprocessed,
     );
-    println!(
-        "[RESULT  ] encoded={} Photos-verified={} unprocessed={} primary-cleanup-complete={}",
-        report.encoded, report.photos_verified, report.unprocessed, report.primary_cleanup_complete
-    );
-    if let Some(original) = &report.original_delivery {
+    if let Some(missing) = &report.final_photos_identifiers_missing {
+        println!(
+            "[RESULT  ] Photos custody incomplete: {} of {} saved identifiers missing; identifier matches are not current byte verification; check and restore missing items before resuming",
+            missing.missing, missing.requested
+        );
+        println!(
+            "[RESULT  ] encoded={} unprocessed={} historical-primary-cleanup-complete={}",
+            report.encoded, report.unprocessed, report.primary_cleanup_complete
+        );
+    } else {
+        println!(
+            "[RESULT  ] encoded={} Photos-verified={} unprocessed={} primary-cleanup-complete={}",
+            report.encoded,
+            report.photos_verified,
+            report.unprocessed,
+            report.primary_cleanup_complete
+        );
+    }
+    if let Some(original) = &report.original_delivery
+        && report.final_photos_identifiers_missing.is_none()
+    {
         println!(
             "[RESULT  ] Original-format Photos verified={} source-cleanup-confirmed={} source-cleanup-unconfirmed={}",
             original.photos_verified,
@@ -1102,6 +1143,41 @@ mod tests {
         assert_eq!(report.failed_sources_retained, None);
         assert!(report.retention_unknown_reason.is_some());
         assert_eq!(report.failed_sources_verified, None);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_photos_identifiers_are_reported_separately_from_file_failures() -> anyhow::Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let marker = partial_marker(root.path(), 1);
+        let mut report = Report::from_marker(&marker, true, &[], 0, None)?;
+        report.photos_verified = 3;
+        let error = anyhow::Error::new(foundation::unified_error::UnifiedError::from(
+            anyhow::Error::new(foundation::fast_img::MissingPhotosIdentifiers {
+                requested: 3,
+                missing: 2,
+            }),
+        ))
+        .context("final custody verification");
+        report.record_execution(&Err(error), true);
+        let json = serde_json::to_value(&report)?;
+        assert_eq!(json["final_photos_identifiers_missing"]["requested"], 3);
+        assert_eq!(json["final_photos_identifiers_missing"]["missing"], 2);
+        assert_eq!(json["failed"], 1);
+        assert_eq!(json["primary_cleanup_complete"], false);
+        assert!(json["finalization_error"].as_str().is_some());
+        report.primary_cleanup_complete = true;
+        report.record_execution(
+            &Err(anyhow::Error::new(
+                foundation::fast_img::MissingPhotosIdentifiers {
+                    requested: 3,
+                    missing: 2,
+                },
+            )),
+            true,
+        );
+        assert!(report.final_photos_identifiers_missing.is_some());
         Ok(())
     }
 

@@ -246,12 +246,15 @@ pub(super) fn inspect_saved_photos_originals_with(
     let _scope = crate::common_utils::UncachedVerificationScope::new()?;
     let (library, outputs) = verify_output_photos_custody_with(
         marker,
-        &mut |ids, library| match super::photos_original_lookup::query(ids, library)? {
-            super::photos_original_lookup::Lookup::Probes(probes) => Ok(probes),
-            super::photos_original_lookup::Lookup::UnsupportedLayout(reason) => {
-                Err(super::ImgQualityError::AnalysisError(format!(
-                    "Photos preview cannot read the original-resource layout: {reason}"
-                )))
+        &mut |ids, library| {
+            super::photos_original_lookup::check_saved_identifiers(ids, library, 1, || {})?;
+            match super::photos_original_lookup::query(ids, library)? {
+                super::photos_original_lookup::Lookup::Probes(probes) => Ok(probes),
+                super::photos_original_lookup::Lookup::UnsupportedLayout(reason) => {
+                    Err(super::ImgQualityError::AnalysisError(format!(
+                        "Photos preview cannot read the original-resource layout: {reason}"
+                    )))
+                }
             }
         },
         &mut active_library,
