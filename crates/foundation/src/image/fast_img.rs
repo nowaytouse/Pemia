@@ -2745,6 +2745,14 @@ fn checkpoint_photos_library(marker: &WorkingCopyMarker) -> Result<Option<PathBu
     checkpoint_photos_library_with(marker, discover)
 }
 
+/// Prepare a first library binding in memory so it can be committed together with cleanup consent.
+pub(crate) fn prepare_legacy_photos_binding(marker: &mut WorkingCopyMarker) -> anyhow::Result<()> {
+    bind_photos_import_naming_policy(marker)?;
+    let selected = checkpoint_photos_library(marker)?;
+    bind_photos_library_proof(marker, selected.as_deref())?;
+    Ok(())
+}
+
 /// Recheck that the task-bound Photos library is still the active library.
 pub fn verify_marker_active_photos_library(marker: &WorkingCopyMarker) -> Result<()> {
     let selected = checkpoint_photos_library(marker)?;

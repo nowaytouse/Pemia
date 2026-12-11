@@ -35,7 +35,10 @@ All benchmark media is generated; no private originals belong in this repository
   A source cleanup error after a successful final Photos gate is reported
   separately from a verification error.
 - An unfinished legacy Photos task can record a newly confirmed source-cleanup
-  choice on explicit resume. The confirmation applies prospectively. Each
+  choice on explicit resume. In 0.12, Photos import included cleanup after
+  verification. If a Photos task stopped before its first import, the preview
+  shows its recorded encoding count. Confirming cleanup binds the selected
+  library and saves the choice together. Each
   deletion still requires current custody evidence. Completed tasks and
   previously recorded cleanup choices retain their original contract.
 

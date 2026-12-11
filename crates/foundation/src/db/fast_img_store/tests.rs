@@ -146,6 +146,90 @@ fn legacy_cleanup_authorization_requires_exact_unfinished_snapshot() -> Result<(
 }
 
 #[test]
+#[serial_test::serial]
+fn legacy_cleanup_authorization_binds_an_unsubmitted_private_photos_task() -> Result<()> {
+    use crate::pipeline::verification::photos_working_copy_base;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let _store = crate::mfb_sqlite_store::set_test_store_path_for_tests(root.join("test.sqlite"));
+    let _state = state_guard(&root.join("state"));
+    let source = root.join("inputs/set");
+    fs::create_dir_all(&source)?;
+    let base = photos_working_copy_base(&source)?;
+    let mut marker = WorkingCopyMarker::new(source, base.clone(), 84);
+    marker.stage = FastImgStageName::Gate1Failed;
+    marker.photos_import_naming_policy =
+        Some(crate::fast_img::current_photos_import_naming_policy());
+    let name = base
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("private working-copy name")?;
+    let numbered = |suffix| base.with_file_name(format!("{name}{suffix}"));
+    for (path, eligible) in [
+        (base.clone(), true),
+        (numbered("_2"), true),
+        (numbered("_01"), false),
+        (root.join("adjacent_optimized"), false),
+    ] {
+        marker.working_copy = path;
+        assert_eq!(legacy_cleanup_authorization_available(&marker), eligible);
+    }
+    marker.working_copy = base;
+    for stage in [
+        FastImgStageName::Gate1Passed,
+        FastImgStageName::Importing,
+        FastImgStageName::CleanupComplete,
+    ] {
+        let mut late = marker.clone();
+        late.stage = stage;
+        assert!(!legacy_cleanup_authorization_available(&late));
+    }
+    let mut partial = serde_json::to_value(&marker)?;
+    partial
+        .as_object_mut()
+        .context("marker object")?
+        .remove("photos_submission_history");
+    assert!(!legacy_cleanup_authorization_available(
+        &serde_json::from_value(partial)?
+    ));
+    let mut inspected = marker.clone();
+    inspected
+        .photos_imported_assets
+        .push(LibraryAssetRecord::default());
+    assert!(!legacy_cleanup_authorization_available(&inspected));
+    let mut local = marker.clone();
+    local.local_delivery_requested = true;
+    assert!(!legacy_cleanup_authorization_available(&local));
+    write_marker(&marker)?;
+    let before = marker.clone();
+    let library = root.join("test.photoslibrary");
+    assert!(authorize_legacy_cleanup_with(&mut marker, |_| bail!("library unavailable")).is_err());
+    assert!(
+        authorize_legacy_cleanup_with(&mut marker, |next| {
+            next.photos_library_path = Some(library.clone());
+            bail!("selected library changed before verification")
+        })
+        .is_err()
+    );
+    assert_eq!(marker, before);
+    assert_eq!(read_marker(&marker.working_copy)?, before);
+    let bind = |next: &mut WorkingCopyMarker| {
+        next.photos_library_path = Some(library.clone());
+        Ok(())
+    };
+    let mut stale = marker.clone();
+    stale.started_at = "different".into();
+    assert!(authorize_legacy_cleanup_with(&mut stale, bind).is_err());
+    assert_eq!(read_marker(&marker.working_copy)?, before);
+    authorize_legacy_cleanup_with(&mut marker, bind)?;
+    assert_eq!(marker.delete_source, Some(true));
+    assert_eq!(marker.photos_library_path, Some(library));
+    assert_eq!(read_marker(&marker.working_copy)?, marker);
+    assert!(!legacy_cleanup_authorization_available(&marker));
+    Ok(())
+}
+
+#[test]
 fn historical_source_evidence_binds_exact_receipts_and_keeps_legacy_unknown() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().canonicalize()?;

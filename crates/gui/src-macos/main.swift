@@ -720,6 +720,7 @@ private struct FastImgConflictPreview: Decodable {
         let saved_in_source_directory: Bool?
         let cleanup_conflict: Bool?
         let legacy_cleanup_authorization_available: Bool?
+        let legacy_preimport_encoded_count: Int?
     }
     struct FailedOnly: Decodable {
         enum State: String, Decodable { case available, existing, completed, conflict }
@@ -843,13 +844,18 @@ private struct FastImgConflictPreview: Decodable {
         let plan = try JSONDecoder().decode(Self.self, from: data)
         if let rawPrevious = fields["previous"] as? [String: Any] {
             let cleanupKeys: Set<String> = ["saved_delete_source", "saved_in_source_directory", "cleanup_conflict"]
-            if !cleanupKeys.isDisjoint(with: rawPrevious.keys) {
+            if !cleanupKeys.isDisjoint(with: rawPrevious.keys) || plan.previous?.legacy_preimport_encoded_count != nil {
                 guard cleanupKeys.isSubset(of: Set(rawPrevious.keys)), let previous = plan.previous,
                       previous.saved_in_source_directory != nil, let conflict = previous.cleanup_conflict,
                       conflict == ((previous.saved_delete_source ?? false) != request.deleteSource) else { throw error }
                 if previous.legacy_cleanup_authorization_available == true {
                     guard previous.saved_delete_source == nil, plan.photos, !previous.terminal,
                           previous.failed_retry_parent_output == nil else { throw error }
+                }
+                if let count = previous.legacy_preimport_encoded_count {
+                    guard count >= 0, previous.legacy_cleanup_authorization_available == true,
+                          previous.delivery_conflict == false, previous.recorded_photos_receipts == nil,
+                          previous.inspectable_photos_receipts == nil else { throw error }
                 }
             }
         }
@@ -10997,11 +11003,17 @@ private final class AppController: NSObject, NSWindowDelegate {
         let alert = NSAlert()
         alert.alertStyle = inspection ? .informational : .warning
         alert.messageText = localized("preflight.fast.title")
+        let photosInfo: String
+        if [.automatic, .continue].contains(preview.decision), let count = preview.previous?.legacy_preimport_encoded_count {
+            photosInfo = localized("preflight.fast.photos_before_import", String(count))
+        } else {
+            photosInfo = preview.photos ? localized("preflight.fast.photos") : ""
+        }
         alert.informativeText = localized("preflight.fast.scope")
             + (inspection ? "" : "\n\n" + localized("alert.resume.current_choice",
                 verificationChoicePopup.titleOfSelectedItem ?? localized("verification.choice.strict")))
             + (preview.storage?.observation.status == "observed" ? "\n\n" + localized("preflight.fast.storage_scope") : "")
-            + (preview.photos ? "\n\n" + localized("preflight.fast.photos") : "")
+            + (photosInfo.isEmpty ? "" : "\n\n" + photosInfo)
             + (preview.fresh_unavailable_reason != nil ? "\n\n" + localized("preflight.fast.fresh_unavailable") : "")
             + (preview.previous?.delivery_conflict == true ? "\n\n" + localized("preflight.fast.delivery_conflict") : "")
             + (preview.previous?.cleanup_conflict == true ? "\n\n" + localized(
@@ -12342,10 +12354,28 @@ private final class AppController: NSObject, NSWindowDelegate {
                 else { throw HostError(message: "Changed deletion setting offered continuation") }
             }
         }
-        fields["photos"] = false
         guard var legacyPrevious = fields["previous"] as? [String: Any] else {
             throw HostError(message: "Missing legacy preview fixture")
         }
+        var preimport = legacyPrevious
+        preimport["stage"] = "gate1_failed"
+        preimport["legacy_preimport_encoded_count"] = 9
+        preimport["recorded_failed_count"] = 2
+        fields["previous"] = preimport
+        let beforeImport = try decode()
+        let beforeImportText = fastImgPreviewAlert(beforeImport, inspection: false).informativeText
+        guard fastImgPreviewChoices(beforeImport).contains(where: { $0.title == "preflight.fast.continue_legacy_delete" && $0.output == child }),
+              beforeImportText.contains(localized("preflight.fast.photos_before_import", "9")),
+              !beforeImportText.contains(localized("preflight.fast.photos")),
+              beforeImportText.contains(localized("preflight.fast.cleanup_legacy")) else {
+            throw HostError(message: "Legacy pre-import resume lost its outputs, library choice or cleanup confirmation")
+        }
+        for (key, value): (String, Any) in [("recorded_photos_receipts", 1), ("legacy_preimport_encoded_count", -1),
+                                             ("legacy_cleanup_authorization_available", false)] {
+            fields["previous"] = preimport.merging([key: value]) { _, new in new }
+            guard (try? decode()) == nil else { throw HostError(message: "Contradictory pre-import cleanup evidence was accepted") }
+        }
+        fields["photos"] = false
         legacyPrevious["legacy_cleanup_authorization_available"] = false
         fields["previous"] = legacyPrevious
         fields["unknown"] = ["current_media_verification"]

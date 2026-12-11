@@ -4710,6 +4710,10 @@ fn inspect_fast_img_retry_plan(args: &Args) -> Result<serde_json::Value> {
                 marker.is_delivery_complete() && marker.photos_library_path.is_some()
             })
     });
+    let can_confirm_legacy_cleanup = args.shortest_path
+        && !previous_delivery_conflict
+        && saved_previous
+            .is_some_and(foundation::fast_img_store::legacy_cleanup_authorization_available);
     let previous = saved_previous.map(|marker| serde_json::json!({
         "output_path": marker.working_copy,
         "stage": marker.stage.as_str(),
@@ -4720,7 +4724,8 @@ fn inspect_fast_img_retry_plan(args: &Args) -> Result<serde_json::Value> {
         "failed_retry_parent_output": previous_context.as_ref().map(|context| &context.parent().working_copy),
         "delivery_conflict": previous_delivery_conflict,
         "saved_delete_source": marker.delete_source,
-        "legacy_cleanup_authorization_available": args.shortest_path && !previous_delivery_conflict && foundation::fast_img_store::legacy_cleanup_authorization_available(marker),
+        "legacy_cleanup_authorization_available": can_confirm_legacy_cleanup,
+        "legacy_preimport_encoded_count": (can_confirm_legacy_cleanup && marker.photos_library_path.is_none()).then_some(marker.blake3_log.len()),
         "saved_in_source_directory": marker.in_source_directory,
         "cleanup_conflict": marker.delete_source.unwrap_or(false) != args.delete_source,
     }));
@@ -6660,6 +6665,45 @@ mod tests {
         assert_eq!(
             inspect_fast_img_retry_plan(&legacy_args)?["previous"]["legacy_cleanup_authorization_available"],
             false
+        );
+
+        let source = root.join("before-first-import");
+        fs::create_dir(&source)?;
+        let output = foundation::verification::photos_working_copy_base(&source)?;
+        foundation::verification::prepare_photos_working_copy_parent(&source, &output)?;
+        let mut before_import = WorkingCopyMarker::new(source.clone(), output.clone(), 1);
+        before_import.stage = FastImgStageName::Gate1Failed;
+        before_import.encoded_count = 1;
+        before_import.blake3_log.insert(
+            "sample.png".into(),
+            foundation::verification::Blake3Entry {
+                out_rel: Some("sample.JXL".into()),
+                src: blake3::hash(b"synthetic source").to_hex().to_string(),
+                out: blake3::hash(b"synthetic output").to_hex().to_string(),
+                library_asset: None,
+            },
+        );
+        foundation::verification::write_marker_atomic(&before_import)?;
+        let mut before_args = request("CLI Album")?;
+        before_args.inputs = vec![source];
+        before_args.delete_source = true;
+        let plan = inspect_fast_img_retry_plan(&before_args)?;
+        assert_eq!(plan["proposed_output"].as_str(), output.to_str());
+        assert_eq!(
+            plan["previous"]["legacy_cleanup_authorization_available"],
+            true
+        );
+        assert_eq!(plan["previous"]["legacy_preimport_encoded_count"], 1);
+        assert_eq!(
+            foundation::fast_img_store::read_marker(&output)?,
+            before_import
+        );
+        assert!(
+            !plan["fresh_output"]
+                .as_str()
+                .map(Path::new)
+                .unwrap()
+                .exists()
         );
 
         let (source, parent, child) = checkpoint("optional", "2099-01-01T00:00:00Z")?;

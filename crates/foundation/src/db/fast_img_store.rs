@@ -1504,36 +1504,88 @@ fn write_receipts(
 
 /// Whether a legacy Photos task has an unambiguous scope for explicit cleanup consent.
 #[must_use]
-pub const fn legacy_cleanup_authorization_available(marker: &WorkingCopyMarker) -> bool {
+pub fn legacy_cleanup_authorization_available(marker: &WorkingCopyMarker) -> bool {
     marker.delete_source.is_none()
-        && marker.photos_library_path.is_some()
         && !marker.local_delivery_requested
         && marker.failed_retry_manifest_blake3.is_none()
         && !marker.is_delivery_complete()
+        && (marker.photos_library_path.is_some() || is_unsubmitted_legacy_photos_task(marker))
+}
+
+fn is_unsubmitted_legacy_photos_task(marker: &WorkingCopyMarker) -> bool {
+    use crate::pipeline::verification::{
+        FastImgStageName, Gate2Checks, Gate3Checks, is_private_photos_working_copy,
+    };
+    matches!(
+        marker.stage,
+        FastImgStageName::ScanComplete
+            | FastImgStageName::OutputPrepared
+            | FastImgStageName::TranscodeComplete
+            | FastImgStageName::Gate1Failed
+    ) && !marker.in_source_directory
+        && !marker.retained_delivery_complete
+        && marker.advanced_source_inputs.is_empty()
+        && marker.advanced_single_source.is_none()
+        && marker
+            .photos_submission_history()
+            .is_some_and(|history| history.complete_from_creation && history.intents.is_empty())
+        && marker.photos_imported_assets.is_empty()
+        && marker.tier2_imported_assets.is_empty()
+        && marker.photos_album_identifiers.is_empty()
+        && marker.photos_repair_history.is_empty()
+        && !marker.tier2_in_progress
+        && marker.tier2_failed_sources.is_empty()
+        && marker.gate2_checks == Gate2Checks::default()
+        && marker.gate3_checks == Gate3Checks::default()
+        && marker
+            .blake3_log
+            .values()
+            .all(|entry| entry.library_asset.is_none())
+        && is_private_photos_working_copy(&marker.src_dir, &marker.working_copy)
 }
 
 /// Record an explicit cleanup choice for an unfinished legacy task.
 /// The full saved snapshot must still match the caller's locked observation.
 pub fn authorize_legacy_source_cleanup(marker: &mut WorkingCopyMarker) -> io::Result<()> {
+    authorize_legacy_cleanup_with(marker, crate::fast_img::prepare_legacy_photos_binding)
+}
+
+fn authorize_legacy_cleanup_with(
+    marker: &mut WorkingCopyMarker,
+    bind: impl FnOnce(&mut WorkingCopyMarker) -> Result<()>,
+) -> io::Result<()> {
     (|| -> Result<()> {
         ensure!(
             legacy_cleanup_authorization_available(marker),
-            "legacy cleanup authorization requires an unfinished task bound to a Photos library"
+            "legacy cleanup authorization requires an unfinished Photos task with proven scope"
         );
         migration::reject_unmigrated_for_working_copy(&marker.working_copy)?;
         let wc = canonical_text(&marker.working_copy)?;
         let source = canonical_text(&marker.src_dir)?;
-        let mut conn = open_store_connection()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut expected = marker.clone();
         expected.working_copy = PathBuf::from(&wc);
         expected.src_dir = PathBuf::from(&source);
-        let saved = read_snapshot(&tx, &key_for_canonical(&wc))?.context("missing legacy task")?;
+        let mut next = expected.clone();
+        if expected.photos_library_path.is_none() {
+            bind(&mut next)?;
+            ensure!(next.photos_library_path.is_some(), "active Photos library was not confirmed; source cleanup remains disabled");
+        }
+        let mut conn = open_store_connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let key = key_for_canonical(&wc);
+        let saved = read_snapshot(&tx, &key)?.context("missing legacy task")?;
         ensure!(
             saved == expected,
             "legacy task changed before cleanup authorization"
         );
-        let mut next = saved.clone();
+        if saved.photos_library_path.is_none() {
+            let previous_activity: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM fast_img_primary_cleanup WHERE task_key=?1
+                 UNION ALL SELECT 1 FROM fast_img_tier2_cleanup WHERE task_key=?1
+                 UNION ALL SELECT 1 FROM fast_img_photos_uncertain WHERE task_key=?1)",
+                [&key], |row| row.get(0))?;
+            ensure!(!previous_activity, "legacy task already has cleanup or submission activity; source cleanup remains disabled");
+        }
         next.delete_source = Some(true);
         write_snapshot_at_with_evidence(
             &tx,

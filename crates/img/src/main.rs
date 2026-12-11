@@ -6331,7 +6331,7 @@ struct FastImgMarkerContext<'a> {
     strategy: &'a str,
 }
 
-const fn fast_img_legacy_cleanup_authorization_requested(
+fn fast_img_legacy_cleanup_authorization_requested(
     marker: &WorkingCopyMarker,
     retry: RetryFlag,
     delete: DeleteSourceFlag,
@@ -23533,6 +23533,21 @@ mod fast_img_hardening_tests {
             PathBuf::from("/synthetic/output"),
             0,
         );
+        marker.photos_library_path = Some(PathBuf::from("/synthetic/library.photoslibrary"));
+        let confirms = |retry, delete, photos, preview| {
+            super::fast_img_legacy_cleanup_authorization_requested(
+                &marker,
+                super::RetryFlag(retry),
+                super::DeleteSourceFlag(delete),
+                super::ShortestPathFlag(photos),
+                super::DryRunFlag(preview),
+            )
+        };
+        assert!(confirms(true, true, true, false));
+        assert!(!confirms(false, true, true, false));
+        assert!(!confirms(true, false, true, false));
+        assert!(!confirms(true, true, false, false));
+        assert!(!confirms(true, true, true, true));
         assert!(super::fast_img_check_saved_cleanup(&marker, false).is_ok());
         assert!(
             super::fast_img_check_saved_cleanup(&marker, true)

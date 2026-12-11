@@ -5943,6 +5943,29 @@ pub fn photos_working_copy_base(src: &Path) -> std::io::Result<PathBuf> {
     Ok(directory.join(format!("{key}_optimized")))
 }
 
+pub(crate) fn allocated_working_copy_name(base: &str, name: &str) -> bool {
+    name == base
+        || name
+            .strip_prefix(base)
+            .and_then(|suffix| suffix.strip_prefix('_'))
+            .is_some_and(|suffix| {
+                !suffix.starts_with('0')
+                    && suffix.bytes().all(|byte| byte.is_ascii_digit())
+                    && suffix.parse::<usize>().is_ok_and(|ordinal| ordinal >= 2)
+            })
+}
+
+pub(crate) fn is_private_photos_working_copy(src: &Path, output: &Path) -> bool {
+    photos_working_copy_base(src).is_ok_and(|base| {
+        output.parent() == base.parent()
+            && base
+                .file_name()
+                .and_then(|s| s.to_str())
+                .zip(output.file_name().and_then(|s| s.to_str()))
+                .is_some_and(|(base, name)| allocated_working_copy_name(base, name))
+    })
+}
+
 /// Refuse state initialization that would write inside a Photos task's source or its parent.
 pub fn validate_photos_state_location(src: &Path) -> std::io::Result<()> {
     let directory = photos_working_copy_directory()?;
