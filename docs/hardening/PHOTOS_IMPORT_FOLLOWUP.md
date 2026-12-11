@@ -28,6 +28,12 @@ All benchmark media is generated; no private originals belong in this repository
   sources, resume checks their individual cleanup journal entries before handling
   pending repairs. New deletions wait until repair and final verification succeed.
   A worker that stops before reporting counts leaves them unset in the saved report.
+  For a primary source with a shared XMP, cleanup verifies the admitted sidecar and
+  retains it for the other media or output that uses it. Only files selected for
+  deletion receive unlink intents. A failed-only retry with an admission that
+  requires exclusive XMP custody retains both files when that XMP is shared.
+  A source cleanup error after a successful final Photos gate is reported
+  separately from a verification error.
 - An unfinished legacy Photos task can record a newly confirmed source-cleanup
   choice on explicit resume. The confirmation applies prospectively. Each
   deletion still requires current custody evidence. Completed tasks and

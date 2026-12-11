@@ -15409,7 +15409,8 @@ fn fast_img_finalize_sources(
                 prepared_sources,
                 &mut removed_files.borrow_mut(),
                 journal.as_mut(),
-            )?;
+            )
+            .context(fast_img_result::PrimarySourceCleanupStopped)?;
             let pruned = fast_img_prune_empty_source_dirs(marker, src_dir, false)?;
             Ok((deleted, absent, pruned))
         },

@@ -116,6 +116,8 @@ struct HistoryFileFailure: Codable, Hashable {
         case "cleanup_inspection_failed": localized("history.file_failure.reason.cleanup_inspection_failed")
         case "cleanup_journal_failed": localized("history.file_failure.reason.cleanup_journal_failed")
         case "cleanup_companion_failed": localized("history.file_failure.reason.cleanup_companion_failed")
+        case "cleanup_source_failed" where failure_phase == .sourceCleanup && message == FastImgDeliveryReceipt.admittedXmpConflict:
+            localized("result.source_cleanup_stopped.xmp")
         case "cleanup_source_failed": localized("history.file_failure.reason.cleanup_source_failed")
         case "cleanup_photos_custody_failed": localized("history.file_failure.reason.cleanup_photos_custody_failed")
         case "original_aae_unverified": localized("history.file_failure.reason.original_aae_unverified")
@@ -662,6 +664,7 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
     let retainedDeliveryComplete: Bool?
     let finalizationError: String?
     let photosRepairFailure: String?
+    var photosSourceCleanupStopped: Bool?
     struct MissingPhotosIdentifiers: Codable, Equatable {
         let requested: Int
         let missing: Int
@@ -724,6 +727,18 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
             + activityText + "\n"
             + localized((photosImportActivity?.acknowledged ?? 0) > 0 ? "result.photos_repair_failure.resume_ack" : "result.photos_repair_failure.resume")
     }
+    static let admittedXmpConflict = "Analysis error: Primary cleanup XMP differs from its immutable admission; source and companion retained"
+    var cleanupStoppedOnAdmittedXmp: Bool {
+        finalizationError?.hasSuffix(": " + Self.admittedXmpConflict) == true
+    }
+    var primaryPhotosCleanupFacts: Bool {
+        primaryVerificationComplete == true && encoded > 0 && photosVerified == encoded && succeeded == encoded
+            && originalDelivery == nil && unprocessed == 0 && !primaryCleanupComplete && retainedDeliveryComplete != true
+            && finalizationError?.isEmpty == false && repairFailurePhase == nil && photosRepairDeclined != true
+            && !isDeferred && !isRetainedOnly && verificationDeferred != true && originalVerificationDeferred != true
+            && finalPhotosIdentifiersMissing == nil && photosQuarantineBlocked == nil && finalPhotosQuarantineObservation == nil
+            && finalPhotosQuarantineCount == nil
+    }
     var genericPhotosFinalizationFailure: Bool {
         photosImportActivity != nil && photosVerified > 0 && repairFailurePhase == nil
             && finalPhotosQuarantineObservation == nil && finalizationError?.isEmpty == false
@@ -734,20 +749,27 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
     }
     private var finalizationDetails: String {
         localized("result.photos_finalization.detail") + "\n"
-            + localized("result.photos_repair_failure.facts", String(photosVerified), String(failed),
-                        sourceRetained.map(String.init) ?? localized("result.unknown")) + "\n"
+            + localized("result.photos_finalization.facts", String(photosVerified), String(failed)) + "\n"
             + (photosImportActivity?.summary(verified: 0) ?? localized("result.photos_repair_failure.activity_unknown")) + "\n"
             + localized("result.photos_finalization.action")
     }
     var hasIncompletePhotosReport: Bool {
-        repairFailurePhase != nil || finalPhotosQuarantineObservation != nil || genericPhotosFinalizationFailure
+        photosSourceCleanupStopped == true || repairFailurePhase != nil || finalPhotosQuarantineObservation != nil || genericPhotosFinalizationFailure
     }
     var incompletePhotosTitleKey: String {
-        finalPhotosQuarantineObservation != nil ? "result.final_photos_quarantine_title"
+        if photosSourceCleanupStopped == true { return "result.source_cleanup_stopped.title" }
+        return finalPhotosQuarantineObservation != nil ? "result.final_photos_quarantine_title"
             : (repairFailurePhase != nil ? "result.photos_repair_failure.title" : "result.photos_finalization.title")
     }
     var incompletePhotosDetails: String {
-        mixedQuarantineDetails ?? (repairFailurePhase != nil ? repairFailureDetails : finalizationDetails)
+        if photosSourceCleanupStopped == true {
+            return [localized("result.source_cleanup_stopped.facts", String(photosVerified), String(failed)),
+                    sourceRetained.map { localized("result.source_cleanup_stopped.retained", String($0)) },
+                    photosImportActivity?.summary(verified: photosVerified),
+                    localized(cleanupStoppedOnAdmittedXmp ? "result.source_cleanup_stopped.xmp" : "result.source_cleanup_stopped.action")]
+                .compactMap { $0 }.joined(separator: "\n")
+        }
+        return mixedQuarantineDetails ?? (repairFailurePhase != nil ? repairFailureDetails : finalizationDetails)
     }
     var isValid: Bool {
         guard schemaVersion == 1,
@@ -755,6 +777,7 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
               let total = processingCountTotal(counts + [unprocessed]),
               let capacity = processingCountTotal([succeeded, unprocessed]),
               encoded >= 0, encoded <= capacity, photosVerified >= 0, photosVerified <= capacity else { return false }
+        if let photosSourceCleanupStopped, !photosSourceCleanupStopped || !primaryPhotosCleanupFacts { return false }
         if let phase = photosRepairFailure {
             guard ["preparation", "reconciliation", "receipt_commit"].contains(phase),
                   photosVerified > 0, !primaryCleanupComplete, finalizationError?.isEmpty == false,
@@ -2193,6 +2216,7 @@ private struct HistoryEntry {
         return true
     }
 
+    var legacySourceCleanupStop = false
     var legacyPendingRepairStop = false
     var exitWithoutCounts: WorkerExitWithoutCounts? {
         guard !legacy, issues.isEmpty, !historyRecordsIncomplete, contradictoryFields.isEmpty, !fastDeliveryInvalid,
@@ -2221,7 +2245,8 @@ private struct HistoryEntry {
               let context, context.checkpointedMedia, context.shortest_path, !context.dry_run,
               context.inputs.count == 1, finished?.outcome == "failed",
               let summary, summary.valid, let media = singleFastMedia, media.complete, media.exit_code == 2,
-              fastDeliveries.count == 1, let receipt = fastDeliveries.first,
+              fastDeliveries.count == 1, var receipt = fastDeliveries.first,
+              (receipt.photosSourceCleanupStopped != true || context.delete_source == true),
               receipt.hasIncompletePhotosReport, !receipt.primaryCleanupComplete,
               receipt.finalizationError?.isEmpty == false, receipt.finalPhotosIdentifiersMissing == nil,
               !receipt.isDeferred, !receipt.isRetainedOnly,
@@ -2230,6 +2255,7 @@ private struct HistoryEntry {
               media.unprocessed == receipt.unprocessed,
               workerExecutions.values.allSatisfy({ $0.last?.state == "exited" && $0.last?.signal == nil && $0.last?.exit_code == 2 })
         else { return nil }
+        if legacySourceCleanupStop && context.delete_source == true && receipt.primaryPhotosCleanupFacts { receipt.photosSourceCleanupStopped = true }
         return receipt
     }
 
@@ -3849,6 +3875,40 @@ private enum HistoryStore {
         return data
     }
 
+    private static func legacyCleanupStop(_ database: OpaquePointer, entry: HistoryEntry, start: Int64, end: Int64,
+                                          receipt: FastImgDeliveryReceipt, context: HistoryContext) throws -> Bool {
+        guard receipt.photosSourceCleanupStopped == nil, receipt.primaryPhotosCleanupFacts, receipt.cleanupStoppedOnAdmittedXmp,
+              let error = receipt.finalizationError, let source = receipt.sourceDirectory, let output = receipt.outputDirectory else { return false }
+        // Older workers saved the final gate and file error separately. Limit recovery to the end of this invocation.
+        let sql = "SELECT pipeline, CASE WHEN length(CAST(line AS BLOB)) <= 65536 THEN line ELSE '' END FROM history_output WHERE session_id=? AND sequence>? AND sequence<=? ORDER BY sequence DESC LIMIT 64"
+        let tail = try statement(database, sql)
+        defer { sqlite3_finalize(tail) }
+        guard entry.stamp.withCString({ sqlite3_bind_text(tail, 1, $0, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)) }) == SQLITE_OK,
+              sqlite3_bind_int64(tail, 2, start) == SQLITE_OK, sqlite3_bind_int64(tail, 3, end) == SQLITE_OK else { throw databaseError(database) }
+        var terminalMatched = false
+        var failureMatched = false
+        while true {
+            let result = sqlite3_step(tail)
+            if result == SQLITE_DONE { return false }
+            guard result == SQLITE_ROW else { throw databaseError(database) }
+            guard try databaseText(tail, 0, database: database) == "IMG" else { return false }
+            let line = try databaseText(tail, 1, database: database)
+            if !terminalMatched {
+                guard line == "Error: " + error else { return false }
+                terminalMatched = true
+            } else if line.hasPrefix(HistoryFileFailure.prefix) {
+                guard !failureMatched, let failure = try? HistoryFileFailure.parse(line, context: context, invocations: entry.invocations, pipeline: "IMG"),
+                      failure.failure_phase == .sourceCleanup, failure.reason_code == "cleanup_source_failed",
+                      let path = failure.absolute_path, path == failure.source_path, path.hasPrefix(source + "/"),
+                      failure.message == FastImgDeliveryReceipt.admittedXmpConflict,
+                      error.hasPrefix("fast-img failed to delete verified source image " + path + " using output " + output + "/") else { return false }
+                failureMatched = true
+            } else if line.hasPrefix("[GATE 2") {
+                return failureMatched && line == "[GATE 2  ] count:✅ blake3_sample:✅ no_error:✅ count_x3:✅ sync:✅ quarantine:✅ chain:✅ → PASS"
+            }
+        }
+    }
+
     private static func databaseAudit(_ database: OpaquePointer, stamp: String, url: URL,
                                       readBytes: inout Int, limited: inout Bool) throws -> HistoryAudit {
         let query = try statement(database, "SELECT ts, event FROM history_events WHERE session_id = ? ORDER BY sequence LIMIT \(maximumRecordsPerSession + 1)")
@@ -3892,13 +3952,18 @@ private enum HistoryStore {
         if issue == nil {
             for index in parsed.entries.indices {
                 let entry = parsed.entries[index]
-                guard let stop = entry.exitWithoutCounts, stop.reason == nil, stop.code == 2, stop.pipeline == "img",
-                      entry.context?.mode == "fast-img", entry.context?.shortest_path == true, entry.context?.delete_source == true,
+                guard let context = entry.context, context.mode == "fast-img", context.shortest_path, context.delete_source == true,
                       entry.invocations.count == 1, let invocation = entry.invocations.first,
                       entry.outputStorage[invocation.invocation_id]?.capture_complete == true,
                       entry.outputStorage[invocation.invocation_id]?.state == "committed",
                       entry.workerExecutions[invocation.invocation_id]?.last?.exit_code == 2,
                       let start = entry.context?.output_sequence, let end = entry.finished?.output_sequence, end > start else { continue }
+                if let receipt = entry.confirmedPhotosRepairFailure {
+                    parsed.entries[index].legacySourceCleanupStop = try legacyCleanupStop(database, entry: entry, start: start, end: end,
+                                                                                          receipt: receipt, context: context)
+                    continue
+                }
+                guard let stop = entry.exitWithoutCounts, stop.reason == nil, stop.code == 2, stop.pipeline == "img" else { continue }
                 // Query only the last captured row in this run. Never search filenames or earlier runs for a reason.
                 let last = try statement(database, "SELECT pipeline='IMG' AND line=? FROM history_output WHERE session_id=? AND sequence>? AND sequence<=? ORDER BY sequence DESC LIMIT 1")
                 defer { sqlite3_finalize(last) }
@@ -8633,6 +8698,14 @@ func runProcessingHistorySelfTests() throws {
     repairReceipt["primary_cleanup_complete"] = false
     repairReceipt["finalization_error"] = "Gate 2 saved Photos identifier review; sources retained: repair missing Photos originals in the bound destination: Analysis error: PhotoKit repair: Analysis error: repair receipt commit failed: Replacement Photos receipt does not match the approved output; sources and journals retained"
     let historicalRepairReceipt = repairReceipt
+    let cleanupStopError = "fast-img failed to delete verified source image /synthetic/input/still.jpg using output /synthetic/output/still.JXL: " + FastImgDeliveryReceipt.admittedXmpConflict
+    let cleanupReceipt = historicalRepairReceipt.merging(["finalization_error": cleanupStopError] as [String: Any]) { _, new in new }
+    let typedCleanup = cleanupReceipt.merging(["photos_source_cleanup_stopped": true]) { _, new in new }
+    for contradictory in [["primary_verification_complete": false] as [String: Any], ["primary_cleanup_complete": true], ["photos_verified": 3208],
+                          ["photos_source_cleanup_stopped": false], ["photos_repair_failure": "receipt_commit"]] {
+        try require((try? decodeRepair(typedCleanup.merging(contradictory) { _, new in new })) == nil,
+                    "Accepted contradictory Photos source cleanup evidence")
+    }
     let oldRepair = try decodeRepair(repairReceipt)
     try require(oldRepair?.repairFailurePhase == "receipt_commit" && oldRepair?.repairFailureDetails.contains("Replacement Photos receipt") == false,
                 "Historical repair error was not classified privately")
@@ -10500,6 +10573,50 @@ func runProcessingHistorySelfTests() throws {
                 let detail = ProcessingHistoryPanel.render(entry, privacy: privacy)
                 try require(detail.contains(localized("result.no_file_counts.detail", "IMG", "2"))
                     && detail.contains(localized("result.repair_before_cleanup.detail")) == known, "Historical stop lost scope or reason")
+            }
+        }
+    }
+    do {
+        let dir = directory.appendingPathComponent("post-gate-cleanup")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let db = dir.appendingPathComponent("history.sqlite3")
+        func bound(_ fields: [String: Any]) -> [String: Any] {
+            fields.merging(["run_id": deferredRun]) { _, new in new }
+        }
+        let header = try payload("MFB_HISTORY_CONTEXT", bound(["schema_version": 1, "inputs": ["/synthetic/input"], "output": "/synthetic/output",
+            "mode": "fast-img", "shortest_path": true, "delete_source": true, "in_place": false, "dry_run": false, "output_sequence": 0]))
+        let terminal = try payload("MFB_HISTORY_FINISHED", bound(["schema_version": 1, "outcome": "failed", "error": "fast-img exited with code 2", "output_sequence": 6]))
+        let events = try [header, payload("MFB_HISTORY_INVOCATION", bound(launchValue)), payload("MFB_HISTORY_WORKER_EXECUTION", bound(spawnValue)),
+                          payload("MFB_HISTORY_WORKER_EXECUTION", bound(exitValue.merging(["exit_code": 2]) { _, new in new })),
+                          payload("MFB_HISTORY_OUTPUT_STORAGE", bound(storageValue)), payload("MFB_HISTORY_FAST_IMG_RESULT", cleanupReceipt),
+                          repairCleanup, repairSummary, terminal]
+        try writeDatabase([("passed", events), ("stopped", events)], schema: 3, destination: db)
+        let file = try payload("MFB_FILE_FAILURE", bound(["schema_version": 1, "pipeline": "img", "invocation_id": "synthetic-call-1",
+            "source_path": "/synthetic/input/still.jpg", "absolute_path": "/synthetic/input/still.jpg", "failure_phase": "source_cleanup",
+            "reason_code": "cleanup_source_failed", "message": FastImgDeliveryReceipt.admittedXmpConflict]))
+        var writer: OpaquePointer?
+        guard sqlite3_open_v2(db.path, &writer, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let writer else { throw HostError(message: "open synthetic cleanup history") }
+        let pass = "[GATE 2  ] count:✅ blake3_sample:✅ no_error:✅ count_x3:✅ sync:✅ quarantine:✅ chain:✅ → PASS"
+        for (stamp, gate) in [("passed", pass), ("stopped", pass.replacingOccurrences(of: "PASS", with: "FAIL"))] {
+            for line in [gate, file, "Error: " + cleanupStopError] {
+                let sql = "INSERT INTO history_output(session_id,ts,pipeline,line) VALUES ('\(stamp)','test','IMG','\(line)')"
+                try require(sqlite3_exec(writer, sql, nil, nil, nil) == SQLITE_OK, "store synthetic cleanup evidence")
+            }
+        }
+        sqlite3_close(writer)
+        let entries = try HistoryStore.load(directory: dir).entries
+        try require(entries.count == 2, "lost synthetic cleanup history")
+        for entry in entries {
+            let passed = entry.stamp == "passed"
+            try require(entry.fastDeliveries.first?.photosSourceCleanupStopped == nil
+                        && entry.legacySourceCleanupStop == passed
+                        && (entry.statusKey == "result.source_cleanup_stopped.title") == passed,
+                        "Historical cleanup attribution disagrees with this run's final gate")
+            if passed {
+                for privacy in [false, true] {
+                    try require(ProcessingHistoryPanel.render(entry, privacy: privacy).contains(localized("result.source_cleanup_stopped.xmp")),
+                                "Saved cleanup history lost the XMP diagnostic")
+                }
             }
         }
     }

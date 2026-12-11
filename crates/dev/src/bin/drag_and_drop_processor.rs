@@ -7993,6 +7993,22 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("photos_repair_failure");
+        payload["photos_source_cleanup_stopped"] = true.into();
+        assert!(record(&payload).unwrap().is_some());
+        for (field, value) in [
+            ("primary_verification_complete", false.into()),
+            ("photos_repair_failure", "receipt_commit".into()),
+            ("photos_source_cleanup_stopped", false.into()),
+            ("photos_verified", 2.into()),
+        ] {
+            let mut conflict = payload.clone();
+            conflict[field] = value;
+            assert!(record(&conflict).is_err(), "{field}");
+        }
+        payload
+            .as_object_mut()
+            .unwrap()
+            .remove("photos_source_cleanup_stopped");
         payload["final_photos_quarantine_observation"] =
             serde_json::json!({"affected": 2, "working_copies": 1, "photos_originals": 2});
         assert!(record(&payload).unwrap().is_some());

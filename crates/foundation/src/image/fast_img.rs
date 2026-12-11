@@ -712,6 +712,8 @@ pub fn safe_delete_jpeg_source(
 pub enum SourceUnlinkEvent {
     /// A verified path and complete content hash are proposed for this operation.
     Intent,
+    /// The verified XMP is shared and must remain available to its other owner.
+    RetainSharedXmp,
     /// All intents for this operation have been emitted. A durable observer must
     /// commit them before returning success.
     Ready,
@@ -1003,11 +1005,13 @@ pub fn unlink_verified_media(
         .map(|sidecar| sidecar.is_shared_companion(source, output))
         .transpose()?
         .unwrap_or(false);
-    if let Some(sidecar) = &matching_xmp_sidecar
-        && !shared_xmp
-    {
+    if let Some(sidecar) = &matching_xmp_sidecar {
         observer(
-            SourceUnlinkEvent::Intent,
+            if shared_xmp {
+                SourceUnlinkEvent::RetainSharedXmp
+            } else {
+                SourceUnlinkEvent::Intent
+            },
             SourceUnlinkKind::Xmp,
             &sidecar.path,
             sidecar.observation.blake3(),
@@ -1059,7 +1063,7 @@ pub fn unlink_verified_media(
         source_blake3 = %current_source_hash,
         output = %output.display(),
         output_blake3 = %current_output_hash,
-        "delete-gate PASS: removing source JPEG"
+        "delete-gate PASS: removing verified source image"
     );
 
     std::fs::remove_file(source).map_err(|e| {
@@ -18204,6 +18208,9 @@ end mfbResolveAlbumComponent
                     }
                     SourceUnlinkEvent::Removed => panic!("companion must remain"),
                     SourceUnlinkEvent::Intent => {}
+                    SourceUnlinkEvent::RetainSharedXmp => {
+                        panic!("remaining companion must be exclusive")
+                    }
                 }
                 Ok(())
             },

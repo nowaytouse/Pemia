@@ -315,6 +315,7 @@ impl AppSession {
         let missing_identifiers = report.get("final_photos_identifiers_missing");
         if report.get("final_photos_quarantine_observation").is_some()
             || report.get("photos_repair_failure").is_some()
+            || report.get("photos_source_cleanup_stopped").is_some()
         {
             anyhow::ensure!(
                 stats.exit_code == 2
@@ -350,6 +351,20 @@ impl AppSession {
                     && report["photos_repair_failure"].is_null()
                     && report["primary_verification_complete"] == true,
                 "final Photos quarantine observation conflicts with delivery evidence"
+            );
+        }
+        if let Some(stopped) = report.get("photos_source_cleanup_stopped") {
+            anyhow::ensure!(
+                stopped == true
+                    && report["primary_verification_complete"] == true
+                    && report["original_delivery"].is_null()
+                    && report["final_photos_quarantine_observation"].is_null()
+                    && report["photos_repair_failure"].is_null()
+                    && report["retained_delivery_complete"].as_bool() != Some(true)
+                    && stats.succeeded > 0
+                    && report["encoded"].as_u64() == Some(u64::try_from(stats.succeeded)?)
+                    && report["photos_verified"] == report["encoded"],
+                "source cleanup stop conflicts with fresh Photos delivery evidence"
             );
         }
         if let Some(stage) = report.get("photos_repair_failure") {

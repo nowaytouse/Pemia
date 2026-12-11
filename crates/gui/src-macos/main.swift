@@ -7703,10 +7703,11 @@ private struct BatchResults {
         return true
     }
 
-    func photosRepairFailure(source: String?, processExit: Int32?, exitedNormally: Bool) -> FastDelivery? {
+    func photosRepairFailure(source: String?, deleteSource: Bool = false, processExit: Int32?, exitedNormally: Bool) -> FastDelivery? {
         guard processExit == 1, exitedNormally, !mandatoryEvidenceConflict, !fastDeliveryInvalid,
               !outputCleanupInvalid, hasCompleteCountReport, workerExitCodes == [2],
               fastDeliveries.count == 1, let receipt = fastDeliveries.first,
+              (receipt.photosSourceCleanupStopped != true || deleteSource),
               receipt.hasIncompletePhotosReport, !receipt.primaryCleanupComplete,
               receipt.finalizationError?.isEmpty == false, receipt.finalPhotosIdentifiersMissing == nil,
               !receipt.isDeferred, !receipt.isRetainedOnly,
@@ -13029,7 +13030,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                 && batchResults.confirmedPhotosQuarantine(source: lastRequest?.targetPath,
                     processExit: host.lastExitStatus, exitedNormally: host.lastExitWasNormal) != nil
             let repairFailure = lastRequest?.shortestPath == true
-                ? batchResults.photosRepairFailure(source: lastRequest?.targetPath,
+                ? batchResults.photosRepairFailure(source: lastRequest?.targetPath, deleteSource: lastRequest?.deleteSource == true,
                     processExit: host.lastExitStatus, exitedNormally: host.lastExitWasNormal) : nil
             let localGIFFailures = batchResults.hasFileFailures
                 && batchResults.localGIFsKept(lastRequest, processExit: host.lastExitStatus,
@@ -13258,7 +13259,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                 processExit: terminalExit, exitedNormally: normalExit) != nil
         let custodyFailed = !cancelled && photos && batchResults.finalPhotosCustodyFailed(
             source: lastRequest?.targetPath, processExit: terminalExit, exitedNormally: normalExit)
-        let repairFailure = !cancelled && photos ? batchResults.photosRepairFailure(source: lastRequest?.targetPath, processExit: terminalExit, exitedNormally: normalExit) : nil
+        let repairFailure = !cancelled && photos ? batchResults.photosRepairFailure(source: lastRequest?.targetPath, deleteSource: lastRequest?.deleteSource == true, processExit: terminalExit, exitedNormally: normalExit) : nil
         let preparationStopped = !cancelled && photos
             && batchResults.photosPreparationStopped(source: lastRequest?.targetPath,
                 pendingCount: photosImportProgress.preparationStopPendingCount,
@@ -14193,6 +14194,23 @@ private final class AppController: NSObject, NSWindowDelegate {
             let savedRequest = lastRequest
             defer { lastRequest = savedRequest; clearBatchLog() }
             lastRequest?.deleteSource = true
+            var cleanupStop = repairRecord
+            cleanupStop.removeValue(forKey: "photos_repair_failure")
+            cleanupStop["photos_source_cleanup_stopped"] = true
+            cleanupStop["primary_verification_complete"] = true
+            cleanupStop["finalization_error"] = "source cleanup: " + FastImgDeliveryReceipt.admittedXmpConflict
+            clearBatchLog()
+            appendLog(try line(cleanupStop))
+            appendLog(#"MFB_BATCH_RESULT={"schema_version":1,"media":"img","succeeded":3209,"skipped":1,"failed":210,"ignored":15094,"unprocessed":0,"exit_code":2}"#)
+            refreshBatchOverview(processExit: 1, exitedNormally: true)
+            guard batchOverviewTitle.stringValue == localized("result.source_cleanup_stopped.title"),
+                  batchOverviewDelivery.stringValue.contains(localized("result.source_cleanup_stopped.facts", "3209", "210")),
+                  batchOverviewDelivery.stringValue.contains(localized("result.photos_import_activity", "1", "1")),
+                  batchOverviewDelivery.stringValue.contains(localized("result.source_cleanup_stopped.xmp")),
+                  batchOverviewDelivery.stringValue.contains(localized("result.source_cleanup_stopped.retained", "3413")),
+                  batchResults.photosRepairFailure(source: "/synthetic/results", deleteSource: false, processExit: 1, exitedNormally: true) == nil else {
+                throw HostError(message: "A confirmed post-verification cleanup stop lost its stage, counts or consent")
+            }
             let nullResult = #"MFB_BATCH_RESULT={"schema_version":1,"media":"img","succeeded":null,"skipped":null,"failed":null,"ignored":null,"unprocessed":null,"exit_code":2}"#
             for known in [true, false] {
                 clearBatchLog()

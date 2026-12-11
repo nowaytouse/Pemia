@@ -34,6 +34,15 @@ impl ProbeFailures {
 }
 
 #[derive(Debug)]
+pub(super) struct PrimarySourceCleanupStopped;
+
+impl std::fmt::Display for PrimarySourceCleanupStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("verified source cleanup stopped")
+    }
+}
+
+#[derive(Debug)]
 pub(super) struct FileFailures {
     total: usize,
     originals: usize,
@@ -219,6 +228,8 @@ struct Report {
     photos_repair_declined: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     photos_repair_failure: Option<PhotosRepairFailure>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    photos_source_cleanup_stopped: bool,
     #[serde(skip)]
     settled_original_failures: Option<usize>,
 }
@@ -606,6 +617,7 @@ impl Report {
             final_photos_identifiers_missing: None,
             photos_repair_declined: false,
             photos_repair_failure: None,
+            photos_source_cleanup_stopped: false,
             settled_original_failures: (marker.is_delivery_complete()
                 && anonymous_original_failures == 0)
                 .then_some(marker.tier2_failed_sources.len()),
@@ -696,6 +708,17 @@ impl Report {
                     && !self.original_verification_deferred
             })
             .and_then(PhotosRepairFailure::from_error);
+        self.photos_source_cleanup_stopped = photos
+            && self.primary_verification_complete
+            && !self.primary_cleanup_complete
+            && !self.retained_delivery_complete
+            && self.original_delivery.is_none()
+            && self.encoded > 0
+            && self.encoded == self.photos_verified
+            && self.encoded == self.succeeded
+            && execution
+                .as_ref()
+                .is_err_and(anyhow::Error::is::<PrimarySourceCleanupStopped>);
         self.finalization_error = execution.as_ref().err().and_then(|error| {
             let isolated_file_failures =
                 error
@@ -802,7 +825,12 @@ pub(super) fn finish(
         report.ignored,
         report.unprocessed,
     );
-    if let Some(phase) = report.photos_repair_failure {
+    if report.photos_source_cleanup_stopped {
+        println!(
+            "[RESULT  ] Photos final Gate 2 passed for {} item(s); source cleanup stopped. See the source cleanup diagnostic.",
+            report.photos_verified
+        );
+    } else if let Some(phase) = report.photos_repair_failure {
         println!(
             "[RESULT  ] Photos repair incomplete: could not {phase}; resume this task to reconcile prior submissions before importing again"
         );
@@ -1363,6 +1391,47 @@ mod tests {
         assert_eq!(final_quarantine_count(&gate), None);
         gate.checks.pop();
         assert_eq!(final_quarantine_count(&gate), None);
+    }
+
+    #[test]
+    fn photos_source_cleanup_stop_requires_this_runs_unlink_error() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut marker = partial_marker(root.path(), 1);
+        marker.gate1_checks = verified_local_checks();
+        marker.photos_imported_assets.push(
+            foundation::pipeline::verification::LibraryAssetRecord {
+                rel_path: "0.jxl".into(),
+                blake3: "output-0".into(),
+                photos_uuid: Some("synthetic-asset".into()),
+                ..Default::default()
+            },
+        );
+        let mut report = Report::from_marker(&marker, true, &[], 0, None)?;
+        let stopped = Err(
+            anyhow::anyhow!("synthetic companion changed").context(PrimarySourceCleanupStopped)
+        );
+        report.record_execution(&stopped, true);
+        assert_eq!(
+            serde_json::to_value(&report)?["photos_source_cleanup_stopped"],
+            true
+        );
+        assert!(
+            report
+                .finalization_error
+                .as_deref()
+                .is_some_and(|error| error.contains("synthetic companion changed"))
+        );
+        report.record_execution(
+            &Err(anyhow::anyhow!("verified source cleanup stopped")),
+            true,
+        );
+        assert!(!report.photos_source_cleanup_stopped);
+        report.record_execution(&stopped, false);
+        assert!(!report.photos_source_cleanup_stopped);
+        report.photos_verified = 0;
+        report.record_execution(&stopped, true);
+        assert!(!report.photos_source_cleanup_stopped);
+        Ok(())
     }
 
     #[test]

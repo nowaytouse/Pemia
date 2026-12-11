@@ -507,6 +507,7 @@ impl<'a> PrimaryCleanupJournal<'a> {
     ) -> crate::unified_error::Result<()>
     + '_ {
         let mut pending = BTreeMap::new();
+        let mut shared_xmp = None;
         move |event, kind, path: &Path, hash: &str| {
             let result = (|| -> Result<()> {
                 let rel = text(path.strip_prefix(&self.marker.src_dir)?)?.to_owned();
@@ -519,8 +520,23 @@ impl<'a> PrimaryCleanupJournal<'a> {
                             "Primary cleanup repeated an entry intent"
                         );
                     }
+                    SourceUnlinkEvent::RetainSharedXmp => {
+                        ensure!(
+                            matches!(scope, PrimaryCleanupScope::MediaAndCompanion)
+                                && kind == SourceUnlinkKind::Xmp
+                                && shared_xmp.is_none(),
+                            "Unexpected shared XMP during primary cleanup"
+                        );
+                        shared_xmp = Some(self.entry(&source, &rel, kind, path, hash)?);
+                    }
                     SourceUnlinkEvent::Ready => {
-                        self.begin(&source, scope, &pending, receipt.as_ref())?;
+                        self.begin(
+                            &source,
+                            scope,
+                            &pending,
+                            shared_xmp.as_ref(),
+                            receipt.as_ref(),
+                        )?;
                         for entry in pending.values() {
                             self.verify_entry_location(entry)?;
                         }
@@ -597,6 +613,7 @@ impl<'a> PrimaryCleanupJournal<'a> {
         source: &str,
         scope: PrimaryCleanupScope,
         pending: &Entries,
+        shared_xmp: Option<&Entry>,
         receipt: Option<&super::final_decode::FinalDecodeReceipt>,
     ) -> Result<()> {
         let mut existing = self
@@ -625,6 +642,15 @@ impl<'a> PrimaryCleanupJournal<'a> {
                     pending.contains_key(&(source.to_owned(), source.to_owned())),
                     "Primary cleanup intent omitted its media"
                 );
+                let unlink_xmp = pending.values().find(|entry| entry.kind == "xmp");
+                ensure!(
+                    unlink_xmp.is_none() || shared_xmp.is_none(),
+                    "A shared XMP cannot have an unlink intent"
+                );
+                ensure!(
+                    self.admissions.is_none() || shared_xmp.is_none(),
+                    "Failed-only cleanup requires an exclusive XMP; shared companion and source retained"
+                );
                 validate_child_entries(source, pending, self.admissions.as_ref())?;
                 if let Some(plan) = &self.full_admissions {
                     let admitted = plan
@@ -637,7 +663,7 @@ impl<'a> PrimaryCleanupJournal<'a> {
                         "Primary cleanup media differs from its immutable admission"
                     );
                     if let Some(xmp) = &admitted.xmp {
-                        let companion = pending.values().find(|entry| entry.kind == "xmp");
+                        let companion = unlink_xmp.or(shared_xmp);
                         ensure!(
                             xmp.matches_observation(
                                 companion.map(|entry| (entry.rel.as_str(), entry.hash.as_str()))
@@ -902,6 +928,128 @@ mod tests {
         let tasks: i64 =
             conn.query_row("SELECT count(*) FROM fast_img_tasks", [], |row| row.get(0))?;
         assert_eq!(tasks, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn journaled_lossless_png_cleanup_keeps_shared_xmp_across_resume() -> Result<()> {
+        use crate::fast_img::{IntegrityResult, unlink_verified_media};
+
+        let temp = tempfile::tempdir()?;
+        let _store = set_test_store_path_for_tests(temp.path().join("state.sqlite"));
+        let root = temp.path().canonicalize()?;
+        let input = root.join("input");
+        let working = root.join("output");
+        std::fs::create_dir(&input)?;
+        std::fs::create_dir(&working)?;
+        let source = input.join("still.png");
+        let gif = input.join("still.gif");
+        let xmp = input.join("still.xmp");
+        let output = working.join("still.JXL");
+        let pixels = ::image::RgbImage::from_pixel(48, 32, ::image::Rgb([17, 32, 64]));
+        pixels.save(&source)?;
+        {
+            let mut encoder = ::image::codecs::gif::GifEncoder::new(std::fs::File::create(&gif)?);
+            for shade in [0, 255] {
+                encoder.encode_frame(::image::Frame::new(::image::RgbaImage::from_pixel(
+                    2,
+                    2,
+                    ::image::Rgba([shade, 0, 0, 255]),
+                )))?;
+            }
+        }
+        let packet = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><label>shared</label></x:xmpmeta>"#;
+        std::fs::write(&xmp, packet)?;
+        // The same solid RGB pixels encoded by cjxl -d 0 -e 7, in a JXL container.
+        // This journal regression must also run on hosts without codec executables.
+        let jxl = b"\x00\x00\x00\x0cJXL \r\n\x87\n\x00\x00\x00\x14ftypjxl \0\0\0\0jxl \
+                    \x00\x00\x00\x30jxlc\xff\x0a\x07\x41\x40\x71\x21\x08\x00\x01\x00\x6c\x00\x4b\x18\x8b\
+                    \x15\x00\x54\x88\xf1\x37\xee\x1e\xc0\x01\x98\x7d\x02\xf8\x70\x12\x81\xe1\x47\x4e\xdb\x84\x01\x0f";
+        std::fs::write(&output, jxl)?;
+        crate::metadata::append_xmp_overlay_to_jxl(&xmp, &output)?;
+        let hash = |p: &Path| -> Result<String> {
+            Ok(blake3::hash(&std::fs::read(p)?).to_hex().to_string())
+        };
+        let source_hash = hash(&source)?;
+        let output_hash = hash(&output)?;
+        let gif_hash = hash(&gif)?;
+        let mut marker = WorkingCopyMarker::new(input, working, 1);
+        marker.primary_cleanup_journal = true;
+        initialize_with_admission(
+            &mut marker,
+            &BTreeMap::from([(
+                "still.png".into(),
+                FastImgSourceAdmission {
+                    source_blake3: source_hash.clone(),
+                    route: FastImgAdmissionRoute::Primary,
+                    xmp: Some(FastImgAdmissionSidecar::Present {
+                        relative_path: "still.xmp".into(),
+                        blake3: hash(&xmp)?,
+                    }),
+                    aae: None,
+                },
+            )]),
+        )?;
+        marker.stage = FastImgStageName::Gate3Passed;
+        marker.encoded_count = 1;
+        marker.blake3_log.insert(
+            "still.png".into(),
+            Blake3Entry {
+                out_rel: Some("still.JXL".into()),
+                src: source_hash.clone(),
+                out: output_hash.clone(),
+                library_asset: Some(output_hash.clone()),
+            },
+        );
+        write_marker(&marker)?;
+        let proof = IntegrityResult::FinalModernDelivery {
+            source_hash,
+            output_hash,
+        };
+        let remove = |change_after_ready: bool| -> Result<Vec<PathBuf>> {
+            let saved = read_marker(&marker.working_copy)?;
+            let mut journal = PrimaryCleanupJournal::open(&saved)?;
+            let mut observe = journal.observe(&source, PrimaryCleanupScope::MediaAndCompanion)?;
+            let mut removed = Vec::new();
+            unlink_verified_media(
+                &source,
+                &output,
+                &proof,
+                &mut removed,
+                None,
+                None,
+                &mut |event, kind, p, digest| {
+                    observe(event, kind, p, digest)?;
+                    if change_after_ready && event == SourceUnlinkEvent::Ready {
+                        std::fs::write(&xmp, b"changed after intent")?;
+                    }
+                    Ok(())
+                },
+            )?;
+            Ok(removed)
+        };
+        std::fs::remove_file(&xmp)?;
+        assert!(
+            remove(false)
+                .unwrap_err()
+                .to_string()
+                .contains("XMP differs from its immutable admission")
+        );
+        assert!(source.is_file());
+        std::fs::write(&xmp, packet)?;
+        assert!(remove(true).is_err());
+        assert!(source.is_file() && gif.is_file());
+        assert_eq!(std::fs::read(&xmp)?, b"changed after intent");
+        std::fs::write(&xmp, packet)?;
+        assert_eq!(remove(false)?, vec![source.clone()]);
+        let saved = read_marker(&marker.working_copy)?;
+        assert!(validate_primary_cleanup_resume(&saved, &BTreeMap::new())?);
+        assert_eq!(
+            PrimaryCleanupJournal::open(&saved)?.observed_absent(&source)?,
+            (true, false)
+        );
+        assert_eq!(std::fs::read(xmp)?, packet);
+        assert_eq!(hash(&gif)?, gif_hash);
         Ok(())
     }
 

@@ -773,6 +773,7 @@ impl Tier2CleanupObserver for Tier2CleanupJournal<'_> {
                         "Tier-2 cleanup readiness does not match the current intent");
                     self.begin(asset, kind)?;
                 }
+                SourceUnlinkEvent::RetainSharedXmp => bail!("Tier-2 cleanup requires an exclusive XMP"),
                 SourceUnlinkEvent::Removed => self.record_unlink(source, &rel, entry_kind, hash)?,
             }
             Ok(())
