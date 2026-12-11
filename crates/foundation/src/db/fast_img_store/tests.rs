@@ -47,6 +47,7 @@ fn photos_repair_preserves_receipts_and_rejects_stale_snapshots() -> Result<()> 
         read_marker(&marker.working_copy)?.photos_imported_assets[0],
         original
     );
+    replacement.quarantined = true;
     repair_commit_verified(&mut marker, &original, &replacement)?;
     assert!(!photos_repair_active(&marker));
     let saved = read_marker(&marker.working_copy)?;

@@ -15828,6 +15828,8 @@ fn fast_img_choose_photos_repair(
 fn fast_img_review_saved_photos(marker: &mut WorkingCopyMarker) -> anyhow::Result<()> {
     use foundation::fast_img::{repair_saved_photos_identifiers, saved_missing_photos_identifiers};
 
+    use foundation::unified_error::PhotosRepairFailure;
+
     let pending = foundation::fast_img_store::photos_repair_active(marker);
     if marker.photos_imported_assets.is_empty() || marker.photos_library_path.is_none() {
         anyhow::ensure!(
@@ -15838,8 +15840,9 @@ fn fast_img_review_saved_photos(marker: &mut WorkingCopyMarker) -> anyhow::Resul
     }
     if pending {
         println!("[PHOTOS  ] resuming previously approved repair in the bound library");
-        runtime_cli::check_tool_runtime_snapshot()?;
-        repair_saved_photos_identifiers(marker, &[])?;
+        runtime_cli::check_tool_runtime_snapshot().context(PhotosRepairFailure::Reconciliation)?;
+        repair_saved_photos_identifiers(marker, &[])
+            .map_err(|error| PhotosRepairFailure::Reconciliation.annotate(error))?;
     }
     let mut reviewed = pending;
     loop {
@@ -15855,7 +15858,7 @@ fn fast_img_review_saved_photos(marker: &mut WorkingCopyMarker) -> anyhow::Resul
         if missing.is_empty() {
             break;
         }
-        runtime_cli::check_tool_runtime_snapshot()?;
+        runtime_cli::check_tool_runtime_snapshot().context(PhotosRepairFailure::Preparation)?;
         let result = repair_saved_photos_identifiers(marker, &missing);
         if result
             .as_ref()
@@ -15867,7 +15870,7 @@ fn fast_img_review_saved_photos(marker: &mut WorkingCopyMarker) -> anyhow::Resul
             );
             continue;
         }
-        result.context("repair missing Photos originals in the bound destination")?;
+        result.map_err(|error| PhotosRepairFailure::Preparation.annotate(error))?;
         break;
     }
     if reviewed {

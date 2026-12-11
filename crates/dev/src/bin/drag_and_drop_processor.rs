@@ -7907,6 +7907,52 @@ mod tests {
     }
 
     #[test]
+    fn photos_repair_blocker_requires_consistent_delivery_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let session = AppSession::start_in(temp.path())
+            .unwrap()
+            .for_run()
+            .unwrap();
+        let stats = ProcessorStats {
+            succeeded: 3,
+            failed: 1,
+            exit_code: 2,
+            unprocessed: Some(0),
+            reported: [true; 4],
+            ..ProcessorStats::default()
+        };
+        let mut payload = serde_json::json!({
+            "schema_version": 1, "succeeded": 3, "failed": 1, "skipped": 0, "ignored": 0,
+            "unprocessed": 0, "encoded": 3, "photos_verified": 3, "primary_verification_complete": true,
+            "primary_cleanup_complete": false, "photos_repair_failure": "receipt_commit",
+            "finalization_error": "synthetic persistence error"
+        });
+        let record = |report: &serde_json::Value| {
+            session.record_fast_img_result(&format!("MFB_FAST_IMG_RESULT={report}"), &stats)
+        };
+        assert!(record(&payload).unwrap().is_some());
+        for (field, value) in [
+            ("primary_cleanup_complete", true.into()),
+            ("photos_delivery_deferred", true.into()),
+            ("photos_repair_failure", "unrecognized".into()),
+            ("photos_verified", 0.into()),
+        ] {
+            let mut conflict = payload.clone();
+            conflict[field] = value;
+            assert!(record(&conflict).is_err(), "{field}");
+        }
+        payload
+            .as_object_mut()
+            .unwrap()
+            .remove("photos_repair_failure");
+        payload["final_photos_quarantine_observation"] =
+            serde_json::json!({"affected": 2, "working_copies": 1, "photos_originals": 2});
+        assert!(record(&payload).unwrap().is_some());
+        payload["final_photos_quarantine_observation"]["affected"] = 4.into();
+        assert!(record(&payload).is_err());
+    }
+
+    #[test]
     fn photos_identifier_blocker_requires_validated_counts_and_preserves_archive_retention() {
         let temp = tempfile::tempdir().unwrap();
         let session = AppSession::start_in(temp.path())

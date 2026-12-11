@@ -14,7 +14,7 @@ use foundation::pipeline::verification::{
     FastImgStageName, GateResult, WorkingCopyMarker, gate1_complete_or_later,
     gate3_complete_or_later, retained_source_blake3, write_marker_atomic,
 };
-use foundation::unified_error::PhotosDeliveryDeferred;
+use foundation::unified_error::{PhotosDeliveryDeferred, PhotosRepairFailure};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Current scan evidence only; never an import, cleanup, or retry admission.
@@ -182,6 +182,8 @@ struct Report {
     photos_delivery_deferred: bool,
     photos_quarantine_blocked: Option<usize>,
     photos_quarantine_locations: Option<PhotosQuarantineLocations>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    final_photos_quarantine_observation: Option<PhotosQuarantineLocations>,
     primary_verification_complete: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     photos_import_activity: Option<foundation::image::PhotosImportActivity>,
@@ -215,6 +217,8 @@ struct Report {
     final_photos_identifiers_missing: Option<MissingPhotosIdentifiersReport>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     photos_repair_declined: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    photos_repair_failure: Option<PhotosRepairFailure>,
     #[serde(skip)]
     settled_original_failures: Option<usize>,
 }
@@ -565,6 +569,7 @@ impl Report {
             photos_delivery_deferred: false,
             photos_quarantine_blocked: None,
             photos_quarantine_locations: None,
+            final_photos_quarantine_observation: None,
             primary_readiness_complete: gate1_complete_or_later(&marker.stage),
             primary_verification_complete: !marker.blake3_log.is_empty()
                 && gate1_complete_or_later(&marker.stage)
@@ -600,6 +605,7 @@ impl Report {
             finalization_error: None,
             final_photos_identifiers_missing: None,
             photos_repair_declined: false,
+            photos_repair_failure: None,
             settled_original_failures: (marker.is_delivery_complete()
                 && anonymous_original_failures == 0)
                 .then_some(marker.tier2_failed_sources.len()),
@@ -626,7 +632,7 @@ impl Report {
                     .chain()
                     .any(<dyn std::error::Error>::is::<PhotosDeliveryDeferred>)
             });
-        self.photos_quarantine_locations = execution
+        let observed_quarantine = execution
             .as_ref()
             .err()
             .filter(|error| error.chain().count() == 1)
@@ -634,21 +640,29 @@ impl Report {
             .map(|error| error.locations)
             .filter(|locations| {
                 photos
-                    && self.succeeded == 0
-                    && self.failed == 0
-                    && locations.affected > 0
-                    && locations.affected <= self.unprocessed
-                    && self.encoded == self.unprocessed
-                    && self.photos_verified == self.unprocessed
                     && !self.primary_cleanup_complete
-                    && self.source_retained.is_some()
-                    && self.skipped.checked_add(self.unprocessed) == self.source_retained
+                    && locations.affected > 0
+                    && locations.agrees_with(locations.affected)
+                    && locations.affected <= self.encoded.min(self.photos_verified)
             });
+        self.photos_quarantine_locations = observed_quarantine.filter(|locations| {
+            self.succeeded == 0
+                && self.failed == 0
+                && locations.affected > 0
+                && locations.affected <= self.unprocessed
+                && self.encoded == self.unprocessed
+                && self.photos_verified == self.unprocessed
+                && !self.primary_cleanup_complete
+                && self.source_retained.is_some()
+                && self.skipped.checked_add(self.unprocessed) == self.source_retained
+        });
+        self.final_photos_quarantine_observation =
+            observed_quarantine.filter(|_| self.photos_quarantine_locations.is_none());
         self.photos_quarantine_blocked = self
             .photos_quarantine_locations
             .map(|locations| locations.affected);
         // A typed final Gate 2 result includes a fresh local recheck even after the checkpoint rolls back.
-        self.primary_verification_complete |= self.photos_quarantine_blocked.is_some();
+        self.primary_verification_complete |= observed_quarantine.is_some();
         self.final_photos_identifiers_missing = execution.as_ref().err().and_then(|error| {
             error
                 .chain()
@@ -669,6 +683,19 @@ impl Report {
             && execution
                 .as_ref()
                 .is_err_and(anyhow::Error::is::<PhotosRepairDeclined>);
+        self.photos_repair_failure = execution
+            .as_ref()
+            .err()
+            .filter(|_| {
+                photos
+                    && self.photos_verified > 0
+                    && !self.primary_cleanup_complete
+                    && self.final_photos_identifiers_missing.is_none()
+                    && !self.photos_delivery_deferred
+                    && !self.verification_deferred
+                    && !self.original_verification_deferred
+            })
+            .and_then(PhotosRepairFailure::from_error);
         self.finalization_error = execution.as_ref().err().and_then(|error| {
             let isolated_file_failures =
                 error
@@ -775,7 +802,20 @@ pub(super) fn finish(
         report.ignored,
         report.unprocessed,
     );
-    if let Some(missing) = &report.final_photos_identifiers_missing {
+    if let Some(phase) = report.photos_repair_failure {
+        println!(
+            "[RESULT  ] Photos repair incomplete: could not {phase}; resume this task to reconcile prior submissions before importing again"
+        );
+        println!(
+            "[RESULT  ] encoded={} saved-photos-receipts={} final-photos-verification=incomplete unprocessed={}",
+            report.encoded, report.photos_verified, report.unprocessed
+        );
+    } else if let Some(locations) = report.final_photos_quarantine_observation {
+        println!(
+            "[RESULT  ] final Photos verification blocked: quarantine observed on {} item(s), working copies={}, Photos originals={}; file failures={}, cleanup incomplete",
+            locations.affected, locations.working_copies, locations.photos_originals, report.failed
+        );
+    } else if let Some(missing) = &report.final_photos_identifiers_missing {
         let next = if report.photos_repair_declined {
             "repair deferred by user; resume the saved task to choose again"
         } else {
@@ -800,6 +840,7 @@ pub(super) fn finish(
     }
     if let Some(original) = &report.original_delivery
         && report.final_photos_identifiers_missing.is_none()
+        && report.photos_repair_failure.is_none()
     {
         println!(
             "[RESULT  ] Original-format Photos verified={} source-cleanup-confirmed={} source-cleanup-unconfirmed={}",
@@ -1325,6 +1366,41 @@ mod tests {
     }
 
     #[test]
+    fn photos_repair_failure_report_distinguishes_stage_from_saved_receipts() -> anyhow::Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let mut marker = partial_marker(root.path(), 3);
+        for index in 0..3 {
+            marker.photos_imported_assets.push(
+                foundation::pipeline::verification::LibraryAssetRecord {
+                    rel_path: format!("{index}.jxl"),
+                    blake3: format!("output-{index}"),
+                    photos_uuid: Some(format!("saved-{index}")),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut report = Report::from_marker(&marker, true, &[], 0, None)?;
+        let receipt_error = anyhow::anyhow!("synthetic output digest differs")
+            .context(PhotosRepairFailure::ReceiptCommit);
+        let wrapped = anyhow::Error::new(foundation::unified_error::UnifiedError::Other(
+            receipt_error,
+        ))
+        .context("PhotoKit repair");
+        let execution = Err(PhotosRepairFailure::Reconciliation.annotate(wrapped));
+        report.record_execution(&execution, true);
+        let json = serde_json::to_value(&report)?;
+        assert_eq!(json["photos_repair_failure"], "receipt_commit");
+        assert_eq!(json["photos_verified"], 3);
+        assert!(json["final_photos_identifiers_missing"].is_null());
+        report.record_execution(&Err(anyhow::anyhow!("unrelated failure")), true);
+        assert!(report.photos_repair_failure.is_none());
+        report.record_execution(&execution, false);
+        assert!(report.photos_repair_failure.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn final_quarantine_receipt_never_reports_delivery_or_cleanup() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let mut marker = partial_marker(root.path(), 0);
@@ -1360,6 +1436,15 @@ mod tests {
         );
         assert_eq!(report.photos_quarantine_blocked, None);
         assert_eq!(report.photos_quarantine_locations, None);
+        assert!(report.final_photos_quarantine_observation.is_none());
+        report.failed = 1;
+        report.succeeded = 4;
+        report.unprocessed = 0;
+        report.record_execution(&Err(blocked().into()), true);
+        assert!(report.photos_quarantine_blocked.is_none());
+        assert_eq!(report.final_photos_quarantine_observation, Some(locations));
+        assert_eq!(report.failed, 1);
+        assert!(!report.primary_cleanup_complete);
         Ok(())
     }
 

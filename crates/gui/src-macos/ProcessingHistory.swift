@@ -636,6 +636,7 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
     let primaryCleanupComplete: Bool
     let retainedDeliveryComplete: Bool?
     let finalizationError: String?
+    let photosRepairFailure: String?
     struct MissingPhotosIdentifiers: Codable, Equatable {
         let requested: Int
         let missing: Int
@@ -652,6 +653,7 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
     let retainedOnlyComplete: Bool?
     let photosQuarantineBlocked: Int?
     private let photosQuarantineLocations: QuarantineLocations?
+    private let finalPhotosQuarantineObservation: QuarantineLocations?
     let sourceDirectory: String?
     let outputDirectory: String?
 
@@ -684,12 +686,56 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
             && (original.sourceCleanupConfirmed == succeeded || retainedDeliveryComplete == true)
             && photosVerified == succeeded
     }
+    var repairFailurePhase: String? {
+        if let photosRepairFailure { return photosRepairFailure }
+        let legacy = "Gate 2 saved Photos identifier review; sources retained: repair missing Photos originals in the bound destination: Analysis error: PhotoKit repair: Analysis error: repair receipt commit failed: Replacement Photos receipt does not match the approved output; sources and journals retained"
+        guard finalizationError == legacy, photosVerified > 0 else { return nil }
+        return "receipt_commit"
+    }
+    var repairFailureDetails: String {
+        let activityText = photosImportActivity?.summary(verified: 0) ?? localized("result.photos_repair_failure.activity_unknown")
+        return localized("result.photos_repair_failure." + (repairFailurePhase ?? "reconciliation")) + "\n"
+            + localized("result.photos_repair_failure.facts", String(photosVerified), String(failed), sourceRetained.map(String.init) ?? localized("result.unknown")) + "\n"
+            + activityText + "\n"
+            + localized((photosImportActivity?.acknowledged ?? 0) > 0 ? "result.photos_repair_failure.resume_ack" : "result.photos_repair_failure.resume")
+    }
+    var genericPhotosFinalizationFailure: Bool {
+        photosImportActivity != nil && photosVerified > 0 && repairFailurePhase == nil
+            && finalPhotosQuarantineObservation == nil && finalizationError?.isEmpty == false
+            && !primaryCleanupComplete && !isDeferred && !isRetainedOnly
+            && verificationDeferred != true && originalVerificationDeferred != true
+            && photosRepairDeclined != true && finalPhotosIdentifiersMissing == nil
+            && finalPhotosQuarantineCount == nil
+    }
+    private var finalizationDetails: String {
+        localized("result.photos_finalization.detail") + "\n"
+            + localized("result.photos_repair_failure.facts", String(photosVerified), String(failed),
+                        sourceRetained.map(String.init) ?? localized("result.unknown")) + "\n"
+            + (photosImportActivity?.summary(verified: 0) ?? localized("result.photos_repair_failure.activity_unknown")) + "\n"
+            + localized("result.photos_finalization.action")
+    }
+    var hasIncompletePhotosReport: Bool {
+        repairFailurePhase != nil || finalPhotosQuarantineObservation != nil || genericPhotosFinalizationFailure
+    }
+    var incompletePhotosTitleKey: String {
+        finalPhotosQuarantineObservation != nil ? "result.final_photos_quarantine_title"
+            : (repairFailurePhase != nil ? "result.photos_repair_failure.title" : "result.photos_finalization.title")
+    }
+    var incompletePhotosDetails: String {
+        mixedQuarantineDetails ?? (repairFailurePhase != nil ? repairFailureDetails : finalizationDetails)
+    }
     var isValid: Bool {
         guard schemaVersion == 1,
               photosImportActivity?.valid != false,
               let total = processingCountTotal(counts + [unprocessed]),
               let capacity = processingCountTotal([succeeded, unprocessed]),
               encoded >= 0, encoded <= capacity, photosVerified >= 0, photosVerified <= capacity else { return false }
+        if let phase = photosRepairFailure {
+            guard ["preparation", "reconciliation", "receipt_commit"].contains(phase),
+                  photosVerified > 0, !primaryCleanupComplete, finalizationError?.isEmpty == false,
+                  !isDeferred, !isRetainedOnly, verificationDeferred != true, originalVerificationDeferred != true,
+                  photosQuarantineBlocked == nil, photosRepairDeclined != true, finalPhotosIdentifiersMissing == nil else { return false }
+        }
         if photosRepairDeclined == true && finalPhotosIdentifiersMissing == nil { return false }
         if let identifiers = finalPhotosIdentifiersMissing {
             guard identifiers.requested <= photosVerified,
@@ -787,7 +833,25 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
                   (0...locations.affected).contains(locations.photosOriginals),
                   locations.photosOriginals >= locations.affected - locations.workingCopies else { return false }
         }
+        if let locations = finalPhotosQuarantineObservation {
+            guard locations.affected > 0, locations.affected <= encoded, locations.affected <= photosVerified,
+                  (0...locations.affected).contains(locations.workingCopies),
+                  (0...locations.affected).contains(locations.photosOriginals),
+                  locations.photosOriginals >= locations.affected - locations.workingCopies,
+                  photosQuarantineBlocked == nil, photosRepairFailure == nil, finalPhotosIdentifiersMissing == nil,
+                  !isDeferred, !isRetainedOnly, verificationDeferred != true, originalVerificationDeferred != true,
+                  primaryVerificationComplete == true, !primaryCleanupComplete, finalizationError?.isEmpty == false else { return false }
+        }
         return true
+    }
+    var mixedQuarantineDetails: String? {
+        guard let locations = finalPhotosQuarantineObservation else { return nil }
+        return localized("result.final_photos_quarantine_locations", String(locations.affected),
+                         String(locations.workingCopies), String(locations.photosOriginals)) + "\n"
+            + localized("result.photos_repair_failure.facts", String(photosVerified), String(failed),
+                        sourceRetained.map(String.init) ?? localized("result.unknown")) + "\n"
+            + (photosImportActivity?.summary(verified: 0) ?? localized("result.photos_repair_failure.activity_unknown")) + "\n"
+            + localized("result.final_photos_quarantine_resume")
     }
     // Presentation evidence only; this does not authorize cleanup or retry.
     var hasMixedDeliveryFacts: Bool {
@@ -2104,6 +2168,24 @@ private struct HistoryEntry {
         return true
     }
 
+    var confirmedPhotosRepairFailure: FastImgDeliveryReceipt? {
+        guard !legacy, issues.isEmpty, contradictoryFields.isEmpty, !fastDeliveryInvalid, !outputCleanupInvalid,
+              !hasVerificationFailure, !workerExecutionEvidenceInvalid, !invocationEvidenceInvalid,
+              let context, context.checkpointedMedia, context.shortest_path, !context.dry_run,
+              context.inputs.count == 1, finished?.outcome == "failed",
+              let summary, summary.valid, let media = singleFastMedia, media.complete, media.exit_code == 2,
+              fastDeliveries.count == 1, let receipt = fastDeliveries.first,
+              receipt.hasIncompletePhotosReport, !receipt.primaryCleanupComplete,
+              receipt.finalizationError?.isEmpty == false, receipt.finalPhotosIdentifiersMissing == nil,
+              !receipt.isDeferred, !receipt.isRetainedOnly,
+              FastImgDeliveryReceipt.samePath(receipt.sourceDirectory, context.inputs.first),
+              [media.succeeded, media.skipped, media.failed, media.ignored] == receipt.counts,
+              media.unprocessed == receipt.unprocessed,
+              workerExecutions.values.allSatisfy({ $0.last?.state == "exited" && $0.last?.signal == nil && $0.last?.exit_code == 2 })
+        else { return nil }
+        return receipt
+    }
+
     var finalPhotosCustodyFailed: Bool {
         guard !legacy, !fastDeliveryInvalid, !outputCleanupInvalid, !hasVerificationFailure, contradictoryFields.isEmpty,
               let context, context.checkpointedMedia, context.shortest_path,
@@ -2306,6 +2388,9 @@ private struct HistoryEntry {
         if cleanupRecovery != nil || cleanupRecoveryInvalid {
             return finished?.outcome == "cancelled" ? "cleanup.recovery.stopped" : "cleanup.recovery.unconfirmed"
         }
+        if let receipt = confirmedPhotosRepairFailure {
+            return receipt.incompletePhotosTitleKey
+        }
         if finalPhotosCustodyFailed, let receipt = fastDeliveries.first { return receipt.missingPhotosStatusKey }
         if hasVerificationFailure { return "result.unconfirmed" }
         if context?.advanced_photos == true, finished?.outcome == "completed",
@@ -2389,6 +2474,7 @@ private struct HistoryEntry {
             return ["removed", "already_absent"].contains(receipt.outcome) ? .labelColor : .systemOrange
         }
         if cleanupRecovery != nil || cleanupRecoveryInvalid { return .systemOrange }
+        if confirmedPhotosRepairFailure != nil { return .systemOrange }
         if hasVerificationFailure { return .systemRed }
         if finished?.outcome == "completed", context?.checkpointedMedia == true,
            fastDeliveries.contains(where: { !$0.hasEmptyDiscovery && !$0.isRetainedOnly && !$0.confirmedPureOriginalDelivery && $0.primaryVerificationComplete != true }) { return .systemOrange }
@@ -5359,9 +5445,10 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
             } else { lines.append(localized("history.config.invalid")) }
         }
         if let reason = entry.independentVerificationUnavailable { lines += ["", reason.label] }
-        if let error = entry.finished?.error { lines += ["", row("error", error)] }
+        if let error = entry.finished?.error, entry.confirmedPhotosRepairFailure == nil { lines += ["", row("error", error)] }
         lines += entry.issues
         if let summary = entry.summary, !summary.failed_files.isEmpty { lines += ["", localized("history.failed_files")] + summary.failed_files }
+        if let repair = entry.confirmedPhotosRepairFailure { lines += ["", repair.incompletePhotosDetails] }
         lines += storageFailureDetails(entry, privacy: true)
         if entry.hasMixedDeliveryFacts, let text = entry.fastDeliveries.first?.workingCopyRetentionText { lines += ["", text] }
         for receipt in entry.outputCleanups where receipt.needsAttention { lines += ["", receipt.detailText(privacy: true)] }
@@ -5374,7 +5461,7 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
                     lines += ["", localized(receipt.photosRepairDeclined == true ? "result.photos_repair_declined" : "result.final_photos_custody_failed_detail",
                                            String(identifiers.missing), String(identifiers.requested))]
                 }
-                if let activity = receipt.photosImportActivity {
+                if !receipt.hasIncompletePhotosReport, let activity = receipt.photosImportActivity {
                     lines.append(activity.summary(verified: receipt.finalPhotosIdentifiersMissing == nil ? receipt.photosVerified : 0))
                 }
             }
@@ -5527,9 +5614,10 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
         }
         if let receipt = entry.advancedPhotosReceipt, !entry.advancedPhotosInvalid { lines += ["", receipt.summary] }
         if entry.context?.checkpointedMedia == true {
+            if let repair = entry.confirmedPhotosRepairFailure { lines += ["", repair.incompletePhotosDetails] }
             lines += storageFailureDetails(entry, privacy: false)
             if !entry.fastDeliveryInvalid { lines += entry.fastDeliveries.compactMap { receipt in
-                receipt.photosImportActivity?.summary(verified: receipt.finalPhotosIdentifiersMissing == nil ? receipt.photosVerified : 0)
+                !receipt.hasIncompletePhotosReport ? receipt.photosImportActivity?.summary(verified: receipt.finalPhotosIdentifiersMissing == nil ? receipt.photosVerified : 0) : nil
             } }
             if entry.fastDeliveryInvalid { lines += ["", localized("result.delivery_invalid")] }
             for receipt in entry.fastDeliveries where receipt.isDeferred {
@@ -8441,12 +8529,65 @@ func runProcessingHistorySelfTests() throws {
         "failed_source_verification_error": NSNull(), "retention_unknown_reason": NSNull(),
         "primary_cleanup_complete": false, "primary_verification_complete": true, "photos_delivery_deferred": true,
         "finalization_error": "synthetic Photos target unavailable"]
+    var repairReceipt = deferredReceipt.merging([
+        "succeeded": 3209, "skipped": 1, "ignored": 15094, "failed": 210, "unprocessed": 0,
+        "encoded": 3209, "photos_verified": 3209, "source_retained": 3413,
+        "failed_sources_retained": 210, "failed_sources_verified": 210, "failures_outside_retry_inventory": 7,
+        "photos_delivery_deferred": false, "photos_import_activity": ["submitted": 1, "acknowledged": 1],
+        "photos_repair_failure": "receipt_commit", "finalization_error": "synthetic failure"
+    ] as [String: Any]) { _, new in new }
+    func decodeRepair(_ fields: [String: Any]) throws -> FastImgDeliveryReceipt? {
+        let data = try JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys])
+        return try FastImgDeliveryReceipt.decode(FastImgDeliveryReceipt.prefix + String(decoding: data, as: UTF8.self))
+    }
+    let structuredRepairReceipt = repairReceipt
+    let repair = try decodeRepair(repairReceipt)
+    try require(repair?.repairFailurePhase == "receipt_commit" && repair?.repairFailureDetails.contains("3209") == true
+                && repair?.repairFailureDetails.contains("210") == true && repair?.repairFailureDetails.contains("3413") == true,
+                "Mixed Photos repair facts were lost")
+    repairReceipt["photos_repair_failure"] = "unknown-phase"
+    try require((try? decodeRepair(repairReceipt)) == nil, "Unknown repair phase was accepted")
+    repairReceipt["photos_repair_failure"] = "receipt_commit"
+    repairReceipt["primary_cleanup_complete"] = true
+    try require((try? decodeRepair(repairReceipt)) == nil, "Contradictory repair cleanup was accepted")
+    repairReceipt.removeValue(forKey: "photos_repair_failure")
+    repairReceipt["primary_cleanup_complete"] = false
+    repairReceipt["finalization_error"] = "Gate 2 saved Photos identifier review; sources retained: repair missing Photos originals in the bound destination: Analysis error: PhotoKit repair: Analysis error: repair receipt commit failed: Replacement Photos receipt does not match the approved output; sources and journals retained"
+    let historicalRepairReceipt = repairReceipt
+    let oldRepair = try decodeRepair(repairReceipt)
+    try require(oldRepair?.repairFailurePhase == "receipt_commit" && oldRepair?.repairFailureDetails.contains("Replacement Photos receipt") == false,
+                "Historical repair error was not classified privately")
+    repairReceipt["finalization_error"] = "repair receipt commit failed: synthetic private detail"
+    try require(try decodeRepair(repairReceipt)?.repairFailurePhase == nil, "Unrelated stale error was classified as a repair")
+    repairReceipt["final_photos_quarantine_observation"] = ["working_copies": 2, "photos_originals": 1, "affected": 2]
+    try require(try decodeRepair(repairReceipt)?.mixedQuarantineDetails != nil, "Mixed quarantine observation was lost")
+    repairReceipt["final_photos_quarantine_observation"] = ["working_copies": 0, "photos_originals": 0, "affected": 2]
+    try require((try? decodeRepair(repairReceipt)) == nil, "Inconsistent quarantine locations were accepted")
     var deferredSummary = summaryValue
     deferredSummary["run_id"] = deferredRun
     deferredSummary["img"] = ["active": true, "succeeded": 0, "skipped": 0, "ignored": 0,
         "failed": 1, "unprocessed": 3, "exit_code": 2]
     let deferredFinal = try payload("MFB_HISTORY_FINISHED", ["schema_version": 1, "run_id": deferredRun,
         "outcome": "failed", "error": "fast-img exited with code 2"])
+    let repairCounts: [String: Any] = ["active": true, "succeeded": 3209, "skipped": 1, "failed": 210,
+                                      "ignored": 15094, "unprocessed": 0, "exit_code": 2]
+    let repairSummary = try payload("MFB_HISTORY_SUMMARY", deferredSummary.merging(["img": repairCounts]) { _, new in new })
+    let repairCleanup = try payload("MFB_HISTORY_OUTPUT_CLEANUP", ["schema_version": 1, "run_id": deferredRun,
+        "output_path": "/synthetic/output", "outcome": "verification_blocked", "error": NSNull()])
+    for sample in [structuredRepairReceipt, historicalRepairReceipt] {
+        let report = try payload("MFB_HISTORY_FAST_IMG_RESULT", sample)
+        let entry = try parsed([deferredContext, report, repairCleanup, repairSummary, deferredFinal]).entries[0]
+        try require(entry.statusKey == "result.photos_repair_failure.title", "Saved Photos repair stage lost in history")
+        for privacy in [false, true] {
+            let shown = ProcessingHistoryPanel.render(entry, privacy: privacy)
+            try require(shown.contains(localized("result.photos_repair_failure.receipt_commit"))
+                && shown.contains(localized("result.photos_import_activity", "1", "1"))
+                && shown.contains(localized("result.photos_repair_failure.facts", "3209", "210", "3413")),
+                "Saved, submitted and retained counts were conflated in Photos history")
+        }
+        let conflict = try parsed([deferredContext, report, payload("MFB_HISTORY_SUMMARY", deferredSummary), deferredFinal]).entries[0]
+        try require(conflict.confirmedPhotosRepairFailure == nil, "Conflicting totals accepted as a confirmed repair report")
+    }
     let missingIdentifiersReceipt = deferredReceipt.merging([
         "photos_delivery_deferred": false, "photos_verified": 3, "finalization_error": "synthetic missing identifiers",
         "final_photos_identifiers_missing": ["requested": 3, "missing": 2]

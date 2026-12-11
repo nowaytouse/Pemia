@@ -21,7 +21,10 @@ All benchmark media is generated; no private originals belong in this repository
   targets the recorded library and album identifier and checks the working copy against
   its saved digest before submission. On interruption, the same task reconciles its
   saved repair journal before sending more media. Strict final verification still
-  covers the entire delivery before cleanup.
+  covers the entire delivery before cleanup. Repair reconciles the returned asset
+  in the bound library using the same managed-original provenance rules as final
+  verification. Reports distinguish saved receipts, submissions in the current run,
+  and the final verification outcome.
 - An unfinished legacy Photos task can record a newly confirmed source-cleanup
   choice on explicit resume. The confirmation applies prospectively. Each
   deletion still requires current custody evidence. Completed tasks and

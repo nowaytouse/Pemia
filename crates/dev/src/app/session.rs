@@ -313,6 +313,53 @@ impl AppSession {
             "unsupported fast-img result schema"
         );
         let missing_identifiers = report.get("final_photos_identifiers_missing");
+        if report.get("final_photos_quarantine_observation").is_some()
+            || report.get("photos_repair_failure").is_some()
+        {
+            anyhow::ensure!(
+                stats.exit_code == 2
+                    && missing_identifiers.is_none()
+                    && report["photos_quarantine_blocked"].is_null()
+                    && report["photos_quarantine_locations"].is_null()
+                    && report["primary_cleanup_complete"] == false
+                    && [
+                        "verification_deferred",
+                        "original_verification_deferred",
+                        "photos_delivery_deferred",
+                        "retained_only_complete"
+                    ]
+                    .iter()
+                    .all(|field| report[field].as_bool() != Some(true))
+                    && report["finalization_error"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty()),
+                "reported Photos blocker conflicts with final delivery state"
+            );
+        }
+        if let Some(observation) = report.get("final_photos_quarantine_observation") {
+            let locations: foundation::fast_img::PhotosQuarantineLocations =
+                serde_json::from_value(observation.clone())
+                    .context("invalid final Photos quarantine observation")?;
+            let count = u64::try_from(locations.affected)?;
+            anyhow::ensure!(
+                count > 0
+                    && locations.agrees_with(locations.affected)
+                    && ["encoded", "photos_verified"]
+                        .iter()
+                        .all(|key| report[key].as_u64().is_some_and(|n| count <= n))
+                    && report["photos_repair_failure"].is_null()
+                    && report["primary_verification_complete"] == true,
+                "final Photos quarantine observation conflicts with delivery evidence"
+            );
+        }
+        if let Some(stage) = report.get("photos_repair_failure") {
+            serde_json::from_value::<foundation::unified_error::PhotosRepairFailure>(stage.clone())
+                .context("invalid Photos repair failure stage")?;
+            anyhow::ensure!(
+                report["photos_verified"].as_u64().is_some_and(|n| n > 0),
+                "Photos repair blocker requires saved receipts"
+            );
+        }
         if let Some(declined) = report.get("photos_repair_declined") {
             anyhow::ensure!(
                 declined.as_bool() == Some(true) && missing_identifiers.is_some(),

@@ -1086,15 +1086,23 @@ pub(crate) fn repair_commit_verified(
             "Photos repair library or album identity changed"
         );
         ensure!(
-            replacement.rel_path == old_receipt.rel_path
-                && replacement.blake3 == old_receipt.blake3
-                && replacement
-                    .photos_uuid
-                    .as_ref()
-                    .is_some_and(|id| !id.is_empty())
-                && replacement.photos_uuid != old_receipt.photos_uuid
-                && !replacement.quarantined,
-            "Replacement Photos receipt does not match the approved output"
+            replacement.rel_path == old_receipt.rel_path,
+            "Replacement Photos receipt output path changed"
+        );
+        ensure!(
+            replacement.blake3 == old_receipt.blake3,
+            "Replacement Photos receipt output digest changed"
+        );
+        ensure!(
+            replacement
+                .photos_uuid
+                .as_ref()
+                .is_some_and(|id| !id.is_empty()),
+            "Replacement Photos receipt has no identifier"
+        );
+        ensure!(
+            replacement.photos_uuid != old_receipt.photos_uuid,
+            "Replacement Photos receipt identifier did not change"
         );
         let current = next
             .photos_imported_assets

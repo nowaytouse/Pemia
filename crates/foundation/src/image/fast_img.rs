@@ -7211,7 +7211,7 @@ fn library_records_from_pending_import<'a, Q, P>(
     report_pairs: &[(String, String)],
     query_assets: &mut Q,
     is_quarantined: &mut P,
-    direct_library: impl FnMut(&str) -> Option<&'a Path>,
+    mut direct_library: impl FnMut(&str) -> Option<&'a Path>,
 ) -> Result<Vec<LibraryAssetRecord>>
 where
     Q: FnMut(&[String]) -> Result<Vec<FastImgLibraryAssetProbe>>,
@@ -7222,7 +7222,7 @@ where
         report_pairs,
         query_assets,
         is_quarantined,
-        direct_library,
+        |rel| direct_library(rel).map(|path| (path, ManagedOriginalKind::Tier2Original)),
     )?;
     match error {
         Some(error) => Err(error),
@@ -7235,7 +7235,7 @@ fn library_records_from_pending_import_partial<'a, Q, P>(
     report_pairs: &[(String, String)],
     query_assets: &mut Q,
     is_quarantined: &mut P,
-    mut direct_library: impl FnMut(&str) -> Option<&'a Path>,
+    mut direct_library: impl FnMut(&str) -> Option<(&'a Path, ManagedOriginalKind)>,
 ) -> Result<(Vec<LibraryAssetRecord>, Option<ImgQualityError>)>
 where
     Q: FnMut(&[String]) -> Result<Vec<FastImgLibraryAssetProbe>>,
@@ -7284,7 +7284,7 @@ where
                 &entry.path,
                 "Import aborted before checkpoint because Photos library bytes do not match the working copy.",
             )?;
-            let quarantine = tier2_import_quarantine(
+            let quarantine = import_quarantine_with_kind(
                 &entry.path,
                 &verified_probe.probe.path,
                 &entry.blake3_entry.out,
@@ -10331,10 +10331,26 @@ fn tier2_import_quarantine(
     direct_library: Option<&Path>,
     is_quarantined: &mut impl FnMut(&Path) -> Result<bool>,
 ) -> Result<OriginalImportQuarantine> {
+    import_quarantine_with_kind(
+        submitted,
+        original,
+        submitted_hash,
+        direct_library.map(|library| (library, ManagedOriginalKind::Tier2Original)),
+        is_quarantined,
+    )
+}
+
+fn import_quarantine_with_kind(
+    submitted: &Path,
+    original: &Path,
+    submitted_hash: &str,
+    direct_library: Option<(&Path, ManagedOriginalKind)>,
+    is_quarantined: &mut impl FnMut(&Path) -> Result<bool>,
+) -> Result<OriginalImportQuarantine> {
     let submitted_marked = is_quarantined(submitted)?;
     #[cfg(target_os = "macos")]
     if submitted_marked
-        && let Some(library) = direct_library
+        && let Some((library, ManagedOriginalKind::Tier2Original)) = direct_library
         && let Some((source_digest, photos_digest)) =
             verified_marked_gif_delivery(submitted, original, library, submitted_hash)?
     {
@@ -10345,12 +10361,9 @@ fn tier2_import_quarantine(
         });
     }
     let original_marked = match direct_library.filter(|_| !submitted_marked) {
-        Some(library) => managed_photos_quarantine(
-            original,
-            library,
-            ManagedOriginalKind::Tier2Original,
-            submitted_hash,
-        )?,
+        Some((library, kind)) => {
+            managed_photos_quarantine(original, library, kind, submitted_hash)?
+        }
         None => is_quarantined(original)?,
     };
     let blocked = submitted_marked || original_marked;
