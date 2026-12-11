@@ -13406,6 +13406,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                 batchOverviewDelivery.stringValue = localized("result.delivery_invalid")
             }
             if let repairFailure {
+                if let totals = repairFailure.finalMetadataTaskTotals { batchOverviewCounts.stringValue = totals }
                 batchOverviewDelivery.stringValue = repairFailure.incompletePhotosDetails
                 batchOverviewDelivery.isHidden = false
             }
@@ -14237,6 +14238,8 @@ private final class AppController: NSObject, NSWindowDelegate {
             appendLog(#"MFB_BATCH_RESULT={"schema_version":1,"media":"img","succeeded":0,"skipped":0,"failed":1,"ignored":2,"unprocessed":3,"exit_code":2}"#)
             refreshBatchOverview(processExit: 1, exitedNormally: true)
             guard batchOverviewTitle.stringValue == localized("result.final_metadata.title"),
+                  batchOverviewCounts.stringValue == localized("result.final_metadata.task_totals", "0", "3", "1", "0", "2"),
+                  batchOverviewDelivery.stringValue.contains(localized("result.final_metadata.saved", "3")),
                   batchOverviewDelivery.stringValue.contains(localized("result.final_metadata.counts", "3", "2", "1")),
                   batchOverviewDelivery.stringValue.contains(localized("result.photos_import_activity", "3", "3")),
                   !batchOverviewDelivery.stringValue.contains("synthetic-private-tag") else {

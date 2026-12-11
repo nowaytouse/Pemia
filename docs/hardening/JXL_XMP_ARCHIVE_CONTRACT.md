@@ -44,9 +44,17 @@ An appended sidecar does not replace reconstruction-owned XMP: the primary nativ
 packet must match, every exposed packet must belong to the paired source or
 sidecar, the final overlay must retain the complete current sidecar, and a fresh
 byte-exact JPEG reconstruction proves custody of secondary original packets.
+The same packet checks run when ExifTool warns about an XMP namespace or
+truncates a long ancestor list. A saved Photos receipt still requires fresh
+comparison against the source, the final sidecar box and each original carrier.
 Only pre-existing unrecognized-MakerNotes or invalid-UserComment-encoding warnings
 may use identical complete EXIF payload evidence; retain the warning in logs.
 Unknown diagnostics, errors, missing payloads and changed duplicate counts fail.
+
+For EXIF `OtherImageStart`, compare the target relative to its TIFF block.
+A null reference may omit its length or specify zero. A declared image must fit
+in the block. A rewritten block also needs matching target bytes and exact JPEG
+reconstruction. An out-of-bounds reference leaves cleanup pending.
 
 At source cleanup, IMG binds each source to its specific output and to the XMP
 selected on both sides. Local delivery and Photos delivery re-read the files

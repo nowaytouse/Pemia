@@ -10,6 +10,8 @@
   "result.source_cleanup_stopped.xmp": "Cleanup could not establish whether the XMP belonged to this source alone. The source and sidecar were kept. Resume the same task to recheck them. Shared sidecars are kept.",
   "result.source_cleanup_stopped.action": "See Source cleanup in Processing history. Resume this task after addressing the reported problem.",
   "result.photos_repair_failure.title": "Photos reimport incomplete",
+  "result.final_metadata.task_totals": "Task totals · Delivery complete %@ · Pending %@ · File processing failures %@ · Skipped %@ · Ignored %@",
+  "result.final_metadata.saved": "The task has %@ saved Photos receipts as of this run.",
   "result.final_metadata.title": "Photos delivery stopped at final metadata verification",
   "result.final_metadata.counts": "Of %@ source and output metadata pairs, %@ passed final verification and %@ failed. See Processing history for the differences.",
   "result.photos_finalization.title": "Photos delivery incomplete",

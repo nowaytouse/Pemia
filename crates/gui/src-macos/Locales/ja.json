@@ -10,6 +10,8 @@
   "result.source_cleanup_stopped.xmp": "この XMP を保持すべきか、元ファイルと一緒に削除すべきかを確認できず、両方を保持しました。前回のタスクを再開すると再確認します。共有 XMP は保持されます。",
   "result.source_cleanup_stopped.action": "処理履歴の元ファイル削除の項目を確認してください。問題を解消した後、前回のタスクを再開できます。",
   "result.photos_repair_failure.title": "写真の再読み込みが未完了です",
+  "result.final_metadata.task_totals": "タスク累計 · 引き渡し完了 %@ · 未完了 %@ · ファイル処理失敗 %@ · スキップ %@ · 対象外 %@",
+  "result.final_metadata.saved": "今回の処理終了時点で、写真への読み込み記録が %@ 件保存されています。",
   "result.final_metadata.title": "写真への引き渡しを停止 · メタデータの最終検証に失敗",
   "result.final_metadata.counts": "元ファイルと出力のメタデータを %@ 件比較し、%@ 件が最終検証に合格、%@ 件が不合格でした。差異は処理履歴で確認できます。",
   "result.photos_finalization.title": "写真への引き渡しが未完了",

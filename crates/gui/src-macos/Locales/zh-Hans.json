@@ -10,6 +10,8 @@
   "result.source_cleanup_stopped.xmp": "清理时未能确认这份 XMP 应保留还是随源文件删除。该源文件和 XMP 已保留。继续上次任务会重新核对，共享的 XMP 会保留。",
   "result.source_cleanup_stopped.action": "请在处理记录中查看「源文件清理」条目。解决对应问题后可继续上次任务。",
   "result.photos_repair_failure.title": "照片补导未完成",
+  "result.final_metadata.task_totals": "任务累计 · 已完成交付 %@ · 待完成 %@ · 文件处理失败 %@ · 跳过 %@ · 忽略 %@",
+  "result.final_metadata.saved": "截至本次结束，已保存 %@ 项图库回执。",
   "result.final_metadata.title": "照片交付暂停 · 最终元数据核验未通过",
   "result.final_metadata.counts": "最终比对了 %@ 项源文件与输出的元数据，%@ 项通过，%@ 项未通过。请在处理记录中查看具体差异。",
   "result.photos_finalization.title": "照片交付未完成",

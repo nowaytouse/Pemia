@@ -776,6 +776,11 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
               header == "\(verified) verified, \(failed) failed" else { return nil }
         return MetadataCounts(expected: encoded, verified: verified, failed: failed)
     }
+    var finalMetadataTaskTotals: String? {
+        guard finalMetadataCounts != nil else { return nil }
+        return localized("result.final_metadata.task_totals", String(succeeded), String(unprocessed),
+                         String(failed), String(skipped), String(ignored))
+    }
     private var finalizationDetails: String {
         localized("result.photos_finalization.detail") + "\n"
             + localized("result.photos_finalization.facts", String(photosVerified), String(failed)) + "\n"
@@ -802,7 +807,7 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
         if let counts = finalMetadataCounts {
             return [localized("result.final_metadata.counts", String(encoded), String(counts.verified), String(counts.failed)),
                     photosImportActivity?.summary(verified: photosVerified),
-                    localized("result.photos_finalization.facts", String(photosVerified), String(failed)),
+                    photosImportActivity?.submitted == 0 ? nil : localized("result.final_metadata.saved", String(photosVerified)),
                     sourceRetained.map { localized("result.source_cleanup_stopped.retained", String($0)) }]
                 .compactMap { $0 }.joined(separator: "\n")
         }
@@ -5590,6 +5595,10 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
             lines.append(localized("history.media.\(key)"))
             if media?.active == false { lines.append(localized("history.not_run")); continue }
             if let stop = entry.exitWithoutCounts { lines += [stop.exitText, stop.detail]; continue }
+            if let totals = entry.confirmedPhotosRepairFailure?.finalMetadataTaskTotals {
+                lines += [totals, row("exit", count(media?.exit_code))]
+                continue
+            }
             lines += [localized("result.counts", count(media?.succeeded), count(media?.skipped),
                 count(media?.failed), count(media?.ignored)), localized("result.unprocessed", count(media?.unprocessed)),
                 row("exit", count(media?.exit_code))]
@@ -5764,6 +5773,10 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
                 && media?.ignored == nil && media?.unprocessed == nil {
                 lines.append("  " + localized("history.no_count_receipt"))
                 if let exit = media?.exit_code { lines.append("  " + row("exit", String(exit))) }
+                continue
+            }
+            if let totals = entry.confirmedPhotosRepairFailure?.finalMetadataTaskTotals {
+                lines += ["  " + totals, "  " + row("exit", count(media?.exit_code))]
                 continue
             }
             lines += ["  " + localized("result.counts", count(media?.succeeded), count(media?.skipped),
@@ -8777,6 +8790,13 @@ func runProcessingHistorySelfTests() throws {
             && entry.confirmedPhotosRepairFailure?.incompletePhotosDetails.contains(localized("result.photos_existing_activity", "3")) == true
             && entry.confirmedPhotosRepairFailure?.incompletePhotosDetails.contains("synthetic-private-value") == false,
             "Final metadata failure lost the measured counts, reused Photos receipts, or privacy boundary")
+        let totals = localized("result.final_metadata.task_totals", "0", "3", "1", "0", "0")
+        for privacy in [false, true] {
+            let text = ProcessingHistoryPanel.render(entry, privacy: privacy)
+            try require(text.contains(totals) && text.contains(localized("result.photos_existing_activity", "3"))
+                && !text.contains(localized("result.final_metadata.saved", "3")),
+                "History mixed task totals with this run's Photos activity")
+        }
         let counts = ["expected": 3, "verified": 2, "failed": 1]
         let structured = fields.merging(["photos_final_metadata_failure": counts, "finalization_error": "synthetic changed wording"] as [String: Any]) { _, new in new }
         let saved = try parsed([deferredContext, payload("MFB_HISTORY_FAST_IMG_RESULT", structured), repairCleanup,

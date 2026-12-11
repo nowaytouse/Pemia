@@ -55,6 +55,7 @@ pub fn has_embedded_icc_profile(path: &Path) -> io::Result<bool> {
         "embedded ICC profile presence",
         "-G1:4",
         None,
+        None,
         false,
     )?;
     Ok(!tags.is_empty())
@@ -182,7 +183,7 @@ fn verify_output_embedded_metadata_with_discovery(
                 source_format,
                 FormatKind::Jpeg | FormatKind::Jxl | FormatKind::Png
             ) && output_format == FormatKind::Jxl;
-            let [mut src_tags, mut dst_tags, mut source_xmp, output_xmp] =
+            let ([mut src_tags, mut dst_tags, mut source_xmp, output_xmp], reused_xmp_layers) =
                 preservable_delivery_tag_maps(
                     [
                         src,
@@ -190,7 +191,8 @@ fn verify_output_embedded_metadata_with_discovery(
                         src_sidecar.as_deref().unwrap_or(src),
                         dst_sidecar.as_deref().unwrap_or(dst),
                     ],
-                    paired_jxl_custody,
+                    paired_jxl_custody.then_some(source_format),
+                    src_sidecar.as_deref(),
                 )?;
             if source_format == FormatKind::Tiff && output_format == FormatKind::Jxl {
                 exclude_proven_primary_tiff_strip(src, &mut src_tags)?;
@@ -227,10 +229,11 @@ fn verify_output_embedded_metadata_with_discovery(
                 }
             }
             if let Some(sidecar) = src_sidecar.as_deref() {
-                if png_to_jxl {
-                    // The final XML box is appended. Both the original fields and the exact overlay must survive.
+                if png_to_jxl || (paired_jxl_custody && source_format == FormatKind::Jxl) {
+                    // An identical final packet is reused. Count sidecar fields a second time
+                    // only when the writer added a separate packet.
                     super::verify_jxl_xmp_sidecar_custody(sidecar, dst)?;
-                    for (key, value) in &source_xmp {
+                    for (key, value) in source_xmp.iter().filter(|_| !reused_xmp_layers) {
                         let mut slot = key.clone();
                         if src_tags.contains_key(&slot) {
                             let canonical = metadata_comparison_key(key);
@@ -368,40 +371,14 @@ fn verify_jpeg_xmp_layers(
         "JPEG XMP packet custody",
         "-G1:4",
         Some([src, dst]),
+        sidecar,
         true,
     )?;
-    // libjxl exposes the first original packet natively; additional JPEG
-    // packets remain reconstruction-owned. An appended sidecar is a separate
-    // authoritative layer, not an in-place rewrite of the original packet.
-    let primary = source.get("XMP:XMP");
-    if primary.is_some() && primary != output.get("XMP:XMP") {
-        return Err(io::Error::other(
-            "original primary XMP packet is not preserved in native JXL metadata",
-        ));
-    }
-    let mut allowed = source
-        .iter()
-        .filter(|(key, _)| metadata_comparison_key(key) == "XMP:XMP")
-        .map(|(_, value)| value)
-        .collect::<Vec<_>>();
-    if let Some(sidecar) = sidecar {
-        super::verify_jxl_xmp_sidecar_custody(sidecar, dst)?;
-        allowed.push(
-            overlay
-                .get("XMP:XMP")
-                .ok_or_else(|| io::Error::other("sidecar XMP packet is unreadable"))?,
-        );
-    }
-    for (_, value) in output
-        .iter()
-        .filter(|(key, _)| metadata_comparison_key(key) == "XMP:XMP")
+    let sidecar = sidecar.map(|path| (path, overlay.get("XMP:XMP").map(String::as_str)));
+    if let Some(reason) =
+        original_xmp_packet_mismatch(&source, &output, sidecar, [src, dst], reconstruction)?
     {
-        let Some(index) = allowed.iter().position(|candidate| *candidate == value) else {
-            return Err(io::Error::other(
-                "unexpected or duplicated native JXL XMP packet",
-            ));
-        };
-        allowed.remove(index);
+        return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
     }
     verify_current_jpeg_reconstruction(src, dst, reconstruction).map_err(|error| {
         io::Error::other(format!(
@@ -849,11 +826,12 @@ fn preservable_tag_maps<const N: usize>(
 
 fn preservable_delivery_tag_maps(
     paths: [&Path; 4],
-    paired_jxl_custody: bool,
-) -> io::Result<[BTreeMap<String, String>; 4]> {
+    paired_source_format: Option<FormatKind>,
+    xmp_sidecar: Option<&Path>,
+) -> io::Result<([BTreeMap<String, String>; 4], bool)> {
     const START: &str = "ExifIFD:OtherImageStart";
-    if !paired_jxl_custody {
-        return preservable_tag_maps(paths);
+    if paired_source_format.is_none() {
+        return preservable_tag_maps(paths).map(|maps| (maps, false));
     }
     let mut maps = metadata_tag_maps_with_exif_custody(
         paths,
@@ -861,32 +839,66 @@ fn preservable_delivery_tag_maps(
         "preservable",
         "-G1:4",
         Some([paths[0], paths[1]]),
+        xmp_sidecar,
         true,
     )?;
-    // OtherImageStart is reported as an absolute address in the containing
-    // file (or in the decompressed JXL box). Its target must still be local
-    // to the exact same EXIF block on both sides.
+    // ExifTool reports an address in the surrounding container. Verify the TIFF
+    // reference and its contents before discarding that derived address.
     if let (Some(a), Some(b)) = (maps[0].get(START), maps[1].get(START))
         && a != b
         && a.parse::<u64>().is_ok()
         && b.parse::<u64>().is_ok()
-        && let Some(payload) = maps[0].get("EXIF:EXIF")
-        && maps[1].get("EXIF:EXIF") == Some(payload)
-        && !maps[..2].iter().any(|m| {
-            m.keys().any(|k| {
-                k.contains(":Copy")
+        && !maps[..2].iter().any(|map| {
+            map.keys().any(|key| {
+                key.contains(":Copy")
                     && matches!(
-                        metadata_comparison_key(k).as_str(),
+                        metadata_comparison_key(key).as_str(),
                         "EXIF:EXIF" | START | "ExifIFD:OtherImageLength"
                     )
             })
         })
-        && let Some(length) = maps[0].get("ExifIFD:OtherImageLength")
-        && maps[1].get("ExifIFD:OtherImageLength") == Some(length)
-        && embedded_other_image_span_is_valid(payload, length)?
+        && let (Some(src_exif), Some(dst_exif)) =
+            (maps[0].get("EXIF:EXIF"), maps[1].get("EXIF:EXIF"))
+        && maps[0].get("ExifIFD:OtherImageLength") == maps[1].get("ExifIFD:OtherImageLength")
     {
+        let length = maps[0].get("ExifIFD:OtherImageLength").map(String::as_str);
+        let identical = src_exif == dst_exif;
+        let invalid = |reason| io::Error::new(io::ErrorKind::InvalidData, reason);
+        let image = embedded_other_image_extent(src_exif, length)?.ok_or_else(|| {
+            invalid("EXIF OtherImageStart: the source image reference cannot be located within its EXIF block")
+        })?;
+        if !identical
+            && (length.is_none() || embedded_other_image_extent(dst_exif, length)? != Some(image))
+        {
+            return Err(invalid(
+                "EXIF OtherImageStart: the rewritten block does not prove the same complete embedded image",
+            ));
+        }
+        // A lengthless non-null reference or a rewritten TIFF needs the complete original too.
+        if !identical || (length.is_none() && image != blake3::hash(&[])) {
+            if detect_true_format(paths[0]).map_err(io::Error::other)? != FormatKind::Jpeg {
+                return Err(invalid(
+                    "EXIF OtherImageStart: this relocation requires exact JPEG reconstruction",
+                ));
+            }
+            verify_current_jpeg_reconstruction(paths[0], paths[1], &mut None)?;
+        }
         maps[0].remove(START);
         maps[1].remove(START);
+    }
+    let reused_xmp_layers =
+        xmp_sidecar.is_some() && ordered_xmp_packets(&maps[0]) == ordered_xmp_packets(&maps[1]);
+    if paired_source_format == Some(FormatKind::Jxl)
+        && let Some(sidecar) = xmp_sidecar
+        && let Some(reason) = original_xmp_packet_mismatch(
+            &maps[0],
+            &maps[1],
+            Some((sidecar, maps[2].get("XMP:XMP").map(String::as_str))),
+            [paths[0], paths[1]],
+            &mut None,
+        )?
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
     }
     for map in &mut maps {
         map.retain(|key, _| {
@@ -897,21 +909,21 @@ fn preservable_delivery_tag_maps(
                 )
         });
     }
-    Ok(maps)
+    Ok((maps, reused_xmp_layers))
 }
 
-fn embedded_other_image_span_is_valid(encoded: &str, length: &str) -> io::Result<bool> {
+fn embedded_other_image_extent(
+    encoded: &str,
+    expected_length: Option<&str>,
+) -> io::Result<Option<blake3::Hash>> {
     use base64::Engine;
     use std::io::Write;
     let Some(encoded) = encoded.strip_prefix("base64:") else {
-        return Ok(false);
+        return Ok(None);
     };
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .map_err(io::Error::other)?;
-    let Some(length) = length.parse::<u64>().ok().filter(|len| *len > 0) else {
-        return Ok(false);
-    };
     let scratch = crate::media_conversion_gate::private_media_tempdir("pemia-exif-audit-")?;
     let mut block = tempfile::Builder::new()
         .suffix(".tiff")
@@ -924,15 +936,33 @@ fn embedded_other_image_span_is_valid(encoded: &str, length: &str) -> io::Result
         "embedded EXIF image extent",
         "-G1:4",
     )?;
-    Ok(tags
-        .get("ExifIFD:OtherImageLength")
-        .and_then(|v| v.parse::<u64>().ok())
-        == Some(length)
-        && tags
-            .get("ExifIFD:OtherImageStart")
-            .and_then(|v| v.parse::<u64>().ok())
-            .and_then(|start| start.checked_add(length))
-            .is_some_and(|end| end <= bytes.len() as u64))
+    if tags.get("ExifIFD:OtherImageLength").map(String::as_str) != expected_length {
+        return Ok(None);
+    }
+    let Some(start) = tags
+        .get("ExifIFD:OtherImageStart")
+        .and_then(|v| v.parse::<usize>().ok())
+    else {
+        return Ok(None);
+    };
+    let Some(tail) = bytes.get(start..) else {
+        return Ok(None);
+    };
+    let image = match expected_length {
+        None if start == 0 => &[][..],
+        None if !tail.is_empty() => tail,
+        Some(length) => {
+            let Some(image) = length.parse::<usize>().ok().and_then(|len| tail.get(..len)) else {
+                return Ok(None);
+            };
+            if start == 0 && !image.is_empty() {
+                return Ok(None);
+            }
+            image
+        }
+        None => return Ok(None),
+    };
+    Ok(Some(blake3::hash(image)))
 }
 
 /// Verify a native container merge against an explicitly supplied XMP sidecar.
@@ -1005,7 +1035,7 @@ fn metadata_tag_maps_with_groups<const N: usize>(
     label: &str,
     groups: &str,
 ) -> io::Result<[BTreeMap<String, String>; N]> {
-    metadata_tag_maps_with_exif_custody(paths, tag_args, label, groups, None, true)
+    metadata_tag_maps_with_exif_custody(paths, tag_args, label, groups, None, None, true)
 }
 
 fn metadata_tag_maps_with_exif_custody<const N: usize>(
@@ -1014,6 +1044,7 @@ fn metadata_tag_maps_with_exif_custody<const N: usize>(
     label: &str,
     groups: &str,
     pair: Option<[&Path; 2]>,
+    xmp_sidecar: Option<&Path>,
     include_binary_payloads: bool,
 ) -> io::Result<[BTreeMap<String, String>; N]> {
     let mut requested = BTreeMap::<std::path::PathBuf, Vec<usize>>::new();
@@ -1127,16 +1158,18 @@ fn metadata_tag_maps_with_exif_custody<const N: usize>(
     }
     let requested_paths = requested.keys().cloned().collect();
     let objects = if let Some([src, dst]) = pair {
+        let sidecar = xmp_sidecar.map(exiftool_path_arg);
         audit_metadata_records(
             records,
             Some([
                 Path::new(exiftool_path_arg(src).as_ref()),
                 Path::new(exiftool_path_arg(dst).as_ref()),
             ]),
+            sidecar.as_ref().map(|path| Path::new(path.as_ref())),
             Some(&requested_paths),
         )?
     } else {
-        audit_metadata_records(records, None, Some(&requested_paths))?
+        audit_metadata_records(records, None, None, Some(&requested_paths))?
     };
     for (path, map) in objects {
         let indices = requested
@@ -1281,6 +1314,7 @@ fn parse_metadata_records_for_requested_paths(
     audit_metadata_records(
         serde_json::from_slice(raw).map_err(io::Error::other)?,
         pair,
+        None,
         requested_paths,
     )
 }
@@ -1406,6 +1440,7 @@ fn normalize_located_metadata(object: &mut serde_json::Map<String, Value>) -> io
 fn audit_metadata_records(
     records: Vec<UniqueRecord>,
     pair: Option<[&Path; 2]>,
+    xmp_sidecar: Option<&Path>,
     requested_paths: Option<&BTreeSet<std::path::PathBuf>>,
 ) -> io::Result<BTreeMap<std::path::PathBuf, BTreeMap<String, String>>> {
     let mut returned_paths = BTreeSet::new();
@@ -1442,20 +1477,45 @@ fn audit_metadata_records(
                 .map(|record| &record.0)
         };
         if let (Some(source), Some(output)) = (record(src), record(dst)) {
-            for message in source
-                .iter()
-                .filter(|(key, _)| exiftool_file_warning_key(key))
-                .filter_map(|(_, value)| value.as_str().map(super::exiftool_warning_text))
+            let sidecar = xmp_sidecar
+                .map(|path| {
+                    record(path)
+                        .map(|tags| (path, tags))
+                        .ok_or_else(|| io::Error::other("missing bound sidecar response"))
+                })
+                .transpose()?;
+            for (source_warning, input) in
+                std::iter::once((true, source)).chain(sidecar.map(|(_, fields)| (false, fields)))
             {
-                let payload = match message {
-                    "[minor] Unrecognized MakerNotes"
-                    | "Invalid EXIF text encoding for UserComment" => "EXIF:EXIF",
-                    super::MICROSOFT_PHOTO_URI_WARNING
-                    | super::DOCUMENT_ANCESTORS_LIMIT_WARNING => "XMP:XMP",
-                    _ => continue,
-                };
-                let mismatch = raw_metadata_payload_mismatch(source, output, payload, [src, dst])?;
-                source_warning_custody.insert(message.to_owned(), (payload, mismatch));
+                for message in input
+                    .iter()
+                    .filter(|(key, _)| exiftool_file_warning_key(key))
+                    .filter_map(|(_, value)| value.as_str().map(super::exiftool_warning_text))
+                {
+                    let payload = match message {
+                        "[minor] Unrecognized MakerNotes"
+                        | "Invalid EXIF text encoding for UserComment"
+                            if source_warning =>
+                        {
+                            "EXIF:EXIF"
+                        }
+                        super::MICROSOFT_PHOTO_URI_WARNING
+                        | super::DOCUMENT_ANCESTORS_LIMIT_WARNING => "XMP:XMP",
+                        _ => continue,
+                    };
+                    if source_warning_custody.contains_key(message) {
+                        continue;
+                    }
+                    let mismatch = raw_metadata_payload_mismatch(
+                        source,
+                        output,
+                        payload,
+                        [src, dst],
+                        sidecar,
+                        source_warning,
+                    )?;
+                    source_warning_custody.insert(message.to_owned(), (payload, mismatch));
+                }
             }
         }
     }
@@ -1477,10 +1537,11 @@ fn audit_metadata_records(
                     .as_str()
                     .is_some_and(|text| !text.trim().is_empty());
             if file_warning
-                && pair.is_some_and(|pair| pair.contains(&Path::new(path)))
                 && let Some((payload, None)) = diagnostic.as_str().and_then(|message| {
                     source_warning_custody.get(super::exiftool_warning_text(message))
                 })
+                && (pair.is_some_and(|pair| pair.contains(&Path::new(path)))
+                    || (*payload == "XMP:XMP" && xmp_sidecar == Some(Path::new(path))))
             {
                 tracing::info!(target: "mfb.metadata", source = path, payload, "{diagnostic}; original metadata payload preserved");
                 continue;
@@ -1585,7 +1646,9 @@ fn raw_metadata_payload_mismatch(
     source: &serde_json::Map<String, Value>,
     output: &serde_json::Map<String, Value>,
     tag: &str,
-    [src, dst]: [&Path; 2],
+    pair: [&Path; 2],
+    sidecar: Option<(&Path, &serde_json::Map<String, Value>)>,
+    source_warning: bool,
 ) -> io::Result<Option<&'static str>> {
     let packets = |record: &serde_json::Map<String, Value>| {
         record
@@ -1597,39 +1660,88 @@ fn raw_metadata_payload_mismatch(
     let (Some(source), Some(output)) = (packets(source), packets(output)) else {
         return Ok(Some("unreadable raw packet"));
     };
-    if !source.contains_key(tag) || source.values().any(String::is_empty) {
+    if (source_warning && !source.contains_key(tag)) || source.values().any(String::is_empty) {
         return Ok(Some("source packet missing or empty"));
     }
     if !output.contains_key(tag) {
         return Ok(Some("output packet missing"));
     }
+    if tag == "XMP:XMP" {
+        let overlay = sidecar.map(|(path, fields)| (path, fields.get(tag).and_then(Value::as_str)));
+        return original_xmp_packet_mismatch(&source, &output, overlay, pair, &mut None);
+    }
     if source.get(tag) != output.get(tag) {
         return Ok(Some("primary packet contents or carrier differ"));
     }
-    if tag != "XMP:XMP" {
-        return Ok((!preserve_mismatches(&source, &output).is_empty())
-            .then_some("EXIF packet instances differ"));
+    Ok((!preserve_mismatches(&source, &output).is_empty())
+        .then_some("EXIF packet instances differ"))
+}
+
+fn ordered_xmp_packets(tags: &BTreeMap<String, String>) -> Vec<&str> {
+    let mut packets: Vec<_> = tags
+        .iter()
+        .filter_map(|(key, value)| {
+            let ordinal = if key == "XMP:XMP" {
+                0
+            } else {
+                key.strip_prefix("XMP:Copy")?
+                    .strip_suffix(":XMP")?
+                    .parse::<usize>()
+                    .ok()?
+            };
+            Some((ordinal, value.as_str()))
+        })
+        .collect();
+    packets.sort_unstable_by_key(|(ordinal, _)| *ordinal);
+    packets.into_iter().map(|(_, payload)| payload).collect()
+}
+
+fn original_xmp_packet_mismatch(
+    source: &BTreeMap<String, String>,
+    output: &BTreeMap<String, String>,
+    overlay: Option<(&Path, Option<&str>)>,
+    [src, dst]: [&Path; 2],
+    reconstruction: &mut Option<(String, String)>,
+) -> io::Result<Option<&'static str>> {
+    let originals = ordered_xmp_packets(source);
+    let mut delivered = ordered_xmp_packets(output);
+    // Normalization puts top-level XMP first. Nested carriers (such as EXIF)
+    // follow it and must match exactly, even when a new native box shifts their ordinals.
+    let source_native = originals.partition_point(|packet| packet.starts_with(':'));
+    let missing_secondary_app1 = |actual: &[&str]| {
+        let native = actual.partition_point(|packet| packet.starts_with(':'));
+        native > 0
+            && native < source_native
+            && originals[..source_native].starts_with(&actual[..native])
+            && originals[source_native..] == actual[native..]
+    };
+    if let Some((path, expected)) = overlay {
+        super::verify_jxl_xmp_sidecar_custody(path, dst)?;
+        let Some(index) = delivered.iter().rposition(|packet| packet.starts_with(':')) else {
+            return Ok(Some("final native sidecar packet missing"));
+        };
+        if Some(delivered[index]) != expected {
+            return Ok(Some("final native packet differs from the bound sidecar"));
+        }
+        // The writer reuses an existing identical final packet. Otherwise
+        // account for precisely one appended, byte-verified sidecar packet.
+        if originals != delivered && !missing_secondary_app1(&delivered) {
+            delivered.remove(index);
+        }
     }
-    if source == output {
+    if originals == delivered {
         return Ok(None);
     }
-    // libjxl can store secondary APP1 packets only in JPEG reconstruction.
-    // Every visible packet must still match the original at that instance.
-    if source.len() > output.len()
-        && output
-            .iter()
-            .all(|(key, value)| source.get(key) == Some(value))
-    {
+    if originals.first() != delivered.first() {
+        return Ok(Some("primary packet contents or carrier differ"));
+    }
+    if missing_secondary_app1(&delivered) {
         if detect_true_format(src).map_err(io::Error::other)? != FormatKind::Jpeg
             || detect_true_format(dst).map_err(io::Error::other)? != FormatKind::Jxl
         {
             return Ok(Some("secondary packets missing from output"));
         }
-        verify_current_jpeg_reconstruction(src, dst, &mut None).map_err(|error| {
-            io::Error::other(format!(
-                "original XMP packets require exact JPEG reconstruction: {error}"
-            ))
-        })?;
+        verify_current_jpeg_reconstruction(src, dst, reconstruction)?;
         return Ok(None);
     }
     Ok(Some(
@@ -2375,6 +2487,55 @@ mod tests {
         verify_output_embedded_metadata(&src, &dst, MetadataOutputPolicy::Preserve).unwrap();
         // ExifTool's ordinary list view stops at 1000. The raw packet must
         // still catch this change beyond its limit.
+        let sidecar = src.with_extension("xmp");
+        std::fs::write(
+            &sidecar,
+            rdf("<MicrosoftPhoto:Rating>4</MicrosoftPhoto:Rating>"),
+        )
+        .unwrap();
+        assert!(super::super::append_xmp_overlay_to_jxl(&sidecar, &dst).unwrap());
+        let imported = temp.path().join("imported-original.jxl");
+        std::fs::copy(&dst, &imported).unwrap();
+        verify_output_embedded_metadata(&src, &imported, MetadataOutputPolicy::Preserve).unwrap();
+        verify_current_jpeg_reconstruction(&src, &imported, &mut None).unwrap();
+        let bound = std::fs::read(&sidecar).unwrap();
+        // A second delivery of an already-bound JXL reuses the matching last box.
+        let saved = temp.path().join("saved-source.jxl");
+        std::fs::copy(&imported, &saved).unwrap();
+        std::fs::write(saved.with_extension("xmp"), &bound).unwrap();
+        assert!(!super::super::append_xmp_overlay_to_jxl(&sidecar, &imported).unwrap());
+        verify_output_embedded_metadata(&saved, &imported, MetadataOutputPolicy::Preserve).unwrap();
+        // A matching last box alone does not account for an extra foreign
+        // layer, even when JPEG reconstruction and the final sidecar still match.
+        let extra = temp.path().join("extra-layer.jxl");
+        let foreign = temp.path().join("unbound.xmp");
+        std::fs::copy(&imported, &extra).unwrap();
+        std::fs::write(
+            &foreign,
+            rdf("<MicrosoftPhoto:Rating>9</MicrosoftPhoto:Rating>"),
+        )
+        .unwrap();
+        super::super::append_xmp_overlay_to_jxl(&foreign, &extra).unwrap();
+        super::super::append_xmp_overlay_to_jxl(&sidecar, &extra).unwrap();
+        super::super::verify_jxl_xmp_sidecar_custody(&sidecar, &extra).unwrap();
+        assert!(
+            verify_output_embedded_metadata(&src, &extra, MetadataOutputPolicy::Preserve).is_err()
+        );
+        std::fs::remove_file(&sidecar).unwrap();
+        assert!(
+            verify_output_embedded_metadata(&src, &imported, MetadataOutputPolicy::Preserve)
+                .is_err()
+        );
+        std::fs::write(
+            &sidecar,
+            rdf("<MicrosoftPhoto:Rating>5</MicrosoftPhoto:Rating>"),
+        )
+        .unwrap();
+        assert!(
+            verify_output_embedded_metadata(&src, &imported, MetadataOutputPolicy::Preserve)
+                .is_err()
+        );
+        std::fs::write(sidecar, bound).unwrap();
         let suffix = b"ancestor-1001";
         let pos = jpeg
             .windows(suffix.len())
@@ -2457,12 +2618,57 @@ mod tests {
         tiff.pop();
         let truncated = format!(
             "base64:{}",
-            base64::engine::general_purpose::STANDARD.encode(tiff)
+            base64::engine::general_purpose::STANDARD.encode(&tiff)
         );
         assert!(!matches!(
-            embedded_other_image_span_is_valid(&truncated, &length.to_string()),
-            Ok(true)
+            embedded_other_image_extent(&truncated, Some(&length.to_string())),
+            Ok(Some(_))
         ));
+        for declared_length in [false, true] {
+            // Some cameras write a null interchange-format pointer without a
+            // companion length. ExifTool still adds the JPEG's absolute TIFF base.
+            let mut empty = tiff[..36].to_vec();
+            empty[26..28].copy_from_slice(&(1 + u16::from(declared_length)).to_le_bytes());
+            empty.extend_from_slice(&0_u32.to_le_bytes());
+            if declared_length {
+                empty.extend_from_slice(b"\x02\x02\x04\0\x01\0\0\0\0\0\0\0");
+            }
+            empty.extend_from_slice(&[0; 4]);
+            let payload = [b"Exif\0\0".as_slice(), &empty].concat();
+            std::fs::write(
+                &src,
+                [
+                    &jpeg[..2],
+                    b"\xff\xe1",
+                    &u16::try_from(payload.len() + 2).unwrap().to_be_bytes(),
+                    &payload,
+                    &jpeg[2..],
+                ]
+                .concat(),
+            )
+            .unwrap();
+            assert!(
+                crate::CjxlBuilder::new()
+                    .input(&src)
+                    .output(&dst)
+                    .lossless_jpeg(true)
+                    .build()
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            verify_output_embedded_metadata(&src, &dst, MetadataOutputPolicy::Preserve).unwrap();
+            empty[36..40].copy_from_slice(&u32::MAX.to_le_bytes());
+            let invalid = format!(
+                "base64:{}",
+                base64::engine::general_purpose::STANDARD.encode(empty)
+            );
+            assert!(
+                embedded_other_image_extent(&invalid, declared_length.then_some("0"))
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     #[test]
