@@ -1579,6 +1579,17 @@ fn audit_metadata_records(
                 tracing::info!(target: "mfb.metadata", source = path, payload, "{diagnostic}; original metadata payload preserved");
                 continue;
             }
+            if file_warning
+                && diagnostic.as_str().map(super::exiftool_warning_text)
+                    == Some(crate::image::png_validation::TRAILER_WARNING)
+                && pair.is_some_and(|[src, _]| {
+                    src == Path::new(path)
+                        && crate::image::png_validation::has_only_static_padding(src)
+                })
+            {
+                tracing::info!(target: "mfb.metadata", "Verified zero padding after PNG IEND");
+                continue;
+            }
             // In read mode ExifTool continues past IDAT and reads these chunks.
             // Preserve/clear still compare the extracted text and other metadata.
             if file_warning
@@ -1903,6 +1914,50 @@ mod tests {
     }
 
     #[test]
+    fn png_artwork_survives_a_pixel_only_encoder_input() -> Result<(), Box<dyn std::error::Error>> {
+        if !crate::CjxlBuilder::check_available() || !crate::ExiftoolBuilder::check_available() {
+            return Ok(());
+        }
+        let temp = TempDir::new()?;
+        let src = temp.path().join("art.png");
+        let dst = temp.path().join("converted.jxl");
+        image::RgbImage::new(16, 16).save(&src)?;
+        // Encode before embedding XMP so preservation cannot rely on cjxl's packet copy.
+        assert!(
+            crate::CjxlBuilder::new()
+                .input(&src)
+                .output(&dst)
+                .distance(0.0)
+                .effort(1)
+                .build()
+                .output()?
+                .status
+                .success()
+        );
+        let mut bytes = std::fs::read(&src)?;
+        let payload = b"XML:com.adobe.xmp\0\0\0\0\0<x:xmpmeta xmlns:x='adobe:ns:meta/'>\
+            <rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>\
+            <rdf:Description xmlns:Iptc4xmpExt='http://iptc.org/std/Iptc4xmpExt/2008-02-29/'>\
+            <Iptc4xmpExt:ArtworkTitle>Sample title</Iptc4xmpExt:ArtworkTitle>\
+            </rdf:Description></rdf:RDF></x:xmpmeta>";
+        let mut chunk = u32::try_from(payload.len())?.to_be_bytes().to_vec();
+        chunk.extend_from_slice(b"iTXt");
+        chunk.extend_from_slice(payload);
+        chunk.extend_from_slice(&crc32fast::hash(&chunk[4..]).to_be_bytes());
+        bytes.splice(33..33, chunk);
+        bytes.extend_from_slice(&[0; 16]);
+        std::fs::write(&src, bytes)?;
+        assert_eq!(crate::image::orientation::read_exif_orientation(&src)?, 1);
+        crate::metadata::exif::preserve_internal(&src, &dst)?;
+        assert_eq!(
+            preservable_tag_map(&dst)?["XMP-iptcExt:ArtworkTitle"],
+            "Sample title"
+        );
+        verify_output_embedded_metadata(&src, &dst, MetadataOutputPolicy::PreserveSource)?;
+        Ok(())
+    }
+
+    #[test]
     fn png_text_roundtrips_to_jxl_and_preserves_independent_xmp() {
         if !crate::CjxlBuilder::check_available() || !crate::ExiftoolBuilder::check_available() {
             eprintln!("SKIP: cjxl/exiftool unavailable for PNG creation time test");
@@ -1925,6 +1980,14 @@ mod tests {
             b"Thumb::Image::Width\x0016",
             b"Thumb::Image::Height\x0016",
             b"Thumb::Document::Pages\x001",
+            b"Unknown\0literal Unknown",
+            b"exif:Make\0literal ExifMake",
+            b"exif:Model\0literal ExifModel",
+            b"exif:ExifVersion\0literal ExifExifVersion",
+            b"exif:FlashPixVersion\0literal ExifFlashPixVersion",
+            b"exif:ComponentsConfiguration\0literal ExifComponentsConfiguration",
+            b"exif:Gamma\0literal ExifGamma",
+            b"exif:YCbCrPositioning\0literal ExifYCbCrPositioning",
             b"exif:DateTimeOriginal\0literal ExifDateTimeOriginal",
             b"exif:DateTime\0literal ExifDateTime",
             b"exif:UserComment\0literal ExifUserComment",
@@ -1996,6 +2059,14 @@ mod tests {
         assert_eq!(tags["XMP-dc:Description"], "Synthetic description");
         assert_eq!(tags["XMP-pemiaPNG:TextEXIFOrientationValue"], "6");
         for field in [
+            "Unknown",
+            "ExifMake",
+            "ExifModel",
+            "ExifExifVersion",
+            "ExifFlashPixVersion",
+            "ExifComponentsConfiguration",
+            "ExifGamma",
+            "ExifYCbCrPositioning",
             "ExifDateTimeOriginal",
             "ExifDateTime",
             "ExifUserComment",

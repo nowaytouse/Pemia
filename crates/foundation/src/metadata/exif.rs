@@ -421,6 +421,9 @@ fn append_source_metadata_copy_args(
             // Rebuilding a sparse ExifIFD must not invent version, components or color tags.
             builder.arg("-api").arg("NoMandatory=1");
             if format == FormatKind::Png {
+                // Preserve IPTC artwork structures even when the pixel encoder received
+                // a PAM and the destination has no original XMP packet to fall back on.
+                builder.arg("-struct");
                 builder.schema = Some(png_text_schema()?);
                 // Copy first so an existing source XMP value takes precedence.
                 for (png, xmp) in super::PNG_TO_XMP {

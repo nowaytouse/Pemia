@@ -70,21 +70,34 @@ pub fn probe_modern_lossy_static(path: &Path) -> Result<Option<ModernLossyStatic
 /// # Errors
 /// Returns a probe error if a supported container is damaged or changes during inspection.
 pub fn probe_fast_img_lossless_static(path: &Path) -> Result<bool> {
+    Ok(prepare_lossless_pixel_input(path)?.is_some())
+}
+
+/// Only replace the encoder's input. All proofs and metadata use the original path.
+pub enum PixelInput {
+    Original,
+    NormalizedPng(tempfile::NamedTempFile),
+}
+
+/// # Errors
+/// Returns an error for damaged sources or if the private working copy cannot be validated.
+pub fn prepare_lossless_pixel_input(path: &Path) -> Result<Option<PixelInput>> {
     let format = detect_true_format(path)?;
     if !matches!(
         format,
         FormatKind::Png | FormatKind::WebP | FormatKind::Avif
     ) {
-        return Ok(false);
+        return Ok(None);
     }
-    Ok(probe_static(
+    match probe_static(
         path,
         format,
         true,
         &mut crate::live_photo::LivePhotoScan::default(),
-    )?
-    .admitted()
-    .is_some_and(|(codec, _)| codec == CompressionType::Lossless))
+    )? {
+        StaticProbe::Admitted(CompressionType::Lossless, _, input) => Ok(Some(input)),
+        _ => Ok(None),
+    }
 }
 
 /// Why a modern input was retained after a completed source inspection.
@@ -99,13 +112,13 @@ pub enum ModernRetention {
 enum StaticProbe {
     OutsideScope,
     Retained(ModernRetention),
-    Admitted(CompressionType, ModernLossyStaticCandidate),
+    Admitted(CompressionType, ModernLossyStaticCandidate, PixelInput),
 }
 
 impl StaticProbe {
     fn admitted(self) -> Option<(CompressionType, ModernLossyStaticCandidate)> {
         match self {
-            Self::Admitted(codec, source) => Some((codec, source)),
+            Self::Admitted(codec, source, _) => Some((codec, source)),
             Self::OutsideScope | Self::Retained(_) => None,
         }
     }
@@ -145,11 +158,12 @@ fn probe_static(
         ))
     })?;
 
+    let mut input = PixelInput::Original;
     let compression = if format == FormatKind::Png {
-        if super::png_validation::parse_apng_animation(&read_static_probe_input(path)?)?.is_some() {
+        let Some(png) = super::png_validation::prepare_static_png(path)? else {
             return Ok(StaticProbe::Retained(ModernRetention::StaticNotConfirmed));
-        }
-        crate::image::png_validation::validate_png_content(path)?;
+        };
+        input = png;
         if crate::image::png_validation::png_heuristic_enabled() {
             detect_compression(&detected, path)?
         } else {
@@ -223,6 +237,7 @@ fn probe_static(
             format,
             blake3: after_blake3,
         },
+        input,
     ))
 }
 
@@ -292,7 +307,7 @@ fn scan_static_sources(
         // Inspection counts every completed probe, including skips and failures.
         progress.set((index + 1) as u64);
         match result {
-            Ok(StaticProbe::Admitted(compression, candidate)) => {
+            Ok(StaticProbe::Admitted(compression, candidate, _)) => {
                 let rel_path = crate::pipeline::verification::fast_img_relative_key(
                     path,
                     src_root,

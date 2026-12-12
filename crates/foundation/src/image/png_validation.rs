@@ -21,6 +21,8 @@ pub const PNG_LOSSLESS_JXL_EFFORT: u8 = 10;
 /// Unaccounted bytes cannot be silently discarded when archiving a PNG.
 pub const PNG_TRAILING_DATA: &str = "PNG has trailing data after IEND";
 
+// Accept at most one 64 KiB block of verified NUL padding.
+const MAX_ZERO_PADDING: usize = 64 * 1024;
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 /// Inspect physical PNG chunk headers without reading compressed pixels.
@@ -75,9 +77,24 @@ fn invalid_png(message: impl Into<String>) -> ImgQualityError {
 ///
 /// # Errors
 /// Returns an error when PNG or APNG structure is malformed.
-// `saw_idat`/`saw_fdat` intentionally mirror the spec chunk names IDAT/fdAT.
-#[allow(clippy::similar_names)]
 pub fn parse_apng_animation(data: &[u8]) -> Result<Option<ApngAnimationInfo>> {
+    inspect_png(data, None)
+}
+
+#[derive(Default)]
+struct StaticLayout {
+    first_idat: Option<usize>,
+    exif: Option<std::ops::Range<usize>>,
+    padding: usize,
+}
+
+// Only the static pixel encoder can consume a corrected copy. Other callers
+// (including APNG and decoder output verification) retain strict parsing.
+#[allow(clippy::similar_names)]
+fn inspect_png(
+    data: &[u8],
+    mut layout: Option<&mut StaticLayout>,
+) -> Result<Option<ApngAnimationInfo>> {
     if data.get(..8) != Some(PNG_SIGNATURE) {
         return Err(invalid_png("Invalid PNG signature"));
     }
@@ -181,6 +198,13 @@ pub fn parse_apng_animation(data: &[u8]) -> Result<Option<ApngAnimationInfo>> {
         if saw_idat && chunk_type != *b"IDAT" {
             idat_section_closed = true;
         }
+        if let Some(info) = layout.as_deref_mut() {
+            if chunk_type == *b"IDAT" {
+                info.first_idat.get_or_insert(pos);
+            } else if chunk_type == *b"eXIf" && info.exif.replace(pos..next).is_some() {
+                return Err(invalid_png("multiple eXIf chunks are not allowed"));
+            }
+        }
         match &chunk_type {
             b"acTL" => {
                 if animation.is_some() || saw_idat || payload.len() != 8 {
@@ -280,7 +304,17 @@ pub fn parse_apng_animation(data: &[u8]) -> Result<Option<ApngAnimationInfo>> {
                     return Err(invalid_png("PNG IEND appeared before any IDAT chunk"));
                 }
                 if next != data.len() {
-                    return Err(invalid_png(PNG_TRAILING_DATA));
+                    let tail = &data[next..];
+                    let Some(info) = layout.as_deref_mut() else {
+                        return Err(invalid_png(PNG_TRAILING_DATA));
+                    };
+                    if animation.is_some()
+                        || tail.len() > MAX_ZERO_PADDING
+                        || tail.iter().any(|&byte| byte != 0)
+                    {
+                        return Err(invalid_png(PNG_TRAILING_DATA));
+                    }
+                    info.padding = tail.len();
                 }
                 saw_iend = true;
             }
@@ -315,6 +349,60 @@ pub fn parse_apng_animation(data: &[u8]) -> Result<Option<ApngAnimationInfo>> {
         num_plays,
         duration_secs,
     }))
+}
+
+pub(crate) const TRAILER_WARNING: &str = "[minor] Trailer data after PNG IEND chunk";
+
+/// Recheck the actual bytes whenever `ExifTool` reports a trailer. Never infer
+/// harmless padding from a diagnostic alone.
+pub(crate) fn has_only_static_padding(path: &Path) -> bool {
+    let mut layout = StaticLayout::default();
+    super::modern_lossy_static::read_static_probe_input(path)
+        .and_then(|data| inspect_png(&data, Some(&mut layout)))
+        .is_ok_and(|animation| animation.is_none() && layout.padding > 0)
+}
+
+pub(super) fn prepare_static_png(
+    path: &Path,
+) -> Result<Option<super::modern_lossy_static::PixelInput>> {
+    use super::modern_lossy_static::PixelInput;
+    use std::io::Write;
+    let mut data = super::modern_lossy_static::read_static_probe_input(path)?;
+    let mut layout = StaticLayout::default();
+    if inspect_png(&data, Some(&mut layout))?.is_some() {
+        return Ok(None);
+    }
+    let idat = layout
+        .first_idat
+        .ok_or_else(|| invalid_png("missing PNG IDAT"))?;
+    let late_exif = layout.exif.filter(|range| range.start > idat);
+    if late_exif.is_none() && layout.padding == 0 {
+        drop(data);
+        validate_png_content(path)?;
+        return Ok(Some(PixelInput::Original));
+    }
+
+    // Rotate the complete CRC-checked chunk. Never decode/re-encode the IDAT
+    // stream or write back to the source. Preserve all other chunk ordering.
+    data.truncate(data.len() - layout.padding);
+    if let Some(range) = &late_exif {
+        data[idat..range.end].rotate_right(range.len());
+    }
+    let mut copy = crate::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
+        "static_png",
+        None,
+        Some(".png"),
+    )?;
+    copy.write_all(&data)?;
+    copy.flush()?;
+    drop(data);
+    validate_png_content(copy.path())?;
+    tracing::info!(
+        late_exif = late_exif.is_some(),
+        zero_padding_bytes = layout.padding,
+        "Validated temporary PNG for lossless encoding; original retained for verification"
+    );
+    Ok(Some(PixelInput::NormalizedPng(copy)))
 }
 
 /// Ask the installed PNG decoder whether a file declares APNG animation.
@@ -446,22 +534,65 @@ mod tests {
         0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
     ];
 
+    fn chunk(chunk_type: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut bytes = u32::try_from(payload.len())
+            .expect("test payload fits u32")
+            .to_be_bytes()
+            .to_vec();
+        bytes.extend_from_slice(&chunk_type);
+        bytes.extend_from_slice(payload);
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&chunk_type);
+        hasher.update(payload);
+        bytes.extend_from_slice(&hasher.finalize().to_be_bytes());
+        bytes
+    }
+
+    #[test]
+    fn static_png_repairs_only_proven_layout_issues_on_a_private_copy() -> Result<()> {
+        use super::super::modern_lossy_static::PixelInput;
+        let source = NamedTempFile::new()?;
+        let path = source.path();
+        let exif = chunk(
+            *b"eXIf",
+            b"II*\0\x08\0\0\0\x01\0\x0f\x01\x02\0\x04\0\0\0ABC\0\0\0\0\0",
+        );
+        let png = ONE_BY_ONE_RGBA_PNG;
+        let iend = png.len() - 12;
+        let expected = [&png[..33], &exif, &png[33..]].concat();
+        std::fs::write(path, &expected)?;
+        assert!(matches!(
+            prepare_static_png(path)?,
+            Some(PixelInput::Original)
+        ));
+        let late = [&png[..iend], &exif, &png[iend..]].concat();
+        for bytes in [late.clone(), [&late[..], &[0; 32]].concat()] {
+            std::fs::write(path, &bytes)?;
+            let Some(PixelInput::NormalizedPng(copy)) = prepare_static_png(path)? else {
+                panic!("expected an independently validated working copy");
+            };
+            assert_eq!(std::fs::read(copy.path())?, expected);
+            assert_eq!(std::fs::read(path)?, bytes);
+            assert_eq!(has_only_static_padding(path), bytes.len() > late.len());
+        }
+        let mut corrupt = late.clone();
+        corrupt[42] ^= 1;
+        for rejected in [
+            [png, &[0, 0, 1]].concat(),
+            [png, &vec![0; MAX_ZERO_PADDING + 1]].concat(),
+            [&late[..33], &exif, &late[33..]].concat(),
+            corrupt,
+        ] {
+            std::fs::write(path, &rejected)?;
+            assert!(prepare_static_png(path).is_err());
+            assert!(!has_only_static_padding(path));
+            assert_eq!(std::fs::read(path)?, rejected);
+        }
+        Ok(())
+    }
+
     #[test]
     fn apng_parser_uses_validated_chunks_and_sequence_numbers() {
-        fn chunk(chunk_type: [u8; 4], payload: &[u8]) -> Vec<u8> {
-            let mut bytes = u32::try_from(payload.len())
-                .expect("test payload fits u32")
-                .to_be_bytes()
-                .to_vec();
-            bytes.extend_from_slice(&chunk_type);
-            bytes.extend_from_slice(payload);
-            let mut hasher = crc32fast::Hasher::new();
-            hasher.update(&chunk_type);
-            hasher.update(payload);
-            bytes.extend_from_slice(&hasher.finalize().to_be_bytes());
-            bytes
-        }
-
         let valid = crate::image_detection::synthetic_two_frame_apng_for_test();
         let info = parse_apng_animation(&valid)
             .expect("valid APNG structure")

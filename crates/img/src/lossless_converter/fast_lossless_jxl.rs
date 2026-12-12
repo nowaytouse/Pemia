@@ -6,6 +6,7 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use foundation::ToolBuilder;
 use foundation::image::format_detect::{FormatKind, detect_regular_file_format};
+use foundation::image::modern_lossy_static::{PixelInput, prepare_lossless_pixel_input};
 use foundation::image::orientation::{
     PixelDiffResult, read_exif_orientation, verify_lossless_png_rasters,
 };
@@ -278,10 +279,8 @@ pub fn encode_fast_lossless_jxl(
     options: &ConvertOptions,
 ) -> Result<(String, String)> {
     let before = foundation::common_utils::calculate_blake3_hash(source)?;
-    ensure!(
-        foundation::probe_fast_img_lossless_static(source)?,
-        "source lacks static lossless evidence"
-    );
+    let prepared =
+        prepare_lossless_pixel_input(source)?.context("source lacks static lossless evidence")?;
     if staged_output.try_exists()? {
         ensure!(
             fs::symlink_metadata(staged_output)?.file_type().is_file()
@@ -344,9 +343,10 @@ pub fn encode_fast_lossless_jxl(
         pixels.write_to(&mut file, image::ImageFormat::Pnm)?;
         pam = Some(file);
     }
-    let input = pam
-        .as_ref()
-        .map_or(raster.path.as_path(), NamedTempFile::path);
+    let input = match (&pam, &prepared) {
+        (Some(file), _) | (None, PixelInput::NormalizedPng(file)) => file.path(),
+        (None, PixelInput::Original) => raster.path.as_path(),
+    };
     let efforts = foundation::jxl_effort_policy::pixel_effort_candidates();
     let ((), _) = foundation::jxl_effort_policy::run_effort_search(
         source,

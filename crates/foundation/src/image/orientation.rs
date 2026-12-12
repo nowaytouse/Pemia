@@ -1296,7 +1296,11 @@ fn parse_exif_orientation_evidence(
         let warning = value
             .as_str()
             .ok_or_else(|| invalid("non-text metadata warning"))?;
-        if !unrelated_orientation_warning(warning) {
+        if !(unrelated_orientation_warning(warning)
+            || crate::metadata::exiftool_warning_text(warning)
+                == super::png_validation::TRAILER_WARNING
+                && super::png_validation::has_only_static_padding(path))
+        {
             return Err(invalid(warning));
         }
         tracing::info!(
