@@ -21,7 +21,7 @@
 
 #[path = "photos_original_lookup.rs"]
 mod photos_original_lookup;
-pub use photos_original_lookup::MissingPhotosIdentifiers;
+pub use photos_original_lookup::{MissingPhotosIdentifiers, PhotosItemsInTrash};
 
 use crate::infra::runtime_config::AvifMetadataPolicy;
 use crate::infra::static_logs::{FileFailurePhase, log_file_failure_with_source_hash};
@@ -3250,11 +3250,7 @@ pub fn preflight_saved_photos_identifiers(marker: &WorkingCopyMarker) -> anyhow:
     }
     let selected = selected_photos_library(Some(library))?
         .ok_or_else(|| anyhow::anyhow!("saved Photos task has no selected library"))?;
-    check_saved_photos_identifiers(
-        &marker.photos_imported_assets,
-        &selected,
-        fast_img_icloud_upload_verify_attempts(),
-    )
+    check_saved_photos_identifiers(&marker.photos_imported_assets, &selected, 1)
 }
 
 /// Snapshot the exact absent primary UUIDs in the task's bound library.
@@ -3572,7 +3568,8 @@ pub fn reverify_media_outputs_in_library_with_quarantine(
         // An asset can disappear after preflight (or during a new import). Count the
         // whole saved set in a fresh snapshot; a partial window cannot describe the batch.
         if let Err(ImgQualityError::Other(cause)) = &proof
-            && cause.is::<photos_original_lookup::AssetRowAbsent>()
+            && (cause.is::<photos_original_lookup::AssetRowAbsent>()
+                || cause.is::<PhotosItemsInTrash>())
             && let Some(library) = selected.as_deref()
         {
             check_saved_photos_identifiers(persisted_assets, library, 1)?;
@@ -9358,7 +9355,8 @@ fn complete_photos_original_lookup(
     library: &Path,
 ) -> Result<Vec<FastImgLibraryAssetProbe>> {
     match lookup.map_err(|error| {
-        if error.is::<photos_original_lookup::AssetRowAbsent>() {
+        if error.is::<photos_original_lookup::AssetRowAbsent>() || error.is::<PhotosItemsInTrash>()
+        {
             ImgQualityError::Other(error)
         } else {
             ImgQualityError::AnalysisError(format!(
@@ -9948,6 +9946,9 @@ where
             };
             let queried = match query_result {
                 Ok(probes) => probes,
+                Err(ImgQualityError::Other(cause)) if cause.is::<PhotosItemsInTrash>() => {
+                    return Err(ImgQualityError::Other(cause));
+                }
                 Err(err)
                     if attempt < attempts
                         && photos_import_retry_reason(&err.to_string()).is_some() =>

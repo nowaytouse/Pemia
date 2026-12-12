@@ -260,6 +260,8 @@ struct Report {
     photos_source_cleanup_stopped: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     photos_final_metadata_failure: Option<MetadataVerificationCounts>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    photos_in_trash: Option<foundation::fast_img::PhotosItemsInTrash>,
     #[serde(skip)]
     settled_original_failures: Option<usize>,
 }
@@ -638,6 +640,7 @@ impl Report {
             photos_repair_failure: None,
             photos_source_cleanup_stopped: false,
             photos_final_metadata_failure: None,
+            photos_in_trash: None,
             settled_original_failures: (marker.is_delivery_complete()
                 && anonymous_original_failures == 0)
                 .then_some(marker.tier2_failed_sources.len()),
@@ -728,6 +731,22 @@ impl Report {
                     && !self.original_verification_deferred
             })
             .and_then(PhotosRepairFailure::from_error);
+        self.photos_in_trash = execution
+            .as_ref()
+            .err()
+            .and_then(|error| {
+                error.chain().find_map(|cause| {
+                    cause.downcast_ref::<foundation::fast_img::PhotosItemsInTrash>()
+                })
+            })
+            .copied()
+            .filter(|counts| {
+                photos
+                    && !self.primary_cleanup_complete
+                    && self.photos_repair_failure.is_none()
+                    && (1..=counts.requested).contains(&counts.trashed)
+                    && counts.requested <= self.photos_verified
+            });
         self.photos_final_metadata_failure = execution
             .as_ref()
             .err()
@@ -1314,6 +1333,18 @@ mod tests {
         assert_eq!(json["final_photos_identifiers_missing"]["requested"], 3);
         assert_eq!(json["final_photos_identifiers_missing"]["missing"], 2);
         assert_eq!(json["failed"], 1);
+        let blocked = foundation::fast_img::PhotosItemsInTrash {
+            requested: 3,
+            trashed: 1,
+        };
+        report.record_execution(
+            &Err(anyhow::Error::new(blocked).context("saved inventory")),
+            true,
+        );
+        let receipt = serde_json::to_value(&report)?;
+        assert_eq!(receipt["photos_in_trash"]["trashed"], 1);
+        assert!(receipt.get("final_photos_identifiers_missing").is_none());
+        assert_eq!(receipt["primary_cleanup_complete"], false);
         assert_eq!(json["primary_cleanup_complete"], false);
         assert!(json["finalization_error"].as_str().is_some());
         report.primary_cleanup_complete = true;

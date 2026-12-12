@@ -7491,7 +7491,10 @@ private struct BatchResults {
     private var completedFileErrors: Int?
     private var photosQuarantineBlocked: Int?
     private var unavailableVerification: (runID: String, reason: IndependentVerificationUnavailable)?
-    private(set) var mandatoryEvidenceConflict = false
+    private var photosCustodyFailed = false
+    private var otherEvidenceConflict = false
+    // A failed custody check blocks success but can corroborate a stopped delivery.
+    var mandatoryEvidenceConflict: Bool { otherEvidenceConflict || photosCustodyFailed }
     private(set) var integrityIssueCount: Int?
     private(set) var failedRetryRequest: FastImgRetryReference?
     private(set) var failedRetryReused: FastImgRetryReference?
@@ -7507,7 +7510,7 @@ private struct BatchResults {
               let receipt = AdvancedPhotosReceipt.decode(raw, input: request.targetPath,
                   deleteRequested: request.deleteSource, runID: runID) else {
             advancedPhotosInvalid = true
-            mandatoryEvidenceConflict = true
+            otherEvidenceConflict = true
             advancedPhotosReceipt = nil
             return true
         }
@@ -7517,7 +7520,7 @@ private struct BatchResults {
 
     mutating func requireAdvancedPhotosReceipt(runEvidenceValid: Bool = true) {
         if advancedPhotosReceipt == nil || advancedPhotosInvalid || controlRecordsMissing || !runEvidenceValid {
-            mandatoryEvidenceConflict = true
+            otherEvidenceConflict = true
         }
     }
 
@@ -7548,7 +7551,7 @@ private struct BatchResults {
                 if isFinalized { failedRetryFinalized = reference } else { failedRetryReused = reference }
             }
         } catch {
-            failedRetryInvalid = true; mandatoryEvidenceConflict = true
+            failedRetryInvalid = true; otherEvidenceConflict = true
             failedRetryReused = nil; failedRetryFinalized = nil
         }
         return true
@@ -7585,13 +7588,13 @@ private struct BatchResults {
         guard let gap = try? JSONDecoder().decode(Gap.self, from: Data(raw.dropFirst(prefix.count).utf8)),
               gap.schema_version == 1, gap.control_records > 0 || gap.diagnostic_records > 0 else {
             controlRecordsMissing = true
-            mandatoryEvidenceConflict = true
+            otherEvidenceConflict = true
             transportGapNotice = localized("result.control_records_missing")
             return true
         }
         if gap.control_records > 0 {
             controlRecordsMissing = true
-            mandatoryEvidenceConflict = true
+            otherEvidenceConflict = true
             transportGapNotice = localized("log.critical_overflow", gap.control_records)
         } else {
             transportGapNotice = localized("log.diagnostics_omitted", gap.diagnostic_records)
@@ -7639,7 +7642,7 @@ private struct BatchResults {
                   photosQuarantineBlocked == nil, completedFileErrors == nil, let runID,
                   let receipt = try? JSONDecoder().decode(Receipt.self, from: Data(payload.utf8)),
                   receipt.schema_version == 1, receipt.run_id == runID else {
-                mandatoryEvidenceConflict = true
+                otherEvidenceConflict = true
                 return true
             }
             unavailableVerification = (receipt.run_id, receipt.reason)
@@ -7660,7 +7663,7 @@ private struct BatchResults {
               receipt.schema_version == 1,
               let count = isQuarantine ? receipt.quarantined : receipt.failed,
               count > 0, (isQuarantine ? receipt.failed : receipt.quarantined) == nil else {
-            mandatoryEvidenceConflict = true
+            otherEvidenceConflict = true
             return true
         }
         if isQuarantine { photosQuarantineBlocked = count } else { completedFileErrors = count }
@@ -7710,9 +7713,10 @@ private struct BatchResults {
     }
 
     func photosRepairFailure(source: String?, deleteSource: Bool = false, processExit: Int32?, exitedNormally: Bool) -> FastDelivery? {
-        guard processExit == 1, exitedNormally, !mandatoryEvidenceConflict, !fastDeliveryInvalid,
+        guard processExit == 1, exitedNormally, !otherEvidenceConflict, !fastDeliveryInvalid,
               !outputCleanupInvalid, hasCompleteCountReport, workerExitCodes == [2],
               fastDeliveries.count == 1, let receipt = fastDeliveries.first,
+              !photosCustodyFailed || receipt.blockedByPhotosTrash || receipt.originalCheckFailed,
               (receipt.photosSourceCleanupStopped != true || deleteSource),
               receipt.hasIncompletePhotosReport, !receipt.primaryCleanupComplete,
               receipt.finalizationError?.isEmpty == false, receipt.finalPhotosIdentifiersMissing == nil,
@@ -7848,10 +7852,25 @@ private struct BatchResults {
            let count = Int(value.trimmingCharacters(in: .whitespaces)) {
             integrityIssueCount = count
         }
-        if hasSeriousProcessingDiagnostic(line) { mandatoryEvidenceConflict = true }
+        if hasSeriousProcessingDiagnostic(line) { otherEvidenceConflict = true }
     }
 
-    mutating func markMandatoryEvidenceConflict() { mandatoryEvidenceConflict = true }
+    private var requestedCustodyRecheck: UInt64?
+    mutating func requestCustodyRecheck(count: Int) {
+        if photosCustodyFailed { requestedCustodyRecheck = UInt64(exactly: count) }
+    }
+
+    mutating func observePhotosCustody(_ event: GateCheckActivity.Event) {
+        if event.state == "failed" {
+            photosCustodyFailed = true
+            requestedCustodyRecheck = nil
+        } else if event.state == "passed", let count = requestedCustodyRecheck,
+                  count > 0, event.file_progress?.processed == count, event.file_progress?.total == count {
+            photosCustodyFailed = false
+            requestedCustodyRecheck = nil
+        }
+    }
+    mutating func markMandatoryEvidenceConflict() { otherEvidenceConflict = true }
 
     mutating func ingestFastDelivery(_ line: String, onSeriousDiagnostic: (String) -> Void = { _ in }) -> Bool {
         let raw = LogTone.message(line)
@@ -7865,7 +7884,7 @@ private struct BatchResults {
         fastDeliveries.append(event)
         for detail in [event.failedSourceVerificationError, event.finalizationError].compactMap({ $0 })
             where hasSeriousProcessingDiagnostic(detail) {
-            mandatoryEvidenceConflict = true
+            otherEvidenceConflict = true
             onSeriousDiagnostic(detail)
         }
         return true
@@ -7952,7 +7971,7 @@ private struct BatchResults {
         }
         if forFastVideo && totals.keys.contains(where: { $0 != event.media }) {
             invalid = true
-            mandatoryEvidenceConflict = true
+            otherEvidenceConflict = true
         }
         let worker = forFastVideo && event.stopReason == WorkerExitWithoutCounts.pendingRepair ? "img" : event.media
         uncountedWorker = totals.isEmpty ? WorkerExitWithoutCounts(pipeline: worker, code: event.exitCode,
@@ -8820,6 +8839,7 @@ private struct PhotosRepairRequest: Decodable, Equatable {
     let token: String
     let requested: Int
     let missing: Int
+    let inTrash: Bool?
 
     static func parse(_ data: Data) -> PhotosRepairRequest? {
         guard let request = try? JSONDecoder().decode(Self.self, from: data),
@@ -8834,7 +8854,8 @@ private struct PhotosRepairRequest: Decodable, Equatable {
 private enum PhotosRepairChoice: String {
     case repair, recheck, stop
 
-    static func from(_ response: NSApplication.ModalResponse) -> Self {
+    static func from(_ response: NSApplication.ModalResponse, inTrash: Bool = false) -> Self {
+        if inTrash { return response == .alertFirstButtonReturn ? .recheck : .stop }
         switch response {
         case .alertFirstButtonReturn: return .repair
         case .alertSecondButtonReturn: return .recheck
@@ -8847,6 +8868,15 @@ private enum PhotosRepairChoice: String {
 private func makePhotosRepairAlert(for request: PhotosRepairRequest) -> NSAlert {
     let alert = NSAlert()
     alert.alertStyle = .warning
+    if request.inTrash == true {
+        alert.messageText = localized("result.photos_trash.title")
+        alert.informativeText = localized("photos.trash.count", String(request.missing), String(request.requested))
+            + "\n\n" + localized("photos.trash.info")
+        alert.addButton(withTitle: localized("photos.repair.recheck"))
+        alert.addButton(withTitle: localized("photos.repair.stop"))
+        alert.buttons[1].keyEquivalent = "\u{1b}"
+        return alert
+    }
     alert.messageText = localized("photos.repair.title")
     alert.informativeText = localized("photos.repair.info", String(request.missing), String(request.requested))
     alert.addButton(withTitle: localized("photos.repair.action", String(request.missing)))
@@ -9175,6 +9205,13 @@ private final class NativeHost {
               PhotosRepairRequest.parse(Data("{\"token\":\"BAD\",\"requested\":4,\"missing\":2}".utf8)) == nil,
               PhotosRepairRequest.parse(Data("{\"token\":\"0123456789abcdef0123456789abcdef\",\"requested\":1,\"missing\":2}".utf8)) == nil
         else { throw HostError(message: "Invalid Photos repair request handling") }
+        let trashAlert = makePhotosRepairAlert(for: PhotosRepairRequest(token: repair.token, requested: 4, missing: 2, inTrash: true))
+        guard trashAlert.buttons.map(\.title) == [localized("photos.repair.recheck"), localized("photos.repair.stop")],
+              PhotosRepairChoice.from(.alertFirstButtonReturn, inTrash: true) == .recheck,
+              PhotosRepairChoice.from(.alertSecondButtonReturn, inTrash: true) == .stop,
+              PhotosRepairChoice.from(.cancel, inTrash: true) == .stop else {
+            throw HostError(message: "Recently Deleted must never offer reimport")
+        }
         let alert = makePhotosRepairAlert(for: repair)
         guard alert.buttons.count == 3,
               alert.buttons.map(\.title) == [localized("photos.repair.action", "2"), localized("photos.repair.recheck"), localized("photos.repair.stop")],
@@ -10192,7 +10229,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             guard let self else { return false }
             if self.photosRepairWaitingToken != request.token {
                 self.photosRepairWaitingToken = request.token
-                self.showPhotosRepairStatus("photos.repair.waiting")
+                self.showPhotosRepairStatus(request.inTrash == true ? "result.photos_trash.title" : "photos.repair.waiting")
                 if !NSApp.isActive { self.photosRepairAttention = NSApp.requestUserAttention(.informationalRequest) }
             }
             guard self.window.attachedSheet == nil else { return false }
@@ -10204,7 +10241,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                 self.photosRepairWaitingToken = nil
                 if let attention = self.photosRepairAttention { NSApp.cancelUserAttentionRequest(attention); self.photosRepairAttention = nil }
                 do {
-                    let choice = PhotosRepairChoice.from(response)
+                    let choice = PhotosRepairChoice.from(response, inTrash: request.inTrash == true)
                     guard try self.host.respondToPhotosRepair(request, choice: choice) else {
                         self.photosRepairStatusKey = nil
                         self.refreshProcessingStatus()
@@ -10212,6 +10249,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                     }
                     if choice == .stop { self.photosRepairStatusKey = nil; self.refreshProcessingStatus() }
                     else {
+                        self.batchResults.requestCustodyRecheck(count: request.requested)
                         let key = choice == .repair ? "photos.repair.in_progress" : "photos.repair.rechecking"
                         self.showPhotosRepairStatus(key)
                     }
@@ -11621,7 +11659,9 @@ private final class AppController: NSObject, NSWindowDelegate {
                 continue
             }
             if gateActivity.ingest(line, now: now) {
-                if gateActivity.invalid || (gateActivity.event?.state == "failed"
+                if !gateActivity.invalid, let event = gateActivity.event, event.gate == "photos_custody", event.total == 1 {
+                    batchResults.observePhotosCustody(event)
+                } else if gateActivity.invalid || (gateActivity.event?.state == "failed"
                     && gateActivity.event?.isPhotosRelationshipCheck != true) {
                     batchResults.markMandatoryEvidenceConflict()
                 }
@@ -13362,8 +13402,8 @@ private final class AppController: NSObject, NSWindowDelegate {
         else if batchResults.hasFailure { title = localized("result.stopped_with_error") }
         else { title = localized("status.completed") }
         batchOverviewTitle.stringValue = title
-        batchOverviewTitle.textColor = batchResults.mandatoryEvidenceConflict ? .systemRed
-            : repairFailure != nil ? .systemOrange
+        batchOverviewTitle.textColor = repairFailure != nil ? .systemOrange
+            : batchResults.mandatoryEvidenceConflict ? .systemRed
             : cancelled ? .labelColor
             : unavailableVerification != nil ? .systemOrange
             : interrupted ? .systemOrange
@@ -14244,6 +14284,47 @@ private final class AppController: NSObject, NSWindowDelegate {
                   batchOverviewDelivery.stringValue.contains(localized("result.photos_import_activity", "3", "3")),
                   !batchOverviewDelivery.stringValue.contains("synthetic-private-tag") else {
                 throw HostError(message: "Final metadata verification lost its measured counts or exposed a private diagnostic")
+            }
+            var trashStop = repairRecord
+            trashStop.removeValue(forKey: "photos_repair_failure")
+            trashStop.merge(["succeeded": 0, "failed": 10, "unprocessed": 412, "ignored": 595, "encoded": 412,
+                "photos_verified": 412, "source_retained": 423, "primary_verification_complete": false,
+                "photos_import_activity": ["submitted": 0, "acknowledged": 0],
+                "finalization_error": "Gate 2 fresh Photos UUID/resource verification failed; sources retained: Analysis error: Photos original-resource query failed: Photos custody asset is in the trash"] as [String: Any]) { _, new in new }
+            for legacy in [true, false] {
+                clearBatchLog()
+                if legacy {
+                    appendLog(#"MFB_GATE_ACTIVITY={"schema_version":1,"stage_id":"qa-1","gate":"photos_custody","check":"inventory","completed":0,"total":1,"state":"running"}"#)
+                    appendLog(#"MFB_GATE_ACTIVITY={"schema_version":1,"stage_id":"qa-1","gate":"photos_custody","check":"original_bytes","completed":1,"total":1,"state":"failed","file_progress":{"processed":0,"total":412}}"#)
+                } else {
+                    trashStop["photos_in_trash"] = ["requested": 412, "trashed": 1]
+                    trashStop["finalization_error"] = "synthetic-private-value"
+                }
+                appendLog(try line(trashStop))
+                appendLog(#"MFB_BATCH_RESULT={"schema_version":1,"media":"img","succeeded":0,"skipped":1,"failed":10,"ignored":595,"unprocessed":412,"exit_code":2}"#)
+                refreshBatchOverview(processExit: 1, exitedNormally: true)
+                guard batchOverviewTitle.stringValue == localized("result.photos_trash.title"),
+                      batchOverviewDelivery.stringValue.contains(legacy ? localized("photos.trash.legacy") : localized("photos.trash.count", "1", "412")),
+                      batchOverviewDelivery.stringValue.contains(localized("result.source_cleanup_stopped.retained", "423")),
+                      !batchOverviewDelivery.stringValue.contains("synthetic-private-value") else {
+                    throw HostError(message: "Recently Deleted lost the custody failure or retained source count")
+                }
+                batchResults.markMandatoryEvidenceConflict()
+                guard batchResults.photosRepairFailure(source: "/synthetic/results", processExit: 1, exitedNormally: true) == nil else {
+                    throw HostError(message: "Recently Deleted masked independent contradictory evidence")
+                }
+            }
+            clearBatchLog()
+            trashStop.removeValue(forKey: "photos_in_trash")
+            trashStop["finalization_error"] = "Gate 2 fresh Photos UUID/resource verification failed; sources retained: Analysis error: Photos original bytes changed since the recorded import for private.JXL; sources retained"
+            appendLog(#"MFB_GATE_ACTIVITY={"schema_version":1,"stage_id":"qa-2","gate":"photos_custody","check":"original_bytes","completed":1,"total":1,"state":"failed","file_progress":{"processed":0,"total":412}}"#)
+            appendLog(try line(trashStop))
+            appendLog(#"MFB_BATCH_RESULT={"schema_version":1,"media":"img","succeeded":0,"skipped":1,"failed":10,"ignored":595,"unprocessed":412,"exit_code":2}"#)
+            refreshBatchOverview(processExit: 1, exitedNormally: true)
+            guard batchOverviewTitle.stringValue == localized("gate.custody.failed"),
+                  batchOverviewDelivery.stringValue.contains(localized("photos.original.changed")),
+                  !batchOverviewDelivery.stringValue.contains("private.JXL") else {
+                throw HostError(message: "An altered Photos original was misreported as a receipt conflict")
             }
             var cleanupStop = repairRecord
             cleanupStop.removeValue(forKey: "photos_repair_failure")
@@ -15337,6 +15418,11 @@ private final class AppController: NSObject, NSWindowDelegate {
         guard !gateActivity.invalid, fileProgressIndicator.isHidden,
               fileProgressLabel.stringValue == localized("gate.custody.passed"), batchResults.mandatoryEvidenceConflict else {
             throw HostError(message: "Empty Photos-original verification fabricated a percentage or erased an earlier failure")
+        }
+        batchResults.requestCustodyRecheck(count: 3)
+        appendLog(#"MFB_GATE_ACTIVITY={"schema_version":1,"stage_id":"qa-restored","gate":"photos_custody","check":"original_bytes","completed":1,"total":1,"state":"passed","file_progress":{"processed":3,"total":3}}"#)
+        guard !batchResults.mandatoryEvidenceConflict else {
+            throw HostError(message: "An approved full custody recheck left a stale failure")
         }
         for bad in [running.replacingOccurrences(of: "\"schema_version\":1", with: "\"schema_version\":2"),
                     running.replacingOccurrences(of: "original_bytes", with: "decode"),

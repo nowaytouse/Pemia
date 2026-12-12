@@ -15860,6 +15860,28 @@ fn fast_img_choose_photos_repair(
     }
 }
 
+/// A trashed asset still has a UUID. Never offer to import a second copy.
+fn fast_img_review_photos_trash<T>(
+    mut check: impl FnMut() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    use foundation::batch_control::{PhotosRepairDecision, request_photos_repair};
+    loop {
+        let error = match check() {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        let Some(blocked) = error.downcast_ref::<foundation::fast_img::PhotosItemsInTrash>() else {
+            return Err(error);
+        };
+        println!("[PHOTOS  ] {blocked}");
+        if request_photos_repair(blocked.requested, blocked.trashed, true)?
+            != Some(PhotosRepairDecision::Recheck)
+        {
+            return Err(error);
+        }
+    }
+}
+
 /// First reconcile any approved submission that may already have reached Photos.
 fn fast_img_review_saved_photos(marker: &mut WorkingCopyMarker) -> anyhow::Result<()> {
     use foundation::fast_img::{repair_saved_photos_identifiers, saved_missing_photos_identifiers};
@@ -15884,8 +15906,10 @@ fn fast_img_review_saved_photos(marker: &mut WorkingCopyMarker) -> anyhow::Resul
     loop {
         let Some(missing) = fast_img_choose_photos_repair(
             marker.photos_imported_assets.len(),
-            || saved_missing_photos_identifiers(marker),
-            foundation::batch_control::request_photos_repair,
+            || fast_img_review_photos_trash(|| saved_missing_photos_identifiers(marker)),
+            |total, missing| {
+                foundation::batch_control::request_photos_repair(total, missing, false)
+            },
         )?
         else {
             break;
@@ -16354,6 +16378,20 @@ fn fast_img_run_verification_and_delivery_pipeline_inner(
             "[GATE 2  ] final verification: fresh local checks, then current Photos resources"
         );
         runtime_cli::check_tool_runtime_snapshot()?;
+        if resuming_completed_import && !foundation::fast_img_store::photos_repair_active(marker) {
+            // Missing UUIDs may require a new submission, which must wait for local proofs.
+            fast_img_review_photos_trash(|| {
+                foundation::fast_img::preflight_saved_photos_identifiers(marker)
+            })
+            .or_else(|error| {
+                if error.is::<foundation::fast_img::MissingPhotosIdentifiers>() {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            })
+            .context("Gate 2 saved Photos inventory; sources retained")?;
+        }
         let (mut local, mut final_inputs) = fast_img_fresh_final_local_checks(
             marker,
             expected_count,
@@ -16429,7 +16467,8 @@ fn fast_img_run_verification_and_delivery_pipeline_inner(
         // A Photos item can disappear after the inventory. Offer the same decision once,
         // then re-read every original; the earlier local observations are checked below.
         if let Err(foundation::unified_error::ImgQualityError::Other(error)) = &fresh_result
-            && error.is::<foundation::fast_img::MissingPhotosIdentifiers>()
+            && (error.is::<foundation::fast_img::MissingPhotosIdentifiers>()
+                || error.is::<foundation::fast_img::PhotosItemsInTrash>())
         {
             final_inputs.verify_unchanged()?;
             fast_img_review_saved_photos(marker)?;

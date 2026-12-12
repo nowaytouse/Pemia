@@ -19,8 +19,12 @@ All benchmark media is generated; no private originals belong in this repository
   recorded and the reduced inventory passes again. Advanced conversions with
   source deletion enabled also run their local cleanup checks before import.
   These checks never authorize deletion.
-- On a resumed primary import, Gate 2 repeats local byte, metadata and recovery
-  checks before reviewing saved Photos identifiers or requesting a repair.
+- On resume with a bound library and no pending repair, Gate 2 first checks
+  the saved identifiers for items in Recently Deleted on supported schemas.
+  Restore those items in Photos and recheck, or keep the files and resume later.
+  Pemia never offers to reimport a trashed item. The inventory cannot authorize
+  cleanup. Gate 2 repeats local byte, metadata and recovery checks before
+  offering any missing-item repair and reads the actual library originals again.
   A missing identifier pauses cleanup and prompts the GUI user to reimport
   just the missing items, recheck the library after a manual restore, or keep
   the files and end this run. Repair

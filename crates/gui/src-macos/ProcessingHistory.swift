@@ -675,6 +675,19 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
         }
     }
     let photosFinalMetadataFailure: MetadataCounts?
+    struct PhotosTrash: Codable, Equatable {
+        let requested: Int
+        let trashed: Int
+    }
+    let photosInTrash: PhotosTrash?
+    private static let custodyDiagnostic = "Gate 2 fresh Photos UUID/resource verification failed; sources retained: "
+    var originalCheckFailed: Bool {
+        genericPhotosFinalizationFailure && finalizationError?.hasPrefix(Self.custodyDiagnostic) == true
+    }
+    var blockedByPhotosTrash: Bool {
+        genericPhotosFinalizationFailure && (photosInTrash != nil ||
+            finalizationError == Self.custodyDiagnostic + "Analysis error: Photos original-resource query failed: Photos custody asset is in the trash")
+    }
     struct MissingPhotosIdentifiers: Codable, Equatable {
         let requested: Int
         let missing: Int
@@ -777,7 +790,7 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
         return MetadataCounts(expected: encoded, verified: verified, failed: failed)
     }
     var finalMetadataTaskTotals: String? {
-        guard finalMetadataCounts != nil else { return nil }
+        guard finalMetadataCounts != nil || blockedByPhotosTrash || originalCheckFailed else { return nil }
         return localized("result.final_metadata.task_totals", String(succeeded), String(unprocessed),
                          String(failed), String(skipped), String(ignored))
     }
@@ -792,11 +805,27 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
     }
     var incompletePhotosTitleKey: String {
         if photosSourceCleanupStopped == true { return "result.source_cleanup_stopped.title" }
+        if blockedByPhotosTrash { return "result.photos_trash.title" }
+        if originalCheckFailed { return "gate.custody.failed" }
         if finalMetadataCounts != nil { return "result.final_metadata.title" }
         return finalPhotosQuarantineObservation != nil ? "result.final_photos_quarantine_title"
             : (repairFailurePhase != nil ? "result.photos_repair_failure.title" : "result.photos_finalization.title")
     }
     var incompletePhotosDetails: String {
+        if blockedByPhotosTrash {
+            let detail = photosInTrash.map { localized("photos.trash.count", String($0.trashed), String($0.requested)) }
+                ?? localized("photos.trash.legacy")
+            return [detail, localized("photos.trash.action"), photosImportActivity?.summary(verified: photosVerified),
+                    sourceRetained.map { localized("result.source_cleanup_stopped.retained", String($0)) }]
+                .compactMap { $0 }.joined(separator: "\n")
+        }
+        if originalCheckFailed {
+            let changed = finalizationError?.hasPrefix(Self.custodyDiagnostic + "Analysis error: Photos original bytes changed since the recorded import for ") == true
+            return [localized(changed ? "photos.original.changed" : "photos.original.unverified"),
+                    photosImportActivity?.summary(verified: photosVerified),
+                    sourceRetained.map { localized("result.source_cleanup_stopped.retained", String($0)) }]
+                .compactMap { $0 }.joined(separator: "\n")
+        }
         if photosSourceCleanupStopped == true {
             return [localized("result.source_cleanup_stopped.facts", String(photosVerified), String(failed)),
                     sourceRetained.map { localized("result.source_cleanup_stopped.retained", String($0)) },
@@ -820,6 +849,10 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
               let capacity = processingCountTotal([succeeded, unprocessed]),
               encoded >= 0, encoded <= capacity, photosVerified >= 0, photosVerified <= capacity else { return false }
         if let photosSourceCleanupStopped, !photosSourceCleanupStopped || !primaryPhotosCleanupFacts { return false }
+        if let counts = photosInTrash {
+            guard genericPhotosFinalizationFailure, photosFinalMetadataFailure == nil, photosSourceCleanupStopped != true,
+                  counts.trashed > 0, counts.trashed <= counts.requested, counts.requested <= photosVerified else { return false }
+        }
         if let counts = photosFinalMetadataFailure, !finalMetadataFacts || !counts.confirmsFailure(expectedCount: encoded) { return false }
         if let phase = photosRepairFailure {
             guard ["preparation", "reconciliation", "receipt_commit"].contains(phase),
@@ -8790,6 +8823,18 @@ func runProcessingHistorySelfTests() throws {
             && entry.confirmedPhotosRepairFailure?.incompletePhotosDetails.contains(localized("result.photos_existing_activity", "3")) == true
             && entry.confirmedPhotosRepairFailure?.incompletePhotosDetails.contains("synthetic-private-value") == false,
             "Final metadata failure lost the measured counts, reused Photos receipts, or privacy boundary")
+        var trash = fields
+        trash["photos_in_trash"] = ["requested": 3, "trashed": 1]
+        trash["finalization_error"] = "Recently Deleted"
+        let stopped = try parsed([deferredContext, payload("MFB_HISTORY_FAST_IMG_RESULT", trash), repairCleanup,
+            payload("MFB_HISTORY_SUMMARY", deferredSummary), deferredFinal]).entries[0]
+        try require(stopped.statusKey == "result.photos_trash.title"
+            && stopped.confirmedPhotosRepairFailure?.incompletePhotosDetails.contains(localized("photos.trash.count", "1", "3")) == true,
+            "Recently Deleted lost its count in history")
+        trash["photos_in_trash"] = ["requested": 3, "trashed": 4]
+        let invalidTrash = try parsed([deferredContext, payload("MFB_HISTORY_FAST_IMG_RESULT", trash), repairCleanup,
+            payload("MFB_HISTORY_SUMMARY", deferredSummary), deferredFinal]).entries[0]
+        try require(invalidTrash.fastDeliveryInvalid, "Contradictory Recently Deleted counts accepted")
         let totals = localized("result.final_metadata.task_totals", "0", "3", "1", "0", "0")
         for privacy in [false, true] {
             let text = ProcessingHistoryPanel.render(entry, privacy: privacy)

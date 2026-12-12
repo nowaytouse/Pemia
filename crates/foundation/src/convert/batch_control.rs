@@ -402,6 +402,7 @@ pub enum PhotosRepairDecision {
 pub fn request_photos_repair(
     requested: usize,
     missing: usize,
+    in_trash: bool,
 ) -> io::Result<Option<PhotosRepairDecision>> {
     if std::env::var("PEMIA_PHOTOS_REPAIR_DIALOG").ok().as_deref() != Some("1") {
         return Ok(None);
@@ -437,7 +438,9 @@ pub fn request_photos_repair(
     }
     let request = parent.join("photos-repair-request");
     let response = parent.join("photos-repair-response");
-    let body = format!("{{\"token\":\"{token}\",\"requested\":{requested},\"missing\":{missing}}}");
+    let body = format!(
+        "{{\"token\":\"{token}\",\"requested\":{requested},\"missing\":{missing},\"inTrash\":{in_trash}}}"
+    );
     if body.len() > 256 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -495,7 +498,7 @@ pub fn request_photos_repair(
                             ));
                         }
                         return match choice {
-                            Some("repair") => Ok(Some(PhotosRepairDecision::Repair)),
+                            Some("repair") if !in_trash => Ok(Some(PhotosRepairDecision::Repair)),
                             Some("stop") => Ok(Some(PhotosRepairDecision::Keep)),
                             Some("recheck") => Ok(Some(PhotosRepairDecision::Recheck)),
                             _ => Err(io::Error::new(
@@ -609,6 +612,16 @@ mod tests {
     use std::process::Command;
     use std::time::Instant;
 
+    fn control_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        dir
+    }
+
     fn replace_request(path: &Path, state: &str, token: &str) {
         let temp = path.with_extension("next");
         fs::write(&temp, format!("{state}\n{token}")).unwrap();
@@ -631,13 +644,15 @@ mod tests {
         let Ok(case) = std::env::var("PEMIA_REPAIR_TEST_CASE") else {
             return;
         };
-        let result = request_photos_repair(12, 3);
+        let result = request_photos_repair(12, 3, case == "trash");
         match case.as_str() {
             "repair" => assert_eq!(result.unwrap(), Some(PhotosRepairDecision::Repair)),
             "stop" => assert_eq!(result.unwrap(), Some(PhotosRepairDecision::Keep)),
             "recheck" => assert_eq!(result.unwrap(), Some(PhotosRepairDecision::Recheck)),
             "cancel" => assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted),
-            "malformed" => assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData),
+            "malformed" | "trash" => {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData)
+            }
             "unavailable" => assert_eq!(result.unwrap(), None),
             _ => panic!("unknown case"),
         }
@@ -652,9 +667,10 @@ mod tests {
             "recheck",
             "cancel",
             "malformed",
+            "trash",
             "unavailable",
         ] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = control_dir();
             let control = dir.path().join("control");
             replace_request(&control, "running", "initial");
             let request = dir.path().join("photos-repair-request");
@@ -683,6 +699,7 @@ mod tests {
                     serde_json::from_slice(&fs::read(&request).unwrap()).unwrap();
                 assert_eq!(body["requested"], 12);
                 assert_eq!(body["missing"], 3);
+                assert_eq!(body["inTrash"], case == "trash");
                 let token = body["token"].as_str().unwrap();
                 assert_eq!(token.len(), 32);
                 assert!(
@@ -707,7 +724,11 @@ mod tests {
                         &response,
                         format!(
                             "{token} {}",
-                            if case == "malformed" { "invalid" } else { case }
+                            match case {
+                                "malformed" => "invalid",
+                                "trash" => "repair",
+                                _ => case,
+                            }
                         ),
                     )
                     .unwrap();
@@ -723,7 +744,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn photos_decision_exits_when_host_disappears() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = control_dir();
         let control = dir.path().join("control");
         replace_request(&control, "running", "initial");
         let mut host = Command::new("/bin/sleep").arg("30").spawn().unwrap();
@@ -795,12 +816,7 @@ mod tests {
 
     #[test]
     fn final_choice_only_interrupts_final_verification() {
-        let dir = tempfile::tempdir().unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        }
+        let dir = control_dir();
         let control = dir.path().join("control");
         fs::write(&control, "running\ntest").unwrap();
         let status = Command::new(std::env::current_exe().unwrap())
@@ -844,12 +860,7 @@ mod tests {
     #[test]
     fn subprocess_pause_resume_and_cancel_only_at_transaction_boundary() {
         for cancel in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
-            }
+            let dir = control_dir();
             let control = dir.path().join("control");
             replace_request(&control, "running", "token-1");
             let mut child = Command::new(std::env::current_exe().unwrap())

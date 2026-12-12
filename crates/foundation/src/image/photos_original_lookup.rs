@@ -43,6 +43,25 @@ impl std::fmt::Display for AssetRowAbsent {
 }
 impl std::error::Error for AssetRowAbsent {}
 
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhotosItemsInTrash {
+    pub requested: usize,
+    pub trashed: usize,
+}
+
+impl std::fmt::Display for PhotosItemsInTrash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} of {} checked Photos items are in Recently Deleted; restore them before verification, sources retained",
+            self.trashed, self.requested
+        )
+    }
+}
+
+impl std::error::Error for PhotosItemsInTrash {}
+
 /// Counts describe an indexed identity lookup. They do not prove original bytes.
 #[derive(Debug)]
 pub struct MissingPhotosIdentifiers {
@@ -200,12 +219,16 @@ impl Reader {
             if unsupported.is_some() {
                 return Ok(None); // Use the ordinary verifier for older layouts.
             }
-            let mut statement =
-                conn.prepare_cached("SELECT ZUUID FROM ZASSET WHERE ZUUID=?1 LIMIT 2")?;
+            let mut statement = conn
+                .prepare_cached("SELECT ZUUID,ZTRASHEDSTATE FROM ZASSET WHERE ZUUID=?1 LIMIT 2")?;
             let mut missing = Vec::new();
+            let mut trashed = 0;
             for uuid in uuids {
                 let mut rows = statement.query([uuid])?;
                 if let Some(row) = rows.next()? {
+                    let state: i64 = row.get(1)?;
+                    ensure!(matches!(state, 0 | 1), "unrecognized Photos trash state");
+                    trashed += usize::from(state == 1);
                     ensure!(
                         row.get_ref(0)?.as_str()? == uuid && rows.next()?.is_none(),
                         "Photos custody query returned an ambiguous or unexpected UUID"
@@ -213,6 +236,13 @@ impl Reader {
                 } else {
                     missing.push(uuid.clone());
                 }
+            }
+            if trashed > 0 {
+                return Err(PhotosItemsInTrash {
+                    requested: uuids.len(),
+                    trashed,
+                }
+                .into());
             }
             Ok(Some(missing))
         })
@@ -332,7 +362,14 @@ fn query_originals(conn: &Connection, selected: &Path, uuids: &[String]) -> Resu
             rows.next()?.is_none(),
             "Photos custody query returned duplicate UUID rows"
         );
-        ensure!(trashed == 0, "Photos custody asset is in the trash");
+        if trashed == 1 {
+            return Err(PhotosItemsInTrash {
+                requested: 1,
+                trashed: 1,
+            }
+            .into());
+        }
+        ensure!(trashed == 0, "unrecognized Photos trash state");
         if shared.is_some() || syndicated != 0 || moment.is_some_and(|value| value != 0) {
             return Ok(Lookup::UnsupportedLayout(
                 "shared or syndicated original-resource layout",
@@ -437,18 +474,47 @@ mod tests {
         );
         let final_missing = inventory_saved_identifiers(&uuids, &library, 2, || {
             writer
-                .execute_batch("INSERT INTO ZASSET(Z_PK,ZUUID) VALUES (2,'UUID-B')")
+                .execute_batch("INSERT INTO ZASSET(Z_PK,ZUUID,ZTRASHEDSTATE) VALUES (2,'UUID-B',0)")
                 .unwrap();
         })?;
         assert_eq!(final_missing.unwrap(), vec!["UUID-C"]);
-        writer.execute_batch("INSERT INTO ZASSET(Z_PK,ZUUID) VALUES (3,'UUID-C')")?;
+        writer
+            .execute_batch("INSERT INTO ZASSET(Z_PK,ZUUID,ZTRASHEDSTATE) VALUES (3,'UUID-C',0)")?;
         check_saved_identifiers(&uuids, &library, 1, || unreachable!())?;
         // Presence alone conveys no custody. The newly visible rows have no original resources.
         assert!(query(&uuids, &library).is_err());
-        writer.execute("INSERT INTO ZASSET(Z_PK,ZUUID) VALUES (4,'UUID-B')", [])?;
+        writer.execute(
+            "INSERT INTO ZASSET(Z_PK,ZUUID,ZTRASHEDSTATE) VALUES (4,'UUID-B',0)",
+            [],
+        )?;
         let conflict = check_saved_identifiers(&uuids, &library, 1, || unreachable!()).unwrap_err();
         assert!(!conflict.is::<MissingPhotosIdentifiers>());
         assert!(conflict.to_string().contains("ambiguous"));
+        Ok(())
+    }
+
+    #[test]
+    fn trashed_items_block_repair_without_retry_until_restored() -> Result<()> {
+        let (_root, library) = fixture()?;
+        let writer = Connection::open(library.join("database/Photos.sqlite"))?;
+        let ids = ["UUID-A", "UUID-B", "missing"].map(str::to_owned);
+        writer.execute_batch(
+            "UPDATE ZASSET SET ZTRASHEDSTATE=1;
+            INSERT INTO ZASSET(Z_PK,ZUUID,ZTRASHEDSTATE) VALUES (2,'UUID-B',1)",
+        )?;
+        let blocked = inventory_saved_identifiers(&ids, &library, 5, || unreachable!())
+            .unwrap_err()
+            .downcast::<PhotosItemsInTrash>()?;
+        assert_eq!((blocked.requested, blocked.trashed), (3, 2));
+        assert!(query(&ids[..1], &library).is_err_and(|e| e.is::<PhotosItemsInTrash>()));
+        writer.execute_batch("UPDATE ZASSET SET ZTRASHEDSTATE=0")?;
+        assert_eq!(
+            inventory_saved_identifiers(&ids, &library, 1, || unreachable!())?.unwrap(),
+            ["missing"]
+        );
+        assert!(matches!(query(&ids[..1], &library)?, Lookup::Probes(_)));
+        writer.execute_batch("UPDATE ZASSET SET ZTRASHEDSTATE=NULL")?;
+        assert!(inventory_saved_identifiers(&ids, &library, 1, || unreachable!()).is_err());
         Ok(())
     }
 

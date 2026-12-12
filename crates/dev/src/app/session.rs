@@ -317,6 +317,7 @@ impl AppSession {
             || report.get("photos_repair_failure").is_some()
             || report.get("photos_source_cleanup_stopped").is_some()
             || report.get("photos_final_metadata_failure").is_some()
+            || report.get("photos_in_trash").is_some()
         {
             anyhow::ensure!(
                 stats.exit_code == 2
@@ -352,6 +353,27 @@ impl AppSession {
                     && report["photos_repair_failure"].is_null()
                     && report["primary_verification_complete"] == true,
                 "final Photos quarantine observation conflicts with delivery evidence"
+            );
+        }
+        if let Some(value) = report.get("photos_in_trash") {
+            let counts: foundation::fast_img::PhotosItemsInTrash =
+                serde_json::from_value(value.clone())
+                    .context("invalid Photos Recently Deleted counts")?;
+            anyhow::ensure!(
+                (1..=counts.requested).contains(&counts.trashed)
+                    && report["photos_verified"]
+                        .as_u64()
+                        .is_some_and(|n| counts.requested as u64 <= n)
+                    && report["photos_import_activity"].is_object()
+                    && [
+                        "photos_final_metadata_failure",
+                        "photos_source_cleanup_stopped",
+                        "photos_repair_failure",
+                        "final_photos_quarantine_observation"
+                    ]
+                    .iter()
+                    .all(|key| report.get(key).is_none()),
+                "Photos Recently Deleted counts conflict with delivery evidence"
             );
         }
         if let Some(value) = report.get("photos_final_metadata_failure") {
