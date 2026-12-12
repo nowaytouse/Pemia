@@ -283,7 +283,10 @@ pub fn read_source_evidence(working_copy: &Path, source: &str) -> io::Result<Sou
                 primary_result,
                 latest_final_jpeg_decode,
                 photos_library_path: marker.photos_library_path.clone(),
-                photos_receipt: primary_asset.or(original).cloned(),
+                photos_receipt: primary_asset
+                    .or(original)
+                    .or_else(|| marker.withheld_photos_receipts.get(source))
+                    .cloned(),
                 photos_submission_history_complete: history
                     .map(|history| history.complete_from_creation),
                 photos_submissions,

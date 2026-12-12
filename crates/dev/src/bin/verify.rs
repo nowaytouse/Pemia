@@ -655,12 +655,12 @@ fn run_fast_img_delivery_check(
     )
 }
 
-fn verified_fast_img_aae_outputs(
+fn verify_fast_img_retained_outputs(
     source: &Path,
     output: &Path,
     strategy: &str,
     marker: Option<&serde_json::Value>,
-    media: &[PathBuf],
+    media: &mut Vec<PathBuf>,
     unexpected: &[(PathBuf, String)],
 ) -> Result<(HashSet<PathBuf>, bool, Vec<PathBuf>)> {
     use foundation::fast_img_store::{FastImgAdmissionSidecar, read_admission_plan};
@@ -689,6 +689,28 @@ fn verified_fast_img_aae_outputs(
     else {
         return Ok((HashSet::new(), false, Vec::new()));
     };
+    // A withheld receipt accounts for a retained pair, never a successful delivery.
+    if !marker.withheld_photos_receipts.is_empty() {
+        let mut retained = HashSet::new();
+        for (rel, asset) in &marker.withheld_photos_receipts {
+            foundation::batch_control::checkpoint()?;
+            let failed = marker
+                .failed_sources
+                .get(rel)
+                .context(IntegrityUnavailableReason::Checkpoint)?;
+            for (root, path, hash) in [
+                (source, rel, &failed.src),
+                (output, &asset.rel_path, &asset.blake3),
+            ] {
+                validate_no_symlink_components(root, Path::new(path))
+                    .map_err(anyhow::Error::msg)?;
+                verify_regular_file_blake3(&root.join(path), hash)
+                    .context("retained metadata failure differs from its checkpoint")?;
+            }
+            retained.insert(output.join(&asset.rel_path));
+        }
+        media.retain(|path| !retained.contains(path));
+    }
     let admission = read_admission_plan(&marker).context(IntegrityUnavailableReason::Checkpoint)?;
     if sidecars.is_empty()
         && admission.as_ref().is_none_or(|plan| {
@@ -1247,14 +1269,19 @@ fn run_fast_img_delivery_check_for_scope(
             }
         }
     }
-    let (verified_aae, photos_aae, unresolved_aae) = verified_fast_img_aae_outputs(
+    let observed = optimized_outputs.len();
+    let (verified_aae, photos_aae, unresolved_aae) = verify_fast_img_retained_outputs(
         &source_dir,
         &optimized_dir,
         strategy,
         marker_opt.as_ref(),
-        &optimized_outputs,
+        &mut optimized_outputs,
         &unexpected_outputs,
     )?;
+    let retained = observed - optimized_outputs.len();
+    if retained > 0 {
+        report.push_str(&format!("Retained {retained} failed source/output pair(s) with saved Photos receipts, excluded from delivery.\n"));
+    }
     unexpected_outputs.retain(|(path, _)| !verified_aae.contains(path));
     if !unresolved_aae.is_empty() {
         report.push_str("Recorded source AAE lacks a matching current local copy:\n");
@@ -5242,6 +5269,93 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         );
         assert!(!report.contains("DELIVERY INVARIANTS PASS"));
         assert_eq!(fs::read(output.join("a.JXL"))?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn delivery_check_excludes_only_intact_withheld_photos_pairs() -> Result<()> {
+        use foundation::pipeline::verification::{
+            Blake3Entry, FastImgStageName, LibraryAssetRecord, SkippedSourceEntry,
+            WorkingCopyMarker, write_marker_atomic,
+        };
+
+        if isolated_marker_test() {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let _state = marker_test_state(&root);
+        let source = root.join("source");
+        let output = root.join("output");
+        let library = root.join("synthetic.photoslibrary");
+        for dir in [&source, &output, &library] {
+            fs::create_dir(dir)?;
+        }
+        let original = source.join("bad.jpg");
+        fs::write(&original, b"\xff\xd8\xff\xe0synthetic")?;
+        let mut marker = WorkingCopyMarker::new(source.clone(), output.clone(), 2);
+        marker.photos_library_path = Some(library);
+        marker.stage = FastImgStageName::ImportComplete;
+        for name in ["good", "bad"] {
+            let rel = format!("{name}.JXL");
+            fs::write(
+                output.join(&rel),
+                [b"\xff\x0a".as_slice(), name.as_bytes()].concat(),
+            )?;
+            let hash = calculate_blake3_hash(&output.join(&rel))?;
+            marker.blake3_log.insert(
+                format!("{name}.jpg"),
+                Blake3Entry {
+                    src: calculate_blake3_hash(&original)?,
+                    out: hash.clone(),
+                    out_rel: Some(rel.clone()),
+                    library_asset: Some(hash.clone()),
+                },
+            );
+            marker.photos_imported_assets.push(LibraryAssetRecord {
+                rel_path: rel,
+                blake3: hash,
+                photos_uuid: Some(format!("synthetic-{name}")),
+                ..Default::default()
+            });
+        }
+        write_marker_atomic(&marker)?;
+        marker.stage = FastImgStageName::CleanupComplete;
+        let bad = marker.blake3_log.remove("bad.jpg").unwrap();
+        marker.failed_sources.insert(
+            "bad.jpg".into(),
+            SkippedSourceEntry {
+                src: bad.src,
+                reason: "metadata".into(),
+            },
+        );
+        marker.withheld_photos_receipts.insert(
+            "bad.jpg".into(),
+            marker.photos_imported_assets.pop().unwrap(),
+        );
+        write_marker_atomic(&marker)?;
+        let verify = || {
+            delivery_inventory_fixture(&source, &output, &mut String::new(), "images_only", "jxl")
+        };
+        let stats = verify()?;
+        assert_eq!(
+            (
+                stats.optimized_files,
+                stats.failed_sources,
+                stats.extra,
+                stats.integrity_failures
+            ),
+            (1, 1, 0, 0)
+        );
+        fs::copy(output.join("bad.JXL"), output.join("unowned.JXL"))?;
+        assert_eq!(verify()?.extra, 1);
+        fs::remove_file(output.join("unowned.JXL"))?;
+        fs::write(output.join("bad.JXL"), b"\xff\x0achanged")?;
+        assert!(verify().is_err());
+        fs::write(output.join("bad.JXL"), b"\xff\x0abad")?;
+        fs::write(&original, b"\xff\xd8\xff\xe0changed")?;
+        assert!(verify().is_err());
         Ok(())
     }
 

@@ -323,21 +323,16 @@ impl GateResult {
                 // Aggregate summaries may describe only the first failed file.
                 // Attribute them only when there is exactly one affected output.
                 let reason = if let Some(reason) = check.file_failure_reasons.get(output) {
-                    format!(
-                        "Gate 1 {} failed for {}: {}",
-                        check.name,
-                        output.display(),
-                        reason
-                    )
+                    format!("{} failed for {}: {}", check.name, output.display(), reason)
                 } else if check.affected_files.len() == 1 {
                     format!(
-                        "Gate 1 {} failed for {}; check summary: {}",
+                        "{} failed for {}; check summary: {}",
                         check.name,
                         output.display(),
                         check.actual
                     )
                 } else {
-                    format!("Gate 1 {} failed for {}", check.name, output.display())
+                    format!("{} failed for {}", check.name, output.display())
                 };
                 failures
                     .entry((*source).clone())
@@ -362,7 +357,7 @@ pub trait VerificationGate {
 }
 
 pub struct Gate1Local;
-/// Cheap manifest-bound admission for a subsequent Photos import.
+/// Structural readiness only. Photos submission also requires full local verification.
 pub struct Gate1ImportReady;
 pub struct Gate2Import;
 pub struct Gate3Deep;
@@ -2714,7 +2709,16 @@ mod tests {
         let ready = super::Gate1ImportReady.run(&ctx);
         assert!(ready.passed, "{ready:?}");
         marker.apply_gate1(&ready);
-        assert!(!marker.gate1_checks.metadata.0 && !marker.gate1_checks.decode.0);
+        assert!(!marker.gate1_checks.all_passed());
+        assert!(
+            crate::fast_img::import_media_outputs_with_checkpointed_library_verifier(
+                &mut marker,
+                false
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("full local Gate 1")
+        );
         marker.stage = super::FastImgStageName::ImportComplete;
         let mut saved = serde_json::to_value(&marker).unwrap();
         let _ = saved["gate1_checks"]
@@ -3159,7 +3163,7 @@ mod tests {
         let result = super::gate_result(checks);
         let failures = result.isolated_source_failures(&ctx).unwrap();
         assert_eq!(failures.keys().collect::<Vec<_>>(), vec!["bad.jpg"]);
-        assert!(failures["bad.jpg"].contains("Gate 1 metadata"));
+        assert!(failures["bad.jpg"].starts_with("metadata failed for "));
         assert!(!result.passed);
         for index in 0..result.checks.len() {
             let mut incomplete = result.clone();
@@ -4731,6 +4735,18 @@ pub struct Gate1Checks {
     pub decode: CheckPassed,
 }
 
+impl Gate1Checks {
+    #[must_use]
+    pub const fn all_passed(&self) -> bool {
+        self.count.0
+            && self.size.0
+            && self.blake3.0
+            && self.metadata.0
+            && self.orient.0
+            && self.decode.0
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Gate2Checks {
@@ -5162,6 +5178,13 @@ pub struct WorkingCopyMarker {
     /// Primary fast-img Photos assets, including UUIDs needed for fresh resume verification.
     #[serde(default)]
     pub photos_imported_assets: Vec<LibraryAssetRecord>,
+    /// Historical receipts for failed sources, never active delivery or deletion authority.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_unique_marker_map"
+    )]
+    pub withheld_photos_receipts: BTreeMap<String, LibraryAssetRecord>,
     /// Repair records remain audit evidence after the current receipt is replaced.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) photos_repair_history: Vec<PhotosRepairRecord>,
@@ -5406,6 +5429,7 @@ impl WorkingCopyMarker {
             tier2_imported_assets: Vec::new(),
             tier2_in_progress: false,
             photos_imported_assets: Vec::new(),
+            withheld_photos_receipts: BTreeMap::new(),
             photos_repair_history: Vec::new(),
             photos_submission_history: Some(PhotosSubmissionHistory {
                 schema: 1,
@@ -5678,10 +5702,25 @@ impl WorkingCopyMarker {
             }
         }
 
+        for (source, asset) in &self.withheld_photos_receipts {
+            validate_marker_relative_path("withheld Photos output", &asset.rel_path)?;
+            asset.validate_original_quarantine_binding(false)?;
+            if self.photos_library_path.is_none()
+                || !self.failed_sources.contains_key(source)
+                || !primary_paths.insert(asset.rel_path.as_str())
+                || asset.photos_uuid.as_deref().is_none_or(str::is_empty)
+            {
+                return Err(
+                    "withheld Photos receipt lacks a unique failed source and library binding"
+                        .into(),
+                );
+            }
+        }
         let mut photos_uuids = BTreeSet::new();
         for asset in self
             .photos_imported_assets
             .iter()
+            .chain(self.withheld_photos_receipts.values())
             .chain(&self.tier2_imported_assets)
         {
             if let Some(uuid) = asset.photos_uuid.as_deref()

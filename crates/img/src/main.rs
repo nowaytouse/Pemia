@@ -51,7 +51,7 @@ use foundation::modern_ui::{colors, symbols};
 use foundation::pipeline::verification::{
     Blake3Entry, FastImgEncodingParameters, FastImgProcessingContract, FastImgStageName,
     FinalInputObservation, FinalVerificationInputs, Gate1Checks, Gate1ImportReady, Gate1Local,
-    Gate2Checks, Gate2Final, Gate3Checks, GateResult, LibraryHandle, PipelineCtx,
+    Gate1WorkProofs, Gate2Checks, Gate2Final, Gate3Checks, GateResult, LibraryHandle, PipelineCtx,
     SkippedSourceEntry, VerificationGate, WorkingCopyMarker, encode_complete_or_later,
     gate1_complete_or_later, import_complete_or_later, marker_checks_from_result,
     output_prepared_or_later, prepare_photos_working_copy_parent, read_marker,
@@ -10531,13 +10531,13 @@ fn fast_img_prepare_verified_source_deletion(
             _ => anyhow::bail!("unsupported fast-img output format {expected_format:?}"),
         };
         println!(
-            "[VERIFY  ] final {format_label} delete proofs pending {pending} · parallel {parallelism} {tool_label} checks"
+            "[VERIFY  ] {format_label} source recovery proofs pending {pending} · parallel {parallelism} {tool_label} checks"
         );
         tracing::info!(
             target: "fast_img_delete",
             pending,
             parallelism,
-            "fast-img final {} delete proof verification start",
+            "fast-img {} source recovery verification start",
             format_label
         );
         let started = Instant::now();
@@ -15487,6 +15487,82 @@ struct FastImgDeliveryContext<'a> {
     removed_files: &'a mut Vec<PathBuf>,
 }
 
+// Legacy readiness-only imports may already have Photos receipts for rejected outputs.
+// Keep those receipts as history, outside the active delivery and cleanup inventories.
+fn fast_img_hold_saved_metadata_failures(
+    marker: &mut WorkingCopyMarker,
+    failures: &BTreeMap<String, String>,
+    current_sources: &BTreeMap<String, String>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        fast_img_marker_has_complete_import_proof(marker)
+            && marker.photos_library_path.is_some()
+            && !foundation::fast_img_store::photos_repair_active(marker)
+            && !foundation::fast_img_store::inspect_primary_cleanup_evidence(
+                marker,
+                current_sources
+            )?,
+        "cannot separate saved Photos failures during repair or cleanup"
+    );
+    let mut next = marker.clone();
+    let mut rejected = BTreeMap::new();
+    for (source, reason) in failures {
+        let entry = next
+            .blake3_log
+            .remove(source)
+            .context("missing saved source proof")?;
+        anyhow::ensure!(
+            current_sources.get(source) == Some(&entry.src),
+            "saved Photos source changed before metadata review"
+        );
+        rejected.insert(entry.out_rel.context("missing saved output path")?, source);
+        next.failed_sources.insert(
+            source.clone(),
+            SkippedSourceEntry {
+                src: entry.src,
+                reason: format!("Photos receipt retained; Gate 2 local {reason}"),
+            },
+        );
+    }
+    next.photos_imported_assets.retain(|asset| {
+        if let Some(source) = rejected.remove(&asset.rel_path) {
+            next.withheld_photos_receipts
+                .insert(source.clone(), asset.clone());
+            return false;
+        }
+        true
+    });
+    next.encoded_count = next.blake3_log.len();
+    next.stage = FastImgStageName::ImportComplete;
+    next.gate2_checks = Gate2Checks::default();
+    next.gate3_checks = Gate3Checks::default();
+    next.error = None;
+    anyhow::ensure!(
+        rejected.is_empty() && fast_img_marker_has_complete_import_proof(&next),
+        "saved Photos receipts do not cover the remaining outputs"
+    );
+    write_marker_atomic(&next)?;
+    *marker = next;
+    for source in failures.keys() {
+        let failed = &marker.failed_sources[source];
+        log_file_failure_with_source_hash(
+            "img",
+            &marker.src_dir.join(source),
+            &failed.reason,
+            Some("local_verification_failed"),
+            FileFailurePhase::LocalVerification,
+            Some(&failed.src),
+        );
+        println!("{}", fast_img_file_failure_line(source, &failed.reason));
+    }
+    println!(
+        "[GATE 2  ] retained {} failed source(s) and their Photos receipts; rechecking {} remaining item(s)",
+        failures.len(),
+        marker.encoded_count
+    );
+    Ok(())
+}
+
 fn fast_img_record_local_gate_failures(
     marker: &mut WorkingCopyMarker,
     failures: std::collections::BTreeMap<String, String>,
@@ -15995,53 +16071,90 @@ fn fast_img_run_verification_and_delivery_pipeline_inner(
         || (local_only && marker.stage != FastImgStageName::CleanupComplete)
         || (!local_only && !import_complete_or_later(&marker.stage))
     {
-        runtime_cli::check_tool_runtime_snapshot()?;
-        marker.gate1_checks = Gate1Checks::default();
-        if local_only {
-            println!("[GATE 1  ] strict local output verification");
-        } else {
-            println!(
-                "[GATE 1  ] Photos import readiness: manifest and readable nonempty outputs; fresh hash, metadata, orientation and decode deferred to Gate 2"
-            );
-        }
         let mode = foundation::BatchErrorMode::current();
-        let ctx = fast_img_pipeline_ctx(marker, expected_count, None, output_format);
-        let mut gate1 = if local_only {
-            let absent = marker
-                .blake3_log
-                .keys()
-                .filter(|rel| !current_source_hashes.contains_key(*rel))
-                .cloned()
-                .collect();
-            local_metadata_inputs = Some(FinalVerificationInputs::capture(&ctx, &absent)?);
-            Gate1Local.run_local_metadata(&ctx, mode)
-        } else {
-            Gate1ImportReady.run(&ctx)
-        };
-        if local_only && (gate1.passed || fast_img_gate_was_only_interrupted(&gate1)) {
-            foundation::batch_control::checkpoint()?;
-        }
-        if gate1.passed {
+        let interrupted_import = !local_only && marker.stage == FastImgStageName::Importing;
+        let work = Gate1WorkProofs::default();
+        let mut retried = false;
+        loop {
             runtime_cli::check_tool_runtime_snapshot()?;
-        } else {
-            runtime_cli::check_tool_runtime_after_failure()?;
-        }
-        print_gate_result("GATE 1", &gate1);
-        marker.apply_gate1(&gate1);
-        write_marker_atomic(marker)?;
-        if !gate1.passed && !mode.is_fail_fast() {
+            let ctx = fast_img_pipeline_ctx(marker, expected_count, None, output_format);
+            let mut readiness_failed = false;
+            let gate1 = if local_only {
+                println!("[GATE 1  ] strict local output verification");
+                let absent = marker
+                    .blake3_log
+                    .keys()
+                    .filter(|rel| !current_source_hashes.contains_key(*rel))
+                    .cloned()
+                    .collect();
+                local_metadata_inputs = Some(FinalVerificationInputs::capture(&ctx, &absent)?);
+                Gate1Local.run_local_metadata(&ctx, mode)
+            } else {
+                println!("[GATE 1  ] verifying local sources and outputs before Photos import");
+                let ready = Gate1ImportReady.run(&ctx);
+                readiness_failed = !ready.passed;
+                if readiness_failed || expected_count == 0 {
+                    ready
+                } else if completed_cleanup.is_some() {
+                    let (result, inputs) = fast_img_fresh_final_local_checks(
+                        marker,
+                        expected_count,
+                        output_format,
+                        current_source_hashes,
+                        true,
+                    )?;
+                    local_metadata_inputs = Some(inputs);
+                    result
+                } else {
+                    local_metadata_inputs =
+                        Some(FinalVerificationInputs::capture(&ctx, &BTreeSet::new())?);
+                    Gate1Local.run_with_error_mode_and_work(&ctx, mode, marker, &work)
+                }
+            };
+            if local_only && (gate1.passed || fast_img_gate_was_only_interrupted(&gate1)) {
+                foundation::batch_control::checkpoint()?;
+            }
+            if gate1.passed {
+                runtime_cli::check_tool_runtime_snapshot()?;
+            } else {
+                runtime_cli::check_tool_runtime_after_failure()?;
+            }
+            print_gate_result("GATE 1", &gate1);
+            marker.gate1_checks = Gate1Checks::default();
+            marker.apply_gate1(&gate1);
+            // A local recheck cannot erase a possibly submitted Photos transaction.
+            if interrupted_import {
+                marker.stage = FastImgStageName::Importing;
+            }
+            write_marker_atomic(marker)?;
+            if gate1.passed {
+                break;
+            }
+            if retried
+                || mode.is_fail_fast()
+                || interrupted_import
+                || completed_cleanup.is_some()
+                || fast_img_may_have_primary_photos_submission(marker)
+            {
+                anyhow::bail!(
+                    "Gate 1 failed: {}; wc preserved at {}",
+                    marker_checks_from_result(&gate1),
+                    working_copy.display()
+                );
+            }
             let failures = if local_only {
                 gate1.isolated_local_metadata_failures(&ctx)
-            } else {
+            } else if readiness_failed {
                 gate1.isolated_readiness_failures(&ctx)
+            } else {
+                gate1.isolated_source_failures(&ctx)
             }
             .context("Gate 1 cannot safely isolate this failure; outputs and sources retained")?;
+            if let Some(inputs) = &local_metadata_inputs {
+                inputs.verify_unchanged()?;
+            }
             let isolated = fast_img_record_local_gate_failures(marker, failures)?;
-            expected_count = fast_img_effective_expected_count(
-                marker,
-                source_jpegs.len(),
-                resume_local_delivery_for_shortest_path.0,
-            );
+            expected_count = marker.expected_output_count();
             println!(
                 "[GATE 1  ] retained {isolated} failed source(s); fully verifying {expected_count} remaining output(s)"
             );
@@ -16053,39 +16166,7 @@ fn fast_img_run_verification_and_delivery_pipeline_inner(
                     fast_img_result::FileFailures::primary(marker.failed_sources.len()).into(),
                 );
             }
-            let remaining = fast_img_pipeline_ctx(marker, expected_count, None, output_format);
-            gate1 = if local_only {
-                let absent = marker
-                    .blake3_log
-                    .keys()
-                    .filter(|rel| !current_source_hashes.contains_key(*rel))
-                    .cloned()
-                    .collect();
-                local_metadata_inputs =
-                    Some(FinalVerificationInputs::capture(&remaining, &absent)?);
-                Gate1Local.run_local_metadata(&remaining, mode)
-            } else {
-                Gate1ImportReady.run(&remaining)
-            };
-            if local_only && (gate1.passed || fast_img_gate_was_only_interrupted(&gate1)) {
-                foundation::batch_control::checkpoint()?;
-            }
-            if gate1.passed {
-                runtime_cli::check_tool_runtime_snapshot()?;
-            } else {
-                runtime_cli::check_tool_runtime_after_failure()?;
-            }
-            print_gate_result("GATE 1", &gate1);
-            marker.apply_gate1(&gate1);
-            write_marker_atomic(marker)?;
-        }
-        if !gate1.passed {
-            // @ANCHOR:no-silent-gate-fail — every gate fail surfaces CheckDetail per check to UI/log
-            anyhow::bail!(
-                "Gate 1 failed: {}; wc preserved at {}",
-                marker_checks_from_result(&gate1),
-                working_copy.display()
-            );
+            retried = true;
         }
     }
 
@@ -16200,6 +16281,22 @@ fn fast_img_run_verification_and_delivery_pipeline_inner(
         );
         None
     } else {
+        if expected_count > 0 {
+            // Discard the preflight proof. Only the fresh post-import proof can authorize cleanup.
+            let proof = fast_img_prepare_verified_source_deletion(marker, src_dir, strategy)
+                .context("Gate 1 source recovery check failed before Photos import")?;
+            anyhow::ensure!(
+                proof.absent.is_empty() || completed_cleanup.is_some(),
+                "Gate 1 source disappeared before Photos import"
+            );
+            fast_img_check_primary_delivery_admission(marker, source_jpegs, None)?;
+            local_metadata_inputs
+                .as_ref()
+                .context("missing pre-import observations")?
+                .verify_unchanged()?;
+            runtime_cli::check_tool_runtime_snapshot()?;
+            foundation::batch_control::checkpoint()?;
+        }
         let reconcile_interrupted_import = marker.stage == FastImgStageName::Importing;
         if !reconcile_interrupted_import {
             marker.stage = FastImgStageName::Importing;
@@ -16253,21 +16350,43 @@ fn fast_img_run_verification_and_delivery_pipeline_inner(
     let _uncached_verification = foundation::common_utils::UncachedVerificationScope::new()?;
     let final_gate = (|| -> anyhow::Result<FastImgPreparedSourceDeletion> {
         foundation::batch_control::checkpoint()?;
-        if resuming_completed_import {
-            fast_img_review_saved_photos(marker)
-                .context("Gate 2 saved Photos identifier review; sources retained")?;
-        }
         println!(
             "[GATE 2  ] final verification: fresh local checks, then current Photos resources"
         );
         runtime_cli::check_tool_runtime_snapshot()?;
-        let (local, final_inputs) = fast_img_fresh_final_local_checks(
+        let (mut local, mut final_inputs) = fast_img_fresh_final_local_checks(
             marker,
             expected_count,
             output_format,
             current_source_hashes,
             completed_cleanup.is_some(),
         )?;
+        if resuming_completed_import
+            && completed_cleanup.is_none()
+            && !marker.gate1_checks.metadata.0
+            && local.has_completed_file_failures(foundation::BatchErrorMode::current())
+            && local
+                .checks
+                .iter()
+                .all(|check| check.passed || check.name == "metadata")
+        {
+            let ctx = fast_img_pipeline_ctx(marker, expected_count, None, output_format);
+            let failures = local.isolated_source_failures(&ctx)?;
+            if failures.len() < expected_count {
+                runtime_cli::check_tool_runtime_after_failure()?;
+                foundation::batch_control::checkpoint()?;
+                final_inputs.verify_unchanged()?;
+                fast_img_hold_saved_metadata_failures(marker, &failures, current_source_hashes)?;
+                expected_count = marker.expected_output_count();
+                (local, final_inputs) = fast_img_fresh_final_local_checks(
+                    marker,
+                    expected_count,
+                    output_format,
+                    current_source_hashes,
+                    false,
+                )?;
+            }
+        }
         if local.passed || fast_img_gate_was_only_interrupted(&local) {
             foundation::batch_control::checkpoint()?;
         }
@@ -16292,6 +16411,12 @@ fn fast_img_run_verification_and_delivery_pipeline_inner(
             foundation::fast_img::bind_marker_to_selected_photos_library(marker)
                 .context("reverify and bind the resumed Photos delivery to its active library")?;
         }
+        if resuming_completed_import {
+            fast_img_check_primary_delivery_admission(marker, source_jpegs, None)?;
+            final_inputs.verify_unchanged()?;
+            fast_img_review_saved_photos(marker)
+                .context("Gate 2 saved Photos identifier review; sources retained")?;
+        }
         let final_candidates = build_fast_img_output_import_candidates(marker)?;
         let read_current_originals = |marker: &WorkingCopyMarker| {
             reverify_media_outputs_in_library_with_quarantine(
@@ -16306,6 +16431,7 @@ fn fast_img_run_verification_and_delivery_pipeline_inner(
         if let Err(foundation::unified_error::ImgQualityError::Other(error)) = &fresh_result
             && error.is::<foundation::fast_img::MissingPhotosIdentifiers>()
         {
+            final_inputs.verify_unchanged()?;
             fast_img_review_saved_photos(marker)?;
             fresh_result = read_current_originals(marker);
         }
@@ -24948,6 +25074,77 @@ mod fast_img_hardening_tests {
         )?;
 
         assert_eq!(resolved, wc.join("trip/day1/a.JXL"));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_photos_metadata_rejection_keeps_receipts_out_of_cleanup() -> anyhow::Result<()> {
+        if isolated_failed_retry_test()? {
+            return Ok(());
+        }
+        let root = TempDir::new()?;
+        let _home = fast_img_marker_state_test_env(root.path());
+        let canonical = root.path().canonicalize()?;
+        let src = canonical.join("source");
+        let output = canonical.join("output");
+        let library = canonical.join("synthetic.photoslibrary");
+        for path in [&src, &output, &library] {
+            std::fs::create_dir(path)?;
+        }
+        let mut marker = WorkingCopyMarker::new(src.clone(), output.clone(), 2);
+        marker.stage = FastImgStageName::ImportComplete;
+        marker.photos_library_path = Some(library);
+        marker.gate1_checks.count = true.into();
+        marker.encoded_count = 2;
+        let mut sources = std::collections::BTreeMap::new();
+        for name in ["good", "bad"] {
+            let rel = format!("{name}.jpg");
+            let out = format!("{name}.JXL");
+            std::fs::write(src.join(&rel), name)?;
+            std::fs::write(output.join(&out), name)?;
+            let hash = foundation::common_utils::calculate_blake3_hash(&src.join(&rel))?;
+            sources.insert(rel.clone(), hash.clone());
+            marker.blake3_log.insert(
+                rel,
+                Blake3Entry {
+                    src: hash.clone(),
+                    out: hash.clone(),
+                    out_rel: Some(out.clone()),
+                    library_asset: Some(hash.clone()),
+                },
+            );
+            marker.photos_imported_assets.push(LibraryAssetRecord {
+                rel_path: out,
+                blake3: hash,
+                photos_uuid: Some(format!("synthetic-{name}")),
+                ..Default::default()
+            });
+        }
+        super::write_marker_atomic(&marker)?;
+        let failed =
+            std::collections::BTreeMap::from([("bad.jpg".to_owned(), "metadata".to_owned())]);
+        let stale = marker.clone();
+        assert!(
+            super::fast_img_hold_saved_metadata_failures(&mut marker, &failed, &BTreeMap::new())
+                .is_err()
+        );
+        assert_eq!(marker, stale);
+        super::fast_img_hold_saved_metadata_failures(&mut marker, &failed, &sources)?;
+        let saved = foundation::pipeline::verification::read_marker(&output)?;
+        assert_eq!(saved, marker);
+        assert!(super::fast_img_marker_has_complete_import_proof(&saved));
+        assert_eq!(saved.expected_output_count(), 1);
+        assert_eq!(
+            saved.photos_imported_assets,
+            stale.photos_imported_assets[..1]
+        );
+        assert_eq!(
+            saved.withheld_photos_receipts["bad.jpg"],
+            stale.photos_imported_assets[1]
+        );
+        assert!(super::write_marker_atomic(&stale).is_err());
+        assert_eq!(std::fs::read(src.join("bad.jpg"))?, b"bad");
+        assert_eq!(std::fs::read(output.join("bad.JXL"))?, b"bad");
         Ok(())
     }
 

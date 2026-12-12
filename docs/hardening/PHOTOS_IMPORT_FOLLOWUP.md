@@ -14,10 +14,16 @@ All benchmark media is generated; no private originals belong in this repository
   initial path stops the affected delivery. For older tasks, a fingerprinted
   native request can establish the original destination. A historical name
   alone cannot establish which of two same-named albums received a submission.
-- On a resumed primary import, Gate 2 checks the saved identifiers against the bound
-  Photos library before repeating local byte and pixel proofs. A missing identifier
-  pauses cleanup and prompts the GUI user to reimport just the missing items, recheck
-  the library after a manual restore, or keep the files and end this run. Repair
+- Before submitting encoded IMG files, Gate 1 checks the local delivery and
+  recovery proofs. A verified subset can proceed after individual failures are
+  recorded and the reduced inventory passes again. Advanced conversions with
+  source deletion enabled also run their local cleanup checks before import.
+  These checks never authorize deletion.
+- On a resumed primary import, Gate 2 repeats local byte, metadata and recovery
+  checks before reviewing saved Photos identifiers or requesting a repair.
+  A missing identifier pauses cleanup and prompts the GUI user to reimport
+  just the missing items, recheck the library after a manual restore, or keep
+  the files and end this run. Repair
   targets the recorded library and album identifier and checks the working copy against
   its saved digest before submission. On interruption, the same task reconciles its
   saved repair journal before sending more media. Strict final verification still

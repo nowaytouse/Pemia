@@ -1781,6 +1781,45 @@ fn write_snapshot_at_with_evidence(
             }
         }
 
+        if marker.withheld_photos_receipts != old.withheld_photos_receipts {
+            let previously_imported: BTreeMap<_, _> = old
+                .photos_imported_assets
+                .iter()
+                .map(|asset| (asset.rel_path.as_str(), asset))
+                .collect();
+            for (source, receipt) in &marker.withheld_photos_receipts {
+                if !old.withheld_photos_receipts.contains_key(source) {
+                    ensure!(
+                        previously_imported.get(receipt.rel_path.as_str()) == Some(&receipt)
+                            && old.blake3_log.get(source).is_some_and(|entry| entry
+                                .out_rel
+                                .as_ref()
+                                == Some(&receipt.rel_path)
+                                && entry.out == receipt.blake3
+                                && marker
+                                    .failed_sources
+                                    .get(source)
+                                    .is_some_and(|failed| failed.src == entry.src)),
+                        "Withheld Photos receipt must match the original source and output"
+                    );
+                }
+            }
+        }
+        ensure!(
+            marker.withheld_photos_receipts.is_empty()
+                || old.photos_library_path == marker.photos_library_path,
+            "Withheld Photos receipts cannot change libraries"
+        );
+        ensure!(
+            old.withheld_photos_receipts
+                .iter()
+                .all(
+                    |(source, receipt)| marker.withheld_photos_receipts.get(source)
+                        == Some(receipt)
+                        && old.failed_sources.get(source) == marker.failed_sources.get(source)
+                ),
+            "Saved Photos receipts for failed sources cannot be removed or replaced"
+        );
         ensure!(
             old.tier2_failed_sources
                 .iter()
@@ -1817,6 +1856,10 @@ fn write_snapshot_at_with_evidence(
             .checked_add(1)
             .context("Fast IMG state revision overflow")?
     } else {
+        ensure!(
+            marker.withheld_photos_receipts.is_empty(),
+            "Withheld Photos receipts require an existing import checkpoint"
+        );
         ensure!(
             marker
                 .photos_submission_history()

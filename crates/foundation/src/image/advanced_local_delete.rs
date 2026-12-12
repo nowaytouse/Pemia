@@ -73,12 +73,20 @@ pub fn finish(
     finish_locked(&marker, run_id, verify_extra, &|_, _| Ok(()))
 }
 
-pub(crate) fn finish_locked(
-    marker: &WorkingCopyMarker,
+pub(super) struct VerifiedPair<'a> {
+    relative: &'a str,
+    before: &'a crate::checkpoint::DeliveryInputs,
+    input: PathBuf,
+    delivered: PathBuf,
+    source_proof: FinalInputObservation,
+    output_proof: FinalInputObservation,
+}
+
+pub(super) fn prepare_locked<'a>(
+    marker: &'a WorkingCopyMarker,
     run_id: &str,
     verify_extra: &impl Fn(&Path, &Path) -> Result<()>,
-    before_delete: &impl Fn(&Path, &Path) -> Result<()>,
-) -> Result<usize> {
+) -> Result<Vec<VerifiedPair<'a>>> {
     ensure!(
         marker.strategy == "advanced-photos" && marker.delete_source == Some(true),
         "source cleanup was not authorized for this task"
@@ -106,13 +114,9 @@ pub(crate) fn finish_locked(
         .map(|(rel, _)| source.join(rel))
         .collect::<Vec<_>>();
     let index = crate::metadata::XmpSidecarIndex::capture_xmp_and_aae(&paths)?;
-    let mut verified: Vec<(
-        PathBuf,
-        PathBuf,
-        FinalInputObservation,
-        FinalInputObservation,
-    )> = Vec::new();
-    for (relative, (_, before)) in items.iter().copied() {
+    let mut verified = Vec::with_capacity(items.len());
+    for (relative, (_, before)) in items {
+        crate::batch_control::checkpoint()?;
         let entry = marker
             .blake3_log
             .get(relative)
@@ -155,21 +159,46 @@ pub(crate) fn finish_locked(
                 )?;
             }
         }
-        verified.push((input, delivered, source_proof, output_proof));
+        verified.push(VerifiedPair {
+            relative,
+            before,
+            input,
+            delivered,
+            source_proof,
+            output_proof,
+        });
     }
+    Ok(verified)
+}
+
+pub(crate) fn finish_locked(
+    marker: &WorkingCopyMarker,
+    run_id: &str,
+    verify_extra: &impl Fn(&Path, &Path) -> Result<()>,
+    before_delete: &impl Fn(&Path, &Path) -> Result<()>,
+) -> Result<usize> {
+    let _uncached = crate::common_utils::UncachedVerificationScope::new()?;
+    let verified = prepare_locked(marker, run_id, verify_extra)?;
+    let source = &marker.src_dir;
     let mut deleted = 0;
-    for ((relative, (_, before)), (input, delivered, source_proof, output_proof)) in
-        items.iter().copied().zip(verified)
+    for VerifiedPair {
+        relative,
+        before,
+        input,
+        delivered,
+        source_proof,
+        output_proof,
+    } in verified
     {
         (|| -> Result<()> {
             crate::batch_control::checkpoint()?;
             let index = crate::metadata::XmpSidecarIndex::capture_xmp_and_aae(std::slice::from_ref(&input))?;
-            ensure!(&crate::checkpoint::DeliveryInputs::capture(&source, &input, &index)? == before, "source or companion changed before cleanup");
+            ensure!(&crate::checkpoint::DeliveryInputs::capture(source, &input, &index)? == before, "source or companion changed before cleanup");
             source_proof.verify_unchanged()?;
             output_proof.verify_unchanged()?;
             before_delete(&input, &delivered)?;
             let index = crate::metadata::XmpSidecarIndex::capture_xmp_and_aae(std::slice::from_ref(&input))?;
-            ensure!(&crate::checkpoint::DeliveryInputs::capture(&source, &input, &index)? == before, "source or companion changed during final custody verification");
+            ensure!(&crate::checkpoint::DeliveryInputs::capture(source, &input, &index)? == before, "source or companion changed during final custody verification");
             source_proof.verify_unchanged()?;
             output_proof.verify_unchanged()?;
             crate::checkpoint::safe_delete_original_observed(&input, &delivered, 1, &source_proof, &output_proof)?;
@@ -295,8 +324,11 @@ mod tests {
 
         let no_extra = |_: &Path, _: &Path| anyhow::bail!("unsupported conversion");
         assert!(finish(&source, &output, "another-run", &no_extra).is_err());
+        assert_eq!(prepare_locked(&marker, "run-one", &no_extra)?.len(), 1);
+        assert_eq!(std::fs::read(&input)?, gif);
         let sidecar = source.join("example.xmp");
         std::fs::write(&sidecar, b"new companion")?;
+        assert!(prepare_locked(&marker, "run-one", &no_extra).is_err());
         assert!(finish(&source, &output, "run-one", &no_extra).is_err());
         assert_eq!(std::fs::read(&input)?, gif);
         std::fs::remove_file(sidecar)?;

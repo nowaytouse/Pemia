@@ -354,13 +354,7 @@ impl Report {
         let delivered = if photos {
             gate3_complete_or_later(&marker.stage)
         } else {
-            gate1_complete_or_later(&marker.stage)
-                && marker.gate1_checks.count.0
-                && marker.gate1_checks.size.0
-                && marker.gate1_checks.blake3.0
-                && marker.gate1_checks.metadata.0
-                && marker.gate1_checks.orient.0
-                && marker.gate1_checks.decode.0
+            gate1_complete_or_later(&marker.stage) && marker.gate1_checks.all_passed()
         };
         let primary_succeeded = if delivered {
             marker.blake3_log.len()
@@ -613,13 +607,8 @@ impl Report {
             final_photos_quarantine_observation: None,
             primary_readiness_complete: gate1_complete_or_later(&marker.stage),
             primary_verification_complete: !marker.blake3_log.is_empty()
-                && gate1_complete_or_later(&marker.stage)
-                && marker.gate1_checks.count.0
-                && marker.gate1_checks.size.0
-                && marker.gate1_checks.blake3.0
-                && marker.gate1_checks.metadata.0
-                && marker.gate1_checks.orient.0
-                && marker.gate1_checks.decode.0,
+                && delivered
+                && marker.gate1_checks.all_passed(),
             discovery_outcome: None,
             photos_import_activity: None,
             succeeded,
@@ -1000,6 +989,27 @@ mod tests {
             },
         );
         marker
+    }
+
+    #[test]
+    fn passing_preimport_checks_cannot_certify_photos_delivery() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut marker = partial_marker(root.path(), 1);
+        marker.gate1_checks = verified_local_checks();
+        for stage in [
+            FastImgStageName::Gate1Passed,
+            FastImgStageName::ImportComplete,
+            FastImgStageName::Gate3Failed,
+        ] {
+            marker.stage = stage;
+            let report = Report::from_marker(&marker, true, &[], 0, None)?;
+            assert!(!report.primary_verification_complete);
+            assert_eq!(report.succeeded, 0);
+            assert_eq!(report.unprocessed, 1);
+        }
+        marker.stage = FastImgStageName::Gate3Passed;
+        assert!(Report::from_marker(&marker, true, &[], 0, None)?.primary_verification_complete);
+        Ok(())
     }
 
     #[test]

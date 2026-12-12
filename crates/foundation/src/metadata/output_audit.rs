@@ -1918,6 +1918,13 @@ mod tests {
         for text in [
             b"EXIF:Orientation\x006".as_slice(),
             b"parameters\0first=value\nsecond=value",
+            b"Thumb::URI\0file:///synthetic/fixture.png",
+            b"Thumb::MTime\x001700000000",
+            b"Thumb::Size\x001024",
+            b"Thumb::Mimetype\0image/png",
+            b"Thumb::Image::Width\x0016",
+            b"Thumb::Image::Height\x0016",
+            b"Thumb::Document::Pages\x001",
         ] {
             let mut chunk = u32::try_from(text.len()).unwrap().to_be_bytes().to_vec();
             chunk.extend_from_slice(b"tEXt");
@@ -1975,6 +1982,11 @@ mod tests {
         assert_eq!(tags["XMP-dc:Rights"], "Synthetic copyright");
         assert_eq!(tags["XMP-dc:Description"], "Synthetic description");
         assert_eq!(tags["XMP-pemiaPNG:TextEXIFOrientationValue"], "6");
+        assert_eq!(
+            tags["XMP-pemiaPNG:TextThumbURIValue"],
+            "file:///synthetic/fixture.png"
+        );
+        assert_eq!(tags["XMP-pemiaPNG:TextThumbMTimeValue"], "1700000000");
         assert_eq!(
             tags["XMP-pemiaPNG:TextParametersValue"],
             "first=value\nsecond=value"

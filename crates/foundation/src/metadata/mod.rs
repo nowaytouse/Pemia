@@ -94,6 +94,22 @@ const PNG_TO_XMP: &[(&str, &str)] = &[
     ("PNG:Datetimestamp", "XMP-pemiaPNG:TextDatetimestampValue"),
     ("PNG:Parameters", "XMP-pemiaPNG:TextParametersValue"),
     ("PNG:Disclaimer", "XMP-pemiaPNG:TextDisclaimerValue"),
+    (
+        "PNG:ThumbDocumentPages",
+        "XMP-pemiaPNG:TextThumbDocumentPagesValue",
+    ),
+    (
+        "PNG:ThumbImageHeight",
+        "XMP-pemiaPNG:TextThumbImageHeightValue",
+    ),
+    (
+        "PNG:ThumbImageWidth",
+        "XMP-pemiaPNG:TextThumbImageWidthValue",
+    ),
+    ("PNG:ThumbMTime", "XMP-pemiaPNG:TextThumbMTimeValue"),
+    ("PNG:ThumbMimetype", "XMP-pemiaPNG:TextThumbMimetypeValue"),
+    ("PNG:ThumbSize", "XMP-pemiaPNG:TextThumbSizeValue"),
+    ("PNG:ThumbURI", "XMP-pemiaPNG:TextThumbURIValue"),
     ("PNG:PNGWarning", "XMP-pemiaPNG:TextPNGWarningValue"),
     ("PNG:ExifColorSpace", "XMP-pemiaPNG:TextExifColorSpaceValue"),
     (

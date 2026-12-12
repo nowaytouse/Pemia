@@ -3142,6 +3142,14 @@ pub fn import_media_outputs_with_checkpointed_library_verifier(
     marker: &mut WorkingCopyMarker,
     reconcile_existing: bool,
 ) -> Result<LibraryHandle> {
+    if marker.strategy != "advanced-photos"
+        && !marker.blake3_log.is_empty()
+        && !marker.gate1_checks.all_passed()
+    {
+        return Err(ImgQualityError::AnalysisError(
+            "Photos import requires full local Gate 1 verification of encoded outputs".into(),
+        ));
+    }
     let _photos_import_lock = acquire_photos_import_lock()?;
     let selected = checkpoint_photos_library(marker)?;
     #[cfg(not(target_os = "macos"))]

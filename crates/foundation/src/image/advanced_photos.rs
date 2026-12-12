@@ -461,6 +461,12 @@ pub fn finish(
         });
     }
     verify_sources(&marker, run_id)?;
+    let cleanup_requested = delete_source && converted_this_run > 0;
+    if cleanup_requested {
+        // Discard local proofs before import. Only a fresh check with Photos custody can delete.
+        super::advanced_local_delete::prepare_locked(&marker, run_id, extra)
+            .context("Gate 1 advanced source recovery check failed before Photos import")?;
+    }
     crate::fast_img::import_media_outputs_with_checkpointed_library_verifier(&mut marker, true)?;
     let candidates = crate::fast_img::build_fast_img_output_import_candidates(&marker)?;
     ensure!(
@@ -482,7 +488,7 @@ pub fn finish(
         "advanced Photos re-verification is incomplete"
     );
     verify_sources(&marker, run_id)?;
-    let source_deleted = if delete_source && converted_this_run > 0 {
+    let source_deleted = if cleanup_requested {
         let candidates_by_path: std::collections::HashMap<_, _> = candidates
             .iter()
             .map(|candidate| (candidate.path.as_path(), candidate))

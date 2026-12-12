@@ -291,7 +291,11 @@ filesystem/checkpoint journaling or complete failed-only retry.
 
 Photos delivery has two major verification gates. Gate 1 checks the local
 inventory, nonempty sizes, complete BLAKE3 identities, metadata, orientation and
-independent rendering decode. A filtered retry within the same running task can
+independent rendering decode before submitting any encoded IMG output to Photos.
+The same recovery proof required for cleanup is tested before submission and then
+discarded. In continue-on-error mode, independently identified file failures
+are retained and the remaining inventory must pass again. Ambiguous ownership,
+changed inputs and incomplete checks stop submission. A filtered retry can
 reuse successful per-file work only after rehashing the source, output and both
 XMP companions. Failed, interrupted or changed-input results are never reused.
 This bounded memory memo is advisory; it is not persistent tool authority or
@@ -306,6 +310,12 @@ fresh verification. Pending source deletion still requires the current attempt's
 typed integrity proof and the last content-drift guard at removal. Legacy saved
 Gate 2/deep-scan/Gate 3 stage names remain readable for recovery, but cannot bypass
 this final gate or authorize a new cleanup attempt from an old success flag.
+
+When resuming a readiness-only Photos import, a complete manifest with isolated
+metadata failures can be split before cleanup starts. The failed sources and
+their Photos receipts stay together as history. A fresh full check of the
+remaining pairs and their Photos originals must pass before any source removal.
+Do not split a task during a Photos repair or after cleanup has started.
 
 The final phase explicitly disables reusable proof reads and writes process-wide,
 including worker threads, tool-health observations and decoder-version audit
