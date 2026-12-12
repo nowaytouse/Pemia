@@ -113,6 +113,40 @@ const PNG_TO_XMP: &[(&str, &str)] = &[
     ("PNG:PNGWarning", "XMP-pemiaPNG:TextPNGWarningValue"),
     ("PNG:ExifColorSpace", "XMP-pemiaPNG:TextExifColorSpaceValue"),
     (
+        "PNG:ExifDateTimeOriginal",
+        "XMP-pemiaPNG:TextExifDateTimeOriginalValue",
+    ),
+    ("PNG:ExifDateTime", "XMP-pemiaPNG:TextExifDateTimeValue"),
+    (
+        "PNG:ExifUserComment",
+        "XMP-pemiaPNG:TextExifUserCommentValue",
+    ),
+    (
+        "PNG:ExifImageLength",
+        "XMP-pemiaPNG:TextExifImageLengthValue",
+    ),
+    ("PNG:ExifImageWidth", "XMP-pemiaPNG:TextExifImageWidthValue"),
+    (
+        "PNG:ExifLightSource",
+        "XMP-pemiaPNG:TextExifLightSourceValue",
+    ),
+    ("PNG:ExifSoftware", "XMP-pemiaPNG:TextExifSoftwareValue"),
+    (
+        "PNG:ExifSubSecTimeOriginal",
+        "XMP-pemiaPNG:TextExifSubSecTimeOriginalValue",
+    ),
+    (
+        "PNG:ExifImageUniqueID",
+        "XMP-pemiaPNG:TextExifImageUniqueIDValue",
+    ),
+    ("PNG:Icccopyright", "XMP-pemiaPNG:TextIcccopyrightValue"),
+    ("PNG:Iccdescription", "XMP-pemiaPNG:TextIccdescriptionValue"),
+    (
+        "PNG:Generation_time",
+        "XMP-pemiaPNG:TextGeneration_timeValue",
+    ),
+    ("PNG:GenerationTime", "XMP-pemiaPNG:TextGenerationTimeValue"),
+    (
         "PNG:ExifExifImageLength",
         "XMP-pemiaPNG:TextExifExifImageLengthValue",
     ),

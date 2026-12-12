@@ -810,6 +810,9 @@ fn synthetic_avif_with_av1c(av1c_flags: u8) -> Vec<u8> {
     push_box(&mut data, *b"ftyp", b"avif\0\0\0\0");
     let mut meta = vec![0; 4];
     push_box(&mut meta, *b"pitm", &[0, 0, 0, 0, 0, 1]);
+    let mut iinf = vec![0, 0, 0, 0, 0, 1];
+    push_box(&mut iinf, *b"infe", b"\x02\0\0\0\0\x01\0\0av01\0");
+    push_box(&mut meta, *b"iinf", &iinf);
     let mut ipco = Vec::new();
     push_box(&mut ipco, *b"av1C", &[0x81, 0, av1c_flags, 0]);
     let mut iprp = Vec::new();

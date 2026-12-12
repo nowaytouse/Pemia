@@ -105,6 +105,12 @@ struct HistoryFileFailure: Codable, Hashable {
         if failure_phase == .encodeOrPublish, detected_format == .jpeg, reason_code == "jpeg_missing_eoi" {
             return localized("history.file_failure.retry.incomplete_jpeg")
         }
+        if failure_phase == .admission, detected_format == .avif, reason_code == "avif_grid_dimensions" {
+            return localized("history.file_failure.retry.avif_grid_dimensions")
+        }
+        if failure_phase == .admission, detected_format == .png, reason_code == "png_trailing_data" {
+            return localized("history.file_failure.retry.png_trailing_data")
+        }
         return localized("history.file_failure.retry.unknown")
     }
 
@@ -112,6 +118,10 @@ struct HistoryFileFailure: Codable, Hashable {
         switch reason_code {
         case "jpeg_lossless_encode_unavailable": localized("history.file_failure.reason.jpeg_lossless_encode_unavailable")
         case "jpeg_missing_eoi": localized("history.file_failure.reason.jpeg_missing_eoi")
+        case "png_trailing_data" where failure_phase == .admission:
+            localized("history.file_failure.reason.png_trailing_data")
+        case "avif_grid_dimensions" where failure_phase == .admission:
+            localized("history.file_failure.reason.avif_grid_dimensions")
         case "cleanup_input_changed": localized("history.file_failure.reason.cleanup_input_changed")
         case "cleanup_inspection_failed": localized("history.file_failure.reason.cleanup_inspection_failed")
         case "cleanup_journal_failed": localized("history.file_failure.reason.cleanup_journal_failed")
@@ -11218,6 +11228,11 @@ func runProcessingHistorySelfTests() throws {
     let identityEntry = identityAudit.entries[0]
     try require(try HistoryFileFailure.parse(markerLine, context: identityEntry.context!, invocations: identityEntry.invocations, pipeline: "IMG")?.source_path == exactPath,
                 "File marker parser lost Unicode, newline, quotes, or the explicit invocation relation")
+    let gridMarker = markerValue.merging(["failure_phase": "admission", "reason_code": "avif_grid_dimensions", "detected_format": "avif"]) { _, new in new }
+    let gridFailure = try HistoryFileFailure.decode(payload("MFB_FILE_FAILURE", gridMarker))
+    try require(gridFailure?.userReason == localized("history.file_failure.reason.avif_grid_dimensions")
+                && gridFailure?.retryGuidance == localized("history.file_failure.retry.avif_grid_dimensions"),
+                "AVIF grid admission lost its failure reason or recovery instructions")
     var incompleteMarker = markerValue
     incompleteMarker["detected_format"] = "jpeg"
     incompleteMarker["failure_phase"] = "encode_or_publish"

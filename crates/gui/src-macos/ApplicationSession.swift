@@ -82,26 +82,22 @@ final class ApplicationSession {
         return .acquired(session)
     }
 
-    /// Older receipts contain absolute paths. An existing state directory stays at its recorded location.
     static var productionStateRoot: URL {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let old = home.appendingPathComponent(".modern_format_boost", isDirectory: true)
-        let hasReceipts = FileManager.default.fileExists(atPath: old.appendingPathComponent("state").path)
-            || FileManager.default.fileExists(atPath: old.appendingPathComponent("logs").path)
-        return hasReceipts ? old : home.appendingPathComponent(".pemia", isDirectory: true)
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".pemia", isDirectory: true)
     }
 
     func childEnvironment(base: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
         var environment = base
         environment["FROM_APP"] = "1"
-        guard let debugRoot else {
-            environment["MFB_HOME_ROOT"] = base["MFB_HOME_ROOT"] ?? Self.productionStateRoot.path
-            return environment
+        // Smart Build supplies an isolated root for the background self-test.
+        guard role != .backgroundSelfTest else { return environment }
+        let root = debugRoot ?? Self.productionStateRoot
+        environment["MFB_HOME_ROOT"] = root.path
+        environment["MFB_LOG_DIR"] = root.appendingPathComponent("logs").path
+        environment["MFB_LOG_DIRECTORY"] = environment["MFB_LOG_DIR"]
+        if let debugRoot {
+            environment["TMPDIR"] = debugRoot.appendingPathComponent("tmp").path
         }
-        environment["MFB_HOME_ROOT"] = debugRoot.path
-        environment["MFB_LOG_DIR"] = debugRoot.appendingPathComponent("logs").path
-        environment["MFB_LOG_DIRECTORY"] = debugRoot.appendingPathComponent("logs").path
-        environment["TMPDIR"] = debugRoot.appendingPathComponent("tmp").path
         return environment
     }
 

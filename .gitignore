@@ -65,7 +65,7 @@ CHANGELOG_OLD.txt
 photos_import_large_batch.rs
 !crates/dev/tests/smoke/photos_import_large_batch.rs
 
-# App-specific runtime/temp data (.modern_format_boost anywhere in workspace)
+# Prevent accidental commits of private data from retired installations.
 **/.modern_format_boost/
 
 # --- Comprehensive Media Block (Image, Video, Audio) ---
@@ -283,7 +283,6 @@ crates/gui/src-tauri/gen/
 # Cache, temp libraries & coverage
 .tmp_lib/
 target/.tmp_lib/
-crates/.modern_format_boost/.tmp_lib/
 .pytest_cache/
 .mypy_cache/
 *.profraw

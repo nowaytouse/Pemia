@@ -6158,6 +6158,23 @@ fn scan_fast_img_sources_unchecked(
                                 error.to_string().replace(char::is_control, " ")
                             ),
                         }
+                        let code = match *reason {
+                            foundation::image::format_detect::AVIF_GRID_DIMENSIONS => {
+                                Some("avif_grid_dimensions")
+                            }
+                            foundation::image::png_validation::PNG_TRAILING_DATA => {
+                                Some("png_trailing_data")
+                            }
+                            _ => None,
+                        };
+                        log_file_failure_with_source_hash(
+                            "img",
+                            path,
+                            reason,
+                            code,
+                            FileFailurePhase::Admission,
+                            modern_probe_failures.hashes.get(&rel).map(String::as_str),
+                        );
                         println!("{}", fast_img_file_failure_line(&rel, reason));
                     } else {
                         modern_probe_failures.hashes.remove(&rel);

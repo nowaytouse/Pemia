@@ -627,6 +627,10 @@ pub fn validate_jpeg_forensic(path: &Path) -> Result<ForensicFormatCheck> {
     validate_format_forensic(path, FormatKind::Jpeg)
 }
 
+/// Stable, path-free reason for a strict AVIF grid rejection.
+pub const AVIF_GRID_DIMENSIONS: &str =
+    "AVIF grid dimensions are not aligned to the chroma subsampling. Original retained.";
+
 fn validate_format_with_tool(
     path: &Path,
     policy: ForensicFormatTool,
@@ -683,6 +687,20 @@ fn validate_format_with_tool(
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
+    // avifdec can print "Image decoded" before rejecting the grid. Only its
+    // failure status and the specific diagnostic establish this failure.
+    if policy.format == FormatKind::Avif
+        && stdout
+            .lines()
+            .chain(stderr.lines())
+            .map(str::trim)
+            .any(|line| {
+                line.starts_with("* Grid image width (")
+                    && line.contains("shall be even if chroma is subsampled in that dimension")
+            })
+    {
+        return Err(forensic_validation_error(AVIF_GRID_DIMENSIONS.to_owned()));
+    }
     Err(forensic_validation_error(format!(
         "forensic validation failed for {} using {} ({}, status={}): stdout={} stderr={}",
         path.display(),

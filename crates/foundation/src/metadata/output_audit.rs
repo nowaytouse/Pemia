@@ -1925,6 +1925,19 @@ mod tests {
             b"Thumb::Image::Width\x0016",
             b"Thumb::Image::Height\x0016",
             b"Thumb::Document::Pages\x001",
+            b"exif:DateTimeOriginal\0literal ExifDateTimeOriginal",
+            b"exif:DateTime\0literal ExifDateTime",
+            b"exif:UserComment\0literal ExifUserComment",
+            b"exif:ImageLength\0literal ExifImageLength",
+            b"exif:ImageWidth\0literal ExifImageWidth",
+            b"exif:LightSource\0literal ExifLightSource",
+            b"exif:Software\0literal ExifSoftware",
+            b"exif:SubSecTimeOriginal\0literal ExifSubSecTimeOriginal",
+            b"exif:ImageUniqueID\0literal ExifImageUniqueID",
+            b"icc:copyright\0literal Icccopyright",
+            b"icc:description\0literal Iccdescription",
+            b"Generation_time\0literal Generation_time",
+            b"Generation time\0literal GenerationTime",
         ] {
             let mut chunk = u32::try_from(text.len()).unwrap().to_be_bytes().to_vec();
             chunk.extend_from_slice(b"tEXt");
@@ -1982,6 +1995,26 @@ mod tests {
         assert_eq!(tags["XMP-dc:Rights"], "Synthetic copyright");
         assert_eq!(tags["XMP-dc:Description"], "Synthetic description");
         assert_eq!(tags["XMP-pemiaPNG:TextEXIFOrientationValue"], "6");
+        for field in [
+            "ExifDateTimeOriginal",
+            "ExifDateTime",
+            "ExifUserComment",
+            "ExifImageLength",
+            "ExifImageWidth",
+            "ExifLightSource",
+            "ExifSoftware",
+            "ExifSubSecTimeOriginal",
+            "ExifImageUniqueID",
+            "Icccopyright",
+            "Iccdescription",
+            "Generation_time",
+            "GenerationTime",
+        ] {
+            assert_eq!(
+                tags[&format!("XMP-pemiaPNG:Text{field}Value")],
+                format!("literal {field}")
+            );
+        }
         assert_eq!(
             tags["XMP-pemiaPNG:TextThumbURIValue"],
             "file:///synthetic/fixture.png"

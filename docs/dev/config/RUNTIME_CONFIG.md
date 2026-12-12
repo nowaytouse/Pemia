@@ -93,6 +93,16 @@ Existing JXL delivery prepares its reserved output's nested parent directory
 before atomic publication. Reconstruction, candidate, or metadata failures
 retain the original.
 
+For static AVIF input, IMG requires a successful strict decode. It follows
+the primary item and its grid references, ignoring unrelated thumbnails.
+Shared 4:2:0 or 4:2:2 color subsampling qualifies for original-format
+delivery. For grids without that evidence, IMG inspects AV1 quantization
+on up to 16 tiles per grid. One proven quantized tile establishes loss.
+Larger grids and grids with inconclusive evidence stay at source. Only a
+simple still with complete plane and color evidence can enter lossless
+JXL encoding. A rejected grid is a file failure, distinct from an
+undetermined compression type.
+
 Fast AVIF keeps its own Q search and locator/final Speed domains; JXL D/E does
 not substitute for Q/Speed. Its metadata policy is separate from archival JXL.
 

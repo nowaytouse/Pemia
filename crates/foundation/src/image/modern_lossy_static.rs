@@ -228,9 +228,8 @@ fn probe_static(
 
 /// Result of a tier-2 scan: admitted candidates plus per-file probe failures.
 ///
-/// A probe failure (unreadable or non-standard modern media) quarantines that
-/// file with an explicit reason instead of aborting the whole scan — the same
-/// retention doctrine as the fast-img source scan.
+/// A failed probe retains the original in place and records the reason.
+/// Other sources can still be admitted.
 #[derive(Debug, Default)]
 pub struct ModernLossyStaticScan {
     pub candidates: Vec<ModernLossyStaticCandidate>,
@@ -253,7 +252,7 @@ impl ModernLossyStaticScan {
 /// Scan `file_paths` under `src_root` for tier-2 import candidates.
 ///
 /// Files that are not eligible (wrong format, animated, lossless) are skipped.
-/// Files whose probe fails (parse/decode/hash errors) are quarantined in
+/// Files whose probe fails (parse/decode/hash errors) are recorded in
 /// `probe_failures` with the failure reason; they never abort the scan and
 /// never masquerade as candidates.
 pub fn scan_modern_lossy_static_candidates(
@@ -324,9 +323,13 @@ fn scan_static_sources(
                     target: "modern_lossy_static",
                     path = %path.display(),
                     error = %err,
-                    "modern lossy static probe failed; quarantining file"
+                    "static image admission failed; source retained"
                 );
-                scan.probe_failures.push((path.clone(), err.to_string()));
+                let reason = match err {
+                    ImgQualityError::AnalysisError(reason) => reason,
+                    other => other.to_string(),
+                };
+                scan.probe_failures.push((path.clone(), reason));
             }
         }
     }
@@ -493,6 +496,11 @@ fn require_forensic_result_when_available(
                 tool = %check.tool,
                 "forensic format validation passed before compression probe"
             );
+        }
+        Some(Err(ImgQualityError::AnalysisError(reason)))
+            if reason == super::format_detect::AVIF_GRID_DIMENSIONS =>
+        {
+            return Err(ImgQualityError::AnalysisError(reason));
         }
         Some(Err(err)) => {
             return Err(ImgQualityError::AnalysisError(format!(

@@ -215,7 +215,7 @@ pub fn ensure_parent_dir_exists(file_path: &Path) -> Result<()> {
 }
 
 /// Returns the user's global project cache directory
-/// (~/.`modern_format_boost/cache`/). Creates the directory if it doesn't
+/// (`~/.pemia/cache/`). Creates the directory if it doesn't
 /// exist.
 ///
 /// # Errors

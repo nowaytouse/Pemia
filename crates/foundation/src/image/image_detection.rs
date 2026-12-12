@@ -36,9 +36,9 @@
 //! - **TIFF**: Compression tag (259) across ALL IFDs; JPEG (6,7)→lossy,
 //!   others→lossless. Supports both standard TIFF and `BigTIFF` (0x002B). No
 //!   tag → assumed lossless.
-//! - **AVIF**: every av1C record must prove 4:2:0/4:2:2 before a lossy verdict;
-//!   4:4:4/monochrome remains unknown because pixel format does not prove AV1
-//!   quantization state. Err when required structure is missing/malformed.
+//! - **AVIF**: check the primary image or all referenced grid tiles for shared
+//!   4:2:0/4:2:2 chroma evidence. For simple stills, inspect the coded AV1 planes
+//!   before deciding on 4:4:4 or monochrome. Never infer losslessness from depth.
 //! - **HEIC**: every hvcC record must prove 4:2:0/4:2:2, or a sole RExt/SCC
 //!   record must prove PPS bypass disabled. Monochrome/4:4:4 with bypass
 //!   permission remains unknown. Err when hvcC is malformed.
@@ -4297,7 +4297,7 @@ pub(super) fn detect_avif_compression(
     validated_static: bool,
 ) -> Result<CompressionType> {
     let data = super::modern_lossy_static::read_static_probe_input(path)?;
-    let header = crate::image_formats::avif::classify_compression(&data, path)?;
+    let (header, tiles) = crate::image_formats::avif::compression_evidence(&data, path)?;
     // A metadata-only buffer can describe chroma, but contains no frame to inspect.
     if header != CompressionType::Unknown
         || ![*b"mdat", *b"idat"]
@@ -4317,7 +4317,7 @@ pub(super) fn detect_avif_compression(
             super::format_detect::FormatKind::Avif,
         )?;
     }
-    let codec = super::avif_lossless::proven_static_compression(path, &data)?;
+    let codec = super::avif_lossless::proven_static_compression(path, &data, tiles)?;
     // The delivery scan already rehashes admitted sources. Bind a standalone
     // verdict to the bytes the external frame probes were asked to inspect too.
     if !validated_static

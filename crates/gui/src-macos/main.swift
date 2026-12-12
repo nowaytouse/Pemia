@@ -134,7 +134,6 @@ private func savedInterfaceZoom(_ preferences: UserDefaults) -> Int {
     let value = preferences.integer(forKey: zoomPreferenceKey)
     return interfaceZoomSteps.contains(value) ? value : defaultInterfaceZoom
 }
-private let historyPreferenceKey = "MFBGuiHistoryDirectory"
 
 @MainActor
 private final class ProcessingResultNotifier: NSObject, UNUserNotificationCenterDelegate {
@@ -313,19 +312,13 @@ private var historyDirectory: URL {
 }
 
 private func initialHistoryDirectory(
-    preferences: UserDefaults,
-    environment: [String: String] = ProcessInfo.processInfo.environment
+    environment: [String: String] = ApplicationSession.current?.childEnvironment() ?? ProcessInfo.processInfo.environment
 ) -> URL {
     if let path = environment["MFB_LOG_DIR"], path.hasPrefix("/") {
         return URL(fileURLWithPath: path, isDirectory: true)
     }
     if let path = environment["MFB_HOME_ROOT"], path.hasPrefix("/") {
         return URL(fileURLWithPath: path, isDirectory: true).appendingPathComponent("logs", isDirectory: true)
-    }
-    // Debug may inspect existing history, but all generated state uses its private child environment.
-    let historyPreferences = isDebugWindow ? UserDefaults.standard : preferences
-    if let path = historyPreferences.string(forKey: historyPreferenceKey), path.hasPrefix("/") {
-        return URL(fileURLWithPath: path, isDirectory: true)
     }
     return historyDirectory
 }
@@ -2825,7 +2818,7 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
     private let historyOverview = NSTextField(wrappingLabelWithString: "")
     private let historyIntegrity = NSTextField(wrappingLabelWithString: "")
     private var historyBackupDirectory: URL {
-        initialHistoryDirectory(preferences: preferences)
+        initialHistoryDirectory()
     }
     private var cacheStore: (url: URL, schema: Int)?
     private var cacheLabels: [String: NSTextField] = [:]
@@ -9688,7 +9681,7 @@ private final class AppController: NSObject, NSWindowDelegate {
     init(preferences: UserDefaults = guiPreferences) {
         self.preferences = preferences
         developerMode = preferences.bool(forKey: developerPreferenceKey)
-        resolvedHistoryDirectory = initialHistoryDirectory(preferences: preferences)
+        resolvedHistoryDirectory = initialHistoryDirectory()
         window = NSWindow(
             contentRect: NSRect(
                 x: 0,
@@ -11816,7 +11809,6 @@ private final class AppController: NSObject, NSWindowDelegate {
             let encoded = Data(line.dropFirst("MFB_LOG_DIRECTORY=".count).utf8)
             if let path = try? JSONDecoder().decode(String.self, from: encoded), path.hasPrefix("/") {
                 resolvedHistoryDirectory = URL(fileURLWithPath: path, isDirectory: true)
-                preferences.set(path, forKey: historyPreferenceKey)
                 historyButton.toolTip = privacyEnabled ? localized("button.history") : path
             }
         }
@@ -16389,7 +16381,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         clearBatchLog()
         guard fileProgressRow.isHidden, fileProgress.event == nil,
               !logView.string.contains("previous batch sentinel"),
-              logView.string.contains(initialHistoryDirectory(preferences: preferences).path) else {
+              logView.string.contains(initialHistoryDirectory().path) else {
             throw HostError(message: "Batch logs were not cleared with a history location")
         }
         appendLog("MFB_LOG_DIRECTORY=\"/tmp/backend-resolved-logs\"")
@@ -17957,16 +17949,12 @@ private func runSelfTest() -> Int32 {
                 }
             }
             preferences.set(DiagnosticLevel.trace.rawValue, forKey: DiagnosticLevel.guiKey)
-            guard initialHistoryDirectory(preferences: preferences, environment: [:]) == historyDirectory else {
-                throw HostError(message: "History default did not resolve the logs directory")
+            guard ApplicationSession.productionStateRoot.lastPathComponent == ".pemia",
+                  initialHistoryDirectory(environment: [:]) == historyDirectory,
+                  initialHistoryDirectory(environment: ["MFB_HOME_ROOT": "/tmp/custom-home"]).path == "/tmp/custom-home/logs",
+                  initialHistoryDirectory(environment: ["MFB_LOG_DIR": "/tmp/explicit-logs", "MFB_HOME_ROOT": "/tmp/custom-home"]).path == "/tmp/explicit-logs" else {
+                throw HostError(message: "History directory does not match the active state root")
             }
-            preferences.set("/tmp/saved-history", forKey: historyPreferenceKey)
-            guard initialHistoryDirectory(preferences: preferences, environment: [:]).path == "/tmp/saved-history",
-                  initialHistoryDirectory(preferences: preferences, environment: ["MFB_HOME_ROOT": "/tmp/custom-home"]).path == "/tmp/custom-home/logs",
-                  initialHistoryDirectory(preferences: preferences, environment: ["MFB_LOG_DIR": "/tmp/explicit-logs", "MFB_HOME_ROOT": "/tmp/custom-home"]).path == "/tmp/explicit-logs" else {
-                throw HostError(message: "History directory overrides or remembered backend path regressed")
-            }
-            preferences.removeObject(forKey: historyPreferenceKey)
             preferences.set("8", forKey: MediaSetting.imgJpegEffort.preferenceKey)
             let beforeSettingsRead = preferences.persistentDomain(forName: suite)! as NSDictionary
             let independent = MediaSettings(preferences: preferences)

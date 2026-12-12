@@ -448,7 +448,7 @@ pub fn hash_path_to_hex(path: &Path) -> Result<String> {
 /// Attempts to acquire an exclusive advisory lock for a specific directory.
 ///
 /// The lock file is stored in a central location
-/// (~/.`modern_format_boost/locks`/) hashed by the directory's absolute path to
+/// (`~/.pemia/locks/`) hashed by the directory's absolute path to
 /// avoid polluting the user's data.
 ///
 /// # Errors

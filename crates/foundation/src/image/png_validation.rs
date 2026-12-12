@@ -18,6 +18,9 @@ pub const ENV_ENABLE_PNG_HEURISTIC: &str = "MFB_ENABLE_PNG_HEURISTIC";
 /// Default effort for genuine PNG → lossless JXL encoding.
 pub const PNG_LOSSLESS_JXL_EFFORT: u8 = 10;
 
+/// Unaccounted bytes cannot be silently discarded when archiving a PNG.
+pub const PNG_TRAILING_DATA: &str = "PNG has trailing data after IEND";
+
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 /// Inspect physical PNG chunk headers without reading compressed pixels.
@@ -277,7 +280,7 @@ pub fn parse_apng_animation(data: &[u8]) -> Result<Option<ApngAnimationInfo>> {
                     return Err(invalid_png("PNG IEND appeared before any IDAT chunk"));
                 }
                 if next != data.len() {
-                    return Err(invalid_png("PNG has trailing data after IEND"));
+                    return Err(invalid_png(PNG_TRAILING_DATA));
                 }
                 saw_iend = true;
             }

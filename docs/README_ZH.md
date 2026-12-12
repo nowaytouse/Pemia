@@ -24,6 +24,6 @@ Pemia 是面向 macOS 的媒体优化应用。打开 **Pemia.app**，点击首�
 
 macOS 版本依赖 Homebrew 的 x264、vvenc、vvdec、libheif 等媒体库。具体操作还会调用 cjxl、djxl、ffmpeg 和 ExifTool。
 
-新安装将运行数据保存到 `~/.pemia`。已有安装可沿用原状态目录以继续未完成的任务。
+Pemia 只使用 `~/.pemia` 存放运行数据，处理记录位于 `~/.pemia/logs`。旧目录里的任务不会自动迁移或续跑。仍需恢复的工作副本请单独保留。
 
 [英文首页](../README.md) · [更新日志](CHANGELOG.md) · [文档索引](README.md)

@@ -18,7 +18,7 @@ For staged Photos delivery, Gate 1 checks readiness for import. Gate 2 independe
 
 ## Logs and settings
 
-GUI diagnostics default to warnings. File logging defaults to debug. Both thresholds can be changed independently. Archive settings group Photos library binding, final verification and external tool policy. Resumed imports check the saved library before submission. Selecting a different library stops the import and preserves the checkpoint. Performance settings offer a responsiveness preference. Developer mode exposes processing timeouts and diagnostic controls. New installations keep runtime data in `~/.pemia`. An existing installation can continue using its original state root so its saved jobs can resume.
+GUI diagnostics default to warnings. File logging defaults to debug. Both thresholds can be changed independently. Archive settings group Photos library binding, final verification and external tool policy. Resumed imports check the saved library before submission. Selecting a different library stops the import and preserves the checkpoint. Performance settings offer a responsiveness preference. Developer mode exposes processing timeouts and diagnostic controls. Pemia uses `~/.pemia` for runtime data and `~/.pemia/logs` for history. It does not import or resume tasks from older directories. Keep any recovery copies you may still need.
 
 ## Building on macOS
 

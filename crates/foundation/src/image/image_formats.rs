@@ -988,10 +988,10 @@ pub(super) mod heif_items {
         table.is_empty().then_some(items)
     }
 
-    fn hevc_image_items(meta: &[u8], primary: u32) -> Option<HashSet<u32>> {
+    fn coded_image_items(meta: &[u8], primary: u32, coded: [u8; 4]) -> Option<HashSet<u32>> {
         let types = item_table(meta)?;
         match &types.get(&primary)?.0 {
-            b"hvc1" => return Some(HashSet::from([primary])),
+            kind if *kind == coded => return Some(HashSet::from([primary])),
             b"grid" => {}
             _ => return None,
         }
@@ -1029,23 +1029,33 @@ pub(super) mod heif_items {
         let tiles = tiles?;
         if tiles
             .iter()
-            .any(|id| types.get(id).map(|(kind, _)| *kind) != Some(*b"hvc1"))
+            .any(|id| types.get(id).map(|(kind, _)| *kind) != Some(coded))
         {
             return None;
         }
         Some(tiles)
     }
 
+    pub(in crate::image) fn primary_codec_property(data: &[u8], codec: [u8; 4]) -> Option<&[u8]> {
+        primary_codec(data, codec).map(|(property, _)| property)
+    }
+
     // Require exactly one matching association for each contributing item.
     // Extra configurations belonging to thumbnails do not affect the verdict.
-    pub(in crate::image) fn primary_codec_property(data: &[u8], codec: [u8; 4]) -> Option<&[u8]> {
+    pub(in crate::image) fn primary_codec(
+        data: &[u8],
+        codec: [u8; 4],
+    ) -> Option<(&[u8], Vec<u32>)> {
         let meta = unique_child(data, *b"meta")?.strip_prefix(&[0; 4])?;
         let primary = primary_id(meta)?;
-        let mut wanted = if codec == *b"hvcC" {
-            hevc_image_items(meta, primary)?
-        } else {
-            HashSet::from([primary])
+        let item_type = match &codec {
+            b"hvcC" => *b"hvc1",
+            b"av1C" => *b"av01",
+            _ => return None,
         };
+        let mut wanted = coded_image_items(meta, primary, item_type)?;
+        let grid = !wanted.contains(&primary);
+        let mut tiles = Vec::new();
         let properties = unique_child(meta, *b"iprp")?;
         let mut ipco = unique_child(properties, *b"ipco")?;
         let mut records = Vec::new();
@@ -1075,7 +1085,8 @@ pub(super) mod heif_items {
             if !seen.insert(id) {
                 return None;
             }
-            if !wanted.remove(&id) {
+            // A derived grid cannot supply a codec property on behalf of its tiles.
+            if !(wanted.remove(&id) || grid && id == primary) {
                 continue;
             }
             let mut item_codec = None;
@@ -1092,6 +1103,15 @@ pub(super) mod heif_items {
                     return None;
                 }
             }
+            if grid && id == primary {
+                if item_codec.is_some() {
+                    return None;
+                }
+                continue;
+            }
+            if grid {
+                tiles.push(id);
+            }
             let index = item_codec?;
             if common.replace(index).is_some_and(|prior| prior != index) {
                 return None;
@@ -1100,7 +1120,7 @@ pub(super) mod heif_items {
         if !wanted.is_empty() || !ipma.is_empty() {
             return None;
         }
-        records.get(common? - 1).copied().flatten()
+        Some((records.get(common? - 1).copied().flatten()?, tiles))
     }
 
     /// Exclude hidden or derived image items that libheif can omit from its handles.
@@ -1142,6 +1162,13 @@ pub mod avif {
         data: &[u8],
         path: &Path,
     ) -> Result<crate::image_detection::CompressionType> {
+        compression_evidence(data, path).map(|(compression, _)| compression)
+    }
+
+    pub(in crate::image) fn compression_evidence(
+        data: &[u8],
+        path: &Path,
+    ) -> Result<(crate::image_detection::CompressionType, Vec<u32>)> {
         use crate::image_detection::CompressionType;
 
         let av1c_boxes = find_all_box_data_recursive(data, *b"av1C");
@@ -1161,13 +1188,14 @@ pub mod avif {
         }
 
         // AV1 signals x=y=1 for monochrome too, with no chroma plane to subsample.
-        let Some(primary) = super::heif_items::primary_codec_property(data, *b"av1C") else {
-            return Ok(CompressionType::Unknown);
+        let Some((primary, tiles)) = super::heif_items::primary_codec(data, *b"av1C") else {
+            return Ok((CompressionType::Unknown, Vec::new()));
         };
-        Ok(match primary[2] & 0x1c {
+        let compression = match primary[2] & 0x1c {
             0x08 | 0x0c => CompressionType::Lossy,
             _ => CompressionType::Unknown,
-        })
+        };
+        Ok((compression, tiles))
     }
 
     /// Classifies the compression of an AVIF file on disk.

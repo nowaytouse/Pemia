@@ -651,7 +651,7 @@ mod tests {
             "recheck" => assert_eq!(result.unwrap(), Some(PhotosRepairDecision::Recheck)),
             "cancel" => assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted),
             "malformed" | "trash" => {
-                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData)
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
             }
             "unavailable" => assert_eq!(result.unwrap(), None),
             _ => panic!("unknown case"),
