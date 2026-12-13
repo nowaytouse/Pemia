@@ -43,7 +43,6 @@ use crate::constants::{
     ANIMATED_IMAGE_EXPLORATION_SEGMENT_FRACTION,
     ANIMATED_IMAGE_EXPLORATION_SEGMENT_FRACTION_ULTIMATE, HEAVY_VIDEO_THRESHOLD_SECS,
     LONG_VIDEO_THRESHOLD_SECS, VERY_LONG_VIDEO_THRESHOLD_SECS, VMAF_SKIP_THRESHOLD_SECS,
-    VMAF_SKIP_THRESHOLD_ULTIMATE_SECS,
 };
 use crate::exploration_policy::{
     DomainCoordinate, ProbeOutcome, SizePolicy, TimelineDomain, VideoCodecDomain,
@@ -424,10 +423,7 @@ struct TrackingState {
 /// Diagnostic only — exploration accept/reject uses
 /// [`ExploreResult::pipeline_acceptable`](crate::ExploreResult::pipeline_acceptable),
 /// not this formatter.
-pub(crate) fn format_quality_check_line(
-    result: &ExploreResult,
-    quality_verification_skipped_for_format: bool,
-) -> String {
+pub(crate) fn format_quality_check_line(result: &ExploreResult) -> String {
     if result.uses_ultimate_quality_contract() {
         if result.ultimate_quality_passed.is_failed() {
             return crate::media_conversion_gate::explore_quality_check_failed_line(
@@ -477,10 +473,7 @@ pub(crate) fn format_quality_check_line(
             },
         };
     }
-    if quality_verification_skipped_for_format || result.quality_passed.is_skipped() {
-        if quality_verification_skipped_for_format {
-            return "   QualityCheck: N/A (GIF/size-only, quality not measured)".to_string();
-        }
+    if result.quality_passed.is_skipped() {
         return "   QualityCheck: N/A (quality not verified)".to_string();
     }
     "   QualityCheck: FAILED (quality not verified)".to_string()
@@ -637,7 +630,7 @@ impl<'a> ExploreSession<'a> {
 
         let _early_insight = Self::handle_early_insight(&result, &tracking);
 
-        let quality_verification_skipped_for_format = ExploreQualityVerifier {
+        ExploreQualityVerifier {
             input: self.input,
             output: self.output,
             probe_result: self.probe_result.as_ref(),
@@ -645,7 +638,7 @@ impl<'a> ExploreSession<'a> {
         }
         .verify(&mut result)?;
 
-        self.append_result_log_lines(&mut result, quality_verification_skipped_for_format)?;
+        self.append_result_log_lines(&mut result)?;
         self.log_gpu_mapping(&result);
         Ok(result.sealed())
     }
@@ -1243,11 +1236,7 @@ impl<'a> ExploreSession<'a> {
         false
     }
 
-    fn append_result_log_lines(
-        &self,
-        result: &mut ExploreResult,
-        quality_verification_skipped_for_format: bool,
-    ) -> Result<()> {
+    fn append_result_log_lines(&self, result: &mut ExploreResult) -> Result<()> {
         let output_size_actual = fs::metadata(self.output)
             .with_context(|| {
                 format!(
@@ -1298,10 +1287,7 @@ impl<'a> ExploreSession<'a> {
             "   Quality: N/A (quality check failed)".to_string()
         };
         result.log.push(quality_line);
-        result.log.push(format_quality_check_line(
-            result,
-            quality_verification_skipped_for_format,
-        ));
+        result.log.push(format_quality_check_line(result));
         Ok(())
     }
 
@@ -1337,7 +1323,7 @@ struct ExploreQualityVerifier<'a> {
 }
 
 impl ExploreQualityVerifier<'_> {
-    fn verify(&self, result: &mut ExploreResult) -> anyhow::Result<bool> {
+    fn verify(&self, result: &mut ExploreResult) -> anyhow::Result<()> {
         crate::log_info!(
             crate::infra::static_logs::messages::LABEL_PHASE_3,
             "Quality Verification"
@@ -1350,23 +1336,16 @@ impl ExploreQualityVerifier<'_> {
         let animated_lossless =
             is_animated_image && crate::float_compare::approx_eq_crf(result.optimal_crf, 0.0);
 
-        if self.flags.features.ultimate_mode {
-            if animated_lossless {
-                self.verify_animated_lossless(result);
-            } else {
-                self.run_ultimate_quality_gate(result, duration_opt)?;
-            }
-            return Ok(false);
-        }
         if animated_lossless {
             self.verify_animated_lossless(result);
-            return Ok(false);
+        } else if self.flags.features.ultimate_mode {
+            self.run_ultimate_quality_gate(result, duration_opt)?;
+        } else if is_animated_image {
+            self.verify_animated_ssim_all(result)?;
+        } else {
+            self.verify_standard_video(result, duration_opt)?;
         }
-        if is_animated_image {
-            return Ok(self.verify_animated_ssim_all(result));
-        }
-
-        Ok(self.verify_standard_video(result, duration_opt))
+        Ok(())
     }
 
     fn log_duration(duration_opt: Option<f64>) {
@@ -1756,194 +1735,86 @@ impl ExploreQualityVerifier<'_> {
         }
     }
 
-    fn verify_animated_ssim_all(&self, result: &mut ExploreResult) -> bool {
+    // A measurement error must leave exploration before the size-only or
+    // best-effort path can treat a previous candidate's score as final.
+    fn required_ssim_all(&self) -> Result<f64> {
+        let (y, u, v, all) = calculate_ssim_all(self.input, self.output)
+            .context("全通道 SSIM 核验失败，保留原件")?
+            .context("缺少有效的全通道 SSIM 结果，保留原件")?;
+        crate::log_info!(
+            crate::infra::static_logs::messages::LABEL_PHASE_3,
+            &format!("SSIM Y/U/V/All: {y:.4}/{u:.4}/{v:.4}/{all:.4}")
+        );
+        Self::log_chroma_gap("SSIM CHROMA LOSS", y, u, v);
+        Ok(all)
+    }
+
+    fn verify_animated_ssim_all(&self, result: &mut ExploreResult) -> Result<()> {
         crate::log_info!(
             crate::infra::static_logs::messages::LABEL_PHASE_3,
             "Animated input: using SSIM-All verification (ffmpeg ssim filter, GIF-compatible)"
         );
 
-        let ssim_all = match calculate_ssim_all(self.input, self.output) {
-            Ok(value) => value,
-            Err(err) => {
-                crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
-                    "explore_gpu_quality",
-                    format!("SSIM-All verification failed: {err}"),
-                );
-                result.quality_passed =
-                    CheckResult::Failed("SSIM-All verification failed".to_string());
-                return false;
-            }
-        };
-
-        if let Some((y, u, v, all)) = ssim_all {
-            crate::log_info!(
-                crate::infra::static_logs::messages::LABEL_PHASE_3,
-                &format!("SSIM Y/U/V/All: {y:.4}/{u:.4}/{v:.4}/{all:.4}")
-            );
-            let gif_threshold = result
-                .actual_min_ssim
-                .max(crate::constants::ANIMATED_SSIM_TARGET_MIN);
-            if all < gif_threshold {
-                crate::media_conversion_gate::explore_gpu_coarse_audit(
-                    "explore_gpu_quality",
-                    self.input,
-                    format!(
-                        "{}  SSIM ALL BELOW TARGET! {all:.4} < {gif_threshold:.2}",
-                        crf_fail_tag()
-                    ),
-                );
-                result.ms_ssim_passed = CheckResult::Failed("SSIM below target".into());
-            } else {
-                crate::log_info!(
-                    crate::infra::static_logs::messages::LABEL_PHASE_3,
-                    &format!(
-                        "{}  SSIM ALL TARGET MET: {all:.4} ≥ {gif_threshold:.2}",
-                        crf_pass_tag()
-                    )
-                );
-                result.ms_ssim_passed = CheckResult::Passed;
-            }
-            result.ms_ssim_score = Some(all);
-            false
-        } else {
-            result.log.push(format!(
-                "{} SSIM verification failed (Animated format) - accepting based on size \
-                 compression only",
-                crate::media_conversion_gate::ui_icon_pick(
-                    crate::modern_ui::symbols::WARNING,
-                    crate::modern_ui::symbols::plain::WARNING,
-                )
-            ));
-            result.ms_ssim_passed = CheckResult::NotChecked;
-            result.ms_ssim_score = None;
-            true
-        }
-    }
-
-    fn verify_standard_video(&self, result: &mut ExploreResult, duration_opt: Option<f64>) -> bool {
-        let threshold_secs = self.ms_ssim_duration_threshold_secs();
-        if let Some(duration) = duration_opt {
-            if duration <= threshold_secs || self.flags.validation.force_ms_ssim_long {
-                self.verify_fusion_quality(result, threshold_secs);
-                return false;
-            }
-
-            crate::log_info!(
-                crate::infra::static_logs::messages::LABEL_PHASE_3,
-                &format!(
-                    "Quality verification: long video (>{limit:.0}min), MS-SSIM skipped. Using \
-                     SSIM-All verification only.",
-                    limit = threshold_secs / 60.0_f64
-                )
-            );
-            self.verify_ssim_all_only(
-                result,
-                &format!(
-                    "{} ERROR: SSIM All calculation failed (long-video path). Refusing to mark as \
-                     passed.",
+        let all = self.required_ssim_all()?;
+        let gif_threshold = result
+            .actual_min_ssim
+            .max(crate::constants::ANIMATED_SSIM_TARGET_MIN);
+        if all < gif_threshold {
+            crate::media_conversion_gate::explore_gpu_coarse_audit(
+                "explore_gpu_quality",
+                self.input,
+                format!(
+                    "{}  SSIM ALL BELOW TARGET! {all:.4} < {gif_threshold:.2}",
                     crf_fail_tag()
                 ),
             );
-            return false;
-        }
-
-        crate::log_info!(
-            crate::infra::static_logs::messages::LABEL_PHASE_3,
-            "Using SSIM All verification (includes chroma)..."
-        );
-        self.verify_ssim_all_only(
-            result,
-            &format!(
-                "{} ERROR: SSIM All calculation failed (no duration path). Refusing to mark as \
-                 passed.",
-                crf_fail_tag()
-            ),
-        );
-        false
-    }
-
-    fn ms_ssim_duration_threshold_secs(&self) -> f64 {
-        if self.flags.features.ultimate_mode {
-            VMAF_SKIP_THRESHOLD_ULTIMATE_SECS.into()
+            result.ms_ssim_passed = CheckResult::Failed("SSIM below target".into());
         } else {
-            VMAF_SKIP_THRESHOLD_SECS.into()
-        }
-    }
-
-    fn verify_fusion_quality(&self, result: &mut ExploreResult, threshold_secs: f64) {
-        if self.flags.features.ultimate_mode {
             crate::log_info!(
                 crate::infra::static_logs::messages::LABEL_PHASE_3,
-                "Ultimate mode: skipping MS-SSIM/SSIM fusion (3D quality gate owns perceptual \
-                 validation)"
+                &format!(
+                    "{}  SSIM ALL TARGET MET: {all:.4} ≥ {gif_threshold:.2}",
+                    crf_pass_tag()
+                )
             );
-            return;
+            result.ms_ssim_passed = CheckResult::Passed;
         }
-        let threshold_min = threshold_secs / 60.0_f64;
-        crate::log_info!(
-            crate::infra::static_logs::messages::LABEL_PHASE_3,
-            &format!(
-                "Video within limit (≤{threshold_min:.0}min), enabling fusion quality \
-                 verification (MS-SSIM + SSIM)"
-            )
-        );
+        result.ms_ssim_score = Some(all);
+        Ok(())
+    }
 
+    fn verify_standard_video(
+        &self,
+        result: &mut ExploreResult,
+        duration: Option<f64>,
+    ) -> Result<()> {
+        let threshold_secs = f64::from(VMAF_SKIP_THRESHOLD_SECS);
+        let ms_ssim_avg = match duration {
+            Some(secs) if secs <= threshold_secs || self.flags.validation.force_ms_ssim_long => {
+                calculate_ms_ssim_yuv(self.input, self.output, threshold_secs.max(secs) / 60.0)
+                    .context("多尺度 SSIM 核验失败，保留原件")?
+                    .map(|(_, _, _, avg)| avg)
+            }
+            _ => {
+                crate::log_info!(
+                    crate::infra::static_logs::messages::LABEL_PHASE_3,
+                    "视频超出多尺度核验时限或缺少时长，使用全通道 SSIM"
+                );
+                None
+            }
+        };
+        let measurement = NormalQualityMeasurement {
+            ms_ssim_avg,
+            ssim_all: Some(self.required_ssim_all()?),
+        };
         let baseline = NormalQualityBaseline {
             explore_ssim: result.ssim,
             min_ssim_config: result.actual_min_ssim,
         };
-        let Ok(measurement) =
-            self.collect_fusion_measurement(threshold_secs / 60.0_f64, baseline.explore_ssim)
-        else {
-            crate::log_failure!(
-                crate::infra::static_logs::messages::LABEL_PHASE_3,
-                "Fusion quality verification aborted (MS-SSIM fail-closed)"
-            );
-            return;
-        };
         let evaluation = build_normal_quality_evaluation(baseline, measurement);
-
         Self::log_fusion_score_details(measurement, evaluation);
         Self::apply_fusion_evaluation(result, baseline, evaluation);
-    }
-
-    fn collect_fusion_measurement(
-        &self,
-        max_duration_min: f64,
-        explore_ssim: Option<f64>,
-    ) -> anyhow::Result<NormalQualityMeasurement> {
-        let ms_ssim_yuv_result = calculate_ms_ssim_yuv(self.input, self.output, max_duration_min)?;
-        let ssim_all_result = calculate_ssim_all(self.input, self.output)?;
-
-        let ssim_str =
-            crate::media_conversion_gate::ui_f64_or_na(explore_ssim, "gpu_coarse_explore_ssim", 6);
-        crate::log_info!(
-            crate::infra::static_logs::messages::LABEL_PHASE_3,
-            &format!("SSIM (explore / pre-processing ref): {ssim_str}")
-        );
-
-        let ms_ssim_avg = ms_ssim_yuv_result.map(|(y, u, v, avg)| {
-            crate::log_info!(
-                crate::infra::static_logs::messages::LABEL_PHASE_3,
-                &format!("MS-SSIM Y/U/V/Avg: {y:.4}/{u:.4}/{v:.4} / {avg:.4}")
-            );
-            Self::log_chroma_gap("MS-SSIM CHROMA DIFF", y, u, v);
-            avg
-        });
-
-        let ssim_all = ssim_all_result.map(|(y, u, v, all)| {
-            crate::log_info!(
-                crate::infra::static_logs::messages::LABEL_PHASE_3,
-                &format!("SSIM Y/U/V/All: {y:.4}/{u:.4}/{v:.4}/{all:.4}")
-            );
-            Self::log_chroma_gap("SSIM CHROMA LOSS", y, u, v);
-            all
-        });
-
-        Ok(NormalQualityMeasurement {
-            ms_ssim_avg,
-            ssim_all,
-        })
+        Ok(())
     }
 
     fn log_chroma_gap(label: &str, y: f64, u: f64, v: f64) {
@@ -2073,89 +1944,6 @@ impl ExploreQualityVerifier<'_> {
                     crate::modern_ui::symbols::plain::ERROR,
                 )
             ),
-        );
-        result.ms_ssim_passed = CheckResult::Failed("SSIM below target".into());
-        result.ms_ssim_score = None;
-    }
-
-    fn verify_ssim_all_only(&self, result: &mut ExploreResult, failure_message: &str) {
-        if self.flags.features.ultimate_mode {
-            crate::log_info!(
-                crate::infra::static_logs::messages::LABEL_PHASE_3,
-                "Ultimate mode: skipping SSIM-All verification (3D quality gate owns perceptual \
-                 validation)"
-            );
-            return;
-        }
-        let ssim_all = match calculate_ssim_all(self.input, self.output) {
-            Ok(value) => value,
-            Err(err) => {
-                crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
-                    "explore_gpu_quality",
-                    format!("SSIM-All verification failed: {err}"),
-                );
-                result.quality_passed =
-                    CheckResult::Failed("SSIM-All verification failed".to_string());
-                return;
-            }
-        };
-
-        if let Some((y, u, v, all)) = ssim_all {
-            crate::log_info!(
-                crate::infra::static_logs::messages::LABEL_PHASE_3,
-                &format!("SSIM Y/U/V/All: {y:.4}/{u:.4}/{v:.4}/{all:.4}")
-            );
-
-            let baseline = NormalQualityBaseline {
-                explore_ssim: result.ssim,
-                min_ssim_config: result.actual_min_ssim,
-            };
-            let evaluation = build_normal_quality_evaluation(
-                baseline,
-                NormalQualityMeasurement {
-                    ms_ssim_avg: None,
-                    ssim_all: Some(all),
-                },
-            );
-            let baseline_note =
-                crate::media_conversion_gate::ui_explore_ssim_ref_or_none(baseline.explore_ssim);
-
-            let ok = crate::media_conversion_gate::ui_icon_pick(
-                crate::modern_ui::symbols::SUCCESS,
-                crate::modern_ui::symbols::plain::SUCCESS,
-            );
-            let err = crate::media_conversion_gate::ui_icon_pick(
-                crate::modern_ui::symbols::ERROR,
-                crate::modern_ui::symbols::plain::ERROR,
-            );
-            if evaluation.passed {
-                crate::log_info!(
-                    crate::infra::static_logs::messages::LABEL_PHASE_3,
-                    &format!(
-                        "{ok} SSIM ALL TARGET MET: {all:.4} ≥ {floor:.4} (pre-processing ref: \
-                         {baseline_note})",
-                        floor = evaluation.fusion_floor
-                    )
-                );
-                result.ms_ssim_passed = CheckResult::Passed;
-            } else {
-                crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
-                    "explore_gpu_quality",
-                    format!(
-                        "{err} SSIM ALL BELOW TARGET! {all:.4} < {floor:.4} (pre-processing ref: \
-                         {baseline_note})",
-                        floor = evaluation.fusion_floor
-                    ),
-                );
-                result.ms_ssim_passed = CheckResult::Failed("SSIM below target".into());
-            }
-            result.ms_ssim_score = Some(all);
-            return;
-        }
-
-        crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
-            "explore_gpu_coarse",
-            failure_message,
         );
         result.ms_ssim_passed = CheckResult::Failed("SSIM below target".into());
         result.ms_ssim_score = None;
@@ -6644,13 +6432,39 @@ mod tests {
     }
 
     #[test]
+    fn missing_quality_evidence_stops_even_a_smaller_candidate() -> anyhow::Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let input = scratch.path().join("missing.mp4");
+        let verifier = super::ExploreQualityVerifier {
+            input: &input,
+            output: &input,
+            probe_result: None,
+            flags: super::GpuSearchFlags::default(),
+        };
+        let mut result = ExploreResult {
+            size_target_met: CheckResult::Passed,
+            quality_passed: CheckResult::Passed,
+            ..Default::default()
+        };
+        for duration in [Some(1.0), Some(7200.0), None] {
+            assert!(
+                verifier
+                    .verify_standard_video(&mut result, duration)
+                    .is_err()
+            );
+        }
+        assert!(verifier.verify_animated_ssim_all(&mut result).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn format_quality_check_line_size_only_pass() {
         let result = ExploreResult {
             size_target_met: CheckResult::Passed,
             quality_passed: CheckResult::NotChecked,
             ..Default::default()
         };
-        let line = format_quality_check_line(&result, false);
+        let line = format_quality_check_line(&result);
         assert!(line.contains("PASSED"));
         assert!(line.contains("size target"));
     }

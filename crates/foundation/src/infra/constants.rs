@@ -2101,7 +2101,9 @@ pub const SSIM_GAUSSIAN_SIGMA: f64 = 1.5;
 pub const QUALITY_ANALYSIS_SHORT_DURATION_MIN: f64 = 1.0;
 pub const QUALITY_ANALYSIS_SAMPLE_RATE_SHORT: usize = 1;
 pub const QUALITY_ANALYSIS_SAMPLE_RATE_LONG: usize = 3;
-pub const MS_SSIM_CHROMA_MIN_DIM: u32 = 256;
+// Five scales, four halvings and an 11-pixel window on the smallest plane.
+pub const MS_SSIM_MIN_PLANE_DIM: u32 = 11 * 16;
+pub const MS_SSIM_CHROMA_MIN_DIM: u32 = 2 * MS_SSIM_MIN_PLANE_DIM;
 pub const ANIMATED_SSIM_TARGET_MIN: f64 = 0.92;
 
 /// Entropy ratio threshold for medium-confidence quantization (0.40).

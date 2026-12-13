@@ -4,6 +4,7 @@
 
 The hosted desktop build targets Apple Silicon on macOS 15 or later and uses Homebrew codecs. The app is ad-hoc signed on the hosted runner. The FluxDown integration is published as a separate worker.
 
+- Use all-channel SSIM on clips too small for multiscale measurements. Reject partial scores from failed runs and stop delivery when required quality measurements are missing.
 - Compare decoded video timing and frame properties through the last frame, including on resumed deliveries. Keep originals with unsupported edits, spatial or cinematic information and detached Live Photo identifiers.
 - Protect embedded motion, HEIF collections, print JPEGs, non-square pixels, field order, higher chroma sampling and unsupported auxiliary tracks. Check multi-track AAC and timecode payloads again before replacing originals.
 - IMG retains recognized HDR gain maps and auxiliary images when conversion could change how they display. VID protects animation timing, transparency and layered video, and verifies required Dolby Vision and HDR10+ payloads before publishing a transcode.

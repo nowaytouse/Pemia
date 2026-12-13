@@ -1193,8 +1193,13 @@ pub fn check_pts_integrity(input: &Path) -> anyhow::Result<PtsIntegrity> {
         .input(input)
         .loglevel("error")
         .select_stream(crate::ffmpeg_builder::StreamType::Video, 0)
-        .show_entries("packet=pts_time")
-        .print_format("csv=p=0")
+        // B-frames reorder packet timestamps. Only decoded frames are in
+        // presentation order. This bounded check selects the encoder mode.
+        .arg("-threads")
+        .arg("1")
+        .show_frames()
+        .show_entries("frame=pts:frame_side_data=")
+        .print_format("default=nw=1")
         .read_intervals("%+#100")
         .build()
         .output()
@@ -1228,50 +1233,44 @@ pub fn check_pts_integrity(input: &Path) -> anyhow::Result<PtsIntegrity> {
         }
     };
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut last_pts: Option<f64> = None;
-    let mut has_duplicates = false;
-    let mut has_backwards = false;
+    classify_frame_pts(std::str::from_utf8(&output.stdout)?)
+}
 
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let pts = trimmed.parse::<f64>().map_err(|err| {
-            anyhow::anyhow!(
-                "failed to parse PTS value {trimmed:?} for {}: {err}",
-                input.display()
-            )
-        })?;
-        if let Some(last) = last_pts {
-            // Large epsilon for floating point comparison issues
-            if pts < last - 1e-4_f64 {
-                has_backwards = true;
-                break;
-            } else if crate::numeric_cast::is_effectively_equal(
-                pts,
-                last,
-                crate::numeric_cast::FloatContext::FfmpegMeasurement,
-            ) {
-                has_duplicates = true;
+fn classify_frame_pts(records: &str) -> anyhow::Result<PtsIntegrity> {
+    let mut previous = None;
+    let mut result = PtsIntegrity::Healthy;
+    for value in records.lines().filter_map(|s| s.strip_prefix("pts=")) {
+        let pts = value.trim().parse::<i64>()?;
+        if let Some(last) = previous {
+            if pts < last {
+                return Ok(PtsIntegrity::Broken);
+            }
+            if pts == last {
+                result = PtsIntegrity::Duplicate;
             }
         }
-        last_pts = Some(pts);
+        previous = Some(pts);
     }
-
-    Ok(if has_backwards {
-        PtsIntegrity::Broken
-    } else if has_duplicates {
-        PtsIntegrity::Duplicate
-    } else {
-        PtsIntegrity::Healthy
-    })
+    anyhow::ensure!(
+        previous.is_some(),
+        "No decoded frame timestamps for encoder setup"
+    );
+    Ok(result)
 }
 
 #[cfg(test)]
 mod pts_integrity_tests {
     use super::*;
+
+    #[test]
+    fn frame_pts_use_exact_ticks_and_reject_missing_evidence() -> anyhow::Result<()> {
+        assert_eq!(classify_frame_pts("pts=0\npts=1")?, PtsIntegrity::Healthy);
+        assert_eq!(classify_frame_pts("pts=1\npts=1")?, PtsIntegrity::Duplicate);
+        assert_eq!(classify_frame_pts("pts=1\npts=0")?, PtsIntegrity::Broken);
+        assert!(classify_frame_pts("pts=N/A").is_err());
+        assert!(classify_frame_pts("").is_err());
+        Ok(())
+    }
 
     #[test]
     fn pts_integrity_missing_file_returns_error_not_healthy() {

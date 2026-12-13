@@ -604,6 +604,11 @@ mod tests {
             );
             Ok(path)
         };
+        let reordered = render("b-frames.mp4", &["-bf", "2"])?;
+        assert_eq!(
+            crate::ffprobe_json::check_pts_integrity(&reordered)?,
+            crate::ffprobe_json::PtsIntegrity::Healthy
+        );
         let source = render("original.mp4", &[])?;
         let rescaled = render("rescaled.mp4", &["-video_track_timescale", "90000"])?;
         let gap = render("gap.mp4", &["-vf", r"setpts=PTS+3*gte(N\,375)"])?;

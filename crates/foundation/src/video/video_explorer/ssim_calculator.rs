@@ -38,7 +38,7 @@ fn resolve_common_metric_dimensions(input: &Path, output: &Path) -> anyhow::Resu
 /// `max_duration_min`: skip MS-SSIM when video longer than this (e.g. 5.0
 /// normal, 25.0 ultimate).
 ///
-/// Policy skips (GIF, over-duration limit) return `Ok(None)`. Probe or compute
+/// Policy skips (GIF, short plane, over-duration limit) return `Ok(None)`. Probe or compute
 /// failures return `Err`.
 // Rationale: This function handles complex, sequential initialization or
 // business logic where further fragmentation would hinder readability and
@@ -49,7 +49,6 @@ pub fn calculate_ms_ssim_yuv(
     max_duration_min: f64,
 ) -> anyhow::Result<Option<(f64, f64, f64, f64)>> {
     use chrono::Local;
-    use std::thread;
 
     if crate::image::format_detect::detect_true_format(input)?
         == crate::image::format_detect::FormatKind::Gif
@@ -112,57 +111,56 @@ pub fn calculate_ms_ssim_yuv(
 
     let (target_width, target_height) = resolve_common_metric_dimensions(input, output)?;
 
-    let input_y = input.to_path_buf();
-    let output_y = output.to_path_buf();
-    let input_u = input.to_path_buf();
-    let output_u = output.to_path_buf();
-    let input_v = input.to_path_buf();
-    let output_v = output.to_path_buf();
+    measure_ms_ssim_planes(target_width, target_height, |channel| {
+        calculate_ms_ssim_channel_sampled(
+            input,
+            output,
+            channel,
+            sample_rate,
+            target_width,
+            target_height,
+        )
+    })
+}
+
+fn measure_ms_ssim_planes(
+    target_width: u32,
+    target_height: u32,
+    measure: impl Fn(&str) -> Option<f64> + Sync,
+) -> anyhow::Result<Option<(f64, f64, f64, f64)>> {
+    use chrono::Local;
+    use std::thread;
+
+    let short_side = target_width.min(target_height);
+    if short_side < crate::constants::MS_SSIM_MIN_PLANE_DIM {
+        crate::log_info!(
+            crate::infra::static_logs::messages::LABEL_MS_SSIM,
+            &format!("{target_width}x{target_height} 低于多尺度核验所需尺寸，改用全通道 SSIM")
+        );
+        return Ok(None);
+    }
 
     let start_time = std::time::Instant::now();
-
-    let y_handle = thread::spawn(move || {
-        calculate_ms_ssim_channel_sampled(
-            &input_y,
-            &output_y,
-            "y",
-            sample_rate,
-            target_width,
-            target_height,
-        )
-    });
-    let u_handle = thread::spawn(move || {
-        calculate_ms_ssim_channel_sampled(
-            &input_u,
-            &output_u,
-            "u",
-            sample_rate,
-            target_width,
-            target_height,
-        )
-    });
-    let v_handle = thread::spawn(move || {
-        calculate_ms_ssim_channel_sampled(
-            &input_v,
-            &output_v,
-            "v",
-            sample_rate,
-            target_width,
-            target_height,
-        )
-    });
-
-    let Ok(Some(y_ms_ssim)) = y_handle.join() else {
-        anyhow::bail!("Y channel MS-SSIM calculation failed");
+    let (y, u_ms_ssim, v_ms_ssim) = if short_side < crate::constants::MS_SSIM_CHROMA_MIN_DIM {
+        // Chroma is half resolution in 4:2:0. SSIM-All still measures all planes.
+        (measure("y"), None, None)
+    } else {
+        thread::scope(|scope| {
+            let u = scope.spawn(|| measure("u"));
+            let v = scope.spawn(|| measure("v"));
+            (
+                measure("y"),
+                u.join().ok().flatten(),
+                v.join().ok().flatten(),
+            )
+        })
     };
-    let u_ms_ssim = match u_handle.join() {
-        Ok(Some(v)) => Some(v),
-        _ => None,
-    };
-    let v_ms_ssim = match v_handle.join() {
-        Ok(Some(v)) => Some(v),
-        _ => None,
-    };
+    let y_ms_ssim = y.ok_or_else(|| anyhow::anyhow!("Y channel MS-SSIM calculation failed"))?;
+    anyhow::ensure!(
+        short_side < crate::constants::MS_SSIM_CHROMA_MIN_DIM
+            || (u_ms_ssim.is_some() && v_ms_ssim.is_some()),
+        "Chroma MS-SSIM calculation failed"
+    );
 
     crate::log_stat!(
         crate::infra::static_logs::messages::LABEL_MS_SSIM_AUDIT,
@@ -192,13 +190,6 @@ pub fn calculate_ms_ssim_yuv(
          3)"
     ));
 
-    if u_ms_ssim.is_none() || v_ms_ssim.is_none() {
-        crate::log_detail!(
-            "   Forensic: Falling back to Y-only structural metric (chroma planes missing or \
-             invalid)"
-        );
-    }
-
     let Some(sealed) =
         crate::video_explorer::precision::seal_ms_ssim_yuv_bundle(y_ms_ssim, u_ms_ssim, v_ms_ssim)
     else {
@@ -218,26 +209,6 @@ fn calculate_ms_ssim_channel_sampled(
     target_width: u32,
     target_height: u32,
 ) -> Option<f64> {
-    // For chroma channels (U/V) in YUV 4:2:0, the extracted plane is half the
-    // luma resolution. libvmaf MS-SSIM performs multi-scale downsampling and
-    // fails with "scale below 1x1" when the plane is too small.
-    // Minimum safe luma resolution for chroma MS-SSIM: 256x256 (chroma = 128x128).
-    if matches!(channel, "u" | "v")
-        && (target_width < crate::constants::MS_SSIM_CHROMA_MIN_DIM
-            || target_height < crate::constants::MS_SSIM_CHROMA_MIN_DIM)
-    {
-        crate::log_detail!(&format!(
-            "      ℹ️  Channel {}: resolution {}x{} too small for chroma MS-SSIM (min {}x{}), \
-             skipping",
-            channel.to_uppercase(),
-            target_width,
-            target_height,
-            crate::constants::MS_SSIM_CHROMA_MIN_DIM,
-            crate::constants::MS_SSIM_CHROMA_MIN_DIM
-        ));
-        return None;
-    }
-
     let sample_filter = if sample_rate > 1 {
         format!("select='not(mod(n\\,{sample_rate}))',setpts=N/FRAME_RATE/TB,")
     } else {
@@ -267,65 +238,42 @@ fn calculate_ms_ssim_channel_sampled(
 
     match result {
         Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            // Always try to parse JSON from stdout first — ffmpeg may return
-            // non-zero exit code even when it successfully computed the metric
-            // (e.g. due to harmless warnings written to stderr).
-            if let Some(score) = parse_ms_ssim_from_json(&stdout) {
-                if !out.status.success() {
-                    // Score parsed from a run that did not exit cleanly: the pooled JSON may
-                    // cover a truncated frame set. Accept but surface the condition.
-                    let stderr_tail =
-                        crate::io_utils::tail_error_lines(&String::from_utf8_lossy(&out.stderr), 3);
-                    crate::media_conversion_gate::explore_ssim_metric_degraded_audit(
-                        "explore_ssim_audit",
-                        format!(
-                            "Channel {} MS-SSIM score {score:.4} parsed despite ffmpeg exit {:?}; \
-                             stderr tail: {stderr_tail}",
-                            channel.to_uppercase(),
-                            out.status.code()
-                        ),
-                    );
-                }
-                return Some(score);
+            if out.status.success() {
+                return parse_ms_ssim_from_json(&String::from_utf8_lossy(&out.stdout));
             }
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            crate::log_failure!(
+                crate::infra::static_logs::messages::LABEL_MS_SSIM,
+                &format!("Channel {} MS-SSIM failed!", channel.to_uppercase())
+            );
 
-            // Only report failure if we truly got no usable result
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                crate::log_failure!(
-                    crate::infra::static_logs::messages::LABEL_MS_SSIM,
-                    &format!("Channel {} MS-SSIM failed!", channel.to_uppercase())
+            if stderr.contains("No such filter: 'libvmaf'") {
+                crate::log_detail!(crate::infra::static_logs::messages::MSG_SSIM_VMAF_MISSING);
+                crate::log_detail!(
+                    "         Fix: brew install homebrew-ffmpeg/ffmpeg/ffmpeg --with-libvmaf"
                 );
-
-                if stderr.contains("No such filter: 'libvmaf'") {
-                    crate::log_detail!(crate::infra::static_logs::messages::MSG_SSIM_VMAF_MISSING);
+            } else if stderr.contains("Invalid pixel format")
+                || stderr.contains("Discarding mismatched")
+            {
+                crate::log_detail!(crate::infra::static_logs::messages::MSG_SSIM_PIX_FMT_ERR);
+                crate::log_detail!(
+                    &crate::infra::static_logs::messages::MSG_SSIM_INPUT_DISPLAY
+                        .replace("{}", &input.display().to_string())
+                );
+            } else {
+                let error_lines: Vec<&str> = stderr
+                    .lines()
+                    .filter(|l| {
+                        (l.contains("Error") || l.contains("error") || l.contains("failed"))
+                            && !l.contains("Last message repeated")
+                    })
+                    .take(3)
+                    .collect();
+                if !error_lines.is_empty() {
                     crate::log_detail!(
-                        "         Fix: brew install homebrew-ffmpeg/ffmpeg/ffmpeg --with-libvmaf"
+                        &crate::infra::static_logs::messages::MSG_SSIM_ERR_LINES
+                            .replace("{}", &error_lines.join(" | "))
                     );
-                } else if stderr.contains("Invalid pixel format")
-                    || stderr.contains("Discarding mismatched")
-                {
-                    crate::log_detail!(crate::infra::static_logs::messages::MSG_SSIM_PIX_FMT_ERR);
-                    crate::log_detail!(
-                        &crate::infra::static_logs::messages::MSG_SSIM_INPUT_DISPLAY
-                            .replace("{}", &input.display().to_string())
-                    );
-                } else {
-                    let error_lines: Vec<&str> = stderr
-                        .lines()
-                        .filter(|l| {
-                            (l.contains("Error") || l.contains("error") || l.contains("failed"))
-                                && !l.contains("Last message repeated")
-                        })
-                        .take(3)
-                        .collect();
-                    if !error_lines.is_empty() {
-                        crate::log_detail!(
-                            &crate::infra::static_logs::messages::MSG_SSIM_ERR_LINES
-                                .replace("{}", &error_lines.join(" | "))
-                        );
-                    }
                 }
             }
         }
@@ -385,23 +333,9 @@ pub fn calculate_ms_ssim(input: &Path, output: &Path) -> anyhow::Result<Option<f
         Ok(out) => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
-
-            // Always try to parse JSON from stdout first — ffmpeg may return
-            // non-zero exit code even when it successfully computed the metric.
-            if let Some(ms_ssim) = parse_ms_ssim_from_json(&stdout) {
-                if !out.status.success() {
-                    // Pooled score from an unclean exit may cover a truncated frame set.
-                    let stderr_tail =
-                        crate::io_utils::tail_error_lines(&String::from_utf8_lossy(&out.stderr), 3);
-                    crate::media_conversion_gate::explore_ssim_metric_degraded_audit(
-                        "explore_ssim_audit",
-                        format!(
-                            "MS-SSIM score {ms_ssim:.4} parsed despite ffmpeg exit {:?}; stderr \
-                             tail: {stderr_tail}",
-                            out.status.code()
-                        ),
-                    );
-                }
+            if out.status.success()
+                && let Some(ms_ssim) = parse_ms_ssim_from_json(&stdout)
+            {
                 crate::log_stat!(
                     crate::infra::static_logs::messages::LABEL_MS_SSIM_AUDIT,
                     format!("Composite score: {ms_ssim:.4}")
@@ -409,7 +343,9 @@ pub fn calculate_ms_ssim(input: &Path, output: &Path) -> anyhow::Result<Option<f
                 return Ok(Some(ms_ssim));
             }
 
-            if let Some(ms_ssim) = parse_ms_ssim_from_legacy(&stderr) {
+            if out.status.success()
+                && let Some(ms_ssim) = parse_ms_ssim_from_legacy(&stderr)
+            {
                 crate::log_detail!(
                     &crate::infra::static_logs::messages::MSG_SSIM_SCORE
                         .replace("{}", &format!("{ms_ssim:.4}"))
@@ -592,58 +528,36 @@ pub fn calculate_vmaf_y(
 
     match result {
         Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            // Always try to parse JSON from stdout first — ffmpeg may return
-            // non-zero exit code even when it successfully computed the metric.
-            if let Some(score) = parse_vmaf_mean_from_json(&stdout)? {
-                if !out.status.success() {
-                    // Pooled VMAF from an unclean exit may cover a truncated frame set.
-                    let stderr_tail =
-                        crate::io_utils::tail_error_lines(&String::from_utf8_lossy(&out.stderr), 3);
-                    crate::media_conversion_gate::explore_ssim_metric_degraded_audit(
-                        "explore_vmaf_audit",
-                        format!(
-                            "VMAF-Y score {score:.4} parsed despite ffmpeg exit {:?}; stderr \
-                             tail: {stderr_tail}",
-                            out.status.code()
-                        ),
-                    );
-                }
-                return Ok(Some(score));
+            if out.status.success() {
+                return parse_vmaf_mean_from_json(&String::from_utf8_lossy(&out.stdout));
             }
-
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                crate::log_failure!(
-                    crate::infra::static_logs::messages::LABEL_VMAF_AUDIT,
-                    "VMAF-Y calculation failed! (Forensic Analysis Aborted)"
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            crate::log_failure!(
+                crate::infra::static_logs::messages::LABEL_VMAF_AUDIT,
+                "VMAF-Y calculation failed! (Forensic Analysis Aborted)"
+            );
+            if stderr.contains("No such filter: 'libvmaf'") {
+                crate::log_detail!("         Cause: libvmaf not available in this ffmpeg build");
+                crate::log_detail!(
+                    "         Fix: brew install homebrew-ffmpeg/ffmpeg/ffmpeg --with-libvmaf"
                 );
-                if stderr.contains("No such filter: 'libvmaf'") {
+            } else {
+                let error_lines: Vec<&str> = stderr
+                    .lines()
+                    .filter(|l| {
+                        (l.contains("Error") || l.contains("error") || l.contains("failed"))
+                            && !l.contains("Last message repeated")
+                    })
+                    .take(3)
+                    .collect();
+                if !error_lines.is_empty() {
                     crate::log_detail!(
-                        "         Cause: libvmaf not available in this ffmpeg build"
+                        &crate::infra::static_logs::messages::MSG_SSIM_ERR_LINES
+                            .replace("{}", &error_lines.join(" | "))
                     );
-                    crate::log_detail!(
-                        "         Fix: brew install homebrew-ffmpeg/ffmpeg/ffmpeg --with-libvmaf"
-                    );
-                } else {
-                    let error_lines: Vec<&str> = stderr
-                        .lines()
-                        .filter(|l| {
-                            (l.contains("Error") || l.contains("error") || l.contains("failed"))
-                                && !l.contains("Last message repeated")
-                        })
-                        .take(3)
-                        .collect();
-                    if !error_lines.is_empty() {
-                        crate::log_detail!(
-                            &crate::infra::static_logs::messages::MSG_SSIM_ERR_LINES
-                                .replace("{}", &error_lines.join(" | "))
-                        );
-                    }
                 }
-                anyhow::bail!("VMAF-Y calculation failed: {}", stderr.trim());
             }
-            Ok(None)
+            anyhow::bail!("VMAF-Y calculation failed: {}", stderr.trim());
         }
         Err(e) => {
             crate::log_failure!(
@@ -965,6 +879,26 @@ fn num_cpus_capped() -> usize {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn small_planes_skip_only_unsupported_scales() -> anyhow::Result<()> {
+        assert!(
+            measure_ms_ssim_planes(192, 96, |_| panic!("small plane reached libvmaf"))?.is_none()
+        );
+        let y_only = measure_ms_ssim_planes(176, 192, |plane| {
+            assert_eq!(plane, "y");
+            Some(0.98)
+        })?;
+        assert!(y_only.is_some());
+        assert!(measure_ms_ssim_planes(352, 352, |_| Some(0.98))?.is_some());
+        for missing in ["y", "u", "v"] {
+            assert!(
+                measure_ms_ssim_planes(640, 360, |plane| (plane != missing).then_some(0.98))
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
 
     fn ok_metric(result: anyhow::Result<Option<f64>>) -> Option<f64> {
         result.unwrap_or_else(|err| panic!("metric parse failed: {err}"))
