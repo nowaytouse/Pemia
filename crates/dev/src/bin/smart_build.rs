@@ -612,6 +612,7 @@ fn native_inputs_fingerprint(project_root: &Path) -> Result<String> {
     paths.dedup();
     let mut hash = blake3::Hasher::new_derive_key("Pemia native build inputs v1");
     hash.update(env!("CARGO_PKG_VERSION").as_bytes());
+    hash.update(foundation::version::BUILD_VERSION.as_bytes());
     hash.update(macos_deployment_target().as_bytes());
     for path in paths {
         let relative = path.strip_prefix(project_root)?;
@@ -727,7 +728,7 @@ fn quiet_can_skip(args: &Args, project_root: &Path, targets: &[(&str, String, bo
         && (!resources.is_dir()
             || app_bundle_changed_bins(project_root, &resources, false).is_empty())
         && targets.iter().all(|(project_dir, binary_name, _)| {
-            decide_build_action(project_root, project_dir, binary_name, false).0 == "skip"
+            selected_build_action(project_root, project_dir, binary_name, args).0 == "skip"
         })
 }
 
@@ -831,7 +832,7 @@ fn selected_build_action(
     args: &Args,
 ) -> (&'static str, &'static str) {
     let action = decide_build_action(project_root, project_dir, binary_name, args.force);
-    if action.0 == "skip" && args.wants_app_build() {
+    if action.0 == "skip" && (args.wants_app_build() || matches!(binary_name, "img" | "vid")) {
         // A successful link can postdate an edit rustc did not see. Ask Cargo which units are fresh.
         return ("check", "cargo-fingerprint");
     }
@@ -851,6 +852,8 @@ fn build_project(
     args: &Args,
     style: Style,
 ) -> Result<bool> {
+    let expect_refresh =
+        selected_build_action(project_root, project_dir, binary_name, args).0 == "rebuild";
     let compile_start_time = match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(d) => d.as_secs_f64(),
         Err(_err) => 0.0,
@@ -952,7 +955,7 @@ fn build_project(
             return Ok(false);
         }
 
-        if !any_updated && !args.force {
+        if !any_updated && !args.force && expect_refresh {
             println!(
                 "{}FAILURE: Cargo returned success but did not refresh an expected binary{}",
                 style.red, style.reset
@@ -1082,7 +1085,12 @@ fn build_workspace_projects(
         newest_mtime = newest_mtime.max(mtime);
         any_updated |= mtime >= (compile_start_time - 2.0);
     }
-    if !any_updated && !args.force && !args.wants_app_build() {
+    if !any_updated
+        && !args.force
+        && projects.iter().any(|(project, binary, _)| {
+            selected_build_action(project_root, project, binary, args).0 == "rebuild"
+        })
+    {
         println!(
             "{}FAILURE: Cargo returned success but did not refresh an expected binary{}",
             style.red, style.reset
@@ -1974,6 +1982,7 @@ fn stamp_bundle_version(info_path: &Path) -> Result<()> {
     for (key, value) in [
         ("CFBundleShortVersionString", env!("CARGO_PKG_VERSION")),
         ("CFBundleVersion", env!("CARGO_PKG_VERSION")),
+        ("PemiaBuildRevision", foundation::version::BUILD_REVISION),
         ("LSMinimumSystemVersion", macos_deployment_target()),
     ] {
         let status = Command::new("plutil")
@@ -3079,7 +3088,11 @@ mod tests {
         assert!(!quiet_can_skip(&quiet_gui, root, &targets));
         assert!(!quiet_can_skip(&quiet_all, root, &targets));
         let rust_only = Args::try_parse_from(["smart_build", "--quiet", "--all", "--rust-only"])?;
-        assert!(quiet_can_skip(&rust_only, root, &targets));
+        assert!(!quiet_can_skip(&rust_only, root, &targets));
+        assert_eq!(
+            selected_build_action(root, "crates/img", "img", &rust_only),
+            ("check", "cargo-fingerprint")
+        );
         Ok(())
     }
 
@@ -3453,6 +3466,15 @@ mod tests {
                     env!("CARGO_PKG_VERSION")
                 );
             }
+            let output = Command::new("plutil")
+                .args(["-extract", "PemiaBuildRevision", "raw"])
+                .arg(&path)
+                .output()?;
+            assert!(output.status.success());
+            assert_eq!(
+                String::from_utf8(output.stdout)?.trim(),
+                foundation::version::BUILD_REVISION
+            );
         }
         Ok(())
     }

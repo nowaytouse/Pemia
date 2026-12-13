@@ -74,12 +74,12 @@ def build_fast_img_restore_command(
     photos_album_id: str | None = None,
     photos_folder_id: str | None = None,
 ) -> list[str]:
-    """Build the Rust JXL-to-JPEG restore command for drag-and-drop launches."""
+    """Build the Photos-only recoverability audit command."""
     if photos_album_id and photos_folder_id:
         raise ValueError("select either a Photos album or folder UUID")
     command = [
         str(img_binary),
-        "restore-jpeg",
+        "audit-photos-jxl",
         str(target_dir),
         "--recursive",
     ]

@@ -58,7 +58,7 @@ class TestFastModePaths(unittest.TestCase):
             ),
             [
                 "/opt/mfb/img",
-                "restore-jpeg",
+                "audit-photos-jxl",
                 "/Users/example/Pictures/debug.photoslibrary",
                 "--recursive",
             ],
@@ -148,7 +148,7 @@ class TestFastModePaths(unittest.TestCase):
             command,
             [
                 "/opt/mfb/img",
-                "restore-jpeg",
+                "audit-photos-jxl",
                 "/Users/example/Pictures/Album_optimized",
                 "--recursive",
                 "--output",

@@ -48,10 +48,12 @@ use foundation::infra::static_logs::{
     FileFailurePhase, log_file_failure_at_phase, log_file_failure_with_source_hash,
 };
 use foundation::modern_ui::{colors, symbols};
+#[cfg(test)]
+use foundation::pipeline::verification::FinalInputObservation;
 use foundation::pipeline::verification::{
     Blake3Entry, FastImgEncodingParameters, FastImgProcessingContract, FastImgStageName,
-    FinalInputObservation, FinalVerificationInputs, Gate1Checks, Gate1ImportReady, Gate1Local,
-    Gate1WorkProofs, Gate2Checks, Gate2Final, Gate3Checks, GateResult, LibraryHandle, PipelineCtx,
+    FinalVerificationInputs, Gate1Checks, Gate1ImportReady, Gate1Local, Gate1WorkProofs,
+    Gate2Checks, Gate2Final, Gate3Checks, GateResult, LibraryHandle, PipelineCtx,
     SkippedSourceEntry, VerificationGate, WorkingCopyMarker, encode_complete_or_later,
     gate1_complete_or_later, import_complete_or_later, marker_checks_from_result,
     output_prepared_or_later, prepare_photos_working_copy_parent, read_marker,
@@ -76,7 +78,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Parser)]
 #[command(name = "img")]
-#[command(version, about = "Image quality analyzer and format upgrade tool", long_about = None)]
+#[command(version = foundation::version::BUILD_VERSION, about = "Image quality analyzer and format upgrade tool", long_about = None)]
 struct Cli {
     #[command(flatten)]
     planned_source: foundation::batch::planned_source::PlannedSourceArgs,
@@ -1039,11 +1041,11 @@ fn main_inner() -> anyhow::Result<()> {
         Commands::RestoreJpeg {
             input,
             output,
-            recursive,
             force,
             keep_source,
             photos_album_id,
             photos_folder_id,
+            ..
         } => {
             let selected_container = match (photos_album_id, photos_folder_id) {
                 (Some(id), None) => Some(
@@ -1061,14 +1063,16 @@ fn main_inner() -> anyhow::Result<()> {
                 (None, None) => None,
                 (Some(_), Some(_)) => unreachable!("clap rejects two Photos scopes"),
             };
-            run_restore_jpeg(
-                &input,
-                output.as_deref(),
-                recursive,
-                force,
-                keep_source,
-                selected_container.as_ref(),
-            )?;
+            anyhow::ensure!(
+                run_restore_jpeg_photos_audit(
+                    &input,
+                    output.as_deref(),
+                    force,
+                    keep_source,
+                    selected_container.as_ref()
+                )?,
+                "Photos JXL audit requires a Photos library or an asset inside one"
+            );
         }
     }
 
@@ -11525,6 +11529,8 @@ fn fast_img_resolve_requested_working_copy(
     Ok(live)
 }
 
+// Keep the historical recovery and receipt checks in regression tests only.
+#[cfg(test)]
 fn restore_jpeg_scan_regular_files(root: &Path, recursive: bool) -> anyhow::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     let mut pending_dirs = vec![root.to_path_buf()];
@@ -11553,29 +11559,7 @@ fn restore_jpeg_scan_regular_files(root: &Path, recursive: bool) -> anyhow::Resu
     Ok(files)
 }
 
-fn restore_jpeg_default_output_dir(input: &Path) -> anyhow::Result<PathBuf> {
-    let naming_path = if input.is_file() {
-        input.parent().ok_or_else(|| {
-            anyhow::anyhow!(
-                "restore-jpeg single-file input has no parent: {}",
-                input.display()
-            )
-        })?
-    } else {
-        input
-    };
-    Ok(naming_path.with_file_name(format!(
-        "{}_restored_jpeg",
-        naming_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| anyhow::anyhow!(
-                "restore-jpeg input has no valid directory name: {}",
-                naming_path.display()
-            ))?
-    )))
-}
-
+#[cfg(test)]
 fn restore_jpeg_output_path_for(
     input: &Path,
     input_root: &Path,
@@ -11593,12 +11577,14 @@ fn restore_jpeg_output_path_for(
     Ok(output)
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 struct RestoreJpegFailure {
     source: PathBuf,
     reason: String,
 }
 
+#[cfg(test)]
 fn restore_jpeg_failure_summary(probe_failures: usize, processing_failures: usize) -> String {
     format!(
         "restore-jpeg retained {probe_failures} invalid/probe JXL file(s) and \
@@ -11607,6 +11593,7 @@ fn restore_jpeg_failure_summary(probe_failures: usize, processing_failures: usiz
     )
 }
 
+#[cfg(test)]
 fn restore_jpeg_candidate_files(
     input: &Path,
     recursive: bool,
@@ -11647,23 +11634,9 @@ fn restore_jpeg_candidate_files(
     Ok((jxl_files, failures))
 }
 
-fn restore_jpeg_input_root(input: &Path) -> anyhow::Result<PathBuf> {
-    if input.is_file() {
-        let parent = input.parent().ok_or_else(|| {
-            anyhow::anyhow!(
-                "restore-jpeg single-file input has no parent: {}",
-                input.display()
-            )
-        })?;
-        return Ok(parent.to_path_buf());
-    }
-    Ok(input.to_path_buf())
-}
-
 #[cfg(test)]
 const RESTORE_JPEG_MANIFEST_NAME: &str = foundation::restore_jpeg_manifest::MANIFEST_NAME;
-const RESTORE_JPEG_AUDIT_MANIFEST_NAME: &str = ".mfb_restore_jpeg_audit.tsv";
-
+#[cfg(test)]
 #[derive(Debug, Clone)]
 struct RestoreJpegCommitProof {
     source: FinalInputObservation,
@@ -11678,6 +11651,7 @@ struct RestoreJpegCommitProof {
     djxl_version: String,
 }
 
+#[cfg(test)]
 #[derive(Debug, Default)]
 struct RestoreJpegXmpCommit {
     sidecar: Option<FinalInputObservation>,
@@ -11685,6 +11659,7 @@ struct RestoreJpegXmpCommit {
     source_retention_reason: Option<String>,
 }
 
+#[cfg(test)]
 struct RestoreJpegStagedXmp {
     source_hash: String,
     temp: PathBuf,
@@ -11693,12 +11668,14 @@ struct RestoreJpegStagedXmp {
     _guard: foundation::conversion::TempOutputGuard,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 struct RestoreJpegResult {
     committed: bool,
     proof: RestoreJpegCommitProof,
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 struct RestoreJpegPreflight {
     restorable: Vec<PathBuf>,
@@ -11707,15 +11684,16 @@ struct RestoreJpegPreflight {
     audit_records: Vec<RestoreJpegAuditRecord>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RestoreJpegAuditStatus {
     Exact,
     PixelOnly,
     ReconstructionRejected,
     ProbeFailed,
-    InvalidJxlNamedFile,
 }
 
+#[cfg(test)]
 impl RestoreJpegAuditStatus {
     const fn as_str(self) -> &'static str {
         match self {
@@ -11723,7 +11701,6 @@ impl RestoreJpegAuditStatus {
             Self::PixelOnly => "pixel-only",
             Self::ReconstructionRejected => "reconstruction-rejected",
             Self::ProbeFailed => "probe-failed",
-            Self::InvalidJxlNamedFile => "invalid-jxl-named-file",
         }
     }
 
@@ -11731,7 +11708,7 @@ impl RestoreJpegAuditStatus {
         match self {
             Self::Exact => None,
             Self::PixelOnly | Self::ReconstructionRejected => Some("Reconstruction Blocked"),
-            Self::ProbeFailed | Self::InvalidJxlNamedFile => Some("Needs Review"),
+            Self::ProbeFailed => Some("Needs Review"),
         }
     }
 
@@ -11739,11 +11716,12 @@ impl RestoreJpegAuditStatus {
         match self {
             Self::Exact => None,
             Self::PixelOnly | Self::ReconstructionRejected => Some(".mfb-recovery-needed.txt"),
-            Self::ProbeFailed | Self::InvalidJxlNamedFile => Some(".mfb-needs-review.txt"),
+            Self::ProbeFailed => Some(".mfb-needs-review.txt"),
         }
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 struct RestoreJpegAuditRecord {
     source: PathBuf,
@@ -11751,15 +11729,7 @@ struct RestoreJpegAuditRecord {
     reason: String,
 }
 
-#[derive(Debug)]
-struct RestoreJpegAuditArtifacts {
-    session_root: PathBuf,
-    manifest: PathBuf,
-    exact: usize,
-    recovery_needed: usize,
-    needs_review: usize,
-}
-
+#[cfg(test)]
 #[derive(Debug, Default)]
 struct RestoreJpegProcessOutcome {
     restored: usize,
@@ -11771,6 +11741,7 @@ struct RestoreJpegProcessOutcome {
     failures: Vec<RestoreJpegFailure>,
 }
 
+#[cfg(test)]
 fn restore_jpeg_relative_string(path: &Path, root: &Path) -> anyhow::Result<String> {
     let relative = path.strip_prefix(root).with_context(|| {
         format!(
@@ -11788,6 +11759,7 @@ fn restore_jpeg_relative_string(path: &Path, root: &Path) -> anyhow::Result<Stri
     Ok(exact.to_owned())
 }
 
+#[cfg(test)]
 fn restore_jpeg_hex_encode(text: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut encoded = String::with_capacity(text.len() * 2);
@@ -11798,6 +11770,7 @@ fn restore_jpeg_hex_encode(text: &str) -> String {
     encoded
 }
 
+#[cfg(test)]
 fn restore_jpeg_djxl_version() -> anyhow::Result<&'static str> {
     static VERSION: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
     let version = VERSION.get_or_init(|| {
@@ -11836,6 +11809,7 @@ fn restore_jpeg_djxl_version() -> anyhow::Result<&'static str> {
         .map_err(|error| anyhow::anyhow!(error.clone()))
 }
 
+#[cfg(test)]
 fn restore_jpeg_verified_unix_seconds() -> anyhow::Result<u64> {
     Ok(std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -11843,53 +11817,7 @@ fn restore_jpeg_verified_unix_seconds() -> anyhow::Result<u64> {
         .as_secs())
 }
 
-fn write_restore_jpeg_durable_text(
-    path: &Path,
-    temp_prefix: &str,
-    content: &str,
-) -> anyhow::Result<()> {
-    use std::io::Write;
-
-    let parent = path.parent().ok_or_else(|| {
-        anyhow::anyhow!(
-            "restore-jpeg manifest path has no parent: {}",
-            path.display()
-        )
-    })?;
-    std::fs::create_dir_all(parent).with_context(|| {
-        format!(
-            "restore-jpeg failed to create manifest directory {}",
-            parent.display()
-        )
-    })?;
-    let mut staged = foundation::media_conversion_gate::delivery_named_tempfile_in_parent_or_err(
-        "restore_jpeg_manifest",
-        parent,
-        temp_prefix,
-        ".tsv",
-    )?;
-    staged
-        .as_file_mut()
-        .write_all(content.as_bytes())
-        .with_context(|| format!("restore-jpeg failed to stage manifest {}", path.display()))?;
-    staged.as_file_mut().flush()?;
-    staged.as_file().sync_all()?;
-    staged.persist(path).map_err(|error| {
-        anyhow::anyhow!(
-            "restore-jpeg failed to atomically commit manifest {}: {}",
-            path.display(),
-            error.error
-        )
-    })?;
-    foundation::io_utils::sync_committed_file_and_parent(path).with_context(|| {
-        format!(
-            "restore-jpeg failed to durably commit manifest {}",
-            path.display()
-        )
-    })?;
-    Ok(())
-}
-
+#[cfg(test)]
 fn append_restore_jpeg_manifest_record(
     writer: &mut foundation::restore_jpeg_manifest::RestoreJpegManifestWriter,
     output_root: &Path,
@@ -11922,6 +11850,7 @@ fn append_restore_jpeg_manifest_record(
     writer.record_proof(&line)
 }
 
+#[cfg(test)]
 impl RestoreJpegProcessOutcome {
     fn file_failure(&mut self, path: &Path, error: anyhow::Error) -> anyhow::Result<()> {
         runtime_cli::check_tool_runtime_after_failure()?;
@@ -11991,6 +11920,7 @@ impl RestoreJpegProcessOutcome {
     }
 }
 
+#[cfg(test)]
 fn restore_jpeg_remove_temp(temp: &Path, context: &str) -> anyhow::Result<()> {
     foundation::io_utils::safe_remove_file(temp).with_context(|| {
         format!(
@@ -12000,6 +11930,7 @@ fn restore_jpeg_remove_temp(temp: &Path, context: &str) -> anyhow::Result<()> {
     })
 }
 
+#[cfg(test)]
 fn run_restore_image_command(
     mut command: std::process::Command,
     context: &str,
@@ -12013,6 +11944,7 @@ fn run_restore_image_command(
     .with_context(|| format!("{context} failed to run"))
 }
 
+#[cfg(test)]
 fn restore_jpeg_decode_to_temp(
     input: &Path,
     temp_output: &Path,
@@ -12051,10 +11983,12 @@ fn restore_jpeg_decode_to_temp(
     })
 }
 
+#[cfg(test)]
 fn restore_jpeg_output_xmp_path(output: &Path) -> PathBuf {
     output.with_extension("xmp")
 }
 
+#[cfg(test)]
 fn restore_jpeg_extract_xmp_to_temp(input: &Path, temp_xmp: &Path) -> anyhow::Result<bool> {
     let mut command = foundation::DjxlBuilder::new()
         .input(input)
@@ -12102,6 +12036,7 @@ fn restore_jpeg_extract_xmp_to_temp(input: &Path, temp_xmp: &Path) -> anyhow::Re
     Ok(true)
 }
 
+#[cfg(test)]
 fn restore_jpeg_stage_adjacent_xmp(adjacent: &Path, temp_xmp: &Path) -> anyhow::Result<String> {
     let source_hash = calculate_blake3_hash(adjacent)?;
     std::fs::copy(adjacent, temp_xmp).with_context(|| {
@@ -12126,6 +12061,7 @@ fn restore_jpeg_stage_adjacent_xmp(adjacent: &Path, temp_xmp: &Path) -> anyhow::
     Ok(source_hash)
 }
 
+#[cfg(test)]
 fn restore_jpeg_stage_xmp_sidecar(
     input: &Path,
     output: &Path,
@@ -12204,6 +12140,7 @@ fn restore_jpeg_stage_xmp_sidecar(
     })
 }
 
+#[cfg(test)]
 fn restore_jpeg_commit_xmp_sidecar(
     input: &Path,
     output: &Path,
@@ -12287,6 +12224,7 @@ fn restore_jpeg_commit_xmp_sidecar(
     })
 }
 
+#[cfg(test)]
 fn restore_jpeg_build_current_proof_from_reconstruction(
     input: &Path,
     input_root: &Path,
@@ -12374,6 +12312,7 @@ fn restore_jpeg_build_current_proof_from_reconstruction(
     })
 }
 
+#[cfg(test)]
 fn restore_jpeg_build_current_proof_with_decoder<F>(
     input: &Path,
     input_root: &Path,
@@ -12431,6 +12370,7 @@ where
     }
 }
 
+#[cfg(test)]
 fn restore_jpeg_build_current_proof(
     input: &Path,
     input_root: &Path,
@@ -12453,6 +12393,7 @@ fn restore_jpeg_build_current_proof(
     Ok(proof)
 }
 
+#[cfg(test)]
 fn restore_single_jpeg(
     input: &Path,
     input_root: &Path,
@@ -12566,6 +12507,7 @@ fn restore_single_jpeg(
     Ok(RestoreJpegResult { committed, proof })
 }
 
+#[cfg(test)]
 fn restore_jpeg_delete_verified_source(proof: &RestoreJpegCommitProof) -> anyhow::Result<bool> {
     let input = proof.source.path();
     let output = proof.output.path();
@@ -12659,6 +12601,7 @@ fn restore_jpeg_delete_verified_source(proof: &RestoreJpegCommitProof) -> anyhow
     Ok(true)
 }
 
+#[cfg(test)]
 fn restore_jpeg_delete_verified_xmp(proof: &RestoreJpegCommitProof) -> anyhow::Result<()> {
     let input = proof.source.path();
     let output = proof.output.path();
@@ -12674,6 +12617,7 @@ fn restore_jpeg_delete_verified_xmp(proof: &RestoreJpegCommitProof) -> anyhow::R
     Ok(())
 }
 
+#[cfg(test)]
 fn restore_jpeg_verify_companions(
     media: &Path,
     proof: Option<&FinalInputObservation>,
@@ -12692,6 +12636,7 @@ fn restore_jpeg_verify_companions(
     Ok(())
 }
 
+#[cfg(test)]
 fn restore_jpeg_prune_empty_source_dirs(
     input_root: &Path,
     candidate_dirs: &[PathBuf],
@@ -12710,6 +12655,7 @@ fn restore_jpeg_prune_empty_source_dirs(
     })
 }
 
+#[cfg(test)]
 fn restore_jpeg_canonical_output_root(output_root: &Path) -> anyhow::Result<PathBuf> {
     if output_root.exists() {
         return std::fs::canonicalize(output_root).with_context(|| {
@@ -12749,6 +12695,7 @@ fn restore_jpeg_canonical_output_root(output_root: &Path) -> anyhow::Result<Path
     Ok(canonical)
 }
 
+#[cfg(test)]
 fn restore_jpeg_validate_disjoint_roots(
     input_selection: &Path,
     output_root: &Path,
@@ -12777,6 +12724,7 @@ fn restore_jpeg_validate_disjoint_roots(
     Ok(())
 }
 
+#[cfg(test)]
 fn restore_jpeg_preflight(
     input_selection: &Path,
     input_root: &Path,
@@ -12909,6 +12857,7 @@ fn restore_jpeg_preflight(
     })
 }
 
+#[cfg(test)]
 fn restore_jpeg_audit_marker_path(
     input_root: &Path,
     staging_root: &Path,
@@ -12948,212 +12897,14 @@ fn restore_jpeg_audit_marker_path(
     Ok(Some(marker))
 }
 
-fn restore_jpeg_audit_safe_line(value: &str) -> String {
-    value
-        .chars()
-        .map(|character| {
-            if character.is_control() {
-                ' '
-            } else {
-                character
-            }
-        })
-        .collect()
-}
-
-fn restore_jpeg_unique_audit_session_root(
-    output_root: &Path,
-    audited_unix_seconds: u64,
-) -> PathBuf {
-    let base = format!("Audit_{audited_unix_seconds}_{}", std::process::id());
-    let first = output_root.join(&base);
-    if !first.exists() {
-        return first;
-    }
-    for sequence in 2_u32.. {
-        let candidate = output_root.join(format!("{base}_{sequence}"));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    unreachable!("unbounded audit session suffix space exhausted")
-}
-
-fn write_restore_jpeg_audit_artifacts(
-    input_root: &Path,
-    output_root: &Path,
-    preflight: &RestoreJpegPreflight,
-    scan_failures: &[RestoreJpegFailure],
-) -> anyhow::Result<RestoreJpegAuditArtifacts> {
-    let mut records = preflight.audit_records.clone();
-    records.extend(scan_failures.iter().map(|failure| RestoreJpegAuditRecord {
-        source: failure.source.clone(),
-        status: RestoreJpegAuditStatus::InvalidJxlNamedFile,
-        reason: failure.reason.clone(),
-    }));
-    records.sort_by(|left, right| left.source.cmp(&right.source));
-
-    let audited_unix_seconds = restore_jpeg_verified_unix_seconds()?;
-    let djxl_version = restore_jpeg_djxl_version()?;
-    if output_root.exists() {
-        let metadata = std::fs::symlink_metadata(output_root).with_context(|| {
-            format!(
-                "restore-jpeg audit could not inspect output root {}",
-                output_root.display()
-            )
-        })?;
-        anyhow::ensure!(
-            metadata.is_dir() && !metadata.file_type().is_symlink(),
-            "restore-jpeg audit output root must be a real directory, not a file or symlink: {}",
-            output_root.display()
-        );
-    } else {
-        std::fs::create_dir_all(output_root).with_context(|| {
-            format!(
-                "restore-jpeg audit could not create output root {}",
-                output_root.display()
-            )
-        })?;
-    }
-    let staging = tempfile::Builder::new()
-        .prefix(".mfb-audit-staging-")
-        .tempdir_in(output_root)
-        .with_context(|| {
-            format!(
-                "restore-jpeg audit could not create staging storage in {}",
-                output_root.display()
-            )
-        })?;
-    let mut content = String::from(
-        "# MFB_RESTORE_JPEG_AUDIT_V2\nsource_rel_hex\tstatus\tattention\tsource_blake3\treason_hex\taudited_unix_seconds\tmfb_version\tdjxl_version_hex\n",
-    );
-    let mut exact = 0_usize;
-    let mut recovery_needed = 0_usize;
-    let mut needs_review = 0_usize;
-    for record in &records {
-        let source_rel = restore_jpeg_relative_string(&record.source, input_root)?;
-        let source_hash = match calculate_blake3_hash(&record.source) {
-            Ok(hash) => hash,
-            Err(error) if record.status == RestoreJpegAuditStatus::Exact => {
-                return Err(error).with_context(|| {
-                    format!(
-                        "restore-jpeg audit could not hash exact candidate {}",
-                        record.source.display()
-                    )
-                });
-            }
-            Err(error) => {
-                tracing::warn!(
-                    target: "restore_jpeg_audit",
-                    source = %record.source.display(),
-                    status = record.status.as_str(),
-                    error = %error,
-                    "restore-jpeg audit could not hash a non-exact candidate; recording an explicit empty hash"
-                );
-                String::new()
-            }
-        };
-        content.push_str(&restore_jpeg_hex_encode(&source_rel));
-        content.push('\t');
-        content.push_str(record.status.as_str());
-        content.push('\t');
-        let attention = match record.status.marker_group() {
-            None => {
-                exact += 1;
-                "none"
-            }
-            Some("Reconstruction Blocked") => {
-                recovery_needed += 1;
-                "restore-from-backup"
-            }
-            Some("Needs Review") => {
-                needs_review += 1;
-                "review"
-            }
-            Some(_) => unreachable!("unknown restore-jpeg audit marker group"),
-        };
-        content.push_str(attention);
-        content.push('\t');
-        content.push_str(&source_hash);
-        content.push('\t');
-        content.push_str(&restore_jpeg_hex_encode(&record.reason));
-        content.push('\t');
-        content.push_str(&audited_unix_seconds.to_string());
-        content.push('\t');
-        content.push_str(env!("CARGO_PKG_VERSION"));
-        content.push('\t');
-        content.push_str(&restore_jpeg_hex_encode(djxl_version));
-        content.push('\n');
-
-        if let Some(marker) = restore_jpeg_audit_marker_path(input_root, staging.path(), record)? {
-            let recommendation = if attention == "restore-from-backup" {
-                "Restore the original media from backup at this same relative location, then reprocess it."
-            } else {
-                "Review this file before recovery; its JXL identity or reconstruction status could not be proven."
-            };
-            let marker_content = format!(
-                "MFB JXL AUDIT MARKER V1\nstatus={}\nattention={}\nsource_relative_path={}\nsource_rel_hex={}\nsource_blake3={}\nreason={}\nrecommended_action={}\n",
-                record.status.as_str(),
-                attention,
-                restore_jpeg_audit_safe_line(&source_rel),
-                restore_jpeg_hex_encode(&source_rel),
-                source_hash,
-                restore_jpeg_audit_safe_line(&record.reason),
-                recommendation,
-            );
-            write_restore_jpeg_durable_text(&marker, "mfb-jxl-audit-marker-", &marker_content)?;
-        }
-    }
-    let manifest = staging.path().join(RESTORE_JPEG_AUDIT_MANIFEST_NAME);
-    write_restore_jpeg_durable_text(&manifest, "mfb-restore-audit-", &content)?;
-    let session_root = restore_jpeg_unique_audit_session_root(output_root, audited_unix_seconds);
-    std::fs::rename(staging.path(), &session_root).with_context(|| {
-        format!(
-            "restore-jpeg audit could not commit session {}",
-            session_root.display()
-        )
-    })?;
-    let _staging_path = staging.keep();
-    foundation::io_utils::sync_parent_directory(&session_root).with_context(|| {
-        format!(
-            "restore-jpeg audit could not durably commit session {}",
-            session_root.display()
-        )
-    })?;
-    Ok(RestoreJpegAuditArtifacts {
-        manifest: session_root.join(RESTORE_JPEG_AUDIT_MANIFEST_NAME),
-        session_root,
-        exact,
-        recovery_needed,
-        needs_review,
-    })
-}
-
-fn log_restore_jpeg_audit_artifacts(
-    artifacts: &RestoreJpegAuditArtifacts,
-) -> anyhow::Result<usize> {
-    let audited = artifacts
-        .exact
-        .checked_add(artifacts.recovery_needed)
-        .and_then(|count| count.checked_add(artifacts.needs_review))
-        .context("restore-jpeg audit count overflow")?;
-    println!(
-        "[AUDIT   ] records={audited} exact={} recovery_needed={} needs_review={} session={} manifest={}",
-        artifacts.exact,
-        artifacts.recovery_needed,
-        artifacts.needs_review,
-        artifacts.session_root.display(),
-        artifacts.manifest.display(),
-    );
-    Ok(audited)
-}
-
+#[cfg(test)]
 struct RestoreJpegJob<'a> {
     source: &'a Path,
     force: bool,
     prior: anyhow::Result<Option<foundation::restore_jpeg_manifest::RestoreJpegManifestRecord>>,
 }
 
+#[cfg(test)]
 impl RestoreJpegJob<'_> {
     fn restore(
         self,
@@ -13172,6 +12923,7 @@ impl RestoreJpegJob<'_> {
     }
 }
 
+#[cfg(test)]
 fn restore_jpeg_output_key(path: &Path) -> std::io::Result<PathBuf> {
     match path.canonicalize() {
         Ok(existing) => Ok(existing),
@@ -13180,6 +12932,7 @@ fn restore_jpeg_output_key(path: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
+#[cfg(test)]
 fn restore_jpeg_keep_source_parallel(
     jobs: Vec<RestoreJpegJob<'_>>,
     input_root: &Path,
@@ -13238,6 +12991,7 @@ fn restore_jpeg_keep_source_parallel(
     Ok(outcome)
 }
 
+#[cfg(test)]
 fn restore_jpeg_process_candidates(
     files: &[PathBuf],
     input_root: &Path,
@@ -13400,222 +13154,6 @@ fn run_restore_jpeg_photos_audit(
         "[DONE    ] Photos added only existing asset references to mirrored MFB audit albums; MFB did not rewrite media bytes or edit Photos Library package files directly"
     );
     Ok(true)
-}
-
-fn run_restore_jpeg(
-    input: &Path,
-    output_dir: Option<&Path>,
-    recursive: bool,
-    force: bool,
-    keep_source: bool,
-    selected_container: Option<&foundation::image::photos_jxl_audit::PhotosAuditContainerSelection>,
-) -> anyhow::Result<()> {
-    if run_restore_jpeg_photos_audit(input, output_dir, force, keep_source, selected_container)? {
-        return Ok(());
-    }
-
-    anyhow::ensure!(
-        selected_container.is_none(),
-        "--photos-album-id and --photos-folder-id require a Photos library package"
-    );
-
-    if let Err(err) = foundation::tools::require(&["jxlinfo", "djxl"]) {
-        log_fatal!(foundation::infra::static_logs::messages::LABEL_TOOLS, &err);
-        std::process::exit(foundation::constants::EXIT_CODE_ERROR);
-    }
-
-    let input_root = restore_jpeg_input_root(input)?;
-    let output_root = match output_dir {
-        Some(path) => path.to_path_buf(),
-        None => restore_jpeg_default_output_dir(input)?,
-    };
-    restore_jpeg_validate_disjoint_roots(input, &output_root)?;
-    let saved_dir_timestamps = foundation::save_directory_timestamps(&input_root)
-        .context("snapshot JPEG restoration source directory metadata before scanning")?;
-    let (candidates, probe_failures) = restore_jpeg_candidate_files(input, recursive)?;
-    let candidate_count = candidates.len() + probe_failures.len();
-    if candidates.is_empty() {
-        let empty_preflight = RestoreJpegPreflight {
-            restorable: Vec::new(),
-            ineligible: Vec::new(),
-            failures: Vec::new(),
-            audit_records: Vec::new(),
-        };
-        if !probe_failures.is_empty() {
-            for failed in &probe_failures {
-                eprintln!(
-                    "[REVIEW  ] {}: {}",
-                    restore_jpeg_relative_string(&failed.source, &input_root)?,
-                    failed.reason
-                );
-            }
-            let artifacts = write_restore_jpeg_audit_artifacts(
-                &input_root,
-                &output_root,
-                &empty_preflight,
-                &probe_failures,
-            )?;
-            let classified = log_restore_jpeg_audit_artifacts(&artifacts)?;
-            println!("Succeeded: 0");
-            println!("Skipped: {classified}");
-            println!("Ignored: 0");
-            println!("Failed: 0");
-            println!("Unprocessed: 0");
-            println!(
-                "[DONE    ] no exact JPEG reconstruction was possible; every JXL-named source was retained and mirrored recovery/review markers preserve its relative location"
-            );
-            return Ok(());
-        }
-        println!("Succeeded: 0");
-        println!("Skipped: 0");
-        println!("Ignored: 0");
-        println!("Failed: {}", probe_failures.len());
-        println!("Unprocessed: 0");
-        if probe_failures.is_empty() {
-            println!(
-                "[DONE    ] no true JXL files found in {}; no files were changed",
-                input_root.display()
-            );
-            return Ok(());
-        }
-        anyhow::bail!(
-            "restore-jpeg found {} invalid/unreadable JXL-named file(s) and no healthy JXL candidates; all sources were retained",
-            probe_failures.len()
-        );
-    }
-    let preflight = restore_jpeg_preflight(input, &input_root, &output_root, &candidates)?;
-    let ineligible_count = preflight.ineligible.len();
-    let review_count = preflight.failures.len() + probe_failures.len();
-    let audit_artifacts = if ineligible_count > 0 || review_count > 0 {
-        for blocked in &preflight.ineligible {
-            eprintln!(
-                "[RECOVERY] {}: {}",
-                restore_jpeg_relative_string(&blocked.source, &input_root)?,
-                blocked.reason
-            );
-        }
-        for failed in preflight.failures.iter().chain(&probe_failures) {
-            eprintln!(
-                "[REVIEW  ] {}: {}",
-                restore_jpeg_relative_string(&failed.source, &input_root)?,
-                failed.reason
-            );
-        }
-        let artifacts = write_restore_jpeg_audit_artifacts(
-            &input_root,
-            &output_root,
-            &preflight,
-            &probe_failures,
-        )?;
-        log_restore_jpeg_audit_artifacts(&artifacts)?;
-        Some(artifacts)
-    } else {
-        None
-    };
-    let files = preflight.restorable;
-    let file_count = files.len();
-    println!(
-        "[SCAN    ] Found {file_count} exact-reconstruction JXL files, {ineligible_count} safely retained ineligible files, and {} invalid/probe failures in {}",
-        review_count,
-        input_root.display()
-    );
-    if files.is_empty() {
-        println!("Succeeded: 0");
-        println!("Skipped: {}", ineligible_count + review_count);
-        println!("Ignored: 0");
-        println!("Failed: 0");
-        println!("Unprocessed: 0");
-        println!(
-            "[DONE    ] no JXL in this batch can reproduce original JPEG bytes; all {candidate_count} JXL/XMP sources were retained and mirrored recovery/review markers were committed without pixel fallback"
-        );
-        return Ok(());
-    }
-
-    let output_candidate_dirs = files
-        .iter()
-        .map(|file| {
-            restore_jpeg_output_path_for(file, &input_root, &output_root).map(|output| {
-                output
-                    .parent()
-                    .unwrap_or(output_root.as_path())
-                    .to_path_buf()
-            })
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-
-    let outcome =
-        restore_jpeg_process_candidates(&files, &input_root, &output_root, force, keep_source)?;
-    let restored = outcome.restored;
-    let skipped = outcome.skipped;
-    let deleted_sources = outcome.deleted_sources;
-    let deleted_source_dirs = outcome.deleted_source_dirs;
-    let metadata_reviews = outcome.metadata_reviews;
-    let processing_failures = outcome.failures;
-
-    if outcome.has_verified_output {
-        foundation::preserve_directory_with_log(&input_root, &output_root).with_context(|| {
-            format!(
-                "restore-jpeg failed to preserve directory metadata {} -> {}",
-                input_root.display(),
-                output_root.display()
-            )
-        })?;
-        foundation::apply_saved_timestamps_to_dst(&saved_dir_timestamps, &input_root, &output_root)
-            .context("restore initial JPEG output directory timestamps")?;
-    }
-    if output_root.exists() {
-        foundation::io_utils::prune_empty_directories_within(&output_root, &output_candidate_dirs)
-            .with_context(|| {
-                format!(
-                    "restore-jpeg refused unsafe empty output cleanup under {}",
-                    output_root.display()
-                )
-            })?;
-    }
-    let source_dirs_pruned = if keep_source {
-        0
-    } else {
-        restore_jpeg_prune_empty_source_dirs(&input_root, &deleted_source_dirs, input.is_dir())?
-    };
-    let retained_sources = candidate_count.saturating_sub(deleted_sources);
-    let delivered = restored + skipped;
-    let processing_failure_count = processing_failures.len();
-    let metadata_review_count = metadata_reviews.len();
-    let failure_count = processing_failure_count;
-    let unprocessed = file_count
-        .checked_sub(delivered + failure_count)
-        .context("restore-jpeg outcome count exceeds the eligible input count")?;
-    println!("Succeeded: {delivered}");
-    println!("Skipped: {}", ineligible_count + review_count);
-    println!("Ignored: 0");
-    println!("Failed: {failure_count}");
-    println!("Unprocessed: {unprocessed}");
-    if failure_count == 0 {
-        if ineligible_count == 0 {
-            println!(
-                "[DONE    ] restored {restored} JPEGs to {} ({skipped} existing outputs reused) metadata_review={metadata_review_count} source JXLs deleted={deleted_sources} retained={retained_sources} empty directories removed={source_dirs_pruned}",
-                output_root.display()
-            );
-        } else {
-            println!(
-                "[DONE    ] restored every exact-reconstruction candidate: {restored} new JPEGs at {} ({skipped} existing outputs reused); {ineligible_count} valid but non-reconstructible JXLs retained; metadata_review={metadata_review_count} source JXLs deleted={deleted_sources} retained={retained_sources} empty directories removed={source_dirs_pruned}",
-                output_root.display()
-            );
-        }
-        if let Some(artifacts) = &audit_artifacts {
-            println!(
-                "[REVIEW  ] recovery/review markers committed at {}",
-                artifacts.session_root.display()
-            );
-        }
-        return Ok(());
-    }
-
-    println!(
-        "[PARTIAL ] restored {restored} JPEGs to {} ({skipped} existing outputs reused) ineligible={ineligible_count} metadata_review={metadata_review_count} processing_failed={processing_failure_count} source JXLs deleted={deleted_sources} retained={retained_sources} empty directories removed={source_dirs_pruned}",
-        output_root.display(),
-    );
-    anyhow::bail!(restore_jpeg_failure_summary(0, processing_failure_count))
 }
 
 #[cfg(test)]
@@ -17297,7 +16835,7 @@ mod fast_img_hardening_tests {
         let root = TempDir::new()?;
         let cli = Cli::try_parse_from([
             std::ffi::OsString::from("img"),
-            std::ffi::OsString::from("restore-jpeg"),
+            std::ffi::OsString::from("audit-photos-jxl"),
             root.path().join("synthetic-input").into_os_string(),
         ])?;
         for interrupted in [false, true] {
@@ -17765,7 +17303,7 @@ mod fast_img_hardening_tests {
     fn restore_jpeg_command_accepts_output_and_recursive_flags() -> anyhow::Result<()> {
         let parsed = Cli::try_parse_from([
             "img",
-            "restore-jpeg",
+            "audit-photos-jxl",
             "/photos/Album_optimized",
             "--output",
             "/photos/Album_restored_jpeg",
@@ -17811,10 +17349,30 @@ mod fast_img_hardening_tests {
     }
 
     #[test]
-    fn restore_jpeg_has_no_mode_switch() {
+    fn photos_audit_refuses_non_library_input() -> anyhow::Result<()> {
+        let root = TempDir::new()?;
+        let input = root.path().join("synthetic.jxl");
+        std::fs::write(&input, b"synthetic")?;
+        assert!(!super::run_restore_jpeg_photos_audit(
+            &input, None, false, false, None
+        )?);
+        assert_eq!(std::fs::read(&input)?, b"synthetic");
+        assert_eq!(std::fs::read_dir(root.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn retired_restore_command_is_rejected() {
+        assert!(Cli::try_parse_from(["img", "restore-jpeg", "/tmp/synthetic.jxl"]).is_err());
         assert!(
-            Cli::try_parse_from(["img", "restore-jpeg", "/photos/archive", "--mode", "export",])
-                .is_err()
+            Cli::try_parse_from([
+                "img",
+                "audit-photos-jxl",
+                "/tmp/synthetic.jxl",
+                "--mode",
+                "export"
+            ])
+            .is_err()
         );
     }
 
@@ -17986,6 +17544,16 @@ mod fast_img_hardening_tests {
             preflight.ineligible[0].source.file_name().unwrap(),
             "pixels-only.JXL"
         );
+        assert_eq!(preflight.audit_records.len(), 2);
+        for (name, status) in [("healthy.JXL", "exact"), ("pixels-only.JXL", "pixel-only")] {
+            let record = preflight
+                .audit_records
+                .iter()
+                .find(|record| record.source.file_name().is_some_and(|file| file == name))
+                .context("missing preflight audit record")?;
+            assert_eq!(record.status.as_str(), status);
+            assert!(!record.reason.is_empty());
+        }
         Ok(())
     }
 

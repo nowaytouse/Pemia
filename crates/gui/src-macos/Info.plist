@@ -24,6 +24,8 @@
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
 	<string>$(MFB_VERSION)</string>
+	<key>PemiaBuildRevision</key>
+	<string>unknown</string>
 	<key>CFBundleVersion</key>
 	<string>$(MFB_VERSION)</string>
 	<key>LSMinimumSystemVersion</key>

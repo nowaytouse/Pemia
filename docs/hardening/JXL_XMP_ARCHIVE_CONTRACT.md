@@ -313,15 +313,11 @@ tag 52545 (classic TIFF or BigTIFF), and the GIF `C2PA_GIF` application
 extension. Primary-image equality cannot prove that a wider cryptographic
 binding remains valid, so both media and sidecar are retained unchanged.
 
-## `restore-jpeg` input-driven behavior
+## Historical JPEG restoration safety contract
 
-There is one command and no user-selected action mode:
+The public JPEG restoration operation has been retired. The following records its former safety and evidence contract for understanding historical outputs and manifests; it does not describe an available export action. Internal JPEG reconstruction remains in use for reversible-encoding and metadata integrity checks. The separate Photos JXL audit remains available and can create reports and add album references without exporting or rewriting media.
 
-```text
-img restore-jpeg INPUT
-```
-
-For ordinary files and folders, byte-identical JPEGs are restored. Source
+For ordinary files and folders, byte-identical JPEGs were restored. Source
 cleanup remains behind the durable manifest and final hash gate;
 `--keep-source` disables cleanup. The same run atomically commits
 `.mfb_restore_jpeg_audit.tsv`: exact records get no marker, recovery-needed
@@ -420,18 +416,7 @@ probe cannot be resolved leaves reconciliation unconfirmed, not a fabricated
 count mismatch. Known processing totals remain visible alongside the specific
 integrity concern; neither warning nor uncertainty authorizes source cleanup.
 
-For a Photos library or one concrete asset path inside it, the command switches
-automatically to live-library audit. It resolves and re-queries real asset UUIDs,
-hashes the current originals, and adds references for affected assets to
-`MFB JXL Audit/Recovery Needed` or `MFB JXL Audit/Needs Review`, mirroring the
-source folder/album hierarchy. Exact-reversible assets remain unmarked. MFB does
-not rewrite media bytes or edit Photos database files directly; Photos records
-only album membership. A separate atomic BLAKE3/UUID checkpoint records verified
-membership for idempotent resume. Every CLI, interactive, and native-GUI launch
-uses this same input detector and therefore never supplies a local output tree
-to a Photos audit. Query and re-query results must contain valid, unique, exact
-UUID sets; native album mutations are bounded into 50-asset transactions and
-ambiguous duplicate folder or album names fail closed instead of selecting one.
+The retained `img audit-photos-jxl` action accepts a Photos library or one concrete asset inside it and performs the live-library audit. It resolves and re-queries real asset UUIDs, hashes the current originals, and adds references for affected assets to `MFB JXL Audit/Recovery Needed` or `MFB JXL Audit/Needs Review`, mirroring the source folder/album hierarchy. Exact-reversible assets remain unmarked. It does not export JPEGs, rewrite media bytes, or edit Photos database files directly; Photos records album membership. A separate atomic BLAKE3/UUID checkpoint records verified membership for idempotent resume. Query and re-query results must contain valid, unique, exact UUID sets; native album mutations are bounded into 50-asset transactions and ambiguous duplicate folder or album names fail closed instead of selecting one.
 
 Whole-library audit is the default. `img photos-albums LIBRARY` and the AppKit
 picker expose the same live native container UUIDs. `--photos-album-id` selects
@@ -441,11 +426,6 @@ compare a native folder UUID with an unrelated database folder identifier and
 does not use a display name as identity. Generated `MFB JXL Audit` containers
 are excluded from selection, and each selected scope receives an independent
 BLAKE3-derived checkpoint path.
-
-The native GUI names the file operation "Restore Original JPEG from JXL" and
-the Photos operation "Check Library JPEG Recoverability". Its notice, action
-button and in-app help distinguish actual file output from report/album audit
-effects. Encoding quality and effort settings do not apply to either operation.
 
 ## Recovery-original collection
 

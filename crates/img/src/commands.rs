@@ -218,7 +218,7 @@ pub(crate) enum Commands {
         extreme_precision: bool,
     },
 
-    /// List native Photos folders/albums with the UUIDs accepted by restore-jpeg.
+    /// List native Photos folders/albums for the JXL audit.
     #[command(name = "photos-albums")]
     PhotosAlbums {
         /// Photos library package to inspect.
@@ -230,28 +230,27 @@ pub(crate) enum Commands {
         json: bool,
     },
 
-    /// Restore exact JPEGs and isolate non-reversible JXL automatically. A
-    /// Photos-library input audits live assets without rewriting media bytes.
-    #[command(name = "restore-jpeg")]
+    /// Audit JPEG recoverability in a Photos library without exporting media.
+    #[command(name = "audit-photos-jxl")]
     RestoreJpeg {
-        /// JXL file/directory, Photos library, or concrete asset inside one.
+        /// Photos library, or a concrete asset inside one.
         #[arg(value_name = "INPUT")]
         input: PathBuf,
 
-        /// Output directory for local exact JPEG restoration.
-        #[arg(short, long)]
+        /// Retired local output option; rejected for Photos audits.
+        #[arg(short, long, hide = true)]
         output: Option<PathBuf>,
 
-        /// Recurse into subdirectories.
-        #[arg(short, long, default_value_t = true)]
+        /// Retired local traversal option.
+        #[arg(short, long, default_value_t = true, hide = true)]
         recursive: bool,
 
-        /// Overwrite existing restored JPEGs.
-        #[arg(short, long, default_value_t = false)]
+        /// Retired local overwrite option; rejected for Photos audits.
+        #[arg(short, long, default_value_t = false, hide = true)]
         force: bool,
 
-        /// Preserve source JXL files after verified JPEG reconstruction.
-        #[arg(long, default_value_t = false)]
+        /// Retired local retention option; rejected for Photos audits.
+        #[arg(long, default_value_t = false, hide = true)]
         keep_source: bool,
 
         /// Audit only one native Photos album UUID.

@@ -16,9 +16,7 @@ use dev::infra::drag_drop::{
     run_unified_verification, safety_check, scan_content_with_progress, sync_non_media_files,
 };
 use dev::infra::elapsed_spinner::{print_elapsed, update_terminal_title};
-use dev::infra::fastmode_paths::{
-    build_fast_img_command, build_fast_img_restore_command, fast_img_restore_output_dir_for_target,
-};
+use dev::infra::fastmode_paths::{build_fast_img_command, build_fast_img_restore_command};
 use dev::infra::process_stream::ProcessorStats;
 use dev::infra::rich_panel::{
     CompletedWithFileFailures, PipelineSummary, RuntimeDashboard, draw_banner, draw_separator,
@@ -60,6 +58,7 @@ enum LaunchMode {
     Images,
     Videos,
     FastImg,
+    #[value(name = "audit-photos-jxl")]
     RestoreJpeg,
     FastVid,
     Collect,
@@ -273,11 +272,11 @@ struct Args {
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     vid_force_ms_ssim_long: Option<bool>,
 
-    /// Restrict restore-jpeg to one native Photos album UUID.
+    /// Restrict the Photos JXL audit to one native album UUID.
     #[arg(long, conflicts_with = "photos_folder_id")]
     photos_album_id: Option<String>,
 
-    /// Restrict restore-jpeg to one native Photos folder UUID.
+    /// Restrict the Photos JXL audit to one native folder UUID.
     #[arg(long, conflicts_with = "photos_album_id")]
     photos_folder_id: Option<String>,
 }
@@ -1384,7 +1383,7 @@ fn bind_processing_output(args: &Args) -> Result<Args> {
     if args.mode == LaunchMode::RestoreJpeg {
         anyhow::ensure!(
             args.inputs.len() == 1,
-            "restore-jpeg requires exactly one input; multiple inputs are not supported"
+            "Photos JXL audit requires exactly one input; multiple inputs are not supported"
         );
         bound.output =
             resolve_restore_jpeg_launch_output(&args.inputs[0], args.output.as_deref())?.0;
@@ -3198,10 +3197,15 @@ fn resolve_restore_jpeg_launch_output(
 ) -> Result<(Option<PathBuf>, bool)> {
     let is_photos_audit =
         foundation::image::photos_jxl_audit::detect_photos_audit_scope(input)?.is_some();
-    let output = requested_output
-        .map(Path::to_path_buf)
-        .or_else(|| (!is_photos_audit).then(|| fast_img_restore_output_dir_for_target(input)));
-    Ok((output, is_photos_audit))
+    anyhow::ensure!(
+        is_photos_audit,
+        "Photos JXL audit requires a Photos library or an asset inside one"
+    );
+    anyhow::ensure!(
+        requested_output.is_none(),
+        "Photos JXL audit does not accept an output directory"
+    );
+    Ok((None, true))
 }
 
 fn restore_jpeg_launch_command(
@@ -3397,7 +3401,7 @@ const fn mode_label(mode: &LaunchMode) -> &'static str {
         LaunchMode::Images => "Images Only",
         LaunchMode::Videos => "Videos/Animated",
         LaunchMode::FastImg => "Fast Image",
-        LaunchMode::RestoreJpeg => "Restore Original JPEG",
+        LaunchMode::RestoreJpeg => "Photos JXL Audit",
         LaunchMode::FastVid => "VID",
         LaunchMode::Collect => "Collect Recovery Originals",
         LaunchMode::Compare => "Compare Backup",
@@ -3604,7 +3608,7 @@ fn run_drag_drop_inner(
     if args.photos_album_id.is_some() || args.photos_folder_id.is_some() {
         anyhow::ensure!(
             args.mode == LaunchMode::RestoreJpeg && args.inputs.len() == 1,
-            "Photos album/folder selection requires one restore-jpeg library input"
+            "Photos album/folder selection requires one Photos library input"
         );
         let scope = foundation::image::photos_jxl_audit::detect_photos_audit_scope(
             args.inputs.first().expect("one validated Photos input"),
@@ -3825,7 +3829,7 @@ fn run_drag_drop_inner(
                 output.as_deref(),
                 args,
             )?;
-            draw_separator("Processing (restore-jpeg)");
+            draw_separator("Processing (Photos JXL audit)");
             match command.run_collecting(false, session.map(|s| s as &dyn WorkerSession), false) {
                 Ok(stats) => {
                     print_batch_result(Some(ResultMedia::Img), &stats, false);
@@ -9285,7 +9289,7 @@ mod tests {
             "8",
         ])?;
         assert!(validate_media_options(&fast_avif).is_err());
-        for mode in ["videos", "fast-vid", "restore-jpeg", "collect"] {
+        for mode in ["videos", "fast-vid", "audit-photos-jxl", "collect"] {
             let args = Args::try_parse_from(["mfb", "--mode", mode, "--img-jxl-effort", "8"])?;
             assert!(validate_media_options(&args).is_err());
         }
@@ -9298,7 +9302,7 @@ mod tests {
             "8",
         ])?;
         assert!(validate_media_options(&videos_only).is_err());
-        for mode in ["videos", "fast-vid", "restore-jpeg", "collect"] {
+        for mode in ["videos", "fast-vid", "audit-photos-jxl", "collect"] {
             let args =
                 Args::try_parse_from(["mfb", "--mode", mode, "--img-jxl-distance", "0.001"])?;
             assert!(validate_media_options(&args).is_err());
@@ -9397,7 +9401,7 @@ mod tests {
             ("fast-img", "--vid-tool"),
             ("fast-vid", "--img-tool"),
             ("fast-vid", "--vid-tool"),
-            ("restore-jpeg", "--img-tool"),
+            ("audit-photos-jxl", "--img-tool"),
             ("collect", "--vid-tool"),
         ] {
             let args =
@@ -9688,7 +9692,7 @@ mod tests {
             vec![
                 "mfb",
                 "--mode",
-                "restore-jpeg",
+                "audit-photos-jxl",
                 "--img-size-tolerance-bytes",
                 "1",
             ],
@@ -9702,7 +9706,7 @@ mod tests {
             vec![
                 "mfb",
                 "--mode",
-                "restore-jpeg",
+                "audit-photos-jxl",
                 "--img-config",
                 "/tmp/config.json",
             ],
@@ -10915,7 +10919,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let input = temp.path().join("input");
         fs::create_dir(&input)?;
-        for mode in ["auto", "images", "fast-img", "restore-jpeg"] {
+        for mode in ["auto", "images", "fast-img", "audit-photos-jxl"] {
             let mut args = Args::try_parse_from(["mfb", "--mode", mode, "--no-resume"])?;
             args.inputs = vec![input.clone()];
             for value in [None, Some(false), Some(true)] {
@@ -10965,14 +10969,14 @@ mod tests {
         let args = Args::try_parse_from([
             "drag_and_drop_processor",
             "--mode",
-            "restore-jpeg",
+            "audit-photos-jxl",
             "--gui-exploration=true",
         ])
         .expect("parse restore-jpeg dashboard arguments");
 
         let dashboard = build_runtime_dashboard(&args);
 
-        assert_eq!(dashboard.mode_label, "Restore Original JPEG");
+        assert_eq!(dashboard.mode_label, "Photos JXL Audit");
         assert!(!dashboard.ultimate);
     }
 
@@ -10986,10 +10990,7 @@ mod tests {
         std::fs::create_dir_all(library_asset.parent().unwrap()).unwrap();
         std::fs::write(&library_asset, b"jxl").unwrap();
 
-        let (local_output, local_is_photos) =
-            resolve_restore_jpeg_launch_output(&local, None).unwrap();
-        assert!(!local_is_photos);
-        assert_eq!(local_output, Some(temp.path().join("Album_restored_jpeg")));
+        assert!(resolve_restore_jpeg_launch_output(&local, None).is_err());
 
         for input in [&library, &library_asset] {
             let (output, is_photos) = resolve_restore_jpeg_launch_output(input, None).unwrap();
@@ -10999,45 +11000,8 @@ mod tests {
     }
 
     #[test]
-    fn restore_history_binds_output_before_failure_and_rejects_multiple_inputs() {
-        let temp = tempfile::tempdir().unwrap();
-        let input = temp.path().join("Album");
-        fs::create_dir(&input).unwrap();
-        let mut args = Args::try_parse_from(["mfb", "--mode", "restore-jpeg"]).unwrap();
-        args.inputs = vec![input.clone()];
-        let plans = standard_input_plans(&args).unwrap();
-        let output = temp.path().join("Album_restored_jpeg");
-        assert_eq!(plans[0].output.as_ref(), Some(&output));
-        let session = AppSession::start_in(temp.path()).unwrap();
-        run_with_history(&plans[0], Some(&session), || {
-            bail!("synthetic restore failure")
-        })
-        .unwrap_err();
-        assert_eq!(
-            history_payloads(&session, "MFB_HISTORY_CONTEXT")[0]["output"],
-            serde_json::to_value(&output).unwrap()
-        );
-        assert!(!output.exists());
-        args.output = Some(temp.path().join("Selected"));
-        assert_eq!(standard_input_plans(&args).unwrap()[0].output, args.output);
-        args.inputs = vec![temp.path().join("Synthetic.photoslibrary")];
-        fs::create_dir(&args.inputs[0]).unwrap();
-        args.output = None;
-        assert!(standard_input_plans(&args).unwrap()[0].output.is_none());
-        args.inputs = vec![input.clone(), temp.path().join("second")];
-        let error = run_drag_drop(&args, Some(&session), None).unwrap_err();
-        assert!(error.to_string().contains("requires exactly one input"));
-        assert_eq!(
-            history_payloads(&session, "MFB_HISTORY_CONTEXT")[1]["inputs"]
-                .as_array()
-                .unwrap()
-                .len(),
-            2
-        );
-        assert_eq!(
-            history_payloads(&session, "MFB_HISTORY_FINISHED")[1]["outcome"],
-            "failed"
-        );
+    fn retired_restore_mode_is_rejected() {
+        assert!(Args::try_parse_from(["mfb", "--mode", "restore-jpeg"]).is_err());
     }
 
     #[test]

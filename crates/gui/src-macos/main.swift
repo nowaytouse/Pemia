@@ -306,7 +306,9 @@ private let mainWindowStyleMask: NSWindow.StyleMask = [
 ]
 
 private var appVersion: String {
-    Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "development"
+    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "development"
+    let revision = Bundle.main.object(forInfoDictionaryKey: "PemiaBuildRevision") as? String ?? "unknown"
+    return "\(version)+git.\(revision)"
 }
 
 private var historyDirectory: URL {
@@ -509,7 +511,7 @@ private enum OperationMode: String, CaseIterable {
         case .adjacent: nil
         case .fastImgJxl, .fastImgAvif: "fast-img"
         case .fastVid, .distributionVid, .legacyGif, .fastVidMov: "fast-vid"
-        case .restoreJpeg: "restore-jpeg"
+        case .restoreJpeg: "audit-photos-jxl"
         case .collect: "collect"
         case .compare: "compare"
         case .mergeXmp: "merge-xmp"
@@ -6586,6 +6588,9 @@ private enum ProcessorCommand {
         guard !request.targetPath.isEmpty else {
             throw HostError(message: localized("error.select_target"))
         }
+        guard request.operationMode != .restoreJpeg || isPhotosLibraryPath(request.targetPath) else {
+            throw HostError(message: localized("error.photos_scope_unavailable"))
+        }
         if request.deleteSource {
             guard request.operationMode.checkpointedMedia || request.operationMode == .adjacent
             else { throw HostError(message: localized("error.option_unavailable")) }
@@ -11561,7 +11566,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         case .adjacent, .mergeXmp:
             key = "metadata.jxl_overlay"
         case .restoreJpeg:
-            key = isPhotosRestoreAudit ? "metadata.restore_audit" : "metadata.restore_auto"
+            key = "metadata.restore_audit"
         case .collect:
             key = "metadata.recovery_collect"
         case .compare:
@@ -11581,16 +11586,15 @@ private final class AppController: NSObject, NSWindowDelegate {
         metadataSafetyLabel.setAccessibilityLabel(metadataSafetyLabel.stringValue)
         let restoresJpeg = selectedOperation == .restoreJpeg
         if let restoreItem = operationPopup.itemArray.first(where: { ($0.representedObject as? String) == OperationMode.restoreJpeg.rawValue }) {
-            restoreItem.title = localized(isPhotosLibraryPath(targetField.stringValue)
-                ? "operation.restore_jpeg_audit" : "operation.restore_jpeg")
+            restoreItem.title = localized("operation.restore_jpeg_audit")
         }
         let runKey: String
         if !configurationControlsEnabled { runKey = "button.stop" }
         else if canResumeConfirmedPhotosQuarantine { runKey = "alert.resume.selected" }
         else if !restoresJpeg { runKey = "button.run" }
         else if dryRunCheck.state == .on {
-            runKey = isPhotosRestoreAudit ? "button.preview_audit_restore_jpeg" : "button.preview_restore_jpeg"
-        } else { runKey = isPhotosRestoreAudit ? "button.audit_restore_jpeg" : "button.restore_jpeg" }
+            runKey = "button.preview_audit_restore_jpeg"
+        } else { runKey = "button.audit_restore_jpeg" }
         runButton.title = localized(runKey)
         runButton.setAccessibilityLabel(runButton.title)
         runButton.toolTip = historyRemovalInProgress ? historyRemovalNotice.stringValue
@@ -13991,7 +13995,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                 && ![.adjacent, .databaseManager, .cacheClean, .mergeXmp, .legacyGif, .fastVidMov].contains(operation)
                 && (operation != .fastVid || profile == .apple)
                 && (operation != .distributionVid || profile == .distribution) {
-            operationPopup.addItem(withTitle: localized("operation.\(key)"))
+            operationPopup.addItem(withTitle: localized(operation == .restoreJpeg ? "operation.restore_jpeg_audit" : "operation.\(key)"))
             operationPopup.lastItem?.representedObject = operation.rawValue
         }
         let retained = operationPopup.itemArray.first {
@@ -16884,7 +16888,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         commandField.stringValue = longPath + "command"
         setStatus(longPath)
         photosScopeButton.title = longPath
-        for operation in [OperationMode.adjacent, .collect, .restoreJpeg] {
+        for operation in [OperationMode.adjacent, .collect] {
             operationPopup.select(operationPopup.itemArray.first { ($0.representedObject as? String) == operation.rawValue })
             applyCapabilityState()
             updateMetadataSafetyNotice()
@@ -17082,12 +17086,16 @@ private final class AppController: NSObject, NSWindowDelegate {
     }
 
     private func validateRestorePresentationForSelfTest() throws {
+        guard let item = operationPopup.itemArray.first(where: {
+            ($0.representedObject as? String) == OperationMode.restoreJpeg.rawValue
+        }), item.title == localized("operation.restore_jpeg_audit") else {
+            throw HostError(message: "Photos audit must be presented as an audit")
+        }
         let previousOperation = selectedOperation
         let previousTarget = targetField.stringValue
         let previousDryRun = dryRunCheck.state
         let previousFixture = restoreFixture
         let previousRunEnabled = runButton.isEnabled
-
         defer {
             restoreFixture = previousFixture
             targetField.stringValue = previousTarget
@@ -17098,36 +17106,37 @@ private final class AppController: NSObject, NSWindowDelegate {
             dryRunCheck.state = previousDryRun
             configurationChanged()
             runButton.isEnabled = previousRunEnabled
-
         }
-        operationPopup.select(operationPopup.itemArray.first {
-            ($0.representedObject as? String) == OperationMode.restoreJpeg.rawValue
-        })
+        operationPopup.select(item)
         operationChanged()
-        for (path, audit, scopeAvailable) in [
-            ("/synthetic/source.jxl", false, false),
-            ("/synthetic/recovery.photoslibrary", true, true),
-            ("/synthetic/recovery.photoslibrary/originals/A/source.jxl", true, false),
+        for (path, scopeAvailable) in [
+            ("/synthetic/recovery.photoslibrary", true),
+            ("/synthetic/recovery.photoslibrary/originals/A/source.jxl", false),
         ] {
             targetField.stringValue = path
             dryRunCheck.state = .off
             configurationChanged()
-            let notice = localized(audit ? "metadata.restore_audit" : "metadata.restore_auto")
-            let runTitle = localized(audit ? "button.audit_restore_jpeg" : "button.restore_jpeg")
+            let notice = localized("metadata.restore_audit")
+            let title = localized("button.audit_restore_jpeg")
             guard settingsButton.isEnabled, settingsButton.toolTip == localized("settings.title"),
                   photosScopeRow.isHidden == !scopeAvailable, photosScopeButton.isEnabled == scopeAvailable,
                   metadataSafetyLabel.stringValue == notice, metadataSafetyLabel.accessibilityLabel() == notice,
-                  runButton.title == runTitle, runButton.accessibilityLabel() == runTitle,
-                  operationPopup.titleOfSelectedItem == localized(audit ? "operation.restore_jpeg_audit" : "operation.restore_jpeg"),
-                  try ProcessorCommand.arguments(from: request()).contains("restore-jpeg") else {
-                throw HostError(message: "JPEG reconstruction and Photos audit have ambiguous controls or descriptions")
+                  runButton.title == title, runButton.accessibilityLabel() == title,
+                  operationPopup.titleOfSelectedItem == localized("operation.restore_jpeg_audit"),
+                  try ProcessorCommand.arguments(from: request()).contains("audit-photos-jxl") else {
+                throw HostError(message: "Photos audit controls or descriptions are inconsistent")
             }
             dryRunCheck.state = .on
             configurationChanged()
-            guard runButton.title == localized(audit ? "button.preview_audit_restore_jpeg" : "button.preview_restore_jpeg"),
+            guard runButton.title == localized("button.preview_audit_restore_jpeg"),
                   try ProcessorCommand.arguments(from: request()).contains("--dry-run") else {
-                throw HostError(message: "JPEG restoration preview was presented as an executed recovery")
+                throw HostError(message: "Photos audit preview was presented as an executed audit")
             }
+        }
+        targetField.stringValue = "/synthetic/source.jxl"
+        configurationChanged()
+        guard (try? ProcessorCommand.arguments(from: request())) == nil else {
+            throw HostError(message: "Photos audit accepted a local JPEG export request")
         }
         restoreFixture = true
         targetField.stringValue = "/synthetic/recovery.photoslibrary"
@@ -17136,7 +17145,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             configurationChanged()
             guard configurationControlsEnabled, !photosScopeRow.isHidden,
                   !runButton.isEnabled, !photosScopeButton.isEnabled else {
-                throw HostError(message: "Restore UI fixture re-enabled live execution or Photos queries after a configuration change")
+                throw HostError(message: "Photos audit fixture enabled execution or live Photos queries")
             }
         }
     }
@@ -17719,11 +17728,11 @@ private func runSelfTest() -> Int32 {
             return 1
         }
         let restore = ProcessorRequest(
-            targetPath: "/tmp/archive", processingMode: .videosOnly, operationMode: .restoreJpeg,
+            targetPath: "/tmp/archive.photoslibrary", processingMode: .videosOnly, operationMode: .restoreJpeg,
             ultimate: false, verbose: true,
         )
         let restoreExpected = [
-            "--images-only", "--mode", "restore-jpeg", "--verbose", "/tmp/archive",
+            "--images-only", "--mode", "audit-photos-jxl", "--verbose", "/tmp/archive.photoslibrary",
         ]
         guard try ProcessorCommand.arguments(from: restore) == restoreExpected else {
             fputs("native-host self-test restore capability mapping failed\n", stderr)
@@ -17773,7 +17782,7 @@ private func runSelfTest() -> Int32 {
             photosContainer: album
         )
         guard try ProcessorCommand.arguments(from: scopedRestore) == [
-            "--images-only", "--mode", "restore-jpeg", "--verbose",
+            "--images-only", "--mode", "audit-photos-jxl", "--verbose",
             "--photos-album-id", album.id, "/tmp/debug.photoslibrary",
         ] else {
             fputs("native-host self-test Photos album scope mapping failed\n", stderr)
@@ -17821,7 +17830,8 @@ private func runSelfTest() -> Int32 {
               processingRequiresPhotosAutomation(gifImport),
               !processingRequiresPhotosAutomation(ProcessorRequest(targetPath: "/tmp/media", processingMode: .videosOnly, operationMode: .fastVid)),
               !processingRequiresPhotosAutomation(ProcessorRequest(targetPath: "/tmp/media", processingMode: .videosOnly, operationMode: .fastVid, dryRun: true)),
-               !processingRequiresPhotosAutomation(restore),
+              processingRequiresPhotosAutomation(restore),
+              !processingRequiresPhotosAutomation(ProcessorRequest(targetPath: "/tmp/media", processingMode: .imagesOnly, operationMode: .restoreJpeg)),
                !processingRequiresPhotosAutomation(ProcessorRequest(targetPath: "/tmp/media", processingMode: .both, operationMode: .iCloudImport, dryRun: true)),
               processingRequiresPhotosAutomation(ProcessorRequest(targetPath: "/tmp/debug.photoslibrary", processingMode: .imagesOnly, operationMode: .restoreJpeg, ultimate: false)),
               !processingRequiresPhotosAutomation(ProcessorRequest(targetPath: "/tmp/media", processingMode: .both, operationMode: .fastImgJxl))

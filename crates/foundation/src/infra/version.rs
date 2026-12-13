@@ -1,8 +1,8 @@
 //! 🔢 Unified Version Management
 //!
 //! This module provides a single source of truth for all version numbers in the
-//! project. All versions are automatically derived from `CARGO_PKG_VERSION` at
-//! compile time.
+//! project. The semantic version comes from `CARGO_PKG_VERSION`; the displayed
+//! build identity additionally records the Git HEAD when available.
 //!
 //! ## Version Binding Strategy
 //!
@@ -31,6 +31,11 @@ use std::sync::LazyLock;
 /// This is the single source of truth for the program version.
 /// Format: "MAJOR.MINOR.PATCH" (e.g., "0.11.1")
 pub const PROGRAM_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Human-readable HEAD identity; it does not establish a clean working tree.
+/// The semantic version and cache keys remain stable across commits.
+pub const BUILD_VERSION: &str = env!("PEMIA_BUILD_VERSION");
+pub const BUILD_REVISION: &str = env!("PEMIA_BUILD_REVISION");
 
 /// 🧬 Cache Algorithm Version - Automatically bound to program version
 ///

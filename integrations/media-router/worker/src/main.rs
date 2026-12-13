@@ -61,10 +61,6 @@ fn run() -> Result<()> {
             fluxdown_media_jpeg::verify_conversion(input, output()?)?;
             serde_json::Value::Null
         }
-        "jpeg-restore" if args.len() == 3 => {
-            fluxdown_media_jpeg::restore(input, output()?)?;
-            serde_json::Value::Null
-        }
         "inspect-ugoira" if args.len() == 2 => animation::inspect_ugoira(input)?,
         "has-ugoira" if args.len() == 2 => animation::has_ugoira_metadata(input)?.into(),
         "gif" if args.len() == 3 => animation::explore_gif(
