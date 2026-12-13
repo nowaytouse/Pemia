@@ -5233,6 +5233,11 @@ pub struct WorkingCopyMarker {
     /// Photos delivery evidence. Missing historical intent is never filled in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub processing_contract: Option<FastImgProcessingContract>,
+    // Historical display only. Neither preference authorizes cleanup or delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    initial_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    initial_verification: Option<String>,
     /// Digest of the immutable Core admission rows for a new full-discovery task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) admission_plan_blake3: Option<String>,
@@ -5450,6 +5455,12 @@ impl WorkingCopyMarker {
             strategy: "jxl".to_string(),
             metadata_policy_version: 0,
             processing_contract: None,
+            initial_profile: std::env::var("PEMIA_INITIAL_PROFILE")
+                .ok()
+                .filter(|v| matches!(v.as_str(), "apple-archive" | "local-distribution")),
+            initial_verification: std::env::var("PEMIA_INITIAL_VERIFICATION")
+                .ok()
+                .filter(|v| matches!(v.as_str(), "strict" | "quick" | "skip")),
             admission_plan_blake3: None,
             failed_retry_manifest_blake3: None,
             failed_retry_primary_source_count: None,
@@ -6228,10 +6239,66 @@ pub fn resolve_working_copy_dir_for_delivery(
     photos: bool,
 ) -> std::io::Result<PathBuf> {
     let markers = matching_working_copy_markers(src, strategy)?;
-    match latest_working_copy_marker(&markers)? {
+    match selected_working_copy_marker(&markers)? {
         Some(marker) => Ok(marker.working_copy.clone()),
         None => resolve_fresh_working_copy_dir_for_delivery(src, photos),
     }
+}
+
+impl WorkingCopyMarker {
+    /// Read-only summary. Never send asset identifiers or per-file records to the picker.
+    #[must_use]
+    pub fn resume_choice(&self) -> serde_json::Value {
+        let mut choice = serde_json::json!({
+            "output":self.working_copy, "started":self.started_at, "strategy":self.strategy,
+            "stage":self.stage.as_str(), "terminal":self.is_delivery_complete(),
+            "encoded":self.encoded_count, "failed":self.failed_source_count(),
+            "receipts":self.photos_imported_assets.len()+self.tier2_imported_assets.len(),
+            "library":self.photos_library_path, "delete":self.delete_source,
+            "in_place":self.in_source_directory, "local":self.local_delivery_requested,
+            "contract":self.processing_contract, "naming":self.photos_import_naming_policy,
+            "pinned":if self.tool_snapshot_identity.is_some() {Some(true)} else {self.tool_snapshot_disabled.then_some(false)},
+            "albums":self.photos_album_identifiers.len(),
+            "profile":self.initial_profile, "verification":self.initial_verification,
+        });
+        // Include changes to individual receipts even if totals have not changed.
+        // Stream the ordered marker into the hash without cloning the file manifest.
+        let mut digest = blake3::Hasher::new();
+        if serde_json::to_writer(&mut digest, self).is_ok() {
+            choice["token"] = digest.finalize().to_hex().to_string().into();
+        }
+        choice
+    }
+}
+
+/// Resolve against the same source and strategy again at launch. A selection is
+/// never an output path or permission to skip the ordinary resume checks.
+pub fn selected_working_copy_marker(
+    markers: &[WorkingCopyMarker],
+) -> std::io::Result<Option<&WorkingCopyMarker>> {
+    match std::env::var("PEMIA_RESUME_SELECTION") {
+        Err(std::env::VarError::NotPresent) => latest_working_copy_marker(markers),
+        Ok(token) if token.is_empty() => latest_working_copy_marker(markers),
+        Ok(token) => marker_for_selection(markers, &token).map(Some),
+        Err(_) => Err(std::io::Error::other("Invalid checkpoint selection")),
+    }
+}
+
+fn marker_for_selection<'a>(
+    markers: &'a [WorkingCopyMarker],
+    token: &str,
+) -> std::io::Result<&'a WorkingCopyMarker> {
+    let mut matches = markers
+        .iter()
+        .filter(|marker| marker.resume_choice()["token"] == token);
+    if let Some(selected) = matches.next()
+        && matches.next().is_none()
+    {
+        return Ok(selected);
+    }
+    Err(std::io::Error::other(
+        "PEMIA_CHECKPOINT_CHANGED: selected task changed or disappeared. Select it again.",
+    ))
 }
 
 pub fn latest_working_copy_marker(
@@ -6680,6 +6747,34 @@ mod photos_submission_tests {
 
     fn marker(root: &Path) -> WorkingCopyMarker {
         WorkingCopyMarker::new(root.join("Photos"), root.join("Photos_optimized"), 1)
+    }
+
+    #[test]
+    fn explicit_selection_does_not_follow_newer_or_changed_tasks() {
+        let root = tempfile::tempdir().unwrap();
+        let mut older = marker(root.path());
+        older.started_at = "2026-01-01T12:00:00Z".into();
+        let mut newer = older.clone();
+        newer.started_at = "2026-01-02T12:00:00Z".into();
+        newer.working_copy = root.path().join("Photos_optimized_2");
+        let token = older.resume_choice()["token"].as_str().unwrap().to_owned();
+        let mut tasks = [older, newer];
+        assert_eq!(
+            super::latest_working_copy_marker(&tasks)
+                .unwrap()
+                .unwrap()
+                .working_copy,
+            tasks[1].working_copy
+        );
+        assert_eq!(
+            super::marker_for_selection(&tasks, &token)
+                .unwrap()
+                .working_copy,
+            tasks[0].working_copy
+        );
+        assert!(super::marker_for_selection(&tasks[1..], &token).is_err());
+        tasks[0].delete_source = Some(true);
+        assert!(super::marker_for_selection(&tasks, &token).is_err());
     }
 
     #[test]

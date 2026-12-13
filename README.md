@@ -14,6 +14,8 @@ Regular VID accepts verified animated GIF and HEVC video in a QuickTime MOV cont
 
 Choose **Meme mode (AVIF)** directly from the operation menu to make static images for sharing. It clears removable EXIF, XMP and IPTC metadata. Select the destination on the home screen. Photos, an adjacent output folder and in-place delivery share the same source removal control. It starts off and remembers your choice. Advanced conversions retain originals when the delivered file cannot be proven a safe replacement.
 
+When several checkpoints match the source and operation, select a task by start time. Compare its settings, Photos library, receipts, deletion choice and output location before continuing. Missing historical values are marked as unrecorded. Choosing a task does not change your current preferences or grant permission to delete files.
+
 For staged Photos delivery, Gate 1 checks readiness for import. Gate 2 independently verifies the delivery before cleanup. A quick check or a skipped final check leaves the source and recovery evidence in place. Resume with strict verification to complete the outstanding checks. Local IMG delivery runs its final verification against local files. Processing history reports import, verification and cleanup separately.
 
 ## Logs and settings

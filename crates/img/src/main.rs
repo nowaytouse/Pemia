@@ -4633,7 +4633,7 @@ fn validate_fast_img_startup_photos_location(
         options.strategy,
     ) {
         Ok(markers) => {
-            let saved = foundation::pipeline::verification::latest_working_copy_marker(&markers)?;
+            let saved = foundation::pipeline::verification::selected_working_copy_marker(&markers)?;
             if saved.is_some_and(|marker| {
                 options
                     .output_dir

@@ -4375,7 +4375,7 @@ fn validate_launcher_photos_working_copy_location(args: &Args) -> Result<()> {
         return Ok(());
     };
     use foundation::pipeline::verification::{
-        latest_working_copy_marker, matching_working_copy_markers,
+        matching_working_copy_markers, selected_working_copy_marker,
         validate_new_photos_working_copy_location, validate_photos_state_location,
     };
     let source = match fs::metadata(input) {
@@ -4421,7 +4421,7 @@ fn validate_launcher_photos_working_copy_location(args: &Args) -> Result<()> {
                 }
                 Err(error) => return Err(error.into()),
             };
-        if latest_working_copy_marker(&markers)?.is_some() {
+        if selected_working_copy_marker(&markers)?.is_some() {
             return Ok(());
         }
     }
@@ -4510,7 +4510,7 @@ fn inspect_fast_img_retry_plan(args: &Args) -> Result<serde_json::Value> {
     };
     use foundation::pipeline::verification::{
         inspect_fresh_working_copy_dir_for_delivery, is_photos_working_copy_unavailable,
-        latest_working_copy_marker, matching_working_copy_markers,
+        matching_working_copy_markers, selected_working_copy_marker,
     };
 
     const OCCUPIED_OUTPUT_LIMIT: usize = 128;
@@ -4634,7 +4634,7 @@ fn inspect_fast_img_retry_plan(args: &Args) -> Result<serde_json::Value> {
             .iter()
             .find(|marker| marker.working_copy == recovery.working_copy)
     } else {
-        latest_working_copy_marker(&markers)?
+        selected_working_copy_marker(&markers)?
     };
     anyhow::ensure!(
         (explicit_parent.is_none() && cleanup_recovery.is_none()) || saved_previous.is_some(),
@@ -4715,6 +4715,8 @@ fn inspect_fast_img_retry_plan(args: &Args) -> Result<serde_json::Value> {
         && saved_previous
             .is_some_and(foundation::fast_img_store::legacy_cleanup_authorization_available);
     let previous = saved_previous.map(|marker| serde_json::json!({
+        "checkpoints": markers.iter().map(|entry| entry.resume_choice()).collect::<Vec<_>>(),
+        "selected_token": marker.resume_choice()["token"],
         "output_path": marker.working_copy,
         "stage": marker.stage.as_str(),
         "terminal": marker.is_delivery_complete(),

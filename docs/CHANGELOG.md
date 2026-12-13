@@ -9,6 +9,8 @@ The hosted desktop build targets Apple Silicon on macOS 15 or later and uses Hom
 - File and GUI diagnostics have independent thresholds. Structured logs preserve complete events across rotation. Fresh installations use the Pemia state directory.
 - Regular VID admits verified animated GIF and HEVC MOV originals. Other supported moving formats belong to Advanced VID.
 - Photos import readiness and strict final verification have distinct receipts. Deferring final verification retains the working copy and source for strict resume. Processing history records effective settings and recognized encoder parameters.
+- Regular checkpoint previews now let you compare runs for the same source and operation. The launcher rechecks the selected task before continuing.
+- On macOS, new and repaired Core databases use the volume UUID, canonical path and file number for identification across restarts. Existing device-based receipts still require their exact original identity or verified repair.
 - Database Settings can create a private snapshot and repair a changed Core file identity after verifying the snapshot. The managed Photos helper and training environment use the selected Python 3.15 runtime.
 - Image delivery checks distinguish container-specific metadata from portable metadata and retain the source when a required verification fails.
 - For lossless PNG to JXL encoding, IMG can validate a temporary copy with one late EXIF chunk moved before the pixel data and up to 64 KiB of trailing zero padding removed. It checks the result against the original. Other trailers, duplicate EXIF chunks and CRC failures still stop conversion for that file.

@@ -12,6 +12,7 @@ private func nativeChildEnvironment() -> [String: String] {
     var environment = ApplicationSession.current?.childEnvironment() ?? ProcessInfo.processInfo.environment
     environment.removeValue(forKey: "PEMIA_ADVANCED_PHOTOS")
     environment.removeValue(forKey: "PEMIA_DELIVERY_INTENT")
+    environment.removeValue(forKey: "PEMIA_RESUME_SELECTION")
     environment.removeValue(forKey: "PEMIA_REGULAR_LOCAL_DESTINATION")
     environment["FROM_APP"] = "1"
     let resources = ResourcePreferences(preferences: guiPreferences)
@@ -670,6 +671,7 @@ private struct ProcessorRequest {
     var retryFailed = false
     var retryFailedParent: String? = nil
     var expectedFastImgOutput: String? = nil
+    var checkpointSelection: String? = nil
     var recoverPhotosCleanup = false
     var deleteSource = false
     var force = false
@@ -684,6 +686,7 @@ private struct ProcessorRequest {
     var localOutputParent: String?
     var outputEnvironment: [String: String] {
         var result = ["PEMIA_OUTPUT_NEXT_TO_SOURCE": saveBesideSource ? "1" : "0"]
+        result["PEMIA_RESUME_SELECTION"] = retryFailed || recoverPhotosCleanup ? "" : checkpointSelection ?? ""
         if operationMode.checkpointedMedia || operationMode == .adjacent {
             result["PEMIA_DELIVERY_INTENT"] = shortestPath || advancedPhotos ? "photos" : "local"
         }
@@ -700,7 +703,85 @@ private struct FastImgConflictPreview: Decodable {
     enum FreshUnavailableReason: String, Decodable {
         case privateWorkingCopyUnavailable = "private_working_copy_unavailable"
     }
+    struct Checkpoint: Decodable {
+        struct Contract: Decodable {
+            struct Encoding: Decodable {
+                let strategy: String
+                let jpeg_effort, pixel_effort_ceiling, avif_quality, avif_speed: Int?
+                let jpeg_effort_search, quality_search, avif_metadata_policy: String?
+                let archive, allow_expert_options: Bool?
+            }
+            let size_tolerance_bytes: UInt64?
+            let tool_policy, fallback_policy: String
+            let encoding: Encoding
+        }
+        let token, output, started, strategy, stage: String
+        let terminal, local, in_place: Bool
+        let delete, pinned: Bool?
+        let encoded, failed, receipts, albums: Int
+        let library, naming, profile, verification: String?
+        let contract: Contract?
+
+        var date: Date? {
+            let parser = ISO8601DateFormatter()
+            parser.formatOptions.insert(.withFractionalSeconds)
+            return parser.date(from: started) ?? ISO8601DateFormatter().date(from: started)
+        }
+
+        var title: String {
+            let time = date.map { DateFormatter.localizedString(from: $0, dateStyle: .medium, timeStyle: .medium) } ?? started
+            return time + " · " + localized(terminal ? "checkpoint.closed" : "checkpoint.open") + " · " + strategy.uppercased()
+        }
+
+        func details(privacy: Bool, choices: [Checkpoint]) -> String {
+            let missing = localized("checkpoint.missing")
+            func flag(_ value: Bool?) -> String {
+                value.map { localized($0 ? "checkpoint.on" : "checkpoint.off") } ?? missing
+            }
+            var lines = [title + " · " + stage,
+                localized("checkpoint.progress", String(encoded), String(receipts), String(failed))]
+            let savedProfile = profile.flatMap(DeliveryProfile.init(rawValue:))?.title ?? missing
+            let initialCheck = verification.flatMap { ["strict", "quick", "skip"].contains($0) ? localized("verification.choice." + $0) : nil }
+            lines.insert(localized("checkpoint.initial", savedProfile, initialCheck ?? missing), at: 1)
+            if let library {
+                let index = choices.firstIndex { $0.library == library } ?? 0
+                let name = privacy ? localized("privacy.display.hidden") + " #\(index + 1)" : library.debugDescription
+                lines.append(localized("checkpoint.library", name, String(albums), naming ?? missing))
+            } else {
+                lines.append(localized(in_place ? "checkpoint.in_place" : local ? "checkpoint.local" : "checkpoint.unbound"))
+            }
+            lines.append(localized("checkpoint.cleanup", flag(delete), flag(pinned)))
+            if let contract {
+                let e = contract.encoding
+                func setting(_ key: String) -> String {
+                    ["single", "fallback", "strict", "repair", "same-semantics", "adaptive"].contains(key)
+                        ? localized("settings.value." + key) : key
+                }
+                let growth = ["jxl", "avif"].contains(e.strategy)
+                    ? contract.size_tolerance_bytes.map { "\($0) B" } ?? flag(false)
+                    : localized("verification.choice.not_applicable")
+                lines.append(localized("checkpoint.tools", setting(contract.tool_policy), setting(contract.fallback_policy), growth))
+                if let effort = e.jpeg_effort {
+                    let search = e.jpeg_effort_search.map {
+                        ["full", "adaptive"].contains($0) ? localized("settings.jpeg_search." + $0) : $0
+                    }
+                    lines.append(localized("checkpoint.jxl", String(effort), search ?? missing,
+                                           e.pixel_effort_ceiling.map(String.init) ?? missing, flag(e.archive)))
+                } else if let quality = e.avif_quality {
+                    lines.append(localized("checkpoint.avif", String(quality), e.avif_speed.map(String.init) ?? missing,
+                                           e.quality_search.map(setting) ?? missing, e.avif_metadata_policy ?? missing))
+                }
+                if e.allow_expert_options != nil { lines.append(localized("checkpoint.expert", flag(e.allow_expert_options))) }
+            } else {
+                lines.append(localized("checkpoint.legacy"))
+            }
+            lines.append(localized("checkpoint.output", privacy ? localized("privacy.display.hidden") : output.debugDescription))
+            return lines.joined(separator: "\n")
+        }
+    }
     struct Previous: Decodable {
+        let checkpoints: [Checkpoint]?
+        let selected_token: String?
         let output_path: String
         let stage: String
         let terminal: Bool
@@ -781,6 +862,9 @@ private struct FastImgConflictPreview: Decodable {
 
     static func failureStatus(_ error: Error) -> String? {
         guard let message = (error as? HostError)?.message else { return nil }
+        if message.hasPrefix("PEMIA_CHECKPOINT_CHANGED:") || message.hasPrefix("Error: PEMIA_CHECKPOINT_CHANGED:") {
+            return localized("checkpoint.changed")
+        }
         let missingPrefixes = ["MFB_SAVED_PHOTOS_IDENTIFIERS_MISSING:", "Error: MFB_SAVED_PHOTOS_IDENTIFIERS_MISSING:"]
         if message.split(separator: "\n").contains(where: { line in missingPrefixes.contains(where: { line.hasPrefix($0) }) }) {
             return localized("result.saved_photos_identifiers_missing")
@@ -901,6 +985,21 @@ private struct FastImgConflictPreview: Decodable {
         } else if !(fields["potential_duplicate_photos"] is NSNull) { throw error }
         let path = FastImgFailedRetryAvailable.path
         let samePath = FastImgDeliveryReceipt.samePath
+        if let choices = plan.previous?.checkpoints {
+            let savedPaths = Set(plan.occupied_outputs.filter { $0.ownership == .savedTask }.map { Data($0.path.utf8) })
+            guard let previous = plan.previous, (1...128).contains(choices.count),
+                  Set(choices.map(\.token)).count == choices.count,
+                  Set(choices.map { Data($0.output.utf8) }).count == choices.count,
+                  choices.allSatisfy({ $0.token.utf8.count == 64 && $0.token.allSatisfy(\.isHexDigit)
+                      && $0.strategy == plan.strategy && savedPaths.contains(Data($0.output.utf8))
+                      && min($0.encoded, $0.failed, $0.receipts, $0.albums) >= 0 }),
+                  let chosen = choices.first(where: { $0.token == previous.selected_token }),
+                  samePath(chosen.output, previous.output_path), chosen.stage == previous.stage,
+                  chosen.terminal == previous.terminal, chosen.delete == previous.saved_delete_source,
+                  chosen.failed == previous.recorded_failed_count else { throw error }
+        } else if plan.previous?.selected_token != nil { throw error }
+        if let selection = request.checkpointSelection, !request.retryFailed,
+           selection != plan.previous?.selected_token { throw HostError(message: localized("checkpoint.changed")) }
         guard Set(fields.keys) == expectedFields, plan.kind == "fast_img_retry_plan",
               samePath(plan.input_path, request.targetPath), path(plan.source_root),
               plan.strategy == request.operationMode.strategy, plan.photos == request.shortestPath,
@@ -918,7 +1017,9 @@ private struct FastImgConflictPreview: Decodable {
                     && ["scan_complete", "output_prepared", "encode_complete", "gate1_passed", "importing",
                         "import_complete", "gate2_passed", "deep_scan_complete", "gate3_passed", "cleanup_complete",
                         "gate1_failed", "gate2_failed", "gate3_failed", "aborted"].contains(previous.stage)
-                    && (!previous.terminal || previous.stage == "cleanup_complete")
+                    && (!previous.terminal || previous.stage == "cleanup_complete"
+                        || (previous.saved_delete_source != true && previous.selected_token != nil
+                            && ["encode_complete", "gate1_failed", "gate1_passed", "gate3_passed"].contains(previous.stage)))
                     && (previous.failed_retry_parent_output.map(path) ?? true)
                     && plan.occupied_outputs.contains { $0.ownership == .savedTask && samePath($0.path, previous.output_path) }
               }) ?? true,
@@ -1027,7 +1128,11 @@ private struct FastImgConflictPreview: Decodable {
             }
         }
         if let previous {
-            lines.append(localized("preflight.fast.previous", path(previous.output_path), String(previous.recorded_failed_count)))
+            if let choices = previous.checkpoints, let chosen = choices.first(where: { $0.token == previous.selected_token }) {
+                lines.insert(chosen.details(privacy: privacy, choices: choices), at: 0)
+            } else {
+                lines.append(localized("preflight.fast.previous", path(previous.output_path), String(previous.recorded_failed_count)))
+            }
             if let observed = saved_photos_originals {
                 if let count = observed.verified {
                     lines.append(localized("preflight.fast.saved_photos_verified", String(count)))
@@ -1692,6 +1797,65 @@ func settingsToolOutput(_ binary: URL, arguments: [String], timeout: TimeInterva
         throw HostError(message: detail.isEmpty ? localized("settings.backend_failed", process.terminationStatus) : detail)
     }
     return capture.data
+}
+
+@MainActor
+private final class CheckpointPicker: NSObject {
+    typealias Choice = FastImgConflictPreview.Checkpoint
+    let choices: [Choice]
+    let privacy: Bool
+    private let popup = NSPopUpButton(frame: NSRect(x: 0, y: 220, width: 480, height: 28), pullsDown: false)
+    private let details = NSTextView(frame: NSRect(x: 0, y: 0, width: 480, height: 208))
+
+    init(choices: [Choice], privacy: Bool) {
+        self.choices = choices
+        self.privacy = privacy
+        super.init()
+        let ordered = choices.map { ($0, $0.date ?? Date.distantPast) }.sorted { $0.1 > $1.1 }
+        for (index, entry) in ordered.enumerated() {
+            popup.addItem(withTitle: "\(index + 1) · \(entry.0.title)")
+            popup.lastItem?.representedObject = entry.0.token
+        }
+        popup.target = self
+        popup.action = #selector(updateDetails)
+        popup.setAccessibilityLabel(localized("checkpoint.title"))
+        details.isEditable = false
+        details.font = .systemFont(ofSize: NSFont.systemFontSize)
+        details.textContainerInset = NSSize(width: 8, height: 6)
+        details.isVerticallyResizable = true
+        details.autoresizingMask = [.width]
+        details.textContainer?.widthTracksTextView = true
+        details.setAccessibilityLabel(localized("preflight.fast.title"))
+        updateDetails()
+    }
+
+    var selected: Choice? {
+        let token = popup.selectedItem?.representedObject as? String
+        return choices.first { $0.token == token }
+    }
+
+    @objc private func updateDetails() {
+        details.string = selected?.details(privacy: privacy, choices: choices) ?? ""
+        details.scrollToBeginningOfDocument(nil)
+    }
+
+    func choose() -> String? {
+        let alert = NSAlert()
+        alert.messageText = localized("checkpoint.title")
+        alert.informativeText = localized("checkpoint.scope")
+        let view = NSView(frame: NSRect(x: 0, y: 0, width: 480, height: 250))
+        let scroll = NSScrollView(frame: details.frame)
+        scroll.borderType = .bezelBorder
+        scroll.hasVerticalScroller = true
+        scroll.documentView = details
+        view.addSubview(popup)
+        view.addSubview(scroll)
+        alert.accessoryView = view
+        alert.addButton(withTitle: localized("checkpoint.review"))
+        alert.addButton(withTitle: localized("alert.cancel")).keyEquivalent = "\u{1B}"
+        alert.window.initialFirstResponder = popup
+        return alert.runModal() == .alertFirstButtonReturn ? selected?.token : nil
+    }
 }
 
 private final class PreflightQuery: @unchecked Sendable {
@@ -9094,6 +9258,8 @@ private final class NativeHost {
                 environment.removeValue(forKey: "PEMIA_PHOTOS_REPAIR_HOST_PID")
             }
             try setVerificationChoice(verificationChoice)
+            environment["PEMIA_INITIAL_PROFILE"] = request.operationMode == .fastImgAvif ? "" : DeliveryProfile.saved(guiPreferences).rawValue
+            environment["PEMIA_INITIAL_VERIFICATION"] = verificationChoice
             environment["MFB_FAST_IMG_VERIFICATION_CHOICE_FILE"] = directory.appendingPathComponent("verification-choice").path
             process.environment = environment
             try process.run()
@@ -10854,6 +11020,24 @@ private final class AppController: NSObject, NSWindowDelegate {
                             return
                         }
                         let preview = try FastImgConflictPreview.decode(data, for: request, inspectSavedPhotos: inspectSavedPhotos, inspectFailedInputs: inspectFailedInputs)
+                        if let choices = preview.previous?.checkpoints, choices.count > 1,
+                           request.checkpointSelection == nil, !request.fresh, !request.retryFailed,
+                           !request.recoverPhotosCleanup, inspectSavedPhotos == nil, !inspectFailedInputs {
+                            let picker = CheckpointPicker(choices: choices, privacy: self.privacyEnabled)
+                            guard let token = picker.choose() else {
+                                self.pendingTargets = []
+                                self.setLocalizedStatus("status.resume_choice_cancelled")
+                                return
+                            }
+                            guard self.preflightGeneration == generation, !self.host.isRunning,
+                                  !self.historyRemovalInProgress else { return }
+                            var picked = request
+                            picked.checkpointSelection = token
+                            picked.resume = false
+                            picked.retry = false
+                            self.previewFastImg(picked, context: context, launch: launch)
+                            return
+                        }
                         guard let launch else {
                             let alert = self.fastImgPreviewAlert(preview, inspection: true)
                             let photos = preview.previous?.inspectable_photos_receipts != nil && inspectSavedPhotos == nil && !inspectFailedInputs
@@ -10930,6 +11114,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                                 approved.retryFailed = true; approved.retryFailedParent = preview.previous?.output_path
                             case .automatic: self.applyResumeDecision(fresh: true, to: &approved, updateOptions: false)
                             }
+                            approved.checkpointSelection = option.decision == .continue ? preview.previous?.selected_token : nil
                             approved.expectedFastImgOutput = output
                         } else {
                             self.applyResumeDecision(fresh: true, to: &approved, updateOptions: false)
@@ -11054,7 +11239,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                         ? "preflight.fast.cleanup_legacy" : "preflight.fast.cleanup_legacy_keep") : "")
             + (preview.failed_only?.state == .conflict ? "\n\n" + localized("preflight.fast.conflict") : "")
             + (preview.decision == .continue && preview.previous == nil ? "\n\n" + localized("preflight.fast.no_checkpoint") : "")
-        let details = NSTextView(frame: NSRect(x: 0, y: 0, width: 430, height: 112))
+        let details = NSTextView(frame: NSRect(x: 0, y: 0, width: 480, height: 210))
         details.string = preview.details(privacy: privacyEnabled)
         details.font = .systemFont(ofSize: NSFont.systemFontSize)
         details.textContainerInset = NSSize(width: 6, height: 4)
@@ -12117,6 +12302,43 @@ private final class AppController: NSObject, NSWindowDelegate {
             "potential_duplicate_photos": NSNull(), "unknown": ["current_media_verification", "photos_duplicate_count"]]
         func decode() throws -> FastImgConflictPreview {
             try FastImgConflictPreview.decode(JSONSerialization.data(withJSONObject: fields), for: request)
+        }
+        do {
+            var history = fields
+            // Both outputs already exist. Neither is an available failed-only destination.
+            history["failed_only"] = NSNull()
+            var old: [String: Any] = ["started": "2026-01-02T03:04:05Z", "strategy": "jxl",
+                "output": saved, "token": String(repeating: "a", count: 64), "library": "/synthetic/test.photoslibrary",
+                "stage": "gate3_passed", "terminal": true, "in_place": false, "local": false,
+                "encoded": 7, "receipts": 7, "failed": 2, "albums": 1]
+            old["contract"] = ["tool_policy": "single", "fallback_policy": "strict",
+                "encoding": ["strategy": "jxl", "jpeg_effort": 9, "jpeg_effort_search": "full"]] as [String: Any]
+            var newer = old
+            newer["started"] = "2026-01-03T03:04:05.123Z"
+            newer["token"] = String(repeating: "b", count: 64)
+            newer["output"] = child
+            guard var previous = fields["previous"] as? [String: Any] else { throw HostError(message: "Missing test task") }
+            previous["stage"] = "gate3_passed"
+            previous["checkpoints"] = [old, newer]
+            previous["selected_token"] = old["token"]
+            history["previous"] = previous
+            history["occupied_outputs"] = [["path": saved, "ownership": "saved_task"], ["path": child, "ownership": "saved_task"]]
+            let payload = try JSONSerialization.data(withJSONObject: history)
+            var picked = request
+            picked.checkpointSelection = old["token"] as? String
+            let result = try FastImgConflictPreview.decode(payload, for: picked)
+            guard let choices = result.previous?.checkpoints,
+                  CheckpointPicker(choices: choices, privacy: true).selected?.output == child,
+                  result.details(privacy: false).contains("test.photoslibrary"),
+                  result.details(privacy: false).contains("E9"),
+                  !result.details(privacy: true).contains("/synthetic/"),
+                  picked.outputEnvironment["PEMIA_RESUME_SELECTION"] == old["token"] as? String else {
+                throw HostError(message: "Saved task selection lost settings, ordering or privacy")
+            }
+            picked.checkpointSelection = newer["token"] as? String
+            guard (try? FastImgConflictPreview.decode(payload, for: picked)) == nil else {
+                throw HostError(message: "Accepted a different task than the one selected")
+            }
         }
         guard FastImgConflictPreview.failureStatus(HostError(message: "MFB_SAVED_PHOTOS_IDENTIFIERS_MISSING: synthetic")) == localized("result.saved_photos_identifiers_missing"),
               FastImgConflictPreview.failureStatus(HostError(message: "/synthetic/MFB_SAVED_PHOTOS_IDENTIFIERS_MISSING: filename")) == nil,

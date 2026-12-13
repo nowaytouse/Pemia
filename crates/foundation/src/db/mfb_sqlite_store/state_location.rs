@@ -362,8 +362,54 @@ pub(super) struct InitialAuthority {
     pub(super) require_existing: bool,
 }
 
-fn initial_binding(path: &Path) -> Result<String> {
-    let file = StoreFileIdentity::inspect(path, false)?.context(MissingCoreDatabase)?;
+// Darwin's st_dev is a mount number and can change across boots. Keep using
+// it for live descriptor checks, but bind persistent Core receipts to the volume.
+#[cfg(target_os = "macos")]
+fn volume_uuid(path: &Path) -> Result<[u8; 16]> {
+    let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+    let mut attrs = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: 0,
+        volattr: libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    // getattrlist packs a native u32 length followed by the 16 UUID bytes.
+    let mut buffer = [0_u8; 20];
+    // SAFETY: the NUL-terminated path, attribute list and output buffer remain
+    // valid for the call, and the length is the exact writable buffer size.
+    let status = unsafe {
+        libc::getattrlist(
+            path.as_ptr(),
+            std::ptr::from_mut(&mut attrs).cast(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            libc::FSOPT_NOFOLLOW,
+        )
+    };
+    if status != 0 {
+        return Err(std::io::Error::last_os_error()).context("Read Core volume identity");
+    }
+    let uuid: [u8; 16] = buffer[4..].try_into()?;
+    ensure!(
+        u32::from_ne_bytes(buffer[..4].try_into()?) == 20 && uuid != [0; 16],
+        "Missing Core volume identity; state retained"
+    );
+    Ok(uuid)
+}
+
+#[cfg(target_os = "macos")]
+fn volume_binding(file: &StoreFileIdentity, uuid: &[u8; 16]) -> String {
+    let mut hash = blake3::Hasher::new_derive_key("Pemia Core macOS volume binding v2");
+    hash.update(uuid);
+    hash.update(&file.inode.to_le_bytes());
+    hash.update(file.canonical.as_os_str().as_encoded_bytes());
+    hash.finalize().to_hex().to_string()
+}
+
+fn device_binding(file: &StoreFileIdentity) -> String {
     let mut hash = blake3::Hasher::new();
     hash.update(file.canonical.as_os_str().as_encoded_bytes());
     #[cfg(unix)]
@@ -371,7 +417,28 @@ fn initial_binding(path: &Path) -> Result<String> {
         hash.update(&file.device.to_le_bytes());
         hash.update(&file.inode.to_le_bytes());
     }
-    Ok(hash.finalize().to_hex().to_string())
+    hash.finalize().to_hex().to_string()
+}
+
+fn initial_binding(path: &Path) -> Result<String> {
+    let file = StoreFileIdentity::inspect(path, false)?.context(MissingCoreDatabase)?;
+    #[cfg(target_os = "macos")]
+    return Ok(volume_binding(&file, &volume_uuid(&file.canonical)?));
+    #[cfg(not(target_os = "macos"))]
+    Ok(device_binding(&file))
+}
+
+// Existing v1 receipts must still match the exact original device, inode and
+// path. Never guess a previous mount number or silently rebind on mismatch.
+fn matches_initial_binding(path: &Path, expected: &str) -> Result<bool> {
+    let file = StoreFileIdentity::inspect(path, false)?.context(MissingCoreDatabase)?;
+    if device_binding(&file) == expected {
+        return Ok(true);
+    }
+    #[cfg(target_os = "macos")]
+    return Ok(volume_binding(&file, &volume_uuid(&file.canonical)?) == expected);
+    #[cfg(not(target_os = "macos"))]
+    Ok(false)
 }
 
 impl InitialAuthority {
@@ -380,7 +447,7 @@ impl InitialAuthority {
         let saved = InitialRecord::read(&receipt)?;
         if let Some(record) = &saved {
             ensure!(
-                initial_binding(database)? == record.binding,
+                matches_initial_binding(database, &record.binding)?,
                 CoreFileIdentityMismatch
             );
         }
@@ -431,7 +498,7 @@ impl InitialAuthority {
             );
         } else if let Some(record) = stored {
             ensure!(
-                initial_binding(path)? == record.binding,
+                matches_initial_binding(path, &record.binding)?,
                 "Detached Core database belongs to another location; state retained"
             );
         }
@@ -448,7 +515,7 @@ impl InitialAuthority {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let record = if let Some(existing) = Self::database_record(&tx)? {
             ensure!(
-                existing.binding == binding,
+                matches_initial_binding(path, &existing.binding)?,
                 "Core initialization database changed"
             );
             existing
@@ -469,7 +536,7 @@ impl InitialAuthority {
         };
         tx.commit()?;
         ensure!(
-            record.binding == initial_binding(path)?,
+            matches_initial_binding(path, &record.binding)?,
             "Core database moved during initialization"
         );
         let current = StorePathBinding::new(path)?
@@ -2025,6 +2092,36 @@ mod migration {
             let old = tempfile::NamedTempFile::new_in(&paths.state_directory)?;
             fs::copy(&paths.destination, old.path())?;
             fs::rename(old.path(), &paths.destination)?;
+            Ok(())
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn core_binding_survives_renumbered_mount_but_rejects_replacements() -> Result<()> {
+            use super::super::{
+                device_binding, matches_initial_binding, volume_binding, volume_uuid,
+            };
+            let parent = tempfile::tempdir()?;
+            let root = parent.path().canonicalize()?;
+            let (paths, record) = create_bound_state(&root)?;
+            let path = &paths.destination;
+            let mut file = StoreFileIdentity::inspect(path, false)?.unwrap();
+            let uuid = volume_uuid(path)?;
+            assert_eq!(record.binding, volume_binding(&file, &uuid));
+            let legacy = device_binding(&file);
+            assert!(matches_initial_binding(path, &legacy)?);
+            file.device ^= 1;
+            assert_ne!(legacy, device_binding(&file));
+            assert!(!matches_initial_binding(path, &device_binding(&file))?);
+            assert_eq!(record.binding, volume_binding(&file, &uuid));
+            let mut another = uuid;
+            another[0] ^= 1;
+            assert_ne!(record.binding, volume_binding(&file, &another));
+            file.canonical.set_file_name("another.sqlite");
+            assert_ne!(record.binding, volume_binding(&file, &uuid));
+            replace_bound_database(&paths)?;
+            assert!(!matches_initial_binding(path, &record.binding)?);
+            assert!(!matches_initial_binding(path, &legacy)?);
             Ok(())
         }
 
