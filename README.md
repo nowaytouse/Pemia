@@ -16,6 +16,8 @@ Choose **Meme mode (AVIF)** directly from the operation menu to make static imag
 
 When several checkpoints match the source and operation, select a task by start time. Compare its settings, Photos library, receipts, deletion choice and output location before continuing. Missing historical values are marked as unrecorded. Choosing a task does not change your current preferences or grant permission to delete files.
 
+When a regular IMG task or a VID Photos import has a saved checkpoint with recorded failures, **Start over and skip all previous failures** starts a new task. Files matching both the relative path and full content hash of a failure in the selected task count as ignored. They remain in place without import or deletion. Changed files are evaluated again. Continuing the new task rechecks the exclusions. Use **Start over** to reconsider every file, or retry only the failed files from the selected task.
+
 For staged Photos delivery, Gate 1 checks readiness for import. Gate 2 independently verifies the delivery before cleanup. A quick check or a skipped final check leaves the source and recovery evidence in place. Resume with strict verification to complete the outstanding checks. Local IMG delivery runs its final verification against local files. Processing history reports import, verification and cleanup separately.
 
 ## Logs and settings

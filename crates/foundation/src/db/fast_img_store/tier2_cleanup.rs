@@ -138,7 +138,7 @@ fn validate_entries(
     if let Some(admission) = admission {
         let hash_matches = admission.admitted_source_blake3 == media.hash;
         ensure!(
-            hash_matches && admission.claim == media.claim,
+            hash_matches && PlannedSource::same_receipt(&admission.claim, &media.claim)?,
             "Tier-2 media intent differs from immutable failed-only admission"
         );
         match (&admission.xmp, companion) {
@@ -152,7 +152,9 @@ fn validate_entries(
                 Some((rel, entry)),
             ) => {
                 ensure!(
-                    relative_path == rel && blake3 == &entry.hash && claim == &entry.claim,
+                    relative_path == rel
+                        && blake3 == &entry.hash
+                        && PlannedSource::same_receipt(claim, &entry.claim)?,
                     "Tier-2 XMP intent differs from immutable failed-only admission"
                 );
             }
@@ -763,7 +765,7 @@ impl Tier2CleanupObserver for Tier2CleanupJournal<'_> {
                     let observed = DiscoveredSource::from_metadata(path, &fs::symlink_metadata(path)?)?;
                     ensure!(observed.content_blake3() == hash, "Tier-2 entry changed before recording intent");
                     let entry = Entry { kind: entry_kind.into(), source: asset.blake3.clone(), asset: asset_digest(self.marker, asset)?,
-                        library: tier2_library_hash(asset)?.to_owned(), hash: hash.to_owned(), claim: PlannedSource::encode(&observed)?, removed: false };
+                        library: tier2_library_hash(asset)?.to_owned(), hash: hash.to_owned(), claim: PlannedSource::cleanup_claim(&observed, self.entries.get(source).and_then(|entries|entries.get(&rel)).map(|entry|entry.claim.as_str()))?, removed: false };
                     ensure!(self.pending.insert(rel, entry).is_none(), "Tier-2 cleanup repeated an entry intent");
                     self.pending_source = Some(source.clone());
                 }

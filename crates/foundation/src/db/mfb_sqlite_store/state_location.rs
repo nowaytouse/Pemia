@@ -108,8 +108,14 @@ pub struct FormalStateRecoveryReceipt {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileId {
-    device: u64,
+    device: crate::infra::volume::Volume,
     inode: u64,
+}
+
+impl FileId {
+    fn matches(self, current: Self) -> bool {
+        self.inode == current.inode && self.device.matches(current.device)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -362,43 +368,8 @@ pub(super) struct InitialAuthority {
     pub(super) require_existing: bool,
 }
 
-// Darwin's st_dev is a mount number and can change across boots. Keep using
-// it for live descriptor checks, but bind persistent Core receipts to the volume.
 #[cfg(target_os = "macos")]
-fn volume_uuid(path: &Path) -> Result<[u8; 16]> {
-    let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
-    let mut attrs = libc::attrlist {
-        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
-        reserved: 0,
-        commonattr: 0,
-        volattr: libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID,
-        dirattr: 0,
-        fileattr: 0,
-        forkattr: 0,
-    };
-    // getattrlist packs a native u32 length followed by the 16 UUID bytes.
-    let mut buffer = [0_u8; 20];
-    // SAFETY: the NUL-terminated path, attribute list and output buffer remain
-    // valid for the call, and the length is the exact writable buffer size.
-    let status = unsafe {
-        libc::getattrlist(
-            path.as_ptr(),
-            std::ptr::from_mut(&mut attrs).cast(),
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-            libc::FSOPT_NOFOLLOW,
-        )
-    };
-    if status != 0 {
-        return Err(std::io::Error::last_os_error()).context("Read Core volume identity");
-    }
-    let uuid: [u8; 16] = buffer[4..].try_into()?;
-    ensure!(
-        u32::from_ne_bytes(buffer[..4].try_into()?) == 20 && uuid != [0; 16],
-        "Missing Core volume identity; state retained"
-    );
-    Ok(uuid)
-}
+use crate::infra::volume::volume_uuid;
 
 #[cfg(target_os = "macos")]
 fn volume_binding(file: &StoreFileIdentity, uuid: &[u8; 16]) -> String {
@@ -571,7 +542,7 @@ fn file_id(path: &Path) -> Result<FileId> {
         let identity =
             StoreFileIdentity::inspect(path, false)?.context("Core state file is missing")?;
         Ok(FileId {
-            device: identity.device,
+            device: crate::infra::volume::Volume::observe(path, identity.device, identity.inode)?,
             inode: identity.inode,
         })
     }
@@ -628,15 +599,15 @@ fn check_active(paths: &StatePaths, active: &RelocationRecord, legacy_present: b
             && r.original_identity == active.destination_identity
             && r.snapshot_blake3 == active.backup_blake3
             && valid_digest(&r.candidate_blake3)
-            && r.restored_identity == current
+            && r.restored_identity.matches(current)
     });
     ensure!(
-        current == active.destination_identity || restored,
+        active.destination_identity.matches(current) || restored,
         "Relocated Core store is missing or replaced; restore verified state before continuing"
     );
     if legacy_present {
         ensure!(
-            file_id(&paths.legacy)? == active.source_identity,
+            active.source_identity.matches(file_id(&paths.legacy)?),
             "Conflicting database appeared at the retired Core location"
         );
     }
@@ -786,7 +757,7 @@ pub(super) fn resolve(root: &Path, write: bool) -> Result<StoreLocation> {
         ensure!(
             legacy_present
                 && !destination_present
-                && file_id(&paths.legacy)? == pending.source_identity
+                && pending.source_identity.matches(file_id(&paths.legacy)?)
                 && retirement_id(&legacy)?.is_none(),
             "Core state relocation is incomplete; rerun the explicit Core migration before processing"
         );
@@ -995,7 +966,7 @@ mod migration {
         let metadata = file.metadata()?;
         ensure!(
             metadata.is_file()
-                && metadata.dev() == before.device
+                && metadata.dev() == before.device.device()
                 && metadata.ino() == before.inode
                 && metadata.nlink() == 1,
             "Relocation snapshot changed before it was opened"
@@ -1294,7 +1265,7 @@ mod migration {
         if let Some(preparation) = &preparation {
             ensure!(
                 preparation.schema_version == 1
-                    && preparation.database_identity == database_identity
+                    && preparation.database_identity.matches(database_identity)
                     && preparation.previous == snapshot_record
                     && preparation.repaired == repaired
                     && preparation.repaired.nonce == preparation.previous.nonce
@@ -1374,7 +1345,9 @@ mod migration {
                 prepared
             };
             ensure!(
-                prepared.database_identity == file_id(&paths.destination)?
+                prepared
+                    .database_identity
+                    .matches(file_id(&paths.destination)?)
                     && InitialRecord::read(&receipt_path)?.as_ref() == Some(&prepared.previous),
                 "Core identity repair authority changed before its database transaction"
             );
@@ -1444,7 +1417,7 @@ mod migration {
         );
         if database_present(&paths.legacy)? {
             ensure!(
-                file_id(&paths.legacy)? == active.source_identity
+                active.source_identity.matches(file_id(&paths.legacy)?)
                     && retirement_id(&snapshot(&paths.legacy)?)? == Some(active.id),
                 "The previous Core location no longer matches its retirement fence"
             );
@@ -1524,7 +1497,7 @@ mod migration {
                     && prep.relocation_id == active.id
                     && prep.original_identity == active.destination_identity
                     && prep.snapshot_blake3 == expected
-                    && file_id(&path)? == prep.candidate_identity,
+                    && prep.candidate_identity.matches(file_id(&path)?),
                 "Core recovery preparation changed"
             );
             ensure!(
@@ -1543,7 +1516,9 @@ mod migration {
             ensure!(
                 info.is_file()
                     && info.nlink() == 1
-                    && info.dev() == prep.candidate_identity.device
+                    && prep.candidate_identity.device.matches(
+                        crate::infra::volume::Volume::observe(&path, info.dev(), info.ino())?
+                    )
                     && info.ino() == prep.candidate_identity.inode,
                 "Core recovery candidate changed before opening"
             );
@@ -1599,7 +1574,7 @@ mod migration {
             "Core recovery authority conflicts with the active relocation"
         );
         let candidate = dir.join(&authority.candidate_name);
-        ensure!(file_id(&candidate).context("Prepared Core recovery candidate is missing; retain the evidence and recover the previously restored database")? == authority.restored_identity, "Core recovery candidate identity changed");
+        ensure!(authority.restored_identity.matches(file_id(&candidate).context("Prepared Core recovery candidate is missing; retain the evidence and recover the previously restored database")?), "Core recovery candidate identity changed");
         validate_snapshot(
             &candidate,
             &authority.candidate_blake3,
@@ -1884,14 +1859,16 @@ mod migration {
                 Some(record.id),
             )?;
             ensure!(
-                file_id(&candidate)? == record.destination_identity,
+                record.destination_identity.matches(file_id(&candidate)?),
                 "Prepared Core store was replaced"
             );
             rename_unoccupied(&candidate, &paths.destination)?;
             crate::io_utils::sync_parent_directory(&candidate)?;
         }
         ensure!(
-            file_id(&paths.destination)? == record.destination_identity,
+            record
+                .destination_identity
+                .matches(file_id(&paths.destination)?),
             "Relocated Core store does not match its reserved identity"
         );
         validate_snapshot(
@@ -1974,7 +1951,7 @@ mod migration {
             let record =
                 pending.context("Retired Core database has no pending relocation record")?;
             ensure!(
-                retired == record.id && source_identity == record.source_identity,
+                retired == record.id && record.source_identity.matches(source_identity),
                 "Retired Core database does not match its prepared relocation record"
             );
             tx.commit()?;
@@ -1989,7 +1966,7 @@ mod migration {
         if let Some(previous) = pending {
             ensure!(
                 !database_present(&paths.destination)?
-                    && source_identity == previous.source_identity,
+                    && previous.source_identity.matches(source_identity),
                 "Unfenced Core relocation has a conflicting source or destination"
             );
             let previous_backup = paths.backup_directory(previous.id).join(BACKUP);

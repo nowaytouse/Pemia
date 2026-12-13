@@ -54,6 +54,39 @@ pub struct FailedRetryAdmission {
     pub route: Option<FailedRetrySourceRoute>,
 }
 
+impl FailedRetryAdmission {
+    fn matches_observation(&self, current: &Self) -> Result<bool> {
+        use FailedRetrySidecar::{Absent, Present};
+        fn same_sidecar(saved: &FailedRetrySidecar, now: &FailedRetrySidecar) -> Result<bool> {
+            match (saved, now) {
+                (Absent, Absent) => Ok(true),
+                (
+                    Present {
+                        relative_path,
+                        blake3,
+                        claim,
+                    },
+                    Present {
+                        relative_path: path,
+                        blake3: digest,
+                        claim: observed,
+                    },
+                ) => Ok(relative_path == path
+                    && blake3 == digest
+                    && PlannedSource::same_receipt(claim, observed)?),
+                _ => Ok(false),
+            }
+        }
+        Ok(self.source_rel == current.source_rel
+            && self.parent_source_blake3 == current.parent_source_blake3
+            && self.admitted_source_blake3 == current.admitted_source_blake3
+            && self.route == current.route
+            && PlannedSource::same_receipt(&self.claim, &current.claim)?
+            && same_sidecar(&self.xmp, &current.xmp)?
+            && same_sidecar(&self.aae, &current.aae)?)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FailedRetryDeliveryIntent {
@@ -67,17 +100,18 @@ pub enum FailedRetryDeliveryIntent {
 impl FailedRetryDeliveryIntent {
     /// Save the selected delivery target before processing. No submission or
     /// custody evidence is created by binding a newly admitted task.
-    pub fn bind_new_marker(&self, marker: &mut WorkingCopyMarker) {
+    pub fn bind_new_marker(&self, marker: &mut WorkingCopyMarker) -> Result<()> {
         match self {
             Self::Local => marker.local_delivery_requested = true,
             Self::Photos {
                 library_path,
                 naming_policy,
             } => {
-                marker.photos_library_path.clone_from(library_path);
+                crate::fast_img::bind_photos_library_proof(marker, library_path.as_deref())?;
                 marker.photos_import_naming_policy = Some(naming_policy.clone());
             }
         }
+        Ok(())
     }
 }
 
@@ -1022,7 +1056,11 @@ fn create_or_resume_failed_retry_at(
         if let Some(key) = child_for_request(&tx, &parent.request)? {
             let marker=read_snapshot(&tx,&key)?.context("Existing failed child is missing")?;
             let context=context_for(&tx,&key,&marker)?.context("Existing child lost its retry manifest")?;
-            ensure!(context.admissions==values,"Existing retry request has different admissions; no second child was created");
+            ensure!(context.admissions.len() == values.len(), "Existing retry request has a different admission count");
+            for (rel, observed) in &values {
+                let saved = context.admissions.get(rel).context("Existing retry request has different sources")?;
+                ensure!(saved.matches_observation(observed)?, "Existing retry request has different admissions; no second child was created");
+            }
             ensure!(context.requested_delivery()==delivery,"Existing failed retry has a different requested delivery target; no task was reused or reset");
             ensure!(marker.tool_snapshot_manifest.as_ref()==tools.map(|tools|&tools.manifest_path)
                 && marker.tool_snapshot_identity.as_ref()==tools.map(|tools|&tools.identity)
@@ -1045,9 +1083,14 @@ fn create_or_resume_failed_retry_at(
         child.tier2_cleanup_journal=parent.marker.tier2_cleanup_journal || child.primary_source_count() < child.src_jpeg_count;
         child.processing_contract.clone_from(&parent.marker.processing_contract);
         child.metadata_policy_version=metadata_policy_version(&child)?;
-        delivery.bind_new_marker(&mut child);
-        if matches!(delivery, FailedRetryDeliveryIntent::Photos { library_path: None, .. }) {
-            child.photos_library_path.clone_from(&parent.marker.photos_library_path);
+        delivery.bind_new_marker(&mut child)?;
+        if matches!(delivery, FailedRetryDeliveryIntent::Photos { .. })
+            && let Some(library) = parent.marker.photos_library_path.as_deref()
+        {
+            crate::fast_img::bind_photos_library_proof(&mut child, Some(library))?;
+            ensure!(parent.marker.photos_package_binding.as_ref()
+                .is_none_or(|saved| child.photos_package_binding.as_ref() == Some(saved)),
+                "Photos library package differs from the parent task; sources retained");
         }
         child.tool_snapshot_manifest=tools.map(|tools|tools.manifest_path.clone());
         child.tool_snapshot_identity=tools.map(|tools|tools.identity.clone());

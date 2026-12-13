@@ -132,7 +132,9 @@ pub(super) fn prepare_locked<'a>(
         let input = source.join(relative);
         let delivered = output.join(out_rel);
         ensure!(
-            &crate::checkpoint::DeliveryInputs::capture(&source, &input, &index)? == before,
+            before.matches_observation(&crate::checkpoint::DeliveryInputs::capture(
+                &source, &input, &index
+            )?),
             "source or companion changed since conversion; sources retained"
         );
         let source_proof = FinalInputObservation::capture(&input)?;
@@ -193,12 +195,12 @@ pub(crate) fn finish_locked(
         (|| -> Result<()> {
             crate::batch_control::checkpoint()?;
             let index = crate::metadata::XmpSidecarIndex::capture_xmp_and_aae(std::slice::from_ref(&input))?;
-            ensure!(&crate::checkpoint::DeliveryInputs::capture(source, &input, &index)? == before, "source or companion changed before cleanup");
+            ensure!(before.matches_observation(&crate::checkpoint::DeliveryInputs::capture(source, &input, &index)?), "source or companion changed before cleanup");
             source_proof.verify_unchanged()?;
             output_proof.verify_unchanged()?;
             before_delete(&input, &delivered)?;
             let index = crate::metadata::XmpSidecarIndex::capture_xmp_and_aae(std::slice::from_ref(&input))?;
-            ensure!(&crate::checkpoint::DeliveryInputs::capture(source, &input, &index)? == before, "source or companion changed during final custody verification");
+            ensure!(before.matches_observation(&crate::checkpoint::DeliveryInputs::capture(source, &input, &index)?), "source or companion changed during final custody verification");
             source_proof.verify_unchanged()?;
             output_proof.verify_unchanged()?;
             crate::checkpoint::safe_delete_original_observed(&input, &delivered, 1, &source_proof, &output_proof)?;

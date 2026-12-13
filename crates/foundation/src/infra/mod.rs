@@ -6,6 +6,8 @@ pub mod static_logs;
 
 pub mod numeric_cast;
 
+pub mod volume;
+
 pub mod config_load;
 
 pub mod runtime_config;

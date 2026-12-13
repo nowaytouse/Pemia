@@ -13,6 +13,7 @@ private func nativeChildEnvironment() -> [String: String] {
     environment.removeValue(forKey: "PEMIA_ADVANCED_PHOTOS")
     environment.removeValue(forKey: "PEMIA_DELIVERY_INTENT")
     environment.removeValue(forKey: "PEMIA_RESUME_SELECTION")
+    environment.removeValue(forKey: "PEMIA_SKIP_FAILED_SELECTION")
     environment.removeValue(forKey: "PEMIA_REGULAR_LOCAL_DESTINATION")
     environment["FROM_APP"] = "1"
     let resources = ResourcePreferences(preferences: guiPreferences)
@@ -672,6 +673,7 @@ private struct ProcessorRequest {
     var retryFailedParent: String? = nil
     var expectedFastImgOutput: String? = nil
     var checkpointSelection: String? = nil
+    var skipFailedSelection: String? = nil
     var recoverPhotosCleanup = false
     var deleteSource = false
     var force = false
@@ -686,7 +688,8 @@ private struct ProcessorRequest {
     var localOutputParent: String?
     var outputEnvironment: [String: String] {
         var result = ["PEMIA_OUTPUT_NEXT_TO_SOURCE": saveBesideSource ? "1" : "0"]
-        result["PEMIA_RESUME_SELECTION"] = retryFailed || recoverPhotosCleanup ? "" : checkpointSelection ?? ""
+        result["PEMIA_RESUME_SELECTION"] = fresh || retryFailed || recoverPhotosCleanup ? "" : checkpointSelection ?? ""
+        result["PEMIA_SKIP_FAILED_SELECTION"] = fresh && !retryFailed && !recoverPhotosCleanup ? skipFailedSelection ?? "" : ""
         if operationMode.checkpointedMedia || operationMode == .adjacent {
             result["PEMIA_DELIVERY_INTENT"] = shortestPath || advancedPhotos ? "photos" : "local"
         }
@@ -1062,6 +1065,13 @@ private struct FastImgConflictPreview: Decodable {
         return plan
     }
 
+    var restartExclusionToken: String? {
+        guard let previous, previous.recorded_failed_count > 0, previous.delivery_conflict != true,
+              let token = previous.selected_token, previous.checkpoints?.contains(where: { $0.token == token }) == true,
+              fresh_output != nil, decision == .automatic || decision == .fresh else { return nil }
+        return token
+    }
+
     var needsChoice: Bool { decision != .automatic || previous != nil || !occupied_outputs.isEmpty }
 
     struct LocalCounts: Decodable {
@@ -1132,6 +1142,9 @@ private struct FastImgConflictPreview: Decodable {
                 lines.insert(chosen.details(privacy: privacy, choices: choices), at: 0)
             } else {
                 lines.append(localized("preflight.fast.previous", path(previous.output_path), String(previous.recorded_failed_count)))
+            }
+            if restartExclusionToken != nil {
+                lines.append(localized("alert.resume.fresh_skip_detail", String(previous.recorded_failed_count)))
             }
             if let observed = saved_photos_originals {
                 if let count = observed.verified {
@@ -11115,6 +11128,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                             case .automatic: self.applyResumeDecision(fresh: true, to: &approved, updateOptions: false)
                             }
                             approved.checkpointSelection = option.decision == .continue ? preview.previous?.selected_token : nil
+                            approved.skipFailedSelection = option.exclusionToken
                             approved.expectedFastImgOutput = output
                         } else {
                             self.applyResumeDecision(fresh: true, to: &approved, updateOptions: false)
@@ -11258,10 +11272,10 @@ private final class AppController: NSObject, NSWindowDelegate {
     }
 
     private func fastImgPreviewChoices(_ preview: FastImgConflictPreview)
-        -> [(title: String, decision: FastImgConflictPreview.Decision, output: String?)] {
-        var choices: [(String, FastImgConflictPreview.Decision, String?)] = [("alert.cancel", .automatic, nil)]
+        -> [(title: String, decision: FastImgConflictPreview.Decision, output: String?, exclusionToken: String?)] {
+        var choices: [(String, FastImgConflictPreview.Decision, String?, String?)] = [("alert.cancel", .automatic, nil, nil)]
         if preview.decision == .automatic && preview.previous == nil {
-            choices.append(("button.run", .automatic, preview.proposed_output))
+            choices.append(("button.run", .automatic, preview.proposed_output, nil))
         }
         if [.automatic, .continue].contains(preview.decision), let previous = preview.previous,
            previous.delivery_conflict != true,
@@ -11271,17 +11285,20 @@ private final class AppController: NSObject, NSWindowDelegate {
             let verifyingChild = previous.terminal && previous.failed_retry_parent_output != nil
             let title = previous.cleanup_conflict == true && previous.saved_delete_source == nil
                 ? "preflight.fast.continue_legacy_delete" : (verifyingChild ? "preflight.fast.show_saved" : "alert.resume.selected")
-            choices.append((title, .continue, previous.output_path))
+            choices.append((title, .continue, previous.output_path, nil))
         }
         if [.automatic, .failedOnly].contains(preview.decision),
            preview.previous?.cleanup_conflict != true,
            let child = preview.failed_only, child.state != .conflict {
-            choices.append((child.state == .completed ? "preflight.fast.show_saved" : "retry.only_failed", .failedOnly, child.output_path))
+            choices.append((child.state == .completed ? "preflight.fast.show_saved" : "retry.only_failed", .failedOnly, child.output_path, nil))
         }
         if let fresh = preview.fresh_output,
            preview.decision == .fresh || (preview.decision == .automatic && preview.previous != nil)
             || (preview.decision == .continue && preview.previous == nil) {
-            choices.append(("alert.resume.fresh", .fresh, fresh))
+            choices.append(("alert.resume.fresh", .fresh, fresh, nil))
+            if let token = preview.restartExclusionToken {
+                choices.append(("alert.resume.fresh_skip", .fresh, fresh, token))
+            }
         }
         return choices
     }
@@ -12248,6 +12265,7 @@ private final class AppController: NSObject, NSWindowDelegate {
     private func applyResumeDecision(fresh: Bool, to request: inout ProcessorRequest, updateOptions: Bool = true) {
         request.retryFailed = false
         request.retryFailedParent = nil
+        request.skipFailedSelection = nil
         request.resume = !fresh
         request.fresh = fresh
         request.retry = !fresh && (request.retry || request.usesCheckpoint)
@@ -12334,6 +12352,17 @@ private final class AppController: NSObject, NSWindowDelegate {
                   !result.details(privacy: true).contains("/synthetic/"),
                   picked.outputEnvironment["PEMIA_RESUME_SELECTION"] == old["token"] as? String else {
                 throw HostError(message: "Saved task selection lost settings, ordering or privacy")
+            }
+            let restarts = fastImgPreviewChoices(result).filter { $0.decision == .fresh }
+            guard restarts.count == 2, restarts.first?.exclusionToken == nil,
+                  let skip = restarts.last, skip.exclusionToken == picked.checkpointSelection,
+                  skip.output == fresh else { throw HostError(message: "Restart lost the selected failure set") }
+            var restarted = picked
+            applyResumeDecision(fresh: true, to: &restarted, updateOptions: false)
+            restarted.skipFailedSelection = skip.exclusionToken
+            guard restarted.outputEnvironment["PEMIA_SKIP_FAILED_SELECTION"] == picked.checkpointSelection,
+                  restarted.outputEnvironment["PEMIA_RESUME_SELECTION"] == "" else {
+                throw HostError(message: "Restart reused delivery authority or lost failure exclusions")
             }
             picked.checkpointSelection = newer["token"] as? String
             guard (try? FastImgConflictPreview.decode(payload, for: picked)) == nil else {

@@ -1,7 +1,11 @@
 use anyhow::{Context, Result, bail, ensure};
+use foundation::batch::AdmittedImageFile;
 use foundation::image::modern_lossy_static::ModernRetention;
+use foundation::pipeline::verification::{
+    WorkingCopyMarker, marker_for_selection, matching_working_copy_markers,
+};
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -10,6 +14,7 @@ const MAX_MARKER_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IgnoredReason {
+    PreviousFailure,
     LivePhotoPairMember,
     AnimatedImageContainer,
     StaticGif,
@@ -23,6 +28,7 @@ pub enum IgnoredReason {
 impl IgnoredReason {
     const fn reason_code(self) -> &'static str {
         match self {
+            Self::PreviousFailure => "previous_failure",
             Self::LivePhotoPairMember => "live_photo_pair_member",
             Self::AnimatedImageContainer => "animated_image_container",
             Self::OutsideCurrentPolicyScope => "outside_current_policy_scope",
@@ -40,6 +46,9 @@ impl IgnoredReason {
     #[must_use]
     pub const fn message(self) -> &'static str {
         match self {
+            Self::PreviousFailure => {
+                "Excluded by request: identical source failed in the selected task"
+            }
             Self::LivePhotoPairMember => {
                 "Live Photo pair member is not eligible for standalone processing"
             }
@@ -101,7 +110,79 @@ struct IgnoredMarker<'a> {
     total: usize,
 }
 
+/// Only exclusions from the selected source and strategy are eligible. A stale
+/// preview must not silently switch to the newest task or retry all its failures.
+pub(super) fn failure_exclusions(
+    src_root: &Path,
+    strategy: &str,
+    fresh: bool,
+    existing: Option<&WorkingCopyMarker>,
+) -> Result<BTreeMap<String, String>> {
+    let Some(selection) = std::env::var_os("PEMIA_SKIP_FAILED_SELECTION").filter(|s| !s.is_empty())
+    else {
+        return Ok(existing.map_or_else(BTreeMap::new, |m| m.excluded_failures.clone()));
+    };
+    ensure!(
+        fresh && existing.is_none(),
+        "Previous failures can only be excluded on a fresh start"
+    );
+    let markers = matching_working_copy_markers(src_root, strategy)?;
+    let previous = marker_for_selection(
+        &markers,
+        selection
+            .to_str()
+            .context("Invalid failed task selection")?,
+    )?;
+    Ok(previous.failure_exclusions()?)
+}
+
+/// Filter before routing. Excluded files must never reach a Photos manifest,
+/// an encoder, or a cleanup plan. Only rehash files at matching relative paths.
+pub(super) fn exclude_unchanged(
+    root: &Path,
+    candidates: &mut Vec<AdmittedImageFile>,
+    exclusions: &mut BTreeMap<String, String>,
+) -> Result<Vec<(PathBuf, IgnoredReason)>> {
+    if exclusions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ignored = Vec::new();
+    let mut matched = BTreeMap::new();
+    let mut retained = Vec::with_capacity(candidates.len());
+    for file in std::mem::take(candidates) {
+        if let Some(relative) = file.path().strip_prefix(root)?.to_str()
+            && let Some(digest) = exclusions.get(relative)
+        {
+            foundation::batch_control::checkpoint()?;
+            if file.content_blake3()? == *digest {
+                ignored.push((file.path().to_owned(), IgnoredReason::PreviousFailure));
+                matched.insert(relative.to_owned(), digest.clone());
+                continue;
+            }
+        }
+        retained.push(file);
+    }
+    *candidates = retained;
+    println!(
+        "[RESTART ] previous failures matched by path and BLAKE3: {} of {}. Excluded sources retained, counted as ignored.",
+        matched.len(),
+        exclusions.len()
+    );
+    *exclusions = matched;
+    Ok(ignored)
+}
+
 impl IgnoredInventory {
+    pub(super) fn append_exclusions(
+        &mut self,
+        root: &Path,
+        entries: Vec<(PathBuf, IgnoredReason)>,
+    ) -> Result<()> {
+        let count = entries.len();
+        self.items.extend(Self::new(root, entries, count)?.items);
+        Ok(())
+    }
+
     pub fn new(
         src_root: &Path,
         candidates: Vec<(PathBuf, IgnoredReason)>,
@@ -318,6 +399,47 @@ mod tests {
                 .collect(),
             entries.len(),
         )
+    }
+
+    #[test]
+    fn restart_excludes_only_unchanged_failed_sources_and_survives_resume() -> anyhow::Result<()> {
+        use super::{AdmittedImageFile, WorkingCopyMarker, exclude_unchanged};
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let mut marker = WorkingCopyMarker::new(root.to_owned(), root.join("output"), 1);
+        let mut files = Vec::new();
+        for (name, text) in [
+            ("bad.gif", "failed"),
+            ("fixed.png", "changed"),
+            ("other.png", "failed"),
+        ] {
+            let path = root.join(name);
+            std::fs::write(&path, text)?;
+            files.push(AdmittedImageFile::from_metadata(&path, &path.metadata()?)?);
+        }
+        for name in ["bad.gif", "fixed.png", "missing.png"] {
+            marker.excluded_failures.insert(
+                name.to_owned(),
+                foundation::common_utils::blake3_hex(b"failed"),
+            );
+        }
+        let mut first = files.clone();
+        let excluded = exclude_unchanged(root, &mut first, &mut marker.excluded_failures)?;
+        assert_eq!(
+            excluded,
+            vec![(root.join("bad.gif"), IgnoredReason::PreviousFailure)]
+        );
+        assert_eq!(first.len(), 2);
+        assert_eq!(marker.excluded_failures.len(), 1);
+        assert_eq!(marker.failed_source_count(), 0);
+        let mut restored: WorkingCopyMarker =
+            serde_json::from_slice(&serde_json::to_vec(&marker)?)?;
+        assert_eq!(
+            exclude_unchanged(root, &mut files, &mut restored.excluded_failures)?,
+            excluded
+        );
+        assert_eq!(std::fs::read(root.join("bad.gif"))?, b"failed");
+        Ok(())
     }
 
     #[test]

@@ -59,11 +59,19 @@ impl FileEvidence {
                 "evidence root changed while capturing delivery evidence",
             ));
         }
+        let mut identity = crate::batch::CachedFileIdentity::from_metadata(observation.metadata())?;
+        identity.bind_volume(path)?;
         Ok(Self {
             relative,
-            identity: crate::batch::CachedFileIdentity::from_metadata(observation.metadata())?,
+            identity,
             blake3: observation.blake3().to_owned(),
         })
+    }
+
+    fn matches(&self, current: &Self) -> bool {
+        self.relative == current.relative
+            && self.blake3 == current.blake3
+            && self.identity.matches_receipt(&current.identity)
     }
 
     fn verify_present(&self, root: &Path) -> io::Result<bool> {
@@ -79,7 +87,7 @@ impl FileEvidence {
             ));
         }
         match Self::capture(root, &root.join(&self.relative)) {
-            Ok(current) if current == *self => Ok(true),
+            Ok(current) if self.matches(&current) => Ok(true),
             Ok(_) => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "delivered file changed; refusing replacement",
@@ -100,6 +108,20 @@ pub struct DeliveryInputs {
 }
 
 impl DeliveryInputs {
+    pub(crate) fn matches_observation(&self, current: &Self) -> bool {
+        let companion =
+            |saved: &Option<FileEvidence>, observed: &Option<FileEvidence>| match (saved, observed)
+            {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.matches(b),
+                _ => false,
+            };
+        self.root == current.root
+            && self.source.matches(&current.source)
+            && companion(&self.xmp, &current.xmp)
+            && companion(&self.aae, &current.aae)
+    }
+
     /// Match the saved observation to its source root and relative path.
     #[must_use]
     pub fn matches_source(&self, root: &Path, relative: &Path) -> bool {
@@ -203,7 +225,7 @@ impl DeliveryReceipt {
                 "delivery root changed during verification",
             ));
         }
-        Ok(complete && &self.inputs == inputs)
+        Ok(complete && self.inputs.matches_observation(inputs))
     }
 }
 
@@ -239,6 +261,21 @@ mod tests {
         );
         let receipt = DeliveryReceipt::capture(&output, &result, inputs.clone(), "test")?;
         assert!(receipt.matches(&output, &inputs)?);
+        #[cfg(target_os = "macos")]
+        {
+            let mut saved = serde_json::to_value(&receipt)?;
+            for file in ["/inputs/source", "/inputs/aae", "/output", "/aae"] {
+                let device = saved
+                    .pointer_mut(&format!("{file}/identity/device/device"))
+                    .expect("bound receipt");
+                *device = serde_json::json!(device.as_u64().unwrap() ^ 1);
+            }
+            let remounted: DeliveryReceipt = serde_json::from_value(saved.clone())?;
+            assert!(remounted.matches(&output, &inputs)?);
+            saved["inputs"]["aae"]["identity"]["device"]["uuid"] = serde_json::json!(vec![0; 16]);
+            let replaced: DeliveryReceipt = serde_json::from_value(saved)?;
+            assert!(!replaced.matches(&output, &inputs)?);
+        }
         std::fs::write(source.join("image.xmp"), b"new sidecar")?;
         let changed = DeliveryInputs::capture(&source, &input, &observe()?)?;
         assert!(!receipt.matches(&output, &changed)?);

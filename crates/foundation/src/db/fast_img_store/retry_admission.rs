@@ -75,7 +75,7 @@ fn observe(root: &Path, rel: &str) -> Result<(String, String)> {
     let path = require_regular_path(root, relative(rel)?)?;
     let observed = DiscoveredSource::from_metadata(&path, &std::fs::symlink_metadata(&path)?)?;
     let hash = observed.content_blake3();
-    let claim = PlannedSource::encode(&observed)?;
+    let claim = PlannedSource::encode_for_storage(&observed)?;
     PlannedSource::validate_identity(&claim, &path, &hash)?;
     Ok((hash, claim))
 }

@@ -42,36 +42,40 @@ impl std::error::Error for PublicationMissing {}
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Identity {
-    volume: u64,
+    volume: foundation::infra::volume::Volume,
     file: u64,
     // Signed creation time, including dates before 1970 from preserved metadata.
     created: Option<(bool, Duration)>,
 }
 
 impl Identity {
+    fn matches(&self, observed: &Self) -> bool {
+        self.volume.matches(observed.volume)
+            && self.file == observed.file
+            && self.created == observed.created
+    }
+
     #[cfg(any(unix, windows))]
-    #[cfg_attr(
-        unix,
-        expect(
-            clippy::unnecessary_wraps,
-            reason = "Windows volume and file identities are fallible"
-        )
-    )]
-    fn read(metadata: &fs::Metadata) -> Result<Self> {
+    fn read(path: &Path, metadata: &fs::Metadata) -> Result<Self> {
+        #[cfg(windows)]
+        let _ = path;
         #[cfg(unix)]
         let (volume, file) = {
             use std::os::unix::fs::MetadataExt;
-            (metadata.dev(), metadata.ino())
+            (
+                foundation::infra::volume::Volume::observe(path, metadata.dev(), metadata.ino())?,
+                metadata.ino(),
+            )
         };
         #[cfg(windows)]
         let (volume, file) = {
             use std::os::windows::fs::MetadataExt;
             (
-                u64::from(
+                foundation::infra::volume::Volume::Device(u64::from(
                     metadata
                         .volume_serial_number()
                         .context("publication volume identity unavailable")?,
-                ),
+                )),
                 metadata
                     .file_index()
                     .context("publication file identity unavailable")?,
@@ -91,7 +95,7 @@ impl Identity {
     }
 
     #[cfg(not(any(unix, windows)))]
-    fn read(_: &fs::Metadata) -> Result<Self> {
+    fn read(_: &Path, _: &fs::Metadata) -> Result<Self> {
         anyhow::bail!("native file identity is unavailable for Fast IMG publication")
     }
 }
@@ -136,7 +140,7 @@ fn observed_directories(
     for (path, expected) in directories {
         let Some(meta) = observed(path)? else { break };
         ensure!(
-            meta.is_dir() && Identity::read(&meta)? == *expected,
+            meta.is_dir() && expected.matches(&Identity::read(path, &meta)?),
             "private publication directory was replaced: {}",
             path.display()
         );
@@ -149,7 +153,7 @@ fn retire_directories(directories: &[(PathBuf, Identity)]) -> Result<()> {
     for (path, meta) in observed_directories(directories)?.into_iter().rev() {
         #[cfg(not(unix))]
         ensure!(
-            Identity::read(&fs::symlink_metadata(path)?)? == Identity::read(&meta)?,
+            Identity::read(path, &fs::symlink_metadata(path)?)? == Identity::read(path, &meta)?,
             "private publication directory changed before retirement"
         );
         #[cfg(unix)]
@@ -176,14 +180,14 @@ pub(super) fn new_stage(working_copy: &Path, output_rel: &str) -> Result<Publica
     )
     .map_err(anyhow::Error::msg)?;
     let scratch = StageLocation::Scratch.base(working_copy)?;
-    let volume = Identity::read(&fs::metadata(working_copy)?)?.volume;
-    let base = if Identity::read(&fs::metadata(&scratch)?)?.volume == volume {
+    let volume = Identity::read(working_copy, &fs::metadata(working_copy)?)?.volume;
+    let base = if Identity::read(&scratch, &fs::metadata(&scratch)?)?.volume == volume {
         scratch
     } else {
         StageLocation::OutputParent.base(working_copy)?
     };
     ensure!(
-        Identity::read(&fs::metadata(&base)?)?.volume == volume,
+        Identity::read(&base, &fs::metadata(&base)?)?.volume == volume,
         "private publication stage and destination require the same volume"
     );
     let mut builder = tempfile::Builder::new();
@@ -195,7 +199,10 @@ pub(super) fn new_stage(working_copy: &Path, output_rel: &str) -> Result<Publica
     let root = builder.prefix(PREFIX).tempdir_in(base)?.keep();
     let mut current = root.clone();
     let mut stage = PublicationStage {
-        directories: vec![(root.clone(), Identity::read(&fs::symlink_metadata(&root)?)?)],
+        directories: vec![(
+            root.clone(),
+            Identity::read(&root, &fs::symlink_metadata(&root)?)?,
+        )],
         root,
     };
     for component in Path::new(output_rel)
@@ -207,7 +214,7 @@ pub(super) fn new_stage(working_copy: &Path, output_rel: &str) -> Result<Publica
         fs::create_dir(&current)?;
         stage.directories.push((
             current.clone(),
-            Identity::read(&fs::symlink_metadata(&current)?)?,
+            Identity::read(&current, &fs::symlink_metadata(&current)?)?,
         ));
     }
     Ok(stage)
@@ -282,7 +289,7 @@ pub(super) fn prepare(
                     .map(|(_, id)| id.clone())
                     .collect(),
             ),
-            file: Identity::read(&meta)?,
+            file: Identity::read(&path, &meta)?,
             proof,
             attempt,
         })?,
@@ -362,8 +369,8 @@ fn resolve_paths(
     })
 }
 
-fn owns(meta: &fs::Metadata, expected: &Identity) -> Result<bool> {
-    Ok(meta.is_file() && Identity::read(meta)? == *expected)
+fn owns(path: &Path, meta: &fs::Metadata, expected: &Identity) -> Result<bool> {
+    Ok(meta.is_file() && expected.matches(&Identity::read(path, meta)?))
 }
 
 #[derive(Default, Debug, Serialize)]
@@ -389,7 +396,7 @@ pub(super) fn adjacent_stage_usage(marker: &WorkingCopyMarker) -> Result<Adjacen
                 return Ok(None);
             };
             ensure!(
-                owns(&metadata, &evidence.file)?,
+                owns(&paths.staged, &metadata, &evidence.file)?,
                 "adjacent publication candidate was replaced"
             );
             Ok(Some(metadata.len()))
@@ -423,7 +430,11 @@ pub(super) fn verify_published_identity(
 ) -> Result<()> {
     let (evidence, paths) = resolve(marker, record)?;
     ensure!(
-        owns(&fs::symlink_metadata(paths.target)?, &evidence.file)?,
+        owns(
+            &paths.target,
+            &fs::symlink_metadata(&paths.target)?,
+            &evidence.file
+        )?,
         "published candidate was replaced before its final receipt"
     );
     Ok(())
@@ -439,13 +450,13 @@ fn publish_candidate(
     let staged = observed(&paths.staged)?;
     if let Some(meta) = &staged {
         ensure!(
-            owns(meta, &evidence.file)?,
+            owns(&paths.staged, meta, &evidence.file)?,
             "private publication candidate was replaced"
         );
     }
     let target = observed(&paths.target)?;
     if let Some(meta) = &target {
-        if !owns(meta, &evidence.file)? {
+        if !owns(&paths.target, meta, &evidence.file)? {
             return Err(PublicationConflict.into());
         }
         // IDs may be recycled after the last link disappears. A pending intent
@@ -507,7 +518,7 @@ fn publish_candidate(
     }
     let meta = fs::symlink_metadata(&paths.target)?;
     ensure!(
-        owns(&meta, &evidence.file)?,
+        owns(&paths.target, &meta, &evidence.file)?,
         "published Fast IMG file identity changed"
     );
     verify_regular_file_blake3(&paths.target, &record.output_blake3)
@@ -521,7 +532,11 @@ fn publish_candidate(
             .context("preserve Finder Date Added on the final JXL directory entry")?;
     }
     ensure!(
-        owns(&fs::symlink_metadata(&paths.target)?, &evidence.file)?,
+        owns(
+            &paths.target,
+            &fs::symlink_metadata(&paths.target)?,
+            &evidence.file
+        )?,
         "published Fast IMG file was replaced during verification"
     );
     foundation::io_utils::sync_parent_directory(&paths.target)?;
@@ -533,7 +548,7 @@ pub(super) fn finish(marker: &WorkingCopyMarker, record: &PendingPublication) ->
     let (evidence, paths) = resolve(marker, record)?;
     if let Some(meta) = observed(&paths.staged)? {
         ensure!(
-            owns(&meta, &evidence.file)?,
+            owns(&paths.staged, &meta, &evidence.file)?,
             "cannot retire replaced private publication candidate"
         );
         #[cfg(unix)]
@@ -548,7 +563,11 @@ pub(super) fn finish(marker: &WorkingCopyMarker, record: &PendingPublication) ->
         {
             verify_regular_file_blake3(&paths.staged, &record.output_blake3)?;
             ensure!(
-                owns(&fs::symlink_metadata(&paths.staged)?, &evidence.file)?,
+                owns(
+                    &paths.staged,
+                    &fs::symlink_metadata(&paths.staged)?,
+                    &evidence.file
+                )?,
                 "private publication candidate changed before retirement"
             );
             fs::remove_file(&paths.staged)?;

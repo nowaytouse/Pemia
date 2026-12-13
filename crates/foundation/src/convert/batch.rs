@@ -27,7 +27,7 @@ pub(crate) struct CachedFileIdentity {
     size: u64,
     modified_time: SystemTime,
     #[cfg(unix)]
-    device: u64,
+    device: crate::infra::volume::Volume,
     #[cfg(unix)]
     inode: u64,
     #[cfg(unix)]
@@ -35,6 +35,34 @@ pub(crate) struct CachedFileIdentity {
 }
 
 impl CachedFileIdentity {
+    /// Bind only cross-run receipts. A launcher and its worker always compare
+    /// the current mount number, even on a volume with an identical UUID.
+    pub(crate) fn bind_volume(&mut self, path: &Path) -> io::Result<()> {
+        #[cfg(not(unix))]
+        let _ = path;
+        #[cfg(unix)]
+        {
+            self.device =
+                crate::infra::volume::Volume::observe(path, self.device.device(), self.inode)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn matches_receipt(&self, current: &Self) -> bool {
+        #[cfg(unix)]
+        {
+            self.device.matches(current.device)
+                && self.inode == current.inode
+                && self.changed_time == current.changed_time
+                && self.size == current.size
+                && self.modified_time == current.modified_time
+        }
+        #[cfg(not(unix))]
+        {
+            self == current
+        }
+    }
+
     pub(crate) fn from_metadata(metadata: &fs::Metadata) -> io::Result<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
@@ -48,7 +76,7 @@ impl CachedFileIdentity {
             size: metadata.len(),
             modified_time: metadata.modified()?,
             #[cfg(unix)]
-            device: metadata.dev(),
+            device: crate::infra::volume::Volume::Device(metadata.dev()),
             #[cfg(unix)]
             inode: metadata.ino(),
             #[cfg(unix)]
@@ -3123,7 +3151,7 @@ mod tests {
             size,
             modified_time: std::time::UNIX_EPOCH,
             #[cfg(unix)]
-            device: 0,
+            device: crate::infra::volume::Volume::Device(0),
             #[cfg(unix)]
             inode: 0,
             #[cfg(unix)]

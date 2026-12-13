@@ -4,6 +4,9 @@
 
 The hosted desktop build targets Apple Silicon on macOS 15 or later and uses Homebrew codecs. The app is ad-hoc signed on the hosted runner. The FluxDown integration is published as a separate worker.
 
+- On macOS, new recovery and cleanup records bind to the volume UUID across remounts. New Photos tasks also check the library package directory before reusing a saved binding.
+- Restarting regular IMG or a VID Photos import can exclude unchanged failures from the selected checkpoint. The exclusions carry no import or deletion permission.
+- PNG metadata checks now read compressed and international text alongside plain text. JXL delivery preserves additional render, color profile and date keywords.
 - The native macOS app adopts the Pemia name and separate artwork for image and video operations.
 - IMG and VID are the primary still and moving-media operations. Advanced modes remain available. Apple Archive and Distribution are desktop delivery profiles. FluxDown has a dedicated real-time worker.
 - File and GUI diagnostics have independent thresholds. Structured logs preserve complete events across rotation. Fresh installations use the Pemia state directory.

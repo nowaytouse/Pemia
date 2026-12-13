@@ -175,7 +175,7 @@ pub fn acquire_history_session_lease(
 #[serde(deny_unknown_fields)]
 struct OwnedArtifact {
     relative_path: String,
-    device: u64,
+    device: foundation::infra::volume::Volume,
     inode: u64,
 }
 
@@ -315,7 +315,11 @@ pub fn register_history_artifacts(
         let metadata = artifact_file(&path)?.metadata()?;
         artifacts.push(OwnedArtifact {
             relative_path,
-            device: metadata.dev(),
+            device: foundation::infra::volume::Volume::observe(
+                &path,
+                metadata.dev(),
+                metadata.ino(),
+            )?,
             inode: metadata.ino(),
         });
     }
@@ -349,7 +353,7 @@ pub fn register_history_artifacts(
                     .iter()
                     .any(
                         |artifact| Path::new(&artifact.relative_path).file_name() == name
-                            && artifact.device == old.device
+                            && old.device.matches(artifact.device)
                             && artifact.inode == old.inode
                     ),
                 "History archive replaced or lost an authoritative artifact"
@@ -466,7 +470,7 @@ struct RunRange {
 
 struct DeletableArtifact {
     path: PathBuf,
-    device: u64,
+    device: foundation::infra::volume::Volume,
     inode: u64,
     hash: String,
 }
@@ -736,11 +740,16 @@ fn checked_add(total: &mut u64, count: usize) -> Result<()> {
     Ok(())
 }
 
-fn file_hash(path: &Path, device: u64, inode: u64) -> Result<String> {
+fn file_hash(path: &Path, device: foundation::infra::volume::Volume, inode: u64) -> Result<String> {
     let mut file = artifact_file(path)?;
     let before = file.metadata()?;
     ensure!(
-        before.dev() == device && before.ino() == inode,
+        before.ino() == inode
+            && device.matches(foundation::infra::volume::Volume::observe(
+                path,
+                before.dev(),
+                before.ino()
+            )?),
         "registered History artifact identity changed"
     );
     let mut hasher = blake3::Hasher::new();
@@ -3093,7 +3102,7 @@ mod tests {
             "UPDATE history_session_ownership_v1 SET artifacts_json=?1 WHERE session_id='other'",
             [serde_json::to_string(&vec![OwnedArtifact {
                 relative_path: "private.jpg".to_owned(),
-                device: metadata.dev(),
+                device: foundation::infra::volume::Volume::Device(metadata.dev()),
                 inode: metadata.ino(),
             }])?],
         )?;

@@ -1572,6 +1572,7 @@ pub fn refresh_tier2_quarantine_receipts(marker: &mut WorkingCopyMarker) -> Resu
     {
         return Ok(0);
     }
+    check_photos_package(marker)?;
     let library =
         selected_photos_library(marker.photos_library_path.as_deref())?.ok_or_else(|| {
             ImgQualityError::AnalysisError(
@@ -2707,6 +2708,7 @@ fn checkpoint_photos_library_with(
     marker: &WorkingCopyMarker,
     discover: impl FnOnce(Option<&Path>) -> Result<BTreeSet<PathBuf>>,
 ) -> Result<Option<PathBuf>> {
+    check_photos_package(marker)?;
     let selected = selected_photos_library(marker.photos_library_path.as_deref())?;
     let databases = discover(selected.as_deref()).map_err(|error| {
         let no_prior_submission = marker.photos_submission_history().is_some_and(|history| {
@@ -2869,7 +2871,43 @@ fn remove_photos_system_side_database(
     Ok(())
 }
 
-fn bind_photos_library_proof(
+// The package directory survives normal Photos.sqlite replacement and sidecar rotation.
+// Do not use the mutable database inode, album name, or transient mount number here.
+#[cfg(target_os = "macos")]
+fn photos_package_binding(library: &Path) -> Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    let before = std::fs::symlink_metadata(library)?;
+    let uuid = crate::infra::volume::volume_uuid(library).map_err(ImgQualityError::from)?;
+    let after = std::fs::symlink_metadata(library)?;
+    if !before.is_dir() || before.dev() != after.dev() || before.ino() != after.ino() {
+        return Err(ImgQualityError::AnalysisError(
+            "Photos library package changed while reading its identity; sources retained".into(),
+        ));
+    }
+    let mut binding = blake3::Hasher::new_derive_key("Pemia Photos package v1");
+    binding.update(&uuid);
+    binding.update(&before.ino().to_le_bytes());
+    binding.update(library.as_os_str().as_encoded_bytes());
+    Ok(binding.finalize().to_hex().to_string())
+}
+
+fn check_photos_package(marker: &WorkingCopyMarker) -> Result<()> {
+    if let Some(expected) = &marker.photos_package_binding {
+        #[cfg(target_os = "macos")]
+        if let Some(path) = &marker.photos_library_path
+            && &photos_package_binding(path)? == expected
+        {
+            return Ok(());
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = expected;
+        return Err(ImgQualityError::AnalysisError(
+            "Photos library binding mismatch: package replaced at the saved path or identity unavailable; checkpoint and sources retained".into()));
+    }
+    Ok(())
+}
+
+pub(crate) fn bind_photos_library_proof(
     marker: &mut WorkingCopyMarker,
     selected: Option<&Path>,
 ) -> Result<()> {
@@ -2879,6 +2917,11 @@ fn bind_photos_library_proof(
         return Err(ImgQualityError::AnalysisError(
             "Photos proof belongs to a different or unbound library; checkpoint and sources retained".to_string(),
         ));
+    }
+    check_photos_package(marker)?;
+    #[cfg(target_os = "macos")]
+    if marker.photos_library_path.is_none() {
+        marker.photos_package_binding = selected.map(photos_package_binding).transpose()?;
     }
     marker.photos_library_path = selected.map(Path::to_path_buf);
     Ok(())
@@ -3061,6 +3104,7 @@ fn bind_marker_to_selected_photos_library_with(
     verify_tier2: impl FnOnce(&LibraryHandle) -> Result<()>,
     persist: impl FnOnce(&WorkingCopyMarker) -> std::io::Result<()>,
 ) -> Result<()> {
+    check_photos_package(marker)?;
     let mut prepared = marker.clone();
     let naming_bound = bind_photos_import_naming_policy(&mut prepared)?;
     if prepared.photos_library_path.as_deref() == selected && !naming_bound {
@@ -3248,6 +3292,7 @@ pub fn preflight_saved_photos_identifiers(marker: &WorkingCopyMarker) -> anyhow:
     if marker.photos_imported_assets.is_empty() {
         return Ok(());
     }
+    check_photos_package(marker)?;
     let selected = selected_photos_library(Some(library))?
         .ok_or_else(|| anyhow::anyhow!("saved Photos task has no selected library"))?;
     check_saved_photos_identifiers(&marker.photos_imported_assets, &selected, 1)
@@ -3262,6 +3307,7 @@ pub fn saved_missing_photos_identifiers(
         .photos_library_path
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("saved Photos task has no bound library"))?;
+    check_photos_package(marker)?;
     let selected = selected_photos_library(Some(library))?
         .ok_or_else(|| anyhow::anyhow!("saved Photos task has no selected library"))?;
     let pairs = photos_import_report_pairs_from_persisted_assets(&marker.photos_imported_assets)?;
@@ -3999,6 +4045,7 @@ pub fn import_modern_lossy_static_tier_checkpointed_with_failures(
     marker: &mut WorkingCopyMarker,
     candidates: &[super::modern_lossy_static::ModernLossyStaticCandidate],
 ) -> Result<Tier2ImportReport> {
+    check_photos_package(marker)?;
     if (marker.photos_library_path.is_none() || marker.failed_retry_manifest_blake3.is_some())
         && !candidates.is_empty()
     {
@@ -11372,7 +11419,7 @@ mod tests {
         marker.stage = FastImgStageName::OutputPrepared;
         assert!(validate_saved_delivery(&marker, &Local).is_err());
         validate_saved_delivery(&marker, &photos).unwrap();
-        Local.bind_new_marker(&mut marker);
+        Local.bind_new_marker(&mut marker).unwrap();
         validate_saved_delivery(&marker, &Local).unwrap();
         marker.photos_library_path = Some(root.path().join("Saved.photoslibrary"));
         assert!(validate_saved_delivery(&marker, &Local).is_err());
@@ -13744,13 +13791,17 @@ mod tests {
         let provenance = b"0082;6af525b4;Photos;";
         let download = b"0083;6af525b4;Browser;download-event";
         let mut probes = Vec::new();
+        // Distinct stems give each enriched original its own XMP companion.
         for (name, header) in [
             (
                 "recover.heic",
                 b"\x00\x00\x00\x10ftypheic\x00\x00\x00\x00".as_slice(),
             ),
-            ("recover.webp", b"RIFF\x00\x00\x00\x00WEBP"),
-            ("recover.avif", b"\x00\x00\x00\x10ftypavif\x00\x00\x00\x00"),
+            ("recover-webp.webp", b"RIFF\x00\x00\x00\x00WEBP"),
+            (
+                "recover-avif.avif",
+                b"\x00\x00\x00\x10ftypavif\x00\x00\x00\x00",
+            ),
             ("active.webp", b"RIFF\x00\x00\x00\x00WEBP"),
             ("marked-input.webp", b"RIFF\x00\x00\x00\x00WEBP"),
             ("drifted-xmp.webp", b"RIFF\x00\x00\x00\x00WEBP"),
@@ -15195,6 +15246,33 @@ end mfbResolveAlbumComponent
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn photos_package_binding_allows_database_rotation_and_refuses_same_path_replacement()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let library = root.path().canonicalize()?.join("Synthetic.photoslibrary");
+        let database = library.join("database/Photos.sqlite");
+        std::fs::create_dir_all(database.parent().unwrap())?;
+        std::fs::write(&database, b"synthetic database")?;
+        let mut marker =
+            WorkingCopyMarker::new(root.path().join("source"), root.path().join("output"), 0);
+        bind_photos_library_proof(&mut marker, Some(&library))?;
+        assert!(marker.photos_package_binding.is_some());
+        let restored: WorkingCopyMarker =
+            serde_json::from_slice(&serde_json::to_vec(&marker).unwrap()).unwrap();
+        std::fs::rename(&database, database.with_extension("old"))?;
+        std::fs::write(&database, b"rotated")?;
+        check_photos_package(&restored)?;
+        std::fs::rename(&library, root.path().join("old.photoslibrary"))?;
+        std::fs::create_dir_all(database.parent().unwrap())?;
+        std::fs::write(&database, b"rotated")?;
+        assert!(check_photos_package(&restored).is_err());
+        assert!(bind_photos_library_proof(&mut marker, Some(&library)).is_err());
+        assert_eq!(marker, restored);
+        Ok(())
+    }
+
     #[test]
     fn selected_library_binding_keeps_caller_unchanged_until_all_proofs_and_write_succeed()
     -> Result<()> {
@@ -15203,6 +15281,7 @@ end mfbResolveAlbumComponent
         }
         let root = tempfile::tempdir()?;
         let selected = root.path().join("Synthetic.photoslibrary");
+        std::fs::create_dir(&selected)?;
         let mut marker =
             WorkingCopyMarker::new(root.path().join("source"), root.path().join("output"), 0);
         for (assets, name) in [
@@ -15344,6 +15423,7 @@ end mfbResolveAlbumComponent
             ..Default::default()
         });
         let selected = temp.path().join("Selected.photoslibrary");
+        std::fs::create_dir(&selected)?;
         let before = marker.clone();
         for failure in ["primary-proof", "tier2-proof", "write"] {
             let mut primary_queries = 0;

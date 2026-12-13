@@ -159,6 +159,40 @@ const PNG_TO_XMP: &[(&str, &str)] = &[
         "PNG:ExifImageUniqueID",
         "XMP-pemiaPNG:TextExifImageUniqueIDValue",
     ),
+    (
+        "PNG:Iccmanufacturer",
+        "XMP-pemiaPNG:TextIccmanufacturerValue",
+    ),
+    ("PNG:Iccmodel", "XMP-pemiaPNG:TextIccmodelValue"),
+    (
+        "PNG:ExifDateTimeDigitized",
+        "XMP-pemiaPNG:TextExifDateTimeDigitizedValue",
+    ),
+    ("PNG:Camera", "XMP-pemiaPNG:TextCameraValue"),
+    (
+        "PNG:CyclesViewLayerrender_time",
+        "XMP-pemiaPNG:TextCyclesViewLayerrender_timeValue",
+    ),
+    (
+        "PNG:CyclesViewLayersamples",
+        "XMP-pemiaPNG:TextCyclesViewLayersamplesValue",
+    ),
+    (
+        "PNG:CyclesViewLayersynchronization_time",
+        "XMP-pemiaPNG:TextCyclesViewLayersynchronization_timeValue",
+    ),
+    (
+        "PNG:CyclesViewLayertotal_time",
+        "XMP-pemiaPNG:TextCyclesViewLayertotal_timeValue",
+    ),
+    ("PNG:Date", "XMP-pemiaPNG:TextDateValue"),
+    ("PNG:File", "XMP-pemiaPNG:TextFileValue"),
+    ("PNG:Frame", "XMP-pemiaPNG:TextFrameValue"),
+    ("PNG:RenderTime", "XMP-pemiaPNG:TextRenderTimeValue"),
+    ("PNG:Scene", "XMP-pemiaPNG:TextSceneValue"),
+    ("PNG:Time", "XMP-pemiaPNG:TextTimeValue"),
+    ("PNG:Extras", "XMP-pemiaPNG:TextExtrasValue"),
+    ("PNG:Postprocessing", "XMP-pemiaPNG:TextPostprocessingValue"),
     ("PNG:Icccopyright", "XMP-pemiaPNG:TextIcccopyrightValue"),
     ("PNG:Iccdescription", "XMP-pemiaPNG:TextIccdescriptionValue"),
     (

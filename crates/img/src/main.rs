@@ -7102,7 +7102,7 @@ fn run_fast_img_with_format_resolver(
             "[RESUME  ] explicit source-cleanup choice recorded for this legacy task; fresh verification remains required"
         );
     }
-    let (candidates, remove_selected_root, directory_witness) = if let Some(context) =
+    let (mut candidates, remove_selected_root, directory_witness) = if let Some(context) =
         &failed_retry_context
     {
         anyhow::ensure!(
@@ -7133,6 +7133,13 @@ fn run_fast_img_with_format_resolver(
         let (candidates, directory_witness) = scope.into_scan();
         (candidates, remove_selected_root, Some(directory_witness))
     };
+    let mut exclusions = fast_img_ignored::failure_exclusions(
+        &src_dir,
+        strategy,
+        fresh.0,
+        existing_marker.as_ref(),
+    )?;
+    let excluded = fast_img_ignored::exclude_unchanged(&src_dir, &mut candidates, &mut exclusions)?;
     let observed_retry_paths = failed_retry_context
         .as_ref()
         .map(|_| {
@@ -7231,6 +7238,7 @@ fn run_fast_img_with_format_resolver(
     }
     // Narrow VID only admits original animated GIF and HEVC MOV sources.
     let animation_delivery = fast_vid_original::ArchiveAnimations::default();
+    inventory.ignored.append_exclusions(&src_dir, excluded)?;
     inventory.ignored.emit_markers_from_environment()?;
     runtime_cli::check_tool_runtime_after_failure()?;
     if !dry_run.0
@@ -7468,7 +7476,8 @@ fn run_fast_img_with_format_resolver(
             marker
         });
         if is_new_task {
-            fast_img_failed_retry_delivery(shortest_path)?.bind_new_marker(&mut marker);
+            marker.excluded_failures = exclusions;
+            fast_img_failed_retry_delivery(shortest_path)?.bind_new_marker(&mut marker)?;
         }
         marker.retained_delivery_complete = false;
         let execution = (|| -> anyhow::Result<()> {
@@ -19751,7 +19760,8 @@ mod fast_img_hardening_tests {
         );
         let output = root.join("input_optimized");
         let mut marker = WorkingCopyMarker::new(input.clone(), output.clone(), 2);
-        foundation::fast_img_store::FailedRetryDeliveryIntent::Local.bind_new_marker(&mut marker);
+        foundation::fast_img_store::FailedRetryDeliveryIntent::Local
+            .bind_new_marker(&mut marker)?;
         marker.processing_contract = Some(super::fast_img_active_processing_contract(
             "jxl", false, false,
         )?);
@@ -21158,7 +21168,9 @@ mod fast_img_hardening_tests {
         );
         assert_eq!(child.src_jpeg_count, 1);
         assert!(child.blake3_log.is_empty() && child.photos_imported_assets.is_empty());
-        assert!(child.photos_library_path.is_none());
+        assert_eq!(child.photos_library_path.as_ref(), Some(&library));
+        #[cfg(target_os = "macos")]
+        assert!(child.photos_package_binding.is_some());
         assert_eq!(child.gate1_checks, Gate1Checks::default());
         assert_eq!(child.gate2_checks, Gate2Checks::default());
         assert_eq!(child.gate3_checks, Gate3Checks::default());
@@ -23624,7 +23636,8 @@ mod fast_img_hardening_tests {
         let input = input.canonicalize()?;
         let output = root.path().join("input_optimized");
         let mut marker = WorkingCopyMarker::new(input.clone(), output.clone(), 0);
-        foundation::fast_img_store::FailedRetryDeliveryIntent::Local.bind_new_marker(&mut marker);
+        foundation::fast_img_store::FailedRetryDeliveryIntent::Local
+            .bind_new_marker(&mut marker)?;
         marker.processing_contract = Some(super::fast_img_active_processing_contract(
             "jxl", false, false,
         )?);

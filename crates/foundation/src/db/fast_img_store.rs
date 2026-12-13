@@ -1836,6 +1836,19 @@ fn write_snapshot_at_with_evidence(
             "Fast IMG original-format cleanup journal cannot be disabled"
         );
         tier2_cleanup::validate_rows(conn, &key, marker)?;
+        ensure!(
+            old.photos_package_binding
+                .as_ref()
+                .is_none_or(
+                    |saved| marker.photos_package_binding.as_ref() == Some(saved)
+                        && old.photos_library_path == marker.photos_library_path
+                ),
+            "The saved Photos package binding cannot be removed or replaced"
+        );
+        ensure!(
+            old.excluded_failures == marker.excluded_failures,
+            "The selected restart exclusions cannot change during a task"
+        );
         retry::validate_update(old, marker)?;
         if old == marker {
             match observation {

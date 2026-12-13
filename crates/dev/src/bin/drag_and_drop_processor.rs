@@ -6400,7 +6400,8 @@ mod tests {
         fs::write(&failed, b"synthetic failed source")?;
         let mut marker = WorkingCopyMarker::new(source.clone(), output.clone(), 1);
         marker.stage = FastImgStageName::TranscodeComplete;
-        foundation::fast_img_store::FailedRetryDeliveryIntent::Local.bind_new_marker(&mut marker);
+        foundation::fast_img_store::FailedRetryDeliveryIntent::Local
+            .bind_new_marker(&mut marker)?;
         marker.delete_source = Some(false);
         marker.retained_delivery_complete = true;
         marker.processing_contract = Some(FastImgProcessingContract {

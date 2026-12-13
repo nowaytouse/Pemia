@@ -214,11 +214,16 @@ fn verify_output_embedded_metadata_with_discovery(
                         xmp
                     };
                     // Two independent source fields cannot be proved by a single destination field.
-                    if src_tags.contains_key(png)
+                    // ExifTool copies tags case-insensitively, but preserves the keyword's
+                    // spelling in JSON (for example EXIFDateTime vs ExifDateTime).
+                    if let Some(keyword) = src_tags
+                        .keys()
+                        .find(|key| key.eq_ignore_ascii_case(png))
+                        .cloned()
                         && !src_tags
                             .keys()
                             .any(|key| metadata_comparison_key(key) == xmp)
-                        && let Some(value) = src_tags.remove(png)
+                        && let Some(value) = src_tags.remove(&keyword)
                     {
                         let value = if png == "PNG:CreationTime" && xmp == "XMP-xmp:CreateDate" {
                             png_date_in_xmp_format(value)
@@ -1099,7 +1104,9 @@ fn metadata_tag_maps_with_exif_custody<const N: usize>(
         builder
             .arg("-api")
             .arg("SavePath=1")
-            .arg("-5PNG-TextualData:all");
+            .arg("-5PNG-TextualData:all")
+            .arg("-5PNG-InternationalText:all")
+            .arg("-5PNG-CompressedText:all");
     }
     for arg in tag_args {
         builder.arg(*arg);
@@ -1958,6 +1965,62 @@ mod tests {
     }
 
     #[test]
+    fn png_international_and_compressed_text_must_match_the_delivered_values() -> anyhow::Result<()>
+    {
+        use std::io::Write;
+        if !crate::CjxlBuilder::check_available() || !crate::ExiftoolBuilder::check_available() {
+            eprintln!("SKIP: cjxl/exiftool unavailable for PNG text carriers");
+            return Ok(());
+        }
+        let temp = TempDir::new()?;
+        let src = temp.path().join("text.png");
+        let dst = temp.path().join("output.jxl");
+        image::RgbImage::from_pixel(24, 24, image::Rgb([13, 25, 37])).save(&src)?;
+        let mut bytes = std::fs::read(&src)?;
+        let mut compressed =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        compressed.write_all(b"literal timestamp")?;
+        let mut date = b"EXIF:DateTime\0\0".to_vec();
+        date.extend(compressed.finish()?);
+        for (kind, payload) in [
+            (
+                b"iTXt",
+                b"Description\0\0\0\0\0Synthetic caption".as_slice(),
+            ),
+            (b"zTXt", date.as_slice()),
+        ] {
+            let mut chunk = u32::try_from(payload.len())?.to_be_bytes().to_vec();
+            chunk.extend_from_slice(kind);
+            chunk.extend_from_slice(payload);
+            chunk.extend_from_slice(&crc32fast::hash(&chunk[4..]).to_be_bytes());
+            bytes.splice(33..33, chunk);
+        }
+        std::fs::write(&src, bytes)?;
+        let encoded = crate::CjxlBuilder::new()
+            .input(&src)
+            .output(&dst)
+            .distance(0.0)
+            .effort(1)
+            .build()
+            .output()?;
+        assert!(encoded.status.success());
+        crate::metadata::exif::preserve_internal(&src, &dst)?;
+        let tags = preservable_tag_map(&dst)?;
+        assert_eq!(tags["XMP-dc:Description"], "Synthetic caption");
+        assert_eq!(
+            tags["XMP-pemiaPNG:TextExifDateTimeValue"],
+            "literal timestamp"
+        );
+        verify_output_embedded_metadata(&src, &dst, MetadataOutputPolicy::PreserveSource)?;
+        write_metadata_tag(&dst, "-XMP-dc:Description=unrelated caption");
+        let error =
+            verify_output_embedded_metadata(&src, &dst, MetadataOutputPolicy::PreserveSource)
+                .unwrap_err();
+        assert!(error.to_string().contains("Description"));
+        Ok(())
+    }
+
+    #[test]
     fn png_text_roundtrips_to_jxl_and_preserves_independent_xmp() {
         if !crate::CjxlBuilder::check_available() || !crate::ExiftoolBuilder::check_available() {
             eprintln!("SKIP: cjxl/exiftool unavailable for PNG creation time test");
@@ -1997,6 +2060,22 @@ mod tests {
             b"exif:Software\0literal ExifSoftware",
             b"exif:SubSecTimeOriginal\0literal ExifSubSecTimeOriginal",
             b"exif:ImageUniqueID\0literal ExifImageUniqueID",
+            b"Iccmanufacturer\0literal Iccmanufacturer",
+            b"Iccmodel\0literal Iccmodel",
+            b"ExifDateTimeDigitized\0literal ExifDateTimeDigitized",
+            b"Camera\0literal Camera",
+            b"CyclesViewLayerrender_time\0literal CyclesViewLayerrender_time",
+            b"CyclesViewLayersamples\0literal CyclesViewLayersamples",
+            b"CyclesViewLayersynchronization_time\0literal CyclesViewLayersynchronization_time",
+            b"CyclesViewLayertotal_time\0literal CyclesViewLayertotal_time",
+            b"Date\0literal Date",
+            b"File\0literal File",
+            b"Frame\0literal Frame",
+            b"RenderTime\0literal RenderTime",
+            b"Scene\0literal Scene",
+            b"Time\0literal Time",
+            b"Extras\0literal Extras",
+            b"Postprocessing\0literal Postprocessing",
             b"icc:copyright\0literal Icccopyright",
             b"icc:description\0literal Iccdescription",
             b"Generation_time\0literal Generation_time",
@@ -2076,6 +2155,22 @@ mod tests {
             "ExifSoftware",
             "ExifSubSecTimeOriginal",
             "ExifImageUniqueID",
+            "Iccmanufacturer",
+            "Iccmodel",
+            "ExifDateTimeDigitized",
+            "Camera",
+            "CyclesViewLayerrender_time",
+            "CyclesViewLayersamples",
+            "CyclesViewLayersynchronization_time",
+            "CyclesViewLayertotal_time",
+            "Date",
+            "File",
+            "Frame",
+            "RenderTime",
+            "Scene",
+            "Time",
+            "Extras",
+            "Postprocessing",
             "Icccopyright",
             "Iccdescription",
             "Generation_time",

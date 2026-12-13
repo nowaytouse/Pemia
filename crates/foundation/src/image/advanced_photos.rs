@@ -137,7 +137,7 @@ impl SourceSnapshot {
                 && marker
                     .advanced_source_inputs
                     .get(relative)
-                    .is_some_and(|(_, saved)| saved == &self.inputs),
+                    .is_some_and(|(_, saved)| saved.matches_observation(&self.inputs)),
             "reused conversion source evidence changed"
         );
         let output = entry
@@ -326,7 +326,7 @@ fn record(
             marker
                 .advanced_source_inputs
                 .get(&source_rel)
-                .is_some_and(|(_, saved)| saved == inputs),
+                .is_some_and(|(_, saved)| saved.matches_observation(inputs)),
             "advanced source snapshot differs from the saved checkpoint"
         );
         marker
@@ -408,7 +408,7 @@ fn verify_sources(marker: &WorkingCopyMarker, run_id: &str) -> Result<()> {
         let current =
             crate::checkpoint::DeliveryInputs::capture(&marker.src_dir, &source, &sidecars)?;
         ensure!(
-            &current == saved,
+            saved.matches_observation(&current),
             "advanced source or companion changed after conversion"
         );
         crate::pipeline::verification::verify_regular_file_blake3(&source, &entry.src)?;

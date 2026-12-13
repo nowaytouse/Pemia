@@ -57,7 +57,7 @@ impl NativeTime {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UnixIdentity {
-    device: u64,
+    device: crate::infra::volume::Volume,
     inode: u64,
     mode: u32,
     uid: u32,
@@ -88,7 +88,9 @@ impl NativeObservation {
         }
     }
 
-    fn capture(metadata: &Metadata) -> io::Result<Self> {
+    fn capture(path: &Path, metadata: &Metadata) -> io::Result<Self> {
+        #[cfg(not(unix))]
+        let _ = path;
         let kind = if metadata.is_dir() {
             FileKind::Directory
         } else if metadata.is_file() {
@@ -102,7 +104,11 @@ impl NativeObservation {
         let unix = {
             use std::os::unix::fs::MetadataExt;
             Some(UnixIdentity {
-                device: metadata.dev(),
+                device: crate::infra::volume::Volume::observe(
+                    path,
+                    metadata.dev(),
+                    metadata.ino(),
+                )?,
                 inode: metadata.ino(),
                 mode: metadata.mode(),
                 uid: metadata.uid(),
@@ -256,7 +262,7 @@ impl SourceDirectoryCleanupSnapshot {
                         "source cleanup snapshot refuses symlink/non-directory parents",
                     ));
                 }
-                let metadata = NativeObservation::capture(&metadata)?;
+                let metadata = NativeObservation::capture(&path, &metadata)?;
                 let entries = directory_entries(&path)?;
                 Ok((path, DirectorySnapshot { metadata, entries }))
             })
@@ -456,7 +462,7 @@ impl SourceDirectoryCleanupSnapshot {
         for (path, before) in &self.directories {
             let (metadata, entries) = match fs::symlink_metadata(path) {
                 Ok(metadata) => {
-                    let metadata = NativeObservation::capture(&metadata)?;
+                    let metadata = NativeObservation::capture(path, &metadata)?;
                     if !same_node(&before.metadata, &metadata) {
                         return Ok(false);
                     }
@@ -508,8 +514,8 @@ impl SourceDirectoryCleanupSnapshot {
         // Recheck the observation, not just the inode: another process may edit it meanwhile.
         for (path, directory, observed, entries) in surviving {
             let handle = File::open(path)?;
-            let current = NativeObservation::capture(&fs::symlink_metadata(path)?)?;
-            let opened = NativeObservation::capture(&handle.metadata()?)?;
+            let current = NativeObservation::capture(path, &fs::symlink_metadata(path)?)?;
+            let opened = NativeObservation::capture(path, &handle.metadata()?)?;
             if !same_node(&observed, &current)
                 || !same_file_observation(&observed, &current)
                 || !same_node(&observed, &opened)
@@ -546,7 +552,7 @@ fn directory_entries(path: &Path) -> io::Result<BTreeMap<OsString, NativeObserva
             let entry = entry?;
             Ok((
                 entry.file_name(),
-                NativeObservation::capture(&fs::symlink_metadata(entry.path())?)?,
+                NativeObservation::capture(&entry.path(), &fs::symlink_metadata(entry.path())?)?,
             ))
         })
         .collect()
@@ -559,7 +565,7 @@ fn same_node(before: &NativeObservation, after: &NativeObservation) -> bool {
             (Some(before_id), Some(after_id)) => {
                 before.kind == after.kind
                     && before.created == after.created
-                    && before_id.device == after_id.device
+                    && before_id.device.matches(after_id.device)
                     && before_id.inode == after_id.inode
                     && before_id.mode == after_id.mode
                     && before_id.uid == after_id.uid

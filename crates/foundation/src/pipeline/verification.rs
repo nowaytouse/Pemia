@@ -5162,6 +5162,13 @@ pub struct WorkingCopyMarker {
     pub skipped_sources: SkippedSourceLog,
     #[serde(default, deserialize_with = "deserialize_unique_marker_map")]
     pub failed_sources: FailedSourceLog,
+    /// Exclusions selected on restart. They never authorize delivery or removal.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_unique_marker_map"
+    )]
+    pub excluded_failures: BTreeMap<String, String>,
     #[serde(
         default,
         skip_serializing_if = "BTreeMap::is_empty",
@@ -5195,6 +5202,9 @@ pub struct WorkingCopyMarker {
     /// Canonical Photos library selected for this marker's import custody proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub photos_library_path: Option<PathBuf>,
+    /// macOS package directory identity, independent of the mount number and SQLite rotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub photos_package_binding: Option<String>,
     /// Explicit source-cleanup choice for this task. Missing legacy intent never authorizes deletion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delete_source: Option<bool>,
@@ -5430,6 +5440,7 @@ impl WorkingCopyMarker {
             tier2_cleanup_journal: false,
             skipped_sources: SkippedSourceLog::new(),
             failed_sources: FailedSourceLog::new(),
+            excluded_failures: BTreeMap::new(),
             tier2_failed_sources: FailedSourceLog::new(),
             tier2_imported_assets: Vec::new(),
             tier2_in_progress: false,
@@ -5443,6 +5454,7 @@ impl WorkingCopyMarker {
                 confirmed_unsent: BTreeSet::new(),
             }),
             photos_library_path: None,
+            photos_package_binding: None,
             photos_import_naming_policy: None,
             photos_album_identifiers: BTreeMap::new(),
             local_delivery_requested: false,
@@ -5598,6 +5610,28 @@ impl WorkingCopyMarker {
             Some(count) => count,
             None => self.src_jpeg_count,
         }
+    }
+
+    /// Extract only path and content identity. Delivery evidence never follows a restart.
+    pub fn failure_exclusions(&self) -> std::io::Result<BTreeMap<String, String>> {
+        let mut failures = BTreeMap::new();
+        for (rel, entry) in self.all_failed_sources() {
+            validate_marker_relative_path("previous failure", rel)
+                .map_err(std::io::Error::other)?;
+            validate_submission_blake3("previous failure", &entry.src)
+                .map_err(std::io::Error::other)?;
+            if failures.insert(rel.clone(), entry.src.clone()).is_some() {
+                return Err(std::io::Error::other(
+                    "Ambiguous previous failure evidence; sources retained",
+                ));
+            }
+        }
+        if failures.is_empty() {
+            return Err(std::io::Error::other(
+                "No recorded failures in the selected task",
+            ));
+        }
+        Ok(failures)
     }
 
     pub fn all_failed_sources(&self) -> impl Iterator<Item = (&String, &SkippedSourceEntry)> {
@@ -6284,7 +6318,7 @@ pub fn selected_working_copy_marker(
     }
 }
 
-fn marker_for_selection<'a>(
+pub fn marker_for_selection<'a>(
     markers: &'a [WorkingCopyMarker],
     token: &str,
 ) -> std::io::Result<&'a WorkingCopyMarker> {
@@ -6436,6 +6470,28 @@ pub(crate) fn validate_marker_structure(marker: &WorkingCopyMarker) -> std::io::
             "unsupported fast-img marker schema {}; expected {}",
             marker.schema, FAST_IMG_MARKER_SCHEMA_VERSION
         )));
+    }
+    if let Some(binding) = &marker.photos_package_binding {
+        validate_submission_blake3("library package", binding).map_err(std::io::Error::other)?;
+        if marker.photos_library_path.is_none() {
+            return Err(std::io::Error::other(
+                "Photos package binding is missing its library path",
+            ));
+        }
+    }
+    for (rel, hash) in &marker.excluded_failures {
+        validate_marker_relative_path("excluded source", rel).map_err(std::io::Error::other)?;
+        validate_submission_blake3("excluded source", hash).map_err(std::io::Error::other)?;
+        if marker.failed_retry_manifest_blake3.is_some()
+            || marker.blake3_log.contains_key(rel)
+            || marker.skipped_sources.contains_key(rel)
+            || marker.failed_sources.contains_key(rel)
+            || marker.tier2_failed_sources.contains_key(rel)
+        {
+            return Err(std::io::Error::other(
+                "Excluded failure conflicts with task results",
+            ));
+        }
     }
     if !marker.advanced_source_inputs.is_empty() && marker.strategy != "advanced-photos" {
         return Err(std::io::Error::other(
@@ -6747,6 +6803,34 @@ mod photos_submission_tests {
 
     fn marker(root: &Path) -> WorkingCopyMarker {
         WorkingCopyMarker::new(root.join("Photos"), root.join("Photos_optimized"), 1)
+    }
+
+    #[test]
+    fn failure_exclusions_cover_both_routes_and_reject_conflicting_evidence() -> std::io::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let mut parent = marker(temp.path());
+        let failure = super::SkippedSourceEntry {
+            src: "a".repeat(64),
+            reason: "synthetic".into(),
+        };
+        parent
+            .failed_sources
+            .insert("a.jpg".into(), failure.clone());
+        parent
+            .tier2_failed_sources
+            .insert("b.webp".into(), failure.clone());
+        parent
+            .skipped_sources
+            .insert("kept.jpg".into(), failure.clone());
+        let selected = parent.failure_exclusions()?;
+        assert_eq!(selected.len(), 2);
+        assert!(!selected.contains_key("kept.jpg"));
+        parent.tier2_failed_sources.insert("a.jpg".into(), failure);
+        assert!(parent.failure_exclusions().is_err());
+        parent.excluded_failures = selected;
+        assert!(super::validate_marker_structure(&parent).is_err());
+        Ok(())
     }
 
     #[test]

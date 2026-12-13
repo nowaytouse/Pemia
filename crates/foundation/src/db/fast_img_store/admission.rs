@@ -183,6 +183,10 @@ fn validate_plan(marker: &WorkingCopyMarker, plan: &FastImgAdmissionPlan) -> Res
         "Fast IMG admission plan must not be empty"
     );
     for (rel, entry) in plan {
+        ensure!(
+            !marker.excluded_failures.contains_key(rel),
+            "Excluded source cannot be admitted for processing"
+        );
         validate_marker_relative_path("Fast IMG admission source", rel)
             .map_err(anyhow::Error::msg)?;
         ensure!(

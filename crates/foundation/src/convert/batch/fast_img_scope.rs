@@ -112,7 +112,7 @@ impl FastImgInputScope {
             hash_modified_time(&mut hasher, identity.modified_time);
             #[cfg(unix)]
             {
-                hasher.update(&identity.device.to_le_bytes());
+                hasher.update(&identity.device.device().to_le_bytes());
                 hasher.update(&identity.inode.to_le_bytes());
                 hasher.update(&identity.changed_time.0.to_le_bytes());
                 hasher.update(&identity.changed_time.1.to_le_bytes());

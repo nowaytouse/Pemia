@@ -55,7 +55,7 @@ fn validate_child_entries(
         .context("Failed-only cleanup has no media intent")?;
     let hash_matches = media.hash == admission.admitted_source_blake3;
     ensure!(
-        hash_matches && media.claim == admission.claim,
+        hash_matches && PlannedSource::same_receipt(&admission.claim, &media.claim)?,
         "Failed-only cleanup media differs from the immutable admission"
     );
     let mut companions = entries
@@ -75,7 +75,7 @@ fn validate_child_entries(
             ensure!(
                 &entry.rel == relative_path
                     && &entry.hash == blake3
-                    && &entry.claim == claim
+                    && PlannedSource::same_receipt(claim, &entry.claim)?
                     && companions.next().is_none(),
                 "Failed-only cleanup XMP differs from the immutable admission"
             );
@@ -585,7 +585,12 @@ impl<'a> PrimaryCleanupJournal<'a> {
                 .context("Primary cleanup needs an explicit output path")?,
             output: outcome.out.clone(),
             hash: hash.to_owned(),
-            claim: PlannedSource::encode(&observed)?,
+            claim: PlannedSource::cleanup_claim(
+                &observed,
+                self.entries
+                    .get(&(source.to_owned(), rel.to_owned()))
+                    .map(|entry| entry.claim.as_str()),
+            )?,
             removed: false,
         };
         validate_entry(self.marker, source, &entry)?;
