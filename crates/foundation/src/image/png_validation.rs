@@ -29,8 +29,71 @@ const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 /// # Errors
 /// Returns an error for invalid signatures, truncated chunks or file access failures.
 pub fn has_matching_chunk(path: &Path, mut matches: impl FnMut(&[u8]) -> bool) -> Result<bool> {
+    inspect_chunks(path, |kind, _, _| Ok(matches(kind)))
+}
+
+/// Inspect bounded declarations without inflating IDAT, including for APNG.
+pub(super) fn presentation_reason(path: &Path) -> Result<Option<&'static str>> {
+    use super::special_media::{HDR, SPATIAL, xmp_reason};
     use std::io::Read;
-    let mut file = BufReader::new(std::fs::File::open(path)?);
+    let mut reason = None;
+    let mut remaining = crate::constants::PNG_TEXT_CHUNK_SIZE_LIMIT;
+    inspect_chunks(path, |kind, len, file| {
+        reason = match kind {
+            b"sTER" => Some(SPATIAL),
+            b"mDCV" | b"cLLI" => Some(HDR),
+            b"cICP" => {
+                if len != 4 {
+                    return Err(invalid_png("invalid PNG cICP length"));
+                }
+                let mut cicp = [0; 4];
+                file.read_exact(&mut cicp)?;
+                file.seek_relative(-4)?;
+                matches!(cicp[1], 16 | 18).then_some(HDR)
+            }
+            b"iTXt" if len >= 18 => {
+                let mut keyword = [0; 18];
+                file.read_exact(&mut keyword)?;
+                file.seek_relative(-18)?;
+                if &keyword != b"XML:com.adobe.xmp\0" {
+                    return Ok(false);
+                }
+                if len as usize > crate::constants::PNG_TEXT_CHUNK_SIZE_LIMIT {
+                    reason = Some("PNG 的 XMP 信息超出检查上限，保留原件");
+                    return Ok(true);
+                }
+                let mut data = vec![0; len as usize];
+                file.read_exact(&mut data)?;
+                file.seek_relative(-i64::from(len))?;
+                let [compressed @ (0 | 1), 0, text @ ..] = &data[18..] else {
+                    return Err(invalid_png("invalid XMP compression fields"));
+                };
+                let text = text
+                    .splitn(3, |&b| b == 0)
+                    .nth(2)
+                    .ok_or_else(|| invalid_png("invalid XMP iTXt header"))?;
+                if *compressed == 1 {
+                    xmp_reason(&super::image_detection::decompress_png_text_bounded(
+                        text,
+                        &mut remaining,
+                    )?)
+                } else {
+                    xmp_reason(text)
+                }
+            }
+            _ => None,
+        };
+        Ok(reason.is_some())
+    })?;
+    Ok(reason)
+}
+
+fn inspect_chunks(
+    path: &Path,
+    mut matches: impl FnMut(&[u8], u32, &mut BufReader<std::fs::File>) -> Result<bool>,
+) -> Result<bool> {
+    use std::io::Read;
+    let mut file = BufReader::new(crate::io_utils::open_regular_nofollow(path)?);
     let total_len = file.get_ref().metadata()?.len();
     let mut signature = [0_u8; 8];
     file.read_exact(&mut signature)?;
@@ -48,7 +111,7 @@ pub fn has_matching_chunk(path: &Path, mut matches: impl FnMut(&[u8]) -> bool) -
             .checked_add(12 + u64::from(payload_len))
             .filter(|end| *end <= total_len)
             .ok_or_else(|| invalid_png("truncated PNG chunk"))?;
-        if matches(chunk_type) {
+        if matches(chunk_type, payload_len, &mut file)? {
             return Ok(true);
         }
         if chunk_type == b"IEND" {

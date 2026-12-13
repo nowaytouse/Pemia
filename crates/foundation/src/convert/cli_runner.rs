@@ -1120,7 +1120,15 @@ where
             size = result.input_size()
         )
     );
-    if let Some(out_path) = result.output_path() {
+    if let Some(path) = result.output_path()
+        && result.is_skipped()
+        && result.output_size().is_none()
+    {
+        crate::log_info!(
+            crate::infra::static_logs::messages::LABEL_REPORT,
+            &format!("   Retained: {path}")
+        );
+    } else if let Some(out_path) = result.output_path() {
         let output_size = crate::media_conversion_gate::delivery_cli_output_size_label_or_unknown(
             result.output_size(),
             result.input_path(),

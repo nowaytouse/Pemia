@@ -407,6 +407,9 @@ struct CachedVideoSortEntry {
 /// runs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedVideoTreeSnapshot {
+    // Earlier snapshots omitted QuickTime containers with an unknown codec.
+    #[serde(default)]
+    admission_version: u8,
     /// The schema version of this cache format.
     schema_version: u32,
     /// The root directory path for this tree.
@@ -1503,6 +1506,9 @@ fn cached_video_tree_freshness(
     extensions: &[&str],
     recursive: bool,
 ) -> Result<(), &'static str> {
+    if snapshot.admission_version != 1 {
+        return Err("video_admission_changed");
+    }
     if snapshot.schema_version != crate::path_tree_cache::PATH_TREE_SCHEMA_VERSION {
         return Err("snapshot_schema_mismatch");
     }
@@ -1759,6 +1765,30 @@ fn build_cached_video_entry(
     })
 }
 
+fn video_container_candidate(
+    path: &Path,
+    extensions: &[&str],
+) -> crate::unified_error::Result<bool> {
+    use crate::image::format_detect::{FormatKind, detect_regular_file_format};
+    use crate::quality_matcher::SourceCodec;
+    if let Some(codec) = identify_source_codec_for_batch(path, "scan_video_tree_snapshot")
+        && codec != SourceCodec::Unknown
+    {
+        return Ok(codec_matches_requested_extensions(codec, extensions)
+            && (codec.is_video() || codec.can_be_animated()));
+    }
+    // The QuickTime brand identifies the container, not the video codec.
+    let kind = detect_regular_file_format(path)?;
+    Ok(matches!(
+        kind,
+        FormatKind::Mov | FormatKind::Mp4 | FormatKind::Mkv | FormatKind::Webm
+    ) && (extensions.is_empty()
+        || extensions.iter().any(|ext| {
+            kind.valid_extensions()
+                .contains(&ext.trim_start_matches('.'))
+        })))
+}
+
 /// Scans the filesystem to create a fresh video tree snapshot.
 ///
 /// Walks the directory tree, collecting metadata for all directories
@@ -1806,18 +1836,8 @@ fn scan_video_tree_snapshot(
                     let path = entry.path();
                     let metadata = cache_file_metadata(path)?;
                     let identity = CachedFileIdentity::from_metadata(&metadata)?;
-                    if let Some(codec) =
-                        identify_source_codec_for_batch(path, "scan_video_tree_snapshot")
-                        && codec_matches_requested_extensions(codec, extensions)
-                    {
-                        // Admission: it's a video OR it's an animated image candidate for the 'vid'
-                        // tool
-                        if codec.is_video() || codec.can_be_animated() {
-                            let file_entry = build_cached_video_entry(&root, path, &metadata)?;
-                            files.push(file_entry);
-                        } else {
-                            ensure_cache_file_unchanged(path, &identity)?;
-                        }
+                    if video_container_candidate(path, extensions)? {
+                        files.push(build_cached_video_entry(&root, path, &metadata)?);
                     } else {
                         ensure_cache_file_unchanged(path, &identity)?;
                     }
@@ -1864,6 +1884,7 @@ fn scan_video_tree_snapshot(
     }
 
     Ok(CachedVideoTreeSnapshot {
+        admission_version: 1,
         schema_version: crate::path_tree_cache::PATH_TREE_SCHEMA_VERSION,
         root,
         recursive,
@@ -1940,7 +1961,8 @@ mod tests {
             let mut mismatch = snapshot.clone();
             mismatch.recursive = false;
             let key = crate::path_tree_cache::path_tree_cache_key(&media, &["png"], true, "image");
-            crate::path_tree_cache::save_path_tree_snapshot(&key, &media, 4, &mismatch)?;
+            let schema = crate::path_tree_cache::PATH_TREE_SCHEMA_VERSION;
+            crate::path_tree_cache::save_path_tree_snapshot(&key, &media, schema, &mismatch)?;
             assert!(load_cached_image_tree(&media, &["png"], true).is_none());
             save_cached_image_tree(&snapshot)?;
             fs::write(&source, b"changed after cached scan")?;
@@ -1948,7 +1970,7 @@ mod tests {
             crate::mfb_sqlite_store::blob_put(
                 crate::mfb_sqlite_store::NS_PATH_TREE,
                 &key,
-                4,
+                i32::try_from(schema)?,
                 Some(&media),
                 b"invalid JSON",
             )?;
@@ -2101,22 +2123,24 @@ mod tests {
             config.img.quality_heuristic = mode == "cache";
             config.img.allow_database = mode == "cache";
             crate::runtime_config::install(config)?;
-            assert_eq!(
-                crate::algorithm_runtime::static_quality_db_lookup_enabled(),
-                mode == "cache"
-            );
+            // Even saved opt-ins cannot reactivate the frozen quality heuristic.
+            assert!(!crate::algorithm_runtime::static_quality_db_lookup_enabled());
             let files = collect_admitted_image_files_for_perceived_speed(&media, &["png"], true)?;
             assert_eq!(files.len(), 1);
             files[0].verify_unchanged()?;
-            if mode == "cache" {
+            assert!(!root.path().join("store.sqlite").exists());
+            let again = if mode == "cache" {
+                // Exercise persisted identities independently of the product lookup policy.
+                save_cached_image_tree(&scan_image_tree_snapshot(&media, &["png"], true)?)?;
                 let cached = load_cached_image_tree(&media, &["png"], true)
                     .context("cached image inventory")?;
                 assert!(validate_cached_image_tree(&cached, &media, &["png"], true));
+                admitted_image_files(cached)
             } else {
-                assert!(!root.path().join("store.sqlite").exists());
-            }
-            let again = collect_admitted_image_files_for_perceived_speed(&media, &["png"], true)?;
+                collect_admitted_image_files_for_perceived_speed(&media, &["png"], true)?
+            };
             assert_eq!(again.len(), 1);
+            again[0].verify_unchanged()?;
             assert_eq!(files[0].path(), again[0].path());
             assert_eq!(
                 collect_image_files_for_perceived_speed(&media, &["png"], true)?,
@@ -2203,6 +2227,7 @@ mod tests {
 
     fn file_freshness_for_both(image: &CachedImageTreeSnapshot) -> (bool, bool) {
         let video = CachedVideoTreeSnapshot {
+            admission_version: 1,
             schema_version: image.schema_version,
             root: image.root.clone(),
             recursive: image.recursive,
@@ -3037,6 +3062,7 @@ mod tests {
         let original = scan_image_tree_snapshot(&root, &["jpg"], true)?;
         let valid = |image: &CachedImageTreeSnapshot| {
             let video = CachedVideoTreeSnapshot {
+                admission_version: 1,
                 schema_version: image.schema_version,
                 root: image.root.clone(),
                 recursive: image.recursive,
@@ -3141,6 +3167,25 @@ mod tests {
             valid(&original),
             (false, false),
             "file replacement cannot masquerade as a directory"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn special_media_video_tree_admits_quicktime_for_probe_and_expires_old_scans()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let movie = root.join("misnamed.bin");
+        std::fs::write(&movie, b"\0\0\0\x14ftypqt  \0\0\0\0qt  ")?;
+        std::fs::write(root.join("pretend.mov"), b"plain text")?;
+        let mut tree = scan_video_tree_snapshot(&root, &["mov"], false)?;
+        assert_eq!(tree.files.len(), 1);
+        assert_eq!(tree.files[0].path, movie);
+        tree.admission_version = 0;
+        assert_eq!(
+            cached_video_tree_freshness(&tree, &root, &["mov"], false),
+            Err("video_admission_changed")
         );
         Ok(())
     }

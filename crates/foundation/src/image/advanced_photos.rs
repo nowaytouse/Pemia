@@ -148,6 +148,12 @@ impl SourceSnapshot {
             &self.output_root.join(output),
             &entry.out,
         )?;
+        if entry.src != entry.out {
+            super::special_media::verify_advanced_replacement(
+                &source,
+                &self.output_root.join(output),
+            )?;
+        }
         Ok(())
     }
 }
@@ -398,9 +404,14 @@ fn verify_sources(marker: &WorkingCopyMarker, run_id: &str) -> Result<()> {
         .map(|relative| marker.src_dir.join(relative))
         .collect();
     let sidecars = crate::metadata::XmpSidecarIndex::capture_xmp_and_aae(&paths)?;
+    let mut paired = crate::live_photo::LivePhotoScan::default();
     for relative in pending {
         let entry = &marker.blake3_log[relative];
         let source = marker.src_dir.join(relative);
+        ensure!(
+            !paired.is_live(&source)? && sidecars.find_aae(&source)?.is_none(),
+            "实况照片或 Apple 编辑记录不能按单个文件导入"
+        );
         let (_, saved) = marker
             .advanced_source_inputs
             .get(relative)
@@ -412,7 +423,20 @@ fn verify_sources(marker: &WorkingCopyMarker, run_id: &str) -> Result<()> {
             "advanced source or companion changed after conversion"
         );
         crate::pipeline::verification::verify_regular_file_blake3(&source, &entry.src)?;
+        if entry.src != entry.out {
+            let output = entry
+                .out_rel
+                .as_deref()
+                .context("advanced output path missing")?;
+            super::special_media::verify_indexed_replacement(
+                &source,
+                &marker.working_copy.join(output),
+                &sidecars,
+            )?;
+        }
     }
+    paired.verify_unchanged()?;
+    sidecars.verify_unchanged()?;
     Ok(())
 }
 
@@ -544,6 +568,9 @@ mod tests {
         std::fs::create_dir(&source)?;
         std::fs::create_dir(&output)?;
         let media = source.join("image.jpg");
+        let delivered = output.join("image.jxl");
+        let bytes = b"synthetic derivative";
+        let digest = blake3::hash(bytes).to_hex().to_string();
         let xmp = source.join("image.jpg.xmp");
         std::fs::write(&media, b"synthetic source")?;
         std::fs::write(&xmp, b"synthetic xmp")?;
@@ -555,7 +582,7 @@ mod tests {
             "image.jpg".into(),
             Blake3Entry {
                 src: crate::common_utils::calculate_blake3_hash(&media)?,
-                out: "0".repeat(64),
+                out: digest.clone(),
                 out_rel: Some("image.jxl".into()),
                 library_asset: None,
             },
@@ -564,6 +591,10 @@ mod tests {
         marker
             .advanced_source_inputs
             .insert("image.jpg".into(), ("synthetic-run".into(), inputs));
+        // An unidentified source needs the actual output before choosing
+        // the video or still-image presentation check.
+        assert!(verify_sources(&marker, "synthetic-run").is_err());
+        std::fs::write(&delivered, bytes)?;
         verify_sources(&marker, "synthetic-run")?;
         std::fs::write(&xmp, b"changed xmp")?;
         assert!(verify_sources(&marker, "synthetic-run").is_err());
@@ -572,12 +603,12 @@ mod tests {
             .blake3_log
             .get_mut("image.jpg")
             .context("synthetic entry missing")?
-            .library_asset = Some("0".repeat(64));
+            .library_asset = Some(digest.clone());
         marker
             .photos_imported_assets
             .push(crate::pipeline::verification::LibraryAssetRecord {
                 rel_path: "image.jxl".into(),
-                blake3: "0".repeat(64),
+                blake3: digest,
                 photos_uuid: Some("synthetic-uuid".into()),
                 ..Default::default()
             });

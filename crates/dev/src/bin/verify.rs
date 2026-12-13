@@ -2757,6 +2757,33 @@ fn run_fast_img_restore_check(
     Ok(stats)
 }
 
+// A shared stem alone is ambiguous. Resolve only a complete set of original
+// copies with distinct, exact relative paths and independently observed bytes.
+fn unchanged_sibling_copies(
+    source_root: &Path,
+    output_root: &Path,
+    sources: &[PathBuf],
+    outputs: &[PathBuf],
+) -> Result<bool> {
+    use foundation::pipeline::verification::FinalInputObservation;
+    if sources.len() < 2 || sources.len() != outputs.len() {
+        return Ok(false);
+    }
+    let mut remaining: HashSet<_> = outputs.iter().map(PathBuf::as_path).collect();
+    for source in sources {
+        foundation::batch_control::checkpoint()?;
+        let output = output_root.join(source.strip_prefix(source_root)?);
+        if !remaining.remove(output.as_path())
+            || source.symlink_metadata()?.len() == 0
+            || FinalInputObservation::capture(source)?.blake3()
+                != FinalInputObservation::capture(&output)?.blake3()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(remaining.is_empty())
+}
+
 fn run_integrity_check(
     source_dir: &Path,
     optimized_dir: &Path,
@@ -2872,6 +2899,13 @@ fn run_integrity_check(
                     == opt_paths[0].strip_prefix(optimized_dir)?.with_extension("")
             {
                 matched.push((key.clone(), src_paths[0].clone(), opt_paths[0].clone()));
+            } else if unchanged_sibling_copies(source_dir, optimized_dir, src_paths, opt_paths)? {
+                for source in src_paths {
+                    let output = optimized_dir.join(source.strip_prefix(source_dir)?);
+                    matched.push((key.clone(), source.clone(), output));
+                }
+                src_collisions.remove(key);
+                opt_collisions.remove(key);
             } else if src_paths.len() == 1 && opt_paths.len() > 1 {
                 let primary = choose_primary_output(opt_paths)?;
                 matched.push((key.clone(), src_paths[0].clone(), primary));
@@ -4979,6 +5013,43 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         fs::remove_file(&output_aae)?;
         assert!(check(&mut String::new())?.has_warnings);
         assert_eq!(fs::read(&source_aae)?, b"external edit");
+        Ok(())
+    }
+
+    #[test]
+    fn standard_same_stem_originals_need_exact_paths_and_content() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let source = fixture.path().join("source");
+        let output = fixture.path().join("output");
+        fs::create_dir(&source)?;
+        fs::create_dir(&output)?;
+        for name in ["one.jpg", "one.jpeg"] {
+            let data = [b"\xff\xd8\xff\xe0".as_slice(), name.as_bytes()].concat();
+            fs::write(source.join(name), &data)?;
+            fs::write(output.join(name), data)?;
+        }
+        let verify = || {
+            run_integrity_check(
+                &source,
+                &output,
+                &mut String::new(),
+                "images_only",
+                &[],
+                None,
+                None,
+            )
+        };
+        let stats = verify()?;
+        assert_eq!(
+            (stats.matched, stats.ambiguous, stats.integrity_failures),
+            (2, 0, 0)
+        );
+        fs::copy(source.join("one.jpg"), output.join("one.jpeg"))?;
+        assert_eq!(verify()?.ambiguous, 1);
+        fs::remove_file(output.join("one.jpeg"))?;
+        assert_eq!(verify()?.ambiguous, 1);
+        fs::copy(source.join("one.jpeg"), output.join("one.jpe"))?;
+        assert_eq!(verify()?.ambiguous, 1);
         Ok(())
     }
 

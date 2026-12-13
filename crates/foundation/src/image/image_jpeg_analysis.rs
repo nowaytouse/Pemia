@@ -1204,6 +1204,70 @@ struct GainmapCandidate {
     decoded: bool,
 }
 
+/// A reversible JPEG payload does not make its auxiliary pictures visible to a
+/// JXL reader. Inspect actual APP markers, including between progressive scans.
+pub(super) fn original_presentation_reason(data: &[u8]) -> Option<&'static str> {
+    let mut gain_map = false;
+    let mut multi_picture = false;
+    let mut xmp_reason = None;
+    let mut app11 = false;
+    let mut unusual_samples = false;
+    let scan = scan_jpeg_primary_image(data, |_, marker, payload| {
+        // SOF precision, height, width and component count precede the component list.
+        if matches!(marker,0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF)
+            && let [precision, _, _, _, _, channels, ..] = payload
+        {
+            unusual_samples |= *precision != 8 || !matches!(*channels, 1 | 3);
+        }
+        if marker == 0xE2
+            && payload.starts_with(b"ICC_PROFILE\0\x01")
+            && matches!(payload.get(30..34), Some(b"CMYK" | b"Lab " | b"XYZ "))
+        {
+            unusual_samples = true;
+        }
+        if marker == 0xE1
+            && payload.starts_with(b"Exif\0\0")
+            && super::live_photo::apple_pairing_tag(payload)
+        {
+            xmp_reason = Some(super::special_media::MOTION);
+        }
+        app11 |= marker == 0xEB;
+        if marker == 0xE2 {
+            multi_picture |= strip_mpf_identifier(payload).is_some();
+            gain_map |= payload.starts_with(b"urn:iso:std:iso:ts:21496:-1\0");
+        }
+        if matches!(marker, 0xE1 | 0xE2)
+            && (payload.starts_with(b"http://ns.adobe.com/xap/1.0/\0")
+                || payload.starts_with(b"http://ns.adobe.com/xmp/extension/\0"))
+        {
+            xmp_reason = xmp_reason.or_else(|| super::special_media::xmp_reason(payload));
+        }
+        Ok(())
+    });
+    if gain_map {
+        return Some("Ultra HDR JPEG 增益图在 Apple 端的 HDR 显示无法保证，保留原件");
+    }
+    if app11 {
+        return Some("JPEG 含 APP11 扩展信息，可能有 JPEG XT 增强层或内容凭证，保留原件");
+    }
+    if unusual_samples {
+        return Some("JPEG 含 CMYK、特殊颜色通道或非常规位深，保留原件");
+    }
+    if let Some(reason) = xmp_reason {
+        return Some(reason);
+    }
+    if multi_picture {
+        return Some("JPEG 含 MPF 关联图像，无法保证增益图或其他辅助图像的显示，保留原件");
+    }
+    if scan.is_ok_and(|(end, _)| crate::common_utils::isobmff_ftyp_payload(&data[end..]).is_some())
+    {
+        return Some("JPEG 含深度图或动态照片数据，保留原件");
+    }
+    // A structural error with no auxiliary signal is handled by the normal
+    // JPEG integrity check, including its missing-EOI diagnostic.
+    None
+}
+
 fn strip_mpf_identifier(payload: &[u8]) -> Option<&[u8]> {
     match payload.strip_prefix(mpf::MPF_IDENTIFIER) {
         Some(v) => Some(v),

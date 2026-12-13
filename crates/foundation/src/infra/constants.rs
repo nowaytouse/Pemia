@@ -3110,7 +3110,7 @@ pub const FFPROBE_ARG_PRINT_FORMAT: &str = "-print_format";
 pub const FFPROBE_ARG_READ_INTERVALS: &str = "-read_intervals";
 /// CONTRACT: `run_ffprobe_json` frame entries — must include `side_data_list`
 /// for HDR10+.
-pub const FFPROBE_FRAME_SHOW_ENTRIES: &str = "frame=pict_type,pkt_pts_time,pkt_size,side_data_list";
+pub const FFPROBE_FRAME_SHOW_ENTRIES: &str = "frame=stream_index,pict_type,pts,pkt_pts_time,pkt_size,pix_fmt,color_transfer,color_range,color_primaries,color_space,interlaced_frame,repeat_pict,side_data_list";
 pub const FFPROBE_ARG_COUNT_FRAMES: &str = "-count_frames";
 pub const FFPROBE_ARG_PATTERN_TYPE: &str = "-pattern_type";
 
@@ -3564,10 +3564,6 @@ pub const ENV_JXL_INTENSITY_TARGET: &str = "MFB_JXL_INTENSITY_TARGET";
 pub const ENV_MFB_ERROR_MODE: &str = "MFB_ERROR_MODE";
 pub const ENV_MFB_DRAG_DROP_ERROR_MODE: &str = "MFB_DRAG_DROP_ERROR_MODE";
 pub const ENV_MFB_DRAG_DROP_FAIL_FAST: &str = "MFB_DRAG_DROP_FAIL_FAST";
-
-// --- Dolby Vision Constants ---
-/// Default compatibility ID for Dolby Vision Profile 8 (8.1).
-pub const DV_PROFILE8_DEFAULT_COMPAT_ID: u8 = 1;
 
 pub const JPEG_SOI_MAGIC: &[u8] = &[0xFF, 0xD8];
 pub const PNG_SIGNATURE_MAGIC: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];

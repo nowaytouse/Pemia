@@ -2887,13 +2887,8 @@ pub fn probe_encoder_settings_search_string<S: std::hash::BuildHasher>(
     if let Some(settings) = encoder_settings {
         return settings.to_string();
     }
-    tags.get("comment").cloned().unwrap_or_else(|| {
-        delivery_strict_batch_audit(
-            "encoder_settings_comment_missing",
-            "no encoder_settings or comment tag; using empty search string",
-        );
-        String::new()
-    })
+    // Encoder comments are optional. Their absence says nothing about HDR.
+    tags.get("comment").cloned().unwrap_or_default()
 }
 
 /// idet TFF/BFF token parse (`None` when token missing or unparseable).
@@ -4674,18 +4669,6 @@ pub fn path_file_name_or_empty(path: &Path, context: &str) -> String {
         },
         str::to_string,
     )
-}
-
-/// Dolby Vision profile-8 compat id when bitstream omits it (audited default).
-#[must_use]
-pub fn dv_profile8_compat_id_or_default(compat_id: Option<u8>) -> u8 {
-    compat_id.unwrap_or_else(|| {
-        delivery_strict_batch_audit(
-            "dv_compat_id",
-            "HDR AUDIT: missing DV profile-8 compat_id; using default compat id",
-        );
-        crate::constants::DV_PROFILE8_DEFAULT_COMPAT_ID
-    })
 }
 
 /// Byte at `index` for JPEG/MPF probes (audited sentinel when out of range).

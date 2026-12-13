@@ -6610,6 +6610,28 @@ fn media_conversion_resume_gpu_cli_unwrap_or_strict_defaults() {
 }
 
 #[test]
+fn dolby_vision_requires_an_explicit_compatible_base_layer() {
+    use foundation::hdr::dv_x265_profile_string;
+    for (profile, compatibility) in [
+        (None, None),
+        (Some(8), None),
+        (Some(8), Some(9)),
+        (Some(7), Some(6)),
+        (Some(5), None),
+    ] {
+        assert_eq!(dv_x265_profile_string(profile, compatibility), None);
+    }
+    for (profile, compatibility, expected) in
+        [(5, 0, "5.0"), (8, 1, "8.1"), (8, 2, "8.2"), (8, 4, "8.4")]
+    {
+        assert_eq!(
+            dv_x265_profile_string(Some(profile), Some(compatibility)).as_deref(),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
 fn media_conversion_metadata_encode_unwrap_or_strict_defaults() {
     let root = workspace_root();
     let gate = fs::read_to_string(join_legacy_aware(
@@ -6623,7 +6645,6 @@ fn media_conversion_metadata_encode_unwrap_or_strict_defaults() {
         "path_file_stem_or_empty",
         "path_file_name_or_empty",
         "encode_stderr_last_line_or_unknown",
-        "dv_profile8_compat_id_or_default",
     ] {
         assert!(
             gate.contains(sym),
@@ -6662,8 +6683,11 @@ fn media_conversion_metadata_encode_unwrap_or_strict_defaults() {
         ),
         (
             "crates/foundation/src/hdr.rs",
-            &["dv_profile8_compat_id_or_default"][..],
-            &["compat_id.unwrap_or(crate::constants::DV_PROFILE8_DEFAULT_COMPAT_ID)"][..],
+            &["dv_x265_profile_string", "verify_hdr_candidate"][..],
+            &[
+                "dv_profile8_compat_id_or_default",
+                "DV_PROFILE8_DEFAULT_COMPAT_ID",
+            ][..],
         ),
         (
             "crates/foundation/src/jxl_utils.rs",

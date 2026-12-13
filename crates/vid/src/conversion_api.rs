@@ -3,7 +3,6 @@
 use crate::detection_api::Detection;
 use crate::{Rational, Result, VidQualityError};
 
-#[cfg(test)]
 use foundation::MediaPrecision;
 use foundation::analysis_cache::AnalysisCache;
 use foundation::conversion_types::{
@@ -505,6 +504,30 @@ fn hdr_pix_fmt(detection: &Detection) -> &'static str {
     foundation::hevc_yuv420_output_pix_fmt(detection)
 }
 
+// Both normal and best-effort publication must inspect the final, metadata-mutated
+// file. An encoder can exit successfully after ignoring an RPU option.
+fn commit_video_candidate(
+    staged: &Path,
+    output: &Path,
+    force: bool,
+    source: &Path,
+    static_fallback: bool,
+) -> std::io::Result<bool> {
+    foundation::conversion::commit_temp_to_output_with_metadata_checked(
+        staged,
+        output,
+        force,
+        Some(source),
+        false,
+        false,
+        |candidate| {
+            foundation::image::special_media::verify_delivery(source, candidate, static_fallback)
+                .map_err(std::io::Error::other)?;
+            Ok(true)
+        },
+    )
+}
+
 /// Result of attempting to prepare DV RPU data for x265 injection.
 struct DvRpuResult {
     /// Path to the RPU .bin file for --dolby-vision-rpu
@@ -515,105 +538,39 @@ struct DvRpuResult {
     _temp_dir: tempfile::TempDir,
 }
 
-/// Attempt to extract Dolby Vision RPU data for injection into x265.
-/// Returns `None` if:
-/// - Content is not Dolby Vision
-/// - `dovi_tool` is not installed
-/// - Any extraction step fails (graceful fallback to HDR10)
-fn prepare_dv_rpu(detection: &Detection) -> Option<DvRpuResult> {
+/// Extraction is mandatory on the Dolby Vision encode path. Converting profile
+/// 7 to 8.1 would discard the enhancement layer, so it is never a replacement.
+fn prepare_dv_rpu(detection: &Detection) -> Result<Option<DvRpuResult>> {
     if !detection.flags.hdr.is_dolby_vision {
-        return None;
+        return Ok(None);
     }
-
-    if !foundation::is_dovi_tool_available() {
-        foundation::log_static!(
-            warn,
-            foundation::infra::static_logs::messages::DOVI_TOOL_MISSING
-        );
-        foundation::log_static!(
-            warn,
-            foundation::infra::static_logs::messages::DOVI_TOOL_INSTALL
-        );
-        return None;
-    }
-
-    let temp_dir = match foundation::media_conversion_gate::delivery_temp_dir_in_scratch_or_err(
-        "dv_rpu_temp_dir",
-        "mfb-dv-",
-    ) {
-        Ok(d) => d,
-        Err(e) => {
-            foundation::media_conversion_gate::hdr_metadata_fallback_audit(
-                "dv_rpu_temp_dir",
-                Path::new(&detection.file_path),
-                format!("failed to create temp dir: {e}"),
-            );
-            return None;
-        }
-    };
-
-    let input_path = Path::new(&detection.file_path);
-
-    // Step 1: Extract raw HEVC Annex-B bitstream
-    let raw_hevc = match foundation::extract_hevc_bitstream(input_path, temp_dir.path()) {
-        Ok(p) => p,
-        Err(e) => {
-            foundation::media_conversion_gate::hdr_metadata_fallback_audit(
-                "dv_rpu_bitstream",
-                input_path,
-                format!("bitstream extraction failed: {e}"),
-            );
-            foundation::log_detail!(
-                "HDR Recovery: Downgrading to HDR10 static layer (dynamic metadata extraction failed)"
-            );
-            return None;
-        }
-    };
-
-    // Step 2: Extract RPU (and convert Profile 7 → 8.1 if needed)
-    let rpu_path =
-        match foundation::extract_dv_rpu(&raw_hevc, temp_dir.path(), detection.dv_profile) {
-            Ok(p) => p,
-            Err(e) => {
-                foundation::media_conversion_gate::hdr_metadata_fallback_audit(
-                    "dv_rpu_extract",
-                    input_path,
-                    e.to_string(),
-                );
-                foundation::log_detail!(
-                    foundation::infra::static_logs::messages::HDR_RECOVERY_DOWNGRADE
-                );
-                return None;
-            }
-        };
-
-    // Step 3: Determine x265 profile string
-    let Some(profile_str) = foundation::dv_x265_profile_string(
-        detection.dv_profile,
-        detection.dv_bl_signal_compatibility_id,
-    ) else {
-        foundation::media_conversion_gate::hdr_metadata_fallback_audit(
-            "dv_profile_unsupported",
-            input_path,
-            format!(
-                "unsupported DV profile {:?} for x265; falling back to HDR10",
-                detection.dv_profile
-            ),
-        );
-        return None;
-    };
-
-    foundation::log_success!(
-        foundation::infra::static_logs::messages::LABEL_METADATA,
-        &format!(
-            "HDR Audit: Dolby Vision RPU successfully harvested (Profile {profile_str} preserved)"
+    let prepare = || -> anyhow::Result<DvRpuResult> {
+        let profile_str = foundation::dv_x265_profile_string(
+            detection.dv_profile,
+            detection.dv_bl_signal_compatibility_id,
         )
-    );
-
-    Some(DvRpuResult {
-        rpu_path,
-        profile_str,
-        _temp_dir: temp_dir,
+        .ok_or_else(|| anyhow::anyhow!("unsupported Dolby Vision profile"))?;
+        anyhow::ensure!(
+            foundation::is_dovi_tool_available(),
+            "dovi_tool unavailable"
+        );
+        let temp_dir = foundation::media_conversion_gate::delivery_temp_dir_in_scratch_or_err(
+            "dv_rpu_temp_dir",
+            "mfb-dv-",
+        )?;
+        let raw =
+            foundation::extract_hevc_bitstream(Path::new(&detection.file_path), temp_dir.path())?;
+        let rpu_path = foundation::extract_dv_rpu(&raw, temp_dir.path(), detection.dv_profile)?;
+        Ok(DvRpuResult {
+            rpu_path,
+            profile_str,
+            _temp_dir: temp_dir,
+        })
+    };
+    prepare().map(Some).map_err(|error| {
+        VidQualityError::ConversionError(format!(
+            "Dolby Vision RPU extraction failed, original retained: {error:#}"
+        ))
     })
 }
 
@@ -782,7 +739,14 @@ pub fn determine_strategy_with_apple_compat(
     // Loop Intent Identification System
     // For GIF files, use fast-path (from_gif_path) to preserve GIF-specific signals.
     // For videos, use ffprobe path with structural signal refresh.
-    let loop_verdict = if foundation::should_use_gif_fast_path(input) {
+    let preserve_depth = result.should_preserve_high_bit_depth();
+    let loop_verdict = if preserve_depth {
+        // Short, silent SDR clips can also be 10-bit. GIF bypasses the
+        // video candidate verifier and cannot represent those samples.
+        foundation::LoopIntentVerdict::LoopWeak(
+            "HDR or high bit depth requires a video destination".into(),
+        )
+    } else if foundation::should_use_gif_fast_path(input) {
         // GIF file: use header-level detection
         match foundation::LoopMeta::from_gif_path(input) {
             None => {
@@ -833,7 +797,7 @@ pub fn determine_strategy_with_apple_compat(
         force,
     );
 
-    let is_loop_intent = loop_verdict.is_keep_gif();
+    let is_loop_intent = !preserve_depth && loop_verdict.is_keep_gif();
 
     // ══════════════════════════════════════════════════════════════════════════════
     // LOOP ERROR HANDLING: Skip on impossible or conflicting signals
@@ -1124,8 +1088,7 @@ pub fn auto_convert_with_cache(
             VidQualityError::ConversionError(format!("MOV original verification failed: {err}"))
         })?
     };
-    if original {
-        let reason = "Verified animated GIF or HEVC MOV original retained without transcoding";
+    let keep_original = |reason: &str| -> Result<ConversionOutput> {
         let copied = foundation::copy_original_on_skip(
             input,
             config.output_dir.as_deref(),
@@ -1136,7 +1099,7 @@ pub fn auto_convert_with_cache(
             .map_err(|err| VidQualityError::ConversionError(err.to_string()))?
             .len();
         foundation::progress_mode::video_skipped(input, reason);
-        return Ok(ConversionOutput {
+        Ok(ConversionOutput {
             input_path: input.display().to_string(),
             output_path: copied.as_deref().unwrap_or(input).display().to_string(),
             strategy: ConversionStrategy {
@@ -1156,7 +1119,12 @@ pub fn auto_convert_with_cache(
             exploration_attempts: 0,
             blake3: None,
             ignored: false,
-        });
+        })
+    };
+    if original {
+        return keep_original(
+            "Verified animated GIF or HEVC MOV original retained without transcoding",
+        );
     }
     let mut detection = crate::detection_api::detect_video_with_cache(input, cache)?;
 
@@ -1356,6 +1324,23 @@ pub fn auto_convert_with_cache(
         detection.file_path = input.display().to_string();
     }
 
+    // WebM often omits nb_frames. Multiple decoded pictures prove motion
+    // eligibility but the sampled frame count must never become a duration.
+    if detection.frame_count.is_none_or(|n| n <= 1)
+        && detection.frame_types.len() >= 2
+        && matches!(
+            detected_input_format,
+            foundation::image_detection::DetectedFormat::MOV
+                | foundation::image_detection::DetectedFormat::MP4
+                | foundation::image_detection::DetectedFormat::MKV
+                | foundation::image_detection::DetectedFormat::WEBM
+        )
+    {
+        let reason = foundation::image::special_media::video_retention(input, &detection)
+            .map_err(|e| VidQualityError::ConversionError(e.to_string()))?;
+        return keep_original(reason.unwrap_or("已解码多帧，但无法确认完整帧数，保留原件"));
+    }
+
     // --- Strict Animated Isolation: Ignore static images in vid ---
     if detection.frame_count.is_none_or(|fc| fc <= 1) {
         let (reason, ignore_class) = if detection.frame_count == Some(1) {
@@ -1373,27 +1358,23 @@ pub fn auto_convert_with_cache(
         return ignored_static_output(input, reason, ignore_class);
     }
 
-    // Warn about dynamic HDR metadata that will be stripped during re-encode
-    if detection.flags.hdr.is_dolby_vision {
-        if foundation::is_dovi_tool_available() {
-            foundation::log_detail!(
-                foundation::infra::static_logs::messages::DOLBY_VISION_DETECTED
-            );
-        } else {
-            foundation::log_static!(
-                warn,
-                foundation::infra::static_logs::messages::DOVI_TOOL_MISSING
-            );
-            foundation::log_hint!(
-                "Install dovi_tool to preserve DV metadata: cargo install dovi_tool",
-            );
-        }
+    if let Some(reason) = foundation::image::special_media::video_retention(input, &detection)
+        .and_then(|reason| match reason {
+            Some(_) => Ok(reason),
+            None => foundation::image::vid_delivery::flat_animation_retention(input),
+        })
+        .map_err(|e| VidQualityError::ConversionError(e.to_string()))?
+    {
+        return keep_original(reason);
     }
-    if detection.flags.hdr.is_hdr10_plus {
-        foundation::log_static!(
-            warn,
-            foundation::infra::static_logs::messages::HDR10PLUS_TOOL_MISSING
-        );
+    if detection.flags.hdr.is_dolby_vision && !foundation::is_dovi_tool_available() {
+        return keep_original("Dolby Vision 动态元数据工具不可用，保留原件");
+    }
+    if (detection.is_hdr() && config.codec != SelectedCodec::Hevc)
+        || (detection.should_preserve_high_bit_depth()
+            && should_delegate_to_animated_mp4_matched(input, &detection)?)
+    {
+        return keep_original("所选视频编码或动图预处理无法保证 HDR 或位深等效，保留原件");
     }
 
     detection.file_path = input.display().to_string();
@@ -1425,6 +1406,9 @@ pub fn auto_convert_with_cache(
         return Err(VidQualityError::GeneralError(e.to_string()));
     }
 
+    if detection.should_preserve_high_bit_depth() && strategy.target == TargetVideoFormat::Gif {
+        return keep_original("GIF 无法保留视频的高位深或 HDR 色彩，保留原件");
+    }
     if strategy.target == TargetVideoFormat::Skip {
         foundation::progress_mode::video_skipped(input, &strategy.reason);
 
@@ -1517,6 +1501,8 @@ ignored: false,
         strategy.reason
     ));
 
+    let allow_static = config.allow_hdr10plus_static_fallback() && !config.should_delete_original();
+    let static_fallback;
     let (output_size, final_crf, attempts, explore_result_opt) = match strategy.target {
         TargetVideoFormat::Ignored => {
             return Err(VidQualityError::GeneralError(
@@ -1546,7 +1532,7 @@ ignored: false,
                     input, &detection, strategy, task, 0.0, 0, cache,
                 );
             }
-            let size = execute_lossless(
+            let (size, downgraded) = execute_lossless(
                 &detection,
                 &temp_path,
                 config.child_threads,
@@ -1563,8 +1549,9 @@ ignored: false,
                     } else {
                         foundation::delivery_codec_strategy::EncoderModeFlags::empty()
                     },
-                config.allow_hdr10plus_static_fallback(),
+                allow_static,
             )?;
+            static_fallback = downgraded;
             (size, 0.0, 0, None)
         }
         TargetVideoFormat::Gif => {
@@ -1796,9 +1783,9 @@ ignored: false,
                 predicted_crf,
                 search_crf
             ));
-            let dv_rpu = prepare_dv_rpu(&detection);
-            let hdr10plus =
-                prepare_hdr10plus_metadata(&detection, config.allow_hdr10plus_static_fallback())?;
+            let dv_rpu = prepare_dv_rpu(&detection)?;
+            let hdr10plus = prepare_hdr10plus_metadata(&detection, allow_static)?;
+            static_fallback = detection.flags.hdr.is_hdr10_plus && hdr10plus.is_none();
             let hdr_x265_params = build_hevc_x265_extra_params(
                 &detection,
                 hdr_pix_fmt(&detection),
@@ -1888,11 +1875,12 @@ ignored: false,
                             explore_result.optimal_crf, explore_result.iterations
                         ),
                     );
-                    if !foundation::conversion::commit_temp_to_output_with_metadata(
+                    if !commit_video_candidate(
                         &temp_path,
                         &output_path,
                         config.force(),
-                        Some(input),
+                        input,
+                        static_fallback,
                     )? {
                         return Ok(concurrent_output_skip_conversion_output(
                             input,
@@ -2047,11 +2035,12 @@ ignored: false,
         )));
     }
 
-    if !foundation::conversion::commit_temp_to_output_with_metadata(
+    if !commit_video_candidate(
         &temp_path,
         &output_path,
         config.force(),
-        Some(input),
+        input,
+        static_fallback,
     )
     .map_err(|e| {
         VidQualityError::ConversionError(format!(
@@ -2496,7 +2485,7 @@ fn execute_lossless(
     apple_compat: bool,
     encoder_modes: foundation::delivery_codec_strategy::EncoderModeFlags,
     allow_hdr10plus_static_fallback: bool,
-) -> Result<u64> {
+) -> Result<(u64, bool)> {
     if !codec.supports_lossless_archival_mkv() {
         return Err(VidQualityError::ConversionError(format!(
             "lossless archival encode requires --codec hevc; got {}",
@@ -2511,8 +2500,7 @@ fn execute_lossless(
         format!("{codec_name} lossless encode: slow path with large output expected"),
     );
 
-    // Attempt to extract DV RPU for injection (None = not DV or graceful fallback)
-    let dv_rpu = prepare_dv_rpu(detection);
+    let dv_rpu = prepare_dv_rpu(detection)?;
 
     // Attempt to extract HDR10+ metadata for injection
     let hdr10plus = prepare_hdr10plus_metadata(detection, allow_hdr10plus_static_fallback)?;
@@ -2624,7 +2612,10 @@ fn execute_lossless(
         });
     }
 
-    Ok(std::fs::metadata(output)?.len())
+    Ok((
+        std::fs::metadata(output)?.len(),
+        detection.flags.hdr.is_hdr10_plus && hdr10plus.is_none(),
+    ))
 }
 
 #[cfg(test)]
@@ -2659,6 +2650,45 @@ mod tests {
 
     fn test_pkt_sizes() -> Vec<u64> {
         vec![10_000, 10_100, 9_900]
+    }
+
+    #[test]
+    fn special_media_short_high_depth_sdr_and_hdr_never_select_gif() {
+        let mut detection = Detection {
+            format: "mp4".into(),
+            frame_count: Some(12),
+            duration_secs: Some(1.0),
+            fps: Some(12.0),
+            pkt_sizes: test_pkt_sizes(),
+            pts_deltas: test_pts_deltas(),
+            ..Detection::default()
+        };
+        detection.bit_depth = Some(10);
+        for hdr in [false, true] {
+            detection.flags.hdr.is_dolby_vision = hdr;
+            assert_eq!(detection.is_hdr(), hdr);
+            for apple in [true, false] {
+                let plan = determine_strategy_with_apple_compat(
+                    &detection,
+                    Path::new("short.mp4"),
+                    apple,
+                    false,
+                    SelectedCodec::Hevc,
+                );
+                assert_ne!(plan.target, TargetVideoFormat::Gif);
+            }
+        }
+    }
+
+    #[test]
+    fn special_media_dolby_does_not_downgrade_on_missing_or_unsupported_profile() {
+        let mut detection = Detection::default();
+        assert!(matches!(prepare_dv_rpu(&detection), Ok(None)));
+        detection.flags.hdr.is_dolby_vision = true;
+        assert!(prepare_dv_rpu(&detection).is_err());
+        detection.dv_profile = Some(7);
+        detection.dv_bl_signal_compatibility_id = Some(6);
+        assert!(prepare_dv_rpu(&detection).is_err());
     }
 
     #[test]

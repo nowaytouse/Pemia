@@ -183,11 +183,26 @@ pub mod webp {
     /// chunk. C2PA manifests use this to prevent metadata edits from
     /// invalidating an existing provenance signature.
     pub(crate) fn contains_top_level_chunk(data: &[u8], wanted: [u8; 4]) -> Result<bool> {
+        any_chunk(data, |chunk| chunk.id == wanted)
+    }
+
+    pub(crate) fn xmp_reason(data: &[u8]) -> Result<Option<&'static str>> {
+        let mut reason = None;
+        any_chunk(data, |chunk| {
+            if chunk.id == *b"XMP " {
+                reason = super::super::special_media::xmp_reason(chunk.payload);
+            }
+            reason.is_some()
+        })?;
+        Ok(reason)
+    }
+
+    fn any_chunk(data: &[u8], mut test: impl FnMut(RiffChunk<'_>) -> bool) -> Result<bool> {
         let end = validated_webp_end(data)?;
         let mut pos = 12;
         while pos < end {
             let (chunk, next) = parse_chunk(data, pos, end, "RIFF")?;
-            if chunk.id == wanted {
+            if test(chunk) {
                 return Ok(true);
             }
             pos = next;
@@ -957,7 +972,7 @@ pub(super) mod heif_items {
     // Item payloads after the type include the name and optional MIME type.
     type ItemTable<'a> = HashMap<u32, ([u8; 4], &'a [u8])>;
 
-    fn item_table(meta: &[u8]) -> Option<ItemTable<'_>> {
+    pub(in crate::image) fn item_table(meta: &[u8]) -> Option<ItemTable<'_>> {
         let mut table = unique_child(meta, *b"iinf")?;
         let [version @ (0 | 1), 0, 0, 0] = *table.split_off(..4)? else {
             return None;
@@ -986,6 +1001,95 @@ pub(super) mod heif_items {
             }
         }
         table.is_empty().then_some(items)
+    }
+
+    // Only the primary and its referenced components form a single picture.
+    // Grid tiles point outwards, thumbnails and auxiliary images point back.
+    // Merely counting HEVC/AV1 items would reject ordinary tiled HEIC files.
+    pub(in crate::image) fn single_picture(meta: &[u8], items: &ItemTable<'_>) -> bool {
+        let picture = |kind: &[u8; 4]| {
+            matches!(
+                kind,
+                b"hvc1"
+                    | b"hev1"
+                    | b"av01"
+                    | b"grid"
+                    | b"jpeg"
+                    | b"unci"
+                    | b"iovl"
+                    | b"iden"
+                    | b"j2k1"
+            )
+        };
+        if items
+            .values()
+            .filter(|(kind, _)| picture(kind))
+            .nth(1)
+            .is_none()
+        {
+            return true;
+        }
+        let Some(primary) = primary_id(meta) else {
+            return false;
+        };
+        let Some(mut refs) = unique_child(meta, *b"iref") else {
+            return false;
+        };
+        let Some([version @ (0 | 1), 0, 0, 0]) = refs.split_off(..4) else {
+            return false;
+        };
+        let wide = *version == 1;
+        let mut links = HashMap::<u32, Vec<u32>>::new();
+        let mut remaining = items.len() * 4;
+        while !refs.is_empty() {
+            let Some((kind, mut r, next)) = crate::common_utils::parse_isobmff_box(refs, 0) else {
+                return false;
+            };
+            refs = &refs[next..];
+            if !matches!(&kind, b"dimg" | b"thmb" | b"auxl") {
+                continue;
+            }
+            let Some(from) = read_item_id(&mut r, wide) else {
+                return false;
+            };
+            let Some([a, b]) = r.split_off(..2) else {
+                return false;
+            };
+            let count = usize::from(u16::from_be_bytes([*a, *b]));
+            if count == 0 || count > remaining || !items.contains_key(&from) {
+                return false;
+            }
+            remaining -= count;
+            for _ in 0..count {
+                let Some(to) = read_item_id(&mut r, wide) else {
+                    return false;
+                };
+                if !items.contains_key(&to) {
+                    return false;
+                }
+                let (parent, component) = if kind == *b"dimg" {
+                    (from, to)
+                } else {
+                    (to, from)
+                };
+                links.entry(parent).or_default().push(component);
+            }
+            if !r.is_empty() {
+                return false;
+            }
+        }
+        let mut pending = vec![primary];
+        let mut visited = HashSet::new();
+        while let Some(parent) = pending.pop() {
+            if visited.insert(parent)
+                && let Some(children) = links.remove(&parent)
+            {
+                pending.extend(children);
+            }
+        }
+        items
+            .iter()
+            .all(|(id, (kind, _))| !picture(kind) || visited.contains(id))
     }
 
     fn coded_image_items(meta: &[u8], primary: u32, coded: [u8; 4]) -> Option<HashSet<u32>> {
@@ -1680,6 +1784,35 @@ pub mod tiff_family {
                             _ => return Ok(true),
                         }
                     }
+                    // TIFF XMP lives in a BYTE field. The projection can be
+                    // the only indication that a single raster represents VR.
+                    700 => {
+                        let field_type = read_tiff_u16(file, little_endian)?;
+                        let count = if big_tiff {
+                            read_tiff_u64(file, little_endian)?
+                        } else {
+                            u64::from(read_tiff_u32(file, little_endian)?)
+                        };
+                        if field_type != 1 || count > crate::metadata::MAX_XMP_PREVIEW_BYTES {
+                            return Ok(true);
+                        }
+                        if count > if big_tiff { 8 } else { 4 } {
+                            let offset = if big_tiff {
+                                read_tiff_u64(file, little_endian)?
+                            } else {
+                                u64::from(read_tiff_u32(file, little_endian)?)
+                            };
+                            if offset.checked_add(count).is_none_or(|end| end > file_len) {
+                                return Ok(true);
+                            }
+                            file.seek(SeekFrom::Start(offset))?;
+                        }
+                        let mut bytes = Vec::new();
+                        file.take(count).read_to_end(&mut bytes)?;
+                        if super::super::special_media::xmp_reason(&bytes).is_some() {
+                            return Ok(true);
+                        }
+                    }
                     // Encoding/layout fields plus metadata copied and audited by
                     // the existing delivery contract. SubIFDs, masks, CFA, spot
                     // colors, GeoTIFF, Photoshop layers and unknown tags stay native.
@@ -1700,7 +1833,6 @@ pub mod tiff_family {
                     | 322..=325
                     | 340
                     | 341
-                    | 700
                     | 33432
                     | 33723
                     | 34665
@@ -1729,11 +1861,12 @@ pub mod tiff_family {
         let ordinary_channels = (samples == color_samples && extra_samples.is_empty()) || has_alpha;
         let unsigned = sample_format.iter().all(|value| *value == 1)
             && bits.iter().all(|value| matches!(value, 1 | 2 | 4 | 8 | 16));
-        let float32 =
-            sample_format.iter().all(|value| *value == 3) && bits.iter().all(|value| *value == 32);
+        // An intermediate capable of carrying floats is not proof that
+        // non-normalized samples survive the final integer pixel comparison.
         Ok(visited.is_empty()
             || !ordinary_channels
-            || !(unsigned || float32)
+            || !unsigned
+            || bits.windows(2).any(|pair| pair[0] != pair[1])
             || !(bits.len() == 1 || bits.len() == usize::from(samples))
             || !(sample_format.len() == 1 || sample_format.len() == usize::from(samples)))
     }
@@ -2221,6 +2354,11 @@ mod tests {
                 let mut file = NamedTempFile::new().unwrap();
                 file.write_all(&fixture(&base, false)).unwrap();
                 assert!(!tiff_family::requires_original_archive(file.path()).unwrap());
+                for (depth, sample_type) in [(16, 3), (32, 1), (32, 3), (64, 3)] {
+                    let channels = [(258, depth), (262, 2), (277, 3), (339, sample_type)];
+                    std::fs::write(file.path(), fixture(&channels, false)).unwrap();
+                    assert!(tiff_family::requires_original_archive(file.path()).unwrap());
+                }
                 let mut raster = [
                     (256, 3),
                     (257, 1),

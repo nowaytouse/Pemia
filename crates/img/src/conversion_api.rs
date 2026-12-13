@@ -295,14 +295,20 @@ fn validate_conversion_preflight(
     config: &ConversionConfig,
     input_path: &Path,
 ) -> Result<Option<ConversionOutput>> {
-    if strategy.target == TargetFormat::NoConversion {
+    let retained = if strategy.target == TargetFormat::NoConversion {
+        Some(strategy.reason.as_str())
+    } else {
+        foundation::image::special_media::advanced_original_only(input_path)
+            .map_err(|err| ImgQualityError::ConversionError(err.to_string()))?
+    };
+    if let Some(reason) = retained {
         if matches!(&detection.image_type, ImageType::Animated) {
             return Ok(Some(ConversionOutput {
                 original_path: detection.file_path.clone(),
                 output_path: String::new(),
                 skipped: false,
                 ignored: true,
-                message: strategy.reason.clone(),
+                message: reason.to_owned(),
                 original_size: detection.file_size,
                 output_size: None,
                 size_reduction: None,
@@ -323,7 +329,7 @@ fn validate_conversion_preflight(
             output_path: detection.file_path.clone(),
             skipped: true,
             ignored: false,
-            message: strategy.reason.clone(),
+            message: reason.to_owned(),
             original_size: detection.file_size,
             output_size: None,
             size_reduction: None,
@@ -946,8 +952,12 @@ mod tests {
 
     #[test]
     fn test_animated_modern_format_is_domain_ignore() -> Result<()> {
+        // The public entry checks the source envelope even for out-of-scope assets.
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("animation.jxl");
+        std::fs::write(&source, b"\xff\x0a")?;
         let detection = DetectionResult {
-            file_path: "/test/animation.jxl".to_string(),
+            file_path: source.display().to_string(),
             format: DetectedFormat::JXL,
             image_type: ImageType::Animated,
             compression: CompressionType::Lossless,

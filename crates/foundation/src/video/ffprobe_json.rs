@@ -29,6 +29,8 @@ pub struct FfprobeSideData {
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct FfprobeStream {
     #[serde(default)]
+    pub codec_tag_string: Option<String>,
+    #[serde(default)]
     pub color_space: Option<String>,
     #[serde(default)]
     pub color_transfer: Option<String>,
@@ -373,13 +375,10 @@ pub fn pix_fmt_indicates_float(pix_fmt: Option<&str>) -> bool {
         return false;
     };
 
-    let pf_lower = pix_fmt.to_ascii_lowercase();
-    pf_lower.contains('f')
-        && (pf_lower.contains("32") || pf_lower.contains("16") || pf_lower.contains("64"))
-        && (pf_lower.contains("pf32")
-            || pf_lower.contains("f32")
-            || pf_lower.contains("pf16")
-            || pf_lower.contains("f16"))
+    let fmt = pix_fmt.to_ascii_lowercase();
+    ["f16", "f32", "f64"]
+        .iter()
+        .any(|pattern| fmt.contains(pattern))
 }
 
 /// Returns whether an `FFmpeg` pixel format carries a real alpha plane/channel.
@@ -399,6 +398,7 @@ pub fn pix_fmt_has_alpha(pix_fmt: Option<&str>) -> bool {
         || pix_fmt.starts_with("gbrap")
         || pix_fmt.starts_with("ya8")
         || pix_fmt.starts_with("ya16")
+        || pix_fmt.starts_with("yaf")
         || pix_fmt.starts_with("ayuv")
         || pix_fmt.starts_with("vuya")
         || pix_fmt == "pal8"
@@ -551,13 +551,10 @@ fn parse_side_data_list(
         let sd_type =
             crate::media_conversion_gate::probe_side_data_type_label(sd.side_data_type.as_deref());
 
-        if sd_type.contains("dolby vision") || sd_type.contains("dovi") {
+        if crate::ffprobe::dolby_vision_side_data(&sd_type) {
             *is_dolby_vision = true;
         }
-        if sd_type.contains("hdr dynamic")
-            || sd_type.contains("st2094")
-            || sd_type.contains("hdr10+")
-        {
+        if crate::ffprobe::hdr10plus_side_data(&sd_type) {
             *is_hdr10_plus = true;
         }
         if sd_type.contains("mastering display")
@@ -751,7 +748,7 @@ pub fn extract_color_info(input: &Path) -> ColorInfo {
         .clone()
         .filter(|s| !s.is_empty() && s != "unknown");
 
-    let mut is_dolby_vision = false;
+    let mut is_dolby_vision = crate::ffprobe::dolby_vision_tag(stream.codec_tag_string.as_deref());
     let mut is_hdr10_plus = false;
     let mut mastering_display: Option<String> = None;
     let mut max_cll: Option<String> = None;

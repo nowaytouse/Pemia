@@ -151,10 +151,6 @@ fn smart_copy_with_policy(
     use crate::metadata::MetadataLayerOutcome::PartialAudit;
 
     let source_format = crate::image::format_detect::detect_true_format(source)?;
-    let immutable = force_immutable
-        || source_format == crate::image::format_detect::FormatKind::Unknown
-        || crate::image_formats::original_archive_reason(source)?.is_some()
-        || crate::xmp_merger::protected_container_reason(source, source_format)?.is_some();
     let original_hash = crate::common_utils::calculate_blake3_hash(source)?;
     let file_name = source.file_name().context("Source file has no filename")?;
     let requested_dest = if let Some(path) = requested_override {
@@ -223,6 +219,27 @@ fn smart_copy_with_policy(
         }
     };
 
+    // With no overlay the payload is kept byte-for-byte. A preservation
+    // copy must work even if a decoder cannot inspect the stream.
+    let sidecar = if source
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("xmp"))
+    {
+        None
+    } else {
+        crate::metadata::find_xmp_sidecar(source)?
+    };
+    let immutable = force_immutable
+        || source_format == crate::image::format_detect::FormatKind::Unknown
+        || (if let Some(xmp) = &sidecar {
+            crate::image::special_media::sidecar_reason(xmp)?.is_some()
+                || crate::image::special_media::original_only(source)?.is_some()
+                || crate::image::vid_delivery::flat_animation_retention(source)?.is_some()
+        } else {
+            false
+        })
+        || crate::image_formats::original_archive_reason(source)?.is_some()
+        || crate::xmp_merger::protected_container_reason(source, source_format)?.is_some();
     let parent = dest.parent().context("Copy destination has no parent")?;
     let suffix = dest
         .extension()
@@ -257,7 +274,9 @@ fn smart_copy_with_policy(
     if !immutable && crate::common_utils::calculate_blake3_hash(staged.path())? != original_hash {
         anyhow::bail!("Archive payload changed while copying {}", source.display());
     }
-    let merged = !immutable && crate::metadata::merge_xmp_sidecar_into_dest(source, staged.path())?;
+    let merged = !immutable
+        && sidecar.is_some()
+        && crate::metadata::merge_xmp_sidecar_into_dest(source, staged.path())?;
     let report = crate::metadata::preserve_filesystem_for_delivery(source, staged.path())?;
     if matches!(report.xattr, PartialAudit) || matches!(report.timestamps, PartialAudit) {
         anyhow::bail!(
@@ -282,10 +301,7 @@ fn smart_copy_with_policy(
 
     if immutable {
         // Preserve a sidecar separately for protected containers.
-        if !source
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("xmp"))
-            && let Some(sidecar) = crate::metadata::find_xmp_sidecar(source)?
+        if let Some(sidecar) = sidecar
             && !paths_alias(source, &sidecar)?
         {
             if force_immutable {

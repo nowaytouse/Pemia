@@ -303,7 +303,7 @@ pub fn verify_jxl_recompression_boxes(source: &Path, candidate: &Path) -> anyhow
     Ok(())
 }
 
-fn inspect_jxl_boxes(
+pub(super) fn inspect_jxl_boxes(
     path: &Path,
     mut inspect: impl FnMut([u8; 4], &mut std::fs::File, u64) -> anyhow::Result<()>,
 ) -> anyhow::Result<u64> {

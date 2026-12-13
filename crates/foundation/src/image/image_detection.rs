@@ -966,6 +966,13 @@ fn isobmff_confirmed_static_only(path: &Path) -> Result<bool> {
     if is_isobmff_animated_sequence(path)? {
         return Ok(false);
     }
+    if super::special_media::heif_has_multiple_assets(
+        &super::modern_lossy_static::read_static_probe_input(path)?,
+    )
+    .map_err(|error| ImgQualityError::AnalysisError(error.to_string()))?
+    {
+        return Ok(false);
+    }
     if crate::ffprobe::isobmff_cover_stream_ambiguous(path) {
         return Ok(false);
     }
@@ -2419,7 +2426,10 @@ struct PngQuantizationWeights {
     heuristic: f64,
 }
 
-fn decompress_png_text_bounded(data: &[u8], remaining_budget: &mut usize) -> Result<Vec<u8>> {
+pub(super) fn decompress_png_text_bounded(
+    data: &[u8],
+    remaining_budget: &mut usize,
+) -> Result<Vec<u8>> {
     let allowed = *remaining_budget;
     let read_limit = u64::try_from((*remaining_budget).saturating_add(1)).map_err(|error| {
         ImgQualityError::AnalysisError(format!(

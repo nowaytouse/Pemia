@@ -112,14 +112,18 @@ fn animation(
             &mut crate::io_utils::open_regular_nofollow(path)?,
             &mut header,
         )?;
-        ensure!(
-            header[24] <= 8
-                && !super::png_validation::has_matching_chunk(path, |chunk| matches!(
+        if header[24] > 8
+            || super::png_validation::has_matching_chunk(path, |chunk| {
+                matches!(
                     chunk,
-                    b"cICP" | b"gAMA" | b"cHRM" | b"iCCP"
-                ))?,
-            "extended color or high-depth APNG requires an independent color proof"
-        );
+                    b"cICP" | b"gAMA" | b"cHRM" | b"iCCP" | b"cLLI" | b"mDCV"
+                )
+            })?
+        {
+            return Err(
+                KeepSource("APNG 位深或色彩信息无法在动图预处理后完整验证，保留原件").into(),
+            );
+        }
         // Includes IEND, sequence order, acTL/fcTL consistency and every chunk CRC.
         ensure!(
             super::png_validation::parse_apng_animation(&fs::read(path)?)?.is_some(),
@@ -133,10 +137,9 @@ fn animation(
     } else {
         ImageReaderOptions::with_format(stream, format).into_reader()?
     };
-    ensure!(
-        !crate::metadata::has_embedded_icc_profile(path)?,
-        "embedded color profile requires an independent color proof"
-    );
+    if crate::metadata::has_embedded_icc_profile(path)? {
+        return Err(KeepSource("动图有嵌入色彩配置，转换后的颜色无法证明，保留原件").into());
+    }
     let repeats = if format == ImageFormat::Gif {
         match crate::media_meta_utils::scan_gif_headers(path)?.loop_count {
             Some(0) => None,
@@ -166,10 +169,9 @@ fn animation(
             "animation exceeds bounded verification workspace"
         );
         let (n, d) = frame.delay().numer_denom_ms();
-        ensure!(
-            n > 0 && d > 0 && n % d == 0,
-            "frame delay cannot be represented exactly in milliseconds"
-        );
+        if n == 0 || d == 0 || !n.is_multiple_of(d) {
+            return Err(KeepSource("动图帧时长无法用整毫秒准确表示，保留原件").into());
+        }
         frames.push(display_frame(frame.buffer(), n / d));
         visit(frames.len() - 1, frame)?;
     }
@@ -178,6 +180,54 @@ fn animation(
         "no displayed motion"
     );
     Ok(Timeline { repeats, frames })
+}
+
+/// The generic video encoder has no playback-equivalence proof for finite
+/// repeats, varying frame delays or alpha. The exact GIF/AVIF route below can
+/// still represent these when the final timeline matches.
+///
+/// # Errors
+/// Returns an error on unreadable media or an incomplete frame sequence.
+pub fn flat_animation_retention(path: &Path) -> Result<Option<&'static str>> {
+    let format = match detect_regular_file_format(path)? {
+        FormatKind::Png if super::png_validation::is_apng_file(path)? => ImageFormat::Png,
+        FormatKind::WebP if crate::image_formats::webp::is_animated(path)? => ImageFormat::WebP,
+        FormatKind::Avif
+            if crate::image_detection::detect_animation(
+                path,
+                &crate::image_detection::DetectedFormat::AVIF,
+            )?
+            .0 =>
+        {
+            let info = avif_info(path)?;
+            return Ok(flat_avif_reason(&info));
+        }
+        _ => return Ok(None),
+    };
+    let mut alpha = false;
+    let result = animation(path, format, |_, frame| {
+        alpha |= frame.buffer().pixels().iter().any(|p| p.0[3] != 255);
+        Ok(())
+    });
+    let timeline = match result {
+        Err(error) if error.is::<KeepSource>() => {
+            return Ok(Some(error.downcast::<KeepSource>()?.0));
+        }
+        other => other?,
+    };
+    if alpha {
+        return Ok(Some("动图含透明像素，平面视频无法保留透明度，保留原件"));
+    }
+    if timeline.repeats.is_some() {
+        return Ok(Some(
+            "动图限制了播放次数，普通视频无法保证重复次数，保留原件",
+        ));
+    }
+    Ok(timeline
+        .frames
+        .windows(2)
+        .any(|p| p[0].milliseconds != p[1].milliseconds)
+        .then_some("动图各帧时长不同，无法保证转换后节奏一致，保留原件"))
 }
 
 fn png_frame(root: &Path, index: usize) -> PathBuf {
@@ -282,25 +332,62 @@ fn verify_animation(expected: &Timeline, output: &Path, target: Target, work: &P
     Ok(())
 }
 
-fn avif_timeline(path: &Path, work: &Path, source: bool) -> Result<Timeline> {
-    let info = run(
+fn avif_info(path: &Path) -> Result<String> {
+    run(
         tool("avifdec")?.args(["-j", "2", "--info"]).arg(path),
         "AVIF sequence inventory",
-    )?;
-    let field = |key: &str| {
-        info.lines()
-            .filter_map(|line| line.trim().strip_prefix("* ")?.split_once(':'))
-            .find_map(|(k, v)| (k.trim() == key).then_some(v.trim()))
+    )
+}
+
+fn avif_field<'a>(info: &'a str, key: &str) -> Option<&'a str> {
+    info.lines()
+        .filter_map(|line| line.trim().strip_prefix("* ")?.split_once(':'))
+        .find_map(|(k, v)| (k.trim() == key).then_some(v.trim()))
+}
+
+fn simple_avif_color(info: &str) -> bool {
+    avif_field(info, "Bit Depth") == Some("8")
+        && avif_field(info, "ICC Profile") == Some("Absent")
+        && avif_field(info, "Transformations") == Some("None")
+        && avif_field(info, "Gain map") == Some("Absent")
+        && matches!(avif_field(info, "Color Primaries"), Some("1" | "2"))
+        && matches!(avif_field(info, "Transfer Char."), Some("13" | "2"))
+}
+
+fn flat_avif_reason(info: &str) -> Option<&'static str> {
+    if !simple_avif_color(info) || avif_field(info, "Alpha") != Some("Absent") {
+        return Some("无法证明 AVIF 动图的透明度、色彩或显示变换可完整保留，保留原件");
+    }
+    if !avif_field(info, "Repeat Count").is_some_and(|v| v.eq_ignore_ascii_case("infinite")) {
+        return Some("无法保证 AVIF 动图的重复次数，保留原件");
+    }
+    let mut durations = info
+        .lines()
+        .filter(|line| line.contains("* Decoded frame ["))
+        .map(|line| avif_ticks(line, "[duration "));
+    let Some(Ok(first)) = durations.next() else {
+        return Some("无法确认 AVIF 动图时长，保留原件");
     };
-    ensure!(
-        field("Bit Depth") == Some("8")
-            && field("ICC Profile") == Some("Absent")
-            && field("Transformations") == Some("None")
-            && field("Gain map") == Some("Absent")
-            && matches!(field("Color Primaries"), Some("1" | "2"))
-            && matches!(field("Transfer Char."), Some("13" | "2")),
-        "unsupported AVIF depth, color, gain map or display transform"
-    );
+    (first == 0 || durations.any(|value| value.ok() != Some(first)))
+        .then_some("无法保证 AVIF 动图逐帧时长，保留原件")
+}
+
+fn avif_ticks(record: &str, prefix: &str) -> Result<u64> {
+    let value = record
+        .split_once(prefix)
+        .and_then(|(_, v)| v.split_once('('))
+        .and_then(|(_, v)| v.split_once(" timescales)]"))
+        .context("invalid AVIF frame timestamp")?
+        .0;
+    Ok(value.parse()?)
+}
+
+fn avif_timeline(path: &Path, work: &Path, source: bool) -> Result<Timeline> {
+    let info = avif_info(path)?;
+    if !simple_avif_color(&info) {
+        return Err(KeepSource("AVIF 位深、色彩、增益图或显示变换无法完整验证，保留原件").into());
+    }
+    let field = |key: &str| avif_field(&info, key);
     let (w, h) = field("Resolution")
         .and_then(|v| v.split_once('x'))
         .context("missing AVIF resolution")?;
@@ -345,17 +432,8 @@ fn avif_timeline(path: &Path, work: &Path, source: bool) -> Result<Timeline> {
     let mut frames = Vec::with_capacity(records.len());
     let mut next_pts = 0u64;
     for (i, record) in records.iter().enumerate() {
-        let ticks = |prefix: &str| -> Result<u64> {
-            let value = record
-                .split_once(prefix)
-                .and_then(|(_, v)| v.split_once('('))
-                .and_then(|(_, v)| v.split_once(" timescales)]"))
-                .context("invalid AVIF frame timestamp")?
-                .0;
-            Ok(value.parse()?)
-        };
-        let pts = ticks("[pts ")?;
-        let duration = ticks("[duration ")?;
+        let pts = avif_ticks(record, "[pts ")?;
+        let duration = avif_ticks(record, "[duration ")?;
         ensure!(
             record.contains(&format!("Decoded frame [{i}]")) && pts == next_pts && duration > 0,
             "AVIF frame timeline is not continuous"
@@ -454,6 +532,9 @@ pub fn deliver_local(source: &Path, output: &Path, target: Target) -> Result<boo
 }
 
 fn deliver_verified(source: &Path, output: &Path, target: Target) -> Result<bool> {
+    if let Some(reason) = super::special_media::original_only(source)? {
+        return Err(KeepSource(reason).into());
+    }
     if target == Target::ExistingAvif {
         let work = tempfile::tempdir()?;
         avif_timeline(source, work.path(), false)?;
@@ -601,6 +682,9 @@ fn deliver_verified(source: &Path, output: &Path, target: Target) -> Result<bool
                 );
             }
         }
+        // Framehash protects decoded samples, but carries no per-frame
+        // color, field-order or dynamic metadata evidence.
+        crate::ffprobe::verify_movie_timeline(source, &candidate, &a, &b)?;
         ensure!(
             verify_movie_samples(source, work.path(), "source.hash")?
                 == verify_movie_samples(&candidate, work.path(), "candidate.hash")?,
@@ -649,6 +733,10 @@ mod tests {
     use image::codecs::gif::{GifEncoder, Repeat};
 
     fn synthetic_apng(alpha: u8) -> Result<Vec<u8>> {
+        apng_at_depth(alpha, 8)
+    }
+
+    fn apng_at_depth(alpha: u8, depth: u8) -> Result<Vec<u8>> {
         use flate2::write::ZlibEncoder;
         use std::io::Write as _;
         let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
@@ -665,7 +753,7 @@ mod tests {
         let mut header = [0_u8; 13];
         header[..4].copy_from_slice(&64_u32.to_be_bytes());
         header[4..8].copy_from_slice(&64_u32.to_be_bytes());
-        header[8..10].copy_from_slice(&[8, 6]);
+        header[8..10].copy_from_slice(&[depth, 6]);
         chunk(b"IHDR", &header)?;
         chunk(b"acTL", &[0, 0, 0, 2, 0, 0, 0, 3])?;
         for (index, color) in [(0_u32, [255, 0, 0, 255]), (1, [0, 64, 200, alpha])] {
@@ -676,9 +764,18 @@ mod tests {
             control[20..24].copy_from_slice(&[0, 7, 0, 100]);
             chunk(b"fcTL", &control)?;
             let mut encoder = ZlibEncoder::new(Vec::new(), flate2::Compression::none());
+            let row = if depth == 16 {
+                color
+                    .into_iter()
+                    .flat_map(|c| [c, c])
+                    .collect::<Vec<_>>()
+                    .repeat(64)
+            } else {
+                color.repeat(64)
+            };
             for _ in 0..64 {
                 encoder.write_all(&[0])?;
-                encoder.write_all(&color.repeat(64))?;
+                encoder.write_all(&row)?;
             }
             let compressed = encoder.finish()?;
             if index == 0 {
@@ -691,6 +788,45 @@ mod tests {
         }
         chunk(b"IEND", &[])?;
         Ok(bytes)
+    }
+
+    #[test]
+    fn special_media_16bit_apng_preservation_never_rewrites_frames_for_sidecar() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let input = temp.path().join("still.png");
+        let output = temp.path().join("out");
+        let data = apng_at_depth(255, 16)?;
+        fs::write(&input, &data)?;
+        let xmp = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Label="Synthetic"/></rdf:RDF></x:xmpmeta>"#;
+        fs::write(input.with_extension("xmp"), xmp)?;
+        assert!(flat_animation_retention(&input)?.is_some_and(|s| s.contains("位深")));
+        let dst = crate::smart_copy_with_structure(&input, &output, Some(temp.path()), false)?;
+        assert_eq!(fs::read(dst)?, data);
+        assert_eq!(fs::read(output.join("still.xmp"))?, xmp);
+        Ok(())
+    }
+
+    #[test]
+    fn flat_animation_preserves_alpha_finite_loops_and_variable_delays() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("input");
+        fs::write(&input, synthetic_apng(128)?)?;
+        assert!(flat_animation_retention(&input)?.is_some_and(|s| s.contains("透明")));
+        let mut bytes = synthetic_apng(255)?;
+        fs::write(&input, &bytes)?;
+        assert!(flat_animation_retention(&input)?.is_some_and(|s| s.contains("次数")));
+        // Infinite repeats and constant delays are eligible for the flat encoder.
+        bytes[45..49].fill(0);
+        let crc = crc32fast::hash(&bytes[37..49]);
+        bytes[49..53].copy_from_slice(&crc.to_be_bytes());
+        fs::write(&input, &bytes)?;
+        assert_eq!(flat_animation_retention(&input)?, None);
+        bytes[82] = 9; // Low byte of the first fcTL delay numerator.
+        let crc = crc32fast::hash(&bytes[57..87]);
+        bytes[87..91].copy_from_slice(&crc.to_be_bytes());
+        fs::write(&input, bytes)?;
+        assert!(flat_animation_retention(&input)?.is_some_and(|s| s.contains("时长")));
+        Ok(())
     }
 
     #[test]

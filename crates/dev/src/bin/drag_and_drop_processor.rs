@@ -2034,6 +2034,12 @@ fn finish_standard_workers(
             };
             match verified.and_then(|verification| {
                 if matches!(verification, AdjacentVerification::Verified) && plan.delete_source {
+                    // The directory can contain only byte-preserved skips. Its
+                    // verification is required, but it authorizes no cleanup.
+                    if completed_workers[index] == InputWorkerOutcome::NoConversion {
+                        println!("[CLEANUP ] 本次没有成功转换的文件，已保留源文件。");
+                        return Ok(verification);
+                    }
                     let source = advanced_source_root(&plan.inputs[0])?;
                     let output = plan
                         .output
@@ -11742,6 +11748,38 @@ mod tests {
             assert_eq!(summary[0]["img"]["failed"], 1);
             assert!(summary[0]["integrity"]["state"].is_null());
             assert_eq!(finished[0]["outcome"], "failed");
+
+            // An all-skipped output still requires directory verification. Only
+            // a reported conversion should require a deletion receipt.
+            let retained = root.join("retained");
+            let output = root.join("preserved");
+            fs::create_dir(&retained)?;
+            fs::create_dir(&output)?;
+            fs::copy(inputs[0].join("photo.jpg"), retained.join("photo.jpg"))?;
+            fs::copy(retained.join("photo.jpg"), output.join("photo.jpg"))?;
+            args.inputs = vec![retained.clone()];
+            args.output = Some(output);
+            args.delete_source = true;
+            let plans = std::slice::from_ref(&args);
+            let scans = scan_standard_inputs(plans, None)?;
+            let finish = |worker| -> Result<()> {
+                let session = AppSession::start_in(&root.join("logs"))?.for_run()?;
+                let mut summary = PipelineSummary::default();
+                finish_standard_workers(
+                    &root.join("Synthetic.app/Contents/Resources"),
+                    Some(&session),
+                    plans,
+                    &scans,
+                    &[worker],
+                    &mut summary,
+                    BatchErrorMode::LogAndContinue,
+                )?;
+                assert_eq!(summary.integrity_state, Some("CLEAN"));
+                Ok(())
+            };
+            finish(InputWorkerOutcome::NoConversion)?;
+            assert!(finish(InputWorkerOutcome::ReportedConversion).is_err());
+            assert!(retained.join("photo.jpg").is_file());
             return Ok(());
         }
 

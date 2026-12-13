@@ -29,6 +29,8 @@ pub mod jxl_utils;
 
 pub mod gain_map;
 
+pub mod special_media;
+
 pub mod live_photo;
 
 pub mod loop_intent;

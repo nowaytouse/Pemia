@@ -997,6 +997,12 @@ pub fn unlink_verified_media(
         ));
     }
 
+    // The checkpoint and standalone callers can reach this gate without the
+    // batch preflight. A hash match alone cannot prove presentation equivalence.
+    if current_source_hash != current_output_hash {
+        require_safe_original_rewrite(source)?;
+    }
+
     let matching_xmp_sidecar = current_cleanup_xmp(source, final_inputs)?
         .map(|path| verify_xmp_sidecar_for_output(path, output))
         .transpose()?;
@@ -1228,6 +1234,11 @@ fn current_cleanup_xmp(
 
 fn verify_xmp_sidecar_for_output(path: PathBuf, output: &Path) -> Result<VerifiedXmpCleanup> {
     let sidecar = VerifiedXmpCleanup::capture(path)?;
+    if let Some(reason) = super::special_media::sidecar_reason(&sidecar.path)
+        .map_err(|error| ImgQualityError::AnalysisError(error.to_string()))?
+    {
+        return Err(ImgQualityError::AnalysisError(reason.into()));
+    }
     if crate::image::format_detect::detect_true_format(output)?
         == crate::image::format_detect::FormatKind::Jxl
     {
@@ -1478,6 +1489,9 @@ fn safe_delete_modern_lossy_static_source_after_reverify_observed(
         ));
     }
 
+    if library_blake3 != current_source_hash {
+        require_safe_original_rewrite(source)?;
+    }
     let matching_xmp_sidecar =
         verified_tier2_sidecar_for_cleanup(source, import_proof.xmp_sidecar_blake3.as_deref())?;
     if let Some(sidecar) = &matching_xmp_sidecar {
@@ -2160,6 +2174,9 @@ fn preflight_modern_lossy_static_source_deletion(
                     "tier-2 source delete preflight detected source drift: {}",
                     source.display()
                 )));
+            }
+            if asset.library_blake3.as_ref().is_some_and(|hash| hash != &current) {
+                require_safe_original_rewrite(&source)?;
             }
             Ok(())
         })()
@@ -4543,12 +4560,20 @@ fn import_modern_lossy_static_tier_with_checkpoint(
     )
 }
 
+// A match of the primary raster cannot prove a depth plane, gain map or motion
+// component. This also applies to saved receipts issued under the old policy.
+fn require_safe_original_rewrite(path: &Path) -> Result<()> {
+    super::special_media::require_replaceable(path)
+        .map_err(|error| ImgQualityError::AnalysisError(error.to_string()))
+}
+
 fn stage_original_with_xmp(
     candidate: &PhotosImportCandidate,
     staged_path: &Path,
     xmp_path: &Path,
     source_hash_before: &str,
 ) -> Result<()> {
+    require_safe_original_rewrite(&candidate.path)?;
     let source_image_data_hash = image_data_sha256(&candidate.path)?;
     let copied = std::fs::copy(&candidate.path, staged_path).map_err(|error| {
         ImgQualityError::AnalysisError(format!(
@@ -9088,6 +9113,7 @@ fn library_handle_from_media_output_probes_with_pixel_verifier(
             }
             final_library_blake3.clone_from(&asset.library_blake3);
         } else if library_blake3 != candidate.blake3 {
+            require_safe_original_rewrite(&candidate.path)?;
             let fmt = crate::image::format_detect::detect_true_format(&candidate.path)?;
             if let Some(tolerance) =
                 crate::image::orientation::pixel_equivalence_diff_tolerance_for_format(fmt)
@@ -12131,6 +12157,14 @@ mod tests {
         Ok(())
     }
 
+    fn synthetic_webp() -> Vec<u8> {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(4, 4)
+            .write_to(&mut cursor, image::ImageFormat::WebP)
+            .expect("encode synthetic WebP");
+        cursor.into_inner()
+    }
+
     #[test]
     fn generic_media_import_handle_records_library_blake3_after_pixel_proof() -> Result<()> {
         let temp_dir = tempfile::TempDir::new().unwrap();
@@ -12143,8 +12177,12 @@ mod tests {
                 .expect("test Photos asset path has parent"),
         )
         .unwrap();
-        std::fs::write(&out, b"RIFF\x08\x00\x00\x00WEBPsource")?;
-        std::fs::write(&photos_asset, b"RIFF\x08\x00\x00\x00WEBPlibrary")?;
+        let mut bytes = synthetic_webp();
+        std::fs::write(&out, &bytes)?;
+        bytes.extend_from_slice(b"JUNK\x04\0\0\0test");
+        let size = u32::try_from(bytes.len() - 8).expect("small fixture");
+        bytes[4..8].copy_from_slice(&size.to_le_bytes());
+        std::fs::write(&photos_asset, bytes)?;
         let out_hash = crate::common_utils::calculate_blake3_hash(&out)?;
         let library_hash = crate::common_utils::calculate_blake3_hash(&photos_asset)?;
         let candidates = vec![PhotosImportCandidate {
@@ -13664,9 +13702,10 @@ mod tests {
         let xmp = input.join("photo.xmp");
         let staged = root.path().join("submitted.webp");
         let original = originals.join("photo.webp");
-        let raw = b"RIFF\x00\x00\x00\x00WEBPsynthetic";
+        let webp = synthetic_webp();
+        let raw = webp.as_slice();
         let packet = b"<x:xmpmeta/>";
-        let delivered = [raw.as_slice(), packet.as_slice()].concat();
+        let delivered = [raw, packet.as_slice()].concat();
         std::fs::write(&source, raw)?;
         std::fs::write(&xmp, packet)?;
         std::fs::write(&staged, &delivered)?;
@@ -13791,22 +13830,23 @@ mod tests {
         let provenance = b"0082;6af525b4;Photos;";
         let download = b"0083;6af525b4;Browser;download-event";
         let mut probes = Vec::new();
+        let webp = synthetic_webp();
         // Distinct stems give each enriched original its own XMP companion.
         for (name, header) in [
             (
                 "recover.heic",
                 b"\x00\x00\x00\x10ftypheic\x00\x00\x00\x00".as_slice(),
             ),
-            ("recover-webp.webp", b"RIFF\x00\x00\x00\x00WEBP"),
+            ("recover-webp.webp", webp.as_slice()),
             (
                 "recover-avif.avif",
                 b"\x00\x00\x00\x10ftypavif\x00\x00\x00\x00",
             ),
-            ("active.webp", b"RIFF\x00\x00\x00\x00WEBP"),
-            ("marked-input.webp", b"RIFF\x00\x00\x00\x00WEBP"),
-            ("drifted-xmp.webp", b"RIFF\x00\x00\x00\x00WEBP"),
-            ("changed-bytes.webp", b"RIFF\x00\x00\x00\x00WEBP"),
-            ("out-of-library.webp", b"RIFF\x00\x00\x00\x00WEBP"),
+            ("active.webp", webp.as_slice()),
+            ("marked-input.webp", webp.as_slice()),
+            ("drifted-xmp.webp", webp.as_slice()),
+            ("changed-bytes.webp", webp.as_slice()),
+            ("out-of-library.webp", webp.as_slice()),
         ] {
             let source = input.join(name);
             let original = if name.starts_with("out-of-library") {

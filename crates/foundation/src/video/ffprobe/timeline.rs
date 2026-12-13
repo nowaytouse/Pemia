@@ -1,0 +1,637 @@
+//! Final proof for a video replacement. The admission probe stops after a packet
+//! budget. Here we drain both decoders to EOF in presentation order, including
+//! audio after the last picture. Storage is bounded by one record per reader
+//! and one clock per stream, independent of the length of the movie.
+use crate::builder_base::ToolBuilder;
+use crate::process_runner::{ManagedProcess, video_process_hard_timeout};
+use anyhow::{Context, Result, ensure};
+use serde_json::Value;
+use std::io::{BufRead, BufReader, Read};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+const FIELDS: &str = concat!(
+    "frame=stream_index,pts,duration,width,height,pix_fmt,sample_aspect_ratio,",
+    "color_space,color_range,color_transfer,color_primaries,chroma_location,",
+    "interlaced_frame,repeat_pict,nb_samples,sample_fmt,channels,channel_layout",
+    ":frame_side_data=side_data_type,el_present_flag,red_x,red_y,green_x,green_y,",
+    "blue_x,blue_y,white_point_x,white_point_y,min_luminance,max_luminance,max_content,max_average"
+);
+
+#[derive(Clone, Copy)]
+struct Clock {
+    num: i128,
+    den: i128,
+}
+
+impl Clock {
+    fn parse(value: &Value) -> Result<Self> {
+        let (a, b) = value
+            .as_str()
+            .and_then(|s| s.split_once('/'))
+            .context("缺少轨道时间基准")?;
+        // With positive i32 rationals and nonnegative i64 timestamps all
+        // cross products (including the factor of two) fit in signed i128.
+        let num = i128::from(a.parse::<i32>()?);
+        let den = i128::from(b.parse::<i32>()?);
+        ensure!(num > 0 && den > 0, "无效轨道时间基准");
+        Ok(Self { num, den })
+    }
+
+    fn matches(self, a: i64, other: Self, b: i64) -> bool {
+        let left = self.num * other.den;
+        let right = other.num * self.den;
+        // Same clock requires an exact match. Rescaling permits at most
+        // half a destination tick, never cumulative drift. A finer output
+        // clock must not hide changes within one original tick.
+        (i128::from(a) * left - i128::from(b) * right).abs() * 2 <= right
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Picture {
+    pts: i64,
+    end: i64,
+    dynamic: u8,
+    light: Option<blake3::Hash>,
+}
+
+struct Track<'a> {
+    info: &'a Value,
+    clock: Clock,
+    count: u64,
+    end: i64,
+    last_pts: i64,
+    min_step: i64,
+    max_step: i64,
+    layout: Option<String>,
+}
+
+impl<'a> Track<'a> {
+    fn new(info: &'a Value) -> Result<Self> {
+        Ok(Self {
+            info,
+            clock: Clock::parse(&info["time_base"])?,
+            count: 0,
+            end: 0,
+            last_pts: 0,
+            min_step: i64::MAX,
+            max_step: 0,
+            layout: None,
+        })
+    }
+
+    fn observe(&mut self, frame: &str) -> Result<Option<Picture>> {
+        let video = self.info["codec_type"] == "video";
+        let pts = number(frame, "pts")?;
+        let duration = number(frame, "duration")?;
+        ensure!(pts >= 0 && duration > 0, "解码时间戳或帧长无效");
+        let end = pts.checked_add(duration).context("帧结束时间溢出")?;
+        if self.count == 0 {
+            ensure!(pts == 0, "轨道起点不为零，无法验证起始偏移");
+        } else {
+            ensure!(
+                pts > self.last_pts && pts.abs_diff(self.end) <= 1 && end > self.end,
+                "时间轴有间隙、重叠或逆序"
+            );
+        }
+        if video {
+            ensure!(
+                number(frame, "interlaced_frame")? == 0 && number(frame, "repeat_pict")? == 0,
+                "视频中途出现隔行或重复场"
+            );
+            if self.count > 0 {
+                self.min_step = self.min_step.min(pts - self.last_pts);
+                self.max_step = self.max_step.max(pts - self.last_pts);
+            }
+            self.min_step = self.min_step.min(duration);
+            self.max_step = self.max_step.max(duration);
+            ensure!(self.max_step - self.min_step <= 1, "视频帧长不一致");
+            for key in ["width", "height"] {
+                ensure!(
+                    self.info[key].as_i64() == Some(number(frame, key)?),
+                    "视频帧尺寸与轨道声明不一致"
+                );
+            }
+            ensure!(
+                field(frame, "pix_fmt") == self.info["pix_fmt"].as_str()
+                    && field(frame, "pix_fmt").is_some(),
+                "视频像素格式发生变化"
+            );
+            ensure!(
+                matches!(
+                    field(frame, "sample_aspect_ratio"),
+                    Some("1:1" | "N/A" | "0:1")
+                ),
+                "视频帧像素比例改变"
+            );
+            for key in [
+                "color_space",
+                "color_range",
+                "color_transfer",
+                "color_primaries",
+                "chroma_location",
+            ] {
+                let v = field(frame, key).context("缺少视频帧色彩字段")?;
+                if let Some(declared) = self.info[key].as_str() {
+                    ensure!(v == declared, "帧与轨道的色彩声明不一致 ({key})");
+                }
+            }
+        } else {
+            let samples = number(frame, "nb_samples")?;
+            let hz = super::parse_u64_string_field(&self.info["sample_rate"])
+                .context("缺少音频采样率")?;
+            ensure!(
+                samples > 0
+                    && hz > 0
+                    && self.clock.matches(
+                        duration,
+                        Clock {
+                            num: 1,
+                            den: i128::from(i32::try_from(hz)?)
+                        },
+                        samples
+                    ),
+                "音轨帧时长与采样数不符"
+            );
+            ensure!(
+                self.info["channels"].as_i64() == Some(number(frame, "channels")?),
+                "音轨声道数改变"
+            );
+        }
+        // Compare the decoded fields too, including a transition to/from
+        // unknown. A stream header by itself cannot prove a stable layout.
+        let attrs = if video { "width=" } else { "sample_fmt=" };
+        let layout = frame.split_once(attrs).context("解码属性不完整")?.1;
+        let layout = layout.split("\n[").next().context("解码属性缺失")?;
+        if let Some(previous) = &self.layout {
+            if video {
+                ensure!(
+                    previous == layout,
+                    "视频帧的尺寸、像素比例、采样或色彩中途改变"
+                );
+            } else {
+                ensure!(
+                    previous
+                        .lines()
+                        .filter(|s| !s.starts_with("nb_samples="))
+                        .eq(layout.lines().filter(|s| !s.starts_with("nb_samples="))),
+                    "音轨采样格式或声道布局中途改变"
+                );
+            }
+        } else {
+            self.layout = Some(layout.to_owned());
+        }
+        let (dynamic, light) = side_data(frame)?;
+        self.last_pts = pts;
+        self.count += 1;
+        self.end = end;
+        Ok(video.then_some(Picture {
+            pts,
+            end,
+            dynamic,
+            light,
+        }))
+    }
+
+    fn finish(&self) -> Result<()> {
+        ensure!(self.count > 0, "未取得解码帧");
+        if self.info["codec_type"] == "video"
+            && let Some(count) = super::parse_u64_string_field(&self.info["nb_frames"])
+        {
+            ensure!(
+                count == self.count,
+                "声明 {count} 帧，完整解码只得到 {} 帧",
+                self.count
+            );
+        }
+        if let Some(duration) = self.info["duration_ts"].as_i64() {
+            ensure!(self.end.abs_diff(duration) <= 1, "解码终点与轨道声明不一致");
+        }
+        Ok(())
+    }
+}
+
+fn field<'a>(frame: &'a str, key: &str) -> Option<&'a str> {
+    frame
+        .lines()
+        .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+}
+
+fn number(frame: &str, key: &str) -> Result<i64> {
+    field(frame, key)
+        .and_then(|v| v.parse().ok())
+        .with_context(|| format!("缺失或无效的解码字段 {key}"))
+}
+
+const DV: u8 = 1;
+const PLUS: u8 = 2;
+fn side_data(frame: &str) -> Result<(u8, Option<blake3::Hash>)> {
+    let mut dynamic = 0;
+    let mut light = None;
+    for sd in frame.split("[SIDE_DATA]").skip(1) {
+        let (body, _) = sd.split_once("[/SIDE_DATA]").context("帧附属信息截断")?;
+        let name = field(body, "side_data_type")
+            .context("帧附属信息缺少类型")?
+            .to_ascii_lowercase();
+        if let Some(reason) = super::unsupported_side_data(
+            &name,
+            matches!(field(body, "el_present_flag"), Some("1" | "true")),
+        ) {
+            anyhow::bail!("{reason}");
+        }
+        ensure!(
+            !super::spatial_audio_metadata(&name),
+            "帧含空间音频元数据，保留原件"
+        );
+        if super::dolby_vision_side_data(&name) {
+            dynamic |= DV;
+        }
+        if super::hdr10plus_side_data(&name) {
+            dynamic |= PLUS;
+        }
+        if name.contains("mastering display") || name.contains("content light") {
+            let hash = light.get_or_insert_with(blake3::Hasher::new);
+            hash.update(body.as_bytes());
+        }
+    }
+    Ok((dynamic, light.map(|h| h.finalize())))
+}
+
+struct Movie<'a> {
+    tracks: Vec<Track<'a>>,
+    video: usize,
+    input: BufReader<&'a mut dyn Read>,
+    buffer: Vec<u8>,
+    dynamic: u8,
+}
+
+impl<'a> Movie<'a> {
+    fn new(input: &'a mut dyn Read, json: &'a Value) -> Result<Self> {
+        let tracks = json["streams"]
+            .as_array()
+            .context("缺少轨道清单")?
+            .iter()
+            .filter(|s| matches!(s["codec_type"].as_str(), Some("video" | "audio")))
+            .map(Track::new)
+            .collect::<Result<Vec<_>>>()?;
+        let video = tracks
+            .iter()
+            .position(|t| t.info["codec_type"] == "video")
+            .context("缺少视频轨")?;
+        let hdr = super::extract_hdr_side_data(json);
+        Ok(Self {
+            tracks,
+            video,
+            input: BufReader::with_capacity(65536, input),
+            buffer: Vec::new(),
+            dynamic: (u8::from(hdr.is_dolby_vision()) * DV) | (u8::from(hdr.hdr10_plus) * PLUS),
+        })
+    }
+
+    fn next_picture(&mut self, progress: &AtomicU64) -> Result<Option<Picture>> {
+        loop {
+            self.buffer.clear();
+            let mut record = (&mut self.input).take(65536);
+            loop {
+                if record.read_until(b'\n', &mut self.buffer)? == 0 {
+                    ensure!(self.buffer.is_empty(), "解码记录过大或在帧内截断");
+                    for t in &self.tracks {
+                        t.finish()?;
+                    }
+                    return Ok(None);
+                }
+                if self.buffer.ends_with(b"[/FRAME]\n") {
+                    break;
+                }
+            }
+            let frame = std::str::from_utf8(&self.buffer)?;
+            ensure!(
+                frame.starts_with("[FRAME]\n") && !frame.contains("\n[FRAME]\n"),
+                "解码记录边界异常"
+            );
+            let index = number(frame, "stream_index")?;
+            let track = self
+                .tracks
+                .iter_mut()
+                .find(|t| t.info["index"].as_i64() == Some(index))
+                .context("出现未声明轨道")?;
+            progress.fetch_add(1, Ordering::Relaxed);
+            let n = track.count + 1;
+            if let Some(pic) = track
+                .observe(frame)
+                .with_context(|| format!("轨道 {index} 第 {n} 帧"))?
+            {
+                ensure!(
+                    pic.dynamic & !self.dynamic == 0,
+                    "第 {n} 帧出现预检未声明的动态 HDR，无法证明保留"
+                );
+                return Ok(Some(pic));
+            }
+        }
+    }
+
+    fn picture_track(&self) -> &Track<'_> {
+        &self.tracks[self.video]
+    }
+}
+
+fn compare(
+    mut src: Movie<'_>,
+    mut dst: Movie<'_>,
+    static_fallback: bool,
+    progress: &AtomicU64,
+) -> Result<u64> {
+    let src_time = src.picture_track().clock;
+    let dst_time = dst.picture_track().clock;
+    let mut n = 0;
+    loop {
+        let left = src.next_picture(progress).context("源视频完整解码")?;
+        let right = dst.next_picture(progress).context("成品完整解码")?;
+        match (left, right) {
+            (Some(x), Some(y)) => {
+                n += 1;
+                ensure!(
+                    src_time.matches(x.pts, dst_time, y.pts)
+                        && src_time.matches(x.end, dst_time, y.end),
+                    "第 {n} 帧起止时间不一致"
+                );
+                let expected = if static_fallback {
+                    x.dynamic & !PLUS
+                } else {
+                    x.dynamic
+                };
+                ensure!(
+                    expected == y.dynamic && x.light == y.light,
+                    "第 {n} 帧 HDR 元数据的时序或亮度参数改变"
+                );
+            }
+            (None, None) => break,
+            _ => anyhow::bail!("前 {n} 帧之后，源视频与成品帧数不一致"),
+        }
+    }
+    let audio = |t: &&Track<'_>| t.info["codec_type"] == "audio";
+    let mut delivered = dst.tracks.iter().filter(audio);
+    for track in src.tracks.iter().filter(audio) {
+        let other = delivered.next().context("缺少对应音轨")?;
+        ensure!(
+            track.clock.matches(track.end, other.clock, other.end),
+            "音轨结束时间改变"
+        );
+    }
+    ensure!(delivered.next().is_none(), "输出新增音轨");
+    Ok(n)
+}
+
+// A blocked decoder cannot block the other forever. Reset the idle deadline as
+// frames arrive; keep the ordinary video hard limit and GUI cancellation.
+fn decoded<T>(
+    path: &Path,
+    progress: &AtomicU64,
+    read: impl FnOnce(&mut dyn Read) -> Result<T>,
+) -> Result<T> {
+    let mut builder = crate::ffmpeg_builder::FfprobeBuilder::new();
+    builder
+        .input(path)
+        .loglevel("error")
+        .arg("-threads")
+        .arg("1")
+        .arg("-err_detect")
+        .arg("explode")
+        .show_frames()
+        .show_entries(FIELDS)
+        .print_format("default");
+    let (process, mut pipe) = ManagedProcess::spawn_captured_binary_stdout(&mut builder.build())?;
+    let stop = AtomicBool::new(false);
+    let idle = super::ffprobe_timeout();
+    std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let mut last = Instant::now();
+            let mut seen = 0;
+            let mut interruption = None;
+            let status = process.wait_liveness_timeout_cancellable(
+                Duration::from_secs(120),
+                video_process_hard_timeout(),
+                "video timeline",
+                || {
+                    let current = progress.load(Ordering::Relaxed);
+                    if current != seen {
+                        last = Instant::now();
+                        seen = current;
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        return Ok(true);
+                    }
+                    if last.elapsed() > idle {
+                        interruption = Some(anyhow::anyhow!(
+                            "全片核验超过 {} 秒未收到解码帧",
+                            idle.as_secs()
+                        ));
+                        return Ok(true);
+                    }
+                    match crate::batch_control::is_cancelled() {
+                        Ok(false) => Ok(false),
+                        Ok(true) => {
+                            interruption = Some(
+                                std::io::Error::new(
+                                    std::io::ErrorKind::Interrupted,
+                                    "全片核验已取消",
+                                )
+                                .into(),
+                            );
+                            Ok(true)
+                        }
+                        Err(error) => {
+                            interruption = Some(error.into());
+                            Ok(true)
+                        }
+                    }
+                },
+            );
+            (status, interruption)
+        });
+        let result = read(&mut pipe);
+        drop(pipe);
+        stop.store(result.is_err(), Ordering::Relaxed);
+        let (status, interruption) = watcher
+            .join()
+            .map_err(|_| anyhow::anyhow!("解码监控异常"))?;
+        if let Some(error) = interruption {
+            return Err(error);
+        }
+        let value = result?;
+        let status = status?;
+        ensure!(
+            status.status.success() && status.stderr.trim().is_empty(),
+            "全片解码有错误或未正常退出"
+        );
+        Ok(value)
+    })
+}
+
+pub(super) fn verify(
+    source: &Path,
+    candidate: &Path,
+    original: &Value,
+    delivered: &Value,
+    static_fallback: bool,
+) -> Result<()> {
+    let start = Instant::now();
+    let progress = AtomicU64::new(0);
+    let total = decoded(source, &progress, |left| {
+        decoded(candidate, &progress, |right| {
+            compare(
+                Movie::new(left, original)?,
+                Movie::new(right, delivered)?,
+                static_fallback,
+                &progress,
+            )
+        })
+    })
+    .map_err(|error| anyhow::anyhow!("全片时间轴核验未通过，保留原件。{error:#}"))?;
+    tracing::info!(
+        frames = total,
+        elapsed_ms = start.elapsed().as_millis(),
+        "全片时间轴和逐帧显示属性核验通过"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn frames(count: usize, step: i64, change: impl Fn(usize, String) -> String) -> String {
+        (0..count).map(|i|{
+            let pts=i64::try_from(i).unwrap()*step;
+            let frame=format!("[FRAME]\nstream_index=0\npts={pts}\nduration={step}\nwidth=32\nheight=24\npix_fmt=yuv420p\nsample_aspect_ratio=1:1\ninterlaced_frame=0\nrepeat_pict=0\ncolor_range=tv\ncolor_space=bt709\ncolor_primaries=bt709\ncolor_transfer=bt709\nchroma_location=left\n[/FRAME]\n");
+            change(i,frame)
+        }).collect()
+    }
+    fn inventory(base: &str) -> Value {
+        json!({"streams":[{"index":0,"codec_type":"video","time_base":base,"width":32,"height":24,"pix_fmt":"yuv420p"}]})
+    }
+    fn verify_records(mut a: &[u8], mut b: &[u8], src: &Value, dst: &Value) -> Result<u64> {
+        compare(
+            Movie::new(&mut a, src)?,
+            Movie::new(&mut b, dst)?,
+            false,
+            &AtomicU64::new(0),
+        )
+    }
+    #[test]
+    fn full_timeline_checks_late_frames_beyond_packet_budget_and_end_of_stream() -> Result<()> {
+        let source = inventory("1/24000");
+        let target = inventory("1/90000");
+        let clean = frames(380, 1000, |_, s| s);
+        let out = frames(380, 3750, |_, s| s);
+        let check = |bytes: &[u8]| verify_records(clean.as_bytes(), bytes, &source, &target);
+        assert_eq!(check(out.as_bytes())?, 380);
+        let tail = out.rfind("[FRAME]").unwrap();
+        for offset in [0, tail, tail + 8, out.len() - 4] {
+            assert!(check(&out.as_bytes()[..offset]).is_err());
+        }
+        for (old, new) in [
+            ("pts=1421250", "pts=1421251"),
+            ("duration=3750", "duration=3749"),
+            ("width=32", "width=64"),
+            ("color_transfer=bt709", "color_transfer=smpte2084"),
+            ("color_range=tv", "color_range=unknown"),
+            ("pix_fmt=yuv420p", "pix_fmt=yuv420p10le"),
+            ("sample_aspect_ratio=1:1", "sample_aspect_ratio=4:3"),
+            ("repeat_pict=0", "repeat_pict=1"),
+            ("interlaced_frame=0", "interlaced_frame=1"),
+            (
+                "[/FRAME]",
+                "[SIDE_DATA]\nside_data_type=HDR Dynamic Metadata SMPTE2094-40 (HDR10+)\n[/SIDE_DATA]\n[/FRAME]",
+            ),
+            (
+                "[/FRAME]",
+                "[SIDE_DATA]\nside_data_type=A53 Closed Captions\n[/SIDE_DATA]\n[/FRAME]",
+            ),
+            (
+                "[/FRAME]",
+                "[SIDE_DATA]\nside_data_type=Dolby Vision RPU Data\n[/SIDE_DATA]\n[/FRAME]",
+            ),
+        ] {
+            let changed = out[..tail].to_owned() + &out[tail..].replace(old, new);
+            assert_ne!(out, changed);
+            assert!(check(changed.as_bytes()).is_err(), "accepted {new}");
+        }
+        let mut wrong = source.clone();
+        wrong["streams"][0]["nb_frames"] = json!("381");
+        assert!(verify_records(clean.as_bytes(), clean.as_bytes(), &wrong, &wrong).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn synthetic_movie_preserves_rescaled_clocks_and_blocks_a_late_gap() -> Result<()> {
+        use std::process::Command;
+        if !super::super::is_ffprobe_available()
+            || Command::new("ffmpeg").arg("-version").output().is_err()
+        {
+            eprintln!("ffmpeg/ffprobe unavailable; synthetic timeline test skipped");
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let render = |name: &str, options: &[&str]| -> Result<std::path::PathBuf> {
+            let path = dir.path().join(name);
+            let output = Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=48x32:rate=24:duration=16",
+                    "-c:v",
+                    "mpeg4",
+                    "-threads",
+                    "1",
+                    "-fps_mode",
+                    "passthrough",
+                ])
+                .args(options)
+                .arg(&path)
+                .output()?;
+            ensure!(
+                output.status.success(),
+                "fixture generation failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(path)
+        };
+        let source = render("original.mp4", &[])?;
+        let rescaled = render("rescaled.mp4", &["-video_track_timescale", "90000"])?;
+        let gap = render("gap.mp4", &["-vf", r"setpts=PTS+3*gte(N\,375)"])?;
+        let verify = |a: &Path, b: &Path| crate::image::special_media::verify_delivery(a, b, false);
+        verify(&source, &rescaled)?;
+        let error = verify(&source, &gap).unwrap_err();
+        assert!(error.to_string().contains("全片时间轴"), "{error:#}");
+        assert!(verify(&gap, &gap).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn timeline_validates_last_audio_frame_and_rejects_drift() -> Result<()> {
+        let mut json = inventory("1/24");
+        json["streams"].as_array_mut().unwrap().push(json!({"codec_type":"audio","index":1,"channels":2,"time_base":"1/48000","sample_rate":"48000"}));
+        let first = frames(2, 1, |_, s| s);
+        let audio = |pts: i64| {
+            format!(
+                "[FRAME]\nstream_index=1\npts={pts}\nduration=1000\nsample_fmt=fltp\nnb_samples=1000\nchannels=2\nchannel_layout=stereo\n[/FRAME]\n"
+            )
+        };
+        let clean = first.clone() + &audio(0) + &audio(1000);
+        let check = |out: &str| verify_records(clean.as_bytes(), out.as_bytes(), &json, &json);
+        assert_eq!(check(&clean)?, 2);
+        assert!(check(&first).is_err());
+        assert!(check(&(first.clone() + &audio(0))).is_err());
+        assert!(check(&(first.clone() + &audio(0) + &audio(1050))).is_err());
+        assert!(check(&(first + &audio(0) + &audio(1000).replace("stereo", "mono"))).is_err());
+        Ok(())
+    }
+}

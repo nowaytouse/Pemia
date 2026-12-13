@@ -2009,6 +2009,9 @@ const ARCHIVAL_RAW_EXTENSIONS: &[&str] = &[
 const RAW_ARCHIVE_REASON: &str = "Camera RAW source retained byte-for-byte: pixel JXL cannot preserve sensor, CFA, or maker-note archive data";
 
 fn archival_original_only_reason(input: &Path) -> anyhow::Result<Option<&'static str>> {
+    if let Some(reason) = foundation::image::special_media::advanced_original_only(input)? {
+        return Ok(Some(reason));
+    }
     let extension =
         foundation::media_conversion_gate::path_extension_lowercase_or_empty_unchecked(input);
     let reason = if matches!(extension.as_str(), "svg" | "svgz") {
@@ -2283,6 +2286,44 @@ mod conversion_result_adapter_tests {
             original,
             config.delivery_settings_id(false, Some(&runtime))?
         );
+        Ok(())
+    }
+
+    #[test]
+    fn special_media_fast_img_retains_auxiliary_jpeg_without_starting_an_encoder()
+    -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("image.jpg");
+        image::RgbImage::new(8, 8).save(&source)?;
+        let jpeg = std::fs::read(&source)?;
+        let original = [&jpeg[..2], b"\xff\xe2\0\x06MPF\0", &jpeg[2..]].concat();
+        std::fs::write(&source, &original)?;
+        for strategy in ["jxl", "avif"] {
+            let job = super::FastImgTranscodeJob {
+                source: source.clone(),
+                src_hash: foundation::common_utils::calculate_blake3_hash(&source)?,
+                rel_key: "image.jpg".into(),
+                out_rel_key: format!("image.{strategy}"),
+                shortest_path: super::ShortestPathFlag(false),
+            };
+            let output = root.path().join("output");
+            let result = super::fast_img_run_encode_job_inner(
+                &job,
+                root.path(),
+                &output,
+                1,
+                false,
+                false,
+                strategy,
+            )?;
+            let super::FastImgTranscodeOutcome::Skipped(proof) = result else {
+                anyhow::bail!("protected original should be retained");
+            };
+            assert!(proof.reason.contains("MPF"));
+            assert_eq!(proof.src_hash, job.src_hash);
+            assert_eq!(std::fs::read(&source)?, original);
+            assert!(!output.exists());
+        }
         Ok(())
     }
 
@@ -5640,6 +5681,35 @@ struct FastImgSourceInventory {
 }
 
 impl FastImgSourceInventory {
+    // Freeze the complete scan for resume (including an explicit later switch
+    // to Photos), then derive the work authorized for this run. An original
+    // without a local derivative must never enter import or source cleanup.
+    fn select_delivery(
+        &mut self,
+        root: &Path,
+        destination: ShortestPathFlag,
+    ) -> anyhow::Result<()> {
+        if destination.0 || self.modern_lossy_candidates.is_empty() {
+            return Ok(());
+        }
+        println!(
+            "[RETAIN  ] 本地输出已保留 {} 个无需转换的原格式文件，不访问照片图库",
+            self.modern_lossy_candidates.len()
+        );
+        self.ignored.append_exclusions(
+            root,
+            self.modern_lossy_candidates
+                .drain(..)
+                .map(|candidate| {
+                    (
+                        candidate.path,
+                        fast_img_ignored::IgnoredReason::ModernTierNotAdmitted,
+                    )
+                })
+                .collect(),
+        )
+    }
+
     fn admission_plan(&self, root: &Path) -> anyhow::Result<FastImgAdmissionPlan> {
         let mut sidecars = fast_img_observe_admission_sidecars(
             root,
@@ -5817,6 +5887,25 @@ fn fast_img_observe_admission_sidecars(
     Ok(result)
 }
 
+// Use the indexed companion observed at admission. Re-scanning a large
+// directory once per image would make this check quadratic.
+fn fast_img_protected_sidecar(
+    root: &Path,
+    xmp: Option<&FastImgAdmissionSidecar>,
+    retry: Option<&foundation::fast_img_store::FailedRetrySidecar>,
+) -> anyhow::Result<bool> {
+    use foundation::fast_img_store::FailedRetrySidecar;
+    let path = match (xmp, retry) {
+        (Some(FastImgAdmissionSidecar::Present { relative_path, .. }), _)
+        | (_, Some(FailedRetrySidecar::Present { relative_path, .. })) => relative_path,
+        _ => return Ok(false),
+    };
+    let rel = fast_img_checked_rel_path(path)?;
+    foundation::pipeline::verification::validate_no_symlink_components(root, &rel)
+        .map_err(anyhow::Error::msg)?;
+    foundation::image::special_media::sidecar_reason(&root.join(rel)).map(|r| r.is_some())
+}
+
 fn fast_img_check_primary_delivery_admission(
     marker: &WorkingCopyMarker,
     source_jpegs: &[PathBuf],
@@ -5879,6 +5968,11 @@ fn fast_img_check_primary_delivery_admission(
     }
     let sources = sources.into_iter().collect::<Vec<_>>();
     for (rel, observed) in fast_img_observe_admission_sidecars(&marker.src_dir, &sources, &[])? {
+        anyhow::ensure!(
+            !current_sources.contains(&marker.src_dir.join(&rel))
+                || !fast_img_protected_sidecar(&marker.src_dir, Some(&observed.xmp), None)?,
+            "已保存的转换结果无法证明 XMP 中的全景、动态照片或辅助图像信息可用，保留原件"
+        );
         anyhow::ensure!(
             !current_sources.contains(&marker.src_dir.join(&rel))
                 || expected_xmp(&rel).is_none_or(|xmp| xmp == &observed.xmp),
@@ -6666,6 +6760,16 @@ impl FastImgRetryPlan {
             input.source_jpegs.len(),
             input.source_hashes,
         )?;
+        // Older tasks can have matching bytes and a passed Gate 1 even when
+        // the target reader cannot present the original auxiliary data.
+        for (rel, entry) in &marker.blake3_log {
+            if entry.src != entry.out && input.source_hashes.contains_key(rel) {
+                foundation::batch_control::checkpoint()?;
+                let source = input.src_dir.join(fast_img_checked_rel_path(rel)?);
+                foundation::image::special_media::require_replaceable(&source)
+                    .with_context(|| format!("旧任务的转换结果无法证明显示效果一致，已暂停复用和清理。请保留原件并重新开始处理 {rel}"))?;
+            }
+        }
         let mut stage = if self.resume_local_delivery {
             FastImgStageName::Gate1Passed
         } else if self.primary == FastImgPrimaryResume::RecheckGate1 {
@@ -7236,6 +7340,7 @@ fn run_fast_img_with_format_resolver(
             .len()
             .saturating_sub(inventory.scan_failures.len());
     }
+    inventory.select_delivery(&src_dir, shortest_path)?;
     // Narrow VID only admits original animated GIF and HEVC MOV sources.
     let animation_delivery = fast_vid_original::ArchiveAnimations::default();
     inventory.ignored.append_exclusions(&src_dir, excluded)?;
@@ -7341,13 +7446,15 @@ fn run_fast_img_with_format_resolver(
             shortest_path,
             &mut retry_requested,
         )?;
-        if fast_img_try_finish_tier2_delivery(
-            &mut existing_marker,
-            &marker_context,
-            dry_run,
-            retry_requested,
-            &mut removed_source_files,
-        )? {
+        if shortest_path.0
+            && fast_img_try_finish_tier2_delivery(
+                &mut existing_marker,
+                &marker_context,
+                dry_run,
+                retry_requested,
+                &mut removed_source_files,
+            )?
+        {
             return Ok(());
         }
 
@@ -9184,6 +9291,11 @@ fn fast_img_run_encode_job_inner(
     fast_img_verify_source_hash_unchanged(&job.source, &job.src_hash)
         .context("fast-img source identity at encode admission")?;
     foundation::media_conversion_gate::reject_suspected_apate_wrapper(&job.source)?;
+    if let Some(reason) = foundation::image::special_media::original_only(&job.source)? {
+        return Ok(FastImgTranscodeOutcome::Skipped(
+            fast_img_skipped_source_proof(job, reason.to_owned())?,
+        ));
+    }
     let relative_output = fast_img_checked_rel_path(&job.out_rel_key)?;
     foundation::pipeline::verification::validate_no_symlink_components(
         working_copy,
@@ -9212,6 +9324,11 @@ fn fast_img_run_encode_job_inner(
                     sidecar.display()
                 )
             })?;
+            if let Some(reason) = foundation::image::special_media::sidecar_reason(&sidecar)? {
+                return Ok(FastImgTranscodeOutcome::Skipped(
+                    fast_img_skipped_source_proof(job, format!("XMP 伴随文件。{reason}"))?,
+                ));
+            }
             foundation::log_detail!(&format!(
                 "FastImg AVIF Meme Mode will strip embedded metadata and remove the validated XMP sidecar only after delivery proof: {}",
                 sidecar.display()
@@ -11058,6 +11175,9 @@ fn fast_img_preflight_verified_source_deletion(
                     "fast-img source delete gate source hash drifted for {}",
                     source.display()
                 );
+            }
+            if source_hash != output_hash {
+                foundation::image::special_media::require_replaceable(&source)?;
             }
         }
         let candidate = FastImgSourceDeleteCandidate {
@@ -14748,6 +14868,36 @@ fn fast_img_run_encode_phase(mut context: FastImgEncodeContext<'_>) -> anyhow::R
                             reason: "encode admission unexpectedly cancelled".to_owned(),
                             reason_code: None,
                         })?;
+                    let protected_sidecar = fast_img_protected_sidecar(
+                        src_dir,
+                        admissions
+                            .as_ref()
+                            .and_then(|plan| plan.get(&job.rel_key))
+                            .and_then(|row| row.xmp.as_ref()),
+                        retry
+                            .as_ref()
+                            .and_then(|ctx| ctx.admissions().get(&job.rel_key))
+                            .map(|row| &row.xmp),
+                    )
+                    .and_then(|protected| {
+                        protected
+                            .then(|| {
+                                fast_img_skipped_source_proof(
+                                    job,
+                                    "XMP 伴随文件含全景、动态照片或辅助图像信息，保留原件".into(),
+                                )
+                            })
+                            .transpose()
+                    })
+                    .map_err(|error| FastImgTranscodeError {
+                        rel_key: job.rel_key.clone(),
+                        src_hash: job.src_hash.clone(),
+                        reason: format!("检查特殊媒体伴随文件失败，保留原件 {error:#}"),
+                        reason_code: None,
+                    })?;
+                    if let Some(proof) = protected_sidecar {
+                        return Ok(FastImgTranscodeOutcome::Skipped(proof));
+                    }
                     let stage = fast_img_publication::new_stage(working_copy, &job.out_rel_key)
                         .map_err(|error| FastImgTranscodeError {
                             rel_key: job.rel_key.clone(),
@@ -14965,6 +15115,7 @@ fn fast_img_deliver_modern_lossy_static_tier(
     if candidates.is_empty() && !marker.tier2_in_progress {
         return Ok((0, 0, 0));
     }
+    foundation::delivery_codec_strategy::check_photos_intent(true)?;
     foundation::fast_img_store::require_resolved_photos_repair(marker)?;
     foundation::fast_img::bind_marker_to_selected_photos_library(marker)?;
     marker.tier2_in_progress = true;
@@ -16108,6 +16259,10 @@ fn fast_img_run_verification_and_delivery_pipeline_inner(
     let output_format = foundation::delivery_codec_strategy::strategy_to_format_kind(strategy);
     let local_only =
         fast_img_post_gate1_policy(shortest_path) == FastImgPostGate1Policy::LocalOnlyDelivery;
+    anyhow::ensure!(
+        !local_only || (modern_lossy_candidates.is_empty() && !marker.tier2_in_progress),
+        "PEMIA_DELIVERY_MISMATCH: 本地任务包含待导入的照片原件，已在交付和清理前停止"
+    );
     if expected_count == 0 && modern_lossy_candidates.is_empty() {
         foundation::batch_control::acknowledge_final_verification_not_applicable()?;
     }
@@ -23576,6 +23731,37 @@ mod fast_img_hardening_tests {
             fast_img_post_gate1_policy(ShortestPathFlag(false)),
             FastImgPostGate1Policy::LocalOnlyDelivery
         );
+    }
+
+    #[test]
+    fn local_delivery_excludes_originals_before_cleanup_but_preserves_photos_choice()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let mut inventory = super::scan_fast_img_sources(&[], &root, "jxl")?;
+        let file = root.join("original.avif");
+        std::fs::write(&file, b"synthetic original")?;
+        inventory
+            .modern_lossy_candidates
+            .push(super::ModernLossyStaticCandidate {
+                path: file.clone(),
+                rel_path: "original.avif".into(),
+                format: super::FormatKind::Avif,
+                blake3: foundation::common_utils::calculate_blake3_hash(&file)?,
+            });
+        let plan = inventory.admission_plan(&root)?;
+        inventory.select_delivery(&root, ShortestPathFlag(true))?;
+        assert_eq!(inventory.modern_lossy_candidates.len(), 1);
+        assert_eq!(inventory.ignored.count(), 0);
+        inventory.select_delivery(&root, ShortestPathFlag(false))?;
+        assert!(inventory.modern_lossy_candidates.is_empty());
+        assert_eq!(inventory.ignored.count(), 1);
+        assert_eq!(
+            plan["original.avif"].route,
+            super::FastImgAdmissionRoute::Original
+        );
+        assert_eq!(std::fs::read(&file)?, b"synthetic original");
+        Ok(())
     }
 
     #[test]

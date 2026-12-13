@@ -1656,6 +1656,11 @@ fn safe_delete_original_checked(
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
     }
 
+    if source.blake3() != delivery.blake3() {
+        crate::image::special_media::verify_advanced_replacement(input, output)
+            .map_err(io::Error::other)?;
+    }
+
     if std::env::var_os("PEMIA_VERIFY_IN_PLACE_REMOVAL").as_deref()
         == Some(std::ffi::OsStr::new("1"))
     {

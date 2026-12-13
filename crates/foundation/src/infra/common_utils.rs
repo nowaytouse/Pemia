@@ -629,7 +629,11 @@ pub fn find_box_data_recursive(data: &[u8], box_type: [u8; 4]) -> Option<&[u8]> 
 #[must_use]
 pub fn find_all_box_data_recursive(data: &[u8], box_type: [u8; 4]) -> Vec<&[u8]> {
     let mut results = Vec::new();
-    if collect_box_data_recursive(data, box_type, 0, &mut results) {
+    if visit_isobmff_boxes(data, 0, &mut |kind, payload| {
+        if kind == box_type {
+            results.push(payload);
+        }
+    }) {
         results
     } else {
         Vec::new()
@@ -699,16 +703,16 @@ const fn is_isobmff_container(box_type: [u8; 4]) -> bool {
             | b"meta"
             | b"iprp"
             | b"ipco"
+            | b"grpl"
             | b"moof"
             | b"traf"
     )
 }
 
-fn collect_box_data_recursive<'a>(
+pub(crate) fn visit_isobmff_boxes<'a>(
     data: &'a [u8],
-    box_type: [u8; 4],
     depth: u32,
-    results: &mut Vec<&'a [u8]>,
+    visit: &mut impl FnMut([u8; 4], &'a [u8]),
 ) -> bool {
     if depth >= 32 {
         return false;
@@ -719,9 +723,7 @@ fn collect_box_data_recursive<'a>(
         let Some((current_type, payload, next)) = parse_isobmff_box(data, pos) else {
             return false;
         };
-        if current_type == box_type {
-            results.push(payload);
-        }
+        visit(current_type, payload);
         if is_isobmff_container(current_type) {
             let children = if current_type == *b"meta" {
                 let Some(children) = payload.get(4..) else {
@@ -731,7 +733,7 @@ fn collect_box_data_recursive<'a>(
             } else {
                 payload
             };
-            if !collect_box_data_recursive(children, box_type, depth + 1, results) {
+            if !visit_isobmff_boxes(children, depth + 1, visit) {
                 return false;
             }
         }

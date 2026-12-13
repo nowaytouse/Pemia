@@ -114,6 +114,7 @@ pub(super) fn prepare_locked<'a>(
         .map(|(rel, _)| source.join(rel))
         .collect::<Vec<_>>();
     let index = crate::metadata::XmpSidecarIndex::capture_xmp_and_aae(&paths)?;
+    let mut paired = crate::live_photo::LivePhotoScan::default();
     let mut verified = Vec::with_capacity(items.len());
     for (relative, (_, before)) in items {
         crate::batch_control::checkpoint()?;
@@ -130,6 +131,7 @@ pub(super) fn prepare_locked<'a>(
         crate::pipeline::verification::validate_no_symlink_components(&output, Path::new(out_rel))
             .map_err(anyhow::Error::msg)?;
         let input = source.join(relative);
+        ensure!(!paired.is_live(&input)?, "实况照片不能凭单个文件的回执清理");
         let delivered = output.join(out_rel);
         ensure!(
             before.matches_observation(&crate::checkpoint::DeliveryInputs::capture(
@@ -146,6 +148,7 @@ pub(super) fn prepare_locked<'a>(
         crate::metadata::verify_exact_metadata_copy(&input, &delivered)?;
         if source_proof.blake3() != output_proof.blake3() {
             use crate::image::format_detect::FormatKind;
+            super::special_media::verify_indexed_replacement(&input, &delivered, &index)?;
             if crate::image::format_detect::detect_true_format(&input)? == FormatKind::Jpeg
                 && crate::image::format_detect::detect_true_format(&delivered)? == FormatKind::Jxl
             {
@@ -170,6 +173,7 @@ pub(super) fn prepare_locked<'a>(
             output_proof,
         });
     }
+    paired.verify_unchanged()?;
     Ok(verified)
 }
 
@@ -199,6 +203,7 @@ pub(crate) fn finish_locked(
             source_proof.verify_unchanged()?;
             output_proof.verify_unchanged()?;
             before_delete(&input, &delivered)?;
+            ensure!(crate::live_photo::find_live_companions(&input)?.is_empty(),"清理前发现实况照片伴侣，保留原件");
             let index = crate::metadata::XmpSidecarIndex::capture_xmp_and_aae(std::slice::from_ref(&input))?;
             ensure!(before.matches_observation(&crate::checkpoint::DeliveryInputs::capture(source, &input, &index)?), "source or companion changed during final custody verification");
             source_proof.verify_unchanged()?;
