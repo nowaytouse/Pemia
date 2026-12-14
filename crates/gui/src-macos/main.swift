@@ -3195,6 +3195,12 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
                 } else { fieldView = control }
                 var cells: [NSView] = toggles[field] == nil
                     ? [NSTextField(labelWithString: field.title), fieldView] : [control, NSView()]
+                if field == .mergeXmp {
+                    let note = NSTextField(wrappingLabelWithString: localized("settings.mergeXmp.help"))
+                    note.font = .systemFont(ofSize: 11)
+                    note.textColor = .secondaryLabelColor
+                    cells[1] = note
+                }
                 if developer && field.runtimeKey != nil {
                     let source = NSButton()
                     source.image = NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)
@@ -3209,17 +3215,12 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
                     cells.append(source)
                 } else if developer { cells.append(NSView()) }
                 let row = grid.addRow(with: cells)
-                if toggles[field] != nil { row.mergeCells(in: NSRange(location: 0, length: 2)) }
-                if field == .mergeXmp {
-                    let note = NSTextField(wrappingLabelWithString: localized("settings.mergeXmp.help"))
-                    note.font = .systemFont(ofSize: 11)
-                    note.textColor = .secondaryLabelColor
-                    let info = grid.addRow(with: developer ? [note, NSView(), NSView()] : [note, NSView()])
-                    info.mergeCells(in: NSRange(location: 0, length: 2))
+                if toggles[field] != nil && field != .mergeXmp {
+                    row.mergeCells(in: NSRange(location: 0, length: 2))
                 }
                 rows[field] = row
                 fieldSections[field] = section
-                row.yPlacement = .center
+                row.yPlacement = field == .mergeXmp ? .top : .center
             }
             if section == "performance" { addResourceControls(to: grid) }
             if section == "archive" { addArchiveControls(to: grid) }
