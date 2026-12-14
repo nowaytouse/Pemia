@@ -479,6 +479,25 @@ struct HostError: LocalizedError {
     var errorDescription: String? { message }
 }
 
+private enum ProcessorFailure: LocalizedError {
+    case launch(NSError)
+    case exit(Int32)
+
+    var errorDescription: String? {
+        switch self {
+        case let .launch(error): localized("error.backend_start", error.localizedDescription)
+        case let .exit(status): localized("status.process_exit", status)
+        }
+    }
+
+    var logDescription: String {
+        switch self {
+        case let .launch(error): englishLog("error.backend_start", "\(error.domain) \(error.code)")
+        case let .exit(status): englishLog("status.process_exit", status)
+        }
+    }
+}
+
 private enum ProcessingMode: String, CaseIterable {
     case both
     case imagesOnly
@@ -9416,7 +9435,7 @@ private final class NativeHost {
         }
         catch {
             removeControlFile()
-            onCompletion?(.failure(HostError(message: localized("error.backend_start", error.localizedDescription))))
+            onCompletion?(.failure(ProcessorFailure.launch(error as NSError)))
             return
         }
         activeProcess = process
@@ -9710,7 +9729,7 @@ private final class NativeHost {
             if status == 0 {
                 self.onCompletion?(.success(localized("status.completed")))
             } else {
-                self.onCompletion?(.failure(HostError(message: localized("status.process_exit", status))))
+                self.onCompletion?(.failure(ProcessorFailure.exit(status)))
             }
         }
         if processLogs.isIdle { finish() } else { pendingProcessCompletion = finish }
@@ -13496,7 +13515,8 @@ private final class AppController: NSObject, NSWindowDelegate {
             let uncountedExit = confirmedUncountedExit(host.lastExitStatus, normal: host.lastExitWasNormal)
             func failureMessage(_ render: (String, CVarArg...) -> String) -> String {
                 let issue = error as NSError
-                let exitDiagnostic = host.lastExitStatus.map { render("status.process_exit", $0) }
+                let exitDiagnostic = (error as? ProcessorFailure)?.logDescription
+                    ?? (error as? PhotosAutomationPreflightError)?.logDescription
                     ?? "Processing could not start (\(issue.domain) \(issue.code))"
                 return uncountedExit.map { render($0.titleKey) + "\n" + render($0.reason == WorkerExitWithoutCounts.pendingRepair ? "result.repair_before_cleanup.detail" : "history.no_count_receipt") }
                     ?? repairFailure.map { render($0.incompletePhotosTitleKey) }
@@ -16831,9 +16851,15 @@ private final class AppController: NSObject, NSWindowDelegate {
               batchResults.totals.isEmpty else {
             throw HostError(message: "Latest diagnostics lost their cause, altered counts or overflowed the main layout")
         }
-        processingCompleted(.failure(HostError(message: "Worker exited with code 1")))
+        let launch = ProcessorFailure.launch(NSError(domain: "Synthetic", code: 9,
+            userInfo: [NSLocalizedDescriptionKey: "private launch detail"]))
+        guard launch.logDescription == englishLog("error.backend_start", "Synthetic 9"),
+              launch.errorDescription == localized("error.backend_start", "private launch detail") else {
+            throw HostError(message: "Backend launch diagnostics lost the error code or exposed private details")
+        }
+        processingCompleted(.failure(ProcessorFailure.exit(1)))
         guard latestDiagnostics.failure == "Count status:    MISMATCH",
-              logView.string.contains("Worker exited with code 1") else {
+              logView.string.contains(englishLog("status.process_exit", Int32(1))) else {
             throw HostError(message: "Completion boilerplate replaced the actionable error")
         }
         var boundedDiagnostics = LatestDiagnostics()
@@ -16891,10 +16917,10 @@ private final class AppController: NSObject, NSWindowDelegate {
         clearBatchLog()
         appendLog("[ERROR] synthetic encoder failure\n"
             + #"MFB_BATCH_RESULT={"schema_version":1,"media":"img","succeeded":3,"skipped":1,"failed":1,"ignored":0,"unprocessed":0,"exit_code":1}"#)
-        processingCompleted(.failure(HostError(message: "synthetic exit=1")))
+        processingCompleted(.failure(ProcessorFailure.exit(1)))
         guard statusLabel.stringValue == localized("result.attention_count", "1"), batchResults.hasFailure,
               latestDiagnostics.failure == "[ERROR] synthetic encoder failure",
-              logView.string.contains("synthetic exit=1"),
+              logView.string.contains(englishLog("status.process_exit", Int32(1))),
               logView.string.contains("[RESULT] " + englishLog("result.counts", "3", "1", "1", "0")) else {
             throw HostError(message: "Partial completion hid the failure, exit status or final counts")
         }
