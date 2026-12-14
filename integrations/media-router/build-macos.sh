@@ -10,7 +10,8 @@ for arch in $ARCHS; do
     x86_64) triple=x86_64-apple-darwin; minimum=10.15.7 ;;
     *) echo "unsupported architecture: $arch" >&2; exit 2 ;;
   esac
-  MACOSX_DEPLOYMENT_TARGET=$minimum cargo build --locked --release --manifest-path "$HERE/Cargo.toml" --target-dir "$HERE/target" --target "$triple" -p pemia-media-router
+  MACOSX_DEPLOYMENT_TARGET=$minimum CARGO_TARGET_DIR="$HERE/target" \
+    smart-build "$HERE" --config "$HERE/SmartBuild.toml" --target "$triple"
   inputs+=("$HERE/target/$triple/release/pemia-media-router")
 done
 if [ ${#inputs[@]} -gt 1 ]; then

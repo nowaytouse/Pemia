@@ -187,6 +187,7 @@ jobs:
           ARCHS: arm64
         run: |
           set -euo pipefail
+          export PATH="$RUNNER_TEMP/smart-build/bin:$PATH"
           bash integrations/media-router/build-macos.sh "$RUNNER_TEMP/pemia-media-router"
           "$RUNNER_TEMP/pemia-media-router" --self-test
           ditto -c -k --keepParent "$RUNNER_TEMP/pemia-media-router" Pemia-FluxDown-macos-arm64.zip

@@ -129,6 +129,17 @@ def test_workflows_only_use_the_version_check_and_separate_router_build() -> Non
     assert violations == []
 
 
+def test_router_worker_uses_the_same_pinned_builder() -> None:
+    root = REPO_ROOT / "integrations" / "media-router"
+    recipe = tomllib.loads((root / "SmartBuild.toml").read_text())
+    assert recipe["bins"] == ["pemia-media-router"]
+    launcher = (root / "build-macos.sh").read_text()
+    assert 'smart-build "$HERE" --config "$HERE/SmartBuild.toml" --target "$triple"' in launcher
+    assert "cargo build" not in launcher
+    release = (REPO_ROOT / ".github/workflows/desktop-release.yml").read_text()
+    assert 'export PATH="$RUNNER_TEMP/smart-build/bin:$PATH"' in release
+
+
 def test_desktop_workflows_build_only_the_declared_native_app() -> None:
     recipe = tomllib.loads((REPO_ROOT / "SmartBuild.toml").read_text())
     assert "external" not in recipe
