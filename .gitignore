@@ -291,3 +291,6 @@ target/.tmp_lib/
 *.db-journal
 *.db-wal
 *.db-shm
+
+# Local build receipts and private candidates
+/.smart-build/

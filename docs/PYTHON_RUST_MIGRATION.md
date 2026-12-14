@@ -1,9 +1,8 @@
 # Python to Rust Migration Contract
 
-Production and CI orchestration are Rust-first; release tooling and
-non-training developer commands are Rust only. Python is retained solely
-inside the training/ML implementation and in tests or fuzz harnesses that
-exercise that ecosystem.
+Production and CI orchestration are Rust-first. The macOS app uses a
+standalone Rust builder. Python is retained for training, tests, fuzz
+harnesses and a read-only version and recipe check.
 
 ## Completion status (2026-08-08)
 
@@ -11,10 +10,9 @@ The operational migration is physically complete:
 
 - Every retired operational Python entry point is absent from
   `crates/dev/scripts` and has a canonical Rust binary.
-- Active workflows invoke Rust tools and do not execute script files.
-- Release archives package Rust tools plus only the explicitly allowlisted ML
-  workers: `quality_regression_model.py`, `loop_intent_clustering.py`, and their
-  shared `fastmode_paths.py` helper.
+- The desktop app workflows install the same locked Rust builder.
+- Desktop archives contain the native app, the workers and the resources
+  listed in `SmartBuild.toml`. Training scripts stay in the source tree.
 - `mfb_logger.py` was removed because it had no repository caller; logging is
   owned by the Rust infrastructure logger.
 - The non-executable Python runtime-gate dictionary was converted to the
@@ -23,7 +21,7 @@ The operational migration is physically complete:
 The exact file boundary is locked by
 `crates/dev/scripts/tests/test_python_rust_migration_contract.py`: it rejects a
 return of any retired Python tool, requires every Rust replacement, and fails
-if a new top-level Python script is not in the training/ML allowlist.
+if a new top-level Python script is outside the training and version-check allowlist.
 
 ## Canonical commands
 
@@ -33,7 +31,7 @@ if a new top-level Python script is not in the training/ML allowlist.
 | Full repository checks        | `cargo run --locked -p dev --bin check_all -- <options>`     | `check_all <options>`     |
 | Dependency installation       | `cargo run --locked -p dev --bin install_deps -- <options>`  | `install_deps <options>`  |
 | iCloud Photos import          | `cargo run --locked -p dev --bin icloud_import -- <options>` | `icloud_import <options>` |
-| Incremental application build | `cargo run --locked -p dev --bin smart_build -- <options>`   | `smart_build <options>`   |
+| Incremental application build | [Standalone CLI](../README.md#building-on-macos) | `smart-build`   |
 
 Rust training orchestration may invoke Python-native ML workers. That is an
 implementation boundary, not a second public command surface.
@@ -42,11 +40,9 @@ implementation boundary, not a second public command surface.
 
 - CI media dependency bootstrap is a standalone Rust binary compiled directly
   with `rustc`, avoiding a Cargo/native-library bootstrap cycle.
-- Active GitHub workflows do not invoke `.py`, `.sh`, or `.bash` script files.
-- `check_all --fix` owns source formatting; `kondo` cache cleanup belongs to
-  `smart_build --clean`.
-- Packaged ML workers use an explicit allowlist instead of recursively copying
-  `crates/dev/scripts`.
+- CI checks versions with `check_version.py`. The separate media-router worker uses its own `build-macos.sh`.
+- `check_all --fix` owns source formatting. App builds leave the Cargo cache in place.
+- Both desktop workflows build the app with the commit in `SmartBuild.lock`.
 
 ## Physically retired operational Python
 
@@ -97,7 +93,7 @@ is the explicit four-family launcher. Merging them would mix distinct lifecycle
 boundaries without deleting Python-native work. `mfb_ui_tokens.py` remains the
 shared `NO_COLOR`/symbol contract imported by the first two scripts, so deleting
 it would reintroduce duplicated UI policy. Conversely, the uncalled macOS
-`src-macos/build.sh` was deleted because Rust `smart_build --gui` already owns
+`src-macos/build.sh` was deleted because the standalone `smart-build` CLI already owns
 the complete compile, resource, validation, signing, and bundle flow.
 
 ## Removal gate

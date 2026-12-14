@@ -208,7 +208,7 @@ lto = "thin"
 opt-level = 3
 codegen-units = 1
 panic = "abort"
-# Preserve linker layout. Smart Build applies native stripping to final macOS executables.
+# Preserve linker layout for the signed macOS executables.
 strip = "none"
 overflow-checks = true
 

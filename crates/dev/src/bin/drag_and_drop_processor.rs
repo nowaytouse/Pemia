@@ -372,7 +372,7 @@ fn cli_binary(project_root: &Path, name: &str) -> PathBuf {
         // executable.
         project_root.join(name)
     } else {
-        // smart_build always produces release binaries, regardless of how
+        // Workspace builds produce release binaries, regardless of how
         // drag_and_drop_processor was compiled
         project_root.join("target").join("release").join(name)
     }
@@ -552,32 +552,17 @@ fn verify_database_mandatory(project_root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Trigger `smart_build` if a required release binary is absent.
-fn smart_build_command(project_root: &Path, needs_img: bool, needs_vid: bool) -> Command {
-    let smart_build_bin = cli_binary(project_root, "smart_build");
-    let mut command = if smart_build_bin.is_file() {
-        Command::new(smart_build_bin)
-    } else {
-        let mut cargo = Command::new("cargo");
-        cargo.args([
-            "run",
-            "--release",
-            "--locked",
-            "-p",
-            "dev",
-            "--bin",
-            "smart_build",
-            "--",
-        ]);
-        cargo
-    };
-
-    // Tool launch should stay incremental and must never refresh dependencies.
-    command.args(["--rust-only", "--verify"]);
-    if needs_img && !needs_vid {
-        command.arg("--img");
-    } else if needs_vid && !needs_img {
-        command.arg("--vid");
+/// Only development checkouts can rebuild missing workers. Never touch the installed app.
+fn worker_build_command(project_root: &Path, needs_img: bool, needs_vid: bool) -> Command {
+    let mut command = Command::new("cargo");
+    command
+        .args(["build", "--release", "--locked", "--target-dir"])
+        .arg(project_root.join("target"))
+        .args(["-p", "dev", "--bin", "verify"]);
+    for (needed, name) in [(needs_img, "img"), (needs_vid, "vid")] {
+        if needed {
+            command.args(["-p", name, "--bin", name]);
+        }
     }
     command
 }
@@ -617,33 +602,33 @@ fn ensure_tools_ready(project_root: &Path, mode: &LaunchMode) -> Result<()> {
     }
 
     eprintln!(
-        "{} Required release binary is missing; running smart_build…",
+        "{} Required release binary is missing; running cargo build…",
         pick_symbol("⚙️", "[BUILD]")
     );
 
-    let status = smart_build_command(project_root, needs_img, needs_vid)
+    let status = worker_build_command(project_root, needs_img, needs_vid)
         .current_dir(project_root)
         .status()
-        .context("run smart_build")?;
+        .context("run cargo build")?;
     if !status.success() {
-        bail!("smart_build failed — check the logs and retry");
+        bail!("cargo build failed — check the logs and retry");
     }
 
     if needs_img && !img_bin.is_file() {
         bail!(
-            "smart_build completed but img binary is still missing: {}",
+            "cargo build completed but img binary is still missing: {}",
             img_bin.display()
         );
     }
     if needs_vid && !vid_bin.is_file() {
         bail!(
-            "smart_build completed but vid binary is still missing: {}",
+            "cargo build completed but vid binary is still missing: {}",
             vid_bin.display()
         );
     }
     if !verify_bin.is_file() {
         bail!(
-            "smart_build completed but verify binary is still missing: {}",
+            "cargo build completed but verify binary is still missing: {}",
             verify_bin.display()
         );
     }
@@ -10185,38 +10170,26 @@ mod tests {
     }
 
     #[test]
-    fn smart_build_uses_release_launcher_without_dependency_update() {
-        let temp = tempfile::tempdir().unwrap();
-        let launcher = temp.path().join("target/release/smart_build");
-        std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
-        std::fs::File::create(&launcher).unwrap();
-
-        let command = smart_build_command(temp.path(), true, false);
-        assert_eq!(command.get_program(), launcher.as_os_str());
-        let args = command
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        assert!(args.iter().any(|i: &String| i == "--rust-only"));
-        assert!(args.iter().any(|i: &String| i == "--img"));
-        assert!(args.iter().any(|i: &String| i == "--verify"));
-        assert!(!args.iter().any(|i: &String| i == "--update"));
-    }
-
-    #[test]
-    fn smart_build_falls_back_to_cargo_when_launcher_is_missing() {
-        let temp = tempfile::tempdir().unwrap();
-        let command = smart_build_command(temp.path(), false, true);
-        assert_eq!(command.get_program(), "cargo");
-        let args = command
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        assert!(args.iter().any(|i: &String| i == "--locked"));
-        assert!(args.iter().any(|i: &String| i == "--rust-only"));
-        assert!(args.iter().any(|i: &String| i == "--vid"));
-        assert!(args.iter().any(|i: &String| i == "--verify"));
-        assert!(!args.iter().any(|i: &String| i == "--update"));
+    fn missing_workspace_workers_only_build_requested_targets() {
+        for (img, vid) in [(true, false), (false, true), (true, true)] {
+            let root = Path::new("/repo");
+            let command = worker_build_command(root, img, vid);
+            assert_eq!(command.get_program(), "cargo");
+            let args: Vec<_> = command.get_args().collect();
+            assert!(args.iter().any(|arg| *arg == "--locked"));
+            assert!(
+                args.windows(2)
+                    .any(|v| v[0] == "--target-dir" && v[1] == root.join("target"))
+            );
+            let bins: Vec<_> = args
+                .windows(2)
+                .filter(|v| v[0] == "--bin")
+                .map(|v| v[1])
+                .collect();
+            for (name, expected) in [("img", img), ("vid", vid), ("verify", true)] {
+                assert_eq!(bins.iter().any(|bin| *bin == name), expected);
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]

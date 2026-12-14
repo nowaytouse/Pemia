@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Build the macOS app with a pinned standalone Smart Build CLI and a shared recipe for local, nightly and release builds.
 - Show the build revision alongside the base version in Pemia and both media workers. A new Git commit refreshes the bundle even when its source tree is unchanged.
 - Move JPEG extraction from reversible JXL files to Krokiet. Remove local export from the app, launcher, image command and media router. Keep Photos recoverability audits and internal verification.
 

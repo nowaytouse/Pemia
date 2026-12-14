@@ -11,7 +11,6 @@ import tempfile
 from pathlib import Path
 
 MFB_DEFAULT_HOME_DIRNAME = ".pemia"
-FAST_IMG_FORCE_SMART_BUILD = False
 
 
 def default_mfb_state_root() -> Path:

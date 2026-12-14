@@ -1,0 +1,71 @@
+# The standalone CLI builds this workspace directly. No project build hook.
+packages = ["img", "vid", "dev"]
+bins = [
+    "img", "vid", "verify", "cache_cleaner", "database_manager",
+    "collect_optimized", "merge_xmp", "icloud_import", "drag_and_drop_processor",
+]
+target_dir = "target"
+cdylib = "foundation"
+inputs = [
+    "Cargo.toml", "Cargo.lock", "SmartBuild.lock", "rust-toolchain.toml", ".cargo/config.toml",
+    "crates/foundation/src", "crates/foundation/Cargo.toml", "crates/foundation/build.rs",
+    "crates/img/src", "crates/img/Cargo.toml",
+    "crates/vid/src", "crates/vid/Cargo.toml",
+    "crates/dev/src", "crates/dev/Cargo.toml", "vendor", ".python-version",
+    "crates/dev/build.rs", "crates/img/build.rs", "crates/vid/build.rs",
+]
+
+[app]
+name = "Pemia"
+identifier = "com.modernformatboost.app"
+swift = [
+    "crates/gui/src-macos/main.swift",
+    "crates/gui/src-macos/ApplicationSession.swift",
+    "crates/gui/src-macos/ProcessingHistory.swift",
+    "crates/gui/src-macos/ProcessingIgnored.swift",
+    "crates/gui/src-macos/PreflightInspector.swift",
+    "crates/gui/src-macos/ProcessingGuide.swift",
+]
+resources = [
+    "docs/LICENSES.json", "docs/THIRD_PARTY_NOTICES.txt", "LICENSE",
+    "crates/gui/src-macos/icon.icns", "crates/gui/src-macos/icon.svg",
+    "crates/gui/src-macos/icon-img.svg", "crates/gui/src-macos/icon-vid.svg",
+]
+self_test = ["--self-test"]
+
+[app.macos]
+plist = "crates/gui/src-macos/Info.plist"
+entitlements = "crates/gui/src-macos/entitlements.plist"
+signing_identity = "MFB-Dev-Signing"
+minimum_system = "27.0"
+cargo_version = true
+require_localized_info = true
+revision_key = "PemiaBuildRevision"
+swift_version = "5"
+frameworks = ["AppKit", "CoreServices", "UserNotifications"]
+workers_in_resources = true
+library_in_resources = true
+resource_dirs = ["crates/gui/src-macos/Resources"]
+test_identifier = "com.modernformatboost.self-test"
+test_state_env = ["MFB_HOME_ROOT", "MFB_LOG_DIR", "MFB_LOG_DIRECTORY", "PEMIA_HOME_ROOT"]
+
+[app.macos.catalogs]
+en = "crates/gui/src-macos/Locales/en.json"
+zh-Hans = "crates/gui/src-macos/Locales/zh-Hans.json"
+ja = "crates/gui/src-macos/Locales/ja.json"
+
+[[app.macos.helpers]]
+name = "MFB Photos Import"
+plist = "crates/gui/src-macos/PhotosImportHelper-Info.plist"
+swift = ["crates/gui/src-macos/PhotosImportHelper.swift"]
+frameworks = ["Photos"]
+inherit_branding = true
+parse_as_library = true
+warnings_as_errors = true
+
+[app.coordination]
+# These names match the live runtime protocol, including the legacy lock namespace.
+lock_directory = "Library/Application Support/Modern Format Boost/locks"
+flock = ["production-task.lock"]
+record_locks = ["native-photos.lock"]
+quit_notification = "org.pemia.smart-build.quit-if-idle"

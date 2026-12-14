@@ -2247,7 +2247,7 @@ xcrun swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
   crates/dev/native-qa/BackgroundBuildObserver.swift -o "$qa_root/observer"
 "$qa_root/observer" --self-test
 "$qa_root/observer" "$qa_root/report" /usr/bin/env \
-  cargo run --locked --release -p dev --bin smart_build -- --gui
+  smart-build --stage
 ```
 
 The command must actually run the private native self-test; a skipped GUI build
@@ -2263,20 +2263,18 @@ command completion cannot pass. Activation, visible windows and non-prohibited
 policy observations remain failures after termination. The original native
 presentation guard remains authoritative for activity between external samples.
 
-Smart Build's `--gui` asks Cargo to check all bundled Rust tools in one
-incremental build, including the cache tool and launcher. Cargo can reuse
-current outputs. An output timestamp can be newer than a source edit that
-occurred during linking, so timestamps alone cannot select the Rust targets
-for App publication. Before signing and publishing, Smart Build also checks
-for further source changes. On macOS it also compares the built and signed
-Rust tools' Mach-O UUIDs. A Rust-only update reuses the native host and
-refreshes the signed App resources.
+The [standalone CLI](../../../README.md#building-on-macos) reads
+`SmartBuild.toml` for both local and hosted builds. It asks Cargo for all
+bundled executables together and builds the dynamic library separately.
+It verifies signed Mach-O identities and rechecks the inputs and artifacts
+after the isolated background self-test. A Rust-only change can reuse
+the Swift host. The local receipt in `.smart-build/` binds the recipe,
+revision, declared source files and signed contents.
 
-The native host's completion record binds the Swift sources, bundle
-resources, localizations and application version used for its build. An
-older completion record triggers one native rebuild. Smart Build checks the
-inputs after the background self-test and compares the staged record again
-before publishing the GUI.
+Before replacing the app, Smart Build holds the production and native
+Photos locks and asks a running host to exit only when idle. A busy writer
+or helper defers publication. Use `smart-build --check` to compare the
+installed app and declared inputs with the receipt.
 
 ## IMG Tool Runtime Lifetime
 

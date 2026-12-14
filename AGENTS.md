@@ -10,4 +10,4 @@ A private index may be available at `${XDG_STATE_HOME:-~/.local/state}/project-i
 
 ## macOS App builds
 
-Use `cargo run --locked --release -p dev --bin smart_build -- --gui` for an incremental refresh of the repository's native App. Keep bundle assembly, signing, verification, and publication in Smart Build. A direct Cargo build verifies Rust compilation only.
+Install the pinned standalone CLI as described in README.md. Use `smart-build` for an incremental refresh of the repository's native App. Keep bundle assembly, signing, verification, and publication in Smart Build. A direct Cargo build verifies Rust compilation only.

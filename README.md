@@ -34,10 +34,14 @@ GUI diagnostics default to warnings. File logging defaults to debug. Both thresh
 
 ## Building on macOS
 
-From the checkout, use the project’s Smart Build command. It builds the workers, assembles the native app, signs it, verifies the bundle and publishes it in the project directory.
+Install [Smart Build](https://github.com/nowaytouse/smart-build) from the repository root once and again when [SmartBuild.lock](SmartBuild.lock) changes. Run `smart-build` for subsequent builds. The [recipe](SmartBuild.toml) declares the workers, native host, Photos helper, signing, resources and production locks.
 
 ```sh
-cargo run --locked --release -p dev --bin smart_build -- --gui
+cargo install --locked --git https://github.com/nowaytouse/smart-build.git --rev "$(cat SmartBuild.lock)" smart-build
+smart-build
+smart-build --check
 ```
 
-The macOS build uses Homebrew codec libraries, including x264, vvenc, vvdec and libheif. Media operations also use external tools such as cjxl, djxl, ffmpeg and ExifTool. Install the required tools and libraries before opening the app. A local build requires a code-signing identity. See the [documentation map](docs/README.md) and [license](LICENSE).
+The macOS build uses Homebrew codec libraries, including x264, vvenc, vvdec and libheif. Media operations also use external tools such as cjxl, djxl, ffmpeg and ExifTool. Install the required tools and libraries before opening the app. Local builds default to the configured certificate. Set `CODESIGN_IDENTITY` for a different certificate, or explicitly use `CODESIGN_IDENTITY=-` for an ad hoc test build. Changing the signer may affect Photos permissions.
+
+Use `smart-build --stage` to inspect a signed candidate without installing it. If this checkout already contains your trusted legacy Pemia.app, use `smart-build --adopt` once in place of the first build. It checks the identity and signature, keeps the previous app under `.smart-build/` and prints its path. Keep that directory for the build receipt. See the [documentation map](docs/README.md), [training commands](docs/PYTHON_RUST_MIGRATION.md) and [license](LICENSE).

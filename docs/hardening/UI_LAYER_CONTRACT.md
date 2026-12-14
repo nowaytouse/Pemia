@@ -35,7 +35,7 @@ covers **how results are shown**, not how they are computed.
 | U14 | Quality-intel `log_summary_header!` uses gate title helpers                                                                                                                                                                                                                                                               | `ui_visual_artifact_audit_title`; `quality_report_headers_use_gate_u14`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | U15 | Path security `Display` errors use `ui_user_facing_error`                                                                                                                                                                                                                                                                 | `path_validator_security_errors_use_gate_u15`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 
-| U16 | The macOS GUI is AppKit-only, follows system/light/dark appearance, ships English/Simplified Chinese/Japanese resources, preserves stable bundle identity/signing/TCC entitlements, and maps to the same CLI/resume contract | Native-host `--self-test`; Rust `smart_build --gui`; `plutil`; bundle dependency inspection must show AppKit/CoreServices and no WebKit |
+| U16 | The macOS GUI is AppKit-only, follows system/light/dark appearance, ships English/Simplified Chinese/Japanese resources, preserves stable bundle identity/signing/TCC entitlements, and maps to the same CLI/resume contract | Native-host `--self-test`; `smart-build --stage`; `plutil`; bundle dependency inspection must show AppKit/CoreServices and no WebKit |
 | U17 | Every operation declares its supported media filter, strategy, ultimate/shortest-path/resume flags, and Photos-TCC requirement. The GUI hides or disables unsupported controls and command construction rejects impossible combinations instead of silently forwarding them. Restore Original JPEG derives local recovery or Photos audit from the selected input path, without a second mode selector; a Photos package exposes a live native folder/album UUID picker. Recovery collection requires an explicit same-kind backup and forwards it without shell interpolation. | Native-host `--self-test` covers fixed FastImg/restore filters, mode-free restore, Photos UUID and recovery-backup argument mapping, impossible-option rejection and path-aware Photos Automation routing |
 
 ## Native operation capabilities
@@ -88,9 +88,9 @@ backend's exact relative-path or UUID identity rule.
 ```bash
 cargo test -p foundation configure_terminal_ux symbols_pick report --lib
 cargo test -p dev --test test_real_silent_fallbacks ui_ -- --test-threads=1
-cargo run --locked --release -p dev --bin smart_build -- --gui
-'target/release/bundle/macos/Pemia.app/Contents/MacOS/Modern Format Boost' --self-test
-otool -L 'target/release/bundle/macos/Pemia.app/Contents/MacOS/Modern Format Boost'
+smart-build --force
+smart-build --check
+otool -L Pemia.app/Contents/MacOS/Pemia
 ```
 
 **Contract 100% (UI layer)** = all commands pass and every row in the compliance matrix has a passing test.
