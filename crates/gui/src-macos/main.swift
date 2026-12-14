@@ -14265,7 +14265,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         appendLog(activity, now: 81)
         guard gateActivity.invalid, fileProgressIndicator.isHidden,
               fileProgressLabel.stringValue == localized("gate.activity.invalid"),
-              latestDiagnostics.warning == "[WARN] " + localized("gate.activity.invalid") else {
+              latestDiagnostics.warning == "[WARN] " + englishLog("gate.activity.invalid") else {
             throw HostError(message: "Contradictory Gate activity was silently accepted")
         }
         appendLog(#"MFB_LOG_PHASE={"schema_version":1,"phase":"processing"}"#, now: 90)
@@ -14398,7 +14398,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         let contradictory = try [0, 2, 1, 3].map { try Self.gateFileFixtureEvent(check: "metadata", processed: $0) }
         appendLog(contradictory.joined(separator: "\n"), now: 22)
         guard batchResults.mandatoryEvidenceConflict,
-              latestDiagnostics.warning == "[WARN] " + localized("gate.activity.invalid"),
+              latestDiagnostics.warning == "[WARN] " + englishLog("gate.activity.invalid"),
               logView.string.contains(englishLog("gate.activity.invalid")) else {
             throw HostError(message: "Batched progress discarded contradictory evidence or its diagnostic")
         }
@@ -16419,7 +16419,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             throw HostError(message: "File observation presentation was folded by diagnostic text instead of exact observation identity")
         }
         appendLog("MFB_FILE_FAILURE={invalid}")
-        guard latestDiagnostics.warning == "[WARN] " + localized("history.batch_issues.invalid"),
+        guard latestDiagnostics.warning == "[WARN] " + englishLog("history.batch_issues.invalid"),
               latestDiagnostics.failure == visibleFailure else {
             throw HostError(message: "Malformed file failure marker hid the previous actionable error")
         }
@@ -16451,7 +16451,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         appendLog(HistoryIgnoredSource.prefix + String(decoding: try JSONEncoder().encode(ignored), as: UTF8.self))
         guard latestDiagnostics.failure == nil, latestDiagnostics.warning == nil,
               !batchResults.hasFailure, batchResults.totals.isEmpty,
-              LogTone.classify(localized("history.ignored.live", ignored.source_path, ignored.userReason)) == .normal,
+              LogTone.classify(englishLog("history.ignored.live", ignored.source_path, ignored.logReason)) == .normal,
               LogTone.classify(HistoryIgnoredSource.prefix + String(decoding: try JSONEncoder().encode(ignored), as: UTF8.self)) == .muted else {
             throw HostError(message: "An ignored record's literal path became a failure or changed media counts")
         }
@@ -17694,6 +17694,8 @@ private func runSelfTest() -> Int32 {
         let mixedLine = mixed.ingest(mixedResult)
         guard mixed.hasPartialSuccess, mixed.hasFailure, !mixed.isIncomplete,
               mixedLine?.hasPrefix("[FAIL]") == true,
+              mixed.logSummary == englishLog("result.counts", "3", "2", "1", "0")
+                + " · " + englishLog("result.unprocessed", "0"),
               !mixed.fastDeliveryIsConfirmed(photos: true, processExit: 1),
               mixed.summary == localized("result.counts", "3", "2", "1", "0")
                 + " · " + localized("result.unprocessed", "0"),
@@ -17756,7 +17758,7 @@ private func runSelfTest() -> Int32 {
         }
         let skipped = #"MFB_BATCH_RESULT={"schema_version":1,"media":"img","succeeded":3,"skipped":2,"failed":0,"ignored":1,"exit_code":0}"#
         let legacyLine = results.ingest(skipped)
-        guard legacyLine?.contains(localized("result.unprocessed", localized("result.unknown"))) == true,
+        guard legacyLine?.contains(englishLog("result.unprocessed", englishLog("result.unknown"))) == true,
               !results.hasFailure, !results.isIncomplete,
               results.totals["img"] == [3, 2, 0, 1],
               results.pendingTotals["img"] != nil, (results.pendingTotals["img"] ?? nil) == nil,
@@ -17781,7 +17783,7 @@ private func runSelfTest() -> Int32 {
         }
         var nullPending = BatchResults()
         let nullPendingLine = nullPending.ingest(#"MFB_BATCH_RESULT={"schema_version":1,"media":"img","succeeded":0,"skipped":0,"failed":0,"ignored":0,"unprocessed":null,"exit_code":0}"#)
-        guard nullPendingLine?.contains(localized("result.unprocessed", localized("result.unknown"))) == true,
+        guard nullPendingLine?.contains(englishLog("result.unprocessed", englishLog("result.unknown"))) == true,
               !nullPending.isIncomplete, nullPending.pendingTotals["img"] != nil,
               (nullPending.pendingTotals["img"] ?? nil) == nil else {
             throw HostError(message: "Legacy null pending count became zero or incomplete")
@@ -17789,7 +17791,7 @@ private func runSelfTest() -> Int32 {
         var pending = BatchResults()
         let pendingLine = pending.ingest(#"MFB_BATCH_RESULT={"schema_version":1,"media":"img","succeeded":0,"skipped":0,"failed":0,"ignored":0,"unprocessed":2,"exit_code":0}"#)
         _ = pending.ingest(#"MFB_BATCH_RESULT={"schema_version":1,"media":"img","succeeded":0,"skipped":0,"failed":0,"ignored":0,"unprocessed":3,"exit_code":0}"#)
-        guard pendingLine?.contains(localized("result.unprocessed", "2")) == true,
+        guard pendingLine?.contains(englishLog("result.unprocessed", "2")) == true,
               (pending.pendingTotals["img"] ?? nil) == 5, pending.hasUnprocessed, !pending.isIncomplete else {
             throw HostError(message: "Pending counts were not reported and aggregated separately")
         }
