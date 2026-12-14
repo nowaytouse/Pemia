@@ -1416,7 +1416,7 @@
   "settings.delivery.smaller": "検証に合格し、元ファイルより 1 バイト以上小さい変換結果を保存します。",
   "settings.low_memory": "メモリ使用量の削減を優先",
   "settings.low_memory.help": "スケジューラと動画エンコーダにメモリ使用量の削減を要求します。",
-  "settings.timeout.cjxl": "JPEG 可逆変換の無進捗タイムアウト（秒）",
+  "settings.timeout.cjxl": "JPEG 可逆変換の無進捗待機（秒）",
   "settings.timeout.ffmpeg": "FFmpeg 処理の制限時間（秒）",
   "settings.timeout.ffprobe": "FFprobe 解析の制限時間（秒）",
   "settings.timeout.default": "自動（%d 秒）",
