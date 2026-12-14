@@ -197,7 +197,8 @@ impl SourceRaster {
             let evidence = [decoded, codestream_cicp, profile];
             ensure!(
                 evidence.contains(&Some(expected))
-                    && evidence.iter().flatten().all(|v| *v == expected),
+                    && evidence.iter().flatten().all(|v| *v == expected)
+                    && (!matches!(expected[1], 16 | 18) || codestream_cicp == Some(expected)),
                 "JXL decoded color space does not match source CICP: source={expected:?}, decoded PNG={decoded:?}, JXL={codestream_cicp:?}, preserved ICC={profile:?}"
             );
         }
@@ -566,6 +567,32 @@ mod tests {
         assert!(err.to_string().contains("does not match source CICP"));
         // Exactly the same visible samples, but the baseline has another profile.
         assert!(verify_fast_lossless_jxl_pixels(&source, &reference).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "uses cjxl, djxl, pngcheck and exiftool"]
+    fn special_media_png_hdr_cannot_be_replaced_by_the_other_transfer() -> Result<()> {
+        use foundation::image::special_media::{jxl_retention, require_verified_replacement};
+        let dir = tempfile::tempdir()?;
+        let output = dir.path().join("candidate.jxl");
+        for transfer in [16, 18] {
+            let source = dir.path().join(format!("image-{transfer}.png"));
+            let mut png = png::Encoder::new(File::create(&source)?, 2, 1);
+            png.set_color(png::ColorType::Rgb);
+            png.set_depth(png::BitDepth::Sixteen);
+            let mut writer = png.write_header()?;
+            writer.write_chunk(png::chunk::cICP, &[9, transfer, 0, 1])?;
+            writer.write_image_data(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 255, 254])?;
+            writer.finish()?;
+            assert!(jxl_retention(&source)?.is_none());
+            if transfer == 16 {
+                encode_fast_lossless_jxl(&source, &output, &ConvertOptions::default())?;
+                require_verified_replacement(&source, &output)?;
+            } else {
+                assert!(require_verified_replacement(&source, &output).is_err());
+            }
+        }
         Ok(())
     }
 

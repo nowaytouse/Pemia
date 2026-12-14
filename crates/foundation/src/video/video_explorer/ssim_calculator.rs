@@ -135,7 +135,9 @@ fn measure_ms_ssim_planes(
     if short_side < crate::constants::MS_SSIM_MIN_PLANE_DIM {
         crate::log_info!(
             crate::infra::static_logs::messages::LABEL_MS_SSIM,
-            &format!("{target_width}x{target_height} 低于多尺度核验所需尺寸，改用全通道 SSIM")
+            &format!(
+                "{target_width}x{target_height} below minimum multi-scale dimensions. Using all-channel SSIM"
+            )
         );
         return Ok(None);
     }

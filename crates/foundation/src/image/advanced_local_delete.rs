@@ -131,7 +131,10 @@ pub(super) fn prepare_locked<'a>(
         crate::pipeline::verification::validate_no_symlink_components(&output, Path::new(out_rel))
             .map_err(anyhow::Error::msg)?;
         let input = source.join(relative);
-        ensure!(!paired.is_live(&input)?, "实况照片不能凭单个文件的回执清理");
+        ensure!(
+            !paired.is_live(&input)?,
+            "A single-file receipt cannot authorize Live Photo cleanup"
+        );
         let delivered = output.join(out_rel);
         ensure!(
             before.matches_observation(&crate::checkpoint::DeliveryInputs::capture(
@@ -203,7 +206,7 @@ pub(crate) fn finish_locked(
             source_proof.verify_unchanged()?;
             output_proof.verify_unchanged()?;
             before_delete(&input, &delivered)?;
-            ensure!(crate::live_photo::find_live_companions(&input)?.is_empty(),"清理前发现实况照片伴侣，保留原件");
+            ensure!(crate::live_photo::find_live_companions(&input)?.is_empty(),"Live Photo companion found before cleanup. Original retained");
             let index = crate::metadata::XmpSidecarIndex::capture_xmp_and_aae(std::slice::from_ref(&input))?;
             ensure!(before.matches_observation(&crate::checkpoint::DeliveryInputs::capture(source, &input, &index)?), "source or companion changed during final custody verification");
             source_proof.verify_unchanged()?;

@@ -259,6 +259,8 @@ struct Args {
     merge_xmp: Option<bool>,
     #[arg(long, num_args = 1, require_equals = true, hide = true)]
     prefer_mov: Option<bool>,
+    #[arg(long, num_args = 1, require_equals = true, hide = true)]
+    special_media: Option<bool>,
 
     /// Standard image batch policy; FastImg retains its checkpointed handling.
     #[arg(long, value_enum)]
@@ -697,6 +699,13 @@ fn validate_photos_route(args: &Args) -> Result<()> {
 
 fn validate_media_options(args: &Args) -> Result<()> {
     validate_photos_route(args)?;
+    anyhow::ensure!(
+        args.special_media.is_none()
+            || (args.mode == LaunchMode::FastImg
+                && matches!(args.delivery_strategy(), None | Some("jxl")))
+            || (args.mode == LaunchMode::FastVid && args.delivery_strategy() == Some("apple-vid")),
+        "Special media processing requires regular JXL or Apple VID"
+    );
     anyhow::ensure!(
         args.prefer_mov.is_none()
             || (args.mode == LaunchMode::FastVid && args.delivery_strategy() == Some("apple-vid")),
@@ -2039,7 +2048,9 @@ fn finish_standard_workers(
                     // The directory can contain only byte-preserved skips. Its
                     // verification is required, but it authorizes no cleanup.
                     if completed_workers[index] == InputWorkerOutcome::NoConversion {
-                        println!("[CLEANUP ] 本次没有成功转换的文件，已保留源文件。");
+                        println!(
+                            "[CLEANUP ] No files were converted successfully. Sources retained."
+                        );
                         return Ok(verification);
                     }
                     let source = advanced_source_root(&plan.inputs[0])?;
@@ -2974,6 +2985,9 @@ fn push_external_tool_snapshot_arg(command: &mut Vec<String>, args: &Args) {
 
 fn push_img_policy_args(command: &mut Vec<String>, args: &Args) -> Result<()> {
     push_external_tool_snapshot_arg(command, args);
+    if let Some(enabled) = args.special_media {
+        command.push(format!("--special-media={enabled}"));
+    }
     if let Some(enabled) = args.prefer_mov {
         command.push(format!("--prefer-mov={enabled}"));
     }
@@ -5719,6 +5733,7 @@ mod tests {
                 "--strategy",
                 strategy,
                 "--prefer-mov=false",
+                "--special-media=false",
                 "synthetic",
             ])?;
             for photos in [false, true] {
@@ -5728,6 +5743,7 @@ mod tests {
                     let mut forwarded = vec![];
                     push_img_policy_args(&mut forwarded, &args)?;
                     assert!(forwarded.iter().any(|arg| arg == "--prefer-mov=false"));
+                    assert!(forwarded.iter().any(|arg| arg == "--special-media=false"));
                 }
             }
         }
@@ -6108,6 +6124,7 @@ mod tests {
         marker.stage = FastImgStageName::CleanupComplete;
         marker.processing_contract = Some(FastImgProcessingContract {
             keep_xmp_pairs: false,
+            special_media: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: ToolPolicy::Single,
@@ -6404,6 +6421,7 @@ mod tests {
         marker.stage = FastImgStageName::CleanupComplete;
         marker.processing_contract = Some(FastImgProcessingContract {
             keep_xmp_pairs: false,
+            special_media: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: ToolPolicy::Single,
@@ -6489,6 +6507,7 @@ mod tests {
         marker.retained_delivery_complete = true;
         marker.processing_contract = Some(FastImgProcessingContract {
             keep_xmp_pairs: false,
+            special_media: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: ToolPolicy::Single,
@@ -6703,6 +6722,7 @@ mod tests {
             marker.stage = FastImgStageName::CleanupComplete;
             marker.processing_contract = Some(FastImgProcessingContract {
                 keep_xmp_pairs: false,
+                special_media: false,
                 schema: 1,
                 size_tolerance_bytes: None,
                 tool_policy: ToolPolicy::Single,
@@ -10630,6 +10650,7 @@ mod tests {
         marker.stage = FastImgStageName::CleanupComplete;
         marker.processing_contract = Some(FastImgProcessingContract {
             keep_xmp_pairs: false,
+            special_media: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: foundation::runtime_config::ToolPolicy::Single,
@@ -10690,6 +10711,7 @@ mod tests {
         marker.stage = FastImgStageName::CleanupComplete;
         marker.processing_contract = Some(FastImgProcessingContract {
             keep_xmp_pairs: false,
+            special_media: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: foundation::runtime_config::ToolPolicy::Single,
@@ -12216,6 +12238,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
             cache: Default::default(),
             merge_xmp: None,
             prefer_mov: None,
+            special_media: None,
             external_tool_snapshot: None,
             img_fallback_policy: None,
             img_tool_policy: None,
@@ -12344,6 +12367,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
                 cache: Default::default(),
                 merge_xmp: None,
                 prefer_mov: None,
+                special_media: None,
                 external_tool_snapshot: None,
                 img_fallback_policy: None,
                 img_tool_policy: None,
@@ -12413,6 +12437,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
             cache: Default::default(),
             merge_xmp: None,
             prefer_mov: None,
+            special_media: None,
             external_tool_snapshot: None,
             img_fallback_policy: None,
             img_tool_policy: None,
@@ -12504,6 +12529,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
                 cache: Default::default(),
                 merge_xmp: None,
                 prefer_mov: None,
+                special_media: None,
                 external_tool_snapshot: None,
                 img_fallback_policy: None,
                 img_tool_policy: None,

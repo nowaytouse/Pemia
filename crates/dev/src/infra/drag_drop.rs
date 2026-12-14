@@ -3635,6 +3635,7 @@ printf '%s\n' "$MFB_TEST_VERIFY_SUMMARY"
         marker.stage = FastImgStageName::Gate1Passed;
         marker.processing_contract = Some(FastImgProcessingContract {
             keep_xmp_pairs: false,
+            special_media: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: foundation::runtime_config::ToolPolicy::Single,

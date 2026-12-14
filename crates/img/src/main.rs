@@ -2013,7 +2013,7 @@ const ARCHIVAL_RAW_EXTENSIONS: &[&str] = &[
 const RAW_ARCHIVE_REASON: &str = "Camera RAW source retained byte-for-byte: pixel JXL cannot preserve sensor, CFA, or maker-note archive data";
 
 fn archival_original_only_reason(input: &Path) -> anyhow::Result<Option<&'static str>> {
-    if let Some(reason) = foundation::image::special_media::advanced_original_only(input)? {
+    if let Some(reason) = foundation::image::special_media::advanced_jxl_retention(input)? {
         return Ok(Some(reason));
     }
     let extension =
@@ -4768,6 +4768,7 @@ fn fast_img_processing_contract(
     };
     let contract = FastImgProcessingContract {
         keep_xmp_pairs: strategy != "avif" && !config.execution.merge_xmp,
+        special_media: matches!(strategy, "jxl" | "apple-vid") && config.execution.special_media,
         schema: if matches!(strategy, "jxl" | "gif" | "hevc-mov" | "apple-vid") {
             2
         } else {
@@ -5589,6 +5590,12 @@ fn fast_img_validate_processing_contract(
         .validate(current_strategy)
         .map_err(anyhow::Error::msg)?;
     if !saved.matches_current_settings(current) {
+        if saved.special_media != current.special_media {
+            return Err(resume_admission::SettingsError::Changed(format!(
+                "Archive > Process special media changed. Set it to {} to resume this task, or start a separate task.",
+                if saved.special_media { "on" } else { "off" }
+            )).into());
+        }
         if saved.prefers_mov() != current.prefers_mov() {
             return Err(resume_admission::SettingsError::Changed(format!(
                 "Archive > Prefer MOV changed. Set it to {} to resume this task, or start a separate task.",
@@ -5711,7 +5718,7 @@ impl FastImgSourceInventory {
             return Ok(());
         }
         println!(
-            "[RETAIN  ] 本地输出已保留 {} 个无需转换的原格式文件，不访问照片图库",
+            "[RETAIN  ] Kept {} original-format files locally. Photos was not accessed.",
             self.modern_lossy_candidates.len()
         );
         self.ignored.append_exclusions(
@@ -5989,7 +5996,7 @@ fn fast_img_check_primary_delivery_admission(
         anyhow::ensure!(
             !current_sources.contains(&marker.src_dir.join(&rel))
                 || !fast_img_protected_sidecar(&marker.src_dir, Some(&observed.xmp), None)?,
-            "已保存的转换结果无法证明 XMP 中的全景、动态照片或辅助图像信息可用，保留原件"
+            "Saved conversion cannot prove preservation of panoramic, motion or auxiliary XMP information. Original retained"
         );
         anyhow::ensure!(
             !current_sources.contains(&marker.src_dir.join(&rel))
@@ -6788,8 +6795,9 @@ impl FastImgRetryPlan {
             if entry.src != entry.out && input.source_hashes.contains_key(rel) {
                 foundation::batch_control::checkpoint()?;
                 let source = input.src_dir.join(fast_img_checked_rel_path(rel)?);
-                foundation::image::special_media::require_replaceable(&source)
-                    .with_context(|| format!("旧任务的转换结果无法证明显示效果一致，已暂停复用和清理。请保留原件并重新开始处理 {rel}"))?;
+                let output = fast_img_marker_entry_output_path(marker, rel, entry)?;
+                foundation::image::special_media::require_verified_replacement(&source, &output)
+                    .with_context(|| format!("Saved output could not prove presentation equivalence. Reuse and cleanup paused. Keep the original and restart: {rel}. Original retained"))?;
             }
         }
         let mut stage = if self.resume_local_delivery {
@@ -7135,7 +7143,8 @@ fn run_fast_img_with_format_resolver(
     }
     if strategy != "avif" {
         foundation::log_eprintln!(
-            "[SETTINGS] merge_xmp={} • {}",
+            "[SETTINGS] special_media={} merge_xmp={} • {}",
+            processing_contract.special_media,
             !processing_contract.keep_xmp_pairs,
             if processing_contract.keep_xmp_pairs {
                 "keep paired originals together, no conversion, import or deletion"
@@ -9338,7 +9347,14 @@ fn fast_img_run_encode_job_inner(
     fast_img_verify_source_hash_unchanged(&job.source, &job.src_hash)
         .context("fast-img source identity at encode admission")?;
     foundation::media_conversion_gate::reject_suspected_apate_wrapper(&job.source)?;
-    if let Some(reason) = foundation::image::special_media::original_only(&job.source)? {
+    let retention = if strategy == "jxl"
+        && foundation::runtime_config::active().is_none_or(|c| c.execution.special_media)
+    {
+        foundation::image::special_media::jxl_retention(&job.source)?
+    } else {
+        foundation::image::special_media::original_only(&job.source)?
+    };
+    if let Some(reason) = retention {
         return Ok(FastImgTranscodeOutcome::Skipped(
             fast_img_skipped_source_proof(job, reason.to_owned())?,
         ));
@@ -9373,7 +9389,7 @@ fn fast_img_run_encode_job_inner(
             })?;
             if let Some(reason) = foundation::image::special_media::sidecar_reason(&sidecar)? {
                 return Ok(FastImgTranscodeOutcome::Skipped(
-                    fast_img_skipped_source_proof(job, format!("XMP 伴随文件。{reason}"))?,
+                    fast_img_skipped_source_proof(job, format!("XMP sidecar: {reason}"))?,
                 ));
             }
             foundation::log_detail!(&format!(
@@ -11224,7 +11240,7 @@ fn fast_img_preflight_verified_source_deletion(
                 );
             }
             if source_hash != output_hash {
-                foundation::image::special_media::require_replaceable(&source)?;
+                foundation::image::special_media::require_verified_replacement(&source, &output)?;
             }
         }
         let candidate = FastImgSourceDeleteCandidate {
@@ -14465,7 +14481,7 @@ fn fast_img_run_encode_phase(mut context: FastImgEncodeContext<'_>) -> anyhow::R
                             .then(|| {
                                 fast_img_skipped_source_proof(
                                     job,
-                                    "XMP 伴随文件含全景、动态照片或辅助图像信息，保留原件".into(),
+                                    "XMP sidecar contains panoramic, motion or auxiliary image data. Original retained".into(),
                                 )
                             })
                             .transpose()
@@ -14473,7 +14489,7 @@ fn fast_img_run_encode_phase(mut context: FastImgEncodeContext<'_>) -> anyhow::R
                     .map_err(|error| FastImgTranscodeError {
                         rel_key: job.rel_key.clone(),
                         src_hash: job.src_hash.clone(),
-                        reason: format!("检查特殊媒体伴随文件失败，保留原件 {error:#}"),
+                        reason: format!("Special media sidecar check failed. Original retained: {error:#}"),
                         reason_code: None,
                     })?;
                     if let Some(proof) = protected_sidecar {
@@ -15842,7 +15858,7 @@ fn fast_img_run_verification_and_delivery_pipeline_inner(
         fast_img_post_gate1_policy(shortest_path) == FastImgPostGate1Policy::LocalOnlyDelivery;
     anyhow::ensure!(
         !local_only || (modern_lossy_candidates.is_empty() && !marker.tier2_in_progress),
-        "PEMIA_DELIVERY_MISMATCH: 本地任务包含待导入的照片原件，已在交付和清理前停止"
+        "PEMIA_DELIVERY_MISMATCH: Local task contains originals pending Photos import. Stopped before delivery and cleanup"
     );
     if expected_count == 0 && modern_lossy_candidates.is_empty() {
         foundation::batch_control::acknowledge_final_verification_not_applicable()?;
@@ -16619,6 +16635,21 @@ mod fast_img_hardening_tests {
         assert!(!legacy.admits_lossless_pixels());
         assert!(legacy.matches_current_settings(&jxl));
         assert!(jxl.admits_lossless_pixels());
+        assert!(jxl.special_media && !avif.special_media && !gif.special_media);
+        let mut pre_hdr = serde_json::to_value(&jxl)?;
+        pre_hdr.as_object_mut().unwrap().remove("special_media");
+        let pre_hdr: super::FastImgProcessingContract = serde_json::from_value(pre_hdr)?;
+        assert!(!pre_hdr.matches_current_settings(&jxl));
+        let mut conservative = config.clone();
+        conservative.execution.special_media = false;
+        assert!(
+            pre_hdr.matches_current_settings(&super::fast_img_processing_contract(
+                &conservative,
+                "jxl",
+                false,
+                false
+            )?)
+        );
         assert!(!legacy.matches_current_settings(&avif));
         let mut inactive = config.clone();
         inactive.img.jpeg_effort = 7;

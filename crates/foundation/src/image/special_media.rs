@@ -7,18 +7,33 @@ use anyhow::{Result, ensure};
 use std::io::Read;
 use std::path::Path;
 
-pub(super) const SPATIAL: &str =
-    "含全景投影、立体视图或空间标定，无法保证转换后能正确查看，保留原件";
-pub(super) const HDR: &str = "HDR 亮度或色彩声明无法保证在转换后等效显示，保留原件";
-const GAIN_MAP: &str = "HDR 增益图或色调映射无法保证在转换后等效显示，保留原件";
-const AUXILIARY: &str = "源文件包含深度图或其他辅助图层，保留原件";
-pub(super) const MOTION: &str = "含动态照片视频或配对信息，单幅图像无法保留，保留原件";
-const COLLECTION: &str = "图像集合含多张独立图像或无法确认的图像关系，保留原件";
-const DOLBY: &str = "Dolby Vision 动态元数据无法由普通图像编码保留，保留原件";
+pub(super) const SPATIAL: &str = "Panorama, stereo or spatial calibration cannot be verified after conversion. Original retained";
+pub(super) const HDR: &str =
+    "HDR brightness or color declarations require verified HDR delivery. Original retained";
+const GAIN_MAP: &str =
+    "HDR gain map or tone mapping cannot be verified after conversion. Original retained";
+const AUXILIARY: &str = "Source contains depth or other auxiliary layers. Original retained";
+pub(super) const MOTION: &str =
+    "A still image cannot preserve motion data or Live Photo pairing. Original retained";
+const COLLECTION: &str = "Multiple images or unverified image relationships. Original retained";
+const DOLBY: &str =
+    "Ordinary image encoding cannot retain Dolby Vision dynamic metadata. Original retained";
 
 // Only inspect XMP packets or declared metadata fields. A wide aspect
 // ratio, a filename, and words in arbitrary compressed data are not proof.
 pub(super) fn xmp_reason(xmp: &[u8]) -> Option<&'static str> {
+    xmp_without_gain_map(xmp).or_else(|| declares_gain_map(xmp).then_some(GAIN_MAP))
+}
+
+pub(super) fn declares_gain_map(xmp: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(xmp);
+    text.contains("http://ns.adobe.com/hdr-gain-map/")
+        || text.contains("hdrgm:")
+        || text.contains(":Semantic=\"GainMap\"")
+        || text.contains(":Semantic='GainMap'")
+}
+
+pub(super) fn xmp_without_gain_map(xmp: &[u8]) -> Option<&'static str> {
     let text = String::from_utf8_lossy(xmp);
     if [
         "http://ns.google.com/photos/1.0/panorama/",
@@ -32,13 +47,6 @@ pub(super) fn xmp_reason(xmp: &[u8]) -> Option<&'static str> {
     .any(|marker| text.contains(marker))
     {
         return Some(SPATIAL);
-    }
-    if text.contains("http://ns.adobe.com/hdr-gain-map/")
-        || text.contains("hdrgm:")
-        || text.contains(":Semantic=\"GainMap\"")
-        || text.contains(":Semantic='GainMap'")
-    {
-        return Some(GAIN_MAP);
     }
     if text.contains("http://ns.google.com/photos/1.0/depthmap/")
         || text.contains("GDepth:Data")
@@ -85,7 +93,7 @@ pub fn sidecar_reason(path: &Path) -> Result<Option<&'static str>> {
         .read_to_end(&mut bytes)?;
     ensure!(
         crate::numeric_cast::usize_to_u64(bytes.len()) <= crate::metadata::MAX_XMP_PREVIEW_BYTES,
-        "XMP 超出附属信息检查上限，无法安全清除，保留原件"
+        "Companion XMP exceeds the inspection limit. Original retained"
     );
     Ok(xmp_reason(&bytes))
 }
@@ -102,11 +110,21 @@ pub fn advanced_original_only(source: &Path) -> Result<Option<&'static str>> {
     adjacent_reason(source)
 }
 
+/// Check a lossless JXL plan including companion metadata.
+/// # Errors
+/// Returns an error for inaccessible or ambiguous input.
+pub fn advanced_jxl_retention(source: &Path) -> Result<Option<&'static str>> {
+    if let Some(reason) = jxl_retention(source)? {
+        return Ok(Some(reason));
+    }
+    adjacent_reason(source)
+}
+
 fn adjacent_reason(source: &Path) -> Result<Option<&'static str>> {
     let adjacent = crate::metadata::find_xmp_and_aae(source)?;
     if adjacent.aae.is_some() {
         return Ok(Some(
-            "存在 Apple 照片编辑记录，单独转换无法验证编辑效果，保留原件",
+            "Apple edit records require the original asset. Original retained",
         ));
     }
     if !crate::live_photo::find_live_companions(source)?.is_empty() {
@@ -126,6 +144,17 @@ fn adjacent_reason(source: &Path) -> Result<Option<&'static str>> {
 /// # Errors
 /// Returns an error if required structural evidence cannot be read.
 pub fn original_only(path: &Path) -> Result<Option<&'static str>> {
+    retention(path, false)
+}
+
+/// Admit only HDR representations with a matching final JXL proof.
+/// # Errors
+/// Returns an error when the source cannot be inspected.
+pub fn jxl_retention(path: &Path) -> Result<Option<&'static str>> {
+    retention(path, true)
+}
+
+fn retention(path: &Path, jxl: bool) -> Result<Option<&'static str>> {
     let kind = detect_true_format(path)?;
     if matches!(
         kind,
@@ -137,17 +166,26 @@ pub fn original_only(path: &Path) -> Result<Option<&'static str>> {
             | FormatKind::Gif
     ) && crate::xmp_merger::protected_container_reason(path, kind)?.is_some()
     {
-        return Ok(Some("媒体包含内容凭证或受保护的扩展信息，保留原件"));
+        return Ok(Some(
+            "Content credentials or protected container extensions. Original retained",
+        ));
     }
     match kind {
-        FormatKind::Jpeg => Ok(super::image_jpeg_analysis::original_presentation_reason(
+        FormatKind::Jpeg => Ok(super::image_jpeg_analysis::presentation_reason(
             &read_static_probe_input(path)?,
+            jxl,
         )),
-        FormatKind::Png => Ok(super::png_validation::presentation_reason(path)?),
+        FormatKind::Png => {
+            let reason = super::png_validation::presentation_reason(path)?;
+            if jxl && reason == Some(HDR) && super::png_validation::archival_hdr(path)?.is_some() {
+                return Ok(None);
+            }
+            Ok(reason)
+        }
         FormatKind::WebP => {
             let bytes = read_static_probe_input(path)?;
             if super::image_formats::webp::contains_top_level_chunk(&bytes, *b"C2PA")? {
-                return Ok(Some("WebP 含内容凭证，保留原件"));
+                return Ok(Some("WebP contains content credentials. Original retained"));
             }
             Ok(super::image_formats::webp::xmp_reason(&bytes)?)
         }
@@ -159,7 +197,7 @@ pub fn original_only(path: &Path) -> Result<Option<&'static str>> {
             Ok(super::image_formats::original_archive_reason(path)?)
         }
         FormatKind::Dds => Ok(Some(
-            "DDS 纹理可能包含立方体贴图、浮点通道或多级分辨率，保留原件",
+            "DDS may contain cubemaps, floating-point channels or mipmaps. Original retained",
         )),
         FormatKind::Unknown => {
             let mut prefix = [0; 12];
@@ -168,10 +206,12 @@ pub fn original_only(path: &Path) -> Result<Option<&'static str>> {
             Ok((data.starts_with(b"#?RADIANCE")
                 || data.starts_with(b"#?RGBE")
                 || matches!(data, [b'P', b'F' | b'f', b'\n' | b'\r' | b' ', ..]))
-            .then_some("浮点或共享指数的图像无法保证完整动态范围，保留原件"))
+            .then_some("Full dynamic range of floating-point or shared-exponent samples cannot be guaranteed. Original retained"))
         }
-        FormatKind::Psd => Ok(Some("图层及编辑信息需保留 PSD 原件")),
-        FormatKind::Exr => Ok(Some("浮点亮度及额外图层需保留 EXR 原件")),
+        FormatKind::Psd => Ok(Some("PSD layers and edits require the original file")),
+        FormatKind::Exr => Ok(Some(
+            "EXR floating-point luminance and additional layers require the original file",
+        )),
         FormatKind::Mov | FormatKind::Mp4 | FormatKind::Mkv | FormatKind::Webm => {
             let (probe, reason) = crate::ffprobe::probe_presentation(path)?;
             Ok(reason.or_else(|| probe.is_hdr().then_some(HDR)))
@@ -206,10 +246,14 @@ pub fn video_retention(
         return Ok(reason);
     }
     if probe.audio.present && !plan.flags.streams.has_audio {
-        return Ok(Some("探测到原始音轨但编码计划会移除它，保留原件"));
+        return Ok(Some(
+            "Encoding plan would remove source audio. Original retained",
+        ));
     }
     if probe.should_preserve_high_bit_depth() && !plan.should_preserve_high_bit_depth() {
-        return Ok(Some("实际视频位深高于编码计划，保留原件"));
+        return Ok(Some(
+            "Source bit depth exceeds the encoding plan. Original retained",
+        ));
     }
     let hdr = &probe.hdr;
     if probe.is_hdr() != plan.is_hdr()
@@ -218,7 +262,9 @@ pub fn video_retention(
         || hdr.dv_profile() != plan.dv_profile
         || hdr.dv_bl_signal_compatibility_id() != plan.dv_bl_signal_compatibility_id
     {
-        return Ok(Some("视频当前 HDR 信息与编码计划不符，保留原件"));
+        return Ok(Some(
+            "Current HDR properties differ from the encoding plan. Original retained",
+        ));
     }
     Ok(None)
 }
@@ -246,7 +292,7 @@ pub(crate) fn verify_indexed_replacement(
 ) -> Result<()> {
     ensure!(
         index.find_aae(source)?.is_none(),
-        "编辑记录无法通过单独转换交付，保留原件"
+        "Standalone delivery cannot preserve edit history. Original retained"
     );
     let xmp = index.find(source)?;
     verify_with_companion(source, output, false, xmp.as_deref())
@@ -267,7 +313,7 @@ fn verify_with_companion(
     if let Some(path) = xmp
         && let Some(reason) = sidecar_reason(path)?
     {
-        anyhow::bail!("XMP 伴随文件声明特殊媒体。{reason}");
+        anyhow::bail!("XMP sidecar declares special media: {reason}");
     }
     let format = detect_true_format(source)?;
     if video(format) || (format == FormatKind::Unknown && video(detect_true_format(output)?)) {
@@ -276,13 +322,57 @@ fn verify_with_companion(
         if probe.should_preserve_high_bit_depth() {
             crate::hdr::verify_hdr_candidate(source, output, &probe, &after, static_fallback)?;
         } else {
-            ensure!(!after.is_hdr(), "输出新增了未经授权的 HDR 声明，保留原件");
+            ensure!(
+                !after.is_hdr(),
+                "Output introduced an unexpected HDR declaration. Original retained"
+            );
         }
     } else {
-        require_replaceable(source)?;
+        require_verified_replacement(source, output)?;
         if let Some(reason) = super::vid_delivery::flat_animation_retention(source)? {
             anyhow::bail!("{reason}");
         }
+    }
+    Ok(())
+}
+
+/// Re-prove HDR from current files even when resuming an already verified batch.
+/// # Errors
+/// Rejects a change of representation without a complete matching proof.
+pub fn require_verified_replacement(source: &Path, output: &Path) -> Result<()> {
+    use super::orientation::{self, DiffTolerance, PixelDiffResult};
+    let Some(reason) = original_only(source)? else {
+        return Ok(());
+    };
+    let _uncached = crate::common_utils::UncachedVerificationScope::new()?;
+    ensure!(
+        detect_true_format(output)? == FormatKind::Jxl && jxl_retention(source)?.is_none(),
+        "{reason}"
+    );
+    match detect_true_format(source)? {
+        FormatKind::Jpeg => {
+            super::fast_img::verify_final_jxl_delivery_integrity(source, output)?;
+        }
+        FormatKind::Png => {
+            let Some(expected) = super::png_validation::archival_hdr(source)? else {
+                anyhow::bail!("{reason}");
+            };
+            ensure!(
+                super::image_formats::jxl::static_pixel_color_encoding(output)? == Some(expected),
+                "{reason}"
+            );
+            orientation::verify_pixel_jxl_orientation_metadata(output)?;
+            ensure!(
+                orientation::verify_orientation_pixel_diff(
+                    source,
+                    output,
+                    FormatKind::Jxl,
+                    DiffTolerance::Exact
+                )? == PixelDiffResult::Match,
+                "HDR samples differ or could not be verified. Original retained"
+            );
+        }
+        _ => anyhow::bail!("{reason}"),
     }
     Ok(())
 }
@@ -293,7 +383,7 @@ fn verify_with_companion(
 /// Rejects replacing a protected original with a previously generated derivative.
 pub fn require_replaceable(path: &Path) -> Result<()> {
     if let Some(reason) = original_only(path)? {
-        anyhow::bail!("{reason}。转换副本不能替代原件用于交付或删源");
+        anyhow::bail!("{reason}. This derivative cannot authorize delivery or source deletion");
     }
     Ok(())
 }
@@ -343,9 +433,9 @@ fn heif_properties(data: &[u8]) -> Result<HeifProperties> {
                     .get(5..)
                     .is_some_and(|depths| depths.iter().any(|&depth| depth > 16)) =>
             {
-                "图像通道精度超过 16 位，保留原件"
+                "Image channel depth exceeds 16 bits. Original retained"
             }
-            b"uncC" => "未压缩图像通道的采样格式无法保证完整保留，保留原件",
+            b"uncC" => "Uncompressed image sample format cannot be preserved. Original retained",
             b"colr"
                 if matches!(payload.get(..4), Some(b"nclx" | b"nclc"))
                     && matches!(payload.get(6..8), Some([0, 16 | 18])) =>
@@ -453,7 +543,9 @@ fn jxl_reason(path: &Path) -> Result<Option<&'static str>> {
             )
         })
     {
-        return Ok(Some("JPEG XL 含浮点或超过 16 位的通道，保留原件"));
+        return Ok(Some(
+            "JPEG XL contains floating-point or over-16-bit samples. Original retained",
+        ));
     }
     if let Some(animation) = &metadata.animation {
         let mut delays = (0..image.num_loaded_frames()).filter_map(|index| {
@@ -466,14 +558,18 @@ fn jxl_reason(path: &Path) -> Result<Option<&'static str>> {
             && delays.any(|d| d != first)
         {
             return Ok(Some(
-                "JXL 动图各帧时长不同，无法保证转换后节奏一致，保留原件",
+                "Animated JXL has variable frame durations. Original retained",
             ));
         }
         if animation.num_loops != 0 {
-            return Ok(Some("JXL 动图限制了播放次数，保留原件"));
+            return Ok(Some(
+                "Animated JXL has a finite loop count. Original retained",
+            ));
         }
         if !metadata.ec_info.is_empty() || metadata.bit_depth.bits_per_sample() > 8 {
-            return Ok(Some("JXL 动图含辅助通道、透明度或高位深，保留原件"));
+            return Ok(Some(
+                "Animated JXL contains auxiliary channels, transparency or high bit depth. Original retained",
+            ));
         }
     }
     if metadata.ec_info.len() > 1
@@ -701,8 +797,43 @@ mod tests {
                 [&data[..33], &len, &payload, &crc, &data[33..]].concat(),
             )?;
             assert_eq!(original_only(&input)?, protected.then_some(HDR));
+            assert_eq!(jxl_retention(&input)?, protected.then_some(HDR));
             assert_eq!(require_replaceable(&input).is_err(), protected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn special_media_hdr_requires_an_unambiguous_source_and_a_verified_output() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("source.png");
+        image::ImageBuffer::<image::Rgb<u16>, Vec<u16>>::new(8, 8).save(&path)?;
+        let png = fs::read(&path)?;
+        let chunk = |data: &[u8]| {
+            [
+                &u32::try_from(data.len() - 4).unwrap().to_be_bytes()[..],
+                data,
+                &crc32fast::hash(data).to_be_bytes(),
+            ]
+            .concat()
+        };
+        for transfer in [16, 18] {
+            let cicp = chunk(&[b'c', b'I', b'C', b'P', 9, transfer, 0, 1]);
+            for extra in [
+                Vec::new(),
+                cicp.clone(),
+                chunk(b"sTER\0"),
+                chunk(b"cLLI\0\0\0\0\0\0\0\0"),
+            ] {
+                fs::write(&path, [&png[..33], &cicp, &extra, &png[33..]].concat())?;
+                assert_eq!(original_only(&path)?, Some(HDR));
+                assert_eq!(jxl_retention(&path)?.is_none(), extra.is_empty());
+                assert!(require_verified_replacement(&path, &path).is_err());
+            }
+        }
+        let mixed = b"hdrgm:Version GPano:ProjectionType";
+        assert!(declares_gain_map(mixed));
+        assert_eq!(xmp_without_gain_map(mixed), Some(SPATIAL));
         Ok(())
     }
 

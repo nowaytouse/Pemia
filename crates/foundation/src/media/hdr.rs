@@ -1857,7 +1857,7 @@ pub(crate) fn verify_hdr_candidate(
                 && before.color_transfer == after.color_transfer
                 && before.color_primaries == after.color_primaries
                 && before.color_space == after.color_space,
-            "SDR 视频的位深、色度采样或色彩声明发生变化，已拒绝输出并保留原件"
+            "Output rejected because SDR bit depth, chroma sampling or color signaling changed. Original retained"
         );
         return Ok(());
     }
@@ -1870,11 +1870,11 @@ pub(crate) fn verify_hdr_candidate(
             && before.hdr.dv_profile() == after.hdr.dv_profile()
             && before.hdr.dv_bl_signal_compatibility_id()
                 == after.hdr.dv_bl_signal_compatibility_id(),
-        "Dolby Vision 声明或兼容配置发生变化，已拒绝输出并保留原件"
+        "Output rejected because Dolby Vision signaling or compatibility changed. Original retained"
     );
     ensure!(
         plus == after.hdr.hdr10_plus,
-        "HDR10+ 动态元数据声明与交付要求不符，已拒绝输出并保留原件"
+        "Output rejected because HDR10+ dynamic metadata signaling did not match. Original retained"
     );
     ensure!(
         before.is_hdr()

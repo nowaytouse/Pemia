@@ -2523,6 +2523,14 @@ fn audit_lossless_jxl_samples_for_delivery(source: &Path, output: &Path) -> std:
         ) {
             return Ok(());
         }
+        if format == DetectedFormat::PNG
+            && crate::image::png_validation::presentation_reason(source)?.is_some()
+        {
+            return crate::image::special_media::require_verified_replacement(source, output)
+                .map_err(|error| {
+                    crate::unified_error::ImgQualityError::AnalysisError(error.to_string())
+                });
+        }
         // Do not reinterpret unproven compression as lossless. Modern native
         // archival admission and HDR decoder-domain/color proofs are separate
         // contracts; cross-decoder RGB rounding is not an exact sample oracle.

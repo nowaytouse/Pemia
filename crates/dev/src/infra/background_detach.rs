@@ -74,7 +74,7 @@ pub fn detach_current_process(
             match old_pid_str.parse::<i32>() {
                 Ok(old_pid) if old_pid > 0 && process_alive(old_pid) => {
                     bail!(
-                        "已有后台进程 PID={old_pid}；停止: kill {old_pid} && rm -f {}",
+                        "Background process PID={old_pid} already running. Stop it with: kill {old_pid} && rm -f {}",
                         pid_file.display()
                     );
                 }

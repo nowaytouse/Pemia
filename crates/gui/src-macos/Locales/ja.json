@@ -30,6 +30,8 @@
   "home.selection.selected": "%1$@ 件選択中",
   "home.selection.remaining": "停止しました。選択した %1$@ 件は未処理です。",
   "home.delivery.help": "出力フォルダ、写真、または各元ファイルの隣への出力を選択します。",
+  "settings.specialMedia": "特殊なメディアを処理",
+  "settings.specialMedia.help": "通常の IMG は検証可能な Ultra HDR JPEG と 16 ビット PQ・HLG PNG を JXL に変換します。VID は対応する HDR hvc1 を再エンコードせずに再格納します。HDR 表示はビューアに依存します。オフにすると元の形式を保持します。",
   "settings.preferMov": "MOV を優先",
   "settings.preferMov.help": "通常 VID は hvc1 MP4 を再エンコードせずに MOV に格納します。保持を確認できない場合やオフのときは MP4 のままです。",
   "settings.mergeXmp": "付属の XMP を統合",

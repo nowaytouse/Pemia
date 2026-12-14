@@ -1000,7 +1000,8 @@ pub fn unlink_verified_media(
     // The checkpoint and standalone callers can reach this gate without the
     // batch preflight. A hash match alone cannot prove presentation equivalence.
     if current_source_hash != current_output_hash {
-        require_safe_original_rewrite(source)?;
+        super::special_media::require_verified_replacement(source, output)
+            .map_err(|error| ImgQualityError::AnalysisError(error.to_string()))?;
     }
 
     let matching_xmp_sidecar = current_cleanup_xmp(source, final_inputs)?
@@ -1501,7 +1502,7 @@ fn safe_delete_modern_lossy_static_source_after_reverify_observed(
         ));
     }
 
-    if library_blake3 != current_source_hash {
+    if library_blake3 != current_source_hash && !import_proof.has_mov_stream_copy() {
         require_safe_original_rewrite(source)?;
     }
     let matching_xmp_sidecar =
@@ -1760,6 +1761,7 @@ fn reverify_modern_lossy_static_photos_custody_excluding(
         library_handle,
         deletion_targets,
         Tier2CleanupMode::Original,
+        None,
     )
 }
 
@@ -1767,13 +1769,14 @@ pub fn reverify_tier2_photos_custody(
     library_handle: &LibraryHandle,
     mode: Tier2CleanupMode,
 ) -> Result<()> {
-    reverify_tier2_photos_custody_excluding(library_handle, &BTreeSet::new(), mode)
+    reverify_tier2_photos_custody_excluding(library_handle, &BTreeSet::new(), mode, None)
 }
 
 fn reverify_tier2_photos_custody_excluding(
     library_handle: &LibraryHandle,
     deletion_targets: &BTreeSet<PathBuf>,
     mode: Tier2CleanupMode,
+    cleanup_root: Option<&Path>,
 ) -> Result<()> {
     use crate::ui::progress::{GateActivity, GateActivityKind, GateActivityState, LogPhase};
     crate::ui::progress::emit_log_phase(LogPhase::Verification);
@@ -1795,6 +1798,18 @@ fn reverify_tier2_photos_custody_excluding(
             Ok(probes)
         },
         &mut |asset, path| {
+            if asset.has_mov_stream_copy()
+                && let Some(root) = cleanup_root
+            {
+                let source = root.join(&asset.rel_path);
+                if source.try_exists()? {
+                    super::vid_delivery::reverify_mov(&source, path).map_err(|error| {
+                        ImgQualityError::AnalysisError(format!(
+                            "Photos MOV verification failed: {error:#}"
+                        ))
+                    })?;
+                }
+            }
             tier2_custody_quarantined(asset, path, library_handle.photos_library_path.as_deref())
         },
         &mut |check, completed, state, files| activity.emit(check, completed, 1, state, files),
@@ -2199,7 +2214,7 @@ fn preflight_modern_lossy_static_source_deletion(
                     source.display()
                 )));
             }
-            if asset.library_blake3.as_ref().is_some_and(|hash| hash != &current) {
+            if asset.library_blake3.as_ref().is_some_and(|hash| hash != &current) && !asset.has_mov_stream_copy() {
                 require_safe_original_rewrite(&source)?;
             }
             Ok(())
@@ -2326,7 +2341,9 @@ pub fn delete_verified_tier2_sources(
         library_handle,
         removed_files,
         observer,
-        |handle, targets| reverify_tier2_photos_custody_excluding(handle, targets, mode),
+        |handle, targets| {
+            reverify_tier2_photos_custody_excluding(handle, targets, mode, Some(src_dir))
+        },
     )
 }
 

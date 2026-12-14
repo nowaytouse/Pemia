@@ -35,7 +35,9 @@ struct HistoryIgnoredSource: Codable {
 
     static func invalid() -> HostError { HostError(message: localized("history.ignored.invalid")) }
 
-    var userReason: String {
+    var userReason: String { reasonText { localized($0) } }
+    var logReason: String { reasonText { englishLog($0) } }
+    private func reasonText(_ localized: (String) -> String) -> String {
         let key = "history.ignored.reason." + reason_code
         let explanation = localized(key)
         return explanation == key ? message + " [\(reason_code)]" : explanation

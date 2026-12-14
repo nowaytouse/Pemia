@@ -18,7 +18,11 @@ Regular VID accepts verified animated GIF and MOV or MP4 with HEVC tagged `hvc1`
 
 Use **Krokiet > Organize Files > Media recovery** to reconstruct original JPEGs from reversible JXL files. Pemia can still check recoverability in Photos. That audit creates reports and album references without exporting JPEGs. The build version includes the Git revision, for example `0.13.0+git.<revision>`.
 
-**Special media.** A reversible JPEG payload can still display in SDR in a JPEG XL reader. IMG keeps recognized gain-map JPEGs, PQ or HLG PNGs and images with unsupported auxiliary layers in their original format. VID checks for transparency, playback timing, multiple views and dynamic HDR before flattening or re-encoding. When Dolby Vision or HDR10+ data must survive a conversion, Pemia extracts it again from the finished file and compares it with the source before publishing. A retained original does not count as a verified conversion or authorize source deletion.
+**Special media.** Archive settings enable **Process special media** by default for regular IMG (JXL) and Apple VID. Turn it off to retain the original formats for these HDR inputs. The choice is saved with the task.
+
+- IMG can archive a verified two-image Ultra HDR JPEG as a reversible JXL with a native gain map. It verifies both the original JPEG bytes and the gain map. Eligible 16-bit Rec.2100 PNGs with one full-range PQ or HLG declaration use lossless JXL with exact sample and color checks. A viewer without the corresponding HDR support may display SDR.
+- With **Prefer MOV** on, VID can rewrap eligible 10-bit PQ or HLG hvc1 MP4 without re-encoding. It checks packets, the full timeline, color and metadata. More complex presentations such as Dolby Vision, HDR10+, spatial media or conflicting declarations retain the original container in regular mode. Advanced VID independently verifies required dynamic metadata when transcoding.
+- Processing diagnostics use English regardless of the interface language. Original filenames, metadata and third-party messages can use other languages.
 
 **Precision and spatial media.** Depth is per channel. A 64-bit RGBA pixel has four 16-bit samples. Eligible 16-bit SDR PNGs use lossless JXL with decoded sample and alpha checks. Floating-point TIFF/JXL and EXR stay native. The video encoder targets at most 10-bit 4:2:0, so higher precision, floating-point or unsupported high-depth layouts stay native. Recognized panoramic projections, stereo pairs and multiview streams are kept intact. A wide frame alone does not establish a VR projection.
 

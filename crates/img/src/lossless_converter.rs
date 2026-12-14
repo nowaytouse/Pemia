@@ -2038,7 +2038,7 @@ fn run_cjxl_jpeg_full_effort_search(
                     )?;
                     anyhow::ensure!(
                         observation.process.status.success(),
-                        "JPEG full effort search incomplete at E{effort}: {}",
+                        "{}",
                         cjxl_failure_summary("full effort candidate", &observation.process)
                     );
                     let encoded = reserved

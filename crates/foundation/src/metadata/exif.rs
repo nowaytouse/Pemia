@@ -504,43 +504,84 @@ fn append_nuclear_repair_exiftool(
     Ok(())
 }
 
-// Rationale: This function handles complex, sequential initialization or
-// business logic where further fragmentation would hinder readability and
-// maintainability.
-// Rewriting XMP tag by tag can truncate long lists or drop unknown namespaces.
-// Mixed PNG text and orientation still need the normal field mapping.
-fn standalone_png_xmp(src: &Path) -> io::Result<Option<Vec<u8>>> {
+// Keep the complete packet, including unknown namespaces and long lists.
+// Preserve simple companion text in a separate, independently reproducible packet.
+pub(super) fn png_xmp_packets(src: &Path) -> io::Result<Vec<Vec<u8>>> {
+    use std::fmt::Write as _;
     use std::io::Read;
     let mut packet = None;
+    let mut text = std::collections::BTreeMap::new();
+    let mut budget = crate::constants::PNG_TEXT_CHUNK_SIZE_LIMIT;
     let mixed = crate::image::png_validation::inspect_chunks(src, |kind, len, reader| {
         if !matches!(kind, b"iTXt" | b"zTXt" | b"tEXt") {
             return Ok(false);
         }
-        if kind != b"iTXt"
-            || packet.is_some()
-            || len as usize > crate::constants::PNG_TEXT_CHUNK_SIZE_LIMIT
-        {
+        if len as usize > budget {
             return Ok(true);
         }
         let mut data = vec![0; len as usize];
         reader.read_exact(&mut data)?;
         reader.seek_relative(-i64::from(len))?;
-        let Some(raw) = data.strip_prefix(b"XML:com.adobe.xmp\0\0\0\0\0") else {
+        if kind == b"tEXt" {
+            let mut parts = data.splitn(2, |&b| b == 0);
+            let tag = match parts.next() {
+                Some(b"Software") => "xmp:CreatorTool",
+                Some(b"Source") => "dc:source",
+                Some(b"Title") => "dc:title",
+                Some(b"Description") => "dc:description",
+                _ => return Ok(true),
+            };
+            let Some(value) = parts.next() else {
+                return Ok(true);
+            };
+            if value.is_empty() || value.iter().any(u8::is_ascii_control) {
+                return Ok(true);
+            }
+            budget -= data.len();
+            let value: String = value.iter().copied().map(char::from).collect();
+            return Ok(text.insert(tag, value).is_some());
+        }
+        let Some(payload) = data.strip_prefix(b"XML:com.adobe.xmp\0") else {
             return Ok(true);
         };
+        if kind != b"iTXt" || packet.is_some() {
+            return Ok(true);
+        }
+        let raw = crate::image::png_validation::xmp_text(payload, &mut budget)?;
         if raw.is_empty()
             || raw.contains(&0)
-            || raw
+            || (raw
                 .windows(11)
                 .any(|w| w.eq_ignore_ascii_case(b"orientation"))
+                && crate::image::orientation::verify_pixel_jxl_orientation_metadata(src).is_err())
         {
             return Ok(true);
         }
-        packet = Some(raw.to_vec());
+        packet = Some(raw.into_owned());
         Ok(false)
     })
     .map_err(io::Error::other)?;
-    Ok(if mixed { None } else { packet })
+    let Some(raw) = packet.filter(|_| !mixed) else {
+        return Ok(Vec::new());
+    };
+    if text.is_empty() {
+        return Ok(vec![raw]);
+    }
+    let mut overlay = String::from(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/">"#,
+    );
+    for (tag, value) in text {
+        if raw
+            .windows(tag.len())
+            .any(|w| w.eq_ignore_ascii_case(tag.as_bytes()))
+        {
+            return Ok(Vec::new());
+        }
+        let escaped = quick_xml::escape::escape(&value);
+        write!(overlay, "<{tag}>{escaped}</{tag}>").map_err(io::Error::other)?;
+    }
+    overlay.push_str("</rdf:Description></rdf:RDF></x:xmpmeta>");
+    Ok(vec![raw, overlay.into_bytes()])
 }
 
 fn preserve_internal_core(src: &Path, dst: &Path) -> io::Result<()> {
@@ -614,21 +655,32 @@ fn preserve_internal_core(src: &Path, dst: &Path) -> io::Result<()> {
         .arg("-api")
         .arg("LargeFileSupport=1")
         .overwrite_original();
-    append_source_metadata_copy_args(&mut builder, src, is_jxl_output)?;
-    let packet = if is_jxl_output
+    let packets = if is_jxl_output
         && matches!(
             crate::format_detect::detect_true_format(src),
             Ok(crate::format_detect::FormatKind::Png)
         )
-        && let Some(packet) = standalone_png_xmp(src)?
         && super::validate_appendable_jxl_container(dst)
             .is_ok_and(|c| c.jbrd.is_none() && c.xml_box_count <= 1)
     {
-        builder.arg("--XMP:all").arg("-XMP=");
-        Some(packet)
+        png_xmp_packets(src)?
     } else {
-        None
+        Vec::new()
     };
+    if packets.is_empty() {
+        append_source_metadata_copy_args(&mut builder, src, is_jxl_output)?;
+    } else {
+        builder
+            .tags_from_file(src)
+            .arg("-api")
+            .arg("NoMandatory=1")
+            .arg("-all:all")
+            .arg(crate::constants::EXIFTOOL_ARG_UNSAFE)
+            .arg("--Orientation")
+            .arg("--XMP:all")
+            .arg("-XMP=");
+        crate::image::orientation::append_strip_residual_orientation_args(&mut builder);
+    }
 
     if !jxl_already_has_icc {
         // Non-JXL OR JXL without embedded ICC: inject via ExifTool as fallback
@@ -723,10 +775,10 @@ fn preserve_internal_core(src: &Path, dst: &Path) -> io::Result<()> {
         audit_exiftool_output("exiftool metadata repair", &output);
     }
 
-    if let Some(packet) = packet
-        && (output.status.success()
-            || super::delivery_policy::exiftool_output_indicates_no_source_tags(&output))
-    {
+    for packet in packets.into_iter().filter(|_| {
+        output.status.success()
+            || super::delivery_policy::exiftool_output_indicates_no_source_tags(&output)
+    }) {
         let mut temp = tempfile::Builder::new().suffix(".xmp").tempfile()?;
         std::io::Write::write_all(&mut temp, &packet)?;
         super::append_effort_xmp_overlay(temp.path(), dst, &blake3::hash(&packet).to_hex())?;

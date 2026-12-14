@@ -30,6 +30,8 @@
   "home.selection.selected": "%1$@ selected",
   "home.selection.remaining": "Stopped with %1$@ selected item(s) still unprocessed.",
   "home.delivery.help": "Choose an output folder, Photos, or a file beside each source.",
+  "settings.specialMedia": "Process special media",
+  "settings.specialMedia.help": "Regular IMG can archive verified Ultra HDR JPEG and 16-bit PQ/HLG PNG as JXL. VID can rewrap eligible HDR hvc1 video without re-encoding. HDR display depends on the viewer. Turn off to keep these originals.",
   "settings.preferMov": "Prefer MOV",
   "settings.preferMov.help": "Regular VID remuxes hvc1 MP4 to MOV without re-encoding. It keeps MP4 if verification fails. Turn off to keep the original container.",
   "settings.mergeXmp": "Merge XMP sidecars",

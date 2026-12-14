@@ -27,6 +27,8 @@ In Pemia, the native host resolves the selected profile and settings and passes 
 
 ## Policy Fields
 
+`execution.special_media` defaults to `true`. It enables verified HDR JXL for regular IMG and compatible 10-bit PQ/HLG stream copies when regular Apple VID prefers MOV. Advanced processing has independent presentation checks. Older checkpoints without this field used conservative processing. Disable the option to continue them.
+
 Tool paths use a shared IMG/VID parser and typed resolver: repeated `--tool
 NAME=PATH` overrides only named keys in `tools.paths`, retaining inherited tools.
 The last duplicate name wins and the effective source chain records each CLI layer.
@@ -329,6 +331,8 @@ flags, all losing overrides, tool versions, build IDs and the backend actually
 chosen after runtime fallback are not yet part of this record.
 
 ### Native Log Visibility
+
+Processing diagnostics use English independently of the interface locale. Original media names, metadata and external diagnostics keep their source text.
 
 The native live log is a bounded view, not a durable audit receipt. Ordinary text,
 diagnostic details, and result/control/safety records have independent bounded

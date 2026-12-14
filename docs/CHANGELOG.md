@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Use English for processing diagnostics across interface languages.
+- Add **Process special media** in Archive settings, on by default. Regular IMG can verify native HDR gain maps and lossless 16-bit PQ/HLG JXL. Regular VID can verify PQ/HLG hvc1 MOV stream copies. Resume checks the saved choice.
+- Preserve compressed PNG XMP and identity orientation without truncating long history lists. Require matching original EXIF when maker-note offsets are suspect.
+
 - Regular VID accepts animated GIFs and MOV or MP4 files with HEVC `hvc1` on every non-cover video track. Files tagged `hev1` stay untouched.
 - Archive settings now control XMP merging for regular JXL processing and VID Photos imports. Merging is on by default. Turning it off keeps paired originals and sidecars together and is recorded for resume.
 - Preserve nested XMP history in GIFs and verify the original movie bytes when appending a sidecar. Distinguish track hints from XMP packets, and empty PNG fields from missing ones.

@@ -1739,8 +1739,8 @@ impl ExploreQualityVerifier<'_> {
     // best-effort path can treat a previous candidate's score as final.
     fn required_ssim_all(&self) -> Result<f64> {
         let (y, u, v, all) = calculate_ssim_all(self.input, self.output)
-            .context("全通道 SSIM 核验失败，保留原件")?
-            .context("缺少有效的全通道 SSIM 结果，保留原件")?;
+            .context("All-channel SSIM verification failed. Original retained")?
+            .context("No valid all-channel SSIM result. Original retained")?;
         crate::log_info!(
             crate::infra::static_logs::messages::LABEL_PHASE_3,
             &format!("SSIM Y/U/V/All: {y:.4}/{u:.4}/{v:.4}/{all:.4}")
@@ -1792,13 +1792,13 @@ impl ExploreQualityVerifier<'_> {
         let ms_ssim_avg = match duration {
             Some(secs) if secs <= threshold_secs || self.flags.validation.force_ms_ssim_long => {
                 calculate_ms_ssim_yuv(self.input, self.output, threshold_secs.max(secs) / 60.0)
-                    .context("多尺度 SSIM 核验失败，保留原件")?
+                    .context("Multi-scale SSIM verification failed. Original retained")?
                     .map(|(_, _, _, avg)| avg)
             }
             _ => {
                 crate::log_info!(
                     crate::infra::static_logs::messages::LABEL_PHASE_3,
-                    "视频超出多尺度核验时限或缺少时长，使用全通道 SSIM"
+                    "Video exceeds the multi-scale time budget or lacks duration. Using all-channel SSIM"
                 );
                 None
             }

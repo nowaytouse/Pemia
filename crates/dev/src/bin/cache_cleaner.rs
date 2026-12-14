@@ -2983,6 +2983,7 @@ mod tests {
         let (cache, conn, mut marker) = fast_img_state_fixture(&root);
         marker.processing_contract = Some(FastImgProcessingContract {
             keep_xmp_pairs: false,
+            special_media: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: ToolPolicy::Single,
@@ -3296,6 +3297,7 @@ mod tests {
         marker.stage = FastImgStageName::CleanupComplete;
         marker.processing_contract = Some(FastImgProcessingContract {
             keep_xmp_pairs: false,
+            special_media: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: foundation::runtime_config::ToolPolicy::Single,

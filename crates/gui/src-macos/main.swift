@@ -408,6 +408,7 @@ private struct ProcessingStart: Equatable {
 
 private final class LocalizationCatalog {
     static let shared = LocalizationCatalog()
+    static let diagnostics = bundle(for: .english)
 
     private(set) var language: AppLanguage
     private var bundle: Bundle
@@ -441,6 +442,13 @@ private final class LocalizationCatalog {
         else { return .main }
         return localizedBundle
     }
+}
+
+// Keep diagnostic text stable across UI languages without switching the UI bundle.
+func englishLog(_ key: String, _ arguments: CVarArg...) -> String {
+    let format = LocalizationCatalog.diagnostics.localizedString(forKey: key, value: key, table: nil)
+    guard !arguments.isEmpty else { return format }
+    return String(format: format, locale: Locale(identifier: "en_US_POSIX"), arguments: arguments)
 }
 
 func localized(_ key: String, _ arguments: CVarArg...) -> String {
@@ -644,6 +652,7 @@ struct FastImgCleanupRecoveryResult: Decodable, Equatable {
     }
 
     var statusText: String { localized("cleanup.recovery.\(outcome)") }
+    var logStatusText: String { englishLog("cleanup.recovery.\(outcome)") }
     var expectsCleanExit: Bool { ["removed", "already_absent", "residual"].contains(outcome) }
 
     func matches(source: String, output: String?, strategy: String?) -> Bool {
@@ -1093,12 +1102,12 @@ private struct FastImgConflictPreview: Decodable {
                   counts.schema == 1, counts.strategy == request.operationMode.strategy,
                   FastImgDeliveryReceipt.samePath(counts.output, request.expectedFastImgOutput),
                   [counts.primary, counts.originals, counts.scan_failures, counts.reusable, counts.refresh, counts.rebuild].allSatisfy({ $0 >= 0 }) else { return nil }
-            var result = localized("preflight.fast.local_reuse_counts", String(counts.primary), String(counts.originals),
+            var result = englishLog("preflight.fast.local_reuse_counts", String(counts.primary), String(counts.originals),
                                    String(counts.scan_failures), String(counts.reusable), String(counts.refresh), String(counts.rebuild))
             if let stage = counts.adjacent_staging {
                 guard stage.files > 0 || stage.logical_bytes == 0 else { return nil }
                 if stage.files > 0 || stage.missing > 0 || stage.unresolved > 0 {
-                    result += "\n" + localized("preflight.fast.adjacent_stage_usage", String(stage.files), String(stage.logical_bytes),
+                    result += "\n" + englishLog("preflight.fast.adjacent_stage_usage", String(stage.files), String(stage.logical_bytes),
                                                String(stage.missing), String(stage.unresolved))
                 }
             }
@@ -1196,7 +1205,7 @@ private enum MediaSetting: String, CaseIterable {
     case photosBackend, photosNativeBatch, photosAppleScriptBatch, photosVerificationBatch
     case photosAdaptive, photosMinimumBatch, photosMaximumBatch, photosTargetSeconds
     case photosRoot, photosAlbum, photosPreserveTree
-    case performance, externalToolSnapshot, mergeXmp, preferMov
+    case performance, externalToolSnapshot, mergeXmp, preferMov, specialMedia
     case cacheMaxBytes, cacheTtlSeconds
 
     var isImage: Bool { rawValue.hasPrefix("img") }
@@ -1228,7 +1237,7 @@ private enum MediaSetting: String, CaseIterable {
     var isCache: Bool { self == .cacheMaxBytes || self == .cacheTtlSeconds }
     var isShared: Bool { self == .performance || isCache }
     var isDeveloper: Bool { [.imgConfig, .fastConfig, .vidConfig, .imgErrorMode, .vidErrorMode].contains(self) }
-    var isArchiveToggle: Bool { self == .mergeXmp || self == .preferMov }
+    var isArchiveToggle: Bool { self == .mergeXmp || self == .preferMov || self == .specialMedia }
     var section: String {
         if isArchiveToggle || self == .externalToolSnapshot { return "archive" }
         if self == .performance { return "performance" }
@@ -1244,6 +1253,7 @@ private enum MediaSetting: String, CaseIterable {
         case .externalToolSnapshot: "--external-tool-snapshot"
         case .mergeXmp: "--merge-xmp"
         case .preferMov: "--prefer-mov"
+        case .specialMedia: "--special-media"
         case .cacheMaxBytes: "--cache-max-bytes"
         case .cacheTtlSeconds: "--cache-ttl-seconds"
         case .imgConfig, .fastConfig: "--img-config"
@@ -1281,7 +1291,7 @@ private enum MediaSetting: String, CaseIterable {
         case .performance: ["adaptive", "relaxed", "balanced", "tight"]
         case .imgFallback, .fastFallback: ["strict", "same-semantics", "repair"]
         case .imgHeuristic, .imgDatabase, .imgSizeTolerance, .fastHeuristic, .fastDatabase,
-             .photosAdaptive, .photosPreserveTree, .vidForceMsSsimLong, .externalToolSnapshot, .mergeXmp, .preferMov: ["true", "false"]
+             .photosAdaptive, .photosPreserveTree, .vidForceMsSsimLong, .externalToolSnapshot, .mergeXmp, .preferMov, .specialMedia: ["true", "false"]
         case .imgErrorMode, .vidErrorMode, .fastErrorMode: ["log-and-continue", "fail-fast"]
         case .imgJpegEffort, .fastJpegEffort: (2...11).map(String.init)
         case .imgJxlEffort, .fastLosslessPixelEffort: (2...10).map(String.init)
@@ -1309,6 +1319,7 @@ private enum MediaSetting: String, CaseIterable {
         case .externalToolSnapshot: "execution.external_tool_snapshot"
         case .mergeXmp: "execution.merge_xmp"
         case .preferMov: "execution.prefer_mov"
+        case .specialMedia: "execution.special_media"
         case .cacheMaxBytes: "cache.path_tree_max_bytes"
         case .cacheTtlSeconds: "cache.path_tree_ttl_seconds"
         case .imgFallback, .fastFallback: "img.fallback_policy"
@@ -1449,6 +1460,7 @@ private struct MediaSettings {
     var externalToolSnapshot: Bool?
     var mergeXmp: Bool?
     var preferMov: Bool?
+    var specialMedia: Bool?
     var cacheMaxBytes: Int?
     var cacheTtlSeconds: Int?
     var toolPaths: [ToolPipeline: [String: String]] = [:]
@@ -1466,6 +1478,7 @@ private struct MediaSettings {
             let stored: [MediaSetting: String?] = [
                 .performance: performance, .externalToolSnapshot: externalToolSnapshot.map(String.init),
                 .mergeXmp: mergeXmp.map(String.init), .preferMov: preferMov.map(String.init),
+                .specialMedia: specialMedia.map(String.init),
                 .cacheMaxBytes: cacheMaxBytes.map(String.init), .cacheTtlSeconds: cacheTtlSeconds.map(String.init),
                 .imgConfig: image.configurationFile, .imgFallback: image.fallback?.rawValue,
                 .imgJpegEffort: image.jpegEffort.map(String.init), .imgHeuristic: image.qualityHeuristic.map(String.init),
@@ -1517,6 +1530,7 @@ private struct MediaSettings {
                 case .externalToolSnapshot: externalToolSnapshot = Bool(value)
                 case .mergeXmp: mergeXmp = Bool(value)
                 case .preferMov: preferMov = Bool(value)
+                case .specialMedia: specialMedia = Bool(value)
                 case .cacheMaxBytes: cacheMaxBytes = Int(value)
                 case .cacheTtlSeconds: cacheTtlSeconds = Int(value)
                 case .imgConfig: image.configurationFile = value
@@ -1687,6 +1701,7 @@ private struct MediaSettings {
             if $0.isImageSizePolicy { return images || fastImages }
             if $0 == .externalToolSnapshot { return images || fastImages || operation == .restoreJpeg }
             if $0 == .preferMov { return operation == .fastVid }
+            if $0 == .specialMedia { return operation == .fastImgJxl || operation == .fastVid }
             if $0 == .mergeXmp {
                 return operation == .fastImgJxl || (importToPhotos && [.fastVid, .legacyGif, .fastVidMov].contains(operation))
             }
@@ -1711,7 +1726,7 @@ private struct MediaSettings {
     func runtimeArguments(fast: Bool, inheritedOnly: Bool, avif: Bool = false, fastVidOriginals: Bool = false) -> [String] {
         var arguments = MediaSetting.allCases.filter {
             if $0 == .preferMov { return fastVidOriginals && !inheritedOnly }
-            if $0 == .mergeXmp { return (fastVidOriginals || (fast && !avif)) && !inheritedOnly }
+            if $0 == .mergeXmp || $0 == .specialMedia { return (fastVidOriginals || (fast && !avif)) && !inheritedOnly }
             if fastVidOriginals { return !inheritedOnly && ($0.isShared || $0.isPhotos) }
             return ($0.isShared || $0.isImageSizePolicy || $0 == .externalToolSnapshot || (fast ? ($0.isFastImage || $0.isPhotos) : $0.isImage))
                 && (!fast || !$0.isFastImage || $0.appliesToFast(avif: avif))
@@ -4691,7 +4706,7 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
     private func restore(_ settings: MediaSettings) {
         restored = settings
         displayed = inherited.merging(settings.values) { _, explicit in explicit }
-        for field in [MediaSetting.mergeXmp, .preferMov] where displayed[field] == nil {
+        for field in [MediaSetting.mergeXmp, .preferMov, .specialMedia] where displayed[field] == nil {
             displayed[field] = "true"
         }
         if popups[.externalToolSnapshot] != nil, displayed[.externalToolSnapshot] == nil {
@@ -5159,19 +5174,27 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         let saved = restored
         let previous = inherited[.mergeXmp]
         let previousMov = inherited[.preferMov]
+        let previousSpecial = inherited[.specialMedia]
         defer {
             inherited[.preferMov] = previousMov
+            inherited[.specialMedia] = previousSpecial
             inherited[.mergeXmp] = previous
             restore(saved)
         }
         inherited[.mergeXmp] = nil
         inherited[.preferMov] = nil
+        inherited[.specialMedia] = nil
         restore(MediaSettings())
         guard let mov = toggles[.preferMov], mov.state == .on, fieldSections[.preferMov] == "archive",
               mov.accessibilityLabel() == MediaSetting.preferMov.title else {
             throw HostError(message: "Missing default MOV preference in Archive")
         }
         mov.state = .off
+        guard let special = toggles[.specialMedia], special.state == .on,
+              fieldSections[.specialMedia] == "archive", special.accessibilityLabel() == MediaSetting.specialMedia.title else {
+            throw HostError(message: "Missing default special media toggle in Archive")
+        }
+        special.state = .off
         guard let merge = toggles[.mergeXmp], merge.state == .on, fieldSections[.mergeXmp] == "archive" else {
             throw HostError(message: "XMP merging must default to on in Archive")
         }
@@ -5184,6 +5207,14 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         try draft().save(to: temporary)
         let disabled = MediaSettings(preferences: temporary)
         restore(disabled)
+        let specialFlag = "--special-media=false"
+        guard special.state == .off,
+              try disabled.arguments(operation: .fastImgJxl, processing: .imagesOnly).contains(specialFlag),
+              try disabled.arguments(operation: .fastVid, processing: .videosOnly).contains(specialFlag),
+              !(try disabled.arguments(operation: .fastImgAvif, processing: .imagesOnly)).contains(specialFlag),
+              !(try disabled.arguments(operation: .distributionVid, processing: .videosOnly)).contains(specialFlag) else {
+            throw HostError(message: "Special media toggle escaped its regular archive scope")
+        }
         let movFlag = "--prefer-mov=false"
         guard mov.state == .off,
               try disabled.arguments(operation: .fastVid, processing: .videosOnly).contains(movFlag),
@@ -6880,7 +6911,9 @@ private struct ImgStartupAdmission {
         default: return false
         }
     }
-    var status: String {
+    var status: String { admissionText { localized($0) } }
+    var logStatus: String { admissionText { englishLog($0) } }
+    private func admissionText(_ localized: (String) -> String) -> String {
         if invalid { return localized("admission.invalid") }
         switch event?.cause_code {
         case .resumeConfigUnknown: return localized("admission.resume_unknown")
@@ -6946,7 +6979,9 @@ private struct ToolSnapshotPresentation {
         if event?.state == .preparing { event = nil }
     }
 
-    var label: String {
+    var label: String { snapshotText { localized($0) } }
+    var logLabel: String { snapshotText { englishLog($0) } }
+    private func snapshotText(_ localized: (String) -> String) -> String {
         if invalid { return localized("tool_snapshot.invalid") }
         guard let event else { return "" }
         let content: String
@@ -7850,15 +7885,15 @@ private struct BatchResults {
               gap.schema_version == 1, gap.control_records > 0 || gap.diagnostic_records > 0 else {
             controlRecordsMissing = true
             otherEvidenceConflict = true
-            transportGapNotice = localized("result.control_records_missing")
+            transportGapNotice = englishLog("result.control_records_missing")
             return true
         }
         if gap.control_records > 0 {
             controlRecordsMissing = true
             otherEvidenceConflict = true
-            transportGapNotice = localized("log.critical_overflow", gap.control_records)
+            transportGapNotice = englishLog("log.critical_overflow", gap.control_records)
         } else {
-            transportGapNotice = localized("log.diagnostics_omitted", gap.diagnostic_records)
+            transportGapNotice = englishLog("log.diagnostics_omitted", gap.diagnostic_records)
         }
         return true
     }
@@ -8182,11 +8217,13 @@ private struct BatchResults {
         return localized("result.integrity_issues", String(integrityIssueCount))
     }
 
-    var summary: String? {
+    var summary: String? { countsSummary(localized) }
+    var logSummary: String? { countsSummary(englishLog) }
+    private func countsSummary(_ localized: (String, CVarArg...) -> String) -> String? {
         if controlRecordsMissing { return localized("result.control_records_missing") }
         if invalid { return localized("result.invalid") }
         guard !totals.isEmpty else { return nil }
-        if let stop = exitWithoutCounts { return stop.exitText }
+        if let stop = exitWithoutCounts { return localized("result.no_file_counts.detail", stop.pipeline.uppercased(), String(stop.code)) }
         if isIncomplete { return localized("result.incomplete") }
         let count = { (value: Int?) in value.map(String.init) ?? localized("result.unknown") }
         let counts = (0..<4).map { field in
@@ -8228,7 +8265,7 @@ private struct BatchResults {
             for media in Array(pendingTotals.keys) {
                 pendingTotals.updateValue(nil, forKey: media)
             }
-            return "[WARN] \(localized("result.invalid"))"
+            return "[WARN] \(englishLog("result.invalid"))"
         }
         if forFastVideo && totals.keys.contains(where: { $0 != event.media }) {
             invalid = true
@@ -8263,15 +8300,15 @@ private struct BatchResults {
         } else {
             pendingTotals.updateValue(event.unprocessed, forKey: event.media)
         }
-        let count = { (value: Int?) in value.map(String.init) ?? localized("result.unknown") }
-        let summary = localized("result.counts", count(event.succeeded), count(event.skipped),
+        let count = { (value: Int?) in value.map(String.init) ?? englishLog("result.unknown") }
+        let summary = englishLog("result.counts", count(event.succeeded), count(event.skipped),
                                 count(event.failed), count(event.ignored))
-            + " · " + localized("result.unprocessed", count(event.unprocessed))
+            + " · " + englishLog("result.unprocessed", count(event.unprocessed))
         // Counts do not prove delivery or source retention; confirmed receipts control softer styling.
         let tag = (event.failed ?? 0) > 0 ? "FAIL"
             : (event.exitCode != 0 || event.counts.contains { $0 == nil } || (event.unprocessed ?? 0) > 0 ? "WARN" : "SUMMARY")
         let mediaLabel = forFastVideo && !invalid ? "VID" : event.media.uppercased()
-        if let stop = uncountedWorker { return "[FAIL] " + stop.exitText }
+        if let stop = uncountedWorker { return "[FAIL] " + englishLog("result.no_file_counts.detail", stop.pipeline.uppercased(), String(stop.code)) }
         if event.rejectedBeforeSpawn { return "[\(tag)] \(mediaLabel): \(summary)" }
         return "[\(tag)] \(mediaLabel): \(summary) (exit=\(count(event.exitCode)))"
     }
@@ -8892,7 +8929,7 @@ private final class ProcessLogBackpressure: @unchecked Sendable {
         pendingProgress = nil
         if omittedEntries > 0 {
             if !payload.isEmpty { payload.append("\n") }
-            payload.append(localized("log.omitted", omittedEntries))
+            payload.append(englishLog("log.omitted", omittedEntries))
         }
         if omittedCriticalEntries > 0 || omittedDiagnosticEntries > 0 {
             if !payload.isEmpty { payload.append("\n") }
@@ -9027,6 +9064,14 @@ private enum PhotosAutomationPreflightError: LocalizedError {
 
     var shouldOpenSettings: Bool {
         if case .permissionDenied = self { true } else { false }
+    }
+
+    var logDescription: String {
+        switch self {
+        case .photosUnavailable: englishLog("error.photos_unavailable")
+        case let .permissionDenied(status): englishLog("error.photos_denied", status)
+        case let .checkFailed(status): englishLog("error.photos_check", status)
+        }
     }
 
     var errorDescription: String? {
@@ -9320,7 +9365,7 @@ private final class NativeHost {
                     {
                         NSWorkspace.shared.open(settings)
                     }
-                    self.onLog?(localized("log.photos_preflight", error.localizedDescription))
+                    self.onLog?(englishLog("log.photos_preflight", error.logDescription))
                     self.onCompletion?(.failure(error))
                 }
             }
@@ -9345,7 +9390,7 @@ private final class NativeHost {
         let stderr = Pipe()
         process.standardOutput = stdout
         process.standardError = stderr
-        onLog?(localized("log.backend_start", binary.path))
+        onLog?(englishLog("log.backend_start", binary.path))
         do {
             let directory = FileManager.default.temporaryDirectory
                 .appendingPathComponent("mfb-gui-\(UUID().uuidString)", isDirectory: true)
@@ -9458,7 +9503,10 @@ private final class NativeHost {
         stopPhotosRepairPolling()
         guard let controlFile else { return }
         do { try FileManager.default.removeItem(at: controlFile.deletingLastPathComponent()) }
-        catch { onLog?(localized("error.control_cleanup", error.localizedDescription)) }
+        catch {
+            let issue = error as NSError
+            onLog?(englishLog("error.control_cleanup", "\(issue.domain) (\(issue.code))"))
+        }
         self.controlFile = nil
     }
 
@@ -10483,7 +10531,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         photosRepairStatusKey = key
         setLocalizedStatus(key)
         let message = localized(key)
-        appendLog(message)
+        appendLog(englishLog(key))
         announce(message)
     }
 
@@ -10519,7 +10567,8 @@ private final class AppController: NSObject, NSWindowDelegate {
                 }
                 catch {
                     // A failed response must not silently grant permission or strand the batch.
-                    self.appendLog(error.localizedDescription)
+                    let issue = error as NSError
+                    self.appendLog("[ERROR] Cannot save the Photos repair decision (\(issue.domain) \(issue.code))")
                     self.stopProcessing()
                 }
             }
@@ -10631,7 +10680,7 @@ private final class AppController: NSObject, NSWindowDelegate {
     private func acceptTargets(_ paths: [String]) {
         guard let path = paths.first else { return }
         guard configurationControlsEnabled else {
-            appendLog("✗ \(localized("error.task_running"))")
+            appendLog("✗ \(englishLog("error.task_running"))")
             return
         }
         selectedPhotosContainer = nil
@@ -10849,7 +10898,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         refreshDiagnostics()
         countStatus = nil
         countStatusLabel.isHidden = true
-        appendLog(localized("log.history", resolvedHistoryDirectory.path))
+        appendLog(englishLog("log.history", resolvedHistoryDirectory.path))
         updateLogPresentation()
     }
 
@@ -11008,7 +11057,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             try host.setControlState(host.controlState == "paused" ? "running" : "paused")
             pauseButton.title = localized(host.controlState == "paused" ? "button.resume" : "button.pause")
             refreshProcessingStatus()
-            appendLog(statusLabel.stringValue)
+            appendLog(host.controlState == "paused" ? "[PAUSE] Processing paused" : "[RESUME] Processing resumed")
         } catch { present(error) }
     }
 
@@ -11016,14 +11065,14 @@ private final class AppController: NSObject, NSWindowDelegate {
         guard host.isRunning else { return }
         do {
             stoppedPendingTargets = pendingTargets.count
-            if stoppedPendingTargets > 0 { appendLog(localized("home.selection.remaining", String(stoppedPendingTargets))) }
+            if stoppedPendingTargets > 0 { appendLog(englishLog("home.selection.remaining", String(stoppedPendingTargets))) }
             pendingTargets = []
             try host.setControlState("cancelled")
             pauseButton.isEnabled = false
             stopButton.isEnabled = false
             runButton.isEnabled = false
             refreshProcessingStatus()
-            appendLog(statusLabel.stringValue)
+            appendLog("[STOP] Cancellation requested")
         } catch { present(error) }
     }
 
@@ -11201,7 +11250,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                             }
                             guard options.indices.contains(selected), let output = options[selected].output else {
                                 if !self.pendingTargets.isEmpty {
-                                    self.appendLog(localized("home.selection.remaining", String(self.pendingTargets.count + 1)))
+                                    self.appendLog(englishLog("home.selection.remaining", String(self.pendingTargets.count + 1)))
                                     self.pendingTargets = []
                                 }
                                 self.setLocalizedStatus("status.resume_choice_cancelled")
@@ -11242,13 +11291,13 @@ private final class AppController: NSObject, NSWindowDelegate {
                                self.preflightGeneration == generation, !self.host.isRunning, !self.historyRemovalInProgress {
                                 self.previewFastImg(original, context: context, launch: launch)
                             } else if !self.pendingTargets.isEmpty {
-                                self.appendLog(localized("home.selection.remaining", String(self.pendingTargets.count + 1)))
+                                self.appendLog(englishLog("home.selection.remaining", String(self.pendingTargets.count + 1)))
                                 self.pendingTargets = []
                             }
                             return
                         }
                         if !self.pendingTargets.isEmpty {
-                            self.appendLog(localized("home.selection.remaining", String(self.pendingTargets.count + 1)))
+                            self.appendLog(englishLog("home.selection.remaining", String(self.pendingTargets.count + 1)))
                             self.pendingTargets = []
                         }
                         if let status = FastImgConflictPreview.failureStatus(error) {
@@ -11427,7 +11476,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             let count = pendingTargets.count
             pendingTargets = []
             let remaining = localized("home.selection.remaining", String(count))
-            appendLog(remaining)
+            appendLog(englishLog("home.selection.remaining", String(count)))
             setStatus(statusLabel.stringValue + " · " + remaining)
             return
         }
@@ -11441,7 +11490,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         } catch {
             let count = pendingTargets.count + 1
             pendingTargets = []
-            appendLog(localized("home.selection.remaining", String(count)))
+            appendLog(englishLog("home.selection.remaining", String(count)))
             present(error)
         }
     }
@@ -11461,7 +11510,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             verificationChoicePopup.selectItem(at: choices.firstIndex(of: choice) ?? 0)
             try host.setVerificationChoice(choice)
             setProcessing(true)
-            if request.retryFailed { appendLog(localized("retry.history.start")) }
+            if request.retryFailed { appendLog(englishLog("retry.history.start")) }
             else { appendLog("▶︎ \(try host.requestDescription(for: request))") }
             host.startProcessing(request)
         } catch {
@@ -11825,8 +11874,8 @@ private final class AppController: NSObject, NSWindowDelegate {
             }
             if startupAdmission.ingest(line, request: lastRequest, hasMediaEvidence: hasStartedMediaEvidence) {
                 refreshToolSnapshot()
-                displayLines.append(startupAdmission.status)
-                privateLines.append(startupAdmission.status)
+                displayLines.append(startupAdmission.logStatus)
+                privateLines.append(startupAdmission.logStatus)
                 if let message = startupAdmission.event?.message {
                     displayLines.append(message); privateLines.append(message)
                 }
@@ -11845,7 +11894,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                 } catch {
                     failedRetryAvailable = nil
                     failedRetryAvailabilityInvalid = true
-                    let warning = "[WARN] " + localized("retry.invalid")
+                    let warning = "[WARN] " + englishLog("retry.invalid")
                     displayLines.append(warning); privateLines.append(warning)
                 }
                 if developerMode { displayLines.append(line) }
@@ -11856,10 +11905,10 @@ private final class AppController: NSObject, NSWindowDelegate {
                 source: lastRequest?.targetPath, parent: lastRequest?.retryFailedParent,
                 strategy: lastRequest?.operationMode.strategy ?? "jxl", photos: lastRequest?.shortestPath, runID: workerExecution.singleSuccessfulImageRunID) {
                 if batchResults.failedRetryInvalid {
-                    let warning = "[WARN] " + localized("retry.invalid")
+                    let warning = "[WARN] " + englishLog("retry.invalid")
                     displayLines.append(warning); privateLines.append(warning)
                 } else if control.hasPrefix(FastImgRetryReference.confirmedPrefix) || control.hasPrefix(FastImgRetryReference.finalizedPrefix) {
-                    let notice = localized(control.hasPrefix(FastImgRetryReference.finalizedPrefix) ? "retry.finalized.info" : "retry.reused.info")
+                    let notice = englishLog(control.hasPrefix(FastImgRetryReference.finalizedPrefix) ? "retry.finalized.info" : "retry.reused.info")
                     displayLines.append(notice); privateLines.append(notice)
                 }
                 if developerMode { displayLines.append(line) }
@@ -11868,7 +11917,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             if toolSnapshot.ingest(line) {
                 refreshToolSnapshot()
                 let blocked = toolSnapshot.invalid || toolSnapshot.event?.state == .blocked
-                let notice = (blocked ? "[WARN] " : "") + toolSnapshot.label
+                let notice = (blocked ? "[WARN] " : "") + toolSnapshot.logLabel
                 displayLines.append(notice)
                 privateLines.append(notice)
                 if developerMode { displayLines.append(line) }
@@ -11884,12 +11933,12 @@ private final class AppController: NSObject, NSWindowDelegate {
                 lastBufferedDiagnostic = nil
                 if developerMode { displayLines.append(line) }
                 if workerExecution.invalid && !processEvidenceWasInvalid {
-                    let warning = "[WARN] " + localized("process.observation_invalid")
+                    let warning = "[WARN] " + englishLog("process.observation_invalid")
                     displayLines.append(warning)
                     privateLines.append(warning)
                     if captureDiagnostics && latestDiagnostics.ingest(warning) { latestChanged = true }
                 } else if let observation = workerExecution.latest, let signal = observation.signal {
-                    let detail = localized("process.signal", observation.pipeline.uppercased(),
+                    let detail = englishLog("process.signal", observation.pipeline.uppercased(),
                         LiveWorkerExecution.signalDescription(signal))
                     displayLines.append(detail)
                     privateLines.append(detail)
@@ -11897,7 +11946,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                 continue
             }
             if batchResults.ingestTransportGap(line) {
-                let warning = "[WARN] " + (batchResults.transportGapNotice ?? localized("result.control_records_missing"))
+                let warning = "[WARN] " + (batchResults.transportGapNotice ?? englishLog("result.control_records_missing"))
                 displayLines.append(warning)
                 privateLines.append(warning)
                 if captureDiagnostics && latestDiagnostics.ingest(warning) { latestChanged = true }
@@ -11914,11 +11963,11 @@ private final class AppController: NSObject, NSWindowDelegate {
                         privateLines.removeAll(keepingCapacity: true)
                         replacePresentation = true
                     }
-                    displayLines.append("[PHASE] " + localized("log.phase.\(phase.rawValue)"))
-                    privateLines.append("[PHASE] " + localized("log.phase.\(phase.rawValue)"))
+                    displayLines.append("[PHASE] " + englishLog("log.phase.\(phase.rawValue)"))
+                    privateLines.append("[PHASE] " + englishLog("log.phase.\(phase.rawValue)"))
                     progressChanged = true
                 case .invalid:
-                    let warning = "[WARN] " + localized("log.phase.invalid")
+                    let warning = "[WARN] " + englishLog("log.phase.invalid")
                     displayLines.append(warning)
                     privateLines.append(warning)
                     if captureDiagnostics && latestDiagnostics.ingest(warning) { latestChanged = true }
@@ -11936,7 +11985,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                 progressChanged = true
                 if developerMode { displayLines.append(line) }
                 if photosImportProgress.invalid {
-                    let warning = "[WARN] " + localized("photos.progress.invalid")
+                    let warning = "[WARN] " + englishLog("photos.progress.invalid")
                     displayLines.append(warning)
                     privateLines.append(warning)
                     if captureDiagnostics && latestDiagnostics.ingest(warning) { latestChanged = true }
@@ -11954,7 +12003,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                 lastBufferedDiagnostic = nil
                 progressChanged = true
                 if gateActivity.invalid {
-                    let warning = "[WARN] " + localized("gate.activity.invalid")
+                    let warning = "[WARN] " + englishLog("gate.activity.invalid")
                     displayLines.append(warning)
                     privateLines.append(warning)
                     if captureDiagnostics && latestDiagnostics.ingest(warning) { latestChanged = true }
@@ -12011,11 +12060,11 @@ private final class AppController: NSObject, NSWindowDelegate {
             if line.hasPrefix(HistoryIgnoredSource.prefix) {
                 do {
                     if let ignored = try HistoryIgnoredSource.decode(line) {
-                        displayLines.append(localized("history.ignored.live", ignored.source_path, ignored.userReason))
+                        displayLines.append(englishLog("history.ignored.live", ignored.source_path, ignored.logReason))
                         if developerMode { displayLines.append(line) }
                     }
                 } catch {
-                    let warning = "[WARN] " + localized("history.ignored.invalid")
+                    let warning = "[WARN] " + englishLog("history.ignored.invalid")
                     displayLines.append(warning)
                     privateLines.append(warning)
                     if captureDiagnostics && latestDiagnostics.ingest(warning) { latestChanged = true }
@@ -12039,13 +12088,13 @@ private final class AppController: NSObject, NSWindowDelegate {
                             batchResults.markMandatoryEvidenceConflict()
                             visibleLine = "[ERROR] " + failure.message
                         } else if let phase = failure.failure_phase, phase == .sourceCleanup || phase == .metadataPreparation {
-                            visibleLine = "[FAIL] \(phase.label) · \(failure.source_path): \(failure.userReason)"
+                            visibleLine = "[FAIL] \(phase.logLabel) · \(failure.source_path): \(failure.logReason)"
                         } else {
-                            visibleLine = "[FAIL] \(failure.source_path): \(failure.userReason)"
+                            visibleLine = "[FAIL] \(failure.source_path): \(failure.logReason)"
                         }
                         if developerMode { displayLines.append(line) }
                     }
-                } catch { visibleLine = "[WARN] " + localized("history.batch_issues.invalid") }
+                } catch { visibleLine = "[WARN] " + englishLog("history.batch_issues.invalid") }
                 if captureDiagnostics && latestDiagnostics.ingest(visibleLine) { latestChanged = true }
                 displayLines.append(visibleLine)
                 privateLines.append(visibleLine)
@@ -12066,7 +12115,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                     lastBufferedDiagnostic = nil
                 }
             case .repeated(let raw, let occurrences):
-                let repeated = raw + " · " + localized("log.repeated_occurrences", String(occurrences))
+                let repeated = raw + " · " + englishLog("log.repeated_occurrences", String(occurrences))
                 if let buffered = lastBufferedDiagnostic,
                    buffered.line.utf8.elementsEqual(raw.utf8), buffered.index == displayLines.count - 1 {
                     displayLines[buffered.index] = repeated
@@ -12153,7 +12202,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             let retained = lines.suffix(2_999).joined(separator: "\n")
             removed = storage.length - (retained as NSString).length
         }
-        let marker = localized("log.visible_tail") + "\n"
+        let marker = englishLog("log.visible_tail") + "\n"
         let budget = 262_144 - (marker as NSString).length
         if storage.length - removed > budget {
             let start = storage.length - budget
@@ -12501,11 +12550,11 @@ private final class AppController: NSObject, NSWindowDelegate {
         }
         let countsLine = FastImgConflictPreview.LocalCounts.prefix + #"{"schema":1,"output":"/synthetic/saved-task_optimized","strategy":"jxl","primary":8,"originals":1,"scan_failures":0,"reusable":3,"refresh":2,"rebuild":1}"#
         let withStage = String(countsLine.dropLast()) + #","adjacent_staging":{"files":1,"logical_bytes":57,"missing":0,"unresolved":2}}"#
-        guard FastImgConflictPreview.LocalCounts.description(withStage, for: local)?.contains(localized("preflight.fast.adjacent_stage_usage", "1", "57", "0", "2")) == true,
+        guard FastImgConflictPreview.LocalCounts.description(withStage, for: local)?.contains(englishLog("preflight.fast.adjacent_stage_usage", "1", "57", "0", "2")) == true,
               FastImgConflictPreview.LocalCounts.description(withStage.replacingOccurrences(of: #""files":1"#, with: #""files":0"#), for: local) == nil else {
             throw HostError(message: "Local inspection lost the observed adjacent staging scope")
         }
-        guard FastImgConflictPreview.LocalCounts.description(countsLine, for: local) == localized("preflight.fast.local_reuse_counts", "8", "1", "0", "3", "2", "1"),
+        guard FastImgConflictPreview.LocalCounts.description(countsLine, for: local) == englishLog("preflight.fast.local_reuse_counts", "8", "1", "0", "3", "2", "1"),
               FastImgConflictPreview.LocalCounts.description(countsLine, for: request) == nil,
               FastImgConflictPreview.LocalCounts.description(countsLine.replacingOccurrences(of: saved, with: child), for: local) == nil else {
             throw HostError(message: "Local inspection lost counts or accepted another output")
@@ -13289,7 +13338,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                 publishResultNotification()
             }
         }
-        let countSummary = batchResults.summary.map { "\n[RESULT] \($0)" } ?? ""
+        let countSummary = batchResults.logSummary.map { "\n[RESULT] \($0)" } ?? ""
         if host.controlState == "cancelled", host.lastExitStatus == 130 {
             if !batchResults.fastDeliveryIsConfirmed(photos: lastRequest?.shortestPath ?? false,
                                                     processExit: host.lastExitStatus, exitedNormally: host.lastExitWasNormal) {
@@ -13306,7 +13355,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                 setStatus(statusLabel.stringValue + " · " + localized("home.selection.remaining", String(stoppedPendingTargets)))
                 stoppedPendingTargets = 0
             }
-            appendLog(statusLabel.stringValue + countSummary)
+            appendLog(englishLog(batchResults.mandatoryEvidenceConflict ? "result.unconfirmed" : "status.stopped") + countSummary)
             if closeWhenFinished { NSApp.terminate(nil) }
             return
         }
@@ -13316,39 +13365,39 @@ private final class AppController: NSObject, NSWindowDelegate {
             if batchResults.retryFinalizationIsConfirmed(processExit: host.lastExitStatus, exitedNormally: host.lastExitWasNormal,
                 runID: workerExecution.singleSuccessfulImageRunID) {
                 setLocalizedStatus("retry.finalized.title")
-                appendLog(localized("retry.finalized.info"), captureDiagnostics: false)
+                appendLog(englishLog("retry.finalized.info"), captureDiagnostics: false)
                 return
             }
             if batchResults.retryReuseIsConfirmed(processExit: host.lastExitStatus, exitedNormally: host.lastExitWasNormal,
                 runID: workerExecution.singleSuccessfulImageRunID) {
                 setLocalizedStatus("retry.reused.title")
-                appendLog(localized("retry.reused.info"), captureDiagnostics: false)
+                appendLog(englishLog("retry.reused.info"), captureDiagnostics: false)
                 return
             }
             if lastRequest?.advancedPhotos == true && batchResults.mandatoryEvidenceConflict {
                 processEndedWithError = true
                 setLocalizedStatus("result.unconfirmed")
-                appendLog("[FAIL] " + localized("home.delivery.photos_unconfirmed"))
+                appendLog("[FAIL] " + englishLog("home.delivery.photos_unconfirmed"))
             } else if batchResults.hasFailure {
                 setLocalizedStatus(batchResults.hasPartialSuccess ? "result.partially_completed"
                     : (batchResults.hasFileFailures ? "result.finished_with_failures" : "result.stopped_with_error"))
-                appendLog("[FAIL] \(statusLabel.stringValue)" + countSummary,
+                appendLog("[FAIL] \(englishLog(batchResults.hasPartialSuccess ? "result.partially_completed" : (batchResults.hasFileFailures ? "result.finished_with_failures" : "result.stopped_with_error")))" + countSummary,
                           captureDiagnostics: latestDiagnostics.failure == nil)
             } else if lastRequest?.advancedPhotos == true, batchResults.totals.isEmpty,
                       batchResults.advancedPhotosReceipt?.photos_verified == 0 {
                 setLocalizedStatus("home.delivery.photos_empty")
-                appendLog("[DONE] " + statusLabel.stringValue)
+                appendLog("[DONE] " + englishLog("home.delivery.photos_empty"))
             } else if batchResults.isIncomplete
                 || (batchResults.hasUnprocessed && host.controlState != "paused")
                 || (batchResults.totals.isEmpty
                 && lastRequest.map { !$0.dryRun && [.adjacent, .fastImgJxl, .fastImgAvif, .fastVid, .fastVidMov].contains($0.operationMode) } == true) {
                 setLocalizedStatus(batchResults.isIncomplete || batchResults.totals.isEmpty
                     ? "result.incomplete" : "result.unfinished")
-                appendLog("[WARN] \(statusLabel.stringValue)" + countSummary,
+                appendLog("[WARN] \(englishLog(batchResults.isIncomplete || batchResults.totals.isEmpty ? "result.incomplete" : "result.unfinished"))" + countSummary,
                           captureDiagnostics: latestDiagnostics.warning == nil)
             } else {
                 setStatus(message)
-                appendLog("[DONE] \(message)" + countSummary)
+                appendLog("[DONE] \(englishLog("status.completed"))" + countSummary)
             }
         case let .failure(error):
             // A saved-task choice is a launch decision, not a media failure.
@@ -13444,31 +13493,36 @@ private final class AppController: NSObject, NSWindowDelegate {
             refreshDiagnostics()
             let interrupted = interruptedWithoutFileSummary(cancelled: false)
             let uncountedExit = confirmedUncountedExit(host.lastExitStatus, normal: host.lastExitWasNormal)
-            let failureMessage = uncountedExit.map { localized($0.titleKey) + "\n" + $0.detail }
-                ?? repairFailure.map { localized($0.incompletePhotosTitleKey) }
-                ?? (mixedFacts && batchResults.fastDeliveries.count == 1
-                ? localized("result.mixed_delivery_facts", String(batchResults.fastDeliveries[0].photosVerified),
-                            String(batchResults.fastDeliveries[0].failed))
-                : localGIFFailures ? localized("result.finished_with_failures")
-                : originalDeferred ? localized("verification.choice.original_deferred")
-                : verificationDeferred ? localized(batchResults.fastDeliveries.first?.sourceRetained == nil
-                    ? "verification.choice.deferred_unknown" : (lastRequest?.shortestPath == true
-                        ? "verification.choice.deferred" : "verification.choice.deferred_local"))
-                : quarantineBlocked ? localized("result.final_photos_quarantine_title")
-                : interrupted
-                ? localized("result.process_terminated") + " · " + localized("result.files_not_summarized")
-                    + "\n" + error.localizedDescription
-                : batchResults.hasPartialSuccess
-                ? localized("result.partially_completed") + " · " + error.localizedDescription
-                : error.localizedDescription)
+            func failureMessage(_ render: (String, CVarArg...) -> String) -> String {
+                let issue = error as NSError
+                let exitDiagnostic = host.lastExitStatus.map { render("status.process_exit", $0) }
+                    ?? "Processing could not start (\(issue.domain) \(issue.code))"
+                return uncountedExit.map { render($0.titleKey) + "\n" + render($0.reason == WorkerExitWithoutCounts.pendingRepair ? "result.repair_before_cleanup.detail" : "history.no_count_receipt") }
+                    ?? repairFailure.map { render($0.incompletePhotosTitleKey) }
+                    ?? (mixedFacts && batchResults.fastDeliveries.count == 1
+                    ? render("result.mixed_delivery_facts", String(batchResults.fastDeliveries[0].photosVerified),
+                                String(batchResults.fastDeliveries[0].failed))
+                    : localGIFFailures ? render("result.finished_with_failures")
+                    : originalDeferred ? render("verification.choice.original_deferred")
+                    : verificationDeferred ? render(batchResults.fastDeliveries.first?.sourceRetained == nil
+                        ? "verification.choice.deferred_unknown" : (lastRequest?.shortestPath == true
+                            ? "verification.choice.deferred" : "verification.choice.deferred_local"))
+                    : quarantineBlocked ? render("result.final_photos_quarantine_title")
+                    : interrupted
+                    ? render("result.process_terminated") + " · " + render("result.files_not_summarized")
+                        + "\n" + exitDiagnostic
+                    : batchResults.hasPartialSuccess
+                    ? render("result.partially_completed") + " · " + exitDiagnostic
+                    : exitDiagnostic)
+            }
             let tag = repairFailure != nil || interrupted || deferred || originalDeferred || verificationDeferred || quarantineBlocked || mixedFacts || localGIFFailures
                 || (deliveryConfirmed && batchResults.hasFileFailures) ? "WARN" : "FAIL"
-            appendLog("[\(tag)] \(failureMessage)" + countSummary,
+            appendLog("[\(tag)] \(failureMessage(englishLog))" + countSummary,
                       captureDiagnostics: repairFailure == nil && !mixedFacts && !quarantineBlocked && !localGIFFailures && latestDiagnostics.failure == nil)
             setProcessing(false)
             if interrupted { setLocalizedStatus("result.process_terminated") }
             else if let stop = uncountedExit { setLocalizedStatus(stop.titleKey) }
-            else if repairFailure != nil || mixedFacts || originalDeferred || verificationDeferred { setStatus(failureMessage) }
+            else if repairFailure != nil || mixedFacts || originalDeferred || verificationDeferred { setStatus(failureMessage(localized)) }
             else if batchResults.hasPartialSuccess { setLocalizedStatus("result.partially_completed") }
             else if batchResults.hasFileFailures { setLocalizedStatus("result.finished_with_failures") }
             else { setStatus(error.localizedDescription) }
@@ -13574,7 +13628,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         setProcessing(false)
         batchOverview.isHidden = true
         setStatus(title)
-        appendLog(title, captureDiagnostics: false)
+        appendLog(host.controlState == "cancelled" ? englishLog("cleanup.recovery.stopped") : (sawProductionBusy ? englishLog("error.production_busy") : receipt?.logStatusText ?? englishLog("cleanup.recovery.unconfirmed")), captureDiagnostics: false)
         historyPanel?.refresh(directory: resolvedHistoryDirectory)
         publishResultNotification()
         if closeWhenFinished { NSApp.terminate(nil) }
@@ -14344,7 +14398,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         appendLog(contradictory.joined(separator: "\n"), now: 22)
         guard batchResults.mandatoryEvidenceConflict,
               latestDiagnostics.warning == "[WARN] " + localized("gate.activity.invalid"),
-              logView.string.contains(localized("gate.activity.invalid")) else {
+              logView.string.contains(englishLog("gate.activity.invalid")) else {
             throw HostError(message: "Batched progress discarded contradictory evidence or its diagnostic")
         }
     }
@@ -14407,7 +14461,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                     throw HostError(message: "Missing localized independent verification cause: \(reason.rawValue)")
                 }
             }
-            let repeatLabel = localized("log.repeated_occurrences", "3")
+            let repeatLabel = englishLog("log.repeated_occurrences", "3")
             guard repeatLabel != "log.repeated_occurrences", repeatLabel.contains("3") else {
                 throw HostError(message: "Repeated-log count was not localized for every language")
             }
@@ -14450,8 +14504,8 @@ private final class AppController: NSObject, NSWindowDelegate {
             }
             var gapResults = BatchResults()
             _ = gapResults.ingestTransportGap(gap(1, 1))
-            let lostCritical = localized("log.critical_overflow", UInt64(1))
-            let omittedOrdinary = localized("log.omitted", UInt64(11))
+            let lostCritical = englishLog("log.critical_overflow", UInt64(1))
+            let omittedOrdinary = englishLog("log.omitted", UInt64(11))
             guard queue.takeDelivery() == omittedOrdinary + "\n" + gap(1, 1),
                   omittedOrdinary.contains("11"), lostCritical.contains("1"), gapResults.transportGapNotice == lostCritical,
                   !queue.finishDelivery(), queue.isIdle else {
@@ -14460,7 +14514,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             _ = queue.enqueue("[FAIL] another diagnostic")
             _ = gapResults.ingestTransportGap(gap(0, 1))
             guard queue.takeDelivery() == gap(0, 1),
-                  gapResults.transportGapNotice == localized("log.diagnostics_omitted", UInt64(1)),
+                  gapResults.transportGapNotice == englishLog("log.diagnostics_omitted", UInt64(1)),
                   !queue.enqueue("MFB_LOG_PHASE={}"), queue.finishDelivery(), !queue.isIdle,
                   queue.takeDelivery() == gap(1, 0),
                   !queue.finishDelivery(), queue.isIdle else {
@@ -16210,7 +16264,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         guard let range = trailingLogLineRange(unicodeLine, in: retained.string as NSString) else {
             throw HostError(message: "UTF-16 tail range did not find a retained Unicode diagnostic")
         }
-        let summary = unicodeLine + " · " + localized("log.repeated_occurrences", "2")
+        let summary = unicodeLine + " · " + englishLog("log.repeated_occurrences", "2")
         retained.replaceCharacters(in: range, with: styledLog(summary))
         guard retained.string.hasSuffix(summary),
               trailingLogLineRange(unicodeLine, in: retained.string as NSString) != nil,
@@ -16276,14 +16330,14 @@ private final class AppController: NSObject, NSWindowDelegate {
         clearBatchLog()
         appendLog((0..<3_001).map { "detail \($0)" }.joined(separator: "\n"))
         let visibleTail = logView.string.components(separatedBy: "\n")
-        guard visibleTail.count == 3_000, visibleTail.first == localized("log.visible_tail"),
+        guard visibleTail.count == 3_000, visibleTail.first == englishLog("log.visible_tail"),
               visibleTail.dropFirst().first == "detail 2", visibleTail.last == "detail 3000",
               latestDiagnostics.warning == nil, !batchResults.hasFailure else {
             throw HostError(message: "Visible log trimming lost the current tail or fabricated a failure")
         }
         let error = "[ERROR] 🚀 /tmp/映像-7.mov frame=71"
         appendLog(error + "\n" + error)
-        let repeatedTwo = error + " · " + localized("log.repeated_occurrences", "2")
+        let repeatedTwo = error + " · " + englishLog("log.repeated_occurrences", "2")
         guard logView.string.split(separator: "\n", omittingEmptySubsequences: false).count <= 3_000,
               logView.string.components(separatedBy: "\n").filter({ $0 == repeatedTwo }).count == 1,
               latestDiagnostics.failure == LogTone.message(error),
@@ -16291,7 +16345,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             throw HostError(message: "Consecutive diagnostics were not folded safely after log trimming")
         }
         appendLog(error)
-        let repeatedThree = error + " · " + localized("log.repeated_occurrences", "3")
+        let repeatedThree = error + " · " + englishLog("log.repeated_occurrences", "3")
         guard logView.string.components(separatedBy: "\n").filter({ $0 == repeatedThree }).count == 1,
               latestDiagnostics.failure == LogTone.message(error),
               !batchResults.hasFailure, batchResults.totals.isEmpty else {
@@ -16327,8 +16381,8 @@ private final class AppController: NSObject, NSWindowDelegate {
 
         clearBatchLog()
         appendLog(error)
-        guard !logView.string.contains(localized("log.repeated_occurrences", "2")),
-              !logView.string.contains(localized("log.visible_tail")) else {
+        guard !logView.string.contains(englishLog("log.repeated_occurrences", "2")),
+              !logView.string.contains(englishLog("log.visible_tail")) else {
             throw HostError(message: "A new batch retained the previous batch's repeat count")
         }
         clearBatchLog()
@@ -16373,7 +16427,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             var phasedFailure = fileFailure
             phasedFailure.failure_phase = phase
             appendLog(HistoryFileFailure.prefix + String(decoding: try JSONEncoder().encode(phasedFailure), as: UTF8.self))
-            guard latestDiagnostics.failure == "[FAIL] \(phase.label) · \(fileFailure.source_path): \(fileFailure.message)",
+            guard latestDiagnostics.failure == "[FAIL] \(phase.logLabel) · \(fileFailure.source_path): \(fileFailure.message)",
                   !batchResults.hasFailure, batchResults.totals.isEmpty else {
                 throw HostError(message: "File failure lost its live phase label or changed authoritative media counts")
             }
@@ -16384,7 +16438,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             invocation_id: "invocation-synthetic", reason_code: "jpeg_missing_eoi")
         let incompleteMarker = HistoryFileFailure.prefix + String(decoding: try JSONEncoder().encode(incompleteJpeg), as: UTF8.self)
         appendLog(incompleteMarker)
-        guard latestDiagnostics.failure == "[FAIL] /synthetic/incomplete.jpg: " + localized("history.file_failure.reason.jpeg_missing_eoi"),
+        guard latestDiagnostics.failure == "[FAIL] /synthetic/incomplete.jpg: " + englishLog("history.file_failure.reason.jpeg_missing_eoi"),
               incompleteJpeg.message == "synthetic original diagnostic", !batchResults.hasFailure else {
             throw HostError(message: "A verified reason code lost its localized explanation, original diagnostic or count boundary")
         }
@@ -16801,7 +16855,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             + #"MFB_BATCH_RESULT={"schema_version":1,"media":"img","succeeded":3,"skipped":1,"failed":1,"ignored":0,"exit_code":0}"#
             + "\n" + verificationPhase + "\n[GATE 1] verification FAIL", now: 6)
         guard !logView.string.contains("old processing detail"), !logView.string.contains("MFB_LOG_PHASE="),
-              logView.string.contains(localized("log.phase.verification")),
+              logView.string.contains(englishLog("log.phase.verification")),
               logView.string.contains("[GATE 1] verification FAIL"), fileProgressRow.isHidden,
               batchResults.hasFileFailures, countStatus == "MISMATCH",
               latestDiagnostics.failure == "[GATE 1] verification FAIL",
@@ -16819,7 +16873,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         guard logView.string.contains("[GATE 1] verification FAIL"),
               logView.string.contains("file MFB_LOG_PHASE=unrelated"),
               logPhase.phase == .verification, batchResults.hasFileFailures,
-              latestDiagnostics.warning == "[WARN] " + localized("log.phase.invalid") else {
+              latestDiagnostics.warning == "[WARN] " + englishLog("log.phase.invalid") else {
             throw HostError(message: "Invalid or incidental phase text replaced valid output or outcomes")
         }
         clearBatchLog()
@@ -16840,7 +16894,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         guard statusLabel.stringValue == localized("result.attention_count", "1"), batchResults.hasFailure,
               latestDiagnostics.failure == "[ERROR] synthetic encoder failure",
               logView.string.contains("synthetic exit=1"),
-              logView.string.contains("[RESULT] " + localized("result.counts", "3", "1", "1", "0")) else {
+              logView.string.contains("[RESULT] " + englishLog("result.counts", "3", "1", "1", "0")) else {
             throw HostError(message: "Partial completion hid the failure, exit status or final counts")
         }
         try validateFastDeliveryForSelfTest()
@@ -16849,7 +16903,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         try validatePhotosCustodyForSelfTest()
         clearBatchLog()
         appendLog(#"MFB_BATCH_RESULT={"schema_version":1,"media":"img","succeeded":1,"skipped":0,"failed":0,"ignored":0,"unprocessed":2,"exit_code":0}"#)
-        guard logView.string.contains(localized("result.unprocessed", "2")), batchResults.hasUnprocessed else {
+        guard logView.string.contains(englishLog("result.unprocessed", "2")), batchResults.hasUnprocessed else {
             throw HostError(message: "GUI did not report remaining unprocessed files")
         }
         processingCompleted(.success(localized("status.completed")))
@@ -18094,7 +18148,7 @@ private func runSelfTest() -> Int32 {
               !coalesced.finishDelivery(), coalesced.isIdle else {
             throw HostError(message: "Progress flooded the diagnostic reserve or displaced a result")
         }
-        let expectedBackpressure = "first\nsecond\n\(localized("log.omitted", UInt64(1)))"
+        let expectedBackpressure = "first\nsecond\n\(englishLog("log.omitted", UInt64(1)))"
         guard backpressure.enqueue("first"), !backpressure.enqueue("second"),
               !backpressure.enqueue("omitted"),
               backpressure.takeDelivery() == expectedBackpressure,

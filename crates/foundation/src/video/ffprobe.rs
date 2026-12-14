@@ -1488,7 +1488,7 @@ fn probe_inventory(
                 hdr.dv_bl_signal_compatibility_id(),
             )
             .is_none())
-        .then_some("Dolby Vision 配置不完整或不支持无降级转换，保留原件")
+        .then_some("Incomplete Dolby Vision configuration or conversion would require a downgrade. Original retained")
     });
     if reason.is_none()
         && result
@@ -1533,7 +1533,7 @@ fn track_layout(inventory: &serde_json::Value) -> Vec<serde_json::Value> {
 
 fn track_hashes(path: &Path, count: usize) -> anyhow::Result<String> {
     let tool = crate::common_utils::resolve_tool_path("ffmpeg")
-        .ok_or_else(|| anyhow::anyhow!("核对音轨和时间码需要 FFmpeg"))?;
+        .ok_or_else(|| anyhow::anyhow!("FFmpeg required to verify audio and timecode"))?;
     let mut command = Command::new(tool);
     command
         .args(["-nostdin", "-v", "error", "-xerror", "-i"])
@@ -1559,7 +1559,7 @@ fn track_hashes(path: &Path, count: usize) -> anyhow::Result<String> {
     )?;
     anyhow::ensure!(
         output.status.success() && output.stderr.is_empty(),
-        "无法完整提取音轨或时间码，保留原件"
+        "Incomplete audio or timecode extraction. Original retained"
     );
     let report = String::from_utf8(output.stdout)?;
     // FFmpeg emits either index,type,SHA256=... or index,byte_count,....
@@ -1583,7 +1583,7 @@ fn track_hashes(path: &Path, count: usize) -> anyhow::Result<String> {
                     && digest != "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
                     && parts.next().is_none()
             }),
-        "音轨或时间码校验结果不完整，保留原件"
+        "Incomplete audio or timecode verification. Original retained"
     );
     Ok(report)
 }
@@ -1598,31 +1598,33 @@ fn verify_declared_video_color(
         json["streams"]
             .as_array()
             .and_then(|streams| streams.iter().find(|s| s["codec_type"] == "video"))
-            .ok_or_else(|| anyhow::anyhow!("缺少可核对色彩的视频轨，保留原件"))
+            .ok_or_else(|| {
+                anyhow::anyhow!("Missing video track for color verification. Original retained")
+            })
     }
     let before = picture(source)?;
     let after = picture(output)?;
     anyhow::ensure!(
         before["width"] == after["width"] && before["height"] == after["height"],
-        "视频尺寸发生变化，保留原件"
+        "Video dimensions changed. Original retained"
     );
     anyhow::ensure!(
         before["tags"]["timecode"] == after["tags"]["timecode"],
-        "视频时间码声明改变，保留原件"
+        "Video timecode declaration changed. Original retained"
     );
     for (key, label) in [
-        ("color_primaries", "原色"),
-        ("color_transfer", "传递函数"),
-        ("color_space", "矩阵"),
-        ("color_range", "范围"),
-        ("chroma_location", "采样位置"),
+        ("color_primaries", "primaries"),
+        ("color_transfer", "transfer function"),
+        ("color_space", "matrix"),
+        ("color_range", "range"),
+        ("chroma_location", "sample location"),
     ] {
         if let Some(value) = before[key].as_str()
             && !matches!(value, "" | "unknown" | "unspecified")
         {
             anyhow::ensure!(
                 after[key].as_str() == Some(value),
-                "视频色彩{label}声明丢失或发生变化，保留原件"
+                "Video color {label} changed or missing. Original retained"
             );
         }
     }
@@ -1659,9 +1661,9 @@ pub(crate) fn verified_video_pair(
         anyhow::bail!("{reason}");
     }
     let (after, reason, delivered) =
-        dst_inventory.map_err(|_| anyhow::anyhow!("输出轨道探测异常"))??;
+        dst_inventory.map_err(|_| anyhow::anyhow!("Output stream probe failed"))??;
     if let Some(reason) = reason {
-        anyhow::bail!("输出的显示或轨道结构异常，{reason}");
+        anyhow::bail!("Invalid output presentation or track structure: {reason}");
     }
     verify_declared_video_color(&original, &delivered)?;
     let src = track_layout(&original);
@@ -1670,16 +1672,16 @@ pub(crate) fn verified_video_pair(
         src.len() == dst.len()
             && before.audio.channels == after.audio.channels
             && before.audio.sample_rate == after.audio.sample_rate,
-        "音轨、声道、采样率或时间码轨数量改变，拒绝交付并保留原件"
+        "Output rejected because audio tracks, channel count, sample rate or timecode track count changed. Original retained"
     );
     if src.len() > 1 || src.first().is_some_and(|track| track[0] == "data") {
         anyhow::ensure!(
             src == dst && track_groups(&original).len() == track_groups(&delivered).len(),
-            "音轨或时间码的关联、顺序、语言、角色或时长发生变化，保留原件"
+            "Audio or timecode track mapping, order, language, role or duration changed. Original retained"
         );
         anyhow::ensure!(
             track_hashes(source, src.len())? == track_hashes(candidate, dst.len())?,
-            "音轨或时间码内容发生变化，保留原件"
+            "Audio or timecode content changed. Original retained"
         );
     }
     timeline::verify(source, candidate, &original, &delivered, static_fallback)?;
@@ -1831,19 +1833,25 @@ fn video_precision_retention(
     range: Option<&str>,
 ) -> Option<&'static str> {
     if crate::ffprobe_json::pix_fmt_indicates_float(Some(fmt)) {
-        return Some("浮点视频无法无损映射到整数编码，保留原件");
+        return Some(
+            "Floating-point video cannot map losslessly to integer encoding. Original retained",
+        );
     }
     let layout = detect_bit_depth(fmt);
     let bits = layout.max(depth);
     if bits.is_some_and(|n| n > 10) {
-        return Some("视频每通道超过 10 位，当前编码路径会降低位深，保留原件");
+        return Some(
+            "Video exceeds 10 bits per channel and encoding would reduce precision. Original retained",
+        );
     }
     if (hdr || bits.is_some_and(|n| n > 8))
         && (!matches!(fmt, "yuv420p10le" | "yuv420p10be")
             || depth != Some(10)
             || matches!(range, Some("pc" | "full" | "jpeg")))
     {
-        return Some("视频的高位深、色彩范围或色度采样无法保证完整保留，保留原件");
+        return Some(
+            "High bit depth, color range or chroma sampling cannot be guaranteed. Original retained",
+        );
     }
     None
 }
@@ -1872,21 +1880,23 @@ fn protected_video_layout(video: &serde_json::Value) -> Option<&'static str> {
             fmt,
             "uyvy422" | "yuyv422" | "yvyu422" | "nv16" | "nv24" | "nv42"
         ) {
-            return Some("视频色度采样不是 4:2:0，转换会改变颜色细节，保留原件");
+            return Some(
+                "Video is not 4:2:0 and conversion would alter color detail. Original retained",
+            );
         }
         if fmt.starts_with("rgb")
             || fmt.starts_with("bgr")
             || fmt.starts_with("gbr")
             || matches!(fmt, "0rgb" | "0bgr" | "xyz12le" | "xyz12be")
         {
-            return Some("RGB 或 XYZ 视频无法保证颜色采样等效，保留原件");
+            return Some("Equivalent RGB or XYZ sampling cannot be guaranteed. Original retained");
         }
     }
     if matches!(
         video["field_order"].as_str(),
         Some("tt" | "bb" | "tb" | "bt")
     ) {
-        return Some("视频含隔行扫描及场序信息，保留原件");
+        return Some("Interlaced video or field ordering metadata. Original retained");
     }
     if let Some((x, y)) = video["sample_aspect_ratio"]
         .as_str()
@@ -1896,7 +1906,7 @@ fn protected_video_layout(video: &serde_json::Value) -> Option<&'static str> {
         && y != 0
         && x != y
     {
-        return Some("视频采用非方形像素，无法保证显示比例，保留原件");
+        return Some("Non-square pixels prevent display ratio verification. Original retained");
     }
     if matches!(
         video["color_transfer"].as_str(),
@@ -1906,10 +1916,12 @@ fn protected_video_layout(video: &serde_json::Value) -> Option<&'static str> {
         Some("rawvideo" | "v210" | "cfhd" | "r210" | "bayer")
     ) || matches!(video["codec_tag_string"].as_str(), Some("aprn" | "aprh"))
     {
-        return Some("视频含对数、线性或专业原始采样，保留原件");
+        return Some("Video contains log, linear or professional raw samples. Original retained");
     }
     if video["closed_captions"] == 1 || video["film_grain"] == 1 {
-        return Some("视频带有内嵌字幕或胶片颗粒重建信息，保留原件");
+        return Some(
+            "Video contains closed captions or film grain synthesis data. Original retained",
+        );
     }
     None
 }
@@ -1969,7 +1981,7 @@ fn protected_audio(stream: &serde_json::Value) -> Option<&'static str> {
             })
         })
     {
-        return Some("视频带有多声道、空间音频或特殊音轨，保留原件");
+        return Some("Multichannel, spatial or special audio track. Original retained");
     }
     // Decoder sample_fmt=fltp on ordinary AAC does not imply floating-point source PCM.
     if codec.starts_with("dsd_")
@@ -1987,7 +1999,7 @@ fn protected_audio(stream: &serde_json::Value) -> Option<&'static str> {
             .or_else(|| parse_u64_string_field(&stream["sample_rate"]))
             .is_some_and(|hz| hz > 48000)
     {
-        return Some("视频带有高精度或高采样率音轨，保留原件");
+        return Some("High precision or high sample rate audio. Original retained");
     }
     None
 }
@@ -2037,20 +2049,24 @@ fn protected_tracks(
     match track_groups(json) {
         [] => {}
         [group] if simple_timecode_reference(group, streams) => {}
-        _ => return Some("视频包含关联轨道组，普通转码无法保留组合关系，保留原件"),
+        _ => {
+            return Some(
+                "Linked track groups cannot be preserved by ordinary transcoding. Original retained",
+            );
+        }
     }
     if json["chapters"].as_array().is_some_and(|c| !c.is_empty()) {
-        return Some("视频包含章节和播放区间，保留原件");
+        return Some("Video contains chapters or playback ranges. Original retained");
     }
     let mut audio = 0;
     let mut aac_only = true;
     for stream in streams {
         if stream["start_pts"].as_i64().is_some_and(|start| start != 0) {
-            return Some("媒体轨道有非零起始偏移，无法保证音画对齐，保留原件");
+            return Some("Nonzero track offset prevents A/V sync verification. Original retained");
         }
         match stream["codec_type"].as_str() {
             Some("video") if stream["disposition"]["attached_pic"] == 1 => {
-                return Some("视频含独立封面图，保留原件");
+                return Some("Video includes separate cover artwork. Original retained");
             }
             Some("video") => {}
             Some("audio") => {
@@ -2065,13 +2081,27 @@ fn protected_tracks(
                     && stream["tags"]["timecode"]
                         .as_str()
                         .is_some_and(|s| !s.is_empty()) => {}
-            Some("subtitle") => return Some("字幕轨的内容、样式或时间轴无法完整核对，保留原件"),
-            Some("attachment") => return Some("视频含字体或其他嵌入附件，保留原件"),
-            _ => return Some("视频含定时元数据或其他附属轨道，保留原件"),
+            Some("subtitle") => {
+                return Some(
+                    "Subtitle content, styling or timing cannot be verified. Original retained",
+                );
+            }
+            Some("attachment") => {
+                return Some(
+                    "Video contains fonts or other embedded attachments. Original retained",
+                );
+            }
+            _ => {
+                return Some(
+                    "Video contains timed metadata or auxiliary tracks. Original retained",
+                );
+            }
         }
     }
     if audio > 1 && !aac_only {
-        return Some("多音轨无法按同一编码策略完整核对，保留原件");
+        return Some(
+            "Multiple audio tracks cannot be verified with one encoding policy. Original retained",
+        );
     }
     None
 }
@@ -2081,7 +2111,9 @@ fn unsupported_side_data(label: &str, enhancement: bool) -> Option<&'static str>
         || label.contains("film grain")
         || label.contains("lcevc")
     {
-        return Some("视频帧含内嵌字幕、胶片颗粒或增强层，保留原件");
+        return Some(
+            "Frame contains captions, film grain or an enhancement layer. Original retained",
+        );
     }
     if label.contains("spherical")
         || label.contains("stereo 3d")
@@ -2090,16 +2122,18 @@ fn unsupported_side_data(label: &str, enhancement: bool) -> Option<&'static str>
         || label.contains("viewing environment")
         || label.contains("ambient viewing")
     {
-        return Some("视频包含全景、立体或观看环境信息，保留原件");
+        return Some(
+            "Video contains panorama, stereo or viewing environment data. Original retained",
+        );
     }
     if label.contains("hdr vivid")
         || ((label.contains("hdr dynamic") || label.contains("2094"))
             && !hdr10plus_side_data(label))
     {
-        return Some("视频含不支持的动态 HDR 元数据，保留原件");
+        return Some("Video contains unsupported dynamic HDR metadata. Original retained");
     }
     if enhancement {
-        return Some("Dolby Vision 增强层无法完整转换，保留原件");
+        return Some("Dolby Vision enhancement layer cannot be fully converted. Original retained");
     }
     if label.contains("display matrix")
         || label.contains("frame packing")
@@ -2107,7 +2141,9 @@ fn unsupported_side_data(label: &str, enhancement: bool) -> Option<&'static str>
         || label.contains("pan scan")
         || label.contains("smpte 12")
     {
-        return Some("视频带有变换矩阵、画面布局或帧级时间码，保留原件");
+        return Some(
+            "Video has display transforms, frame layouts or frame timecode. Original retained",
+        );
     }
     None
 }
@@ -2115,7 +2151,7 @@ fn unsupported_side_data(label: &str, enhancement: bool) -> Option<&'static str>
 fn presentation_reason(json: &serde_json::Value) -> Option<&'static str> {
     let streams = json["streams"].as_array()?;
     if has_motion_identifier(json) {
-        return Some("视频带有实况照片配对标识，保留原件");
+        return Some("Video contains Live Photo pairing metadata. Original retained");
     }
     if let Some(reason) = protected_tracks(json, streams) {
         return Some(reason);
@@ -2126,7 +2162,7 @@ fn presentation_reason(json: &serde_json::Value) -> Option<&'static str> {
         return Some(reason);
     }
     if video["pix_fmt"] == "unknown" {
-        return Some("无法确认解码像素的位深，保留原件");
+        return Some("Decoded pixel depth unconfirmed. Original retained");
     }
     if videos.next().is_some()
         || video["nb_layers"]
@@ -2142,7 +2178,9 @@ fn presentation_reason(json: &serde_json::Value) -> Option<&'static str> {
             )
         })
     {
-        return Some("多路视频或多层画面无法完整映射到单轨视频，保留原件");
+        return Some(
+            "Multiple video tracks or layers cannot map to a single stream. Original retained",
+        );
     }
     if video["tags"].as_object().is_some_and(|tags| {
         tags.iter().any(|(key, value)| {
@@ -2150,7 +2188,9 @@ fn presentation_reason(json: &serde_json::Value) -> Option<&'static str> {
         })
     }) || crate::ffprobe_json::pix_fmt_has_alpha(video["pix_fmt"].as_str())
     {
-        return Some("视频声明了透明通道，普通视频转码无法保证透明度，保留原件");
+        return Some(
+            "Ordinary video transcoding cannot preserve declared transparency. Original retained",
+        );
     }
     for tags in [&video["tags"], &json["format"]["tags"]] {
         if let Some(fields) = tags.as_object() {
@@ -2166,10 +2206,12 @@ fn presentation_reason(json: &serde_json::Value) -> Option<&'static str> {
                         || tag.starts_with("com.apple.quicktime.spatial")
                         || tag.starts_with("com.apple.quicktime.camera-calibration") =>
                     {
-                        return Some("视频含电影模式、深度或空间拍摄信息，保留原件");
+                        return Some(
+                            "Video contains cinematic, depth or spatial capture data. Original retained",
+                        );
                     }
                     "com.apple.quicktime.log-transfer-function" => {
-                        return Some("视频带有相机 Log 调色信息，保留原件");
+                        return Some("Video contains camera log grading data. Original retained");
                     }
                     _ => {}
                 }
@@ -2194,7 +2236,9 @@ fn presentation_reason(json: &serde_json::Value) -> Option<&'static str> {
                 }
             })
         }) {
-            return Some("全景或立体视频的投影和视图关系无法保证，保留原件");
+            return Some(
+                "Panoramic or stereo projection and view mapping cannot be guaranteed. Original retained",
+            );
         }
     }
     // Flushing a packet-limited decode can emit future reference frames
@@ -2230,11 +2274,13 @@ fn presentation_reason(json: &serde_json::Value) -> Option<&'static str> {
             shortest = shortest.min(delta);
             longest = longest.max(delta);
             if delta <= 0 || longest - shortest > 1 {
-                return Some("采样帧时长不一致或时间戳异常，无法保证播放节奏，保留原件");
+                return Some(
+                    "Sampled frames have variable durations or invalid timestamps. Original retained",
+                );
             }
         }
         if item["interlaced_frame"] == 1 || item["repeat_pict"].as_i64().is_some_and(|n| n > 0) {
-            return Some("视频帧包含隔行扫描或重复场，保留原件");
+            return Some("Video frame contains interlaced or repeated fields. Original retained");
         }
         for key in [
             "pix_fmt",
@@ -2247,7 +2293,9 @@ fn presentation_reason(json: &serde_json::Value) -> Option<&'static str> {
                 && frame != "unknown"
                 && video[key].as_str() != Some(frame)
             {
-                return Some("视频帧的像素格式、色彩范围或传递函数与轨道声明不符，保留原件");
+                return Some(
+                    "Frame format, color range or transfer function differs from track metadata. Original retained",
+                );
             }
         }
         for sd in item["side_data_list"].as_array().into_iter().flatten() {
@@ -3646,10 +3694,10 @@ mod tests {
         assert_eq!(presentation_reason(&data), None);
         assert_eq!(track_layout(&data).len(), 2);
         data["chapters"] = json!([{"start":0,"end":500}]);
-        assert!(presentation_reason(&data).unwrap().contains("章节"));
+        assert!(presentation_reason(&data).unwrap().contains("chapters"));
         data["chapters"] = json!([]);
         data["stream_groups"] = json!([{"type":"IAMF Audio Element"}]);
-        assert!(presentation_reason(&data).unwrap().contains("轨道组"));
+        assert!(presentation_reason(&data).unwrap().contains("track groups"));
         for item in [
             json!({"codec_type":"attachment"}),
             json!({"codec_type":"data","codec_tag_string":"gpmd"}),
@@ -3680,10 +3728,18 @@ mod tests {
             "streams":[{"index":0},{"index":1}]}]);
         assert_eq!(presentation_reason(&timecode), None);
         timecode["stream_groups"][0]["streams"][1]["index"] = json!(2);
-        assert!(presentation_reason(&timecode).unwrap().contains("轨道组"));
+        assert!(
+            presentation_reason(&timecode)
+                .unwrap()
+                .contains("track groups")
+        );
         timecode["stream_groups"][0]["streams"][1]["index"] = json!(1);
         timecode["streams"][0]["tags"]["timecode"] = json!("01:00:00:03");
-        assert!(presentation_reason(&timecode).unwrap().contains("轨道组"));
+        assert!(
+            presentation_reason(&timecode)
+                .unwrap()
+                .contains("track groups")
+        );
     }
 
     #[test]
@@ -3715,7 +3771,7 @@ mod tests {
         let mut file = json!({"streams":[video],"frames":[{"stream_index":0,"pts":0},{"stream_index":1,"pts":3000},{"stream_index":0,"pts":41},{"stream_index":0,"pts":83}]});
         assert_eq!(presentation_reason(&file), None);
         file["frames"][3]["pts"] = json!(124);
-        assert!(presentation_reason(&file).unwrap().contains("时长"));
+        assert!(presentation_reason(&file).unwrap().contains("durations"));
         file["frames"] = json!([{"stream_index":0,"interlaced_frame":1}]);
         assert!(presentation_reason(&file).is_some());
         for patch in [
@@ -3767,7 +3823,7 @@ mod tests {
         use serde_json::json;
         let mut data = json!({"streams":[{"codec_type":"video","pix_fmt":"yuv420p"},
             {"codec_type":"video","disposition":{"attached_pic":1}}]});
-        assert!(presentation_reason(&data).is_some_and(|r| r.contains("封面")));
+        assert!(presentation_reason(&data).is_some_and(|r| r.contains("cover artwork")));
         data["streams"].as_array_mut().unwrap().pop();
         assert_eq!(presentation_reason(&data), None);
         for video in [
@@ -3963,10 +4019,18 @@ mod special_media_scope {
     fn live_metadata_outside_video_stream_and_cinematic_tags_are_not_standalone() {
         let mut inventory = json!({"streams":[{"codec_type":"video"},{"codec_type":"audio","codec_name":"aac","tags":{"com.apple.quicktime.still-image-time":0}}]});
         assert!(has_motion_identifier(&inventory));
-        assert!(presentation_reason(&inventory).unwrap().contains("实况"));
+        assert!(
+            presentation_reason(&inventory)
+                .unwrap()
+                .contains("Live Photo")
+        );
         inventory["streams"][1]["tags"] = json!({});
         inventory["format"] = json!({"tags":{"com.apple.quicktime.cinematic-video":"1"}});
-        assert!(presentation_reason(&inventory).unwrap().contains("电影"));
+        assert!(
+            presentation_reason(&inventory)
+                .unwrap()
+                .contains("cinematic")
+        );
         inventory["format"] =
             json!({"tags":{"title":"camera, portrait, content.identifier, Dolby Atmos"}});
         assert_eq!(presentation_reason(&inventory), None);
@@ -3974,7 +4038,7 @@ mod special_media_scope {
         assert!(presentation_reason(&inventory).is_some());
         inventory["streams"][1]["profile"] = json!("LC");
         inventory["streams"][1]["start_pts"] = json!(4800);
-        assert!(presentation_reason(&inventory).unwrap().contains("偏移"));
+        assert!(presentation_reason(&inventory).unwrap().contains("offset"));
     }
 
     #[test]

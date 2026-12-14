@@ -32,8 +32,61 @@ pub fn has_matching_chunk(path: &Path, mut matches: impl FnMut(&[u8]) -> bool) -
     inspect_chunks(path, |kind, _, _| Ok(matches(kind)))
 }
 
+/// Restrict HDR replacement to a single explicit full-range Rec.2100 RGB declaration.
+/// Competing profiles, mastering data and auxiliary chunks need independent proofs.
+pub(super) fn archival_hdr(path: &Path) -> Result<Option<[u8; 4]>> {
+    use std::io::Read;
+    let mut transfer = None;
+    let mut pixels = false;
+    let blocked = inspect_chunks(path, |kind, len, file| {
+        Ok(match kind {
+            b"IHDR" if len == 13 => {
+                let mut header = [0; 13];
+                file.read_exact(&mut header)?;
+                file.seek_relative(-13)?;
+                header[8] != 16 || !matches!(header[9], 2 | 6)
+            }
+            b"cICP" if len == 4 && transfer.is_none() && !pixels => {
+                let mut cicp = [0; 4];
+                file.read_exact(&mut cicp)?;
+                file.seek_relative(-4)?;
+                transfer = Some(cicp);
+                !matches!(cicp, [9, 16 | 18, 0, 1])
+            }
+            b"IDAT" => {
+                pixels = true;
+                false
+            }
+            b"IEND" | b"pHYs" | b"tIME" => false,
+            _ => true,
+        })
+    })?;
+    Ok(if blocked || !pixels { None } else { transfer })
+}
+
+pub(crate) fn xmp_text<'a>(
+    data: &'a [u8],
+    remaining: &mut usize,
+) -> Result<std::borrow::Cow<'a, [u8]>> {
+    let [compressed @ (0 | 1), 0, text @ ..] = data else {
+        return Err(invalid_png("invalid XMP compression fields"));
+    };
+    let text = text
+        .splitn(3, |&b| b == 0)
+        .nth(2)
+        .ok_or_else(|| invalid_png("invalid XMP iTXt header"))?;
+    if *compressed == 1 {
+        Ok(super::image_detection::decompress_png_text_bounded(text, remaining)?.into())
+    } else {
+        *remaining = remaining
+            .checked_sub(text.len())
+            .ok_or_else(|| invalid_png("XMP text exceeds remaining budget"))?;
+        Ok(text.into())
+    }
+}
+
 /// Inspect bounded declarations without inflating IDAT, including for APNG.
-pub(super) fn presentation_reason(path: &Path) -> Result<Option<&'static str>> {
+pub(crate) fn presentation_reason(path: &Path) -> Result<Option<&'static str>> {
     use super::special_media::{HDR, SPATIAL, xmp_reason};
     use std::io::Read;
     let mut reason = None;
@@ -59,27 +112,13 @@ pub(super) fn presentation_reason(path: &Path) -> Result<Option<&'static str>> {
                     return Ok(false);
                 }
                 if len as usize > crate::constants::PNG_TEXT_CHUNK_SIZE_LIMIT {
-                    reason = Some("PNG 的 XMP 信息超出检查上限，保留原件");
+                    reason = Some("PNG XMP exceeds the inspection limit. Original retained");
                     return Ok(true);
                 }
                 let mut data = vec![0; len as usize];
                 file.read_exact(&mut data)?;
                 file.seek_relative(-i64::from(len))?;
-                let [compressed @ (0 | 1), 0, text @ ..] = &data[18..] else {
-                    return Err(invalid_png("invalid XMP compression fields"));
-                };
-                let text = text
-                    .splitn(3, |&b| b == 0)
-                    .nth(2)
-                    .ok_or_else(|| invalid_png("invalid XMP iTXt header"))?;
-                if *compressed == 1 {
-                    xmp_reason(&super::image_detection::decompress_png_text_bounded(
-                        text,
-                        &mut remaining,
-                    )?)
-                } else {
-                    xmp_reason(text)
-                }
+                xmp_reason(&xmp_text(&data[18..], &mut remaining)?)
             }
             _ => None,
         };
@@ -609,6 +648,26 @@ mod tests {
         hasher.update(payload);
         bytes.extend_from_slice(&hasher.finalize().to_be_bytes());
         bytes
+    }
+
+    #[test]
+    fn png_xmp_has_one_budget_for_both_compression_modes() -> Result<()> {
+        let raw = b"<x>saved</x>";
+        let mut writer =
+            flate2::write::ZlibEncoder::new(vec![1, 0, 0, 0], flate2::Compression::fast());
+        writer.write_all(raw)?;
+        let compressed = writer.finish()?;
+        let mut budget = 2 * raw.len();
+        assert_eq!(xmp_text(&compressed, &mut budget)?.as_ref(), raw);
+        assert_eq!(
+            xmp_text(&[b"\0\0en\0name\0".as_slice(), raw].concat(), &mut budget)?.as_ref(),
+            raw
+        );
+        assert_eq!(budget, 0);
+        assert!(xmp_text(&compressed, &mut budget).is_err());
+        assert!(xmp_text(b"\0\0\0\0X", &mut budget).is_err());
+        assert!(xmp_text(b"\x01\x02\0\0", &mut budget).is_err());
+        Ok(())
     }
 
     #[test]

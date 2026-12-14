@@ -405,6 +405,10 @@ struct Source {
     semantics: Semantics,
 }
 
+pub(super) fn can_archive(jpeg: &[u8]) -> bool {
+    cfg!(feature = "jpegxl-ffi") && matches!(source(jpeg), Ok(Some(_)))
+}
+
 fn source(jpeg: &[u8]) -> Result<Option<Source>> {
     if !super::image_jpeg_analysis::is_ultra_hdr_jpeg(jpeg) {
         return Ok(None);

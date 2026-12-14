@@ -1338,7 +1338,7 @@ pub fn auto_convert_with_cache(
     {
         let reason = foundation::image::special_media::video_retention(input, &detection)
             .map_err(|e| VidQualityError::ConversionError(e.to_string()))?;
-        return keep_original(reason.unwrap_or("已解码多帧，但无法确认完整帧数，保留原件"));
+        return keep_original(reason.unwrap_or("Multiple frames decoded but the total frame count could not be confirmed. Original retained"));
     }
 
     // --- Strict Animated Isolation: Ignore static images in vid ---
@@ -1368,13 +1368,15 @@ pub fn auto_convert_with_cache(
         return keep_original(reason);
     }
     if detection.flags.hdr.is_dolby_vision && !foundation::is_dovi_tool_available() {
-        return keep_original("Dolby Vision 动态元数据工具不可用，保留原件");
+        return keep_original("Dolby Vision dynamic metadata tool unavailable. Original retained");
     }
     if (detection.is_hdr() && config.codec != SelectedCodec::Hevc)
         || (detection.should_preserve_high_bit_depth()
             && should_delegate_to_animated_mp4_matched(input, &detection)?)
     {
-        return keep_original("所选视频编码或动图预处理无法保证 HDR 或位深等效，保留原件");
+        return keep_original(
+            "Selected encoder or animation preprocessing cannot preserve HDR or bit depth. Original retained",
+        );
     }
 
     detection.file_path = input.display().to_string();
@@ -1407,7 +1409,9 @@ pub fn auto_convert_with_cache(
     }
 
     if detection.should_preserve_high_bit_depth() && strategy.target == TargetVideoFormat::Gif {
-        return keep_original("GIF 无法保留视频的高位深或 HDR 色彩，保留原件");
+        return keep_original(
+            "GIF cannot preserve high bit depth or HDR video color. Original retained",
+        );
     }
     if strategy.target == TargetVideoFormat::Skip {
         foundation::progress_mode::video_skipped(input, &strategy.reason);

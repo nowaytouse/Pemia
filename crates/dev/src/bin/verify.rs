@@ -4582,6 +4582,7 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
             .with_strategy("hevc-mov".into());
         marker.processing_contract = Some(FastImgProcessingContract {
             keep_xmp_pairs: false,
+            special_media: false,
             schema: 2,
             size_tolerance_bytes: None,
             tool_policy: foundation::runtime_config::ToolPolicy::Single,
@@ -4696,6 +4697,7 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
             WorkingCopyMarker::new(source.clone(), output.clone(), 0).with_strategy("gif".into());
         marker.processing_contract = Some(FastImgProcessingContract {
             keep_xmp_pairs: false,
+            special_media: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: foundation::runtime_config::ToolPolicy::Single,
@@ -5966,6 +5968,7 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         parent.stage = FastImgStageName::CleanupComplete;
         parent.processing_contract = Some(FastImgProcessingContract {
             keep_xmp_pairs: false,
+            special_media: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: foundation::runtime_config::ToolPolicy::Single,
@@ -6065,6 +6068,7 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         let defaults = foundation::runtime_config::RuntimeConfig::default();
         parent.processing_contract = Some(FastImgProcessingContract {
             keep_xmp_pairs: false,
+            special_media: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: defaults.tools.policy,

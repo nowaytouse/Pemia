@@ -123,7 +123,7 @@ fn animation(
             })?
         {
             return Err(
-                KeepSource("APNG 位深或色彩信息无法在动图预处理后完整验证，保留原件").into(),
+                KeepSource("APNG bit depth or color fidelity cannot be verified after preprocessing. Original retained").into(),
             );
         }
         // Includes IEND, sequence order, acTL/fcTL consistency and every chunk CRC.
@@ -140,7 +140,7 @@ fn animation(
         ImageReaderOptions::with_format(stream, format).into_reader()?
     };
     if crate::metadata::has_embedded_icc_profile(path)? {
-        return Err(KeepSource("动图有嵌入色彩配置，转换后的颜色无法证明，保留原件").into());
+        return Err(KeepSource("Animation has an embedded color profile that cannot be verified after conversion. Original retained").into());
     }
     let repeats = if format == ImageFormat::Gif {
         match crate::media_meta_utils::scan_gif_headers(path)?.loop_count {
@@ -172,7 +172,7 @@ fn animation(
         );
         let (n, d) = frame.delay().numer_denom_ms();
         if n == 0 || d == 0 || !n.is_multiple_of(d) {
-            return Err(KeepSource("动图帧时长无法用整毫秒准确表示，保留原件").into());
+            return Err(KeepSource("Animation frame durations cannot be expressed as whole milliseconds. Original retained").into());
         }
         frames.push(display_frame(frame.buffer(), n / d));
         visit(frames.len() - 1, frame)?;
@@ -218,18 +218,20 @@ pub fn flat_animation_retention(path: &Path) -> Result<Option<&'static str>> {
         other => other?,
     };
     if alpha {
-        return Ok(Some("动图含透明像素，平面视频无法保留透明度，保留原件"));
+        return Ok(Some(
+            "Flat video cannot preserve animation transparency. Original retained",
+        ));
     }
     if timeline.repeats.is_some() {
         return Ok(Some(
-            "动图限制了播放次数，普通视频无法保证重复次数，保留原件",
+            "Ordinary video cannot preserve a finite loop count. Original retained",
         ));
     }
     Ok(timeline
         .frames
         .windows(2)
         .any(|p| p[0].milliseconds != p[1].milliseconds)
-        .then_some("动图各帧时长不同，无法保证转换后节奏一致，保留原件"))
+        .then_some("Animation has variable frame durations. Original retained"))
 }
 
 fn png_frame(root: &Path, index: usize) -> PathBuf {
@@ -358,20 +360,22 @@ fn simple_avif_color(info: &str) -> bool {
 
 fn flat_avif_reason(info: &str) -> Option<&'static str> {
     if !simple_avif_color(info) || avif_field(info, "Alpha") != Some("Absent") {
-        return Some("无法证明 AVIF 动图的透明度、色彩或显示变换可完整保留，保留原件");
+        return Some(
+            "Animated AVIF transparency, color or display transforms cannot be verified. Original retained",
+        );
     }
     if !avif_field(info, "Repeat Count").is_some_and(|v| v.eq_ignore_ascii_case("infinite")) {
-        return Some("无法保证 AVIF 动图的重复次数，保留原件");
+        return Some("Animated AVIF loop count cannot be guaranteed. Original retained");
     }
     let mut durations = info
         .lines()
         .filter(|line| line.contains("* Decoded frame ["))
         .map(|line| avif_ticks(line, "[duration "));
     let Some(Ok(first)) = durations.next() else {
-        return Some("无法确认 AVIF 动图时长，保留原件");
+        return Some("Animated AVIF duration is unconfirmed. Original retained");
     };
     (first == 0 || durations.any(|value| value.ok() != Some(first)))
-        .then_some("无法保证 AVIF 动图逐帧时长，保留原件")
+        .then_some("Animated AVIF frame timing cannot be guaranteed. Original retained")
 }
 
 fn avif_ticks(record: &str, prefix: &str) -> Result<u64> {
@@ -387,7 +391,7 @@ fn avif_ticks(record: &str, prefix: &str) -> Result<u64> {
 fn avif_timeline(path: &Path, work: &Path, source: bool) -> Result<Timeline> {
     let info = avif_info(path)?;
     if !simple_avif_color(&info) {
-        return Err(KeepSource("AVIF 位深、色彩、增益图或显示变换无法完整验证，保留原件").into());
+        return Err(KeepSource("AVIF bit depth, color, gain map or display transforms cannot be verified. Original retained").into());
     }
     let field = |key: &str| avif_field(&info, key);
     let (w, h) = field("Resolution")
@@ -496,10 +500,37 @@ pub fn prepare_hvc1_mov(
     }
 }
 
+fn mov_hdr(source: &Path) -> Result<bool> {
+    let (probe, reason) = crate::ffprobe::probe_presentation(source)?;
+    if let Some(reason) = reason {
+        return Err(KeepSource(reason).into());
+    }
+    if !probe.is_hdr() {
+        return Ok(false);
+    }
+    if crate::runtime_config::active().is_some_and(|config| !config.execution.special_media)
+        || probe.hdr.is_dolby_vision()
+        || probe.hdr.hdr10_plus
+        || probe.bit_depth != Some(10)
+        || probe.color_primaries.as_deref() != Some("bt2020")
+        || probe.color_space.as_deref() != Some("bt2020nc")
+        || !matches!(
+            probe.color_transfer.as_deref(),
+            Some(crate::constants::HDR_TRANSFER_PQ | crate::constants::HDR_TRANSFER_HLG)
+        )
+    {
+        return Err(KeepSource(super::special_media::HDR).into());
+    }
+    Ok(true)
+}
+
 fn remux_hvc1(source: &Path, staged: &Path, sidecar: Option<&Path>) -> Result<String> {
     use crate::metadata::MetadataLayerOutcome;
-    if let Some(reason) = super::special_media::original_only(source)? {
-        return Err(KeepSource(reason).into());
+    let hdr = mov_hdr(source)?;
+    if hdr && sidecar.is_some() {
+        return Err(
+            KeepSource("HDR stream copy with an XMP sidecar requires original custody").into(),
+        );
     }
     if let Some(xmp) = sidecar
         && let Some(reason) = super::special_media::sidecar_reason(xmp)?
@@ -566,16 +597,7 @@ fn remux_hvc1(source: &Path, staged: &Path, sidecar: Option<&Path>) -> Result<St
         crate::ffprobe::hvc1_container(staged)? == Some(FormatKind::Mov),
         "missing hvc1 QuickTime output"
     );
-    let after = simple_movie(staged)?;
-    verify_mov_tracks(&before, &after)?;
-    let hashes = tempfile::tempdir()?;
-    ensure!(
-        movie_frame_hash(source, hashes.path(), "source.hash", true)?
-            == movie_frame_hash(staged, hashes.path(), "mov.hash", true)?,
-        "MOV changed compressed packets, codec configuration or timestamps"
-    );
-    crate::ffprobe::verify_movie_timeline(source, staged, &before, &after)?;
-    crate::metadata::verify_remux_metadata(source, staged)?;
+    verify_stream_copy(source, staged, &before, hdr)?;
     let report = crate::metadata::preserve_filesystem_for_delivery(source, staged)?;
     ensure!(
         !matches!(report.timestamps, MetadataLayerOutcome::PartialAudit)
@@ -584,6 +606,38 @@ fn remux_hvc1(source: &Path, staged: &Path, sidecar: Option<&Path>) -> Result<St
     );
     crate::io_utils::sync_committed_file_and_parent(staged)?;
     crate::common_utils::calculate_blake3_hash(staged)
+}
+
+pub(super) fn reverify_mov(source: &Path, output: &Path) -> Result<()> {
+    ensure!(
+        crate::ffprobe::hvc1_container(source)? == Some(FormatKind::Mp4)
+            && crate::ffprobe::hvc1_container(output)? == Some(FormatKind::Mov),
+        "MOV custody requires an hvc1 MP4 source and hvc1 MOV delivery"
+    );
+    verify_stream_copy(source, output, &simple_movie(source)?, mov_hdr(source)?)
+}
+
+fn verify_stream_copy(
+    source: &Path,
+    output: &Path,
+    before: &serde_json::Value,
+    hdr: bool,
+) -> Result<()> {
+    let after = simple_movie(output)?;
+    verify_mov_tracks(before, &after)?;
+    let hashes = tempfile::tempdir()?;
+    ensure!(
+        movie_frame_hash(source, hashes.path(), "source.hash", true)?
+            == movie_frame_hash(output, hashes.path(), "mov.hash", true)?,
+        "MOV changed compressed packets, codec configuration or timestamps"
+    );
+    if hdr {
+        super::special_media::verify_delivery(source, output, false)?;
+    } else {
+        crate::ffprobe::verify_movie_timeline(source, output, before, &after)?;
+    }
+    crate::metadata::verify_remux_metadata(source, output)?;
+    Ok(())
 }
 
 fn verify_mov_tracks(before: &serde_json::Value, after: &serde_json::Value) -> Result<()> {
@@ -965,6 +1019,8 @@ mod tests {
         )?;
         let source = crate::common_utils::calculate_blake3_hash(&input)?;
         let hash = remux_hvc1(&input, &mov, None)?;
+        reverify_mov(&input, &mov)?;
+        assert!(reverify_mov(&mov, &input).is_err());
         assert_ne!(source, hash);
         assert_eq!(crate::common_utils::calculate_blake3_hash(&input)?, source);
         assert_eq!(
@@ -1051,7 +1107,7 @@ mod tests {
         fs::write(&input, &data)?;
         let xmp = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Label="Synthetic"/></rdf:RDF></x:xmpmeta>"#;
         fs::write(input.with_extension("xmp"), xmp)?;
-        assert!(flat_animation_retention(&input)?.is_some_and(|s| s.contains("位深")));
+        assert!(flat_animation_retention(&input)?.is_some_and(|s| s.contains("bit depth")));
         let dst = crate::smart_copy_with_structure(&input, &output, Some(temp.path()), false)?;
         assert_eq!(fs::read(dst)?, data);
         assert_eq!(fs::read(output.join("still.xmp"))?, xmp);
@@ -1063,10 +1119,10 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let input = dir.path().join("input");
         fs::write(&input, synthetic_apng(128)?)?;
-        assert!(flat_animation_retention(&input)?.is_some_and(|s| s.contains("透明")));
+        assert!(flat_animation_retention(&input)?.is_some_and(|s| s.contains("transparency")));
         let mut bytes = synthetic_apng(255)?;
         fs::write(&input, &bytes)?;
-        assert!(flat_animation_retention(&input)?.is_some_and(|s| s.contains("次数")));
+        assert!(flat_animation_retention(&input)?.is_some_and(|s| s.contains("loop count")));
         // Infinite repeats and constant delays are eligible for the flat encoder.
         bytes[45..49].fill(0);
         let crc = crc32fast::hash(&bytes[37..49]);
@@ -1077,7 +1133,7 @@ mod tests {
         let crc = crc32fast::hash(&bytes[57..87]);
         bytes[87..91].copy_from_slice(&crc.to_be_bytes());
         fs::write(&input, bytes)?;
-        assert!(flat_animation_retention(&input)?.is_some_and(|s| s.contains("时长")));
+        assert!(flat_animation_retention(&input)?.is_some_and(|s| s.contains("duration")));
         Ok(())
     }
 

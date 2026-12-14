@@ -30,12 +30,12 @@ impl Clock {
         let (a, b) = value
             .as_str()
             .and_then(|s| s.split_once('/'))
-            .context("缺少轨道时间基准")?;
+            .context("Missing track time base")?;
         // With positive i32 rationals and nonnegative i64 timestamps all
         // cross products (including the factor of two) fit in signed i128.
         let num = i128::from(a.parse::<i32>()?);
         let den = i128::from(b.parse::<i32>()?);
-        ensure!(num > 0 && den > 0, "无效轨道时间基准");
+        ensure!(num > 0 && den > 0, "Invalid track time base");
         Ok(Self { num, den })
     }
 
@@ -86,20 +86,28 @@ impl<'a> Track<'a> {
         let video = self.info["codec_type"] == "video";
         let pts = number(frame, "pts")?;
         let duration = number(frame, "duration")?;
-        ensure!(pts >= 0 && duration > 0, "解码时间戳或帧长无效");
-        let end = pts.checked_add(duration).context("帧结束时间溢出")?;
+        ensure!(
+            pts >= 0 && duration > 0,
+            "Invalid decoded timestamp or duration"
+        );
+        let end = pts
+            .checked_add(duration)
+            .context("Frame end timestamp overflow")?;
         if self.count == 0 {
-            ensure!(pts == 0, "轨道起点不为零，无法验证起始偏移");
+            ensure!(
+                pts == 0,
+                "Nonzero track origin prevents offset verification"
+            );
         } else {
             ensure!(
                 pts > self.last_pts && pts.abs_diff(self.end) <= 1 && end > self.end,
-                "时间轴有间隙、重叠或逆序"
+                "Timeline has gaps, overlaps or reversed timestamps"
             );
         }
         if video {
             ensure!(
                 number(frame, "interlaced_frame")? == 0 && number(frame, "repeat_pict")? == 0,
-                "视频中途出现隔行或重复场"
+                "Interlaced or repeated fields during playback"
             );
             if self.count > 0 {
                 self.min_step = self.min_step.min(pts - self.last_pts);
@@ -107,24 +115,27 @@ impl<'a> Track<'a> {
             }
             self.min_step = self.min_step.min(duration);
             self.max_step = self.max_step.max(duration);
-            ensure!(self.max_step - self.min_step <= 1, "视频帧长不一致");
+            ensure!(
+                self.max_step - self.min_step <= 1,
+                "Variable video frame duration"
+            );
             for key in ["width", "height"] {
                 ensure!(
                     self.info[key].as_i64() == Some(number(frame, key)?),
-                    "视频帧尺寸与轨道声明不一致"
+                    "Frame dimensions differ from track metadata"
                 );
             }
             ensure!(
                 field(frame, "pix_fmt") == self.info["pix_fmt"].as_str()
                     && field(frame, "pix_fmt").is_some(),
-                "视频像素格式发生变化"
+                "Video pixel format changed"
             );
             ensure!(
                 matches!(
                     field(frame, "sample_aspect_ratio"),
                     Some("1:1" | "N/A" | "0:1")
                 ),
-                "视频帧像素比例改变"
+                "Frame pixel aspect ratio changed"
             );
             for key in [
                 "color_space",
@@ -133,15 +144,18 @@ impl<'a> Track<'a> {
                 "color_primaries",
                 "chroma_location",
             ] {
-                let v = field(frame, key).context("缺少视频帧色彩字段")?;
+                let v = field(frame, key).context("Missing video frame color field")?;
                 if let Some(declared) = self.info[key].as_str() {
-                    ensure!(v == declared, "帧与轨道的色彩声明不一致 ({key})");
+                    ensure!(
+                        v == declared,
+                        "Frame and track color declarations differ ({key})"
+                    );
                 }
             }
         } else {
             let samples = number(frame, "nb_samples")?;
             let hz = super::parse_u64_string_field(&self.info["sample_rate"])
-                .context("缺少音频采样率")?;
+                .context("Missing audio sample rate")?;
             ensure!(
                 samples > 0
                     && hz > 0
@@ -153,23 +167,29 @@ impl<'a> Track<'a> {
                         },
                         samples
                     ),
-                "音轨帧时长与采样数不符"
+                "Audio frame duration differs from sample count"
             );
             ensure!(
                 self.info["channels"].as_i64() == Some(number(frame, "channels")?),
-                "音轨声道数改变"
+                "Audio channel count changed"
             );
         }
         // Compare the decoded fields too, including a transition to/from
         // unknown. A stream header by itself cannot prove a stable layout.
         let attrs = if video { "width=" } else { "sample_fmt=" };
-        let layout = frame.split_once(attrs).context("解码属性不完整")?.1;
-        let layout = layout.split("\n[").next().context("解码属性缺失")?;
+        let layout = frame
+            .split_once(attrs)
+            .context("Incomplete decoded properties")?
+            .1;
+        let layout = layout
+            .split("\n[")
+            .next()
+            .context("Missing decoded properties")?;
         if let Some(previous) = &self.layout {
             if video {
                 ensure!(
                     previous == layout,
-                    "视频帧的尺寸、像素比例、采样或色彩中途改变"
+                    "Dimensions, pixel aspect ratio, sampling or color changed during playback"
                 );
             } else {
                 ensure!(
@@ -177,7 +197,7 @@ impl<'a> Track<'a> {
                         .lines()
                         .filter(|s| !s.starts_with("nb_samples="))
                         .eq(layout.lines().filter(|s| !s.starts_with("nb_samples="))),
-                    "音轨采样格式或声道布局中途改变"
+                    "Audio sample format or channel layout changed during playback"
                 );
             }
         } else {
@@ -196,18 +216,21 @@ impl<'a> Track<'a> {
     }
 
     fn finish(&self) -> Result<()> {
-        ensure!(self.count > 0, "未取得解码帧");
+        ensure!(self.count > 0, "No decoded frames");
         if self.info["codec_type"] == "video"
             && let Some(count) = super::parse_u64_string_field(&self.info["nb_frames"])
         {
             ensure!(
                 count == self.count,
-                "声明 {count} 帧，完整解码只得到 {} 帧",
+                "Declared {count} frames but decoded {}",
                 self.count
             );
         }
         if let Some(duration) = self.info["duration_ts"].as_i64() {
-            ensure!(self.end.abs_diff(duration) <= 1, "解码终点与轨道声明不一致");
+            ensure!(
+                self.end.abs_diff(duration) <= 1,
+                "Decoded end time differs from declared track end"
+            );
         }
         Ok(())
     }
@@ -222,7 +245,7 @@ fn field<'a>(frame: &'a str, key: &str) -> Option<&'a str> {
 fn number(frame: &str, key: &str) -> Result<i64> {
     field(frame, key)
         .and_then(|v| v.parse().ok())
-        .with_context(|| format!("缺失或无效的解码字段 {key}"))
+        .with_context(|| format!("Missing or invalid decoded field {key}"))
 }
 
 const DV: u8 = 1;
@@ -231,9 +254,11 @@ fn side_data(frame: &str) -> Result<(u8, Option<blake3::Hash>)> {
     let mut dynamic = 0;
     let mut light = None;
     for sd in frame.split("[SIDE_DATA]").skip(1) {
-        let (body, _) = sd.split_once("[/SIDE_DATA]").context("帧附属信息截断")?;
+        let (body, _) = sd
+            .split_once("[/SIDE_DATA]")
+            .context("Truncated frame side data")?;
         let name = field(body, "side_data_type")
-            .context("帧附属信息缺少类型")?
+            .context("Missing frame side data type")?
             .to_ascii_lowercase();
         if let Some(reason) = super::unsupported_side_data(
             &name,
@@ -243,7 +268,7 @@ fn side_data(frame: &str) -> Result<(u8, Option<blake3::Hash>)> {
         }
         ensure!(
             !super::spatial_audio_metadata(&name),
-            "帧含空间音频元数据，保留原件"
+            "Frame contains spatial audio metadata. Original retained"
         );
         if super::dolby_vision_side_data(&name) {
             dynamic |= DV;
@@ -271,7 +296,7 @@ impl<'a> Movie<'a> {
     fn new(input: &'a mut dyn Read, json: &'a Value) -> Result<Self> {
         let tracks = json["streams"]
             .as_array()
-            .context("缺少轨道清单")?
+            .context("Missing track inventory")?
             .iter()
             .filter(|s| matches!(s["codec_type"].as_str(), Some("video" | "audio")))
             .map(Track::new)
@@ -279,7 +304,7 @@ impl<'a> Movie<'a> {
         let video = tracks
             .iter()
             .position(|t| t.info["codec_type"] == "video")
-            .context("缺少视频轨")?;
+            .context("Missing video track")?;
         let hdr = super::extract_hdr_side_data(json);
         Ok(Self {
             tracks,
@@ -296,7 +321,10 @@ impl<'a> Movie<'a> {
             let mut record = (&mut self.input).take(65536);
             loop {
                 if record.read_until(b'\n', &mut self.buffer)? == 0 {
-                    ensure!(self.buffer.is_empty(), "解码记录过大或在帧内截断");
+                    ensure!(
+                        self.buffer.is_empty(),
+                        "Oversized or truncated frame record"
+                    );
                     for t in &self.tracks {
                         t.finish()?;
                     }
@@ -309,23 +337,23 @@ impl<'a> Movie<'a> {
             let frame = std::str::from_utf8(&self.buffer)?;
             ensure!(
                 frame.starts_with("[FRAME]\n") && !frame.contains("\n[FRAME]\n"),
-                "解码记录边界异常"
+                "Invalid decoded record boundary"
             );
             let index = number(frame, "stream_index")?;
             let track = self
                 .tracks
                 .iter_mut()
                 .find(|t| t.info["index"].as_i64() == Some(index))
-                .context("出现未声明轨道")?;
+                .context("Undeclared track")?;
             progress.fetch_add(1, Ordering::Relaxed);
             let n = track.count + 1;
             if let Some(pic) = track
                 .observe(frame)
-                .with_context(|| format!("轨道 {index} 第 {n} 帧"))?
+                .with_context(|| format!("Track {index}, frame {n}"))?
             {
                 ensure!(
                     pic.dynamic & !self.dynamic == 0,
-                    "第 {n} 帧出现预检未声明的动态 HDR，无法证明保留"
+                    "Frame {n} contains dynamic HDR not seen during preflight"
                 );
                 return Ok(Some(pic));
             }
@@ -347,15 +375,15 @@ fn compare(
     let dst_time = dst.picture_track().clock;
     let mut n = 0;
     loop {
-        let left = src.next_picture(progress).context("源视频完整解码")?;
-        let right = dst.next_picture(progress).context("成品完整解码")?;
+        let left = src.next_picture(progress).context("Full source decode")?;
+        let right = dst.next_picture(progress).context("Full output decode")?;
         match (left, right) {
             (Some(x), Some(y)) => {
                 n += 1;
                 ensure!(
                     src_time.matches(x.pts, dst_time, y.pts)
                         && src_time.matches(x.end, dst_time, y.end),
-                    "第 {n} 帧起止时间不一致"
+                    "Timing mismatch at frame {n}"
                 );
                 let expected = if static_fallback {
                     x.dynamic & !PLUS
@@ -364,23 +392,25 @@ fn compare(
                 };
                 ensure!(
                     expected == y.dynamic && x.light == y.light,
-                    "第 {n} 帧 HDR 元数据的时序或亮度参数改变"
+                    "HDR metadata timing or luminance changed at frame {n}"
                 );
             }
             (None, None) => break,
-            _ => anyhow::bail!("前 {n} 帧之后，源视频与成品帧数不一致"),
+            _ => anyhow::bail!("Frame counts differ after {n} frames"),
         }
     }
     let audio = |t: &&Track<'_>| t.info["codec_type"] == "audio";
     let mut delivered = dst.tracks.iter().filter(audio);
     for track in src.tracks.iter().filter(audio) {
-        let other = delivered.next().context("缺少对应音轨")?;
+        let other = delivered
+            .next()
+            .context("Missing corresponding audio track")?;
         ensure!(
             track.clock.matches(track.end, other.clock, other.end),
-            "音轨结束时间改变"
+            "Audio track end time changed"
         );
     }
-    ensure!(delivered.next().is_none(), "输出新增音轨");
+    ensure!(delivered.next().is_none(), "Unexpected output audio track");
     Ok(n)
 }
 
@@ -425,7 +455,7 @@ fn decoded<T>(
                     }
                     if last.elapsed() > idle {
                         interruption = Some(anyhow::anyhow!(
-                            "全片核验超过 {} 秒未收到解码帧",
+                            "No decoded frame for {} seconds during full verification",
                             idle.as_secs()
                         ));
                         return Ok(true);
@@ -436,7 +466,7 @@ fn decoded<T>(
                             interruption = Some(
                                 std::io::Error::new(
                                     std::io::ErrorKind::Interrupted,
-                                    "全片核验已取消",
+                                    "Full timeline verification cancelled",
                                 )
                                 .into(),
                             );
@@ -456,7 +486,7 @@ fn decoded<T>(
         stop.store(result.is_err(), Ordering::Relaxed);
         let (status, interruption) = watcher
             .join()
-            .map_err(|_| anyhow::anyhow!("解码监控异常"))?;
+            .map_err(|_| anyhow::anyhow!("Decoder monitor failure"))?;
         if let Some(error) = interruption {
             return Err(error);
         }
@@ -464,7 +494,7 @@ fn decoded<T>(
         let status = status?;
         ensure!(
             status.status.success() && status.stderr.trim().is_empty(),
-            "全片解码有错误或未正常退出"
+            "Full decode reported errors or exited abnormally"
         );
         Ok(value)
     })
@@ -489,11 +519,13 @@ pub(super) fn verify(
             )
         })
     })
-    .map_err(|error| anyhow::anyhow!("全片时间轴核验未通过，保留原件。{error:#}"))?;
+    .map_err(|error| {
+        anyhow::anyhow!("Full timeline verification failed. Original retained: {error:#}")
+    })?;
     tracing::info!(
         frames = total,
         elapsed_ms = start.elapsed().as_millis(),
-        "全片时间轴和逐帧显示属性核验通过"
+        "Full timeline and per-frame presentation verified"
     );
     Ok(())
 }
@@ -615,7 +647,7 @@ mod tests {
         let verify = |a: &Path, b: &Path| crate::image::special_media::verify_delivery(a, b, false);
         verify(&source, &rescaled)?;
         let error = verify(&source, &gap).unwrap_err();
-        assert!(error.to_string().contains("全片时间轴"), "{error:#}");
+        assert!(error.to_string().contains("Full timeline"), "{error:#}");
         assert!(verify(&gap, &gap).is_err());
         Ok(())
     }

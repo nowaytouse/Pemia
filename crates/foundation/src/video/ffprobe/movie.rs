@@ -3,10 +3,11 @@
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
-const EDIT: &str = "视频包含分段剪辑、偏移或变速，无法保证剪辑关系，保留原件";
-const FRAGMENT: &str = "视频采用分片或分段索引，无法保证片段关系，保留原件";
-const VIEWS: &str = "视频含立体视图、投影或关联图层，保留原件";
-const INVALID: &str = "视频容器结构不完整或超出核验范围，保留原件";
+const EDIT: &str = "Movie edits, offsets or rate changes cannot be verified. Original retained";
+const FRAGMENT: &str = "Fragmented movie or segment index cannot be verified. Original retained";
+const VIEWS: &str = "Movie contains stereo views, projections or linked layers. Original retained";
+const INVALID: &str =
+    "Movie container is incomplete or exceeds verification limits. Original retained";
 
 pub(super) fn inspect(path: &Path) -> io::Result<Option<&'static str>> {
     let mut file = crate::io_utils::open_regular_nofollow(path)?;

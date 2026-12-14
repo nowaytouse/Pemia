@@ -258,6 +258,14 @@ pub(crate) const PNG_AFTER_IDAT_WARNING: &str =
     "[minor] Text/EXIF chunk(s) found after PNG IDAT (may be ignored by some readers)";
 pub(crate) const DOCUMENT_ANCESTORS_LIMIT_WARNING: &str = "[Minor] Extracted only 1000 photoshop:DocumentAncestors items. Ignore minor errors to extract all";
 
+// Only the maker-note directory offsets are suspect. Delivery still requires identical EXIF.
+pub(crate) fn maker_note_offset_warning(message: &str) -> bool {
+    message
+        .strip_prefix("[minor] Possibly incorrect maker notes offsets (fix by ")
+        .and_then(|s| s.strip_suffix("?)"))
+        .is_some_and(|offset| offset.parse::<i32>().is_ok())
+}
+
 /// `ExifTool` coalesces identical diagnostics by appending an occurrence count.
 pub(crate) fn exiftool_warning_text(warning: &str) -> &str {
     if let Some((message, suffix)) = warning.rsplit_once(" [x")

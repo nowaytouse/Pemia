@@ -1206,7 +1206,7 @@ struct GainmapCandidate {
 
 /// A reversible JPEG payload does not make its auxiliary pictures visible to a
 /// JXL reader. Inspect actual APP markers, including between progressive scans.
-pub(super) fn original_presentation_reason(data: &[u8]) -> Option<&'static str> {
+pub(super) fn presentation_reason(data: &[u8], jxl: bool) -> Option<&'static str> {
     let mut gain_map = false;
     let mut multi_picture = false;
     let mut xmp_reason = None;
@@ -1250,31 +1250,41 @@ pub(super) fn original_presentation_reason(data: &[u8]) -> Option<&'static str> 
             && (payload.starts_with(b"http://ns.adobe.com/xap/1.0/\0")
                 || payload.starts_with(b"http://ns.adobe.com/xmp/extension/\0"))
         {
-            xmp_reason = xmp_reason.or_else(|| super::special_media::xmp_reason(payload));
+            xmp_reason = xmp_reason.or_else(|| super::special_media::xmp_without_gain_map(payload));
+            gain_map |= super::special_media::declares_gain_map(payload);
         }
         Ok(())
     });
-    if gain_map {
-        return Some("Ultra HDR JPEG 增益图在 Apple 端的 HDR 显示无法保证，保留原件");
-    }
     if app11 {
-        return Some("JPEG 含 APP11 扩展信息，可能有 JPEG XT 增强层或内容凭证，保留原件");
+        return Some(
+            "JPEG APP11 may contain a JPEG XT enhancement layer or content credentials. Original retained",
+        );
     }
     if invalid_icc_length {
-        return Some("JPEG 的 ICC 色彩配置长度异常，无法证明颜色一致，已在编码前保留原件");
+        return Some(
+            "Invalid JPEG ICC profile length prevents color verification. Original retained",
+        );
     }
     if unusual_samples {
-        return Some("JPEG 含 CMYK、特殊颜色通道或非常规位深，保留原件");
+        return Some("JPEG has CMYK, special channels or unsupported bit depth. Original retained");
     }
     if let Some(reason) = xmp_reason {
         return Some(reason);
     }
+    if gain_map {
+        if jxl && multi_picture && scan.is_ok() && super::gain_map::can_archive(data) {
+            return None;
+        }
+        return Some("Ultra HDR JPEG gain map requires verified HDR delivery. Original retained");
+    }
     if multi_picture {
-        return Some("JPEG 含 MPF 关联图像，无法保证增益图或其他辅助图像的显示，保留原件");
+        return Some(
+            "JPEG MPF auxiliary images require independent verification. Original retained",
+        );
     }
     if scan.is_ok_and(|(end, _)| crate::common_utils::isobmff_ftyp_payload(&data[end..]).is_some())
     {
-        return Some("JPEG 含深度图或动态照片数据，保留原件");
+        return Some("JPEG contains depth or motion data. Original retained");
     }
     // A structural error with no auxiliary signal is handled by the normal
     // JPEG integrity check, including its missing-EOI diagnostic.
@@ -2143,6 +2153,14 @@ fn extract_gainmap_from_mpf(
         let bytes = jpeg_data
             .get(start..end)
             .ok_or("Native gain-map MPF range is outside the JPEG")?;
+        if end != jpeg_data.len()
+            || !scan_jpeg_primary_image(jpeg_data, |_, _, _| Ok(()))
+                .is_ok_and(|(eoi, _)| eoi == start)
+            || !scan_jpeg_primary_image(bytes, |_, _, _| Ok(()))
+                .is_ok_and(|(eoi, _)| eoi == bytes.len())
+        {
+            return Err("Native gain-map JPEGs must cover exactly two complete images".into());
+        }
         if !bytes.starts_with(&[0xFF, 0xD8]) || !bytes.ends_with(&JPEG_EOI_BYTES) {
             return Err(
                 "Native gain map requires complete MPF-linked JPEG bytes without repairs"

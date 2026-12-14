@@ -1574,6 +1574,9 @@ fn audit_metadata_records(
                         {
                             "EXIF:EXIF"
                         }
+                        _ if source_warning && super::maker_note_offset_warning(message) => {
+                            "EXIF:EXIF"
+                        }
                         super::MICROSOFT_PHOTO_URI_WARNING
                         | super::DOCUMENT_ANCESTORS_LIMIT_WARNING => "XMP:XMP",
                         _ => continue,
@@ -1821,6 +1824,18 @@ fn original_xmp_packet_mismatch(
     if originals.first() != delivered.first() {
         return Ok(Some("primary packet contents or carrier differ"));
     }
+    // An extra text packet is valid only if both payloads are reproducible from the PNG.
+    if originals.len() == 1
+        && delivered.len() == 2
+        && detect_true_format(src).map_err(io::Error::other)? == FormatKind::Png
+        && detect_true_format(dst).map_err(io::Error::other)? == FormatKind::Jxl
+        && super::exif::png_xmp_packets(src)?
+            .iter()
+            .map(|bytes| format!(":{}", blake3::hash(bytes)))
+            .eq(delivered.iter().copied())
+    {
+        return Ok(None);
+    }
     if missing_secondary_app1(&delivered) {
         if detect_true_format(src).map_err(io::Error::other)? != FormatKind::Jpeg
             || detect_true_format(dst).map_err(io::Error::other)? != FormatKind::Jxl
@@ -2046,6 +2061,22 @@ mod tests {
             .output()?;
         assert!(raw.status.success());
         assert_eq!(raw.stdout, packet.as_bytes());
+
+        let mut bytes = std::fs::read(&src)?;
+        let mut text = b"\0\0\0\x0ctEXtSoftware\0A&B".to_vec();
+        text.extend_from_slice(&crc32fast::hash(&text[4..]).to_be_bytes());
+        bytes.splice(33..33, text);
+        std::fs::write(&src, bytes)?;
+        crate::metadata::exif::preserve_internal(&src, &dst)?;
+        verify_output_embedded_metadata(&src, &dst, MetadataOutputPolicy::PreserveSource)?;
+        let mut encoded = std::fs::read(&dst)?;
+        let idx = encoded.windows(7).position(|w| w == b"A&amp;B").unwrap();
+        encoded[idx] = b'Z';
+        std::fs::write(&dst, encoded)?;
+        assert!(
+            verify_output_embedded_metadata(&src, &dst, MetadataOutputPolicy::PreserveSource)
+                .is_err()
+        );
         Ok(())
     }
 
@@ -2723,6 +2754,10 @@ mod tests {
             ),
             (crate::metadata::DOCUMENT_ANCESTORS_LIMIT_WARNING, "XMP:XMP"),
             ("[minor] Unrecognized MakerNotes [x2]", "EXIF:EXIF"),
+            (
+                "[minor] Possibly incorrect maker notes offsets (fix by -174?)",
+                "EXIF:EXIF",
+            ),
         ] {
             let pair = [Path::new("source.jxl"), Path::new("output.jxl")];
             let mut records = serde_json::json!([

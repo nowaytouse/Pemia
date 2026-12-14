@@ -1339,6 +1339,24 @@ pub mod jxl {
             (Primaries::Bt2100, WhitePoint::D65) => 9,
             _ => return Ok(None),
         };
+        let metadata = &image.image_header().metadata;
+        if matches!(color.tf.cicp(), Some(16 | 18))
+            && (std::iter::once(metadata.bit_depth)
+                .chain(metadata.ec_info.iter().map(|e| e.bit_depth))
+                .any(|depth| {
+                    !matches!(
+                        depth,
+                        ::jxl_oxide::image::BitDepth::IntegerSample {
+                            bits_per_sample: 16
+                        }
+                    )
+                })
+                || metadata.ec_info.iter().any(|e| e.dim_shift != 0))
+        {
+            return Err(ImgQualityError::AnalysisError(
+                "HDR JXL requires full-resolution 16-bit integer samples".into(),
+            ));
+        }
         Ok(color.tf.cicp().map(|transfer| [primaries, transfer, 0, 1]))
     }
 

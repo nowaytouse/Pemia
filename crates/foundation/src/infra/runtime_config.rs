@@ -100,12 +100,18 @@ impl PerformanceArgs {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Archive choices are independent switches in the persisted execution settings"
+)]
 pub struct ExecutionPolicy {
     pub error_mode: BatchErrorMode,
     /// Regular JXL and Photos original delivery. Disabled keeps paired sources together.
     pub merge_xmp: bool,
     /// Regular VID prefers a verified stream copy into `QuickTime` for eligible hvc1 MP4.
     pub prefer_mov: bool,
+    /// Enable only verified HDR paths for regular JXL and Apple VID.
+    pub special_media: bool,
     /// Pin and verify the external IMG tool runtime for the task.
     pub external_tool_snapshot: bool,
 }
@@ -116,6 +122,7 @@ impl Default for ExecutionPolicy {
             error_mode: BatchErrorMode::default(),
             merge_xmp: true,
             prefer_mov: true,
+            special_media: true,
             external_tool_snapshot: false,
         }
     }

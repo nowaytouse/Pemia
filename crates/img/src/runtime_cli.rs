@@ -221,6 +221,8 @@ pub(super) struct RuntimeArgs {
     merge_xmp: Option<bool>,
     #[arg(long, global = true, num_args = 1, require_equals = true, hide = true)]
     prefer_mov: Option<bool>,
+    #[arg(long, global = true, num_args = 1, require_equals = true, hide = true)]
+    special_media: Option<bool>,
     #[command(flatten)]
     cache: runtime_config::cache_args::CacheArgs,
     #[command(flatten)]
@@ -247,6 +249,10 @@ pub(super) enum ConfigCommand {
 
 impl RuntimeArgs {
     pub(crate) fn validate_fast_strategy(&self, strategy: &str) -> Result<()> {
+        anyhow::ensure!(
+            self.special_media.is_none() || matches!(strategy, "jxl" | "apple-vid"),
+            "Special media processing requires regular JXL or Apple VID"
+        );
         anyhow::ensure!(
             self.prefer_mov.is_none() || strategy == "apple-vid",
             "MOV preference requires regular Apple VID"
@@ -491,6 +497,13 @@ impl RuntimeArgs {
             sources,
             source_chain,
             "img.quality_search",
+        );
+        apply(
+            self.special_media,
+            &mut config.execution.special_media,
+            sources,
+            source_chain,
+            "execution.special_media",
         );
         apply(
             self.prefer_mov,

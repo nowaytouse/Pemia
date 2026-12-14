@@ -81,6 +81,7 @@ struct HistoryFileFailure: Codable, Hashable {
         case sourceCleanup = "source_cleanup"
 
         var label: String { localized("history.file_failure.phase.\(rawValue)") }
+        var logLabel: String { englishLog("history.file_failure.phase.\(rawValue)") }
     }
 
     let schema_version: Int
@@ -121,7 +122,9 @@ struct HistoryFileFailure: Codable, Hashable {
         return localized("history.file_failure.retry.unknown")
     }
 
-    var userReason: String {
+    var userReason: String { reasonText { localized($0) } }
+    var logReason: String { reasonText { englishLog($0) } }
+    private func reasonText(_ localized: (String) -> String) -> String {
         switch reason_code {
         case "jpeg_lossless_encode_unavailable": localized("history.file_failure.reason.jpeg_lossless_encode_unavailable")
         case "jpeg_missing_eoi": localized("history.file_failure.reason.jpeg_missing_eoi")

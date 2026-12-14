@@ -1374,12 +1374,13 @@ fn unrelated_orientation_warning(warning: &str) -> bool {
             | crate::metadata::MICROSOFT_PHOTO_URI_WARNING
             | crate::metadata::PNG_AFTER_IDAT_WARNING
             | crate::metadata::DOCUMENT_ANCESTORS_LIMIT_WARNING
-    ) || warning
-        .strip_prefix("Bad length ICC_Profile (length ")
-        .and_then(|length| length.strip_suffix(')'))
-        .is_some_and(|length| {
-            !length.is_empty() && length.bytes().all(|byte| byte.is_ascii_digit())
-        })
+    ) || crate::metadata::maker_note_offset_warning(warning)
+        || warning
+            .strip_prefix("Bad length ICC_Profile (length ")
+            .and_then(|length| length.strip_suffix(')'))
+            .is_some_and(|length| {
+                !length.is_empty() && length.bytes().all(|byte| byte.is_ascii_digit())
+            })
 }
 
 fn parse_exif_orientation_stdout(path: &Path, stdout: &[u8]) -> Result<u8> {
@@ -2453,6 +2454,7 @@ mod tests {
             "ExifTool:Copy1:Warning": "Invalid EXIF text encoding for UserComment",
             "ExifTool:Copy2:Warning": "IPTCDigest is not current. XMP may be out of sync",
             "ExifTool:Copy3:Warning": "[minor] Unrecognized MakerNotes",
+            "ExifTool:Copy4:Warning": "[minor] Possibly incorrect maker notes offsets (fix by -174?)",
             "ExifTool:Copy5:Warning": "[minor] Fixed incorrect URI for xmlns:MicrosoftPhoto [x2]",
             "ExifTool:Copy6:Warning": format!("{} [x3]", crate::metadata::PNG_AFTER_IDAT_WARNING),
             "ExifTool:Copy7:Warning": crate::metadata::DOCUMENT_ANCESTORS_LIMIT_WARNING
@@ -2476,6 +2478,7 @@ mod tests {
             "Unknown future metadata warning",
             "Bad length ICC_Profile (length 548) trailing diagnostic",
             "[minor] Unrecognized MakerNotes trailing diagnostic",
+            "[minor] Possibly incorrect maker notes offsets (fix by -174?) Bad IFD0",
             "[minor] Fixed incorrect URI for xmlns:MicrosoftPhoto truncated IFD0",
             "[minor] Fixed incorrect URI for xmlns:MicrosoftPhoto [x02]",
             "[minor] Fixed incorrect URI for xmlns:MicrosoftPhoto [x2] [x3]",

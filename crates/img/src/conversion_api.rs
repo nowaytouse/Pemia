@@ -298,7 +298,7 @@ fn validate_conversion_preflight(
     let retained = if strategy.target == TargetFormat::NoConversion {
         Some(strategy.reason.as_str())
     } else {
-        foundation::image::special_media::advanced_original_only(input_path)
+        foundation::image::special_media::advanced_jxl_retention(input_path)
             .map_err(|err| ImgQualityError::ConversionError(err.to_string()))?
     };
     if let Some(reason) = retained {

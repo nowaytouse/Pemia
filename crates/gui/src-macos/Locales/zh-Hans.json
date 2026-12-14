@@ -30,6 +30,8 @@
   "home.selection.selected": "已选择 %1$@ 项",
   "home.selection.remaining": "已停止，另有 %1$@ 个所选项目尚未处理。",
   "home.delivery.help": "选择输出文件夹、照片图库，或在每个源文件旁生成结果。",
+  "settings.specialMedia": "处理特殊媒体",
+  "settings.specialMedia.help": "常规 IMG 可将符合条件的 Ultra HDR JPEG 和 16 位 PQ、HLG PNG 归档为 JXL。VID 可为符合条件的 HDR hvc1 视频无重编码换封装。HDR 显示取决于查看器。关闭后保留原格式。",
   "settings.preferMov": "优先使用 MOV",
   "settings.preferMov.help": "常规 VID 默认将 hvc1 MP4 无重编码换封装为 MOV。无法完整保留时沿用 MP4。关闭后保留原封装。",
   "settings.mergeXmp": "合并配套 XMP",

@@ -4805,6 +4805,9 @@ pub struct FastImgProcessingContract {
     /// Older tasks always merged adjacent XMP. Keep their serialized identity.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_xmp_pairs: bool,
+    /// Absent in checkpoints created before verified HDR delivery.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub special_media: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_tolerance_bytes: Option<u64>,
     pub tool_policy: crate::runtime_config::ToolPolicy,
@@ -4903,6 +4906,9 @@ impl FastImgProcessingContract {
                 "unsupported fast-img processing contract schema {}; expected 1 or 2",
                 self.schema
             ));
+        }
+        if self.special_media && !matches!(strategy, "jxl" | "apple-vid") {
+            return Err("Special media requires JXL or Apple VID".into());
         }
         match &self.encoding {
             FastImgEncodingParameters::AppleVid { .. }
@@ -7282,6 +7288,7 @@ mod working_copy_tests {
     fn processing_contract() -> super::FastImgProcessingContract {
         super::FastImgProcessingContract {
             keep_xmp_pairs: false,
+            special_media: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: crate::runtime_config::ToolPolicy::Fallback,
@@ -7306,6 +7313,16 @@ mod working_copy_tests {
         let parsed =
             parse_marker_for_working_copy(&serde_json::to_vec(&valid).unwrap(), &wc).unwrap();
         assert_eq!(parsed.processing_contract, marker.processing_contract);
+        assert!(
+            valid
+                .pointer("/processing_contract/special_media")
+                .is_none()
+        );
+        let mut enabled = valid.clone();
+        enabled["processing_contract"]["special_media"] = true.into();
+        let parsed =
+            parse_marker_for_working_copy(&serde_json::to_vec(&enabled).unwrap(), &wc).unwrap();
+        assert!(parsed.processing_contract.unwrap().special_media);
 
         let mut legacy = valid.clone();
         legacy

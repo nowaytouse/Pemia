@@ -99,7 +99,8 @@ impl ArchiveAnimations {
 
 pub(super) fn report_mov_policy(enabled: bool) {
     foundation::log_eprintln!(
-        "[SETTINGS] prefer_mov={enabled} • {}",
+        "[SETTINGS] prefer_mov={enabled} special_media={} • {}",
+        foundation::runtime_config::active().is_none_or(|config| config.execution.special_media),
         if enabled {
             "hvc1 MP4 → MOV, stream copy only, verify all packets and timing or retain MP4"
         } else {

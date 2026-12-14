@@ -410,7 +410,7 @@ fn verify_sources(marker: &WorkingCopyMarker, run_id: &str) -> Result<()> {
         let source = marker.src_dir.join(relative);
         ensure!(
             !paired.is_live(&source)? && sidecars.find_aae(&source)?.is_none(),
-            "实况照片或 Apple 编辑记录不能按单个文件导入"
+            "A Live Photo or Apple edit record cannot be imported as a standalone file"
         );
         let (_, saved) = marker
             .advanced_source_inputs
