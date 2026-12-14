@@ -432,9 +432,12 @@ pub fn verify_pixel_jxl_orientation_metadata(path: &Path) -> Result<()> {
     let mut command = crate::ExiftoolBuilder::new()
         .arg("-a")
         .arg("-n")
-        .arg("-s3")
+        .arg("-j")
+        .arg("-G0:4")
         .arg("-EXIF:Orientation")
         .arg("-XMP:Orientation")
+        .arg("-Warning")
+        .arg("-Error")
         .input(path)
         .build();
     let result = crate::process_runner::run_command_with_liveness_timeout(
@@ -443,14 +446,39 @@ pub fn verify_pixel_jxl_orientation_metadata(path: &Path) -> Result<()> {
         crate::process_runner::image_process_hard_timeout(),
         "pixel JXL orientation metadata",
     )?;
-    if !result.status.success()
-        || !result.stderr.is_empty()
-        || !std::str::from_utf8(&result.stdout)
-            .is_ok_and(|tags| tags.lines().all(|value| value.trim() == "1"))
-    {
+    if !result.status.success() || !result.stderr.is_empty() {
         return Err(ImgQualityError::AnalysisError(
-            "pixel JXL contains conflicting or unreadable orientation metadata".into(),
+            "pixel JXL orientation read failed or returned unexpected diagnostics".into(),
         ));
+    }
+    verify_pixel_orientation_record(path, &result.stdout)
+}
+
+fn verify_pixel_orientation_record(path: &Path, stdout: &[u8]) -> Result<()> {
+    let invalid =
+        |reason: &str| ImgQualityError::AnalysisError(format!("pixel JXL orientation: {reason}"));
+    let tags = orientation_record(path, stdout, invalid)?;
+    for (key, value) in &tags {
+        if key == "SourceFile" {
+            continue;
+        }
+        if orientation_evidence_key(key, "EXIF", "Orientation")
+            || orientation_evidence_key(key, "XMP", "Orientation")
+        {
+            if value.as_u64() != Some(1) {
+                return Err(invalid("conflicting or unreadable EXIF/XMP orientation"));
+            }
+        } else if orientation_evidence_key(key, "ExifTool", "Warning")
+            && value.as_str().map(crate::metadata::exiftool_warning_text)
+                == Some(crate::metadata::DOCUMENT_ANCESTORS_LIMIT_WARNING)
+        {
+            // Both delivery paths separately require the entire original XMP packet.
+            tracing::info!(
+                "XMP history list exceeds the tag reader limit, full packet proof still required"
+            );
+        } else {
+            return Err(invalid("unexpected metadata diagnostic or tag"));
+        }
     }
     Ok(())
 }
@@ -1211,6 +1239,30 @@ pub fn read_exif_orientation(path: &Path) -> Result<u8> {
     parse_exif_orientation_evidence(path, out.status.success(), &out.stdout, &out.stderr)
 }
 
+fn orientation_record(
+    path: &Path,
+    stdout: &[u8],
+    invalid: impl Fn(&str) -> ImgQualityError,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    crate::common_utils::validate_unique_json_members(stdout)
+        .map_err(|error| invalid(&format!("invalid JSON orientation evidence: {error}")))?;
+    let [record]: [serde_json::Map<String, serde_json::Value>; 1] = serde_json::from_slice(stdout)
+        .map_err(|error| invalid(&format!("invalid JSON orientation record: {error}")))?;
+    let expected_source = crate::safe_path_arg(path);
+    if path.to_str().is_none()
+        || record
+            .get("SourceFile")
+            .and_then(serde_json::Value::as_str)
+            .map(Path::new)
+            != Some(Path::new(expected_source.as_ref()))
+    {
+        return Err(invalid(
+            "SourceFile identity differs from the requested file",
+        ));
+    }
+    Ok(record)
+}
+
 fn parse_exif_orientation_evidence(
     path: &Path,
     succeeded: bool,
@@ -1234,29 +1286,10 @@ fn parse_exif_orientation_evidence(
     if stderr.iter().any(|byte| !byte.is_ascii_whitespace()) {
         return Err(invalid(String::from_utf8_lossy(stderr).trim()));
     }
-    crate::common_utils::validate_unique_json_members(stdout)
-        .map_err(|error| invalid(&format!("invalid JSON orientation evidence: {error}")))?;
-    let records: Vec<serde_json::Map<String, serde_json::Value>> =
-        serde_json::from_slice(stdout)
-            .map_err(|error| invalid(&format!("invalid JSON orientation record: {error}")))?;
-    let [record] = records.as_slice() else {
-        return Err(invalid("expected exactly one orientation record"));
-    };
-    let expected_source = crate::safe_path_arg(path);
-    if path.to_str().is_none()
-        || record
-            .get("SourceFile")
-            .and_then(serde_json::Value::as_str)
-            .map(Path::new)
-            != Some(Path::new(expected_source.as_ref()))
-    {
-        return Err(invalid(
-            "SourceFile identity differs from the requested file",
-        ));
-    }
+    let record = orientation_record(path, stdout, invalid)?;
     let mut orientation = None;
     let mut warnings = Vec::new();
-    for (key, value) in record {
+    for (key, value) in &record {
         if key == "SourceFile" {
             continue;
         }
@@ -2512,6 +2545,34 @@ mod tests {
         assert!(parse(&jpeg, Some("Bad IFD0 directory")).is_err());
         assert_eq!(parse(&png, None).unwrap(), 1);
         assert!(parse(&png, Some("Bad IFD0 directory")).is_err());
+    }
+
+    #[test]
+    fn pixel_orientation_list_warning_cannot_mask_rotation_or_corruption() {
+        let mut tags = serde_json::json!([{
+            "SourceFile": "test.jxl", "EXIF:Copy2:Orientation": 1, "XMP:Copy1:Orientation": 1,
+            "ExifTool:Warning": crate::metadata::DOCUMENT_ANCESTORS_LIMIT_WARNING,
+        }]);
+        let check = |data: &serde_json::Value| {
+            super::verify_pixel_orientation_record(
+                std::path::Path::new("test.jxl"),
+                data.to_string().as_bytes(),
+            )
+        };
+        assert!(check(&tags).is_ok());
+        for (key, value) in [
+            ("XMP:Copy1:Orientation", serde_json::json!(6)),
+            ("EXIF:Copy3:Orientation", serde_json::json!(0)),
+            ("ExifTool:Copy1:Warning", serde_json::json!("Bad IFD0")),
+            ("ExifTool:Error", serde_json::json!("Incomplete XMP")),
+            ("SourceFile", serde_json::json!("wrong.jxl")),
+        ] {
+            let mut changed = tags.clone();
+            changed[0][key] = value;
+            assert!(check(&changed).is_err());
+        }
+        tags[0]["XMP:Copy1:Orientation"] = serde_json::Value::Null;
+        assert!(check(&tags).is_err());
     }
 
     #[test]

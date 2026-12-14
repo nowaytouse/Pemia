@@ -2036,6 +2036,7 @@ mod tests {
                 .success()
         );
         crate::metadata::exif::preserve_internal(&src, &dst)?;
+        crate::image::orientation::verify_pixel_jxl_orientation_metadata(&dst)?;
         verify_output_embedded_metadata(&src, &dst, MetadataOutputPolicy::PreserveSource)?;
         let raw = crate::ExiftoolBuilder::new()
             .arg("-b")
