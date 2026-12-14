@@ -136,6 +136,10 @@ def test_router_worker_uses_the_same_pinned_builder() -> None:
     launcher = (root / "build-macos.sh").read_text()
     assert 'smart-build "$HERE" --config "$HERE/SmartBuild.toml" --target "$triple"' in launcher
     assert "cargo build" not in launcher
+    assert 'for triple in "${targets[@]}"' in launcher
+    assert launcher.index('--verify-binary "$candidate" --target "$triple"') < launcher.index(
+        'mv -f "$candidate" "$OUT"'
+    )
     release = (REPO_ROOT / ".github/workflows/desktop-release.yml").read_text()
     assert 'export PATH="$RUNNER_TEMP/smart-build/bin:$PATH"' in release
 
