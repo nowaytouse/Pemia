@@ -29,8 +29,14 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     {
         if let Some(path) = git(&["rev-parse", "--git-path", &name]) {
             let path = root.join(path);
-            if path.exists() {
-                println!("cargo:rerun-if-changed={}", path.display());
+            // A commit on a packed branch creates a loose ref without touching HEAD or packed-refs.
+            let watch = if name.starts_with("refs/") {
+                path.ancestors().find(|p| p.exists())
+            } else {
+                path.is_file().then_some(path.as_path())
+            };
+            if let Some(watch) = watch {
+                println!("cargo:rerun-if-changed={}", watch.display());
             }
         }
     }
