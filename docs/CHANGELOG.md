@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Regular VID accepts animated GIFs and MOV or MP4 files with HEVC `hvc1` on every non-cover video track. Files tagged `hev1` stay untouched.
+- Archive settings now control XMP merging for regular JXL processing and VID Photos imports. Merging is on by default. Turning it off keeps paired originals and sidecars together and is recorded for resume.
+- Preserve nested XMP history in GIFs and verify the original movie bytes when appending a sidecar. Distinguish track hints from XMP packets, and empty PNG fields from missing ones.
+- Regular IMG can encode a verified still GIF as lossless JXL. Equivalent Display P3 profile IDs no longer prevent encoding, and the original ICC bytes are still verified.
 - Build the macOS app with a pinned standalone Smart Build CLI and a shared recipe for local, nightly and release builds.
 - Show the build revision alongside the base version in Pemia and both media workers. A new Git commit refreshes the bundle even when its source tree is unchanged.
 - Move JPEG extraction from reversible JXL files to Krokiet. Remove local export from the app, launcher, image command and media router. Keep Photos recoverability audits and internal verification.

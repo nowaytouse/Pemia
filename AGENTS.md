@@ -10,4 +10,4 @@ A private index may be available at `${XDG_STATE_HOME:-~/.local/state}/project-i
 
 ## macOS App builds
 
-Install the pinned standalone CLI as described in README.md. Use `smart-build` for an incremental refresh of the repository's native App. Keep bundle assembly, signing, verification, and publication in Smart Build. A direct Cargo build verifies Rust compilation only.
+For local App builds, prefer `../smart-build/target/release/smart-build` from the sibling checkout. Run it from the Pemia root and verify the installed bundle with the same executable using `--check --installed "$PWD/Pemia.app"`. Match `SmartBuild.lock` and leave other projects’ global CLI intact. Without a sibling checkout, use the pinned CLI described in README.md. Keep bundle assembly, signing, verification, and publication in Smart Build. A direct Cargo build verifies Rust compilation only.

@@ -1275,6 +1275,7 @@ mod tests {
         let mut parent = WorkingCopyMarker::new(source.clone(), root.join("source_optimized"), 1);
         parent.stage = FastImgStageName::CleanupComplete;
         parent.processing_contract = Some(FastImgProcessingContract {
+            keep_xmp_pairs: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: foundation::runtime_config::ToolPolicy::Single,

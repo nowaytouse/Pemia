@@ -98,12 +98,24 @@ impl PerformanceArgs {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ExecutionPolicy {
     pub error_mode: BatchErrorMode,
+    /// Regular JXL and Photos original delivery. Disabled keeps paired sources together.
+    pub merge_xmp: bool,
     /// Pin and verify the external IMG tool runtime for the task.
     pub external_tool_snapshot: bool,
+}
+
+impl Default for ExecutionPolicy {
+    fn default() -> Self {
+        Self {
+            error_mode: BatchErrorMode::default(),
+            merge_xmp: true,
+            external_tool_snapshot: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, clap::Args)]

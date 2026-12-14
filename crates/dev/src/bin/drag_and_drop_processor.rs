@@ -255,6 +255,8 @@ struct Args {
     /// Pin and verify the external tools used by image processing.
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     external_tool_snapshot: Option<bool>,
+    #[arg(long, num_args = 1, require_equals = true, hide = true)]
+    merge_xmp: Option<bool>,
 
     /// Standard image batch policy; FastImg retains its checkpointed handling.
     #[arg(long, value_enum)]
@@ -693,6 +695,15 @@ fn validate_photos_route(args: &Args) -> Result<()> {
 
 fn validate_media_options(args: &Args) -> Result<()> {
     validate_photos_route(args)?;
+    anyhow::ensure!(
+        args.merge_xmp.is_none()
+            || (args.mode == LaunchMode::FastImg
+                && matches!(args.delivery_strategy(), None | Some("jxl")))
+            || (args.mode == LaunchMode::FastVid
+                && args.shortest_path
+                && args.delivery_strategy() != Some("distribution-vid")),
+        "XMP merging applies to regular IMG JXL and VID Photos originals"
+    );
     if advanced_photos_requested() {
         anyhow::ensure!(
             mode_uses_standard_pipeline(&args.mode)
@@ -718,7 +729,7 @@ fn validate_media_options(args: &Args) -> Result<()> {
                 && !args.images_only
                 && !args.ultimate.unwrap_or(false)
                 && !args.watch,
-            "Fast VID requires a GIF or HEVC MOV strategy and does not accept conversion, watch or in-place switches"
+            "Fast VID requires a GIF or HEVC hvc1 (MOV/MP4) strategy and does not accept conversion, watch or in-place switches"
         );
         anyhow::ensure!(
             args.strategy.as_deref() != Some("distribution-vid") || !args.shortest_path,
@@ -740,7 +751,7 @@ fn validate_media_options(args: &Args) -> Result<()> {
     if args.mode == LaunchMode::FastImg {
         anyhow::ensure!(
             matches!(args.strategy.as_deref(), None | Some("jxl" | "avif")),
-            "Fast IMG requires JXL or AVIF; GIF and HEVC MOV originals use Fast VID"
+            "Fast IMG requires JXL or AVIF; GIF and HEVC hvc1 (MOV/MP4) originals use Fast VID"
         );
     }
     if args.recover_photos_cleanup {
@@ -2956,6 +2967,9 @@ fn push_external_tool_snapshot_arg(command: &mut Vec<String>, args: &Args) {
 
 fn push_img_policy_args(command: &mut Vec<String>, args: &Args) -> Result<()> {
     push_external_tool_snapshot_arg(command, args);
+    if let Some(enabled) = args.merge_xmp {
+        command.push(format!("--merge-xmp={enabled}"));
+    }
     command.extend(
         foundation::runtime_config::ToolsArgs {
             tools: args.img_tools.clone(),
@@ -5649,6 +5663,39 @@ mod tests {
     }
 
     #[test]
+    fn xmp_merge_reaches_only_supported_archive_workers() -> Result<()> {
+        for (mode, strategy, photos, supported) in [
+            ("fast-img", "jxl", false, true),
+            ("fast-img", "jxl", true, true),
+            ("fast-img", "avif", false, false),
+            ("fast-vid", "apple-vid", true, true),
+            ("fast-vid", "apple-vid", false, false),
+        ] {
+            let mut args = Args::try_parse_from([
+                "pemia",
+                "--mode",
+                mode,
+                "--strategy",
+                strategy,
+                "--merge-xmp=false",
+                "synthetic",
+            ])?;
+            args.shortest_path = photos;
+            assert_eq!(
+                validate_media_options(&args).is_ok(),
+                supported,
+                "{strategy} photos={photos}"
+            );
+            if supported {
+                let mut forwarded = vec![];
+                push_img_policy_args(&mut forwarded, &args)?;
+                assert!(forwarded.iter().any(|arg| arg == "--merge-xmp=false"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fast_vid_defaults_to_unified_archive_in_private_state() -> Result<()> {
         if isolated_state_test() {
             return Ok(());
@@ -6021,6 +6068,7 @@ mod tests {
         let mut marker = WorkingCopyMarker::new(source, output.clone(), 1);
         marker.stage = FastImgStageName::CleanupComplete;
         marker.processing_contract = Some(FastImgProcessingContract {
+            keep_xmp_pairs: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: ToolPolicy::Single,
@@ -6316,6 +6364,7 @@ mod tests {
         let mut marker = WorkingCopyMarker::new(input.clone(), output.clone(), 1);
         marker.stage = FastImgStageName::CleanupComplete;
         marker.processing_contract = Some(FastImgProcessingContract {
+            keep_xmp_pairs: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: ToolPolicy::Single,
@@ -6400,6 +6449,7 @@ mod tests {
         marker.delete_source = Some(false);
         marker.retained_delivery_complete = true;
         marker.processing_contract = Some(FastImgProcessingContract {
+            keep_xmp_pairs: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: ToolPolicy::Single,
@@ -6613,6 +6663,7 @@ mod tests {
             marker.started_at = parent_started.into();
             marker.stage = FastImgStageName::CleanupComplete;
             marker.processing_contract = Some(FastImgProcessingContract {
+                keep_xmp_pairs: false,
                 schema: 1,
                 size_tolerance_bytes: None,
                 tool_policy: ToolPolicy::Single,
@@ -10539,6 +10590,7 @@ mod tests {
         let mut marker = WorkingCopyMarker::new(source.clone(), root.join("source_optimized"), 1);
         marker.stage = FastImgStageName::CleanupComplete;
         marker.processing_contract = Some(FastImgProcessingContract {
+            keep_xmp_pairs: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: foundation::runtime_config::ToolPolicy::Single,
@@ -10598,6 +10650,7 @@ mod tests {
             WorkingCopyMarker::new(source.clone(), source.with_file_name("source_optimized"), 1);
         marker.stage = FastImgStageName::CleanupComplete;
         marker.processing_contract = Some(FastImgProcessingContract {
+            keep_xmp_pairs: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: foundation::runtime_config::ToolPolicy::Single,
@@ -12122,6 +12175,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
             vid_tools: Vec::new(),
             performance: Default::default(),
             cache: Default::default(),
+            merge_xmp: None,
             external_tool_snapshot: None,
             img_fallback_policy: None,
             img_tool_policy: None,
@@ -12248,6 +12302,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
                 vid_tools: Vec::new(),
                 performance: Default::default(),
                 cache: Default::default(),
+                merge_xmp: None,
                 external_tool_snapshot: None,
                 img_fallback_policy: None,
                 img_tool_policy: None,
@@ -12315,6 +12370,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
             vid_tools: Vec::new(),
             performance: Default::default(),
             cache: Default::default(),
+            merge_xmp: None,
             external_tool_snapshot: None,
             img_fallback_policy: None,
             img_tool_policy: None,
@@ -12404,6 +12460,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
                 vid_tools: Vec::new(),
                 performance: Default::default(),
                 cache: Default::default(),
+                merge_xmp: None,
                 external_tool_snapshot: None,
                 img_fallback_policy: None,
                 img_tool_policy: None,

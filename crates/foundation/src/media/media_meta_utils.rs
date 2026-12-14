@@ -179,6 +179,8 @@ fn verified_gif_frame_count(mut file: impl std::io::Read, strict: bool) -> std::
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GifHeaderScan {
+    /// A single raster cannot carry plain text, application data or interactive controls.
+    pub needs_original_container: bool,
     pub palette_size: Option<u32>,
     pub app_extensions: Option<Vec<String>>,
     pub has_transparency: bool,
@@ -245,6 +247,8 @@ pub(crate) fn scan_gif_headers_from_bytes(
         None
     };
 
+    // A non-square pixel aspect ratio also changes the displayed canvas.
+    let mut needs_original_container = !matches!(buf[12], 0 | 49);
     let mut app_extensions: Vec<String> = Vec::new();
     let mut has_transparency = false;
     let mut loop_count: Option<u16> = None;
@@ -277,6 +281,10 @@ pub(crate) fn scan_gif_headers_from_bytes(
                 };
                 match ext_type {
                     crate::constants::GIF_BLOCK_APPLICATION_EXTENSION => {
+                        // Standard loop control does not change a still canvas.
+                        needs_original_container |= !buf[pos + 2..]
+                            .starts_with(b"\x0bNETSCAPE2.0\x03\x01")
+                            || buf.get(pos + 18) != Some(&0);
                         let Some(&block_size) = buf.get(pos + 2) else {
                             break;
                         };
@@ -335,12 +343,14 @@ pub(crate) fn scan_gif_headers_from_bytes(
                             break;
                         };
                         if gce_size != 0x04 {
+                            needs_original_container = true;
                             pos += 1;
                             continue;
                         }
                         let Some(&flags) = buf.get(pos + 3) else {
                             break;
                         };
+                        needs_original_container |= flags & 2 != 0;
                         if flags & 0x01 != 0 {
                             has_transparency = true;
                         }
@@ -355,6 +365,7 @@ pub(crate) fn scan_gif_headers_from_bytes(
                         pos += 8;
                     }
                     _ => {
+                        needs_original_container = true;
                         pos = skip_sub_blocks(buf, pos + 2);
                     }
                 }
@@ -493,6 +504,7 @@ pub(crate) fn scan_gif_headers_from_bytes(
     let frame_count_calculated = frame_count_direct;
 
     Ok(GifHeaderScan {
+        needs_original_container,
         palette_size,
         app_extensions,
         has_transparency,

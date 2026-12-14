@@ -55,6 +55,18 @@ fn icc_cicp(profile: &[u8]) -> Option<[u8; 4]> {
     if word(profile.get(..4)?)? != profile.len() || profile.get(36..40)? != b"acsp" {
         return None;
     }
+    // macOS can emit a matching cICP and a matrix Display P3 profile with
+    // no cicp tag. Only the ICC header's profile ID may differ. The delivery
+    // proof still compares every byte of the source and recovered profiles.
+    #[cfg(target_os = "macos")]
+    if fs::read("/System/Library/ColorSync/Profiles/Display P3.icc").is_ok_and(|reference| {
+        reference.len() == profile.len()
+            && profile.len() >= 128
+            && reference[..84] == profile[..84]
+            && reference[100..] == profile[100..]
+    }) {
+        return Some([12, 13, 0, 1]);
+    }
     let count = word(profile.get(128..132)?)?;
     let end = 132usize.checked_add(count.checked_mul(12)?)?;
     let mut tags = profile
@@ -98,6 +110,17 @@ impl SourceRaster {
         let format = detect_regular_file_format(source)?;
         let (path, temp) = match format {
             FormatKind::Png => (source.to_owned(), None),
+            FormatKind::Gif => {
+                // Never use a decoder's first frame alone as evidence of a still.
+                ensure!(
+                    foundation::probe_fast_img_lossless_static(source)?,
+                    "GIF requires a complete still canvas without protected extensions"
+                );
+                let mut png = scratch(".png")?;
+                foundation::image_detection::open_image_with_limits(source)?
+                    .write_to(&mut png, image::ImageFormat::Png)?;
+                (png.path().to_owned(), Some(png))
+            }
             FormatKind::WebP => {
                 let png = scratch(".png")?;
                 let process = run_image_process(
@@ -395,6 +418,21 @@ pub fn encode_fast_lossless_jxl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn display_p3_allows_only_the_profile_id_to_differ() -> Result<()> {
+        let mut profile = fs::read("/System/Library/ColorSync/Profiles/Display P3.icc")?;
+        assert_eq!(icc_cicp(&profile), Some([12, 13, 0, 1]));
+        profile[84] ^= 1;
+        assert_eq!(icc_cicp(&profile), Some([12, 13, 0, 1]));
+        profile[100] ^= 1;
+        assert_eq!(icc_cicp(&profile), None);
+        profile[100] ^= 1;
+        profile[20] ^= 1;
+        assert_eq!(icc_cicp(&profile), None);
+        Ok(())
+    }
 
     #[test]
     fn cicp_evidence_requires_a_single_well_formed_icc_tag() {

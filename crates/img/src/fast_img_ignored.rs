@@ -18,6 +18,8 @@ pub enum IgnoredReason {
     LivePhotoPairMember,
     AnimatedImageContainer,
     StaticGif,
+    XmpCompanion,
+    XmpMergeDisabled,
     OutsideCurrentPolicyScope,
     OutsideSavedGifTask,
     OutsideSavedMovTask,
@@ -33,6 +35,8 @@ impl IgnoredReason {
             Self::AnimatedImageContainer => "animated_image_container",
             Self::OutsideCurrentPolicyScope => "outside_current_policy_scope",
             Self::StaticGif => "static_gif",
+            Self::XmpCompanion => "xmp_companion",
+            Self::XmpMergeDisabled => "xmp_merge_disabled",
             Self::OutsideSavedGifTask => "outside_saved_gif_task",
             Self::OutsideSavedMovTask => "outside_saved_mov_task",
             Self::ModernTierNotAdmitted => "modern_tier_not_admitted_for_original_delivery",
@@ -59,8 +63,12 @@ impl IgnoredReason {
                 "Source format is outside the selected processing strategy"
             }
             Self::StaticGif => "GIF has no displayed motion; use IMG",
+            Self::XmpMergeDisabled => "XMP merging is off. Source and sidecar retained together.",
+            Self::XmpCompanion => {
+                "XMP is not a separate media item. Matching metadata is checked with the source."
+            }
             Self::OutsideSavedMovTask => {
-                "File retained for a new task; outside the saved HEVC MOV Photos delivery"
+                "File retained for a new task; outside the saved HEVC hvc1 (MOV/MP4) Photos delivery"
             }
             Self::OutsideSavedGifTask => {
                 "File retained for a new task; outside the saved GIF Photos delivery"
@@ -134,6 +142,32 @@ pub(super) fn failure_exclusions(
             .context("Invalid failed task selection")?,
     )?;
     Ok(previous.failure_exclusions()?)
+}
+
+/// Keep the pair out of every delivery and cleanup route when merging is disabled.
+pub(super) fn retain_xmp_pairs(
+    candidates: &mut Vec<AdmittedImageFile>,
+) -> Result<Vec<(PathBuf, IgnoredReason)>> {
+    let paths: Vec<_> = candidates
+        .iter()
+        .map(|file| file.path().to_owned())
+        .collect();
+    let index = foundation::metadata::XmpSidecarIndex::capture(&paths)?;
+    let mut excluded = Vec::new();
+    let mut retained = Vec::with_capacity(candidates.len());
+    for file in std::mem::take(candidates) {
+        foundation::batch_control::checkpoint()?;
+        match index.find(file.path()) {
+            Ok(None) => retained.push(file),
+            Ok(Some(_)) => excluded.push((file.path().to_owned(), IgnoredReason::XmpMergeDisabled)),
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                excluded.push((file.path().to_owned(), IgnoredReason::XmpMergeDisabled));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    *candidates = retained;
+    Ok(excluded)
 }
 
 /// Filter before routing. Excluded files must never reach a Photos manifest,
@@ -241,6 +275,16 @@ impl IgnoredInventory {
                 seen.insert(source_path.to_owned()),
                 "fast-img ignored inventory contains duplicate source path: {source_path}"
             );
+            // Label only after content routing, as a media file can itself be named .xmp.
+            let reason = if reason == IgnoredReason::OutsideCurrentPolicyScope
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("xmp"))
+            {
+                IgnoredReason::XmpCompanion
+            } else {
+                reason
+            };
             items.push(IgnoredItem {
                 source_path: source_path.to_owned(),
                 absolute_path: absolute_path.to_owned(),
@@ -439,6 +483,41 @@ mod tests {
             excluded
         );
         assert_eq!(std::fs::read(root.join("bad.gif"))?, b"failed");
+        Ok(())
+    }
+
+    #[test]
+    fn disabled_merge_keeps_stem_full_name_and_ambiguous_pairs() -> anyhow::Result<()> {
+        use super::AdmittedImageFile;
+        let dir = tempfile::tempdir()?;
+        for file in ["a.XMP", "b.png.xmp", "c.xmp", "c.gif.xmp"] {
+            std::fs::write(dir.path().join(file), b"sidecar")?;
+        }
+        let mut files = vec![];
+        for name in ["a.mov", "b.png", "c.gif", "d.jpeg"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"source")?;
+            files.push(AdmittedImageFile::from_metadata(&path, &path.metadata()?)?);
+        }
+        let kept = super::retain_xmp_pairs(&mut files)?;
+        assert_eq!(kept.len(), 3);
+        assert!(
+            kept.iter()
+                .all(|(path, reason)| path.exists() && *reason == IgnoredReason::XmpMergeDisabled)
+        );
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path(), dir.path().join("d.jpeg"));
+        Ok(())
+    }
+
+    #[test]
+    fn xmp_label_does_not_override_a_specific_disposition() -> anyhow::Result<()> {
+        let values = inventory(&[
+            ("image.XMP", IgnoredReason::OutsideCurrentPolicyScope),
+            ("still.xmp", IgnoredReason::StaticGif),
+        ])?;
+        assert_eq!(values.items[0].reason, IgnoredReason::XmpCompanion);
+        assert_eq!(values.items[1].reason, IgnoredReason::StaticGif);
         Ok(())
     }
 

@@ -48,7 +48,9 @@ pub fn target(path: &Path, distribution: bool) -> Result<Option<Target>> {
             }
             animated
         }
-        FormatKind::Mov if distribution && crate::ffprobe::validate_hevc_quicktime_mov(path)? => {
+        FormatKind::Mov | FormatKind::Mp4
+            if distribution && crate::ffprobe::validate_hvc1_video(path)?.is_some() =>
+        {
             return Ok(Some(Target::Av1));
         }
         _ => false,

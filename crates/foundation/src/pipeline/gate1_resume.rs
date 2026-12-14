@@ -1618,6 +1618,7 @@ mod tests {
         let (ctx, _, _) = fixture(temp.path())?;
         let marker = WorkingCopyMarker::new(ctx.src_dir.clone(), ctx.working_copy.clone(), 1);
         let mut contract = FastImgProcessingContract {
+            keep_xmp_pairs: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: crate::runtime_config::ToolPolicy::Fallback,

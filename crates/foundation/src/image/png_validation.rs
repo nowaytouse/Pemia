@@ -88,7 +88,7 @@ pub(super) fn presentation_reason(path: &Path) -> Result<Option<&'static str>> {
     Ok(reason)
 }
 
-fn inspect_chunks(
+pub(crate) fn inspect_chunks(
     path: &Path,
     mut matches: impl FnMut(&[u8], u32, &mut BufReader<std::fs::File>) -> Result<bool>,
 ) -> Result<bool> {

@@ -122,7 +122,8 @@ fn walk<R: Read + Seek>(
 mod tests {
     use super::*;
 
-    fn atom(tag: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    fn atom(tag: &[u8], data: &[u8]) -> Vec<u8> {
+        assert_eq!(tag.len(), 4);
         [
             &u32::try_from(data.len() + 8).unwrap().to_be_bytes()[..],
             tag,

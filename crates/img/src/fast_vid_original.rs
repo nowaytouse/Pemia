@@ -56,13 +56,12 @@ fn probe_original(original: FastVidOriginal, path: &Path) -> Result<OriginalProb
                 }
             })
             .map_err(anyhow::Error::from),
-        FastVidOriginal::HevcMov => foundation::ffprobe::validate_hevc_quicktime_mov(path)
-            .map(|valid| {
-                if valid {
-                    OriginalProbe::Eligible(foundation::image::format_detect::FormatKind::Mov)
-                } else {
-                    OriginalProbe::Ignored(IgnoredReason::OutsideCurrentPolicyScope)
-                }
+        FastVidOriginal::HevcMov => foundation::ffprobe::validate_hvc1_video(path)
+            .map(|kind| {
+                kind.map_or(
+                    OriginalProbe::Ignored(IgnoredReason::OutsideCurrentPolicyScope),
+                    OriginalProbe::Eligible,
+                )
             })
             .map_err(anyhow::Error::from),
     }
@@ -212,6 +211,7 @@ fn deliver_local_original(
     let extension = match format {
         foundation::image::format_detect::FormatKind::Gif => "gif",
         foundation::image::format_detect::FormatKind::Mov => "mov",
+        foundation::image::format_detect::FormatKind::Mp4 => "mp4",
         _ => anyhow::bail!("unrecognized VID original"),
     };
     let target = if relative
@@ -351,10 +351,6 @@ pub(super) fn scan_originals(
                 "{label} has an AAE edit companion without a Photos adjustment receipt; source and companion retained"
             );
             if let Some(xmp) = sidecars.find(path)? {
-                anyhow::ensure!(
-                    format == foundation::image::format_detect::FormatKind::Gif,
-                    "HEVC MOV has an external XMP companion; original and companion retained together"
-                );
                 foundation::metadata::validate_xmp_sidecar(&xmp)?;
             }
             Ok(source.content_blake3()?)
@@ -558,7 +554,7 @@ mod tests {
     }
 
     #[test]
-    fn apple_vid_admits_only_motion_gif_or_hevc_mov() -> Result<()> {
+    fn apple_vid_admits_only_motion_gif_or_hvc1() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let animated = dir.path().join("animated.png");
         let still = dir.path().join("still.gif");
@@ -599,6 +595,17 @@ mod tests {
         crate::validate_command_strategy(&cli.command)?;
         let config = foundation::runtime_config::RuntimeConfig::default();
         let contract = crate::fast_img_processing_contract(&config, "gif", false, false)?;
+        assert!(!contract.keep_xmp_pairs);
+        assert!(
+            serde_json::to_value(&contract)?
+                .get("keep_xmp_pairs")
+                .is_none()
+        );
+        let mut disabled = config;
+        disabled.execution.merge_xmp = false;
+        let changed = crate::fast_img_processing_contract(&disabled, "gif", false, false)?;
+        assert!(changed.keep_xmp_pairs);
+        assert!(!contract.matches_current_settings(&changed));
         assert!(matches!(
             contract.encoding,
             crate::FastImgEncodingParameters::Gif

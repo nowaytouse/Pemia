@@ -3634,6 +3634,7 @@ printf '%s\n' "$MFB_TEST_VERIFY_SUMMARY"
         let mut marker = WorkingCopyMarker::new(src.clone(), output.clone(), 3);
         marker.stage = FastImgStageName::Gate1Passed;
         marker.processing_contract = Some(FastImgProcessingContract {
+            keep_xmp_pairs: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: foundation::runtime_config::ToolPolicy::Single,

@@ -210,6 +210,15 @@ impl VerifiedSourceFormat {
 
 /// Returns the structural validity of a `QuickTime` `ftyp`, or None for other content.
 pub(crate) fn quicktime_brand(file: &mut std::fs::File) -> std::io::Result<Option<bool>> {
+    Ok(match movie_brand(file)? {
+        Some(FormatKind::Mov) => Some(true),
+        Some(FormatKind::Unknown) => Some(false),
+        _ => None,
+    })
+}
+
+/// Read the actual movie container, including padding before ftyp.
+pub(crate) fn movie_brand(file: &mut std::fs::File) -> std::io::Result<Option<FormatKind>> {
     use std::io::{Read, Seek, SeekFrom};
     let length = file.metadata()?.len();
     let mut offset = 0u64;
@@ -239,14 +248,23 @@ pub(crate) fn quicktime_brand(file: &mut std::fs::File) -> std::io::Result<Optio
             }
             let mut brand = [0u8; 4];
             file.read_exact(&mut brand)?;
-            if &brand == b"qt  " {
-                return Ok(Some(
-                    size >= header_len + 8
-                        && size <= length - offset
-                        && (size - header_len - 8) % 4 == 0,
-                ));
-            }
-            break;
+            let kind = if &brand == b"qt  " {
+                FormatKind::Mov
+            } else if is_mp4_brand(&brand) {
+                FormatKind::Mp4
+            } else {
+                break;
+            };
+            return Ok(Some(
+                if size >= header_len + 8
+                    && size <= length - offset
+                    && (size - header_len - 8) % 4 == 0
+                {
+                    kind
+                } else {
+                    FormatKind::Unknown
+                },
+            ));
         }
         if !matches!(&atom[4..], b"wide" | b"free" | b"skip") || size < header_len {
             break;
@@ -267,12 +285,11 @@ pub(crate) fn detect_open_format(path: &Path, file: &mut std::fs::File) -> Resul
 
     let b = &buf[..n];
 
-    if n >= 8 && matches!(&b[4..8], b"ftyp" | b"wide" | b"free" | b"skip") {
-        match quicktime_brand(file)? {
-            Some(true) => return Ok(FormatKind::Mov),
-            Some(false) => return Ok(FormatKind::Unknown),
-            None => {}
-        }
+    if n >= 8
+        && matches!(&b[4..8], b"ftyp" | b"wide" | b"free" | b"skip")
+        && let Some(kind) = movie_brand(file)?
+    {
+        return Ok(kind);
     }
 
     if crate::image_formats::jxl::has_signature(b) {

@@ -382,7 +382,7 @@ fn should_run_structural_repair(
 }
 
 // Register literal PNG fields as strings so ExifTool also reads date-like values verbatim.
-pub(super) fn png_text_schema() -> io::Result<tempfile::NamedTempFile> {
+pub(super) fn png_text_schema(extra: &[(String, String)]) -> io::Result<tempfile::NamedTempFile> {
     use std::io::Write;
     let file = tempfile::NamedTempFile::new()?;
     let mut config = io::BufWriter::new(file.as_file());
@@ -398,7 +398,11 @@ pub(super) fn png_text_schema() -> io::Result<tempfile::NamedTempFile> {
     WRITABLE => 'string',
     map { $_ => {} } qw(",
     )?;
-    for (png, _) in super::PNG_TO_XMP {
+    for png in super::PNG_TO_XMP
+        .iter()
+        .map(|&(png, _)| png)
+        .chain(extra.iter().map(|(png, _)| png.as_str()))
+    {
         write!(config, " Text{}Value", png.trim_start_matches("PNG:"))?;
     }
     config.write_all(b"));\n1;\n")?;
@@ -424,7 +428,11 @@ fn append_source_metadata_copy_args(
                 // Preserve IPTC artwork structures even when the pixel encoder received
                 // a PAM and the destination has no original XMP packet to fall back on.
                 builder.arg("-struct");
-                builder.schema = Some(png_text_schema()?);
+                let extra = super::additional_png_text_fields(src)?;
+                builder.schema = Some(png_text_schema(&extra)?);
+                for (png, xmp) in extra {
+                    builder.arg(format!("-{xmp}<{png}"));
+                }
                 // Copy first so an existing source XMP value takes precedence.
                 for (png, xmp) in super::PNG_TO_XMP {
                     builder.arg(format!("-{xmp}<{png}"));

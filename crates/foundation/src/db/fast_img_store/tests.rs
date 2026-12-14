@@ -364,6 +364,7 @@ fn complete_marker(root: &Path) -> Result<WorkingCopyMarker> {
         gif_photos_quarantine_blake3: None,
     });
     marker.processing_contract = Some(FastImgProcessingContract {
+        keep_xmp_pairs: false,
         schema: 1,
         size_tolerance_bytes: None,
         tool_policy: crate::runtime_config::ToolPolicy::Single,
@@ -834,6 +835,7 @@ fn avif_execution_receipt_is_atomic_historical_and_rejects_corruption() -> Resul
     marker.strategy = "avif".into();
     marker.stage = FastImgStageName::OutputPrepared;
     marker.processing_contract = Some(FastImgProcessingContract {
+        keep_xmp_pairs: false,
         schema: 1,
         size_tolerance_bytes: None,
         tool_policy: crate::runtime_config::ToolPolicy::Single,

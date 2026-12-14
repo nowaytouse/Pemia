@@ -477,7 +477,7 @@ mod tests {
                 assert_eq!(dir, Path::new("."));
                 Ok(Vec::new())
             })?;
-        assert!(observed.is_empty());
+        assert_eq!(observed, Vec::<PathBuf>::new());
         Ok(())
     }
 

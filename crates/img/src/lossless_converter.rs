@@ -1936,6 +1936,27 @@ fn run_cjxl_jpeg_encode_with_effort(
     )
 }
 
+// Only the encoder caller has the open reservation. A path reported by a
+// failed search callback alone is never sufficient authority to unlink.
+#[cfg(unix)]
+fn discard_failed_jpeg_reservation(
+    reserved: &tempfile::NamedTempFile,
+    directory: &fs::Metadata,
+) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let path = reserved.path();
+    let Some(parent) = path.parent() else {
+        anyhow::bail!("missing JPEG reservation parent")
+    };
+    let identity = reserved.as_file().metadata()?;
+    anyhow::ensure!(identity.nlink() == 1, "JPEG reservation link count changed");
+    reserved.reopen()?;
+    let digest = foundation::common_utils::calculate_blake3_hash(path)?;
+    foundation::io_utils::remove_verified_fast_img_output_from_root(
+        parent, path, &digest, directory, &identity,
+    )
+}
+
 fn run_cjxl_jpeg_full_effort_search(
     input: &Path,
     temp_output: &Path,
@@ -2002,37 +2023,49 @@ fn run_cjxl_jpeg_full_effort_search(
                 let mut name = tempfile::TempPath::try_from_path(candidate)?;
                 name.disable_cleanup(true);
                 let reserved = tempfile::NamedTempFile::from_parts(file, name);
-                let observation = run_cjxl_jpeg_encode_with_effort(
-                    input,
-                    candidate,
-                    options,
-                    max_threads,
-                    None,
-                    effort,
-                    invocation_observation,
-                )?;
-                anyhow::ensure!(
-                    observation.process.status.success(),
-                    "JPEG full effort search incomplete at E{effort}: {}",
-                    cjxl_failure_summary("full effort candidate", &observation.process)
-                );
-                let encoded = reserved
-                    .reopen()
-                    .context("cjxl candidate was replaced during encoding")?;
-                anyhow::ensure!(
-                    fs::symlink_metadata(candidate)?.is_file() && encoded.metadata()?.len() > 0,
-                    "cjxl did not write a nonempty reserved candidate"
-                );
-                metadata
-                    .as_ref()
-                    .context("JPEG full effort metadata preparation")?
-                    .enrich(candidate)?;
-                anyhow::ensure!(
-                    foundation::common_utils::resolve_tool_path("cjxl").as_ref() == Some(&tool)
-                        && foundation::common_utils::calculate_blake3_hash(&tool)? == tool_hash,
-                    "JPEG full effort search incomplete: cjxl executable changed"
-                );
-                Ok(observation)
+                #[cfg(unix)]
+                let directory =
+                    fs::symlink_metadata(candidate.parent().context("JPEG scratch parent")?)?;
+                let result = (|| {
+                    let observation = run_cjxl_jpeg_encode_with_effort(
+                        input,
+                        candidate,
+                        options,
+                        max_threads,
+                        None,
+                        effort,
+                        invocation_observation,
+                    )?;
+                    anyhow::ensure!(
+                        observation.process.status.success(),
+                        "JPEG full effort search incomplete at E{effort}: {}",
+                        cjxl_failure_summary("full effort candidate", &observation.process)
+                    );
+                    let encoded = reserved
+                        .reopen()
+                        .context("cjxl candidate was replaced during encoding")?;
+                    anyhow::ensure!(
+                        fs::symlink_metadata(candidate)?.is_file() && encoded.metadata()?.len() > 0,
+                        "cjxl did not write a nonempty reserved candidate"
+                    );
+                    metadata
+                        .as_ref()
+                        .context("JPEG full effort metadata preparation")?
+                        .enrich(candidate)?;
+                    anyhow::ensure!(
+                        foundation::common_utils::resolve_tool_path("cjxl").as_ref() == Some(&tool)
+                            && foundation::common_utils::calculate_blake3_hash(&tool)? == tool_hash,
+                        "JPEG full effort search incomplete: cjxl executable changed"
+                    );
+                    Ok(observation)
+                })();
+                #[cfg(unix)]
+                if result.is_err()
+                    && let Err(error) = discard_failed_jpeg_reservation(&reserved, &directory)
+                {
+                    tracing::warn!(%error, "could not safely discard failed JPEG reservation");
+                }
+                result
             },
             |observation| observation.process.status.success(),
             |candidate| {
@@ -7510,6 +7543,33 @@ mod tests {
     use std::process::{Command, Stdio};
     use tempfile::tempdir;
     use vid::animated_image::is_high_quality_animated;
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_jpeg_reservation_removes_only_the_open_candidate() -> anyhow::Result<()> {
+        let dir = tempdir()?;
+        let parent = dir.path().canonicalize()?;
+        let identity = fs::symlink_metadata(&parent)?;
+        for replaced in [false, true] {
+            let (file, mut name) = tempfile::NamedTempFile::new_in(&parent)?.into_parts();
+            name.disable_cleanup(true);
+            let reserved = tempfile::NamedTempFile::from_parts(file, name);
+            fs::write(reserved.path(), b"partial")?;
+            if replaced {
+                fs::rename(reserved.path(), parent.join("moved"))?;
+                fs::write(reserved.path(), b"partial")?;
+            }
+            let result = discard_failed_jpeg_reservation(&reserved, &identity);
+            if replaced {
+                assert!(result.is_err());
+                assert_eq!(fs::read(reserved.path())?, b"partial");
+            } else {
+                result?;
+                assert!(!reserved.path().exists());
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn rejected_candidate_preserves_previous_output_and_reports_skip() -> anyhow::Result<()> {

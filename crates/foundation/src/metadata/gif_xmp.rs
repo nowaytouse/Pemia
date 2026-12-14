@@ -141,11 +141,19 @@ mod tests {
             )?;
             Ok(())
         };
-        embed(
-            &source,
-            &first,
-            &packet(r#"xmp:CreatorTool="synthetic" xmp:Rating="1""#),
-        )?;
+        let original = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+          <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+            <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+              xmp:CreatorTool="synthetic" xmp:Rating="1"
+              xmlns:xmpMM="http://ns.adobe.com/xap/1.0/mm/"
+              xmlns:stEvt="http://ns.adobe.com/xap/1.0/sType/ResourceEvent#">
+              <xmpMM:Pantry><rdf:Bag><rdf:li rdf:parseType="Resource">
+                <xmpMM:History><rdf:Seq><rdf:li stEvt:action="created" stEvt:softwareAgent="fixture"/></rdf:Seq></xmpMM:History>
+              </rdf:li></rdf:Bag></xmpMM:Pantry>
+            </rdf:Description>
+          </rdf:RDF>
+        </x:xmpmeta>"#;
+        embed(&source, &first, original)?;
         let overlay = packet(r#"xmp:Rating="4" xmp:Label="overlay""#);
         embed(&first, &merged, &overlay)?;
         assert!(crate::media_meta_utils::gif_has_displayed_motion(&merged)?);
@@ -166,6 +174,7 @@ mod tests {
                 "-XMP-xmp:CreatorTool",
                 "-XMP-xmp:Rating",
                 "-XMP-xmp:Label",
+                "-XMP-xmpMM:PantryHistoryAction",
                 "-FrameCount",
             ])
             .arg(&merged)
@@ -175,7 +184,7 @@ mod tests {
             String::from_utf8(readback.stdout)?
                 .lines()
                 .collect::<Vec<_>>(),
-            ["synthetic", "4", "overlay", "2"]
+            ["synthetic", "4", "overlay", "created", "2"]
         );
         assert_eq!(fs::read(source)?, raw);
         assert_eq!(fs::read(sidecar)?, overlay.as_bytes());

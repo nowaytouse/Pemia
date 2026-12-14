@@ -221,8 +221,7 @@ const C2PA_BMFF_UUID: [u8; 16] = [
 
 fn isobmff_has_top_level_marker(
     path: &Path,
-    wanted_type: [u8; 4],
-    wanted_uuid: Option<[u8; 16]>,
+    matches_marker: impl Fn([u8; 4], Option<[u8; 16]>, bool) -> bool,
 ) -> Result<bool> {
     let total_len = std::fs::metadata(path)?.len();
     let mut file = std::fs::File::open(path)?;
@@ -267,12 +266,28 @@ fn isobmff_has_top_level_marker(
             .ok_or_else(|| {
                 anyhow::anyhow!("truncated ISO BMFF box while probing protected provenance")
             })?;
-        if box_type == wanted_type && wanted_uuid.is_none_or(|uuid| user_type == Some(uuid)) {
+        if matches_marker(box_type, user_type, size32 == 0) {
             return Ok(true);
         }
         pos = next;
     }
     Ok(false)
+}
+
+/// Append only after a closed movie. A size-zero box extends to EOF, and
+/// existing UUID boxes may already carry XMP or signed provenance.
+pub(crate) fn check_mov_xmp_append(path: &Path) -> Result<()> {
+    if isobmff_has_top_level_marker(path, |kind, _, open| {
+        open || matches!(
+            &kind,
+            b"uuid" | b"jumb" | b"XMP_" | b"moof" | b"mfra" | b"sidx" | b"styp"
+        )
+    })? {
+        bail!(
+            "MOV has an open-ended, fragmented or protected container; original and XMP retained"
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn protected_container_reason(
@@ -286,12 +301,13 @@ pub(crate) fn protected_container_reason(
         }
         FormatKind::Png if png_has_c2pa_chunk(path)? => Ok(Some("PNG caBX provenance chunk")),
         FormatKind::Jxl
-            if is_jxl_container(path)? && isobmff_has_top_level_marker(path, *b"jumb", None)? =>
+            if is_jxl_container(path)?
+                && isobmff_has_top_level_marker(path, |kind, _, _| kind == *b"jumb")? =>
         {
             Ok(Some("JPEG XL JUMBF provenance-capable box"))
         }
         FormatKind::Avif | FormatKind::Heic | FormatKind::Heif
-            if isobmff_has_top_level_marker(path, *b"uuid", Some(C2PA_BMFF_UUID))? =>
+            if isobmff_has_top_level_marker(path, |_, id, _| id == Some(C2PA_BMFF_UUID))? =>
         {
             Ok(Some("C2PA ISO BMFF provenance UUID box"))
         }
@@ -1566,9 +1582,22 @@ impl XmpMerger {
             crate::common_utils::calculate_blake3_hash(&packet)? == xmp_hash,
             "XMP sidecar changed while staging native merge"
         );
+        // ExifTool leaves Pantry fields untyped. History must remain a sequence of events.
+        let mut schema = tempfile::NamedTempFile::new()?;
+        std::io::Write::write_all(
+            schema.as_file_mut(),
+            br"require Image::ExifTool::XMP;
+my $mm = \%Image::ExifTool::XMP::xmpMM;
+$mm->{Pantry}{Struct}{History} //= { %{$mm->{History}}, Namespace => 'xmpMM' };
+1;
+",
+        )?;
+        let mut builder = ExiftoolBuilder::new();
+        builder.schema = Some(schema);
         // Create only missing tags; rewriting sidecar GPS rationals loses precision.
-        let mut command = ExiftoolBuilder::new()
+        let mut command = builder
             .tags_from_file(media_path)
+            .arg("-struct")
             .arg("-XMP:all")
             .arg("-n")
             .arg("-wm")

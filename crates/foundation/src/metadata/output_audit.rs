@@ -200,7 +200,12 @@ fn verify_output_embedded_metadata_with_discovery(
             }
             let png_to_jxl = source_format == FormatKind::Png && output_format == FormatKind::Jxl;
             if png_to_jxl {
-                for &(png, xmp) in super::PNG_TO_XMP {
+                let extra = super::additional_png_text_fields(src)?;
+                for (png, xmp) in super::PNG_TO_XMP
+                    .iter()
+                    .copied()
+                    .chain(extra.iter().map(|(png, xmp)| (png.as_str(), xmp.as_str())))
+                {
                     let literal;
                     let xmp = if !xmp.starts_with("XMP-pemiaPNG:")
                         && src_tags
@@ -968,6 +973,36 @@ fn embedded_other_image_extent(
     Ok(Some(blake3::hash(image)))
 }
 
+/// Require exactly one readable XMP packet, newly added by the MOV overlay.
+/// This also detects existing `QuickTime` XMP inside `moov/udta`.
+pub(super) fn verify_new_mov_packet(src: &Path, dst: &Path) -> io::Result<()> {
+    let [original, delivered] = metadata_tag_maps([src, dst], &["-XMP"], "MOV XMP packet")?;
+    if !has_one_new_movie_packet(&original, delivered) {
+        return Err(io::Error::other(
+            "MOV requires one unambiguous new XMP packet; originals retained",
+        ));
+    }
+    Ok(())
+}
+
+fn has_one_new_movie_packet(
+    original: &BTreeMap<String, String>,
+    mut delivered: BTreeMap<String, String>,
+) -> bool {
+    // QuickTime can report a track-level extraction hint alongside the requested packet.
+    delivered
+        .remove("XMP:XMP")
+        .is_some_and(|v| !v.trim().is_empty())
+        && &delivered == original
+        && original.iter().all(|(key, value)| {
+            key.strip_prefix("Track")
+                .and_then(|s| s.strip_suffix(":Warning"))
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                && super::exiftool_warning_text(value)
+                    == "[minor] The ExtractEmbedded option may find more tags in the media data"
+        })
+}
+
 /// Verify a native container merge against an explicitly supplied XMP sidecar.
 ///
 /// `verify_output_embedded_metadata` can discover only a sidecar adjacent to
@@ -1080,7 +1115,7 @@ fn metadata_tag_maps_with_exif_custody<const N: usize>(
         return Ok(observed);
     }
     let mut builder = crate::ExiftoolBuilder::new();
-    builder.schema = Some(super::exif::png_text_schema()?);
+    builder.schema = Some(super::exif::png_text_schema(&[])?);
     builder
         .arg("-n")
         .arg("-j")
@@ -1837,7 +1872,13 @@ fn metadata_object_map(obj: &serde_json::Map<String, Value>) -> BTreeMap<String,
 fn rendered_metadata_value(key: &str, value: &Value) -> Option<String> {
     match value {
         Value::Null => None,
-        Value::String(s) if s.trim().is_empty() && !key.starts_with("PNG:") => None,
+        // A PNG keyword can be present with an empty value on both sides of a JXL transfer.
+        Value::String(s) if s.trim().is_empty() && !key.starts_with("PNG:") => {
+            let tag = metadata_comparison_key(key);
+            (tag.starts_with("XMP-pemiaPNG:")
+                || super::PNG_TO_XMP.iter().any(|(_, xmp)| tag == *xmp))
+            .then(|| s.clone())
+        }
         Value::String(s) => Some(s.clone()),
         other => Some(other.to_string()),
     }
@@ -1847,6 +1888,25 @@ fn rendered_metadata_value(key: &str, value: &Value) -> Option<String> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn mov_transport_requires_a_new_packet_even_with_an_unchanged_track_hint() {
+        let mut source = BTreeMap::from([(
+            "Track3:Warning".into(),
+            "[minor] The ExtractEmbedded option may find more tags in the media data".into(),
+        )]);
+        let mut delivered = source.clone();
+        assert!(!has_one_new_movie_packet(&source, delivered.clone()));
+        delivered.insert("XMP:XMP".into(), "packet".into());
+        assert!(has_one_new_movie_packet(&source, delivered.clone()));
+        assert!(!has_one_new_movie_packet(&delivered, delivered.clone()));
+        delivered.insert("XMP:Copy1:XMP".into(), "other".into());
+        assert!(!has_one_new_movie_packet(&source, delivered));
+        source.insert("Track3:Warning".into(), "malformed metadata".into());
+        let mut corrupt = source.clone();
+        corrupt.insert("XMP:XMP".into(), "packet".into());
+        assert!(!has_one_new_movie_packet(&source, corrupt));
+    }
 
     fn preservable_tag_map(path: &Path) -> io::Result<BTreeMap<String, String>> {
         let [map] = preservable_tag_maps([path])?;
@@ -1903,6 +1963,10 @@ mod tests {
             late.get("PNG:Example").map(String::as_str),
             Some("synthetic value")
         );
+        assert_eq!(
+            crate::metadata::additional_png_text_fields(&source)?,
+            [("PNG:Example".into(), "XMP-pemiaPNG:TextExampleValue".into())]
+        );
         let diagnostics = preserve_source_mismatches(&late, &plain).join(", ");
         assert!(diagnostics.contains("PNG:Example"));
         assert!(!diagnostics.contains("synthetic value"));
@@ -1916,6 +1980,16 @@ mod tests {
         assert_eq!(
             preserve_source_mismatches(&late, &preserved),
             Vec::<String>::new()
+        );
+        // Punctuation in a keyword cannot enter the ExifTool configuration.
+        let mut bytes = std::fs::read(&source)?;
+        bytes[end + 8..end + 15].copy_from_slice(b"Ex)ampl");
+        let crc = crc32fast::hash(&bytes[end + 4..end + 8 + text.len()]);
+        bytes[end + 8 + text.len()..end + 12 + text.len()].copy_from_slice(&crc.to_be_bytes());
+        std::fs::write(&source, bytes)?;
+        assert_eq!(
+            crate::metadata::additional_png_text_fields(&source)?.len(),
+            0
         );
         Ok(())
     }
@@ -1988,6 +2062,8 @@ mod tests {
                 b"Description\0\0\0\0\0Synthetic caption".as_slice(),
             ),
             (b"zTXt", date.as_slice()),
+            (b"tEXt", b"Disclaimer\0".as_slice()),
+            (b"tEXt", b"Software\0".as_slice()),
         ] {
             let mut chunk = u32::try_from(payload.len())?.to_be_bytes().to_vec();
             chunk.extend_from_slice(kind);
@@ -2007,6 +2083,8 @@ mod tests {
         crate::metadata::exif::preserve_internal(&src, &dst)?;
         let tags = preservable_tag_map(&dst)?;
         assert_eq!(tags["XMP-dc:Description"], "Synthetic caption");
+        assert_eq!(tags["XMP-pemiaPNG:TextDisclaimerValue"], "");
+        assert_eq!(tags["XMP-xmp:CreatorTool"], "");
         assert_eq!(
             tags["XMP-pemiaPNG:TextExifDateTimeValue"],
             "literal timestamp"
@@ -2080,6 +2158,7 @@ mod tests {
             b"icc:description\0literal Iccdescription",
             b"Generation_time\0literal Generation_time",
             b"Generation time\0literal GenerationTime",
+            b"CustomEditor42\0literal CustomEditor42",
         ] {
             let mut chunk = u32::try_from(text.len()).unwrap().to_be_bytes().to_vec();
             chunk.extend_from_slice(b"tEXt");
@@ -2175,6 +2254,7 @@ mod tests {
             "Iccdescription",
             "Generation_time",
             "GenerationTime",
+            "CustomEditor42",
         ] {
             assert_eq!(
                 tags[&format!("XMP-pemiaPNG:Text{field}Value")],

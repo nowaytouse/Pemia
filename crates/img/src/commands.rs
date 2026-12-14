@@ -143,7 +143,7 @@ pub(crate) enum Commands {
     /// reconstruction after all metadata work, and deletes sources only after
     /// that final proof. External XMP is appended without rewriting the
     /// reconstruction-owned JXL boxes, then reconstruction is proved again.
-    /// Static PNG and proven lossless WebP/AVIF use d=0 pixel encoding with effort
+    /// Static PNG, static GIF and proven lossless WebP/AVIF use d=0 pixel encoding with effort
     /// exploration up to E10. By default a new JXL must save at least one byte.
     /// An explicitly enabled size budget allows growth up to the configured byte limit.
     /// Confirmed-lossy modern stills can be delivered to Photos in their original format.
@@ -153,7 +153,7 @@ pub(crate) enum Commands {
     #[command(name = "fast-img")]
     FastImg {
         /// Input directory or static image. JXL accepts JPEG, reconstructible JXL,
-        /// static PNG, and confirmed lossless WebP or AVIF.
+        /// static PNG or GIF, and confirmed lossless WebP or AVIF.
         #[arg(value_name = "INPUT")]
         input: PathBuf,
 

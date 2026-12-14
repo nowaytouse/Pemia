@@ -217,6 +217,8 @@ pub(super) struct RuntimeArgs {
     /// Pin and verify external IMG tools for this task (off by default).
     #[arg(long, global = true, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     external_tool_snapshot: Option<bool>,
+    #[arg(long, global = true, num_args = 1, require_equals = true, hide = true)]
+    merge_xmp: Option<bool>,
     #[command(flatten)]
     cache: runtime_config::cache_args::CacheArgs,
     #[command(flatten)]
@@ -243,6 +245,11 @@ pub(super) enum ConfigCommand {
 
 impl RuntimeArgs {
     pub(crate) fn validate_fast_strategy(&self, strategy: &str) -> Result<()> {
+        anyhow::ensure!(
+            self.merge_xmp.is_none()
+                || matches!(strategy, "jxl" | "gif" | "hevc-mov" | "apple-vid"),
+            "XMP merging requires a regular archive strategy"
+        );
         anyhow::ensure!(
             self.jxl_distance.is_none(),
             "Fast IMG JXL uses reversible JPEG reconstruction or lossless pixels at distance zero"
@@ -478,6 +485,13 @@ impl RuntimeArgs {
             sources,
             source_chain,
             "img.quality_search",
+        );
+        apply(
+            self.merge_xmp,
+            &mut config.execution.merge_xmp,
+            sources,
+            source_chain,
+            "execution.merge_xmp",
         );
         apply(
             self.external_tool_snapshot,

@@ -583,6 +583,30 @@ pub fn is_hevc_quicktime_mov(path: &Path) -> Result<bool, FFprobeError> {
         }
         Some(true) => {}
     }
+    hevc_inventory(path, false)
+}
+
+/// Regular VID preserves only hvc1 movies. The wider conversion policy also
+/// protects legacy HEVC MOV originals from accidental re-encoding.
+///
+/// # Errors
+/// Reports unreadable movie headers and probe failures.
+pub fn hvc1_container(
+    path: &Path,
+) -> Result<Option<crate::format_detect::FormatKind>, FFprobeError> {
+    use crate::format_detect::FormatKind;
+    validate_probe_target(path)?;
+    let mut file = crate::io_utils::open_regular_nofollow(path)?;
+    match crate::format_detect::movie_brand(&mut file)? {
+        Some(kind @ (FormatKind::Mov | FormatKind::Mp4)) if hevc_inventory(path, true)? => {
+            Ok(Some(kind))
+        }
+        Some(FormatKind::Unknown) => Err(FFprobeError::ParseError("invalid movie ftyp box".into())),
+        _ => Ok(None),
+    }
+}
+
+fn hevc_inventory(path: &Path, hvc1_only: bool) -> Result<bool, FFprobeError> {
     if !is_ffprobe_available() {
         return Err(FFprobeError::ToolNotFound(
             crate::infra::static_logs::messages::MSG_PROBE_TOOL_MISSING.to_string(),
@@ -618,7 +642,7 @@ pub fn is_hevc_quicktime_mov(path: &Path) -> Result<bool, FFprobeError> {
         .ok_or_else(|| FFprobeError::ParseError("missing stream inventory".into()))?;
     // A renamed Live Photo movie can be the only member in this folder.
     // Never offer it for standalone import or authorize cleanup from an old receipt.
-    Ok(has_only_hevc_video(streams) && !has_motion_identifier(&json))
+    Ok(has_only_hevc_video(streams, hvc1_only) && !has_motion_identifier(&json))
 }
 
 fn has_motion_identifier(json: &serde_json::Value) -> bool {
@@ -635,7 +659,7 @@ fn has_motion_identifier(json: &serde_json::Value) -> bool {
         })
 }
 
-fn has_only_hevc_video(streams: &[serde_json::Value]) -> bool {
+fn has_only_hevc_video(streams: &[serde_json::Value], hvc1_only: bool) -> bool {
     if streams
         .iter()
         .any(|stream| stream["codec_type"].as_str().is_none())
@@ -659,6 +683,11 @@ fn has_only_hevc_video(streams: &[serde_json::Value]) -> bool {
     !videos.is_empty()
         && videos.iter().all(|video| {
             video["codec_name"].as_str() == Some("hevc")
+                && (!hvc1_only
+                    || (video["codec_tag_string"].as_str() == Some("hvc1")
+                        && video["extradata_size"]
+                            .as_u64()
+                            .is_some_and(|size| size >= 23)))
                 && video["width"].as_u64().is_some_and(|n| n > 0)
                 && video["height"].as_u64().is_some_and(|n| n > 0)
         })
@@ -669,9 +698,23 @@ fn has_only_hevc_video(streams: &[serde_json::Value]) -> bool {
 /// # Errors
 /// Returns an error if decoding fails or completeness cannot be established.
 pub fn validate_hevc_quicktime_mov(path: &Path) -> Result<bool, FFprobeError> {
-    if !is_hevc_quicktime_mov(path)? {
-        return Ok(false);
-    }
+    Ok(is_hevc_quicktime_mov(path)? && decode_movie_frames(path)?)
+}
+
+/// Return the real container only for a complete, multi-frame hvc1 movie.
+///
+/// # Errors
+/// Reports invalid containers, decoder errors and incomplete frame counts.
+pub fn validate_hvc1_video(
+    path: &Path,
+) -> Result<Option<crate::format_detect::FormatKind>, FFprobeError> {
+    let Some(kind) = hvc1_container(path)? else {
+        return Ok(None);
+    };
+    Ok(decode_movie_frames(path)?.then_some(kind))
+}
+
+fn decode_movie_frames(path: &Path) -> Result<bool, FFprobeError> {
     let mut command = crate::ffmpeg_builder::FfprobeBuilder::new();
     command
         .input(path)
@@ -2736,10 +2779,24 @@ mod tests {
         let video = serde_json::json!({"codec_type":"video", "codec_name":"hevc", "width":32, "height":32, "disposition":{"attached_pic":0}});
         let cover = serde_json::json!({"codec_type":"video", "codec_name":"mjpeg", "disposition":{"attached_pic":1}});
         let other = serde_json::json!({"codec_type":"video", "codec_name":"h264", "disposition":{"attached_pic":0}});
-        assert!(super::has_only_hevc_video(&[cover.clone(), video.clone()]));
-        assert!(!super::has_only_hevc_video(&[cover]));
-        assert!(super::has_only_hevc_video(&[video.clone(), video.clone()]));
-        assert!(!super::has_only_hevc_video(&[video, other]));
+        assert!(super::has_only_hevc_video(
+            &[cover.clone(), video.clone()],
+            false
+        ));
+        assert!(!super::has_only_hevc_video(
+            std::slice::from_ref(&cover),
+            true
+        ));
+        assert!(!super::has_only_hevc_video(&[video.clone(), other], false));
+        let mut tagged = video.clone();
+        tagged["codec_tag_string"] = "hvc1".into();
+        assert!(!super::has_only_hevc_video(&[tagged.clone()], true));
+        tagged["extradata_size"] = 128.into();
+        assert!(super::has_only_hevc_video(&[tagged.clone(), cover], true));
+        assert!(!super::has_only_hevc_video(&[tagged.clone(), video], true));
+        let mut mixed = tagged.clone();
+        mixed["codec_tag_string"] = "hev1".into();
+        assert!(!super::has_only_hevc_video(&[tagged, mixed], true));
     }
     #[test]
     fn quicktime_hevc_admission_uses_content_and_reports_corruption() {
@@ -2829,6 +2886,28 @@ mod tests {
         assert!(!is_hevc_quicktime_mov(&h264).unwrap());
         let mp4 = make("misnamed.mov", "libx265", "mp4");
         assert!(!is_hevc_quicktime_mov(&mp4).unwrap());
+        for (container, format) in [
+            ("mp4", crate::format_detect::FormatKind::Mp4),
+            ("mov", crate::format_detect::FormatKind::Mov),
+        ] {
+            for tag in ["hvc1", "hev1"] {
+                let file = dir.path().join("renamed.bin");
+                assert!(
+                    Command::new("ffmpeg")
+                        .args(["-v", "error", "-i"])
+                        .arg(&mov)
+                        .args(["-c", "copy", "-tag:v", tag, "-f", container, "-y"])
+                        .arg(&file)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                assert_eq!(
+                    super::validate_hvc1_video(&file).unwrap(),
+                    (tag == "hvc1").then_some(format)
+                );
+            }
+        }
         let mixed = dir.path().join("mixed.mov");
         let multi = dir.path().join("multi.mov");
         let output = Command::new("ffmpeg")

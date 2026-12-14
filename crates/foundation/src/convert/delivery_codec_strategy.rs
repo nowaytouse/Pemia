@@ -181,9 +181,9 @@ impl FastVidOriginal {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::AppleVid => "GIF / HEVC MOV",
+            Self::AppleVid => "GIF / HEVC hvc1 (MOV/MP4)",
             Self::AnimatedGif => "GIF",
-            Self::HevcMov => "HEVC MOV",
+            Self::HevcMov => "HEVC hvc1 (MOV/MP4)",
         }
     }
 

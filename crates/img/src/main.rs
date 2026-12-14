@@ -4765,6 +4765,7 @@ fn fast_img_processing_contract(
         _ => anyhow::bail!("unsupported fast-img strategy for processing contract: {strategy}"),
     };
     let contract = FastImgProcessingContract {
+        keep_xmp_pairs: strategy != "avif" && !config.execution.merge_xmp,
         schema: if matches!(strategy, "jxl" | "gif" | "hevc-mov" | "apple-vid") {
             2
         } else {
@@ -5586,6 +5587,11 @@ fn fast_img_validate_processing_contract(
         .validate(current_strategy)
         .map_err(anyhow::Error::msg)?;
     if !saved.matches_current_settings(current) {
+        if saved.keep_xmp_pairs != current.keep_xmp_pairs {
+            return Err(resume_admission::SettingsError::Changed(
+                "XMP merge setting changed. Restore the previous Archive setting or start a separate task.".into()
+            ).into());
+        }
         return Err(resume_admission::SettingsError::Changed(format!(
             "Fast IMG processing settings differ from the saved task. The saved results are preserved. Resume with the saved settings in a compatible version, or use --no-resume for an isolated new task. Saved: {saved:?}. Current: {current:?}"
         ))
@@ -6197,7 +6203,11 @@ fn scan_fast_img_sources_unchecked(
         .zip(&format_identities)
         .filter(|(path, identity)| {
             (fast_img_tier2_source_format(strategy, identity.family)
-                || (include_lossless && strategy == "jxl" && identity.family == FormatKind::Png))
+                || (include_lossless
+                    && strategy == "jxl"
+                    && foundation::image::modern_lossy_static::supports_pixel_encoding(
+                        identity.family,
+                    )))
                 && !reconstructible_jxl.contains(*path)
         })
         .map(|(path, _)| path.clone())
@@ -7017,8 +7027,8 @@ fn run_fast_img_with_format_resolver(
     } = options;
     let output_format_name = match strategy {
         "gif" => "GIF",
-        "hevc-mov" => "HEVC MOV",
-        "apple-vid" => "GIF / HEVC MOV",
+        "hevc-mov" => "HEVC hvc1 (MOV/MP4)",
+        "apple-vid" => "GIF / HEVC hvc1 (MOV/MP4)",
         "avif" => "AVIF",
         _ => "JXL",
     };
@@ -7094,7 +7104,7 @@ fn run_fast_img_with_format_resolver(
     {
         anyhow::ensure!(
             marker.has_admission_plan(),
-            "MFB_RESUME_INPUT_CHANGED: saved VID task lacks admission evidence required by the current GIF / HEVC MOV policy; retain it for recovery or start a separate new task"
+            "MFB_RESUME_INPUT_CHANGED: saved VID task lacks admission evidence required by the current GIF / HEVC hvc1 (MOV/MP4) policy; retain it for recovery or start a separate new task"
         );
     }
     if let Some(context) = &failed_retry_context {
@@ -7112,6 +7122,17 @@ fn run_fast_img_with_format_resolver(
     }
     let processing_contract =
         fast_img_active_processing_contract(strategy, archive, allow_expert_options)?;
+    if strategy != "avif" {
+        foundation::log_eprintln!(
+            "[SETTINGS] merge_xmp={} • {}",
+            !processing_contract.keep_xmp_pairs,
+            if processing_contract.keep_xmp_pairs {
+                "keep paired originals together, no conversion, import or deletion"
+            } else {
+                "merge unique sidecars, verify before cleanup"
+            }
+        );
+    }
     if strategy == "jxl" {
         foundation::log_eprintln!(
             "[POLICY  ] JPEG: reversible bitstream transcode, no pixel distance. Confirmed lossless still: pixel encoding at d=0. Original-format Photos delivery: no encoding. The selected route depends on the source evidence."
@@ -7247,7 +7268,11 @@ fn run_fast_img_with_format_resolver(
         fresh.0,
         existing_marker.as_ref(),
     )?;
-    let excluded = fast_img_ignored::exclude_unchanged(&src_dir, &mut candidates, &mut exclusions)?;
+    let mut excluded =
+        fast_img_ignored::exclude_unchanged(&src_dir, &mut candidates, &mut exclusions)?;
+    if processing_contract.keep_xmp_pairs {
+        excluded.extend(fast_img_ignored::retain_xmp_pairs(&mut candidates)?);
+    }
     let observed_retry_paths = failed_retry_context
         .as_ref()
         .map(|_| {
@@ -7310,6 +7335,13 @@ fn run_fast_img_with_format_resolver(
             .is_none_or(foundation::verification::WorkingCopyMarker::has_admission_plan)
     {
         let plan = inventory.admission_plan(&src_dir)?;
+        anyhow::ensure!(
+            !processing_contract.keep_xmp_pairs
+                || plan
+                    .values()
+                    .all(|entry| matches!(entry.xmp, Some(FastImgAdmissionSidecar::Absent))),
+            "XMP pairing changed during admission. Originals retained."
+        );
         if let Some(marker) = &existing_marker {
             fast_img_check_admission_resume(marker, &plan)?;
         }
@@ -7345,7 +7377,7 @@ fn run_fast_img_with_format_resolver(
             .saturating_sub(inventory.scan_failures.len());
     }
     inventory.select_delivery(&src_dir, shortest_path)?;
-    // Narrow VID only admits original animated GIF and HEVC MOV sources.
+    // Narrow VID only admits original animated GIF and HEVC hvc1 (MOV/MP4) sources.
     let animation_delivery = fast_vid_original::ArchiveAnimations::default();
     inventory.ignored.append_exclusions(&src_dir, excluded)?;
     inventory.ignored.emit_markers_from_environment()?;
@@ -7892,12 +7924,12 @@ fn fast_img_delete_notice_message(
 ) -> String {
     if strategy == "apple-vid" {
         return format!(
-            "[NOTICE  ] VID will deliver {modern_lossy_count} verified GIF or HEVC MOV originals to Apple Photos. Source cleanup requires fresh Photos evidence."
+            "[NOTICE  ] VID will deliver {modern_lossy_count} verified GIF or HEVC hvc1 (MOV/MP4) originals to Apple Photos. Source cleanup requires fresh Photos evidence."
         );
     }
     if strategy == "hevc-mov" {
         return format!(
-            "[NOTICE  ] Fast VID will deliver {modern_lossy_count} HEVC MOV original(s) to Apple Photos without transcoding. Cleanup requires fresh verification of the original bytes."
+            "[NOTICE  ] Fast VID will deliver {modern_lossy_count} HEVC hvc1 (MOV/MP4) original(s) to Apple Photos without transcoding. Cleanup requires fresh verification of the original bytes."
         );
     }
     if strategy == "gif" {
@@ -7913,7 +7945,7 @@ fn fast_img_delete_notice_message(
     let source_types = if strategy == "avif" {
         "static images"
     } else {
-        "eligible JPEG, JXL and confirmed-lossless static PNG, WebP or AVIF inputs"
+        "eligible JPEG, JXL and confirmed-lossless static PNG, GIF, WebP or AVIF inputs"
     };
 
     let tier2_notice = if modern_lossy_count > 0 {
@@ -17552,7 +17584,7 @@ mod fast_img_hardening_tests {
                 .find(|record| record.source.file_name().is_some_and(|file| file == name))
                 .context("missing preflight audit record")?;
             assert_eq!(record.status.as_str(), status);
-            assert!(!record.reason.is_empty());
+            assert_ne!(record.reason, "");
         }
         Ok(())
     }
@@ -23857,7 +23889,7 @@ mod fast_img_hardening_tests {
         assert!(message.contains(
             "Original files accepted for delivery will be deleted after final verification"
         ));
-        assert!(message.contains("JPEG, JXL and confirmed-lossless static PNG, WebP or AVIF"));
+        assert!(message.contains("JPEG, JXL and confirmed-lossless static PNG, GIF, WebP or AVIF"));
         assert!(message.contains("JXL-only delivery"));
     }
 

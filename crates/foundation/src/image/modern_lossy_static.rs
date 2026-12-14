@@ -39,6 +39,7 @@ pub const fn is_modern_static_image_format(format: FormatKind) -> bool {
 const fn detected_format_from_kind(format: FormatKind) -> Option<DetectedFormat> {
     match format {
         FormatKind::Png => Some(DetectedFormat::PNG),
+        FormatKind::Gif => Some(DetectedFormat::GIF),
         FormatKind::WebP => Some(DetectedFormat::WebP),
         FormatKind::Jp2 => Some(DetectedFormat::JP2),
         FormatKind::Jxl => Some(DetectedFormat::JXL),
@@ -65,6 +66,15 @@ pub fn probe_modern_lossy_static(path: &Path) -> Result<Option<ModernLossyStatic
     .map(|(_, candidate)| candidate))
 }
 
+/// Lossless pixel sources only. GIF and PNG never enter the modern lossy import tier.
+#[must_use]
+pub const fn supports_pixel_encoding(format: FormatKind) -> bool {
+    matches!(
+        format,
+        FormatKind::Png | FormatKind::Gif | FormatKind::WebP | FormatKind::Avif
+    )
+}
+
 /// Check the file content and complete static-image evidence before d=0 encoding.
 ///
 /// # Errors
@@ -83,10 +93,7 @@ pub enum PixelInput {
 /// Returns an error for damaged sources or if the private working copy cannot be validated.
 pub fn prepare_lossless_pixel_input(path: &Path) -> Result<Option<PixelInput>> {
     let format = detect_true_format(path)?;
-    if !matches!(
-        format,
-        FormatKind::Png | FormatKind::WebP | FormatKind::Avif
-    ) {
+    if !supports_pixel_encoding(format) {
         return Ok(None);
     }
     match probe_static(
@@ -130,7 +137,9 @@ fn probe_static(
     include_lossless: bool,
     live_photos: &mut crate::live_photo::LivePhotoScan,
 ) -> Result<StaticProbe> {
-    if !(is_modern_static_image_format(format) || include_lossless && format == FormatKind::Png) {
+    if !(is_modern_static_image_format(format)
+        || include_lossless && supports_pixel_encoding(format))
+    {
         return Ok(StaticProbe::OutsideScope);
     }
     if live_photos.is_live(path)? {
@@ -159,7 +168,24 @@ fn probe_static(
     })?;
 
     let mut input = PixelInput::Original;
-    let compression = if format == FormatKind::Png {
+    let compression = if format == FormatKind::Gif {
+        // VID owns motion and diagnoses malformed GIF streams. Never flatten them in IMG.
+        let data = read_static_probe_input(path)?;
+        match crate::media_meta_utils::gif_motion_reader(std::io::Cursor::new(&data)) {
+            Ok(crate::media_meta_utils::GifMotion::Still) => {}
+            Ok(_) => return Ok(StaticProbe::Retained(ModernRetention::StaticNotConfirmed)),
+            Err(error) => {
+                tracing::info!(%error, "GIF static evidence unavailable; original retained");
+                return Ok(StaticProbe::Retained(ModernRetention::StaticNotConfirmed));
+            }
+        }
+        if crate::media_meta_utils::scan_gif_headers_from_bytes(&data, |_| {})?
+            .needs_original_container
+        {
+            return Ok(StaticProbe::Retained(ModernRetention::ProtectedContainer));
+        }
+        CompressionType::Lossless
+    } else if format == FormatKind::Png {
         let Some(png) = super::png_validation::prepare_static_png(path)? else {
             return Ok(StaticProbe::Retained(ModernRetention::StaticNotConfirmed));
         };
@@ -185,12 +211,7 @@ fn probe_static(
     };
     match compression {
         CompressionType::Lossy if format != FormatKind::Png => {}
-        CompressionType::Lossless
-            if include_lossless
-                && matches!(
-                    format,
-                    FormatKind::Png | FormatKind::WebP | FormatKind::Avif
-                ) => {}
+        CompressionType::Lossless if include_lossless && supports_pixel_encoding(format) => {}
         CompressionType::Unknown => {
             return Ok(StaticProbe::Retained(ModernRetention::CompressionUnproven));
         }
@@ -656,6 +677,33 @@ mod tests {
         assert_eq!(std::fs::read(&incomplete_path)?, incomplete);
         assert_eq!(std::fs::read(&lossy_path)?, lossy);
         assert_eq!(std::fs::read(&lossless_path)?, lossless);
+        Ok(())
+    }
+
+    #[test]
+    fn lossless_gif_requires_a_complete_unprotected_still_canvas() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("synthetic.mp4");
+        let header = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff";
+        let frame = b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00";
+        let mut second = *frame;
+        second[12] = 0x4c;
+        for (extension, extra, allowed) in [
+            (&b""[..], &b""[..], true),
+            (&b""[..], frame.as_slice(), true),
+            (&b""[..], second.as_slice(), false),
+            (&b"\x21\xfe\x03abc\x00"[..], &b""[..], false),
+            (&b"\x21\xff\x0bICCRGBG1012\0"[..], &b""[..], false),
+        ] {
+            std::fs::write(
+                &path,
+                [header.as_slice(), extension, frame, extra, b";"].concat(),
+            )?;
+            assert_eq!(probe_fast_img_lossless_static(&path)?, allowed);
+            assert!(probe_modern_lossy_static(&path)?.is_none());
+        }
+        std::fs::write(&path, [header.as_slice(), frame, b";extra"].concat())?;
+        assert!(!probe_fast_img_lossless_static(&path)?);
         Ok(())
     }
 

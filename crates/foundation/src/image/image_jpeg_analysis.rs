@@ -1212,12 +1212,22 @@ pub(super) fn original_presentation_reason(data: &[u8]) -> Option<&'static str> 
     let mut xmp_reason = None;
     let mut app11 = false;
     let mut unusual_samples = false;
+    let mut invalid_icc_length = false;
     let scan = scan_jpeg_primary_image(data, |_, marker, payload| {
         // SOF precision, height, width and component count precede the component list.
         if matches!(marker,0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF)
             && let [precision, _, _, _, _, channels, ..] = payload
         {
             unusual_samples |= *precision != 8 || !matches!(*channels, 1 | 3);
+        }
+        // A complete single-part APP2 has a directly checkable ICC size.
+        // Multi-part profiles still require the normal assembled metadata audit.
+        if marker == 0xE2
+            && let Some(profile) = payload.strip_prefix(b"ICC_PROFILE\0\x01\x01")
+        {
+            invalid_icc_length |= profile.first_chunk::<4>().is_none_or(|size| {
+                usize::try_from(u32::from_be_bytes(*size)).ok() != Some(profile.len())
+            });
         }
         if marker == 0xE2
             && payload.starts_with(b"ICC_PROFILE\0\x01")
@@ -1249,6 +1259,9 @@ pub(super) fn original_presentation_reason(data: &[u8]) -> Option<&'static str> 
     }
     if app11 {
         return Some("JPEG 含 APP11 扩展信息，可能有 JPEG XT 增强层或内容凭证，保留原件");
+    }
+    if invalid_icc_length {
+        return Some("JPEG 的 ICC 色彩配置长度异常，无法证明颜色一致，已在编码前保留原件");
     }
     if unusual_samples {
         return Some("JPEG 含 CMYK、特殊颜色通道或非常规位深，保留原件");

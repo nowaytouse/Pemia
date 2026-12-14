@@ -10,7 +10,11 @@ Pemia is a native macOS app for optimizing image, animation and video collection
 
 Open **Pemia.app**, click the source picker or drop files and folders, then choose a media operation. Multiple selections run in order. **IMG** handles stills. **VID** handles animation and video. Advanced IMG and Advanced VID expose additional processing for inputs that require it.
 
-Regular VID accepts verified animated GIF and HEVC video in a QuickTime MOV container. Eligible originals can go directly to Apple Photos. A filename extension alone cannot qualify a file. Choose Advanced VID for other supported moving media. The delivery profile selects the destination and applicable conversion policy. The FluxDown real-time optimization profile is frozen. Its [worker](integrations/media-router/) still supports explicit export and Ugoira restoration.
+Regular IMG can encode a GIF as lossless JXL if the entire stream decodes to one unchanging canvas and no container features require the original. A GIF with visible frame changes belongs in VID. When importing an hvc1 MOV or MP4 with a matching XMP sidecar into Photos, VID appends the packet to a working copy and verifies the entire movie and packet. Existing XMP, ambiguous companions or unsupported movie structures block this merge and leave both files intact.
+
+In Settings > Archive, **Merge XMP sidecars** defaults to on for regular IMG (JXL) and regular VID imports into Photos. Turning it off leaves both members of each pair untouched. Local VID retains the movie or GIF and the sidecar separately. Unmatched sidecars are never treated as proof of a completed merge.
+
+Regular VID accepts verified animated GIF and MOV or MP4 with HEVC tagged `hvc1` on every non-cover video track. Eligible originals can go directly to Apple Photos. A filename extension alone cannot qualify a file. Choose Advanced VID for other supported moving media. The delivery profile selects the destination and applicable conversion policy. The FluxDown real-time optimization profile is frozen. Its [worker](integrations/media-router/) still supports explicit export and Ugoira restoration.
 
 Use **Krokiet > Organize Files > Media recovery** to reconstruct original JPEGs from reversible JXL files. Pemia can still check recoverability in Photos. That audit creates reports and album references without exporting JPEGs. The build version includes the Git revision, for example `0.13.0+git.<revision>`.
 

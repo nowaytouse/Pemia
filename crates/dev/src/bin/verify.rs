@@ -1107,11 +1107,15 @@ fn run_fast_img_delivery_check_for_scope(
     let (delivery_name, ext_name, count_label) = match strategy {
         "jxl" => ("FAST-IMG", "JXL", "FAST_IMG_JXL_ONLY_DELIVERY"),
         "avif" => ("FAST-IMG", "AVIF", "FAST_IMG_AVIF_MEME_DELIVERY"),
-        "apple-vid" => ("VID", "GIF / HEVC MOV", "APPLE_VID_ORIGINAL_DELIVERY"),
+        "apple-vid" => (
+            "VID",
+            "GIF / HEVC hvc1 (MOV/MP4)",
+            "APPLE_VID_ORIGINAL_DELIVERY",
+        ),
         "gif" => ("FAST-VID", "GIF", "FAST_VID_GIF_ORIGINAL_DELIVERY"),
         "hevc-mov" => (
             "FAST-VID",
-            "HEVC MOV",
+            "HEVC hvc1 (MOV/MP4)",
             "FAST_VID_HEVC_MOV_ORIGINAL_DELIVERY",
         ),
         _ => anyhow::bail!("unknown delivery strategy"),
@@ -4577,6 +4581,7 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         let mut marker = WorkingCopyMarker::new(source.clone(), output.clone(), 0)
             .with_strategy("hevc-mov".into());
         marker.processing_contract = Some(FastImgProcessingContract {
+            keep_xmp_pairs: false,
             schema: 2,
             size_tolerance_bytes: None,
             tool_policy: foundation::runtime_config::ToolPolicy::Single,
@@ -4690,6 +4695,7 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         let mut marker =
             WorkingCopyMarker::new(source.clone(), output.clone(), 0).with_strategy("gif".into());
         marker.processing_contract = Some(FastImgProcessingContract {
+            keep_xmp_pairs: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: foundation::runtime_config::ToolPolicy::Single,
@@ -5958,6 +5964,7 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         let mut parent = WorkingCopyMarker::new(source.clone(), root.join("source_optimized"), 1);
         parent.stage = FastImgStageName::CleanupComplete;
         parent.processing_contract = Some(FastImgProcessingContract {
+            keep_xmp_pairs: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: foundation::runtime_config::ToolPolicy::Single,
@@ -6056,6 +6063,7 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         parent.stage = FastImgStageName::CleanupComplete;
         let defaults = foundation::runtime_config::RuntimeConfig::default();
         parent.processing_contract = Some(FastImgProcessingContract {
+            keep_xmp_pairs: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: defaults.tools.policy,

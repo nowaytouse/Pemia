@@ -116,8 +116,7 @@ impl FastImgSourceAdmission {
         asset: &crate::pipeline::verification::LibraryAssetRecord,
     ) -> bool {
         if original == crate::delivery_codec_strategy::FastVidOriginal::HevcMov
-            && !(matches!(self.xmp, Some(FastImgAdmissionSidecar::Absent))
-                && matches!(self.aae, Some(FastImgAdmissionSidecar::Absent)))
+            && (self.xmp.is_none() || !matches!(self.aae, Some(FastImgAdmissionSidecar::Absent)))
         {
             return false;
         }
@@ -564,7 +563,7 @@ pub fn check_admission_resume(
         for (rel, entry) in &saved {
             ensure!(
                 entry.route == FastImgAdmissionRoute::Original && current.contains_key(rel),
-                "MFB_RESUME_INPUT_CHANGED: saved VID admission cannot be verified against the current GIF / HEVC MOV policy for {rel}; retain the saved task and review its recovery evidence"
+                "MFB_RESUME_INPUT_CHANGED: saved VID admission cannot be verified against the current GIF / HEVC hvc1 (MOV/MP4) policy for {rel}; retain the saved task and review its recovery evidence"
             );
         }
     }

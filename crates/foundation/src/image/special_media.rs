@@ -621,6 +621,28 @@ mod tests {
     }
 
     #[test]
+    fn special_media_jpeg_invalid_single_part_icc_stops_before_encoding() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("image.jpg");
+        image::RgbImage::new(8, 8).save(&path)?;
+        let rgb = fs::read(&path)?;
+        for (size, count, blocked) in [(548u32, 1, true), (128, 1, false), (548, 2, false)] {
+            let mut data = rgb[..2].to_vec();
+            data.extend_from_slice(b"\xff\xe2\0\x90ICC_PROFILE\0\x01");
+            data.push(count);
+            data.extend_from_slice(&size.to_be_bytes());
+            data.extend_from_slice(&[0; 124]);
+            data.extend_from_slice(&rgb[2..]);
+            fs::write(&path, data)?;
+            assert_eq!(
+                original_only(&path)?.is_some_and(|s| s.contains("ICC")),
+                blocked
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn special_media_jpeg_precision_and_components_are_not_guessed_from_names() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("image.jpg");

@@ -26,6 +26,7 @@ mod gif_xmp;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+mod mov_xmp;
 #[cfg(target_os = "macos")]
 mod network;
 mod output_audit;
@@ -73,6 +74,41 @@ pub use delivery_policy::{
     preserve_filesystem_for_delivery, preserve_for_delivery,
 };
 pub use exif::preserve_internal;
+
+// Keep unknown simple keywords in the same namespace as known literal PNG text.
+// Only bounded identifiers can enter the ExifTool schema. Values stay in the file.
+fn additional_png_text_fields(path: &std::path::Path) -> std::io::Result<Vec<(String, String)>> {
+    use std::io::Read;
+    let mut fields = std::collections::BTreeMap::new();
+    crate::image::png_validation::inspect_chunks(path, |kind, len, reader| {
+        if matches!(kind, b"tEXt" | b"zTXt" | b"iTXt") {
+            let mut buf = [0u8; 80];
+            let n = usize::try_from(len.min(80)).unwrap_or(80);
+            reader.read_exact(&mut buf[..n])?;
+            reader.seek_relative(-i64::from(len.min(80)))?;
+            if let Some(end) = buf[..n].iter().position(|&b| b == 0)
+                && end > 0
+                && buf[..end]
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                && let Ok(tag) = std::str::from_utf8(&buf[..end])
+                && !PNG_TO_XMP
+                    .iter()
+                    .any(|(key, _)| key[4..].eq_ignore_ascii_case(tag))
+            {
+                fields.insert(format!("PNG:{tag}"), format!("XMP-pemiaPNG:Text{tag}Value"));
+                if fields.len() > 128 {
+                    return Err(crate::unified_error::ImgQualityError::AnalysisError(
+                        "Too many distinct PNG text fields for a verified XMP copy".into(),
+                    ));
+                }
+            }
+        }
+        Ok(false)
+    })
+    .map_err(std::io::Error::other)?;
+    Ok(fields.into_iter().collect())
+}
 
 // JXL has no PNG text chunks. Use writable XMP properties for equivalent data.
 const PNG_TO_XMP: &[(&str, &str)] = &[

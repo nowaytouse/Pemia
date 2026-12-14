@@ -4768,6 +4768,9 @@ pub struct Gate3Checks {
 #[serde(deny_unknown_fields)]
 pub struct FastImgProcessingContract {
     pub schema: u8,
+    /// Older tasks always merged adjacent XMP. Keep their serialized identity.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_xmp_pairs: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_tolerance_bytes: Option<u64>,
     pub tool_policy: crate::runtime_config::ToolPolicy,
@@ -7197,6 +7200,7 @@ mod working_copy_tests {
 
     fn processing_contract() -> super::FastImgProcessingContract {
         super::FastImgProcessingContract {
+            keep_xmp_pairs: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: crate::runtime_config::ToolPolicy::Fallback,
