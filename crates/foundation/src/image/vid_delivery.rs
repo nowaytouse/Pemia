@@ -464,6 +464,169 @@ fn avif_timeline(path: &Path, work: &Path, source: bool) -> Result<Timeline> {
     Ok(Timeline { repeats, frames })
 }
 
+/// Prefer `QuickTime` only when every original track, packet and display property
+/// can be verified. The caller owns the private staging directory.
+///
+/// # Errors
+/// Refuses a source that changed since admission, including during a failed attempt.
+pub fn prepare_hvc1_mov(
+    source: &Path,
+    expected: &str,
+    staged: &Path,
+    sidecar: Option<&Path>,
+) -> Result<Option<String>> {
+    use crate::common_utils::{UncachedVerificationScope, calculate_blake3_hash};
+    let _fresh = UncachedVerificationScope::new()?;
+    crate::batch_control::checkpoint()?;
+    let result = remux_hvc1(source, staged, sidecar);
+    crate::batch_control::checkpoint()?;
+    ensure!(
+        calculate_blake3_hash(source)? == expected,
+        "MP4 changed during MOV preparation"
+    );
+    match result {
+        Ok(hash) => {
+            tracing::info!(source_blake3 = expected, mov_blake3 = %hash, "VID hvc1 MP4 → MOV verified, all streams copied");
+            Ok(Some(hash))
+        }
+        Err(error) => {
+            tracing::warn!(%error, "VID MOV preference unavailable, keeping the original MP4 container");
+            Ok(None)
+        }
+    }
+}
+
+fn remux_hvc1(source: &Path, staged: &Path, sidecar: Option<&Path>) -> Result<String> {
+    use crate::metadata::MetadataLayerOutcome;
+    if let Some(reason) = super::special_media::original_only(source)? {
+        return Err(KeepSource(reason).into());
+    }
+    if let Some(xmp) = sidecar
+        && let Some(reason) = super::special_media::sidecar_reason(xmp)?
+    {
+        return Err(KeepSource(reason).into());
+    }
+    crate::xmp_merger::check_mov_xmp_append(source)?;
+    ensure!(
+        crate::ffprobe::hvc1_container(source)? == Some(FormatKind::Mp4),
+        "expected hvc1 MP4"
+    );
+    let before = simple_movie(source)?;
+    let streams = before["streams"].as_array().context("MP4 missing tracks")?;
+    ensure!(
+        streams.iter().all(|s| s["codec_type"] == "audio"
+            || (s["codec_type"] == "video"
+                && s["codec_tag_string"] == "hvc1"
+                && s["disposition"]["attached_pic"] == 0))
+            && before["chapters"].as_array().is_some_and(Vec::is_empty),
+        "MP4 contains extra resources, cover art or chapters"
+    );
+    run(
+        tool("ffmpeg")?
+            .args(["-nostdin", "-v", "error", "-xerror", "-n", "-i"])
+            .arg(source)
+            .args([
+                "-map",
+                "0",
+                "-map_metadata:g",
+                "-1",
+                "-map_chapters",
+                "0",
+                "-c",
+                "copy",
+                "-fflags",
+                "+bitexact",
+                "-f",
+                "mov",
+            ])
+            .arg(staged),
+        "hvc1 packet copy into QuickTime MOV",
+    )?;
+    // MOV muxing normally relocates ItemList values into UserData and
+    // overwrites the encoder attribution. Restore the original tag groups once.
+    run(
+        tool("exiftool")?
+            .args(["-config", "", "-overwrite_original", "-tagsfromfile"])
+            .arg(source)
+            .args([
+                "-ItemList:all",
+                "-Keys:all",
+                "-UserData:all",
+                "-QuickTime:CreateDate",
+                "-QuickTime:ModifyDate",
+                "-TrackCreateDate",
+                "-TrackModifyDate",
+                "-MediaCreateDate",
+                "-MediaModifyDate",
+            ])
+            .arg(staged),
+        "MOV archival metadata transfer",
+    )?;
+    ensure!(
+        crate::ffprobe::hvc1_container(staged)? == Some(FormatKind::Mov),
+        "missing hvc1 QuickTime output"
+    );
+    let after = simple_movie(staged)?;
+    verify_mov_tracks(&before, &after)?;
+    let hashes = tempfile::tempdir()?;
+    ensure!(
+        movie_frame_hash(source, hashes.path(), "source.hash", true)?
+            == movie_frame_hash(staged, hashes.path(), "mov.hash", true)?,
+        "MOV changed compressed packets, codec configuration or timestamps"
+    );
+    crate::ffprobe::verify_movie_timeline(source, staged, &before, &after)?;
+    crate::metadata::verify_remux_metadata(source, staged)?;
+    let report = crate::metadata::preserve_filesystem_for_delivery(source, staged)?;
+    ensure!(
+        !matches!(report.timestamps, MetadataLayerOutcome::PartialAudit)
+            && !matches!(report.xattr, MetadataLayerOutcome::PartialAudit),
+        "MOV filesystem metadata incomplete"
+    );
+    crate::io_utils::sync_committed_file_and_parent(staged)?;
+    crate::common_utils::calculate_blake3_hash(staged)
+}
+
+fn verify_mov_tracks(before: &serde_json::Value, after: &serde_json::Value) -> Result<()> {
+    let source = before["streams"].as_array().context("MP4 missing tracks")?;
+    let output = after["streams"].as_array().context("MOV missing tracks")?;
+    ensure!(
+        !source.is_empty() && source.len() == output.len(),
+        "MOV track count changed"
+    );
+    for (a, b) in source
+        .iter()
+        .zip(output)
+        .chain(std::iter::once((&before["format"], &after["format"])))
+    {
+        for (key, value) in a.as_object().context("missing movie inventory")? {
+            if matches!(
+                key.as_str(),
+                "tags" | "filename" | "size" | "bit_rate" | "max_bit_rate" | "probe_score"
+            ) {
+                continue;
+            }
+            ensure!(
+                b.get(key) == Some(value),
+                "MOV track property changed: {key}"
+            );
+        }
+        if let Some(tags) = a["tags"].as_object() {
+            for (key, value) in tags {
+                if !matches!(
+                    key.as_str(),
+                    "major_brand" | "compatible_brands" | "minor_version" | "vendor_id"
+                ) {
+                    ensure!(
+                        b["tags"].get(key) == Some(value),
+                        "MOV metadata changed: {key}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn simple_movie(source: &Path) -> Result<serde_json::Value> {
     let data = run(
         tool("ffprobe")?
@@ -472,6 +635,7 @@ fn simple_movie(source: &Path) -> Result<serde_json::Value> {
                 "error",
                 "-show_streams",
                 "-show_chapters",
+                "-show_format",
                 "-print_format",
                 "json",
                 "-i",
@@ -482,29 +646,52 @@ fn simple_movie(source: &Path) -> Result<serde_json::Value> {
     Ok(serde_json::from_str(&data)?)
 }
 
-fn verify_movie_samples(path: &Path, work: &Path, name: &str) -> Result<blake3::Hash> {
+fn movie_frame_hash(
+    path: &Path,
+    work: &Path,
+    name: &str,
+    packet_copy: bool,
+) -> Result<blake3::Hash> {
     let hashes = work.join(name);
     run(
         tool("ffmpeg")?
             .args(["-nostdin", "-v", "error", "-xerror", "-copyts", "-i"])
             .arg(path)
-            .args([
-                "-map",
-                "0:v",
-                "-map",
-                "0:a?",
-                "-c:v",
-                "rawvideo",
-                "-c:a",
-                "pcm_s32le",
-                "-fps_mode",
-                "passthrough",
-                "-f",
-                "framehash",
-            ])
+            .args(if packet_copy {
+                &[
+                    "-map",
+                    "0",
+                    "-c",
+                    "copy",
+                    "-abort_on",
+                    "empty_output_stream",
+                ][..]
+            } else {
+                &[
+                    "-map",
+                    "0:v",
+                    "-map",
+                    "0:a?",
+                    "-c:v",
+                    "rawvideo",
+                    "-c:a",
+                    "pcm_s32le",
+                    "-fps_mode",
+                    "passthrough",
+                ][..]
+            })
+            .args(["-f", "framehash"])
             .arg(&hashes),
-        "decoded movie samples and timing",
+        if packet_copy {
+            "compressed movie packets and timing"
+        } else {
+            "decoded movie samples and timing"
+        },
     )?;
+    ensure!(
+        fs::metadata(&hashes)?.len() > 0,
+        "empty movie hash manifest"
+    );
     Ok(blake3::Hasher::new()
         .update_reader(fs::File::open(hashes)?)?
         .finalize())
@@ -688,8 +875,8 @@ fn deliver_verified(source: &Path, output: &Path, target: Target) -> Result<bool
         // color, field-order or dynamic metadata evidence.
         crate::ffprobe::verify_movie_timeline(source, &candidate, &a, &b)?;
         ensure!(
-            verify_movie_samples(source, work.path(), "source.hash")?
-                == verify_movie_samples(&candidate, work.path(), "candidate.hash")?,
+            movie_frame_hash(source, work.path(), "source.hash", false)?
+                == movie_frame_hash(&candidate, work.path(), "candidate.hash", false)?,
             "AV1 decoded samples or timing differ"
         );
     }
@@ -733,6 +920,69 @@ fn deliver_verified(source: &Path, output: &Path, target: Target) -> Result<bool
 mod tests {
     use super::*;
     use image::codecs::gif::{GifEncoder, Repeat};
+
+    #[test]
+    fn hvc1_mov_preference_copies_all_packets_and_preserves_metadata() -> Result<()> {
+        if !crate::ExiftoolBuilder::check_available() || tool("ffmpeg").is_err() {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("disguised.bin");
+        let mov = dir.path().join("result.mov");
+        run(
+            tool("ffmpeg")?
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=160x96:rate=25:duration=1",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=1220:duration=1:sample_rate=48000",
+                    "-threads",
+                    "1",
+                    "-c:v",
+                    "libx265",
+                    "-x265-params",
+                    "pools=1:frame-threads=1",
+                    "-tag:v",
+                    "hvc1",
+                    "-c:a",
+                    "aac",
+                    "-metadata",
+                    "title=synthetic",
+                    "-metadata",
+                    "creation_time=2021-11-09T06:00:00Z",
+                    "-f",
+                    "mp4",
+                ])
+                .arg(&input),
+            "synthetic hvc1 MP4",
+        )?;
+        let source = crate::common_utils::calculate_blake3_hash(&input)?;
+        let hash = remux_hvc1(&input, &mov, None)?;
+        assert_ne!(source, hash);
+        assert_eq!(crate::common_utils::calculate_blake3_hash(&input)?, source);
+        assert_eq!(
+            crate::ffprobe::validate_hvc1_video(&mov)?,
+            Some(FormatKind::Mov)
+        );
+        let mut changed = simple_movie(&mov)?;
+        let original = simple_movie(&input)?;
+        changed["streams"][1]["sample_rate"] = "44100".into();
+        assert!(verify_mov_tracks(&original, &changed).is_err());
+        let mut drift = simple_movie(&mov)?;
+        drift["format"]["tags"]["title"] = "changed".into();
+        assert!(verify_mov_tracks(&original, &drift).is_err());
+        let held = dir.path().join("held.mov");
+        assert!(prepare_hvc1_mov(&mov, &hash, &held, None)?.is_none());
+        assert!(!held.exists());
+        Ok(())
+    }
 
     fn synthetic_apng(alpha: u8) -> Result<Vec<u8>> {
         apng_at_depth(alpha, 8)

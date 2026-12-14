@@ -115,6 +115,13 @@ impl FastImgSourceAdmission {
         original: crate::delivery_codec_strategy::FastVidOriginal,
         asset: &crate::pipeline::verification::LibraryAssetRecord,
     ) -> bool {
+        if asset.mov_stream_copy
+            && (original != crate::delivery_codec_strategy::FastVidOriginal::AppleVid
+                || self.xmp != Some(FastImgAdmissionSidecar::Absent)
+                || self.aae != Some(FastImgAdmissionSidecar::Absent))
+        {
+            return false;
+        }
         if original == crate::delivery_codec_strategy::FastVidOriginal::HevcMov
             && (self.xmp.is_none() || !matches!(self.aae, Some(FastImgAdmissionSidecar::Absent)))
         {

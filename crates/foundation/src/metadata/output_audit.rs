@@ -153,7 +153,7 @@ pub(super) fn verify_output_embedded_metadata_with_index(
     verify_output_embedded_metadata_with_discovery(src, dst, policy, &|path| index.find(path))
 }
 
-fn verify_output_embedded_metadata_with_discovery(
+pub(super) fn verify_output_embedded_metadata_with_discovery(
     src: &Path,
     dst: &Path,
     policy: MetadataOutputPolicy,
@@ -1991,6 +1991,60 @@ mod tests {
             crate::metadata::additional_png_text_fields(&source)?.len(),
             0
         );
+        Ok(())
+    }
+
+    #[test]
+    fn png_long_xmp_list_keeps_the_complete_original_packet() -> anyhow::Result<()> {
+        if !crate::CjxlBuilder::check_available() || !crate::ExiftoolBuilder::check_available() {
+            return Ok(());
+        }
+        let temp = TempDir::new()?;
+        let src = temp.path().join("history.png");
+        let dst = temp.path().join("history.jxl");
+        image::RgbImage::new(16, 16).save(&src)?;
+        let mut bytes = std::fs::read(&src)?;
+        let mut packet = String::from(
+            "<x:xmpmeta xmlns:x='adobe:ns:meta/'>\
+            <rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>\
+            <rdf:Description xmlns:photoshop='http://ns.adobe.com/photoshop/1.0/'>\
+            <photoshop:DocumentAncestors><rdf:Bag>",
+        );
+        for i in 0..1005 {
+            use std::fmt::Write;
+            write!(packet, "<rdf:li>ancestor-{i}</rdf:li>")?;
+        }
+        packet.push_str(
+            "</rdf:Bag></photoshop:DocumentAncestors></rdf:Description></rdf:RDF></x:xmpmeta>",
+        );
+        let payload = [b"XML:com.adobe.xmp\0\0\0\0\0".as_slice(), packet.as_bytes()].concat();
+        let mut chunk = u32::try_from(payload.len())?.to_be_bytes().to_vec();
+        chunk.extend_from_slice(b"iTXt");
+        chunk.extend_from_slice(&payload);
+        chunk.extend_from_slice(&crc32fast::hash(&chunk[4..]).to_be_bytes());
+        bytes.splice(33..33, chunk);
+        std::fs::write(&src, bytes)?;
+        assert!(
+            crate::CjxlBuilder::new()
+                .input(&src)
+                .output(&dst)
+                .distance(0.0)
+                .effort(1)
+                .build()
+                .output()?
+                .status
+                .success()
+        );
+        crate::metadata::exif::preserve_internal(&src, &dst)?;
+        verify_output_embedded_metadata(&src, &dst, MetadataOutputPolicy::PreserveSource)?;
+        let raw = crate::ExiftoolBuilder::new()
+            .arg("-b")
+            .arg("-XMP")
+            .input(&dst)
+            .build()
+            .output()?;
+        assert!(raw.status.success());
+        assert_eq!(raw.stdout, packet.as_bytes());
         Ok(())
     }
 

@@ -348,6 +348,7 @@ fn complete_marker(root: &Path) -> Result<WorkingCopyMarker> {
         quarantined: false,
         photos_uuid: Some("synthetic-primary-uuid".into()),
         library_blake3: Some(digest(b"Photos resource bytes")),
+        mov_stream_copy: false,
         xmp_sidecar_blake3: None,
         gif_source_quarantine_blake3: None,
         gif_photos_quarantine_blake3: None,
@@ -359,6 +360,7 @@ fn complete_marker(root: &Path) -> Result<WorkingCopyMarker> {
         quarantined: true,
         photos_uuid: Some("synthetic-original-uuid".into()),
         library_blake3: Some(digest(b"original XMP-enriched delivery")),
+        mov_stream_copy: false,
         xmp_sidecar_blake3: Some(digest(b"external XMP")),
         gif_source_quarantine_blake3: None,
         gif_photos_quarantine_blake3: None,
@@ -412,6 +414,46 @@ fn complete_marker(root: &Path) -> Result<WorkingCopyMarker> {
         .map_err(anyhow::Error::msg)?;
     validate_marker_structure(&marker)?;
     Ok(marker)
+}
+
+#[test]
+fn mov_stream_copy_needs_matching_submission_after_reload() -> Result<()> {
+    if crate::common_utils::isolated_test_process() {
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    let _state = state_guard(root.path());
+    let mut full = complete_marker(root.path())?;
+    let mut marker = WorkingCopyMarker::new(full.src_dir.clone(), full.working_copy.clone(), 1);
+    marker.strategy = "apple-vid".into();
+    marker.photos_library_path = full.photos_library_path.take();
+    marker.photos_import_naming_policy = full.photos_import_naming_policy.take();
+    let mut contract = full.processing_contract.take().unwrap();
+    contract.schema = 2;
+    contract.encoding = FastImgEncodingParameters::AppleVid { prefer_mov: true };
+    marker.processing_contract = Some(contract);
+    let mut intent = full.photos_submission_history().unwrap().intents[1].clone();
+    intent.source_rel = "clip.mp4".into();
+    intent.output_rel.clone_from(&intent.source_rel);
+    let mut receipt = full.tier2_imported_assets.pop().unwrap();
+    receipt.rel_path.clone_from(&intent.source_rel);
+    receipt.quarantined = false;
+    receipt.mov_stream_copy = true;
+    receipt.xmp_sidecar_blake3 = None;
+    marker.tier2_imported_assets.push(receipt);
+    assert!(marker.validate_library_asset_receipts_unique().is_err());
+    marker
+        .record_photos_submissions(&[intent])
+        .map_err(anyhow::Error::msg)?;
+    write_marker(&marker)?;
+    let mut restored = read_marker(&marker.working_copy)?;
+    assert_eq!(restored, marker);
+    restored.tier2_imported_assets[0].library_blake3 = Some(digest(b"wrong movie"));
+    assert!(restored.validate_library_asset_receipts_unique().is_err());
+    marker.processing_contract.as_mut().unwrap().encoding =
+        FastImgEncodingParameters::AppleVid { prefer_mov: false };
+    assert!(marker.validate_library_asset_receipts_unique().is_err());
+    Ok(())
 }
 
 fn table_count(conn: &Connection, table: &str) -> Result<i64> {
@@ -1396,6 +1438,7 @@ fn receipt_reorder_removal_and_insertion_preserve_exact_other_collections() -> R
             quarantined: false,
             photos_uuid: Some(format!("synthetic-{name}-uuid")),
             library_blake3: None,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: None,
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,
@@ -1426,6 +1469,7 @@ fn receipt_reorder_removal_and_insertion_preserve_exact_other_collections() -> R
             quarantined: false,
             photos_uuid: Some("synthetic-new-original-uuid".into()),
             library_blake3: Some(digest(b"new delivered resource")),
+            mov_stream_copy: false,
             xmp_sidecar_blake3: Some(digest(b"new original XMP")),
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,

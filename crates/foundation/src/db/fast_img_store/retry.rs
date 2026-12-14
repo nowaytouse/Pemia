@@ -248,7 +248,7 @@ fn metadata_policy_version(marker: &WorkingCopyMarker) -> Result<u32> {
         {
             FastImgEncodingParameters::Jxl { .. }
             | FastImgEncodingParameters::Gif
-            | FastImgEncodingParameters::AppleVid
+            | FastImgEncodingParameters::AppleVid { .. }
             | FastImgEncodingParameters::HevcMov => 0,
             FastImgEncodingParameters::Avif {
                 avif_metadata_policy,

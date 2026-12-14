@@ -84,7 +84,7 @@ pub use source_evidence::{SourceEvidence, read_source_evidence};
 pub(crate) fn tier2_library_hash(asset: &LibraryAssetRecord) -> Result<&str> {
     match (asset.library_blake3.as_deref(), &asset.xmp_sidecar_blake3) {
         (Some(hash), Some(_)) => Ok(hash),
-        (Some(hash), None) if hash == asset.blake3 => Ok(hash),
+        (Some(hash), None) if hash == asset.blake3 || asset.has_mov_stream_copy() => Ok(hash),
         (None, None) => Ok(&asset.blake3),
         _ => bail!("Tier-2 cleanup receipt does not prove the exact Photos original"),
     }
@@ -374,6 +374,10 @@ fn read_snapshot_base(conn: &Connection, key: &str) -> Result<Option<WorkingCopy
                 .is_none_or(|h| h.intents.is_empty()),
         "Fast IMG header contains a second collection authority"
     );
+    let prefer_mov = parsed
+        .processing_contract
+        .as_ref()
+        .is_some_and(crate::pipeline::verification::FastImgProcessingContract::prefers_mov);
     let mut value = serde_json::to_value(parsed)?;
     let mut converted = BTreeMap::new();
     let mut skipped = BTreeMap::new();
@@ -565,14 +569,25 @@ fn read_snapshot_base(conn: &Connection, key: &str) -> Result<Option<WorkingCopy
             );
             let quarantined: i64 = row.get(4)?;
             ensure!(matches!(quarantined, 0 | 1), "Invalid quarantine state");
+            // Only the new MOV contract can issue a distinct original hash without XMP.
+            // The full snapshot digest includes this flag. Marker validation also
+            // requires the original submission with both hashes and the bound library.
+            let blake3: String = row.get(2)?;
+            let library_blake3: Option<String> = row.get(6)?;
+            let xmp_sidecar_blake3: Option<String> = row.get(7)?;
+            let mov_stream_copy = prefer_mov
+                && kind == "original"
+                && xmp_sidecar_blake3.is_none()
+                && library_blake3.as_ref().is_some_and(|hash| hash != &blake3);
             assets.push(LibraryAssetRecord {
                 rel_path: row.get(1)?,
-                blake3: row.get(2)?,
+                blake3,
                 sync_status: row.get(3)?,
                 quarantined: quarantined == 1,
                 photos_uuid: row.get(5)?,
-                library_blake3: row.get(6)?,
-                xmp_sidecar_blake3: row.get(7)?,
+                library_blake3,
+                xmp_sidecar_blake3,
+                mov_stream_copy,
                 gif_source_quarantine_blake3: row.get(8)?,
                 gif_photos_quarantine_blake3: row.get(9)?,
             });

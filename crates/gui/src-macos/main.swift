@@ -1196,7 +1196,7 @@ private enum MediaSetting: String, CaseIterable {
     case photosBackend, photosNativeBatch, photosAppleScriptBatch, photosVerificationBatch
     case photosAdaptive, photosMinimumBatch, photosMaximumBatch, photosTargetSeconds
     case photosRoot, photosAlbum, photosPreserveTree
-    case performance, externalToolSnapshot, mergeXmp
+    case performance, externalToolSnapshot, mergeXmp, preferMov
     case cacheMaxBytes, cacheTtlSeconds
 
     var isImage: Bool { rawValue.hasPrefix("img") }
@@ -1228,8 +1228,9 @@ private enum MediaSetting: String, CaseIterable {
     var isCache: Bool { self == .cacheMaxBytes || self == .cacheTtlSeconds }
     var isShared: Bool { self == .performance || isCache }
     var isDeveloper: Bool { [.imgConfig, .fastConfig, .vidConfig, .imgErrorMode, .vidErrorMode].contains(self) }
+    var isArchiveToggle: Bool { self == .mergeXmp || self == .preferMov }
     var section: String {
-        if self == .mergeXmp || self == .externalToolSnapshot { return "archive" }
+        if isArchiveToggle || self == .externalToolSnapshot { return "archive" }
         if self == .performance { return "performance" }
         if isCache { return "cache" }
         if isDeveloper { return "developer" }
@@ -1242,6 +1243,7 @@ private enum MediaSetting: String, CaseIterable {
         case .performance: "--performance"
         case .externalToolSnapshot: "--external-tool-snapshot"
         case .mergeXmp: "--merge-xmp"
+        case .preferMov: "--prefer-mov"
         case .cacheMaxBytes: "--cache-max-bytes"
         case .cacheTtlSeconds: "--cache-ttl-seconds"
         case .imgConfig, .fastConfig: "--img-config"
@@ -1279,7 +1281,7 @@ private enum MediaSetting: String, CaseIterable {
         case .performance: ["adaptive", "relaxed", "balanced", "tight"]
         case .imgFallback, .fastFallback: ["strict", "same-semantics", "repair"]
         case .imgHeuristic, .imgDatabase, .imgSizeTolerance, .fastHeuristic, .fastDatabase,
-             .photosAdaptive, .photosPreserveTree, .vidForceMsSsimLong, .externalToolSnapshot, .mergeXmp: ["true", "false"]
+             .photosAdaptive, .photosPreserveTree, .vidForceMsSsimLong, .externalToolSnapshot, .mergeXmp, .preferMov: ["true", "false"]
         case .imgErrorMode, .vidErrorMode, .fastErrorMode: ["log-and-continue", "fail-fast"]
         case .imgJpegEffort, .fastJpegEffort: (2...11).map(String.init)
         case .imgJxlEffort, .fastLosslessPixelEffort: (2...10).map(String.init)
@@ -1306,6 +1308,7 @@ private enum MediaSetting: String, CaseIterable {
         case .performance: "performance.mode"
         case .externalToolSnapshot: "execution.external_tool_snapshot"
         case .mergeXmp: "execution.merge_xmp"
+        case .preferMov: "execution.prefer_mov"
         case .cacheMaxBytes: "cache.path_tree_max_bytes"
         case .cacheTtlSeconds: "cache.path_tree_ttl_seconds"
         case .imgFallback, .fastFallback: "img.fallback_policy"
@@ -1445,6 +1448,7 @@ private struct MediaSettings {
     var performance: String?
     var externalToolSnapshot: Bool?
     var mergeXmp: Bool?
+    var preferMov: Bool?
     var cacheMaxBytes: Int?
     var cacheTtlSeconds: Int?
     var toolPaths: [ToolPipeline: [String: String]] = [:]
@@ -1461,7 +1465,7 @@ private struct MediaSettings {
         get {
             let stored: [MediaSetting: String?] = [
                 .performance: performance, .externalToolSnapshot: externalToolSnapshot.map(String.init),
-                .mergeXmp: mergeXmp.map(String.init),
+                .mergeXmp: mergeXmp.map(String.init), .preferMov: preferMov.map(String.init),
                 .cacheMaxBytes: cacheMaxBytes.map(String.init), .cacheTtlSeconds: cacheTtlSeconds.map(String.init),
                 .imgConfig: image.configurationFile, .imgFallback: image.fallback?.rawValue,
                 .imgJpegEffort: image.jpegEffort.map(String.init), .imgHeuristic: image.qualityHeuristic.map(String.init),
@@ -1512,6 +1516,7 @@ private struct MediaSettings {
                 case .performance: performance = value
                 case .externalToolSnapshot: externalToolSnapshot = Bool(value)
                 case .mergeXmp: mergeXmp = Bool(value)
+                case .preferMov: preferMov = Bool(value)
                 case .cacheMaxBytes: cacheMaxBytes = Int(value)
                 case .cacheTtlSeconds: cacheTtlSeconds = Int(value)
                 case .imgConfig: image.configurationFile = value
@@ -1681,6 +1686,7 @@ private struct MediaSettings {
             if $0.isFastImage && !$0.appliesToFast(avif: operation == .fastImgAvif) { return false }
             if $0.isImageSizePolicy { return images || fastImages }
             if $0 == .externalToolSnapshot { return images || fastImages || operation == .restoreJpeg }
+            if $0 == .preferMov { return operation == .fastVid }
             if $0 == .mergeXmp {
                 return operation == .fastImgJxl || (importToPhotos && [.fastVid, .legacyGif, .fastVidMov].contains(operation))
             }
@@ -1704,6 +1710,7 @@ private struct MediaSettings {
 
     func runtimeArguments(fast: Bool, inheritedOnly: Bool, avif: Bool = false, fastVidOriginals: Bool = false) -> [String] {
         var arguments = MediaSetting.allCases.filter {
+            if $0 == .preferMov { return fastVidOriginals && !inheritedOnly }
             if $0 == .mergeXmp { return (fastVidOriginals || (fast && !avif)) && !inheritedOnly }
             if fastVidOriginals { return !inheritedOnly && ($0.isShared || $0.isPhotos) }
             return ($0.isShared || $0.isImageSizePolicy || $0 == .externalToolSnapshot || (fast ? ($0.isFastImage || $0.isPhotos) : $0.isImage))
@@ -3075,7 +3082,7 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
             let fields = MediaSetting.allCases.filter { field in
                 if [.imgHeuristic, .fastHeuristic].contains(field) { return false }
                 if field.isImageSizePolicy { return section == "general" }
-                if field == .externalToolSnapshot || field == .mergeXmp { return section == "archive" }
+                if field == .externalToolSnapshot || field.isArchiveToggle { return section == "archive" }
                 if interfaceOnly { return section == "cache" && field.isCache }
                 if [.imgFallback, .fastFallback, .imgToolPolicy, .fastToolPolicy].contains(field) {
                     return section == "archive" && !videos && !fastVidOriginals && (fast ? field.isFastImage : field.isImage)
@@ -3097,7 +3104,7 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
             grid.columnSpacing = 12
             for field in fields {
                 let control: NSView
-                if field == .photosAdaptive || field == .photosPreserveTree || field == .mergeXmp {
+                if field == .photosAdaptive || field == .photosPreserveTree || field.isArchiveToggle {
                     let toggle = NSButton(checkboxWithTitle: field.title, target: self, action: #selector(updateVisibility))
                     toggle.allowsMixedState = false
                     toggles[field] = toggle
@@ -3150,7 +3157,7 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
                 }
                 control.setAccessibilityLabel(field.title)
                 control.toolTip = localized("settings.\(field.labelKey).help")
-                if field == .externalToolSnapshot || field == .mergeXmp || field.isEffort || field.isJpegSearch
+                if field == .externalToolSnapshot || field.isArchiveToggle || field.isEffort || field.isJpegSearch
                     || field.isDistance || field == .fastAvifSpeed {
                     control.setAccessibilityHelp(control.toolTip)
                 }
@@ -3195,8 +3202,8 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
                 } else { fieldView = control }
                 var cells: [NSView] = toggles[field] == nil
                     ? [NSTextField(labelWithString: field.title), fieldView] : [control, NSView()]
-                if field == .mergeXmp {
-                    let note = NSTextField(wrappingLabelWithString: localized("settings.mergeXmp.help"))
+                if field.isArchiveToggle {
+                    let note = NSTextField(wrappingLabelWithString: localized("settings.\(field.labelKey).help"))
                     note.font = .systemFont(ofSize: 11)
                     note.textColor = .secondaryLabelColor
                     cells[1] = note
@@ -3215,12 +3222,12 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
                     cells.append(source)
                 } else if developer { cells.append(NSView()) }
                 let row = grid.addRow(with: cells)
-                if toggles[field] != nil && field != .mergeXmp {
+                if toggles[field] != nil && !field.isArchiveToggle {
                     row.mergeCells(in: NSRange(location: 0, length: 2))
                 }
                 rows[field] = row
                 fieldSections[field] = section
-                row.yPlacement = field == .mergeXmp ? .top : .center
+                row.yPlacement = field.isArchiveToggle ? .top : .center
             }
             if section == "performance" { addResourceControls(to: grid) }
             if section == "archive" { addArchiveControls(to: grid) }
@@ -4648,7 +4655,7 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         inheritedMixed.removeAll()
         for field in MediaSetting.allCases {
             guard let key = field.runtimeKey else { continue }
-            let effective = field == .mergeXmp ? fast : (field == .externalToolSnapshot || field.isImageSizePolicy) ? (self.fast ? fast : standard)
+            let effective = field.isArchiveToggle ? fast : (field == .externalToolSnapshot || field.isImageSizePolicy) ? (self.fast ? fast : standard)
                 : field.isShared ? (self.fast ? fast : (videos ? video : standard))
                 : (field.isFastImage || field.isPhotos ? fast : (field.isVideo ? video : standard))
             let value = effective?[key]
@@ -4684,7 +4691,9 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
     private func restore(_ settings: MediaSettings) {
         restored = settings
         displayed = inherited.merging(settings.values) { _, explicit in explicit }
-        if displayed[.mergeXmp] == nil { displayed[.mergeXmp] = "true" }
+        for field in [MediaSetting.mergeXmp, .preferMov] where displayed[field] == nil {
+            displayed[field] = "true"
+        }
         if popups[.externalToolSnapshot] != nil, displayed[.externalToolSnapshot] == nil {
             displayed[.externalToolSnapshot] = "false"
         }
@@ -4882,7 +4891,7 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
             } else if field.isVideo || (field.isShared && videos) {
                 requests = [(localized("media.videos"), "vid", settings.videoRuntimeArguments(inheritedOnly: false))]
             } else {
-                let useFast = field == .mergeXmp || field.isFastImage || field.isPhotos || ((field.isShared || field.isImageSizePolicy || field == .externalToolSnapshot) && fast)
+                let useFast = field.isArchiveToggle || field.isFastImage || field.isPhotos || ((field.isShared || field.isImageSizePolicy || field == .externalToolSnapshot) && fast)
                 requests = [(fastVidOriginals ? "VID" : (useFast ? "IMG" : localized("media.images")), "img", settings.runtimeArguments(fast: useFast, inheritedOnly: false, avif: avif, fastVidOriginals: fastVidOriginals))]
             }
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -5149,12 +5158,20 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
     private func validateXmpMergeForSelfTest() throws {
         let saved = restored
         let previous = inherited[.mergeXmp]
+        let previousMov = inherited[.preferMov]
         defer {
+            inherited[.preferMov] = previousMov
             inherited[.mergeXmp] = previous
             restore(saved)
         }
         inherited[.mergeXmp] = nil
+        inherited[.preferMov] = nil
         restore(MediaSettings())
+        guard let mov = toggles[.preferMov], mov.state == .on, fieldSections[.preferMov] == "archive",
+              mov.accessibilityLabel() == MediaSetting.preferMov.title else {
+            throw HostError(message: "Missing default MOV preference in Archive")
+        }
+        mov.state = .off
         guard let merge = toggles[.mergeXmp], merge.state == .on, fieldSections[.mergeXmp] == "archive" else {
             throw HostError(message: "XMP merging must default to on in Archive")
         }
@@ -5167,6 +5184,14 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         try draft().save(to: temporary)
         let disabled = MediaSettings(preferences: temporary)
         restore(disabled)
+        let movFlag = "--prefer-mov=false"
+        guard mov.state == .off,
+              try disabled.arguments(operation: .fastVid, processing: .videosOnly).contains(movFlag),
+              try disabled.arguments(operation: .fastVid, processing: .videosOnly, importToPhotos: true).contains(movFlag),
+              !(try disabled.arguments(operation: .fastImgJxl, processing: .imagesOnly)).contains(movFlag),
+              !(try disabled.arguments(operation: .distributionVid, processing: .videosOnly)).contains(movFlag) else {
+            throw HostError(message: "MOV preference escaped its regular VID scope")
+        }
         let flag = "--merge-xmp=false"
         guard merge.state == .off,
               try disabled.arguments(operation: .fastImgJxl, processing: .imagesOnly).contains(flag),

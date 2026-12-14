@@ -102,6 +102,13 @@ struct HistoryFileFailure: Codable, Hashable {
     }
 
     var retryGuidance: String {
+        if failure_phase == .admission, detected_format == .gif {
+            switch reason_code {
+            case "gif_trailing_data": return localized("history.file_failure.retry.gif_trailing_data")
+            case "gif_missing_end_code", "gif_palette_index": return localized("history.file_failure.retry.gif_invalid_frame")
+            default: break
+            }
+        }
         if failure_phase == .encodeOrPublish, detected_format == .jpeg, reason_code == "jpeg_missing_eoi" {
             return localized("history.file_failure.retry.incomplete_jpeg")
         }
@@ -118,6 +125,12 @@ struct HistoryFileFailure: Codable, Hashable {
         switch reason_code {
         case "jpeg_lossless_encode_unavailable": localized("history.file_failure.reason.jpeg_lossless_encode_unavailable")
         case "jpeg_missing_eoi": localized("history.file_failure.reason.jpeg_missing_eoi")
+        case "gif_missing_end_code" where failure_phase == .admission && detected_format == .gif:
+            localized("history.file_failure.reason.gif_missing_end_code")
+        case "gif_trailing_data" where failure_phase == .admission && detected_format == .gif:
+            localized("history.file_failure.reason.gif_trailing_data")
+        case "gif_palette_index" where failure_phase == .admission && detected_format == .gif:
+            localized("history.file_failure.reason.gif_palette_index")
         case "png_trailing_data" where failure_phase == .admission:
             localized("history.file_failure.reason.png_trailing_data")
         case "avif_grid_dimensions" where failure_phase == .admission:
@@ -11233,6 +11246,17 @@ func runProcessingHistorySelfTests() throws {
     try require(gridFailure?.userReason == localized("history.file_failure.reason.avif_grid_dimensions")
                 && gridFailure?.retryGuidance == localized("history.file_failure.retry.avif_grid_dimensions"),
                 "AVIF grid admission lost its failure reason or recovery instructions")
+    for code in ["gif_missing_end_code", "gif_trailing_data", "gif_palette_index"] {
+        var gif = markerValue.merging(["failure_phase": "admission", "reason_code": code, "detected_format": "gif"]) { _, new in new }
+        let failure = try HistoryFileFailure.decode(payload("MFB_FILE_FAILURE", gif))
+        let retry = code == "gif_trailing_data" ? code : "gif_invalid_frame"
+        try require(failure?.userReason == localized("history.file_failure.reason.\(code)")
+                    && failure?.retryGuidance == localized("history.file_failure.retry.\(retry)"),
+                    "GIF admission reason or retry guidance lost")
+        gif["detected_format"] = "mp4"
+        try require(try HistoryFileFailure.decode(payload("MFB_FILE_FAILURE", gif))?.retryGuidance == localized("history.file_failure.retry.unknown"),
+                    "GIF retry instructions require verified GIF content")
+    }
     var incompleteMarker = markerValue
     incompleteMarker["detected_format"] = "jpeg"
     incompleteMarker["failure_phase"] = "encode_or_publish"

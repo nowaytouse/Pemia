@@ -50,6 +50,10 @@ pub struct LibraryAssetRecord {
     /// Adjacent XMP BLAKE3 proven inside the Photos-delivered original.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xmp_sidecar_blake3: Option<String>,
+    /// A verified MP4 to MOV stream copy with no sidecar. Also bound to the
+    /// matching submission and its archive preference when reading a checkpoint.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mov_stream_copy: bool,
     /// Source quarantine digest for a byte-identical Fast VID original (historical field name).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gif_source_quarantine_blake3: Option<String>,
@@ -72,12 +76,25 @@ pub(crate) struct PhotosRepairRecord {
 }
 
 impl LibraryAssetRecord {
+    #[must_use]
+    pub fn has_mov_stream_copy(&self) -> bool {
+        self.mov_stream_copy
+            && self.xmp_sidecar_blake3.is_none()
+            && self.gif_source_quarantine_blake3.is_none()
+            && self.gif_photos_quarantine_blake3.is_none()
+            && self
+                .library_blake3
+                .as_ref()
+                .is_some_and(|hash| hash != &self.blake3)
+    }
+
     /// Match original or XMP-enriched Photos bytes to the admitted sidecar.
     #[must_use]
     pub fn matches_original_xmp(&self, expected: Option<&str>) -> bool {
         self.xmp_sidecar_blake3.as_deref() == expected
             && match expected {
                 Some(_) => self.library_blake3.is_some(),
+                None if self.mov_stream_copy => self.has_mov_stream_copy(),
                 None => self
                     .library_blake3
                     .as_ref()
@@ -89,6 +106,16 @@ impl LibraryAssetRecord {
         &self,
         fast_vid_original: bool,
     ) -> Result<(), String> {
+        if self.mov_stream_copy
+            && (!fast_vid_original
+                || !self.has_mov_stream_copy()
+                || self
+                    .photos_uuid
+                    .as_deref()
+                    .is_none_or(|id| id.trim().is_empty()))
+        {
+            return Err("Invalid MOV delivery evidence".into());
+        }
         if let Some(photos) = &self.gif_photos_quarantine_blake3 {
             validate_submission_blake3("Photos original quarantine", photos)?;
             if self
@@ -3450,6 +3477,7 @@ mod tests {
                     quarantined: false,
                     photos_uuid: None,
                     library_blake3: None,
+                    mov_stream_copy: false,
                     xmp_sidecar_blake3: None,
                     gif_source_quarantine_blake3: None,
                     gif_photos_quarantine_blake3: None,
@@ -3461,6 +3489,7 @@ mod tests {
                     quarantined: false,
                     photos_uuid: None,
                     library_blake3: None,
+                    mov_stream_copy: false,
                     xmp_sidecar_blake3: None,
                     gif_source_quarantine_blake3: None,
                     gif_photos_quarantine_blake3: None,
@@ -4322,6 +4351,7 @@ mod tests {
                 quarantined: false,
                 photos_uuid: None,
                 library_blake3: None,
+                mov_stream_copy: false,
                 xmp_sidecar_blake3: None,
                 gif_source_quarantine_blake3: None,
                 gif_photos_quarantine_blake3: None,
@@ -4504,6 +4534,7 @@ mod tests {
                     quarantined: false,
                     photos_uuid: None,
                     library_blake3: None,
+                    mov_stream_copy: false,
                     xmp_sidecar_blake3: None,
                     gif_source_quarantine_blake3: None,
                     gif_photos_quarantine_blake3: None,
@@ -4515,6 +4546,7 @@ mod tests {
                     quarantined: false,
                     photos_uuid: None,
                     library_blake3: None,
+                    mov_stream_copy: false,
                     xmp_sidecar_blake3: None,
                     gif_source_quarantine_blake3: None,
                     gif_photos_quarantine_blake3: None,
@@ -4563,6 +4595,7 @@ mod tests {
                     quarantined: false,
                     photos_uuid: None,
                     library_blake3: None,
+                    mov_stream_copy: false,
                     xmp_sidecar_blake3: None,
                     gif_source_quarantine_blake3: None,
                     gif_photos_quarantine_blake3: None,
@@ -4574,6 +4607,7 @@ mod tests {
                     quarantined: false,
                     photos_uuid: None,
                     library_blake3: None,
+                    mov_stream_copy: false,
                     xmp_sidecar_blake3: None,
                     gif_source_quarantine_blake3: None,
                     gif_photos_quarantine_blake3: None,
@@ -4784,7 +4818,11 @@ pub enum FastImgEncodingParameters {
     /// Deliver an original resource without running an encoder.
     Gif,
     HevcMov,
-    AppleVid,
+    AppleVid {
+        // Tasks created before MOV normalization always retained the MP4 container.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        prefer_mov: bool,
+    },
     Jxl {
         jpeg_effort: u8,
         jpeg_effort_search: crate::runtime_config::JpegEffortSearch,
@@ -4804,6 +4842,14 @@ pub enum FastImgEncodingParameters {
 }
 
 impl FastImgProcessingContract {
+    #[must_use]
+    pub const fn prefers_mov(&self) -> bool {
+        matches!(
+            self.encoding,
+            FastImgEncodingParameters::AppleVid { prefer_mov: true }
+        )
+    }
+
     #[must_use]
     pub const fn admits_lossless_pixels(&self) -> bool {
         matches!(
@@ -4859,7 +4905,9 @@ impl FastImgProcessingContract {
             ));
         }
         match &self.encoding {
-            FastImgEncodingParameters::AppleVid if strategy == "apple-vid" && self.schema == 2 => {
+            FastImgEncodingParameters::AppleVid { .. }
+                if strategy == "apple-vid" && self.schema == 2 =>
+            {
                 Ok(())
             }
             FastImgEncodingParameters::Gif if strategy == "gif" => Ok(()),
@@ -5737,7 +5785,40 @@ impl WorkingCopyMarker {
         }
 
         let mut tier2_paths = BTreeSet::new();
+        let mut mov_submissions = BTreeSet::new();
+        if self.strategy == "apple-vid"
+            && self
+                .processing_contract
+                .as_ref()
+                .is_some_and(FastImgProcessingContract::prefers_mov)
+            && let Some(history) = self.photos_submission_history()
+        {
+            for (index, intent) in history.intents.iter().enumerate() {
+                if intent.kind == PhotosSubmissionKind::Original
+                    && !history.confirmed_unsent.contains(&index)
+                    && self.photos_library_path.is_some()
+                    && self.photos_library_path == intent.photos_library_path
+                    // Original submissions use the source-relative key even after a container change.
+                    && intent.output_rel == intent.source_rel
+                {
+                    mov_submissions.insert((
+                        intent.source_rel.as_str(),
+                        intent.source_blake3.as_str(),
+                        intent.output_blake3.as_str(),
+                    ));
+                }
+            }
+        }
         for asset in &self.tier2_imported_assets {
+            if asset.mov_stream_copy
+                && !mov_submissions.contains(&(
+                    asset.rel_path.as_str(),
+                    asset.blake3.as_str(),
+                    asset.library_blake3.as_deref().unwrap_or_default(),
+                ))
+            {
+                return Err("MOV delivery has no matching submission to the bound library".into());
+            }
             asset.validate_original_quarantine_binding(
                 crate::delivery_codec_strategy::FastVidOriginal::from_strategy(&self.strategy)
                     .is_some(),

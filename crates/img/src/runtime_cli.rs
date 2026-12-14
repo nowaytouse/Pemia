@@ -219,6 +219,8 @@ pub(super) struct RuntimeArgs {
     external_tool_snapshot: Option<bool>,
     #[arg(long, global = true, num_args = 1, require_equals = true, hide = true)]
     merge_xmp: Option<bool>,
+    #[arg(long, global = true, num_args = 1, require_equals = true, hide = true)]
+    prefer_mov: Option<bool>,
     #[command(flatten)]
     cache: runtime_config::cache_args::CacheArgs,
     #[command(flatten)]
@@ -245,6 +247,10 @@ pub(super) enum ConfigCommand {
 
 impl RuntimeArgs {
     pub(crate) fn validate_fast_strategy(&self, strategy: &str) -> Result<()> {
+        anyhow::ensure!(
+            self.prefer_mov.is_none() || strategy == "apple-vid",
+            "MOV preference requires regular Apple VID"
+        );
         anyhow::ensure!(
             self.merge_xmp.is_none()
                 || matches!(strategy, "jxl" | "gif" | "hevc-mov" | "apple-vid"),
@@ -485,6 +491,13 @@ impl RuntimeArgs {
             sources,
             source_chain,
             "img.quality_search",
+        );
+        apply(
+            self.prefer_mov,
+            &mut config.execution.prefer_mov,
+            sources,
+            source_chain,
+            "execution.prefer_mov",
         );
         apply(
             self.merge_xmp,

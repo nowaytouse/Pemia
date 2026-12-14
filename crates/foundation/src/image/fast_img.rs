@@ -1426,7 +1426,19 @@ fn safe_delete_modern_lossy_static_source_after_reverify_observed(
         .library_blake3
         .as_deref()
         .unwrap_or(claimed_blake3);
-    if library_blake3 != claimed_blake3 && import_proof.xmp_sidecar_blake3.is_none() {
+    if import_proof.mov_stream_copy
+        && (!import_proof.has_mov_stream_copy()
+            || crate::ffprobe::hvc1_container(source).map_err(std::io::Error::other)?
+                != Some(crate::format_detect::FormatKind::Mp4))
+    {
+        return Err(ImgQualityError::AnalysisError(
+            "MOV delivery source is not the verified hvc1 MP4".into(),
+        ));
+    }
+    if library_blake3 != claimed_blake3
+        && import_proof.xmp_sidecar_blake3.is_none()
+        && !import_proof.has_mov_stream_copy()
+    {
         return Err(ImgQualityError::AnalysisError(format!(
             "delete-gate 1 FAIL: Tier-2 archive original has no byte-identical Photos proof for {}; pixel equivalence alone cannot preserve its metadata or auxiliary resources",
             source.display()
@@ -2001,6 +2013,17 @@ fn reverify_modern_lossy_static_photos_custody_with(
             }
             let expected_library_blake3 = crate::fast_img_store::tier2_library_hash(asset)?;
             let mixed = matches!(mode, Tier2CleanupMode::AppleVid);
+            if asset.mov_stream_copy
+                && (!mixed
+                    || !asset.has_mov_stream_copy()
+                    || crate::ffprobe::hvc1_container(&probe.path)
+                        .map_err(std::io::Error::other)?
+                        != Some(crate::format_detect::FormatKind::Mov))
+            {
+                return Err(ImgQualityError::AnalysisError(
+                    "Expected verified hvc1 MOV in Photos".into(),
+                ));
+            }
             if matches!(mode, Tier2CleanupMode::AnimatedGif)
                 || (mixed && crate::media_meta_utils::is_verified_gif(&probe.path)?)
             {
@@ -2213,7 +2236,8 @@ fn verify_tier2_source_quarantine(source: &Path, receipt: &LibraryAssetRecord) -
     }
     // An enriched receipt binds three distinct files: source, XMP, and the
     // staged submission verified in Photos. Only direct imports submit source.
-    let staged = receipt.xmp_sidecar_blake3.is_some() && receipt.library_blake3.is_some();
+    let staged = receipt.has_mov_stream_copy()
+        || (receipt.xmp_sidecar_blake3.is_some() && receipt.library_blake3.is_some());
     if strict_photos_quarantine(source)? && (!staged || receipt.quarantined) {
         return Err(ImgQualityError::AnalysisError(
             "Tier-2 cleanup cannot prove a clean Photos submission for the marked source; originals retained".into(),
@@ -2531,10 +2555,14 @@ pub fn apply_tier2_library_assets_to_marker(
     Ok(())
 }
 
+// Source digest, exact Photos transport digest, and optional sidecar digest.
+// A missing sidecar here is an explicitly verified hvc1 stream copy.
+type StagedOriginals = BTreeMap<String, (String, String, Option<String>)>;
+
 fn checkpoint_tier2_library_assets(
     marker: &mut WorkingCopyMarker,
     library: &LibraryHandle,
-    enriched: &BTreeMap<String, (String, String, String)>,
+    enriched: &StagedOriginals,
 ) -> Result<()> {
     let mut library = library.clone();
     apply_tier2_enriched_delivery_proofs(&mut library, enriched)?;
@@ -4229,7 +4257,7 @@ fn import_modern_lossy_static_tier_with_checkpoint(
             _ => false,
         };
         let mov_originals = original_format.is_some() && !gif_originals;
-        let (extension, names) = if mov_originals {
+        let (mut extension, mut names) = if mov_originals {
             match crate::format_detect::movie_brand(&mut crate::io_utils::open_regular_nofollow(
                 &candidate.path,
             )?)? {
@@ -4244,6 +4272,81 @@ fn import_modern_lossy_static_tier_with_checkpoint(
         } else {
             ("gif", &gif_names)
         };
+        let mut remux = None;
+        if extension == "mp4"
+            && let Ok(sidecar) = &traced_xmp
+            && checkpoint
+                .as_deref()
+                .and_then(|m| m.processing_contract.as_ref())
+                .is_some_and(crate::pipeline::verification::FastImgProcessingContract::prefers_mov)
+        {
+            let prepare = || -> std::io::Result<Option<(PathBuf, String)>> {
+                let name = mov_transport_name(
+                    &candidate,
+                    mov_names.get(&candidate.rel_path).map(String::as_str),
+                    "mov",
+                )?;
+                let dir = staging.path().join(format!("mov-{index}"));
+                std::fs::create_dir(&dir)?;
+                let path = dir.join(name);
+                let Some(hash) = super::vid_delivery::prepare_hvc1_mov(
+                    &candidate.path,
+                    &candidate.blake3,
+                    &path,
+                    sidecar.as_deref(),
+                )
+                .map_err(std::io::Error::other)?
+                else {
+                    return Ok(None);
+                };
+                require_hvc1_video(&path)?;
+                #[cfg(target_os = "macos")]
+                clear_generated_import_quarantine(&path, &hash).map_err(std::io::Error::other)?;
+                Ok(Some((path, hash)))
+            };
+            match prepare() {
+                Ok(Some((path, hash))) if matches!(traced_xmp, Ok(None)) => {
+                    enriched_proofs.insert(
+                        candidate.rel_path.clone(),
+                        (candidate.blake3.clone(), hash.clone(), None),
+                    );
+                    import_candidates.push(PhotosImportCandidate {
+                        path,
+                        blake3: hash,
+                        ..candidate
+                    });
+                    continue;
+                }
+                Ok(Some(verified)) => {
+                    remux = Some(verified);
+                    extension = "mov";
+                    names = &mov_names;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    metadata_failures += 1;
+                    record_tier2_preparation_failure(
+                        &mut failures,
+                        previous.as_ref(),
+                        &candidate,
+                        "MOV staging failed",
+                    );
+                    log_file_failure_with_source_hash(
+                        "img",
+                        &candidate.path,
+                        &error.to_string(),
+                        Some("mov_preparation_failed"),
+                        FileFailurePhase::MetadataPreparation,
+                        Some(&candidate.blake3),
+                    );
+                    println!(
+                        "[FAIL    ]   {}: MOV staging failed: {error}",
+                        candidate.rel_path.escape_debug()
+                    );
+                    continue;
+                }
+            }
+        }
         let transport_name = names.get(&candidate.rel_path).map(String::as_str);
         if original_format.is_some() && !matches!(traced_xmp, Ok(Some(_))) {
             let transport = traced_xmp.and_then(|_| {
@@ -4392,11 +4495,16 @@ fn import_modern_lossy_static_tier_with_checkpoint(
                 require_animated_gif(&staged_path)?;
                 None
             } else if mov_originals {
+                let (movie, hash) = remux
+                    .as_ref()
+                    .map_or((&candidate.path, &source_hash_before), |(path, hash)| {
+                        (path, hash)
+                    });
                 let digest = crate::XmpMerger::write_mov_delivery(
-                    &candidate.path,
+                    movie,
                     &xmp_path,
                     &staged_path,
-                    &source_hash_before,
+                    hash,
                     &xmp_hash_before,
                 )?;
                 require_hvc1_video(&staged_path)?;
@@ -4480,7 +4588,11 @@ fn import_modern_lossy_static_tier_with_checkpoint(
             Ok((delivery_hash, xmp_hash)) => {
                 enriched_proofs.insert(
                     candidate.rel_path.clone(),
-                    (candidate.blake3.clone(), delivery_hash.clone(), xmp_hash),
+                    (
+                        candidate.blake3.clone(),
+                        delivery_hash.clone(),
+                        Some(xmp_hash),
+                    ),
                 );
                 import_candidates.push(PhotosImportCandidate {
                     path: staged_path,
@@ -4658,7 +4770,7 @@ fn reconcile_uncertain_tier2_imports(
     marker: &mut WorkingCopyMarker,
     base_paths: &BTreeSet<String>,
     candidates: &mut Vec<PhotosImportCandidate>,
-    enriched: &BTreeMap<String, (String, String, String)>,
+    enriched: &StagedOriginals,
     selected_library: Option<&Path>,
 ) -> Result<usize> {
     use crate::pipeline::verification::PhotosSubmissionKind;
@@ -4690,7 +4802,9 @@ fn reconcile_uncertain_tier2_imports(
             .collect::<BTreeMap<_, _>>();
         for asset in &held_receipts {
             if let Some(candidate) = candidate_index.get(asset.rel_path.as_str()) {
-                let current_xmp = enriched.get(&asset.rel_path).map(|(_, _, xmp)| xmp);
+                let current_xmp = enriched
+                    .get(&asset.rel_path)
+                    .and_then(|(_, _, xmp)| xmp.as_ref());
                 if asset.xmp_sidecar_blake3.as_ref() != current_xmp
                     || held[asset.rel_path.as_str()].iter().any(|intent| {
                         intent.source_blake3 != asset.blake3
@@ -4803,7 +4917,7 @@ fn record_tier2_preparation_failure(
 
 fn finish_tier2_import_report(
     mut library: LibraryHandle,
-    enriched_proofs: &BTreeMap<String, (String, String, String)>,
+    enriched_proofs: &StagedOriginals,
     failures: FailedSourceLog,
     metadata_failures: usize,
     expected: usize,
@@ -4837,7 +4951,7 @@ fn finish_tier2_import_report(
 
 fn apply_tier2_enriched_delivery_proofs(
     handle: &mut LibraryHandle,
-    enriched_proofs: &BTreeMap<String, (String, String, String)>,
+    enriched_proofs: &StagedOriginals,
 ) -> Result<()> {
     for asset in &mut handle.imported_assets {
         let Some((source_hash, delivery_hash, xmp_hash)) = enriched_proofs.get(&asset.rel_path)
@@ -4846,22 +4960,24 @@ fn apply_tier2_enriched_delivery_proofs(
         };
         if asset.blake3 != *delivery_hash {
             return Err(ImgQualityError::AnalysisError(format!(
-                "tier-2 XMP Photos proof drift for {}: expected={delivery_hash} actual={}",
+                "tier-2 staged Photos proof drift for {}: expected={delivery_hash} actual={}",
                 asset.rel_path, asset.blake3
             )));
         }
         asset.library_blake3 = Some(delivery_hash.clone());
-        asset.xmp_sidecar_blake3 = Some(xmp_hash.clone());
+        asset.xmp_sidecar_blake3.clone_from(xmp_hash);
+        asset.mov_stream_copy = xmp_hash.is_none();
         asset.blake3.clone_from(source_hash);
         tracing::info!(
             target: "photos_import",
-            event_id = "MFB-XMP-002",
+            event_id = if asset.mov_stream_copy { "PEMIA-MOV-001" } else { "MFB-XMP-002" },
             rel_path = %asset.rel_path,
             source_blake3 = %source_hash,
-            xmp_blake3 = %xmp_hash,
+            xmp_blake3 = ?xmp_hash,
+            mov_stream_copy = asset.mov_stream_copy,
             photos_delivery_blake3 = %delivery_hash,
             photos_uuid = asset.photos_uuid.as_deref().unwrap_or("<missing>"),
-            "tier-2 sidecar metadata delivered inside the verified Photos original"
+            "tier-2 staged media matched the Photos original"
         );
     }
     Ok(())
@@ -5021,7 +5137,7 @@ fn import_or_reconcile_modern_lossy_static_candidates(
     candidates: &[PhotosImportCandidate],
     selected_library: Option<&Path>,
     checkpoint: Option<&mut WorkingCopyMarker>,
-    enriched: &BTreeMap<String, (String, String, String)>,
+    enriched: &StagedOriginals,
 ) -> Result<LibraryHandle> {
     require_applescript_only_import_backend()?;
     // On macOS the native attempt reverified these receipts before backend handoff.
@@ -5054,7 +5170,7 @@ fn import_or_reconcile_original_candidates_with(
     candidates: &[PhotosImportCandidate],
     selected_library: Option<&Path>,
     mut checkpoint: Option<&mut WorkingCopyMarker>,
-    enriched: &BTreeMap<String, (String, String, String)>,
+    enriched: &StagedOriginals,
     run_candidate: &mut impl FnMut(
         &PhotosImportCandidate,
         Option<&mut crate::progress::PhotosImportProgress>,
@@ -5348,7 +5464,7 @@ fn photos_reconciliation_content_mismatch(detail: &str) -> bool {
 fn run_original_photos_submission_with(
     candidate: &PhotosImportCandidate,
     checkpoint: Option<&mut WorkingCopyMarker>,
-    enriched: &BTreeMap<String, (String, String, String)>,
+    enriched: &StagedOriginals,
     permit: Option<submission_checkpoint::AppleScriptSubmissionPermit>,
     run_import: impl FnOnce((PathBuf, String), &mut dyn FnMut() -> Result<()>) -> Result<String>,
 ) -> Result<String> {
@@ -5434,7 +5550,7 @@ fn import_or_reconcile_single_modern_lossy_candidate(
     selected_library: Option<&Path>,
     mut progress: Option<&mut crate::progress::PhotosImportProgress>,
     mut checkpoint: Option<&mut WorkingCopyMarker>,
-    enriched: &BTreeMap<String, (String, String, String)>,
+    enriched: &StagedOriginals,
     mut permit: Option<submission_checkpoint::AppleScriptSubmissionPermit>,
 ) -> Result<LibraryHandle> {
     let direct_library = selected_library;
@@ -7430,6 +7546,7 @@ where
                 gif_photos_quarantine_blake3: quarantine.gif_photos_quarantine_blake3,
                 photos_uuid: Some(verified_probe.probe.uuid.clone()),
                 library_blake3: None,
+                mov_stream_copy: false,
                 xmp_sidecar_blake3: None,
             })
         })();
@@ -9242,6 +9359,7 @@ fn library_handle_from_media_output_probes_with_pixel_verifier(
             gif_photos_quarantine_blake3: quarantine.gif_photos_quarantine_blake3,
             photos_uuid: Some(probe.uuid.clone()),
             library_blake3: final_library_blake3,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: None,
         });
         if let Some(verification) = &mut saved {
@@ -9340,6 +9458,7 @@ fn library_handle_from_batch_probes(
             library_blake3: None,
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: None,
         });
     }
@@ -11210,6 +11329,7 @@ mod tests {
                 library_blake3: None,
                 gif_source_quarantine_blake3: None,
                 gif_photos_quarantine_blake3: None,
+                mov_stream_copy: false,
                 xmp_sidecar_blake3: None,
             }],
             import_error_count: 0,
@@ -11220,7 +11340,7 @@ mod tests {
             (
                 "original-source".to_string(),
                 "enriched-delivery".to_string(),
-                "xmp-sidecar".to_string(),
+                Some("xmp-sidecar".to_string()),
             ),
         )]);
 
@@ -11940,6 +12060,51 @@ mod tests {
         };
         verify(&candidate.blake3)?;
         assert!(verify(blake3::hash(b"different").to_hex().as_str()).is_err());
+        if container == "mp4" && crate::ExiftoolBuilder::check_available() {
+            let mov = staging.path().join("normalized.mov");
+            let hash = crate::image::vid_delivery::prepare_hvc1_mov(
+                &source,
+                &candidate.blake3,
+                &mov,
+                None,
+            )?
+            .expect("ordinary synthetic hvc1 must be eligible for a stream copy");
+            let mut library = LibraryHandle {
+                imported_assets: vec![LibraryAssetRecord {
+                    rel_path: candidate.rel_path.clone(),
+                    blake3: hash.clone(),
+                    photos_uuid: Some(probe.uuid.clone()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            apply_tier2_enriched_delivery_proofs(
+                &mut library,
+                &BTreeMap::from([(
+                    candidate.rel_path.clone(),
+                    (candidate.blake3.clone(), hash, None),
+                )]),
+            )?;
+            let receipt = &library.imported_assets[0];
+            assert!(receipt.has_mov_stream_copy());
+            assert_eq!(receipt.blake3, candidate.blake3);
+            let check = |path: &Path| {
+                reverify_modern_lossy_static_photos_custody_with(
+                    Tier2CleanupMode::AppleVid,
+                    &library,
+                    &mut |_| {
+                        Ok(vec![FastImgLibraryAssetProbe {
+                            path: path.to_owned(),
+                            ..probe.clone()
+                        }])
+                    },
+                    &mut |_, _| Ok(false),
+                    &mut |_, _, _, _| {},
+                )
+            };
+            check(&mov)?;
+            assert!(check(&source).is_err());
+        }
         if crate::ExiftoolBuilder::check_available() {
             let xmp = dir.path().join("clip.xmp");
             let packet = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" photoshop:DateCreated="2020-10-01T01:02:03+08:00"/></rdf:RDF></x:xmpmeta>"#;
@@ -11964,6 +12129,7 @@ mod tests {
                     blake3: candidate.blake3.clone(),
                     photos_uuid: Some(probe.uuid.clone()),
                     library_blake3: Some(expected.to_hex().to_string()),
+                    mov_stream_copy: false,
                     xmp_sidecar_blake3: Some(digest.clone()),
                     ..Default::default()
                 }],
@@ -12284,6 +12450,7 @@ mod tests {
             library_blake3: None,
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: None,
         };
         apply_tier2_library_assets_to_marker(
@@ -12518,7 +12685,7 @@ mod tests {
                 (
                     original_source_hash.clone(),
                     candidates[1].blake3.clone(),
-                    "sidecar-hash".into(),
+                    Some("sidecar-hash".into()),
                 ),
             )]);
             let mut calls = Vec::new();
@@ -12829,7 +12996,7 @@ mod tests {
             (
                 source_hash.clone(),
                 candidate.blake3.clone(),
-                blake3::hash(b"synthetic XMP").to_hex().to_string(),
+                Some(blake3::hash(b"synthetic XMP").to_hex().to_string()),
             ),
         )]);
         let working_copy = marker.working_copy.clone();
@@ -13812,6 +13979,7 @@ mod tests {
                 rel_path: "clip.unknown".into(),
                 photos_uuid: Some("synthetic".into()),
                 blake3: source_hash,
+                mov_stream_copy: false,
                 xmp_sidecar_blake3: Some(sidecar_hash),
                 library_blake3: Some(blake3::hash(&delivered).to_hex().to_string()),
                 sync_status: "photos_local".into(),
@@ -13892,6 +14060,7 @@ mod tests {
             blake3: blake3::hash(raw).to_hex().to_string(),
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: Some(blake3::hash(packet).to_hex().to_string()),
             library_blake3: Some(digest),
             quarantined: blocked,
@@ -14061,6 +14230,7 @@ mod tests {
                 library_blake3: Some(delivered_hash),
                 gif_source_quarantine_blake3: None,
                 gif_photos_quarantine_blake3: None,
+                mov_stream_copy: false,
                 xmp_sidecar_blake3: Some(blake3::hash(xmp).to_hex().to_string()),
                 quarantined: true,
                 sync_status: "local".into(),
@@ -14813,6 +14983,7 @@ end mfbResolveAlbumComponent
             library_blake3: None,
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: None,
         });
         marker.blake3_log.insert(
@@ -15043,6 +15214,7 @@ end mfbResolveAlbumComponent
             library_blake3: None,
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: None,
         });
         let mut is_quarantined = |_path: &Path| Ok(false);
@@ -15081,6 +15253,7 @@ end mfbResolveAlbumComponent
             library_blake3: None,
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: None,
         };
         assert!(
@@ -15757,6 +15930,7 @@ end mfbResolveAlbumComponent
                 library_blake3: None,
                 gif_source_quarantine_blake3: None,
                 gif_photos_quarantine_blake3: None,
+                mov_stream_copy: false,
                 xmp_sidecar_blake3: None,
             });
         }
@@ -18712,6 +18886,7 @@ end mfbResolveAlbumComponent
             library_blake3: None,
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: None,
         };
         let err =
@@ -18735,6 +18910,7 @@ end mfbResolveAlbumComponent
                 quarantined: false,
                 photos_uuid: Some("uuid".to_string()),
                 library_blake3: None,
+                mov_stream_copy: false,
                 xmp_sidecar_blake3: None,
             }],
             import_error_count: 0,
@@ -18764,6 +18940,7 @@ end mfbResolveAlbumComponent
                 library_blake3: Some(blake3::hash(b"synthetic output").to_hex().to_string()),
                 gif_source_quarantine_blake3: None,
                 gif_photos_quarantine_blake3: None,
+                mov_stream_copy: false,
                 xmp_sidecar_blake3: Some(blake3::hash(bytes).to_hex().to_string()),
             }],
             ..Default::default()
@@ -18940,6 +19117,7 @@ end mfbResolveAlbumComponent
                     ),
                     gif_source_quarantine_blake3: None,
                     gif_photos_quarantine_blake3: None,
+                    mov_stream_copy: false,
                     xmp_sidecar_blake3: Some(blake3::hash(xmp_bytes).to_hex().to_string()),
                 },
             ],
@@ -19039,6 +19217,7 @@ end mfbResolveAlbumComponent
             library_blake3: Some(blake3::hash(b"synthetic output").to_hex().to_string()),
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: Some(crate::common_utils::calculate_blake3_hash(&xmp)?),
         };
         let mut removed = Vec::new();
@@ -19077,6 +19256,7 @@ end mfbResolveAlbumComponent
                 library_blake3: None,
                 gif_source_quarantine_blake3: None,
                 gif_photos_quarantine_blake3: None,
+                mov_stream_copy: false,
                 xmp_sidecar_blake3: None,
             }],
             ..Default::default()
@@ -19100,6 +19280,7 @@ end mfbResolveAlbumComponent
             library_blake3: None,
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: None,
         };
         let err =
@@ -19121,6 +19302,7 @@ end mfbResolveAlbumComponent
             library_blake3: None,
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: None,
         };
         let err =
@@ -19147,6 +19329,7 @@ end mfbResolveAlbumComponent
             library_blake3: None,
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: None,
         };
         proof.library_blake3 = Some("old-pixel-only-proof".to_string());
@@ -19203,6 +19386,7 @@ end mfbResolveAlbumComponent
             library_blake3: None,
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: None,
         };
 
@@ -19240,6 +19424,7 @@ end mfbResolveAlbumComponent
             library_blake3: Some("verified-photos-delivery".to_string()),
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: Some(crate::common_utils::calculate_blake3_hash(&sidecar).unwrap()),
         };
 
@@ -19264,6 +19449,7 @@ end mfbResolveAlbumComponent
             library_blake3: None,
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: None,
         };
         safe_delete_modern_lossy_static_source_after_reverify(&src_path, &proof).unwrap();

@@ -558,7 +558,7 @@ pub(super) fn repair_one(
 pub(super) fn try_import_originals(
     marker: &mut WorkingCopyMarker,
     candidates: &[super::PhotosImportCandidate],
-    enriched: &BTreeMap<String, (String, String, String)>,
+    enriched: &super::StagedOriginals,
     library: Option<&Path>,
 ) -> Result<Option<LibraryHandle>> {
     let profile = photos_import_metrics::Profile::start("native");
@@ -1929,7 +1929,7 @@ mod tests {
                     (
                         entry.blake3_entry.src.clone(),
                         entry.blake3_entry.out.clone(),
-                        xmp_hash.clone(),
+                        Some(xmp_hash.clone()),
                     ),
                 )
             })

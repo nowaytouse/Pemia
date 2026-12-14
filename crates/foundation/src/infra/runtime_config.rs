@@ -104,6 +104,8 @@ pub struct ExecutionPolicy {
     pub error_mode: BatchErrorMode,
     /// Regular JXL and Photos original delivery. Disabled keeps paired sources together.
     pub merge_xmp: bool,
+    /// Regular VID prefers a verified stream copy into `QuickTime` for eligible hvc1 MP4.
+    pub prefer_mov: bool,
     /// Pin and verify the external IMG tool runtime for the task.
     pub external_tool_snapshot: bool,
 }
@@ -113,6 +115,7 @@ impl Default for ExecutionPolicy {
         Self {
             error_mode: BatchErrorMode::default(),
             merge_xmp: true,
+            prefer_mov: true,
             external_tool_snapshot: false,
         }
     }

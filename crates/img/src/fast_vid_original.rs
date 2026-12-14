@@ -97,12 +97,30 @@ impl ArchiveAnimations {
     }
 }
 
+pub(super) fn report_mov_policy(enabled: bool) {
+    foundation::log_eprintln!(
+        "[SETTINGS] prefer_mov={enabled} • {}",
+        if enabled {
+            "hvc1 MP4 → MOV, stream copy only, verify all packets and timing or retain MP4"
+        } else {
+            "keep original hvc1 container"
+        }
+    );
+}
+
 pub(super) fn verify_local(
     options: FastImgRunOptions<'_>,
     original: FastVidOriginal,
 ) -> Result<()> {
     use foundation::delivery_codec_strategy::RegularLocalDestination;
+    use foundation::image::format_detect::FormatKind;
     let destination = RegularLocalDestination::requested()?;
+    let prefer_mov = options.strategy == "apple-vid"
+        && foundation::runtime_config::active().is_none_or(|config| config.execution.prefer_mov);
+    if options.strategy == "apple-vid" {
+        report_mov_policy(prefer_mov);
+    }
+    let mut live_photos = foundation::live_photo::LivePhotoScan::default();
     let label = original.label();
     validate_selection(options.input)?;
     let scope = FastImgInputScope::observe(options.input, options.recursive.0)?;
@@ -129,6 +147,9 @@ pub(super) fn verify_local(
             .map_err(anyhow::Error::from)
             .and_then(|()| probe_original(original, path))
         {
+            Ok(OriginalProbe::Eligible(_)) if live_photos.is_live(path)? => {
+                ignored.push((path.to_owned(), IgnoredReason::LivePhotoPairMember));
+            }
             Ok(OriginalProbe::Eligible(format)) if destination.is_some() && !options.dry_run.0 => {
                 eligible.push((source, format));
             }
@@ -142,7 +163,9 @@ pub(super) fn verify_local(
             Ok(OriginalProbe::Ignored(reason)) => ignored.push((path.to_owned(), reason)),
             Err(error) => {
                 failed += 1;
-                report_failure(path, &rel, &error.to_string());
+                let reason = error.to_string();
+                let hash = gif_failure_code(&reason).and_then(|_| source.content_blake3().ok());
+                report_admission_failure(path, &rel, &reason, hash.as_deref());
             }
         }
         Ok(())
@@ -151,6 +174,7 @@ pub(super) fn verify_local(
         source.verify_regular_file_unchanged()?;
     }
     witness.verify_unchanged()?;
+    live_photos.verify_unchanged()?;
     validate_selection(options.input)?;
     let mut delivered = 0;
     if let Some(destination) = destination.filter(|_| !eligible.is_empty()) {
@@ -164,6 +188,10 @@ pub(super) fn verify_local(
         };
         println!("[DELIVER ] verified VID originals: {}", output.display());
         let writer = foundation::metadata::ScannedCopyRoot::open(&output)?;
+        // Give existing MOVs their own names before considering same-stem MP4s.
+        if prefer_mov {
+            eligible.sort_by_key(|(_, format)| *format == FormatKind::Mp4);
+        }
         for (source, format) in eligible {
             foundation::batch_control::checkpoint()?;
             let rel = source.path().strip_prefix(&root)?;
@@ -174,11 +202,23 @@ pub(super) fn verify_local(
                 &output,
                 &writer,
                 options.delete_source.0,
+                prefer_mov,
             ) {
                 Ok(true) => delivered += 1,
                 Ok(false) => skipped += 1,
                 Err(error) => {
-                    report_failure(source.path(), &rel.to_string_lossy(), &error.to_string());
+                    let reason = error.to_string();
+                    super::log_file_failure_at_phase(
+                        "img",
+                        source.path(),
+                        &reason,
+                        None,
+                        super::FileFailurePhase::LocalVerification,
+                    );
+                    println!(
+                        "{}",
+                        fast_img_file_failure_line(&rel.to_string_lossy(), &reason)
+                    );
                     failed += 1;
                 }
             }
@@ -205,9 +245,44 @@ fn deliver_local_original(
     root: &Path,
     writer: &foundation::metadata::ScannedCopyRoot,
     delete: bool,
+    prefer_mov: bool,
 ) -> Result<bool> {
+    use foundation::image::format_detect::FormatKind;
     use foundation::metadata::find_xmp_and_aae;
     use foundation::pipeline::verification::FinalInputObservation;
+    source.verify_regular_file_unchanged()?;
+    let original = FinalInputObservation::capture(source.path())?;
+    let companions = find_xmp_and_aae(source.path())?;
+    let mut temporary = None;
+    let mut prepared = None;
+    if prefer_mov && format == FormatKind::Mp4 && companions.aae.is_none() {
+        let destination = root.join(relative.with_extension("mov"));
+        // Never replace a real MOV or overwrite an in-place, mislabeled MP4.
+        if destination.try_exists()? {
+            foundation::log_eprintln!(
+                "[KEEP    ] MOV destination occupied, preserving the MP4 container"
+            );
+        } else {
+            let stage = tempfile::tempdir()?;
+            let path = stage.path().join("delivery.mov");
+            if let Some(hash) = foundation::image::vid_delivery::prepare_hvc1_mov(
+                source.path(),
+                original.blake3(),
+                &path,
+                companions.xmp.as_deref(),
+            )? {
+                let observed = FinalInputObservation::capture(&path)?;
+                anyhow::ensure!(observed.blake3() == hash, "MOV changed before publication");
+                prepared = Some(observed);
+                temporary = Some(stage);
+            }
+        }
+    }
+    let format = if prepared.is_some() {
+        FormatKind::Mov
+    } else {
+        format
+    };
     let extension = match format {
         foundation::image::format_detect::FormatKind::Gif => "gif",
         foundation::image::format_detect::FormatKind::Mov => "mov",
@@ -223,28 +298,36 @@ fn deliver_local_original(
         relative.with_extension(extension)
     };
     let output = root.join(&target);
-    source.verify_regular_file_unchanged()?;
-    let original = FinalInputObservation::capture(source.path())?;
     if source.path() == output {
         // An already correctly named original is the only copy in this delivery mode.
         return Ok(false);
     }
-    let companions = find_xmp_and_aae(source.path())?;
-    let published = writer.publish(&target, &original)?;
+    original.verify_unchanged()?;
+    let deliverable = prepared.as_ref().unwrap_or(&original);
+    let published = writer.publish(&target, deliverable)?;
     for path in companions.xmp.iter().chain(companions.aae.iter()) {
         let rel = target.with_extension(path.extension().context("invalid companion name")?);
-        writer.publish(&rel, &FinalInputObservation::capture(path)?)?;
+        if root.join(&rel) != *path {
+            writer.publish(&rel, &FinalInputObservation::capture(path)?)?;
+        }
     }
     if delete {
         let delivery = FinalInputObservation::capture(&output)?;
         anyhow::ensure!(
-            original.blake3() == delivery.blake3(),
+            deliverable.blake3() == delivery.blake3(),
             "VID copy differs; source retained"
         );
         original.verify_unchanged()?;
         source.verify_regular_file_unchanged()?;
-        foundation::conversion::safe_delete_original(source.path(), &output, 1)?;
+        foundation::checkpoint::safe_delete_original_observed(
+            source.path(),
+            &output,
+            1,
+            &original,
+            &delivery,
+        )?;
     }
+    drop(temporary);
     Ok(published || delete)
 }
 
@@ -409,16 +492,31 @@ fn record_failure(
             tracing::warn!(target: "fast_vid", source_rel = rel, %error, "Fast VID failure hash unavailable");
         }
     }
-    report_failure(source.path(), rel, reason);
+    report_admission_failure(
+        source.path(),
+        rel,
+        reason,
+        failures.hashes.get(rel).map(String::as_str),
+    );
 }
 
-fn report_failure(path: &Path, rel: &str, reason: &str) {
-    super::log_file_failure_at_phase(
+pub(super) fn gif_failure_code(reason: &str) -> Option<&'static str> {
+    match reason {
+        "End-Code Not Found" => Some("gif_missing_end_code"),
+        "additional non-padding data follows the GIF trailer" => Some("gif_trailing_data"),
+        "GIF palette index out of bounds" => Some("gif_palette_index"),
+        _ => None,
+    }
+}
+
+fn report_admission_failure(path: &Path, rel: &str, reason: &str, hash: Option<&str>) {
+    super::log_file_failure_with_source_hash(
         "img",
         path,
         reason,
-        None,
+        gif_failure_code(reason),
         super::FileFailurePhase::Admission,
+        hash,
     );
     println!("{}", fast_img_file_failure_line(rel, reason));
 }
@@ -433,6 +531,31 @@ mod tests {
     const HEADER: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff";
     const FRAME: &[u8] = b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00";
     const FRAME_2: &[u8] = b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00";
+
+    #[test]
+    fn gif_admission_failures_keep_distinct_causes_without_accepting_corrupt_streams() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("misnamed.mp4");
+        let missing_end = [&FRAME[..11], &[1, 4, 0]].concat();
+        let bad_index = [&FRAME[..12], &[0x54, 1, 0]].concat();
+        for (frame, trailer, code) in [
+            (
+                missing_end.as_slice(),
+                b";".as_slice(),
+                "gif_missing_end_code",
+            ),
+            (FRAME, b";payload", "gif_trailing_data"),
+            (bad_index.as_slice(), b";", "gif_palette_index"),
+        ] {
+            fs::write(&path, [HEADER, FRAME, frame, trailer].concat())?;
+            let err = foundation::media_meta_utils::gif_motion(&path)
+                .err()
+                .context("corrupt GIF passed the motion check")?;
+            assert_eq!(gif_failure_code(&err.to_string()), Some(code), "{err}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn local_original_custody_uses_verified_content_and_explicit_deletion() -> Result<()> {
@@ -458,6 +581,7 @@ mod tests {
                 &output_root,
                 &writer,
                 delete,
+                true,
             )
         };
         let output = output_root.join("animated.gif");
@@ -477,6 +601,7 @@ mod tests {
             FormatKind::Gif,
             &output_root,
             &writer,
+            true,
             true
         )?);
         assert_eq!(fs::read(output)?, bytes);

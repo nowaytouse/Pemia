@@ -507,6 +507,42 @@ fn append_nuclear_repair_exiftool(
 // Rationale: This function handles complex, sequential initialization or
 // business logic where further fragmentation would hinder readability and
 // maintainability.
+// Rewriting XMP tag by tag can truncate long lists or drop unknown namespaces.
+// Mixed PNG text and orientation still need the normal field mapping.
+fn standalone_png_xmp(src: &Path) -> io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let mut packet = None;
+    let mixed = crate::image::png_validation::inspect_chunks(src, |kind, len, reader| {
+        if !matches!(kind, b"iTXt" | b"zTXt" | b"tEXt") {
+            return Ok(false);
+        }
+        if kind != b"iTXt"
+            || packet.is_some()
+            || len as usize > crate::constants::PNG_TEXT_CHUNK_SIZE_LIMIT
+        {
+            return Ok(true);
+        }
+        let mut data = vec![0; len as usize];
+        reader.read_exact(&mut data)?;
+        reader.seek_relative(-i64::from(len))?;
+        let Some(raw) = data.strip_prefix(b"XML:com.adobe.xmp\0\0\0\0\0") else {
+            return Ok(true);
+        };
+        if raw.is_empty()
+            || raw.contains(&0)
+            || raw
+                .windows(11)
+                .any(|w| w.eq_ignore_ascii_case(b"orientation"))
+        {
+            return Ok(true);
+        }
+        packet = Some(raw.to_vec());
+        Ok(false)
+    })
+    .map_err(io::Error::other)?;
+    Ok(if mixed { None } else { packet })
+}
+
 fn preserve_internal_core(src: &Path, dst: &Path) -> io::Result<()> {
     if !is_exiftool_available() {
         static WARNED: OnceLock<()> = OnceLock::new();
@@ -579,6 +615,20 @@ fn preserve_internal_core(src: &Path, dst: &Path) -> io::Result<()> {
         .arg("LargeFileSupport=1")
         .overwrite_original();
     append_source_metadata_copy_args(&mut builder, src, is_jxl_output)?;
+    let packet = if is_jxl_output
+        && matches!(
+            crate::format_detect::detect_true_format(src),
+            Ok(crate::format_detect::FormatKind::Png)
+        )
+        && let Some(packet) = standalone_png_xmp(src)?
+        && super::validate_appendable_jxl_container(dst)
+            .is_ok_and(|c| c.jbrd.is_none() && c.xml_box_count <= 1)
+    {
+        builder.arg("--XMP:all").arg("-XMP=");
+        Some(packet)
+    } else {
+        None
+    };
 
     if !jxl_already_has_icc {
         // Non-JXL OR JXL without embedded ICC: inject via ExifTool as fallback
@@ -673,6 +723,14 @@ fn preserve_internal_core(src: &Path, dst: &Path) -> io::Result<()> {
         audit_exiftool_output("exiftool metadata repair", &output);
     }
 
+    if let Some(packet) = packet
+        && (output.status.success()
+            || super::delivery_policy::exiftool_output_indicates_no_source_tags(&output))
+    {
+        let mut temp = tempfile::Builder::new().suffix(".xmp").tempfile()?;
+        std::io::Write::write_all(&mut temp, &packet)?;
+        super::append_effort_xmp_overlay(temp.path(), dst, &blake3::hash(&packet).to_hex())?;
+    }
     if !output.status.success() {
         if super::delivery_policy::exiftool_output_indicates_no_source_tags(&output) {
             crate::media_conversion_gate::delivery_metadata_batch_audit(

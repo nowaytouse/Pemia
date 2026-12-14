@@ -884,6 +884,7 @@ mod tests {
                     .to_hex()
                     .to_string(),
             ),
+            mov_stream_copy: false,
             xmp_sidecar_blake3: Some(xmp_hash.clone()),
             ..Default::default()
         };

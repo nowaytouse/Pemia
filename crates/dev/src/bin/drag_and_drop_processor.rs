@@ -257,6 +257,8 @@ struct Args {
     external_tool_snapshot: Option<bool>,
     #[arg(long, num_args = 1, require_equals = true, hide = true)]
     merge_xmp: Option<bool>,
+    #[arg(long, num_args = 1, require_equals = true, hide = true)]
+    prefer_mov: Option<bool>,
 
     /// Standard image batch policy; FastImg retains its checkpointed handling.
     #[arg(long, value_enum)]
@@ -695,6 +697,11 @@ fn validate_photos_route(args: &Args) -> Result<()> {
 
 fn validate_media_options(args: &Args) -> Result<()> {
     validate_photos_route(args)?;
+    anyhow::ensure!(
+        args.prefer_mov.is_none()
+            || (args.mode == LaunchMode::FastVid && args.delivery_strategy() == Some("apple-vid")),
+        "MOV preference requires regular Apple VID"
+    );
     anyhow::ensure!(
         args.merge_xmp.is_none()
             || (args.mode == LaunchMode::FastImg
@@ -2967,6 +2974,9 @@ fn push_external_tool_snapshot_arg(command: &mut Vec<String>, args: &Args) {
 
 fn push_img_policy_args(command: &mut Vec<String>, args: &Args) -> Result<()> {
     push_external_tool_snapshot_arg(command, args);
+    if let Some(enabled) = args.prefer_mov {
+        command.push(format!("--prefer-mov={enabled}"));
+    }
     if let Some(enabled) = args.merge_xmp {
         command.push(format!("--merge-xmp={enabled}"));
     }
@@ -5690,6 +5700,35 @@ mod tests {
                 let mut forwarded = vec![];
                 push_img_policy_args(&mut forwarded, &args)?;
                 assert!(forwarded.iter().any(|arg| arg == "--merge-xmp=false"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mov_preference_reaches_regular_vid_only() -> Result<()> {
+        for (mode, strategy, supported) in [
+            ("fast-vid", "apple-vid", true),
+            ("fast-vid", "distribution-vid", false),
+            ("fast-img", "jxl", false),
+        ] {
+            let mut args = Args::try_parse_from([
+                "pemia",
+                "--mode",
+                mode,
+                "--strategy",
+                strategy,
+                "--prefer-mov=false",
+                "synthetic",
+            ])?;
+            for photos in [false, true] {
+                args.shortest_path = photos;
+                assert_eq!(validate_media_options(&args).is_ok(), supported);
+                if supported {
+                    let mut forwarded = vec![];
+                    push_img_policy_args(&mut forwarded, &args)?;
+                    assert!(forwarded.iter().any(|arg| arg == "--prefer-mov=false"));
+                }
             }
         }
         Ok(())
@@ -12176,6 +12215,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
             performance: Default::default(),
             cache: Default::default(),
             merge_xmp: None,
+            prefer_mov: None,
             external_tool_snapshot: None,
             img_fallback_policy: None,
             img_tool_policy: None,
@@ -12303,6 +12343,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
                 performance: Default::default(),
                 cache: Default::default(),
                 merge_xmp: None,
+                prefer_mov: None,
                 external_tool_snapshot: None,
                 img_fallback_policy: None,
                 img_tool_policy: None,
@@ -12371,6 +12412,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
             performance: Default::default(),
             cache: Default::default(),
             merge_xmp: None,
+            prefer_mov: None,
             external_tool_snapshot: None,
             img_fallback_policy: None,
             img_tool_policy: None,
@@ -12461,6 +12503,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
                 performance: Default::default(),
                 cache: Default::default(),
                 merge_xmp: None,
+                prefer_mov: None,
                 external_tool_snapshot: None,
                 img_fallback_policy: None,
                 img_tool_policy: None,

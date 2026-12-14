@@ -2061,6 +2061,7 @@ fn tier2_cleanup_prunes_only_verified_source_directories() -> Result<()> {
         quarantined: false,
         photos_uuid: Some("uuid".to_string()),
         library_blake3: None,
+        mov_stream_copy: false,
         xmp_sidecar_blake3: None,
         gif_source_quarantine_blake3: None,
         gif_photos_quarantine_blake3: None,

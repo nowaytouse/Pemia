@@ -4730,6 +4730,7 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
             rel_path: "animation.mp4".into(),
             blake3: hash.clone(),
             library_blake3: Some(blake3::hash(b"delivered GIF").to_hex().to_string()),
+            mov_stream_copy: false,
             xmp_sidecar_blake3: Some(blake3::hash(b"sidecar").to_hex().to_string()),
             photos_uuid: Some("synthetic-uuid".into()),
             sync_status: "photos_local".into(),
@@ -6936,6 +6937,7 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
                     .to_hex()
                     .to_string(),
             ),
+            mov_stream_copy: false,
             xmp_sidecar_blake3: Some(xmp_hash.clone()),
             ..Default::default()
         };

@@ -297,6 +297,19 @@ pub(crate) fn verify_output_embedded_metadata_with_explicit_xmp(
 ) -> io::Result<()> {
     output_audit::verify_output_embedded_metadata_with_explicit_xmp(src, xmp, dst)
 }
+
+// The MP4 and MOV are compared before an optional XMP merge. Sidecars
+// are verified independently against the final transport or copied locally.
+pub(crate) fn verify_remux_metadata(src: &Path, dst: &Path) -> io::Result<()> {
+    output_audit::verify_output_embedded_metadata_with_discovery(
+        src,
+        dst,
+        MetadataOutputPolicy::PreserveSource,
+        &|_| Ok(None),
+    )
+    .map(|_| ())
+}
+
 pub use output_audit::{
     MetadataOutputPolicy, OutputMetadataAudit, embedded_metadata_is_clear,
     has_embedded_icc_profile, verify_output_embedded_metadata,

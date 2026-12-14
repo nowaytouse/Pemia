@@ -4761,7 +4761,9 @@ fn fast_img_processing_contract(
         },
         "gif" => FastImgEncodingParameters::Gif,
         "hevc-mov" => FastImgEncodingParameters::HevcMov,
-        "apple-vid" => FastImgEncodingParameters::AppleVid,
+        "apple-vid" => FastImgEncodingParameters::AppleVid {
+            prefer_mov: config.execution.prefer_mov,
+        },
         _ => anyhow::bail!("unsupported fast-img strategy for processing contract: {strategy}"),
     };
     let contract = FastImgProcessingContract {
@@ -5581,12 +5583,18 @@ fn fast_img_validate_processing_contract(
         FastImgEncodingParameters::Avif { .. } => "avif",
         FastImgEncodingParameters::Gif => "gif",
         FastImgEncodingParameters::HevcMov => "hevc-mov",
-        FastImgEncodingParameters::AppleVid => "apple-vid",
+        FastImgEncodingParameters::AppleVid { .. } => "apple-vid",
     };
     current
         .validate(current_strategy)
         .map_err(anyhow::Error::msg)?;
     if !saved.matches_current_settings(current) {
+        if saved.prefers_mov() != current.prefers_mov() {
+            return Err(resume_admission::SettingsError::Changed(format!(
+                "Archive > Prefer MOV changed. Set it to {} to resume this task, or start a separate task.",
+                if saved.prefers_mov() { "on" } else { "off" }
+            )).into());
+        }
         if saved.keep_xmp_pairs != current.keep_xmp_pairs {
             return Err(resume_admission::SettingsError::Changed(
                 "XMP merge setting changed. Restore the previous Archive setting or start a separate task.".into()
@@ -6273,7 +6281,7 @@ fn scan_fast_img_sources_unchecked(
                             foundation::image::png_validation::PNG_TRAILING_DATA => {
                                 Some("png_trailing_data")
                             }
-                            _ => None,
+                            other => fast_vid_original::gif_failure_code(other),
                         };
                         log_file_failure_with_source_hash(
                             "img",
@@ -7122,6 +7130,9 @@ fn run_fast_img_with_format_resolver(
     }
     let processing_contract =
         fast_img_active_processing_contract(strategy, archive, allow_expert_options)?;
+    if strategy == "apple-vid" {
+        fast_vid_original::report_mov_policy(processing_contract.prefers_mov());
+    }
     if strategy != "avif" {
         foundation::log_eprintln!(
             "[SETTINGS] merge_xmp={} • {}",
@@ -18495,6 +18506,7 @@ mod fast_img_hardening_tests {
                 sync_status: "local".to_owned(),
                 quarantined: false,
                 library_blake3: None,
+                mov_stream_copy: false,
                 xmp_sidecar_blake3: None,
                 gif_source_quarantine_blake3: None,
                 gif_photos_quarantine_blake3: None,
@@ -23675,6 +23687,7 @@ mod fast_img_hardening_tests {
             quarantined: false,
             photos_uuid: Some("UUID-A/L0/001".to_string()),
             library_blake3: None,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: None,
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,
@@ -25129,6 +25142,7 @@ mod fast_img_hardening_tests {
                 quarantined: false,
                 photos_uuid: Some("UUID-A".to_string()),
                 library_blake3: None,
+                mov_stream_copy: false,
                 xmp_sidecar_blake3: None,
                 gif_source_quarantine_blake3: None,
                 gif_photos_quarantine_blake3: None,
