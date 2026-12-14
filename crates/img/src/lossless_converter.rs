@@ -1119,7 +1119,7 @@ pub fn convert_to_jxl(
     let is_genuine_png = foundation::image::png_validation::is_true_png(input)?;
     let source_semantics = detect_jxl_source_semantics(input)?;
 
-    if should_skip_small_png(options.force(), is_genuine_png, input_size) {
+    if should_skip_small_png(input, options.force(), is_genuine_png, input_size)? {
         if options.verbose() {
             log_skip!(
                 &foundation::media_conversion_gate::path_file_name_for_log(input),
@@ -1524,8 +1524,16 @@ pub fn convert_to_jxl(
     }
 }
 
-const fn should_skip_small_png(force: bool, is_genuine_png: bool, input_size: u64) -> bool {
-    !force && is_genuine_png && input_size < crate::constants::SMALL_PNG_THRESHOLD_BYTES
+fn should_skip_small_png(
+    input: &Path,
+    force: bool,
+    is_genuine_png: bool,
+    input_size: u64,
+) -> Result<bool> {
+    Ok(!force
+        && is_genuine_png
+        && input_size < crate::constants::SMALL_PNG_THRESHOLD_BYTES
+        && foundation::image::png_validation::archival_hdr(input)?.is_none())
 }
 
 /// Returns `(temp_output_path, output_size_bytes)` on success.
@@ -7772,11 +7780,26 @@ mod tests {
     }
 
     #[test]
-    fn small_png_skip_uses_detected_content_not_suffix() {
-        let small = crate::constants::SMALL_PNG_THRESHOLD_BYTES - 1;
-        assert!(should_skip_small_png(false, true, small));
-        assert!(!should_skip_small_png(false, false, small));
-        assert!(!should_skip_small_png(true, true, small));
+    fn small_png_skip_uses_detected_content_not_suffix() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("still.dat");
+        for transfer in [13, 16, 18] {
+            let mut png = png::Encoder::new(std::fs::File::create(&path)?, 1, 1);
+            png.set_color(png::ColorType::Rgb);
+            png.set_depth(png::BitDepth::Sixteen);
+            let mut writer = png.write_header()?;
+            writer.write_chunk(png::chunk::cICP, &[9, transfer, 0, 1])?;
+            writer.write_image_data(&[0; 6])?;
+            writer.finish()?;
+            let size = path.metadata()?.len();
+            assert_eq!(
+                should_skip_small_png(&path, false, true, size)?,
+                transfer == 13
+            );
+            assert!(!should_skip_small_png(&path, false, false, size)?);
+            assert!(!should_skip_small_png(&path, true, true, size)?);
+        }
+        Ok(())
     }
 
     #[test]

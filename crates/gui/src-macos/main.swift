@@ -8225,7 +8225,8 @@ private struct BatchResults {
         guard !totals.isEmpty else { return nil }
         if let stop = exitWithoutCounts { return localized("result.no_file_counts.detail", stop.pipeline.uppercased(), String(stop.code)) }
         if isIncomplete { return localized("result.incomplete") }
-        let count = { (value: Int?) in value.map(String.init) ?? localized("result.unknown") }
+        let unknown = localized("result.unknown")
+        let count = { (value: Int?) in value.map(String.init) ?? unknown }
         let counts = (0..<4).map { field in
             count(invalid ? nil : processingCountTotal(totals.values.map { $0[field] }))
         }

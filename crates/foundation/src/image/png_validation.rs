@@ -1,9 +1,7 @@
 //! PNG genuineness validation and heuristic policy.
 //!
-//! Genuine PNG media receive full exemption: always treated as lossless, encoded
-//! to JXL at default effort 10 (or an explicit production effort) with no file-size
-//! gate. PNG quantization heuristics are
-//! retained but disabled by default (`MFB_ENABLE_PNG_HEURISTIC`).
+//! Genuine PNGs are treated as lossless regardless of file size.
+//! PNG quantization heuristics are disabled by default (`MFB_ENABLE_PNG_HEURISTIC`).
 
 use crate::unified_error::{ImgQualityError, Result};
 use std::io::BufReader;
@@ -34,7 +32,9 @@ pub fn has_matching_chunk(path: &Path, mut matches: impl FnMut(&[u8]) -> bool) -
 
 /// Restrict HDR replacement to a single explicit full-range Rec.2100 RGB declaration.
 /// Competing profiles, mastering data and auxiliary chunks need independent proofs.
-pub(super) fn archival_hdr(path: &Path) -> Result<Option<[u8; 4]>> {
+/// # Errors
+/// Returns an error if the PNG chunk inventory cannot be read.
+pub fn archival_hdr(path: &Path) -> Result<Option<[u8; 4]>> {
     use std::io::Read;
     let mut transfer = None;
     let mut pixels = false;
