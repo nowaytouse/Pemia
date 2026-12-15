@@ -504,6 +504,34 @@ fn append_nuclear_repair_exiftool(
     Ok(())
 }
 
+// Only an existing mapping or a bounded, plain identifier can enter an XML name.
+// ExifTool normalizes punctuation in known PNG keywords (e.g. Thumb::URI).
+fn png_overlay_field(keyword: &[u8]) -> Option<(String, String)> {
+    if !(1..=79).contains(&keyword.len()) || !keyword.is_ascii() {
+        return None;
+    }
+    let identifier: String = keyword
+        .iter()
+        .copied()
+        .filter(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .map(char::from)
+        .collect();
+    if let Some((png, xmp)) = super::PNG_TO_XMP
+        .iter()
+        .find(|(key, _)| key[4..].eq_ignore_ascii_case(&identifier))
+    {
+        let mut name = xmp.strip_prefix("XMP-")?.to_owned();
+        if let Some(dc) = name.strip_prefix("dc:") {
+            // Dublin Core property names start with a lowercase letter.
+            let lower = dc.get(..1)?.to_ascii_lowercase();
+            name.replace_range(3..4, &lower);
+        }
+        return Some((name, png[4..].to_owned()));
+    }
+    (identifier.len() == keyword.len())
+        .then(|| (format!("pemiaPNG:Text{identifier}Value"), identifier))
+}
+
 // Keep the complete packet, including unknown namespaces and long lists.
 // Preserve simple companion text in a separate, independently reproducible packet.
 pub(super) fn png_xmp_packets(src: &Path) -> io::Result<Vec<Vec<u8>>> {
@@ -520,8 +548,8 @@ pub(super) fn png_xmp_packets(src: &Path) -> io::Result<Vec<Vec<u8>>> {
             let value = bits.iter().map(u8::to_string).collect::<Vec<_>>().join(" ");
             return Ok(text
                 .insert(
-                    "pemiaPNG:TextSignificantBitsValue",
-                    ("SignificantBits", value),
+                    "pemiaPNG:TextSignificantBitsValue".to_owned(),
+                    ("SignificantBits".to_owned(), value),
                 )
                 .is_some());
         }
@@ -541,19 +569,16 @@ pub(super) fn png_xmp_packets(src: &Path) -> io::Result<Vec<Vec<u8>>> {
         if keyword != b"XML:com.adobe.xmp" {
             // Keep the original XMP verbatim, even when text was compressed or
             // the camera and a later editor supplied different values.
-            let (tag, literal) = match keyword {
-                b"Software" => ("xmp:CreatorTool", "Software"),
-                b"Source" => ("dc:source", "Source"),
-                b"Title" => ("dc:title", "Title"),
-                b"Description" => ("dc:description", "Description"),
-                b"Comment" => ("exif:UserComment", "Comment"),
-                b"Creation Time" => ("xmp:CreateDate", "CreationTime"),
-                _ => return Ok(true),
+            let Some((tag, literal)) = png_overlay_field(keyword) else {
+                return Ok(true);
             };
             let Some(value) = crate::image::png_validation::plain_text(kind, payload, &mut budget)?
             else {
                 return Ok(true);
             };
+            if text.len() >= super::PNG_TO_XMP.len() + super::MAX_ADDITIONAL_PNG_FIELDS {
+                return Ok(true);
+            }
             return Ok(text.insert(tag, (literal, value)).is_some());
         }
         if kind != b"iTXt" || packet.is_some() {
@@ -583,21 +608,42 @@ pub(super) fn png_xmp_packets(src: &Path) -> io::Result<Vec<Vec<u8>>> {
         r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:exif="http://ns.adobe.com/exif/1.0/" xmlns:pemiaPNG="https://github.com/nowaytouse/Pemia/ns/png-text/1.0/">"#,
     );
     for (tag, (literal, value)) in text {
-        let independent;
-        let tag = if raw
-            .windows(tag.len())
-            .any(|w| w.eq_ignore_ascii_case(tag.as_bytes()))
+        let tag = if !tag.starts_with("pemiaPNG:")
+            && raw
+                .windows(tag.len())
+                .any(|w| w.eq_ignore_ascii_case(tag.as_bytes()))
         {
-            independent = format!("pemiaPNG:Text{literal}Value");
-            independent.as_str()
+            format!("pemiaPNG:Text{literal}Value")
         } else {
             tag
         };
+        let value = if tag == "xmp:CreateDate"
+            && let Ok(date) = chrono::DateTime::parse_from_rfc2822(&value)
+        {
+            date.to_rfc3339()
+        } else {
+            value
+        };
         let escaped = quick_xml::escape::escape(&value);
-        write!(overlay, "<{tag}>{escaped}</{tag}>").map_err(io::Error::other)?;
+        match tag.as_str() {
+            "dc:creator" => write!(overlay, "<dc:creator><rdf:Seq><rdf:li>{escaped}</rdf:li></rdf:Seq></dc:creator>"),
+            "dc:rights" => write!(overlay, r#"<dc:rights><rdf:Alt><rdf:li xml:lang="x-default">{escaped}</rdf:li></rdf:Alt></dc:rights>"#),
+            _ => write!(overlay, "<{tag}>{escaped}</{tag}>"),
+        }.map_err(io::Error::other)?;
     }
     overlay.push_str("</rdf:Description></rdf:RDF></x:xmpmeta>");
     Ok(vec![raw, overlay.into_bytes()])
+}
+
+pub(super) fn png_trailer_packet(src: &Path) -> io::Result<Option<Vec<u8>>> {
+    use base64::Engine;
+    let Some(tail) =
+        crate::image::png_validation::archive_trailer(src).map_err(io::Error::other)?
+    else {
+        return Ok(None);
+    };
+    let data = base64::engine::general_purpose::STANDARD.encode(tail);
+    Ok(Some(format!(r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:pemiaPNG="https://github.com/nowaytouse/Pemia/ns/png-text/1.0/" pemiaPNG:TrailerBase64="{data}"/></rdf:RDF></x:xmpmeta>"#).into_bytes()))
 }
 
 fn preserve_internal_core(src: &Path, dst: &Path) -> io::Result<()> {
@@ -671,11 +717,12 @@ fn preserve_internal_core(src: &Path, dst: &Path) -> io::Result<()> {
         .arg("-api")
         .arg("LargeFileSupport=1")
         .overwrite_original();
-    let packets = if is_jxl_output
+    let png_to_jxl = is_jxl_output
         && matches!(
             crate::format_detect::detect_true_format(src),
             Ok(crate::format_detect::FormatKind::Png)
-        )
+        );
+    let mut packets = if png_to_jxl
         && super::validate_appendable_jxl_container(dst)
             .is_ok_and(|c| c.jbrd.is_none() && c.xml_box_count <= 1)
     {
@@ -700,11 +747,7 @@ fn preserve_internal_core(src: &Path, dst: &Path) -> io::Result<()> {
 
     // Field-by-field rewriting normalizes camera timestamps and can lose
     // embedded IPTC. Copy a PNG's TIFF block only if it cannot undo rotation.
-    if is_jxl_output
-        && matches!(
-            crate::format_detect::detect_true_format(src),
-            Ok(crate::format_detect::FormatKind::Png)
-        )
+    if png_to_jxl
         && crate::image::png_validation::inspect_chunks(src, |kind, _, _| Ok(kind == b"eXIf"))
             .map_err(io::Error::other)?
         && crate::image::orientation::verify_pixel_jxl_orientation_metadata(src).is_ok()
@@ -805,6 +848,9 @@ fn preserve_internal_core(src: &Path, dst: &Path) -> io::Result<()> {
         audit_exiftool_output("exiftool metadata repair", &output);
     }
 
+    if png_to_jxl {
+        packets.extend(png_trailer_packet(src)?);
+    }
     for packet in packets.into_iter().filter(|_| {
         output.status.success()
             || super::delivery_policy::exiftool_output_indicates_no_source_tags(&output)

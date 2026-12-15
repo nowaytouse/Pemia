@@ -1882,7 +1882,13 @@ fn run_cjxl_jpeg_encode_with_effort(
             })
             .transpose()?;
         let started = std::time::Instant::now();
-        let child = foundation::process_runner::ManagedProcess::spawn(&mut command)?;
+        // Full search reports the candidate effort, native exit and captured
+        // decoder cause together. Avoid a second generic tool failure alert.
+        let child = if jpeg_full_effort_search_enabled() {
+            foundation::process_runner::ManagedProcess::spawn_captured(&mut command)?
+        } else {
+            foundation::process_runner::ManagedProcess::spawn(&mut command)?
+        };
         let pid = child.pid();
         tracing::debug!(target: "mfb.algorithm", pid, requested_effort = effort,
             invoked_effort = selected_effort, "JPEG cjxl child started");
@@ -2861,6 +2867,10 @@ fn handle_irreversible_jpeg_encode_failure(
         input,
         failure,
     );
+    irreversible_jpeg_failure_result(input, input_size, failure)
+}
+
+fn irreversible_jpeg_failure_result(input: &Path, input_size: u64, failure: &str) -> TaskResult {
     TaskResult::failed(
         input,
         input_size,
@@ -3158,10 +3168,10 @@ pub fn convert_jpeg_to_jxl_at_observed(
         let missing_eoi = !input_bytes[offset..]
             .windows(2)
             .any(|marker| marker == b"\xFF\xD9");
-        let mut result = handle_irreversible_jpeg_encode_failure(
+        // No encoder or fallback was attempted. Record only the input failure.
+        let mut result = irreversible_jpeg_failure_result(
             input,
             input_size,
-            options,
             &format!(
                 "Incomplete JPEG container: {reason} at byte {offset}; encoding was not started"
             ),

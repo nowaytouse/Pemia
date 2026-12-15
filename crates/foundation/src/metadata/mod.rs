@@ -75,6 +75,8 @@ pub use delivery_policy::{
 };
 pub use exif::preserve_internal;
 
+const MAX_ADDITIONAL_PNG_FIELDS: usize = 128;
+
 // Keep unknown simple keywords in the same namespace as known literal PNG text.
 // Only bounded identifiers can enter the ExifTool schema. Values stay in the file.
 fn additional_png_text_fields(path: &std::path::Path) -> std::io::Result<Vec<(String, String)>> {
@@ -97,7 +99,7 @@ fn additional_png_text_fields(path: &std::path::Path) -> std::io::Result<Vec<(St
                     .any(|(key, _)| key[4..].eq_ignore_ascii_case(tag))
             {
                 fields.insert(format!("PNG:{tag}"), format!("XMP-pemiaPNG:Text{tag}Value"));
-                if fields.len() > 128 {
+                if fields.len() > MAX_ADDITIONAL_PNG_FIELDS {
                     return Err(crate::unified_error::ImgQualityError::AnalysisError(
                         "Too many distinct PNG text fields for a verified XMP copy".into(),
                     ));

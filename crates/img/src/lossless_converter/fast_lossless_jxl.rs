@@ -32,9 +32,14 @@ fn png_header(path: &Path) -> Result<png::Info<'static>> {
     // A permissive raster decoder may discard malformed ancillary color chunks,
     // notably a broken deflate stream in iCCP. Absence must be proven separately.
     let mut missing = None;
+    let mut saw_idat = false;
     foundation::image::png_validation::has_matching_chunk(path, |kind| {
+        saw_idat |= kind == b"IDAT";
         missing = match kind {
-            b"iCCP" if info.icc_profile.is_none() => Some("iCCP"),
+            b"iCCP" if saw_idat => Some("iCCP (after image data)"),
+            b"iCCP" if info.icc_profile.is_none() => {
+                Some("iCCP (unreadable or beyond decoder limits)")
+            }
             b"cICP" if info.coding_independent_code_points.is_none() => Some("cICP"),
             b"sRGB" if info.srgb.is_none() => Some("sRGB"),
             b"cHRM" if info.chrm_chunk.is_none() => Some("cHRM"),
@@ -52,22 +57,49 @@ fn png_header(path: &Path) -> Result<png::Info<'static>> {
     Ok(info)
 }
 
+// Compare the color transform to the local ColorSync reference. Edition year,
+// profile ID and descriptive strings do not define color. The complete original
+// profile, including these fields, must still survive both independent reads.
+#[cfg(target_os = "macos")]
+fn display_p3_tags(profile: &[u8]) -> Option<std::collections::BTreeMap<&[u8], &[u8]>> {
+    let word = |bytes: &[u8]| usize::try_from(u32::from_be_bytes(bytes.try_into().ok()?)).ok();
+    let end = 132usize.checked_add(word(profile.get(128..132)?)?.checked_mul(12)?)?;
+    let mut tags = std::collections::BTreeMap::new();
+    for entry in profile.get(132..end)?.as_chunks::<12>().0 {
+        let signature = &entry[..4];
+        let offset = word(&entry[4..8])?;
+        let length = word(&entry[8..])?;
+        if offset < end || !offset.is_multiple_of(4) || length < 8 {
+            return None;
+        }
+        let payload = profile.get(offset..)?.get(..length)?;
+        let value = match signature {
+            b"desc" | b"cprt" => &payload[..8],
+            _ => payload,
+        };
+        if tags.insert(signature, value).is_some() {
+            return None;
+        }
+    }
+    Some(tags)
+}
+
 // A decoder may represent the same CICP declaration solely inside an ICC profile.
 fn icc_cicp(profile: &[u8]) -> Option<[u8; 4]> {
     let word = |bytes: &[u8]| usize::try_from(u32::from_be_bytes(bytes.try_into().ok()?)).ok();
     if word(profile.get(..4)?)? != profile.len() || profile.get(36..40)? != b"acsp" {
         return None;
     }
-    // macOS can emit a matching cICP and a matrix Display P3 profile with
-    // no cicp tag. Only the ICC header's profile ID may differ. The delivery
-    // proof still compares every byte of the source and recovered profiles.
     #[cfg(target_os = "macos")]
-    if fs::read("/System/Library/ColorSync/Profiles/Display P3.icc").is_ok_and(|reference| {
-        reference.len() == profile.len()
-            && profile.len() >= 128
-            && reference[..84] == profile[..84]
-            && reference[100..] == profile[100..]
-    }) {
+    if let Ok(reference) = fs::read("/System/Library/ColorSync/Profiles/Display P3.icc")
+        && profile.len() >= 132
+        && reference.len() >= 132
+        && reference[4..24] == profile[4..24]
+        && reference[26..84] == profile[26..84]
+        && reference[100..132] == profile[100..132]
+        && let Some(tags) = display_p3_tags(&reference)
+        && display_p3_tags(profile).as_ref() == Some(&tags)
+    {
         return Some([12, 13, 0, 1]);
     }
     let count = word(profile.get(128..132)?)?;
@@ -430,7 +462,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn display_p3_allows_only_the_profile_id_to_differ() -> Result<()> {
+    fn display_p3_requires_matching_color_tags_and_header() -> Result<()> {
         let mut profile = fs::read("/System/Library/ColorSync/Profiles/Display P3.icc")?;
         assert_eq!(icc_cicp(&profile), Some([12, 13, 0, 1]));
         profile[84] ^= 1;
@@ -439,6 +471,29 @@ mod tests {
         assert_eq!(icc_cicp(&profile), None);
         profile[100] ^= 1;
         profile[20] ^= 1;
+        assert_eq!(icc_cicp(&profile), None);
+        profile[20] ^= 1;
+        profile[24..26].copy_from_slice(&2020u16.to_be_bytes());
+        let offset = |tag: &[u8]| -> Result<usize> {
+            let record = profile[132..]
+                .as_chunks::<12>()
+                .0
+                .iter()
+                .find(|record| &record[..4] == tag)
+                .context("missing profile tag")?;
+            Ok(usize::try_from(u32::from_be_bytes(
+                record[4..8].try_into()?,
+            ))?)
+        };
+        let copyright = offset(b"cprt")?;
+        let curve = offset(b"rTRC")?;
+        let primary = offset(b"rXYZ")?;
+        profile[copyright + 31] ^= 1;
+        assert_eq!(icc_cicp(&profile), Some([12, 13, 0, 1]));
+        profile[curve + 15] ^= 1;
+        assert_eq!(icc_cicp(&profile), None);
+        profile[curve + 15] ^= 1;
+        profile[primary + 11] ^= 1;
         assert_eq!(icc_cicp(&profile), None);
         Ok(())
     }
@@ -470,6 +525,20 @@ mod tests {
         assert!(fast_lossless_jxl_fits(42, 41));
         assert!(!fast_lossless_jxl_fits(42, 43));
         assert!(!fast_lossless_jxl_fits(0, 0));
+    }
+
+    #[test]
+    fn late_iccp_cannot_hide_behind_a_readable_profile() -> Result<()> {
+        let file = NamedTempFile::new()?;
+        let mut info = png::Info::with_size(1, 1);
+        info.color_type = png::ColorType::Rgb;
+        info.icc_profile = Some(vec![0u8; 132].into());
+        let mut writer = png::Encoder::with_info(file.reopen()?, info)?.write_header()?;
+        writer.write_image_data(b"RGB")?;
+        writer.write_chunk(png::chunk::iCCP, b"late\0\0invalid-deflate")?;
+        writer.finish()?;
+        assert!(png_header(file.path()).is_err());
+        Ok(())
     }
 
     #[test]

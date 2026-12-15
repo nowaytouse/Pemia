@@ -128,6 +128,15 @@ stored in the `pemiaPNG` XMP namespace and checked on readback. Literal orientat
 text carries no display rotation. An appended sidecar must match its own final
 XML box, and the output must also preserve the original PNG metadata.
 
+For static PNGs, the encoder may read a temporary copy ending at IEND.
+A single Samsung capture record or a supported length-framed flat JSON
+record up to 4 KiB requires a separate XML box. Its `pemiaPNG:TrailerBase64`
+property encodes the entire trailer including framing. Rebuild the packet
+from the original and compare it to the delivered box before accepting
+the archive. Reject a missing, altered or ambiguous packet. This preserves
+the trailer bytes without promising vendor-specific display behavior
+or byte-exact reconstruction of the entire PNG.
+
 Archive fallback copies stage metadata and XMP independently before publishing
 without replacing an existing path. Reusing an existing destination requires
 both identical delivered bytes and the expected filesystem metadata (permissions,

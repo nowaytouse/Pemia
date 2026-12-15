@@ -4,7 +4,8 @@
 
 - Check native metadata on the accepted JPEG reconstruction candidate before publication, including refreshed deliveries. Preserve earlier output when the check fails.
 - Keep mixed PNG text and original XMP together, preserve eligible EXIF dates, and encode full samples for PNGs with significant-bit declarations. Verify the stored precision and the declaration independently.
-- On private static PNG copies, accept up to 1 MiB of zero padding or one exact duplicate of the validated IEND. Retain files with unidentified trailers.
+- Accept up to 1 MiB of zero padding or one exact duplicate IEND on a private PNG encoding copy. Archive supported capture metadata after IEND in a separate JXL XML box and verify it before delivery. Keep the source for unidentified trailers.
+- Recognize Display P3 profiles with matching color transforms on macOS and still verify the original ICC bytes. Allow a single verified JFIF or EXIF padding byte in reversible JPEG conversion. Report a rejected candidate once.
 - Avoid JPEG reconstruction attempts on proven pixel-only JXL files. Report invalid AVIF grids once and distinguish truncated JPEG main scans from thumbnail markers.
 
 - Use English for processing diagnostics across interface languages.

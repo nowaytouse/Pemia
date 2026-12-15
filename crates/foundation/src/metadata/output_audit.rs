@@ -894,6 +894,29 @@ fn preservable_delivery_tag_maps(
         maps[0].remove(START);
         maps[1].remove(START);
     }
+    if paired_source_format == Some(FormatKind::Png)
+        && let Some(packet) = super::exif::png_trailer_packet(paths[0])?
+    {
+        // The container packet, including all framing bytes, must match. A
+        // same-named field on a sidecar cannot stand in for that proof.
+        let expected = format!(":{}", blake3::hash(&packet));
+        let native = ordered_xmp_packets(&maps[1]);
+        let field = "XMP-pemiaPNG:TrailerBase64";
+        if native.iter().filter(|&&p| p == expected).count() != 1
+            || maps[0].contains_key(field)
+            || xmp_sidecar.is_some() && maps[2].contains_key(field)
+            || maps[1]
+                .keys()
+                .filter(|key| metadata_comparison_key(key) == field)
+                .count()
+                != 1
+        {
+            return Err(io::Error::other(
+                "PNG trailer is missing, changed or ambiguous in the JXL archive",
+            ));
+        }
+        maps[1].remove(field);
+    }
     let reused_xmp_layers =
         xmp_sidecar.is_some() && ordered_xmp_packets(&maps[0]) == ordered_xmp_packets(&maps[1]);
     if paired_source_format == Some(FormatKind::Jxl)
@@ -1632,10 +1655,22 @@ fn audit_metadata_records(
                     == Some(crate::image::png_validation::TRAILER_WARNING)
                 && pair.is_some_and(|[src, _]| {
                     src == Path::new(path)
-                        && crate::image::png_validation::has_only_redundant_static_trailer(src)
+                        && crate::image::png_validation::has_verified_static_trailer(src)
                 })
             {
-                tracing::info!(target: "mfb.metadata", "Verified redundant trailer after PNG IEND");
+                tracing::info!(target: "mfb.metadata", "Verified PNG trailer structure after IEND");
+                continue;
+            }
+            if file_warning
+                && let Some(message) = diagnostic.as_str()
+                && pair.is_some_and(|[src, _]| {
+                    src == Path::new(path)
+                        && crate::image::image_jpeg_analysis::verified_app_padding_warning(
+                            src, message,
+                        )
+                })
+            {
+                tracing::info!(target: "mfb.metadata", "Verified single zero byte after JPEG application segment");
                 continue;
             }
             // In read mode ExifTool continues past IDAT and reads these chunks.
@@ -1820,6 +1855,16 @@ fn original_xmp_packet_mismatch(
         if originals != delivered && !missing_secondary_app1(&delivered) {
             delivered.remove(index);
         }
+    }
+    if delivered.len() > originals.len()
+        && detect_true_format(src).map_err(io::Error::other)? == FormatKind::Png
+        && let Some(packet) = super::exif::png_trailer_packet(src)?
+    {
+        let expected = format!(":{}", blake3::hash(&packet));
+        let Some(index) = delivered.iter().position(|v| *v == expected) else {
+            return Ok(Some("PNG trailer packet missing"));
+        };
+        delivered.remove(index);
     }
     if originals == delivered {
         return Ok(None);
@@ -2013,6 +2058,53 @@ mod tests {
     }
 
     #[test]
+    fn png_metadata_trailer_requires_independent_readback_before_delivery() -> anyhow::Result<()> {
+        use std::io::Write;
+        if !crate::CjxlBuilder::check_available() || !crate::ExiftoolBuilder::check_available() {
+            return Ok(());
+        }
+        let dir = TempDir::new()?;
+        let src = dir.path().join("fixture.png");
+        let dst = dir.path().join("archive.jxl");
+        image::RgbImage::new(16, 16).save(&src)?;
+        assert!(
+            crate::CjxlBuilder::new()
+                .input(&src)
+                .output(&dst)
+                .arg("--container=1")
+                .distance(0.0)
+                .effort(1)
+                .build()
+                .output()?
+                .status
+                .success()
+        );
+        let body = br#"{"editor":"fixture"}"#;
+        let trailer = [
+            b"TEST".as_slice(),
+            body,
+            &u32::try_from(body.len())?.to_be_bytes(),
+            b"MetaFooter!",
+        ]
+        .concat();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&src)?
+            .write_all(&trailer)?;
+        let verify = || verify_output_embedded_metadata(&src, &dst, MetadataOutputPolicy::Preserve);
+        assert!(verify().is_err());
+        crate::metadata::exif::preserve_internal(&src, &dst)?;
+        verify()?;
+        let mut data = std::fs::read(&dst)?;
+        let key = b"TrailerBase64=\"";
+        let start = data.windows(key.len()).position(|s| s == key).unwrap() + key.len();
+        data[start] ^= 1;
+        std::fs::write(&dst, data)?;
+        assert!(verify().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn png_mixed_text_keeps_original_xmp_and_camera_dates() -> anyhow::Result<()> {
         use std::io::Write;
         if !crate::CjxlBuilder::check_available() || !crate::ExiftoolBuilder::check_available() {
@@ -2061,6 +2153,12 @@ mod tests {
                 b"iTXt",
                 b"Creation Time\0\0\0\0\x002024-03-04T05:06:07Z".to_vec(),
             ),
+            (b"tEXt", b"Author\0Creator".to_vec()),
+            (b"tEXt", b"Copyright\0Synthetic rights".to_vec()),
+            (b"tEXt", b"parameters\0first=value\nsecond=value".to_vec()),
+            (b"tEXt", b"Thumb::URI\0file:///synthetic/image.png".to_vec()),
+            (b"tEXt", b"CustomEditor42\0<x>&".to_vec()),
+            (b"tEXt", b"CustomEmpty\0".to_vec()),
         ] {
             let mut chunk = u32::try_from(payload.len())?.to_be_bytes().to_vec();
             chunk.extend_from_slice(kind);
@@ -2074,6 +2172,18 @@ mod tests {
         let fields = preservable_tag_map(&dst)?;
         assert_eq!(fields["XMP-pemiaPNG:TextSoftwareValue"], "Editor & Co");
         assert_eq!(fields["XMP-xmp:CreatorTool"], "Camera");
+        assert_eq!(fields["XMP-dc:Creator"], "Creator");
+        assert_eq!(fields["XMP-dc:Rights"], "Synthetic rights");
+        assert_eq!(
+            fields["XMP-pemiaPNG:TextParametersValue"],
+            "first=value\nsecond=value"
+        );
+        assert_eq!(
+            fields["XMP-pemiaPNG:TextThumbURIValue"],
+            "file:///synthetic/image.png"
+        );
+        assert_eq!(fields["XMP-pemiaPNG:TextCustomEditor42Value"], "<x>&");
+        assert_eq!(fields["XMP-pemiaPNG:TextCustomEmptyValue"], "");
         assert_eq!(fields["IFD0:ModifyDate"], "2024-01-02 03:04:05");
         assert!(
             std::fs::read(&dst)?

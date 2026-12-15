@@ -91,7 +91,12 @@ pub(crate) fn plain_text(
         }
         _ => return Ok(None),
     };
-    Ok((!value.is_empty() && !value.chars().any(char::is_control)).then_some(value))
+    // Multiline parameters and empty strings are meaningful PNG fields.
+    // Keep CR out of this path because XML readers normalize it to LF.
+    Ok((!value
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\t')))
+    .then_some(value))
 }
 
 pub(crate) fn xmp_text<'a>(
@@ -213,11 +218,120 @@ pub fn parse_apng_animation(data: &[u8]) -> Result<Option<ApngAnimationInfo>> {
     inspect_png(data, None)
 }
 
+// Only small, self-contained metadata records qualify. Preserve every
+// byte, including framing, in an independently verified JXL XML box.
+const MAX_ARCHIVE_TRAILER: usize = 4096;
+
+fn is_capture_metadata(tail: &[u8]) -> bool {
+    // Samsung SEF: a single Capture_Info record followed by its directory.
+    if tail.len() == 72 && tail.starts_with(b"\0\0\x51\x0c\x14\0\0\0Samsung_Capture_Info") {
+        return tail[28..40].iter().all(|b| matches!(b, 32..=126))
+            && &tail[40..44] == b"SEFH"
+            && matches!(&tail[44..48], [100..=109, 0, 0, 0])
+            && &tail[48..52] == b"\x01\0\0\0"
+            && tail[52..56] == tail[..4]
+            && &tail[56..] == b"\x28\0\0\0\x28\0\0\0\x18\0\0\0SEFT";
+    }
+    // Framed, length-delimited metadata only. Do not accept a JSON prefix
+    // followed by binary content, nested attachments or presentation hints.
+    if !(21..=MAX_ARCHIVE_TRAILER).contains(&tail.len()) {
+        return false;
+    }
+    let end = tail.len() - 15;
+    let json = &tail[4..end];
+    if !tail[..4].iter().all(u8::is_ascii_alphabetic)
+        || !tail[end + 4..].iter().all(|b| matches!(b, 32..=126))
+        || tail[end..end + 4] != u32::try_from(json.len()).unwrap_or_default().to_be_bytes()
+        || !json.starts_with(b"{\"")
+        || !json.ends_with(b"}")
+        || crate::common_utils::validate_unique_json_members(json).is_err()
+    {
+        return false;
+    }
+    let Ok(serde_json::Value::Object(fields)) = serde_json::from_slice(json) else {
+        return false;
+    };
+    fields.len() <= 32
+        && fields.iter().all(|(key, value)| {
+            let key = key.to_ascii_lowercase();
+            ![
+                "video",
+                "motion",
+                "livephoto",
+                "hdr",
+                "depth",
+                "stereo",
+                "spatial",
+                "orientation",
+                "rotation",
+                "projection",
+                "gainmap",
+                "offset",
+                "attachment",
+            ]
+            .iter()
+            .any(|tag| key.contains(tag))
+                && !matches!(
+                    value,
+                    serde_json::Value::Array(_) | serde_json::Value::Object(_)
+                )
+        })
+}
+
+const EMPTY_IEND: &[u8] = b"\0\0\0\0IEND\xaeB\x60\x82";
+
+// Admission and delivery must agree, including when no tool warning is emitted.
+fn needs_trailer_packet(tail: &[u8]) -> Result<bool> {
+    if tail == EMPTY_IEND || (tail.len() <= MAX_ZERO_PADDING && tail.iter().all(|&b| b == 0)) {
+        return Ok(false);
+    }
+    if is_capture_metadata(tail) {
+        return Ok(true);
+    }
+    let reason = if tail.starts_with(PNG_SIGNATURE) {
+        "additional PNG signature"
+    } else if tail.len() > MAX_ZERO_PADDING {
+        "trailer exceeds padding scan limit"
+    } else {
+        "unrecognized nonzero trailer"
+    };
+    tracing::debug!(
+        trailer_bytes = tail.len(),
+        reason,
+        "Retaining PNG with trailing data"
+    );
+    Err(invalid_png(PNG_TRAILING_DATA))
+}
+
+pub(crate) fn archive_trailer(path: &Path) -> Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let mut tail = Vec::new();
+    inspect_chunks(path, |kind, len, reader| {
+        if kind != b"IEND" {
+            return Ok(false);
+        }
+        if len != 0 {
+            return Err(invalid_png("Nonempty PNG end marker"));
+        }
+        let mut crc = [0; 4];
+        reader.read_exact(&mut crc)?;
+        if crc != EMPTY_IEND[8..] {
+            return Err(invalid_png("Invalid PNG end marker CRC"));
+        }
+        reader
+            .take((MAX_ZERO_PADDING + 1) as u64)
+            .read_to_end(&mut tail)?;
+        Ok(true)
+    })?;
+    Ok(needs_trailer_packet(&tail)?.then_some(tail))
+}
+
 #[derive(Default)]
 struct StaticLayout {
     first_idat: Option<usize>,
     exif: Option<std::ops::Range<usize>>,
     trailer_len: usize,
+    metadata_trailer: bool,
 }
 
 // Only the static pixel encoder can consume a corrected copy. Other callers
@@ -443,25 +557,7 @@ fn inspect_png(
                     if animation.is_some() {
                         return Err(invalid_png(PNG_TRAILING_DATA));
                     }
-                    // A second copy must match the complete CRC-checked empty IEND.
-                    // Never trim a prefix and then try to interpret the remaining bytes.
-                    if tail != &data[pos..next]
-                        && (tail.len() > MAX_ZERO_PADDING || tail.iter().any(|&byte| byte != 0))
-                    {
-                        let reason = if tail.starts_with(PNG_SIGNATURE) {
-                            "additional PNG signature"
-                        } else if tail.len() > MAX_ZERO_PADDING {
-                            "trailer exceeds padding scan limit"
-                        } else {
-                            "unrecognized nonzero trailer"
-                        };
-                        tracing::debug!(
-                            trailer_bytes = tail.len(),
-                            reason,
-                            "Retaining PNG with trailing data"
-                        );
-                        return Err(invalid_png(PNG_TRAILING_DATA));
-                    }
+                    info.metadata_trailer = needs_trailer_packet(tail)?;
                     info.trailer_len = tail.len();
                 }
                 saw_iend = true;
@@ -502,8 +598,8 @@ fn inspect_png(
 pub(crate) const TRAILER_WARNING: &str = "[minor] Trailer data after PNG IEND chunk";
 
 /// Recheck the actual bytes whenever `ExifTool` reports a trailer. Never infer
-/// a harmless trailer from a diagnostic alone.
-pub(crate) fn has_only_redundant_static_trailer(path: &Path) -> bool {
+/// a supported trailer from a diagnostic alone. Metadata requires separate custody proof.
+pub(crate) fn has_verified_static_trailer(path: &Path) -> bool {
     let mut layout = StaticLayout::default();
     super::modern_lossy_static::read_static_probe_input(path)
         .and_then(|data| inspect_png(&data, Some(&mut layout)))
@@ -547,7 +643,8 @@ pub(super) fn prepare_static_png(
     validate_png_content(copy.path())?;
     tracing::info!(
         late_exif = late_exif.is_some(),
-        redundant_trailer_bytes = layout.trailer_len,
+        trailer_bytes = layout.trailer_len,
+        archive_metadata_trailer = layout.metadata_trailer,
         "Validated temporary PNG for lossless encoding; original retained for verification"
     );
     Ok(Some(PixelInput::NormalizedPng(copy)))
@@ -741,10 +838,7 @@ mod tests {
             };
             assert_eq!(std::fs::read(copy.path())?, expected);
             assert_eq!(std::fs::read(path)?, bytes);
-            assert_eq!(
-                has_only_redundant_static_trailer(path),
-                bytes.len() > late.len()
-            );
+            assert_eq!(has_verified_static_trailer(path), bytes.len() > late.len());
         }
         let mut corrupt = late.clone();
         corrupt[42] ^= 1;
@@ -756,8 +850,48 @@ mod tests {
         ] {
             std::fs::write(path, &rejected)?;
             assert!(prepare_static_png(path).is_err());
-            assert!(!has_only_redundant_static_trailer(path));
+            assert!(!has_verified_static_trailer(path));
             assert_eq!(std::fs::read(path)?, rejected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn png_metadata_trailer_requires_exact_framing_and_static_content() -> Result<()> {
+        let source = NamedTempFile::new()?;
+        let frame = |body: &[u8]| {
+            [
+                b"TEST".as_slice(),
+                body,
+                &u32::try_from(body.len()).unwrap().to_be_bytes(),
+                b"MetaFooter!",
+            ]
+            .concat()
+        };
+        let capture = b"\0\0\x51\x0c\x14\0\0\0Samsung_Capture_InfoCapture testSEFH\x6a\0\0\0\x01\0\0\0\0\0\x51\x0c\x28\0\0\0\x28\0\0\0\x18\0\0\0SEFT";
+        let json = frame(br#"{"editor":"fixture"}"#);
+        for tail in [capture.as_slice(), json.as_slice()] {
+            let input = [ONE_BY_ONE_RGBA_PNG, tail].concat();
+            std::fs::write(source.path(), &input)?;
+            assert!(prepare_static_png(source.path())?.is_some());
+            assert_eq!(archive_trailer(source.path())?.as_deref(), Some(tail));
+            assert_eq!(std::fs::read(source.path())?, input);
+            assert!(parse_apng_animation(&input).is_err());
+            let mut corrupt = tail.to_vec();
+            let index = corrupt.len() - 12;
+            corrupt[index] ^= 1;
+            assert!(!is_capture_metadata(&corrupt));
+            std::fs::write(source.path(), [ONE_BY_ONE_RGBA_PNG, &corrupt].concat())?;
+            assert!(archive_trailer(source.path()).is_err());
+        }
+        for tail in [
+            frame(br#"{"VideoOffset":12}"#),
+            frame(br#"{"a":{}}"#),
+            frame(br#"{"a":{"video":1},"\u0061":"ok"}"#),
+            frame(b"{}"),
+            frame(b"{bad}"),
+        ] {
+            assert!(!is_capture_metadata(&tail));
         }
         Ok(())
     }
@@ -777,7 +911,7 @@ mod tests {
                 panic!("expected a validated private copy");
             };
             assert_eq!(std::fs::read(copy.path())?, png);
-            assert!(has_only_redundant_static_trailer(path));
+            assert!(has_verified_static_trailer(path));
             assert_eq!(std::fs::read(path)?, bytes);
         }
 
@@ -797,7 +931,7 @@ mod tests {
         ] {
             std::fs::write(path, &bytes)?;
             assert!(prepare_static_png(path).is_err());
-            assert!(!has_only_redundant_static_trailer(path));
+            assert!(!has_verified_static_trailer(path));
             assert_eq!(std::fs::read(path)?, bytes);
         }
         Ok(())

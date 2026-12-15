@@ -1339,9 +1339,10 @@ fn parse_exif_orientation_evidence(
             .as_str()
             .ok_or_else(|| invalid("non-text metadata warning"))?;
         if !(unrelated_orientation_warning(warning)
+            || super::image_jpeg_analysis::verified_app_padding_warning(path, warning)
             || crate::metadata::exiftool_warning_text(warning)
                 == super::png_validation::TRAILER_WARNING
-                && super::png_validation::has_only_redundant_static_trailer(path))
+                && super::png_validation::has_verified_static_trailer(path))
         {
             return Err(invalid(warning));
         }

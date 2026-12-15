@@ -470,9 +470,9 @@ const ZIGZAG_ORDER: [usize; 64] = [
 /// # Errors
 /// Returns the first unconfirmed byte offset and a path-free structural reason.
 pub fn validate_jpeg_primary_image(data: &[u8]) -> Result<(), (usize, &'static str)> {
-    let (end, saw_scan) = scan_jpeg_primary_image(data, |_, _, _| Ok(()))?;
-    if !saw_scan {
-        return Err((end - 2, "EOI before first image scan"));
+    let primary = scan_jpeg_primary_image(data, |_, _, _| Ok(()))?;
+    if !primary.saw_scan {
+        return Err((primary.end - 2, "EOI before first image scan"));
     }
     Ok(())
 }
@@ -835,13 +835,39 @@ pub fn is_unprofiled_color_jfif(data: &[u8]) -> bool {
         }
         Ok(())
     })
-    .is_ok_and(|(end, saw_scan)| end == data.len() && saw_scan && saw_jfif && saw_frame)
+    .is_ok_and(|primary| {
+        primary.end == data.len()
+            && primary.saw_scan
+            && primary.padded_app.is_none()
+            && saw_jfif
+            && saw_frame
+    })
+}
+
+struct JpegPrimary {
+    end: usize,
+    saw_scan: bool,
+    padded_app: Option<u8>,
+}
+
+/// The warning alone cannot distinguish zero padding from skipped payload.
+pub(crate) fn verified_app_padding_warning(path: &std::path::Path, warning: &str) -> bool {
+    let marker = match warning {
+        "[minor] Skipped unknown 1 bytes after JPEG APP0 segment" => 0xE0,
+        "[minor] Skipped unknown 1 bytes after JPEG APP1 segment" => 0xE1,
+        _ => return false,
+    };
+    super::modern_lossy_static::read_static_probe_input(path).is_ok_and(|bytes| {
+        scan_jpeg_primary_image(&bytes, |_, _, _| Ok(())).is_ok_and(|primary| {
+            primary.saw_scan && primary.end == bytes.len() && primary.padded_app == Some(marker)
+        })
+    })
 }
 
 fn scan_jpeg_primary_image(
     data: &[u8],
     mut visit_segment: impl FnMut(usize, u8, &[u8]) -> Result<(), (usize, &'static str)>,
-) -> Result<(usize, bool), (usize, &'static str)> {
+) -> Result<JpegPrimary, (usize, &'static str)> {
     if data.get(0..2) != Some(&[0xFF, MARKER_SOI]) {
         return Err((0, "missing SOI marker"));
     }
@@ -850,6 +876,7 @@ fn scan_jpeg_primary_image(
     let mut in_scan = false;
     let mut saw_eoi = false;
     let mut saw_scan = false;
+    let mut padded_app = None;
     while pos < data.len() {
         if in_scan {
             // Scan data is opaque except for stuffed FF00 bytes and restart markers.
@@ -923,6 +950,20 @@ fn scan_jpeg_primary_image(
         visit_segment(marker_start, marker, payload)?;
 
         pos = segment_end;
+        // A few writers align one JFIF/EXIF boundary. Keep the byte in the
+        // original JPEG and still require a complete scan and exact recovery.
+        if !saw_scan
+            && padded_app.is_none()
+            && data[pos..].starts_with(&[0, 0xFF])
+            && payload.len() >= 14
+            && ((marker == 0xE0 && payload.starts_with(b"JFIF\0"))
+                || (marker == 0xE1
+                    && (payload.starts_with(b"Exif\0\0II*\0")
+                        || payload.starts_with(b"Exif\0\0MM\0*"))))
+        {
+            padded_app = Some(marker);
+            pos += 1;
+        }
         in_scan = marker == MARKER_SOS || marker == MARKER_DNL;
         saw_scan |= marker == MARKER_SOS;
     }
@@ -930,7 +971,11 @@ fn scan_jpeg_primary_image(
     if !saw_eoi {
         return Err((pos, "missing EOI marker"));
     }
-    Ok((pos, saw_scan))
+    Ok(JpegPrimary {
+        end: pos,
+        saw_scan,
+        padded_app,
+    })
 }
 
 /// Extract gainmap image from `UltraHDR` JPEG.
@@ -1294,8 +1339,9 @@ pub(super) fn presentation_reason(data: &[u8], jxl: bool) -> Option<&'static str
             "JPEG MPF auxiliary images require independent verification. Original retained",
         );
     }
-    if scan.is_ok_and(|(end, _)| crate::common_utils::isobmff_ftyp_payload(&data[end..]).is_some())
-    {
+    if scan.is_ok_and(|primary| {
+        crate::common_utils::isobmff_ftyp_payload(&data[primary.end..]).is_some()
+    }) {
         return Some("JPEG contains depth or motion data. Original retained");
     }
     // A structural error with no auxiliary signal is handled by the normal
@@ -2167,9 +2213,9 @@ fn extract_gainmap_from_mpf(
             .ok_or("Native gain-map MPF range is outside the JPEG")?;
         if end != jpeg_data.len()
             || !scan_jpeg_primary_image(jpeg_data, |_, _, _| Ok(()))
-                .is_ok_and(|(eoi, _)| eoi == start)
+                .is_ok_and(|primary| primary.padded_app.is_none() && primary.end == start)
             || !scan_jpeg_primary_image(bytes, |_, _, _| Ok(()))
-                .is_ok_and(|(eoi, _)| eoi == bytes.len())
+                .is_ok_and(|primary| primary.padded_app.is_none() && primary.end == bytes.len())
         {
             return Err("Native gain-map JPEGs must cover exactly two complete images".into());
         }
@@ -2765,6 +2811,35 @@ mod tests {
             is_jpeg_complete(&data),
             "opaque trailer is not another primary scan"
         );
+    }
+
+    #[test]
+    fn jpeg_app_alignment_requires_one_verified_zero() -> std::io::Result<()> {
+        let temp = tempfile::NamedTempFile::new()?;
+        let jfif = b"\xff\xd8\xff\xe0\x00\x10JFIF\0\x01\x01\x00\x00\x01\x00\x01\x00\x00";
+        let exif = b"\xff\xd8\xff\xe1\x00\x16Exif\0\0MM\0*\0\0\0\x08\0\0\0\0\0\0";
+        let scan = b"\xff\xda\x00\x02\x12\xff\xd9";
+        let app0 = "[minor] Skipped unknown 1 bytes after JPEG APP0 segment";
+        let app1 = "[minor] Skipped unknown 1 bytes after JPEG APP1 segment";
+        for (header, expected, other) in [(&jfif[..], app0, app1), (&exif[..], app1, app0)] {
+            let mut padded = [header, &[0], scan].concat();
+            assert!(is_jpeg_complete(&padded));
+            std::fs::write(temp.path(), &padded)?;
+            assert!(verified_app_padding_warning(temp.path(), expected));
+            assert!(!verified_app_padding_warning(temp.path(), other));
+            padded.truncate(padded.len() - 2);
+            assert!(!is_jpeg_complete(&padded));
+            std::fs::write(temp.path(), &padded)?;
+            assert!(!verified_app_padding_warning(temp.path(), expected));
+            for gap in [&[1][..], &[0, 0]] {
+                assert!(!is_jpeg_complete(&[header, gap, scan].concat()));
+            }
+        }
+        assert!(!is_jpeg_complete(&[&b"\xff\xd8\0"[..], scan].concat()));
+        assert!(!is_jpeg_complete(
+            &[&jfif[..], &[0], &exif[2..], &[0], scan].concat()
+        ));
+        Ok(())
     }
 
     #[test]
