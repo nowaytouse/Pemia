@@ -1980,12 +1980,55 @@ fn discard_failed_jpeg_reservation(
     )
 }
 
+#[derive(Default)]
+struct JpegSearch {
+    record_invocation: bool,
+    orientation_reference: Option<tempfile::NamedTempFile>,
+}
+
+impl JpegSearch {
+    fn apply_orientation(
+        &self,
+        candidate: &mut fs::File,
+        options: &ConvertOptions,
+        max_threads: usize,
+        effort: u8,
+    ) -> anyhow::Result<()> {
+        let Some(reference) = &self.orientation_reference else {
+            return Ok(());
+        };
+        let output = foundation::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
+            "jpeg_orientation_reference",
+            None,
+            Some(".jxl"),
+        )?;
+        let result = run_cjxl_jpeg_encode_with_effort(
+            reference.path(),
+            output.path(),
+            options,
+            max_threads,
+            None,
+            effort,
+            JpegInvocationObservation::Disabled,
+        )?;
+        anyhow::ensure!(
+            result.process.status.success(),
+            "{}",
+            cjxl_failure_summary("JPEG orientation reference", &result.process)
+        );
+        foundation::image::static_payload::apply_jpeg_orientation_header(
+            candidate,
+            &mut output.reopen()?,
+        )
+    }
+}
+
 fn run_cjxl_jpeg_full_effort_search(
     input: &Path,
     temp_output: &Path,
     options: &ConvertOptions,
     max_threads: usize,
-    record_invocation: bool,
+    search: &JpegSearch,
 ) -> anyhow::Result<(
     JpegEncodeOutput,
     foundation::jxl_effort_policy::JpegFullEffortDigests,
@@ -1994,7 +2037,7 @@ fn run_cjxl_jpeg_full_effort_search(
     let tool = foundation::common_utils::resolve_tool_path("cjxl")
         .context("JPEG full effort search requires cjxl")?;
     let tool_hash = foundation::common_utils::calculate_blake3_hash(&tool)?;
-    let invocation_observation = if record_invocation {
+    let invocation_observation = if search.record_invocation {
         JpegInvocationObservation::SearchExecutable {
             path: &tool,
             digest: &tool_hash,
@@ -2064,13 +2107,14 @@ fn run_cjxl_jpeg_full_effort_search(
                         "{}",
                         cjxl_failure_summary("full effort candidate", &observation.process)
                     );
-                    let encoded = reserved
+                    let mut encoded = reserved
                         .reopen()
                         .context("cjxl candidate was replaced during encoding")?;
                     anyhow::ensure!(
                         fs::symlink_metadata(candidate)?.is_file() && encoded.metadata()?.len() > 0,
                         "cjxl did not write a nonempty reserved candidate"
                     );
+                    search.apply_orientation(&mut encoded, options, max_threads, effort)?;
                     metadata
                         .as_ref()
                         .context("JPEG full effort metadata preparation")?
@@ -2243,7 +2287,10 @@ pub fn prepare_existing_jxl(
         &output,
         options,
         jpeg_encode_threads(options),
-        record_invocation,
+        &JpegSearch {
+            record_invocation,
+            ..JpegSearch::default()
+        },
     )?;
     let output = tempfile::TempPath::try_from_path(output)?;
     anyhow::ensure!(
@@ -2446,7 +2493,7 @@ fn run_cjxl_jpeg_encode_with_plan_mode(
         max_threads,
         allow_jpeg_reconstruction,
         mode,
-        false,
+        &JpegSearch::default(),
     )
     .map(|output| output.process)
 }
@@ -2458,7 +2505,7 @@ fn run_cjxl_jpeg_encode_with_plan_observed(
     max_threads: usize,
     allow_jpeg_reconstruction: Option<u8>,
     mode: JpegLosslessTranscodePlanMode,
-    record_invocation: bool,
+    search: &JpegSearch,
 ) -> anyhow::Result<JpegEncodeOutput> {
     foundation::image::orientation::read_exif_orientation(input).map_err(|error| {
         anyhow::anyhow!(
@@ -2481,7 +2528,7 @@ fn run_cjxl_jpeg_encode_with_plan_observed(
                     temp_output,
                     options,
                     max_threads,
-                    record_invocation,
+                    search,
                 )
                 .map(|(observation, _)| observation);
             }
@@ -2503,19 +2550,36 @@ fn run_cjxl_jpeg_encode_with_plan_observed(
                 temp_output,
                 &efforts,
                 |selected, candidate| {
-                    run_cjxl_jpeg_encode_with_effort(
+                    let reserved = search
+                        .orientation_reference
+                        .as_ref()
+                        .map(|_| {
+                            fs::OpenOptions::new()
+                                .read(true)
+                                .write(true)
+                                .create_new(true)
+                                .open(candidate)
+                        })
+                        .transpose()?;
+                    let observation = run_cjxl_jpeg_encode_with_effort(
                         input,
                         candidate,
                         options,
                         max_threads,
                         allow_jpeg_reconstruction,
                         selected,
-                        if record_invocation {
+                        if search.record_invocation {
                             JpegInvocationObservation::CurrentExecutable
                         } else {
                             JpegInvocationObservation::Disabled
                         },
-                    )
+                    )?;
+                    if observation.process.status.success()
+                        && let Some(mut file) = reserved
+                    {
+                        search.apply_orientation(&mut file, options, max_threads, selected)?;
+                    }
+                    Ok(observation)
                 },
                 |observation| observation.process.status.success(),
                 |candidate| {
@@ -3130,7 +3194,7 @@ pub fn convert_jpeg_to_jxl(
     options: &ConvertOptions,
     _color_context: Option<&ConversionColorContext>,
 ) -> Result<TaskResult> {
-    convert_jpeg_to_jxl_at(input, options, None)
+    convert_jpeg_to_jxl_inner(input, options, None, None, jpeg_repair_allowed())
 }
 
 pub fn convert_jpeg_to_jxl_at(
@@ -3150,6 +3214,17 @@ pub fn convert_jpeg_to_jxl_at_observed(
     options: &ConvertOptions,
     reserved_output: Option<&Path>,
     invocation: Option<&mut Option<JpegEncoderInvocation>>,
+) -> Result<TaskResult> {
+    // The regular IMG route never repairs a source to derive a display header.
+    convert_jpeg_to_jxl_inner(input, options, reserved_output, invocation, false)
+}
+
+fn convert_jpeg_to_jxl_inner(
+    input: &Path,
+    options: &ConvertOptions,
+    reserved_output: Option<&Path>,
+    invocation: Option<&mut Option<JpegEncoderInvocation>>,
+    repair_orientation: bool,
 ) -> Result<TaskResult> {
     resolved_jxl_distance_for_source(
         0.0,
@@ -3223,6 +3298,26 @@ pub fn convert_jpeg_to_jxl_at_observed(
         JpegLosslessTranscodePlanMode::Policy
     };
 
+    let mut search = JpegSearch {
+        record_invocation: invocation.is_some(),
+        orientation_reference: None,
+    };
+    if repair_orientation
+        && let Some(bytes) =
+            foundation::image_jpeg_analysis::jpeg_orientation_reference(&input_bytes)
+    {
+        let mut file =
+            foundation::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
+                "jpeg_orientation_reference",
+                None,
+                Some(".jpg"),
+            )?;
+        file.write_all(&bytes)?;
+        search.orientation_reference = Some(file);
+        tracing::info!(
+            "Advanced IMG: deriving JXL orientation from a private EXIF reference with a null next-IFD offset. Exact original JPEG reconstruction remains mandatory"
+        );
+    }
     let result = run_cjxl_jpeg_encode_with_plan_observed(
         input,
         &temp_output,
@@ -3230,7 +3325,7 @@ pub fn convert_jpeg_to_jxl_at_observed(
         max_threads,
         None,
         encode_plan_mode,
-        invocation.is_some(),
+        &search,
     );
 
     let output_cmd = match result {
@@ -8809,7 +8904,8 @@ exit 1
         let baseline_duration = baseline_start.elapsed();
         let output = root.path().join("hdr-selected.jxl");
         let search_start = std::time::Instant::now();
-        let (_, digests) = run_cjxl_jpeg_full_effort_search(&hdr, &output, &options, 1, false)?;
+        let (_, digests) =
+            run_cjxl_jpeg_full_effort_search(&hdr, &output, &options, 1, &JpegSearch::default())?;
         let search_duration = search_start.elapsed();
         let (effort, expected) = hdr_reference.context("missing UltraHDR reference")?;
         assert_eq!(fs::read(&output)?, expected);
@@ -8955,6 +9051,48 @@ exit 1
         assert!(reversible.force());
         assert!(pixel_equivalent.compress());
         assert!(options.compress());
+    }
+
+    #[test]
+    fn jpeg_short_ifd_repair_preserves_original_and_display_orientation() -> anyhow::Result<()> {
+        if !["cjxl", "djxl", "jxlinfo", "exiftool"]
+            .into_iter()
+            .all(test_tool_available)
+        {
+            eprintln!("JPEG orientation repair regression requires the JPEG XL and metadata tools");
+            return Ok(());
+        }
+        let root = tempdir()?;
+        let source = root.path().join("short-ifd.jpeg");
+        image::RgbImage::from_fn(192, 96, |x, y| {
+            image::Rgb([x.to_le_bytes()[0], y.to_le_bytes()[0], 73])
+        })
+        .save(&source)?;
+        let mut jpeg = fs::read(&source)?;
+        let app =
+            b"\xff\xe1\0\x1eExif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0";
+        jpeg.splice(2..2, app.iter().copied());
+        let reference = foundation::image_jpeg_analysis::jpeg_orientation_reference(&jpeg).unwrap();
+        assert!(foundation::image_jpeg_analysis::jpeg_orientation_reference(&reference).is_none());
+        let mut duplicate = jpeg.clone();
+        duplicate.splice(2..2, app.iter().copied());
+        assert!(foundation::image_jpeg_analysis::jpeg_orientation_reference(&duplicate).is_none());
+        fs::write(&source, &jpeg)?;
+        let options = ConvertOptions {
+            output_dir: Some(root.path().to_path_buf()),
+            child_threads: 1,
+            flags: ConvertFlags::FORCE
+                | ConvertFlags::REQUIRE_OUTPUT_DELIVERY
+                | ConvertFlags::REQUIRE_JPEG_RECONSTRUCTION,
+            ..ConvertOptions::default()
+        };
+        let result = convert_jpeg_to_jxl_inner(&source, &options, None, None, true)?;
+        assert!(result.success, "{}", result.message);
+        let output = result.output_path.expect("verified JPEG conversion output");
+        foundation::fast_img::verify_final_jxl_delivery_integrity(&source, Path::new(&output))?;
+        foundation::fast_img::verify_jxl_roundtrip_integrity(&source, Path::new(&output))?;
+        assert_eq!(fs::read(&source)?, jpeg);
+        Ok(())
     }
 
     #[test]

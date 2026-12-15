@@ -343,10 +343,94 @@ pub(super) fn has_jxl_box(path: &Path, target: [u8; 4]) -> anyhow::Result<bool> 
 
 fn inspect_jxl_boxes(
     path: &Path,
+    inspect: impl FnMut([u8; 4], &mut std::fs::File, u64) -> anyhow::Result<()>,
+) -> anyhow::Result<u64> {
+    inspect_open_jxl_boxes(&mut std::fs::File::open(path)?, inspect)
+}
+
+/// Borrow only the first codestream fragment from an orientation reference.
+/// Keep the original JPEG reconstruction and all original metadata boxes.
+///
+/// # Errors
+/// Reject unexpected fragment layouts and any difference in encoded frame data.
+pub fn apply_jpeg_orientation_header(
+    candidate: &mut std::fs::File,
+    reference: &mut std::fs::File,
+) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    fn fragments(file: &mut std::fs::File) -> anyhow::Result<(u64, u64, blake3::Hash)> {
+        file.rewind()?;
+        let mut header = None;
+        let mut frame = None;
+        let mut reconstruction = false;
+        inspect_open_jxl_boxes(file, |kind, file, size| {
+            match &kind {
+                b"jbrd" if !reconstruction => reconstruction = true,
+                b"jxlp" if size > 4 => {
+                    let mut index = [0; 4];
+                    file.read_exact(&mut index)?;
+                    match u32::from_be_bytes(index) {
+                        0 if header.is_none() && frame.is_none() => {
+                            let start = file
+                                .stream_position()?
+                                .checked_sub(12)
+                                .context("short jxlp header")?;
+                            file.seek(SeekFrom::Start(start))?;
+                            let mut len = [0; 4];
+                            file.read_exact(&mut len)?;
+                            ensure!(
+                                u64::from(u32::from_be_bytes(len)) == size + 8,
+                                "unsupported jxlp size"
+                            );
+                            header = Some((start, start + size + 8));
+                        }
+                        0x8000_0001 if header.is_some() && frame.is_none() => {
+                            let mut hash = blake3::Hasher::new();
+                            ensure!(
+                                std::io::copy(&mut file.take(size - 4), &mut hash)? == size - 4,
+                                "short JXL frame"
+                            );
+                            frame = Some(hash.finalize());
+                        }
+                        _ => anyhow::bail!("unexpected JXL fragment sequence"),
+                    }
+                }
+                b"jxlp" | b"jxlc" | b"jbrd" => anyhow::bail!("ambiguous JPEG reconstruction"),
+                _ => {}
+            }
+            Ok(())
+        })?;
+        ensure!(reconstruction, "missing JPEG reconstruction");
+        let (start, end) = header.context("missing JXL header fragment")?;
+        Ok((start, end, frame.context("missing JXL frame fragment")?))
+    }
+
+    let (start, end, frame) = fragments(candidate)?;
+    let (from, until, other) = fragments(reference)?;
+    ensure!(
+        frame == other,
+        "orientation reference changed encoded frame"
+    );
+    // Reuse the private reference as scratch, keeping the reserved candidate inode.
+    candidate.seek(SeekFrom::Start(end))?;
+    reference.seek(SeekFrom::Start(until))?;
+    let tail = std::io::copy(candidate, reference)?;
+    reference.seek(SeekFrom::Start(from))?;
+    candidate.seek(SeekFrom::Start(start))?;
+    let length = until - from + tail;
+    ensure!(
+        std::io::copy(&mut reference.take(length), candidate)? == length,
+        "short JXL assembly"
+    );
+    candidate.set_len(start + length)?;
+    Ok(())
+}
+
+fn inspect_open_jxl_boxes(
+    file: &mut std::fs::File,
     mut inspect: impl FnMut([u8; 4], &mut std::fs::File, u64) -> anyhow::Result<()>,
 ) -> anyhow::Result<u64> {
-    let total_size = std::fs::metadata(path)?.len();
-    let mut file = std::fs::File::open(path)?;
+    let total_size = file.metadata()?.len();
     let mut magic = [0_u8; 2];
     file.read_exact(&mut magic)?;
     if magic == JXL_CODESTREAM {
@@ -385,11 +469,7 @@ fn inspect_jxl_boxes(
             "invalid JXL box size"
         );
         let payload = box_size - header_size;
-        inspect(
-            [header[4], header[5], header[6], header[7]],
-            &mut file,
-            payload,
-        )?;
+        inspect([header[4], header[5], header[6], header[7]], file, payload)?;
         match &header[4..8] {
             b"jxlp" => {
                 anyhow::ensure!(payload >= 4, "short JXL jxlp sequence header");
@@ -554,6 +634,23 @@ mod tests {
         raw[8].1 = 9;
         std::fs::write(file.path(), synthetic_tiff(&raw, 0, &[0; 9]))?;
         assert_eq!(measure_as(file.path(), FormatKind::Tiff)?, 9);
+        Ok(())
+    }
+
+    #[test]
+    fn jpeg_orientation_rejects_changed_frame_before_writing() -> anyhow::Result<()> {
+        let mut bytes = JXL_CONTAINER.to_vec();
+        bytes.extend(b"\0\0\0\x0ejxlp\0\0\0\0\xff\x0a\0\0\0\x09jbrdX\0\0\0\x0djxlp\x80\0\0\x01A");
+        let candidate = tempfile::NamedTempFile::new()?;
+        let donor = tempfile::NamedTempFile::new()?;
+        std::fs::write(candidate.path(), &bytes)?;
+        let mut changed = bytes.clone();
+        *changed.last_mut().unwrap() = b'B';
+        std::fs::write(donor.path(), &changed)?;
+        assert!(
+            apply_jpeg_orientation_header(&mut candidate.reopen()?, &mut donor.reopen()?).is_err()
+        );
+        assert_eq!(std::fs::read(candidate.path())?, bytes);
         Ok(())
     }
 

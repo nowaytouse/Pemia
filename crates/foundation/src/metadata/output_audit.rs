@@ -2201,7 +2201,8 @@ mod tests {
         text.extend_from_slice(packet);
         let mut compressed =
             flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-        compressed.write_all(b"\niptc\n18\n3842494d04040000000000061c026e000141\n")?;
+        compressed
+            .write_all(b"\nIPTC profile\n      18\n3842494d04040000\n000000061c026e000141\n")?;
         let mut iptc = b"Raw profile type iptc\0\0".to_vec();
         iptc.extend(compressed.finish()?);
         for (kind, data) in [

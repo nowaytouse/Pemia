@@ -259,8 +259,10 @@ pub(crate) const PNG_IPTC: &[u8] = b"Raw profile type iptc\0";
 // relocate self-contained IPTC records (0x0404) and their digests (0x0425).
 fn iptc_resources(text: &[u8]) -> Option<Vec<u8>> {
     let mut fields = std::str::from_utf8(text).ok()?.split_ascii_whitespace();
-    if fields.next()? != "iptc" {
-        return None;
+    match fields.next()? {
+        "iptc" => {}
+        "IPTC" if fields.next()? == "profile" => {}
+        _ => return None,
     }
     let size = fields.next()?.parse::<usize>().ok()?;
     let hex: String = fields.collect();
@@ -1045,6 +1047,9 @@ mod tests {
             b"8BIM\x04\x04\0\0\0\0\0\x06\x1c\x02n\0\x01A"
         );
         for (from, to) in [
+            ("iptc", "IPTC"),
+            ("iptc", "IPTC unrelated"),
+            ("iptc", "other profile"),
             ("18", "17"),
             ("0404", "0405"),
             ("0404", "0425"),

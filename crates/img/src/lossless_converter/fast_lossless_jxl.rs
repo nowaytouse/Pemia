@@ -252,6 +252,10 @@ impl SourceRaster {
                 .and_then(icc_cicp);
             let evidence = [decoded, codestream_cicp, profile];
             ensure!(
+                evidence.iter().any(Option::is_some),
+                "Missing independent color evidence for source CICP in JXL, decoded PNG and verified ICC. Original retained"
+            );
+            ensure!(
                 evidence.contains(&Some(expected))
                     && evidence.iter().flatten().all(|v| *v == expected)
                     && (!matches!(expected[1], 16 | 18) || codestream_cicp == Some(expected)),
@@ -538,6 +542,33 @@ mod tests {
         profile.copy_within(132..144, 144);
         profile[128..132].copy_from_slice(&2u32.to_be_bytes());
         assert!(icc_cicp(&profile).is_none());
+    }
+
+    #[test]
+    fn missing_cicp_evidence_is_distinct_from_conflicting_primaries() -> Result<()> {
+        let mut color = png::Info::with_size(1, 1);
+        color.coding_independent_code_points = Some(png::CodingIndependentCodePoints {
+            color_primaries: 12,
+            transfer_function: 13,
+            matrix_coefficients: 0,
+            is_video_full_range_image: true,
+        });
+        let raster = SourceRaster {
+            path: PathBuf::new(),
+            _temp_png: None,
+            color,
+            recovered_icc: false,
+        };
+        let output = png::Info::with_size(1, 1);
+        let reason = |cicp| {
+            raster
+                .check_color(&output, None, cicp)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(reason(None).contains("Missing independent color evidence"));
+        assert!(reason(Some([1, 13, 0, 1])).contains("does not match source CICP"));
+        raster.check_color(&output, None, Some([12, 13, 0, 1]))
     }
 
     #[test]

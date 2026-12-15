@@ -13,6 +13,14 @@ overlays, FastImg Tier 2 custody, and JPEG restoration.
 | Appended XMP overlay                                      | Overlay-owned        | Append only after validation       |
 | MFB audit fields and manifests                            | Application-owned    | Versioned, atomic, and hash-linked |
 
+Advanced IMG with Repair may construct a new JPEG transcode candidate using
+a private reference when a single EXIF orientation entry lacks the four-byte
+null next-directory pointer. The reference supplies only the first codestream
+fragment. Require identical encoded frame data at the same effort and keep the
+original JPEG reconstruction and metadata boxes. Measure the assembled candidate
+before selection. Verify orientation and exact recovery against the unmodified
+source. This never applies to an existing JXL or to regular IMG.
+
 An external XMP sidecar is never merged by rewriting a reconstructible JXL.
 The complete existing container is copied byte-for-byte, one validated `xml`
 box (four-byte type including its trailing space) is appended, and exact JPEG
@@ -129,8 +137,9 @@ in the JXL. Retain empty or incomplete creation dates as literal text.
 Map the PNG keyword `Warning` to ExifTool's `PNGWarning` on both write and readback.
 
 For a single compressed `Raw profile type iptc` without competing EXIF,
-preserve the complete Photoshop resource block in TIFF tag 34377. Only
-IPTC records and their optional digests qualify. Verify the extracted
+accept the `iptc` and `IPTC profile` headers and preserve the complete
+Photoshop resource block in TIFF tag 34377. Only IPTC records and their
+optional digests qualify. Verify the extracted
 resource bytes in addition to the parsed fields and any independent XMP.
 
 A source iCCP chunk with a missing Adler-32 footer must have a valid

@@ -465,6 +465,48 @@ const ZIGZAG_ORDER: [usize; 64] = [
     52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
+/// Create an encoder-only reference if a complete, inline IFD0 ends exactly
+/// where its null next-directory pointer should start. Never an archive source.
+#[must_use]
+pub fn jpeg_orientation_reference(data: &[u8]) -> Option<Vec<u8>> {
+    let mut exif = None;
+    let primary = scan_jpeg_primary_image(data, |start, marker, payload| {
+        if marker == 0xe1
+            && let Some(tiff) = payload.strip_prefix(b"Exif\0\0")
+            && exif.replace((start, tiff)).is_some()
+        {
+            return Err((start, "duplicate EXIF"));
+        }
+        Ok(())
+    })
+    .ok()?;
+    let (start, tiff) = exif?;
+    if !primary.saw_scan || primary.end != data.len() || !data[start..].starts_with(b"\xff\xe1") {
+        return None;
+    }
+    let big = match tiff.get(..8)? {
+        b"II\x2a\0\x08\0\0\0" => false,
+        b"MM\0\x2a\0\0\0\x08" => true,
+        _ => return None,
+    };
+    // One inline SHORT Orientation tag only. A second entry could point outside IFD0.
+    if tiff.len() != 22
+        || read_u16(&tiff[8..], big).ok()? != 1
+        || read_u16(&tiff[10..], big).ok()? != 0x112
+        || read_u16(&tiff[12..], big).ok()? != 3
+        || read_u32(&tiff[14..], big).ok()? != 1
+        || !(2..=8).contains(&read_u16(&tiff[18..], big).ok()?)
+    {
+        return None;
+    }
+    let length = u16::try_from(tiff.len() + 12).ok()?;
+    let end = start + 10 + tiff.len();
+    let mut reference = data.to_vec();
+    reference[start + 2..start + 4].copy_from_slice(&length.to_be_bytes());
+    reference.splice(end..end, [0; 4]);
+    Some(reference)
+}
+
 /// Check the primary JPEG's scan and end marker.
 ///
 /// # Errors
@@ -875,9 +917,9 @@ pub(crate) fn verified_app_padding_warning(path: &std::path::Path, warning: &str
     })
 }
 
-fn scan_jpeg_primary_image(
-    data: &[u8],
-    mut visit_segment: impl FnMut(usize, u8, &[u8]) -> Result<(), (usize, &'static str)>,
+fn scan_jpeg_primary_image<'a>(
+    data: &'a [u8],
+    mut visit_segment: impl FnMut(usize, u8, &'a [u8]) -> Result<(), (usize, &'static str)>,
 ) -> Result<JpegPrimary, (usize, &'static str)> {
     if data.get(0..2) != Some(&[0xFF, MARKER_SOI]) {
         return Err((0, "missing SOI marker"));
@@ -1268,6 +1310,32 @@ struct GainmapCandidate {
     decoded: bool,
 }
 
+// APP2 segments can arrive out of order, and even the size field can span parts.
+// Keep only the 20-byte prefix needed for the length and input color space.
+fn jpeg_icc_color_space(parts: &mut [&[u8]]) -> Option<[u8; 4]> {
+    parts.sort_unstable_by_key(|part| part.first().copied());
+    let mut header = [0; 20];
+    let mut size = 0_usize;
+    for (i, &part) in parts.iter().enumerate() {
+        let [number, count, data @ ..] = part else {
+            return None;
+        };
+        if usize::from(*number) != i + 1 || usize::from(*count) != parts.len() || data.is_empty() {
+            return None;
+        }
+        if size < header.len() {
+            let n = data.len().min(header.len() - size);
+            header[size..size + n].copy_from_slice(&data[..n]);
+        }
+        size = size.checked_add(data.len())?;
+    }
+    let declared = u32::from_be_bytes(*header.first_chunk()?);
+    if size < 128 || usize::try_from(declared).ok()? != size {
+        return None;
+    }
+    header[16..].try_into().ok()
+}
+
 /// A reversible JPEG payload does not make its auxiliary pictures visible to a
 /// JXL reader. Inspect actual APP markers, including between progressive scans.
 pub(super) fn presentation_reason(data: &[u8], jxl: bool) -> Option<&'static str> {
@@ -1276,7 +1344,7 @@ pub(super) fn presentation_reason(data: &[u8], jxl: bool) -> Option<&'static str
     let mut xmp_reason = None;
     let mut app11 = false;
     let mut unusual_samples = false;
-    let mut invalid_icc_length = false;
+    let mut icc_parts = Vec::new();
     let scan = scan_jpeg_primary_image(data, |_, marker, payload| {
         // SOF precision, height, width and component count precede the component list.
         if matches!(marker,0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF)
@@ -1284,20 +1352,12 @@ pub(super) fn presentation_reason(data: &[u8], jxl: bool) -> Option<&'static str
         {
             unusual_samples |= *precision != 8 || !matches!(*channels, 1 | 3);
         }
-        // A complete single-part APP2 has a directly checkable ICC size.
-        // Multi-part profiles still require the normal assembled metadata audit.
+        // One extra record beyond the u8 count limit proves overflow.
         if marker == 0xE2
-            && let Some(profile) = payload.strip_prefix(b"ICC_PROFILE\0\x01\x01")
+            && u8::try_from(icc_parts.len()).is_ok()
+            && let Some(part) = payload.strip_prefix(b"ICC_PROFILE\0")
         {
-            invalid_icc_length |= profile.first_chunk::<4>().is_none_or(|size| {
-                usize::try_from(u32::from_be_bytes(*size)).ok() != Some(profile.len())
-            });
-        }
-        if marker == 0xE2
-            && payload.starts_with(b"ICC_PROFILE\0\x01")
-            && matches!(payload.get(30..34), Some(b"CMYK" | b"Lab " | b"XYZ "))
-        {
-            unusual_samples = true;
+            icc_parts.push(part);
         }
         if marker == 0xE1
             && payload.starts_with(b"Exif\0\0")
@@ -1324,10 +1384,13 @@ pub(super) fn presentation_reason(data: &[u8], jxl: bool) -> Option<&'static str
             "JPEG APP11 may contain a JPEG XT enhancement layer or content credentials. Original retained",
         );
     }
-    if invalid_icc_length {
-        return Some(
-            "Invalid JPEG ICC profile length prevents color verification. Original retained",
-        );
+    if !icc_parts.is_empty() {
+        let Some(space) = jpeg_icc_color_space(&mut icc_parts) else {
+            return Some(
+                "Invalid JPEG ICC profile length or fragment sequence prevents color verification. Original retained",
+            );
+        };
+        unusual_samples |= matches!(&space, b"CMYK" | b"Lab " | b"XYZ ");
     }
     if unusual_samples {
         return Some("JPEG has CMYK, special channels or unsupported bit depth. Original retained");

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- IMG accepts both `iptc` and ExifTool's `IPTC profile` in supported PNG resources. Verify resource bytes and sidecar metadata before cleanup.
+- Advanced IMG with Repair can recover display orientation from a JPEG whose single orientation entry is missing only the next-directory pointer. Verify the original JPEG byte for byte. Regular IMG keeps the source on an orientation mismatch.
+- Check multipart JPEG ICC numbering and length before encoding. Distinguish missing color evidence from conflicting color declarations.
+
 - Preserve the PNG `Warning` keyword alongside literal dates and independent XMP. Verify embedded Photoshop IPTC resources byte for byte in eligible PNG to JXL conversions. Report delivery I/O failures once per diagnostic.
 - Preserve literal percent signs when copying metadata in IMG and VID. Keep nested EXIF XMP, original PNG XMP precision and empty creation times through JXL delivery.
 - Verify identical EXIF blocks on opposite sides of PNG image data. Recover a missing zlib checksum only for a complete, CRC-verified RGB profile whose original bytes survive JXL and decoded PNG readback.

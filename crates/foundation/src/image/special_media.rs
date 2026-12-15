@@ -713,7 +713,7 @@ mod tests {
         let path = dir.path().join("image.jpg");
         image::RgbImage::new(8, 8).save(&path)?;
         let rgb = fs::read(&path)?;
-        for (size, count, blocked) in [(548u32, 1, true), (128, 1, false), (548, 2, false)] {
+        for (size, count, blocked) in [(548u32, 1, true), (128, 1, false), (548, 2, true)] {
             let mut data = rgb[..2].to_vec();
             data.extend_from_slice(b"\xff\xe2\0\x90ICC_PROFILE\0\x01");
             data.push(count);
@@ -726,6 +726,51 @@ mod tests {
                 blocked
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn special_media_jpeg_multipart_icc_checks_logical_header_and_all_parts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("split.jpg");
+        image::RgbImage::new(8, 8).save(&path)?;
+        let jpeg = fs::read(&path)?;
+        let check = |parts: &[(u8, u8, &[u8])]| -> Result<Option<&'static str>> {
+            let mut data = jpeg[..2].to_vec();
+            for &(index, count, part) in parts {
+                data.extend_from_slice(b"\xff\xe2");
+                data.extend_from_slice(&u16::try_from(16 + part.len())?.to_be_bytes());
+                data.extend_from_slice(b"ICC_PROFILE\0");
+                data.extend([index, count]);
+                data.extend_from_slice(part);
+            }
+            data.extend_from_slice(&jpeg[2..]);
+            fs::write(&path, data)?;
+            let result = original_only(&path)?;
+            assert_eq!(jxl_retention(&path)?, result);
+            Ok(result)
+        };
+        let mut profile = [0_u8; 132];
+        profile[..4].copy_from_slice(&132_u32.to_be_bytes());
+        profile[16..20].copy_from_slice(b"RGB ");
+        profile[36..40].copy_from_slice(b"acsp");
+        let a = (1, 2, &profile[..3]);
+        let b = (2, 2, &profile[3..]);
+        assert_eq!(check(&[a, b])?, None);
+        assert_eq!(check(&[b, a])?, None);
+        for parts in [
+            [a, a],
+            [a, (2, 3, b.2)],
+            [a, (0, 2, b.2)],
+            [a, (2, 2, &profile[3..131])],
+        ] {
+            assert!(check(&parts)?.is_some_and(|reason| reason.contains("ICC")));
+        }
+        profile[16..20].copy_from_slice(b"CMYK");
+        assert!(
+            check(&[(2, 2, &profile[18..]), (1, 2, &profile[..18])])?
+                .is_some_and(|reason| reason.contains("CMYK"))
+        );
         Ok(())
     }
 
