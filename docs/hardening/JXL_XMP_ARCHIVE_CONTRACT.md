@@ -19,7 +19,12 @@ box (four-byte type including its trailing space) is appended, and exact JPEG
 reconstruction is proved again. Repeating the
 same overlay is an idempotent no-op.
 
-The decoder is invoked with `--reconstruct_jpeg` on the real input first. Its
+When both the container scan and jxlinfo show no JPEG reconstruction
+data, the eligibility probe goes directly to a fresh pixel decode.
+This path cannot establish JPEG recovery. Before publishing an accepted
+JPEG transcode, check its native metadata under the same policy as Gate 1.
+
+For JPEG recovery the decoder is invoked with `--reconstruct_jpeg` on the real input first. Its
 help output is not used to infer support because released/development builds may
 accept an option they do not list. Only a diagnostic that explicitly rejects
 that option permits the extension-selected `.jpg` compatibility interface. A
@@ -112,7 +117,11 @@ metadata:
   resulting JXL is a pixel-equivalent still derivative and is never described
   as a reconstruction of the original video container.
 
-PNG text fields with standard equivalents use writable metadata fields in the JXL.
+For PNG with sBIT, the stored samples, including low bits, are the pixel
+reference. Preserve the significant-bit declaration separately in XMP.
+Eligible PNG EXIF is copied as a block after checking that it cannot
+reintroduce a display rotation. PNG text fields with standard equivalents
+use writable metadata fields in the JXL.
 When the PNG and its embedded XMP name different software, both values must survive.
 Supported literal text keywords such as `EXIF:Orientation` and `parameters` are
 stored in the `pemiaPNG` XMP namespace and checked on readback. Literal orientation

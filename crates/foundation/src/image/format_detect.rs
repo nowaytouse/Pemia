@@ -678,11 +678,36 @@ fn validate_format_with_tool(
             path.display()
         ))
     })?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // avifdec can print "Image decoded" before rejecting the grid. Only its
+    // failure status and the specific diagnostic establish this failure.
+    if !output.status.success()
+        && policy.format == FormatKind::Avif
+        && stdout
+            .lines()
+            .chain(stderr.lines())
+            .map(str::trim)
+            .any(|line| {
+                line.starts_with("* Grid image width (")
+                    && line.contains("shall be even if chroma is subsampled in that dimension")
+            })
+    {
+        // Admission reports this failure once. Do not also report a tool crash.
+        tracing::debug!(
+            target: "mfb.format_detect", exit_code = ?output.status.code(),
+            stdout_bytes = output.stdout.len(), stderr_bytes = output.stderr.len(),
+            "avifdec rejected grid dimensions for chroma subsampling"
+        );
+        return Err(ImgQualityError::AnalysisError(
+            AVIF_GRID_DIMENSIONS.to_owned(),
+        ));
+    }
     crate::infra::logging::log_captured_process_output(
         &crate::common_utils::format_command_for_audit(&command),
         output.status,
-        &String::from_utf8_lossy(&output.stdout),
-        &String::from_utf8_lossy(&output.stderr),
+        &stdout,
+        &stderr,
     );
 
     if output.status.success() {
@@ -702,22 +727,6 @@ fn validate_format_with_tool(
         });
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    // avifdec can print "Image decoded" before rejecting the grid. Only its
-    // failure status and the specific diagnostic establish this failure.
-    if policy.format == FormatKind::Avif
-        && stdout
-            .lines()
-            .chain(stderr.lines())
-            .map(str::trim)
-            .any(|line| {
-                line.starts_with("* Grid image width (")
-                    && line.contains("shall be even if chroma is subsampled in that dimension")
-            })
-    {
-        return Err(forensic_validation_error(AVIF_GRID_DIMENSIONS.to_owned()));
-    }
     Err(forensic_validation_error(format!(
         "forensic validation failed for {} using {} ({}, status={}): stdout={} stderr={}",
         path.display(),
@@ -1003,6 +1012,23 @@ mod tests {
             err.to_string().contains("jpeginfo"),
             "unexpected missing-tool error: {err}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn avif_grid_rejection_after_decode_is_a_single_path_free_admission_error() {
+        let file = write_tmp(b"synthetic");
+        let mut policy = forensic_tool_for_format(FormatKind::Avif).unwrap();
+        policy.args_before_path = &[
+            "-c",
+            "echo 'Image decoded'; echo ' * Grid image width (127) or height (64) or tile width (64) or height (64) shall be even if chroma is subsampled in that dimension.' >&2; exit 1",
+        ];
+        let error = validate_format_with_tool(file.path(), policy, Path::new("/bin/sh"))
+            .expect_err("a success line cannot override the decoder's failure");
+        assert!(matches!(
+            error,
+            ImgQualityError::AnalysisError(reason) if reason == AVIF_GRID_DIMENSIONS
+        ));
     }
 
     #[cfg(unix)]

@@ -497,16 +497,7 @@ fn heif_properties(data: &[u8]) -> Result<HeifProperties> {
 }
 
 fn jxl_reason(path: &Path) -> Result<Option<&'static str>> {
-    let mut gain_map = false;
-    super::static_payload::inspect_jxl_boxes(path, |mut kind, file, size| {
-        if kind == *b"brob" {
-            ensure!(size >= 4, "truncated JXL compressed box");
-            file.read_exact(&mut kind)?;
-        }
-        gain_map |= kind == *b"jhgm";
-        Ok(())
-    })?;
-    if gain_map {
+    if super::static_payload::has_jxl_box(path, *b"jhgm")? {
         return Ok(Some(GAIN_MAP));
     }
     let limit = usize::try_from(crate::constants::MAX_IMAGE_DECODE_ALLOC_BYTES)?;

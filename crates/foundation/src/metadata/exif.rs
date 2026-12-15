@@ -513,6 +513,18 @@ pub(super) fn png_xmp_packets(src: &Path) -> io::Result<Vec<Vec<u8>>> {
     let mut text = std::collections::BTreeMap::new();
     let mut budget = crate::constants::PNG_TEXT_CHUNK_SIZE_LIMIT;
     let mixed = crate::image::png_validation::inspect_chunks(src, |kind, len, reader| {
+        if kind == b"sBIT" && (1..=4).contains(&len) {
+            let mut bits = vec![0u8; len as usize];
+            reader.read_exact(&mut bits)?;
+            reader.seek_relative(-i64::from(len))?;
+            let value = bits.iter().map(u8::to_string).collect::<Vec<_>>().join(" ");
+            return Ok(text
+                .insert(
+                    "pemiaPNG:TextSignificantBitsValue",
+                    ("SignificantBits", value),
+                )
+                .is_some());
+        }
         if !matches!(kind, b"iTXt" | b"zTXt" | b"tEXt") {
             return Ok(false);
         }
@@ -522,28 +534,28 @@ pub(super) fn png_xmp_packets(src: &Path) -> io::Result<Vec<Vec<u8>>> {
         let mut data = vec![0; len as usize];
         reader.read_exact(&mut data)?;
         reader.seek_relative(-i64::from(len))?;
-        if kind == b"tEXt" {
-            let mut parts = data.splitn(2, |&b| b == 0);
-            let tag = match parts.next() {
-                Some(b"Software") => "xmp:CreatorTool",
-                Some(b"Source") => "dc:source",
-                Some(b"Title") => "dc:title",
-                Some(b"Description") => "dc:description",
-                _ => return Ok(true),
-            };
-            let Some(value) = parts.next() else {
-                return Ok(true);
-            };
-            if value.is_empty() || value.iter().any(u8::is_ascii_control) {
-                return Ok(true);
-            }
-            budget -= data.len();
-            let value: String = value.iter().copied().map(char::from).collect();
-            return Ok(text.insert(tag, value).is_some());
-        }
-        let Some(payload) = data.strip_prefix(b"XML:com.adobe.xmp\0") else {
+        let Some(end) = data.iter().position(|&b| b == 0) else {
             return Ok(true);
         };
+        let (keyword, payload) = (&data[..end], &data[end + 1..]);
+        if keyword != b"XML:com.adobe.xmp" {
+            // Keep the original XMP verbatim, even when text was compressed or
+            // the camera and a later editor supplied different values.
+            let (tag, literal) = match keyword {
+                b"Software" => ("xmp:CreatorTool", "Software"),
+                b"Source" => ("dc:source", "Source"),
+                b"Title" => ("dc:title", "Title"),
+                b"Description" => ("dc:description", "Description"),
+                b"Comment" => ("exif:UserComment", "Comment"),
+                b"Creation Time" => ("xmp:CreateDate", "CreationTime"),
+                _ => return Ok(true),
+            };
+            let Some(value) = crate::image::png_validation::plain_text(kind, payload, &mut budget)?
+            else {
+                return Ok(true);
+            };
+            return Ok(text.insert(tag, (literal, value)).is_some());
+        }
         if kind != b"iTXt" || packet.is_some() {
             return Ok(true);
         }
@@ -568,15 +580,19 @@ pub(super) fn png_xmp_packets(src: &Path) -> io::Result<Vec<Vec<u8>>> {
         return Ok(vec![raw]);
     }
     let mut overlay = String::from(
-        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/">"#,
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:exif="http://ns.adobe.com/exif/1.0/" xmlns:pemiaPNG="https://github.com/nowaytouse/Pemia/ns/png-text/1.0/">"#,
     );
-    for (tag, value) in text {
-        if raw
+    for (tag, (literal, value)) in text {
+        let independent;
+        let tag = if raw
             .windows(tag.len())
             .any(|w| w.eq_ignore_ascii_case(tag.as_bytes()))
         {
-            return Ok(Vec::new());
-        }
+            independent = format!("pemiaPNG:Text{literal}Value");
+            independent.as_str()
+        } else {
+            tag
+        };
         let escaped = quick_xml::escape::escape(&value);
         write!(overlay, "<{tag}>{escaped}</{tag}>").map_err(io::Error::other)?;
     }
@@ -680,6 +696,20 @@ fn preserve_internal_core(src: &Path, dst: &Path) -> io::Result<()> {
             .arg("--XMP:all")
             .arg("-XMP=");
         crate::image::orientation::append_strip_residual_orientation_args(&mut builder);
+    }
+
+    // Field-by-field rewriting normalizes camera timestamps and can lose
+    // embedded IPTC. Copy a PNG's TIFF block only if it cannot undo rotation.
+    if is_jxl_output
+        && matches!(
+            crate::format_detect::detect_true_format(src),
+            Ok(crate::format_detect::FormatKind::Png)
+        )
+        && crate::image::png_validation::inspect_chunks(src, |kind, _, _| Ok(kind == b"eXIf"))
+            .map_err(io::Error::other)?
+        && crate::image::orientation::verify_pixel_jxl_orientation_metadata(src).is_ok()
+    {
+        builder.arg("-EXIF");
     }
 
     if !jxl_already_has_icc {

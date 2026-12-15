@@ -465,6 +465,18 @@ const ZIGZAG_ORDER: [usize; 64] = [
     52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
+/// Check the primary JPEG's scan and end marker.
+///
+/// # Errors
+/// Returns the first unconfirmed byte offset and a path-free structural reason.
+pub fn validate_jpeg_primary_image(data: &[u8]) -> Result<(), (usize, &'static str)> {
+    let (end, saw_scan) = scan_jpeg_primary_image(data, |_, _, _| Ok(()))?;
+    if !saw_scan {
+        return Err((end - 2, "EOI before first image scan"));
+    }
+    Ok(())
+}
+
 /// Returns true if the JPEG data is complete (starts with SOI and contains
 /// EOI).
 ///
@@ -472,8 +484,8 @@ const ZIGZAG_ORDER: [usize; 64] = [
 /// trailing metadata cannot supply or invalidate its end marker.
 #[must_use]
 pub fn is_jpeg_complete(data: &[u8]) -> bool {
-    match scan_jpeg_primary_image(data, |_, _, _| Ok(())) {
-        Ok((_, saw_scan)) => saw_scan,
+    match validate_jpeg_primary_image(data) {
+        Ok(()) => true,
         Err((position, reason)) => {
             tracing::debug!(
                 position,
@@ -843,7 +855,7 @@ fn scan_jpeg_primary_image(
             // Scan data is opaque except for stuffed FF00 bytes and restart markers.
             loop {
                 let Some(relative_ff) = data[pos..].iter().position(|byte| *byte == 0xFF) else {
-                    return Err((pos, "scan ended without a marker"));
+                    return Err((data.len(), "scan ended without a marker"));
                 };
                 pos = pos
                     .checked_add(relative_ff)
@@ -2752,6 +2764,18 @@ mod tests {
         assert!(
             is_jpeg_complete(&data),
             "opaque trailer is not another primary scan"
+        );
+    }
+
+    #[test]
+    fn primary_jpeg_diagnostics_distinguish_early_eoi_and_truncated_segments() {
+        assert_eq!(
+            validate_jpeg_primary_image(b"\xff\xd8\xff\xd9"),
+            Err((2, "EOI before first image scan"))
+        );
+        assert_eq!(
+            validate_jpeg_primary_image(b"\xff\xd8\xff\xe1\x00\x07\xff\xd9"),
+            Err((2, "segment exceeds input boundary"))
         );
     }
 

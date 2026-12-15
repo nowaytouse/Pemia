@@ -31,21 +31,24 @@ fn png_header(path: &Path) -> Result<png::Info<'static>> {
     let info = decoder.read_info()?.info().clone();
     // A permissive raster decoder may discard malformed ancillary color chunks,
     // notably a broken deflate stream in iCCP. Absence must be proven separately.
-    let lost_declaration =
-        foundation::image::png_validation::has_matching_chunk(path, |kind| match kind {
-            b"iCCP" => info.icc_profile.is_none(),
-            b"cICP" => info.coding_independent_code_points.is_none(),
-            b"sRGB" => info.srgb.is_none(),
-            b"cHRM" => info.chrm_chunk.is_none(),
-            b"gAMA" => info.gama_chunk.is_none(),
-            b"mDCV" => info.mastering_display_color_volume.is_none(),
-            b"cLLI" => info.content_light_level.is_none(),
-            _ => false,
-        })?;
-    ensure!(
-        !lost_declaration,
-        "could not read every declared PNG color field"
-    );
+    let mut missing = None;
+    foundation::image::png_validation::has_matching_chunk(path, |kind| {
+        missing = match kind {
+            b"iCCP" if info.icc_profile.is_none() => Some("iCCP"),
+            b"cICP" if info.coding_independent_code_points.is_none() => Some("cICP"),
+            b"sRGB" if info.srgb.is_none() => Some("sRGB"),
+            b"cHRM" if info.chrm_chunk.is_none() => Some("cHRM"),
+            b"gAMA" if info.gama_chunk.is_none() => Some("gAMA"),
+            b"mDCV" if info.mastering_display_color_volume.is_none() => Some("mDCV"),
+            b"cLLI" if info.content_light_level.is_none() => Some("cLLI"),
+            b"sBIT" if info.sbit.is_none() => Some("sBIT"),
+            _ => None,
+        };
+        missing.is_some()
+    })?;
+    if let Some(field) = missing {
+        anyhow::bail!("could not read declared PNG {field} color field");
+    }
     Ok(info)
 }
 
@@ -269,10 +272,11 @@ impl SourceRaster {
             cicp,
         )?;
         let proof = verify_lossless_png_rasters(source, &self.path, decoded.path())?;
-        ensure!(
-            proof == PixelDiffResult::Match,
-            "lossless source/JXL samples differ: {proof:?}"
-        );
+        if let PixelDiffResult::Mismatch { channel, .. } = proof {
+            anyhow::bail!(
+                "lossless source/JXL samples differ in RGBA channel {channel} (zero-based). Original retained."
+            );
+        }
         Ok(())
     }
 }
@@ -323,11 +327,15 @@ pub fn encode_fast_lossless_jxl(
     if let (Some(file), Some(profile)) = (&mut icc, raster.color.icc_profile.as_deref()) {
         file.write_all(profile)?;
     }
-    // PNG decoders may replace the sRGB rendering intent, and dwebp drops EXIF.
-    // Supply a raw, fully oriented raster and explicit color encoding in these cases.
+    // cjxl can reduce stored precision to sBIT even at d=0. Feed the full
+    // decoded samples to preserve low bits and let metadata delivery carry sBIT.
     let mut pam = None;
     let mut space = None;
-    if orientation != 1 || icc.is_some() || raster.color.srgb.is_some() {
+    if orientation != 1
+        || icc.is_some()
+        || raster.color.srgb.is_some()
+        || raster.color.sbit.is_some()
+    {
         let mut pixels = foundation::image_detection::open_image_with_limits(&raster.path)?;
         pixels.apply_orientation(
             image::metadata::Orientation::from_exif(orientation)
@@ -473,7 +481,12 @@ mod tests {
         writer.write_chunk(png::chunk::iCCP, b"profile\0\0invalid-deflate")?;
         writer.write_image_data(&[11, 22, 33])?;
         writer.finish()?;
-        assert!(png_header(file.path()).is_err());
+        assert!(
+            png_header(file.path())
+                .unwrap_err()
+                .to_string()
+                .contains("iCCP")
+        );
         Ok(())
     }
 
@@ -639,6 +652,31 @@ mod tests {
                 .contains("does not match source CICP")
         );
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "uses cjxl, djxl, pngcheck and exiftool"]
+    fn lossless_jxl_preserves_stored_samples_beyond_png_significant_bits() -> Result<()> {
+        use foundation::metadata::{
+            MetadataOutputPolicy, preserve_internal, verify_output_embedded_metadata,
+        };
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("significant.png");
+        let output = dir.path().join("candidate.jxl");
+        let mut png = png::Encoder::new(File::create(&source)?, 2, 1);
+        png.set_color(png::ColorType::Rgb);
+        let mut writer = png.write_header()?;
+        writer.write_chunk(png::chunk::sBIT, &[5, 6, 5])?;
+        writer.write_image_data(&[8, 109, 197, 127, 1, 2])?;
+        writer.finish()?;
+        encode_fast_lossless_jxl(&source, &output, &ConvertOptions::default())?;
+        assert!(
+            verify_output_embedded_metadata(&source, &output, MetadataOutputPolicy::PreserveSource)
+                .is_err()
+        );
+        preserve_internal(&source, &output)?;
+        verify_output_embedded_metadata(&source, &output, MetadataOutputPolicy::PreserveSource)?;
+        verify_fast_lossless_jxl_pixels(&source, &output)
     }
 
     #[test]

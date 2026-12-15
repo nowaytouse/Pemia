@@ -2003,7 +2003,18 @@ pub fn commit_temp_to_output_with_metadata_checked(
                 audit_lossless_jxl_samples_for_delivery(source, candidate)?;
             }
         }
-        accept(candidate)
+        if !accept(candidate)? {
+            return Ok(false);
+        }
+        // In-place overlay edits can have a history of their own. The caller
+        // promoting one to a delivery checks it in its acceptance callback.
+        if preserve_codec_embedded_metadata
+            && temp != output
+            && let Some(source) = original
+        {
+            verify_jpeg_delivery_metadata(source, candidate)?;
+        }
+        Ok(true)
     })
 }
 
@@ -2283,12 +2294,8 @@ fn prepare_output_metadata(
                     output,
                 );
             })?;
-            // A reconstructible JXL keeps the source JPEG (including private
-            // MakerNote/MPF payloads) inside JBRD. ExifTool does not necessarily
-            // expose those tags through the outer JXL container, so a cross-format
-            // tag-map comparison produces false loss reports. The wrapper performs
-            // the stronger byte-identical JPEG reconstruction proof after this
-            // commit; the JXL XML overlay path audits any external XMP separately.
+            // Reconstructible JPEG winners are audited after acceptance, once the
+            // complete JXL and its native metadata are ready for publication.
             if !preserve_codec_embedded_metadata {
                 crate::metadata::verify_output_embedded_metadata(
                     src,
@@ -2311,6 +2318,20 @@ fn prepare_output_metadata(
 
     crate::io_utils::sync_committed_file_and_parent(output)?;
 
+    Ok(())
+}
+
+/// Apply the same native metadata policy as Gate 1 to an accepted JPEG transcode.
+///
+/// # Errors
+/// Returns an error when the staged JXL fails to expose required source metadata,
+/// even if reconstruction recovers the original JPEG bytes.
+pub fn verify_jpeg_delivery_metadata(source: &Path, candidate: &Path) -> std::io::Result<()> {
+    crate::metadata::verify_output_embedded_metadata(
+        source,
+        candidate,
+        crate::metadata::MetadataOutputPolicy::Preserve,
+    )?;
     Ok(())
 }
 
@@ -4285,6 +4306,59 @@ mod tests {
             }
             assert_eq!(fs::read(&source).unwrap(), original);
         }
+    }
+
+    #[test]
+    fn reconstructible_commit_rejects_missing_native_exif_before_publication() -> anyhow::Result<()>
+    {
+        if !generated_jxl_toolchain_available_or_skip("staged JXL native EXIF gate") {
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("source.jpg");
+        let candidate = root.path().join("candidate.JXL");
+        let output = root.path().join("final.JXL");
+        image::RgbImage::from_pixel(4, 3, image::Rgb([18, 52, 86])).save(&source)?;
+        command_status_success(
+            Command::new(crate::constants::TOOL_EXIFTOOL)
+                .args(["-overwrite_original", "-IFD0:Model=Synthetic"])
+                .arg(&source),
+            "add native camera model",
+        );
+        // cjxl keeps the second APP1 in reconstruction data but only exposes the first.
+        let mut original = fs::read(&source)?;
+        let start = original.windows(6).position(|w| w == b"Exif\0\0").unwrap() - 4;
+        let end = start
+            + 2
+            + usize::from(u16::from_be_bytes([
+                original[start + 2],
+                original[start + 3],
+            ]));
+        let mut other = original[start..end].to_vec();
+        let model = other.windows(9).position(|w| w == b"Synthetic").unwrap();
+        other[model] = b'X';
+        original.splice(end..end, other);
+        fs::write(&source, &original)?;
+        command_status_success(
+            Command::new(crate::constants::TOOL_CJXL)
+                .arg(&source)
+                .arg(&candidate)
+                .args(["--lossless_jpeg=1", "--effort=1"]),
+            "encode a reconstructible JPEG with two EXIF APP1 segments",
+        );
+        crate::image::fast_img::verify_final_jxl_delivery_integrity(&source, &candidate)?;
+        fs::write(&output, b"previous verified artifact")?;
+        let error = commit_reconstructible_jxl_to_output_with_metadata(
+            &candidate,
+            &output,
+            true,
+            Some(&source),
+        )
+        .expect_err("byte recovery alone must not authorize publication");
+        assert!(error.to_string().contains("Model"), "{error}");
+        assert_eq!(fs::read(&output)?, b"previous verified artifact");
+        assert_eq!(fs::read(&source)?, original);
+        Ok(())
     }
 
     #[test]

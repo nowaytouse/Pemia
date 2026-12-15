@@ -303,7 +303,21 @@ pub fn verify_jxl_recompression_boxes(source: &Path, candidate: &Path) -> anyhow
     Ok(())
 }
 
-pub(super) fn inspect_jxl_boxes(
+/// Read box headers, including compressed box types. Require valid boundaries through EOF.
+pub(super) fn has_jxl_box(path: &Path, target: [u8; 4]) -> anyhow::Result<bool> {
+    let mut found = false;
+    inspect_jxl_boxes(path, |mut kind, file, size| {
+        if kind == *b"brob" {
+            anyhow::ensure!(size >= 4, "truncated JXL compressed box");
+            file.read_exact(&mut kind)?;
+        }
+        found |= kind == target;
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+fn inspect_jxl_boxes(
     path: &Path,
     mut inspect: impl FnMut([u8; 4], &mut std::fs::File, u64) -> anyhow::Result<()>,
 ) -> anyhow::Result<u64> {
@@ -516,6 +530,34 @@ mod tests {
         raw[8].1 = 9;
         std::fs::write(file.path(), synthetic_tiff(&raw, 0, &[0; 9]))?;
         assert_eq!(measure_as(file.path(), FormatKind::Tiff)?, 9);
+        Ok(())
+    }
+
+    #[test]
+    fn jxl_reconstruction_probe_checks_box_types_and_rejects_incomplete_evidence()
+    -> anyhow::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let path = file.path();
+        let probe = || has_jxl_box(path, *b"jbrd");
+        std::fs::write(
+            path,
+            include_bytes!("../../tests/fixtures/synthetic_jpeg_lfs1.jxl.fixture"),
+        )?;
+        assert!(probe()?);
+        std::fs::write(path, JXL_CODESTREAM)?;
+        assert!(!probe()?);
+        let mut boxes = JXL_CONTAINER.to_vec();
+        boxes.extend(b"\0\0\0\x0ajxlc\xff\x0a\0\0\0\x0cxml jbrd");
+        std::fs::write(path, &boxes)?;
+        assert!(!probe()?);
+        boxes.extend(b"\0\0\0\x0dbrobjbrd\x00");
+        std::fs::write(path, &boxes)?;
+        assert!(probe()?);
+        boxes.extend(b"\0\0\0\x0bbrobjbr");
+        std::fs::write(path, &boxes)?;
+        assert!(probe().is_err());
+        std::fs::write(path, b"not a JPEG XL file")?;
+        assert!(probe().is_err());
         Ok(())
     }
 

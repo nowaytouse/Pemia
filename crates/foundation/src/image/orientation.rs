@@ -1060,6 +1060,15 @@ fn diff_exact_samples(
     {
         let delta = reference.abs_diff(*output);
         if delta != 0 {
+            // The shared mismatch result saturates at 255. Keep the actual
+            // normalized difference without exposing coordinates or samples.
+            tracing::debug!(
+                reference_type = ?ref_img.color(),
+                output_type = ?out_img.color(),
+                channel = index % 4,
+                first_delta_rgba16 = delta,
+                "Exact pixel comparison found a differing sample"
+            );
             return Ok(PixelDiffResult::Mismatch {
                 max_delta: u8::try_from(delta).unwrap_or(u8::MAX),
                 channel: crate::numeric_cast::usize_to_u8_sat(index % 4),
@@ -1332,7 +1341,7 @@ fn parse_exif_orientation_evidence(
         if !(unrelated_orientation_warning(warning)
             || crate::metadata::exiftool_warning_text(warning)
                 == super::png_validation::TRAILER_WARNING
-                && super::png_validation::has_only_static_padding(path))
+                && super::png_validation::has_only_redundant_static_trailer(path))
         {
             return Err(invalid(warning));
         }

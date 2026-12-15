@@ -10008,11 +10008,17 @@ fn fast_img_refresh_reused_jxl_delivery(source: &Path, output: &Path) -> anyhow:
         fast_img_verify_jxl_output(source, output)?;
         return calculate_blake3_hash(output);
     }
-    let committed = foundation::conversion::commit_reconstructible_jxl_to_output_with_metadata(
+    let committed = foundation::conversion::commit_temp_to_output_with_metadata_checked(
         output,
         output,
         true,
         Some(source),
+        true,
+        true,
+        |candidate| {
+            foundation::conversion::verify_jpeg_delivery_metadata(source, candidate)?;
+            Ok(true)
+        },
     )
     .with_context(|| {
         format!(

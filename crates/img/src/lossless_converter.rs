@@ -31,7 +31,7 @@ use foundation::fast_img_store::{
 };
 use foundation::ffprobe_json::ColorInfo;
 use foundation::image_analyzer::{ConversionColorContext, ConversionColorRole};
-use foundation::image_jpeg_analysis::is_jpeg_complete;
+use foundation::image_jpeg_analysis::{is_jpeg_complete, validate_jpeg_primary_image};
 use foundation::infra::runtime_config::{self, FallbackPolicy, ToolPolicy};
 use foundation::jxl_effort_policy::JxlEffortPlan;
 use foundation::process_runner::{ProcessOutput, cjxl_timeout};
@@ -3153,17 +3153,18 @@ pub fn convert_jpeg_to_jxl_at_observed(
     // Missing EOI means reversible JPEG bitstream reconstruction is impossible.
     // Report a failed task through the shared policy without invoking an encoder
     // or manufacturing a successful skip for an incomplete source.
-    if !is_jpeg_complete(&input_bytes) {
-        let missing_eoi = !input_bytes.windows(2).any(|marker| marker == b"\xFF\xD9");
+    if let Err((offset, reason)) = validate_jpeg_primary_image(&input_bytes) {
+        // Ignore thumbnail EOI markers inside segments the scanner already consumed.
+        let missing_eoi = !input_bytes[offset..]
+            .windows(2)
+            .any(|marker| marker == b"\xFF\xD9");
         let mut result = handle_irreversible_jpeg_encode_failure(
             input,
             input_size,
             options,
-            if missing_eoi {
-                "Incomplete JPEG container: encoding was not started because the end-of-image marker is missing"
-            } else {
-                "Incomplete JPEG container: encoding was not started because the required image structure could not be confirmed"
-            },
+            &format!(
+                "Incomplete JPEG container: {reason} at byte {offset}; encoding was not started"
+            ),
         );
         if missing_eoi {
             result.skip_reason = Some("jpeg_missing_eoi".to_owned());
@@ -9000,6 +9001,24 @@ exit 1
         assert!(detail.ends_with(": 9"), "{detail}");
         assert_eq!(fs::read(&source)?, original);
         assert!(!candidate.parent().unwrap().exists());
+        Ok(())
+    }
+
+    #[test]
+    fn jpeg_thumbnail_eoi_does_not_hide_truncated_primary_scan() -> anyhow::Result<()> {
+        let tmp = tempdir()?;
+        let input = tmp.path().join("thumbnail.jpeg");
+        let bytes = b"\xff\xd8\xff\xe1\x00\x06\xff\xd8\xff\xd9\xff\xda\x00\x02\x12";
+        fs::write(&input, bytes)?;
+        let result = convert_jpeg_to_jxl(&input, &ConvertOptions::default(), None)?;
+        assert_eq!(result.outcome(), foundation::conversion::Outcome::Failed);
+        assert_eq!(result.skip_reason.as_deref(), Some("jpeg_missing_eoi"));
+        assert!(
+            result
+                .message
+                .contains("scan ended without a marker at byte 15")
+        );
+        assert_eq!(fs::read(&input)?, bytes);
         Ok(())
     }
 

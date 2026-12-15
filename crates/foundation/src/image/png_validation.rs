@@ -19,8 +19,8 @@ pub const PNG_LOSSLESS_JXL_EFFORT: u8 = 10;
 /// Unaccounted bytes cannot be silently discarded when archiving a PNG.
 pub const PNG_TRAILING_DATA: &str = "PNG has trailing data after IEND";
 
-// Accept at most one 64 KiB block of verified NUL padding.
-const MAX_ZERO_PADDING: usize = 64 * 1024;
+// Bound the additional scan for proven NUL padding on static inputs.
+const MAX_ZERO_PADDING: usize = 1024 * 1024;
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 /// Inspect physical PNG chunk headers without reading compressed pixels.
@@ -62,6 +62,36 @@ pub fn archival_hdr(path: &Path) -> Result<Option<[u8; 4]>> {
         })
     })?;
     Ok(if blocked || !pixels { None } else { transfer })
+}
+
+/// Decode simple PNG text after the keyword. Language-tagged text requires
+/// separate handling so that an overlay cannot silently discard its language.
+pub(crate) fn plain_text(
+    kind: &[u8],
+    payload: &[u8],
+    remaining: &mut usize,
+) -> Result<Option<String>> {
+    let latin1 = |bytes: &[u8]| bytes.iter().copied().map(char::from).collect::<String>();
+    let value = match (kind, payload) {
+        (b"tEXt", bytes) => {
+            *remaining = remaining
+                .checked_sub(bytes.len())
+                .ok_or_else(|| invalid_png("PNG text exceeds remaining budget"))?;
+            latin1(bytes)
+        }
+        (b"zTXt", [0, encoded @ ..]) => latin1(
+            &super::image_detection::decompress_png_text_bounded(encoded, remaining)?,
+        ),
+        (b"iTXt", [0 | 1, 0, 0, 0, ..]) => {
+            let bytes = xmp_text(payload, remaining)?;
+            let Ok(value) = std::str::from_utf8(&bytes) else {
+                return Ok(None);
+            };
+            value.to_owned()
+        }
+        _ => return Ok(None),
+    };
+    Ok((!value.is_empty() && !value.chars().any(char::is_control)).then_some(value))
 }
 
 pub(crate) fn xmp_text<'a>(
@@ -187,7 +217,7 @@ pub fn parse_apng_animation(data: &[u8]) -> Result<Option<ApngAnimationInfo>> {
 struct StaticLayout {
     first_idat: Option<usize>,
     exif: Option<std::ops::Range<usize>>,
-    padding: usize,
+    trailer_len: usize,
 }
 
 // Only the static pixel encoder can consume a corrected copy. Other callers
@@ -410,13 +440,29 @@ fn inspect_png(
                     let Some(info) = layout.as_deref_mut() else {
                         return Err(invalid_png(PNG_TRAILING_DATA));
                     };
-                    if animation.is_some()
-                        || tail.len() > MAX_ZERO_PADDING
-                        || tail.iter().any(|&byte| byte != 0)
-                    {
+                    if animation.is_some() {
                         return Err(invalid_png(PNG_TRAILING_DATA));
                     }
-                    info.padding = tail.len();
+                    // A second copy must match the complete CRC-checked empty IEND.
+                    // Never trim a prefix and then try to interpret the remaining bytes.
+                    if tail != &data[pos..next]
+                        && (tail.len() > MAX_ZERO_PADDING || tail.iter().any(|&byte| byte != 0))
+                    {
+                        let reason = if tail.starts_with(PNG_SIGNATURE) {
+                            "additional PNG signature"
+                        } else if tail.len() > MAX_ZERO_PADDING {
+                            "trailer exceeds padding scan limit"
+                        } else {
+                            "unrecognized nonzero trailer"
+                        };
+                        tracing::debug!(
+                            trailer_bytes = tail.len(),
+                            reason,
+                            "Retaining PNG with trailing data"
+                        );
+                        return Err(invalid_png(PNG_TRAILING_DATA));
+                    }
+                    info.trailer_len = tail.len();
                 }
                 saw_iend = true;
             }
@@ -456,12 +502,12 @@ fn inspect_png(
 pub(crate) const TRAILER_WARNING: &str = "[minor] Trailer data after PNG IEND chunk";
 
 /// Recheck the actual bytes whenever `ExifTool` reports a trailer. Never infer
-/// harmless padding from a diagnostic alone.
-pub(crate) fn has_only_static_padding(path: &Path) -> bool {
+/// a harmless trailer from a diagnostic alone.
+pub(crate) fn has_only_redundant_static_trailer(path: &Path) -> bool {
     let mut layout = StaticLayout::default();
     super::modern_lossy_static::read_static_probe_input(path)
         .and_then(|data| inspect_png(&data, Some(&mut layout)))
-        .is_ok_and(|animation| animation.is_none() && layout.padding > 0)
+        .is_ok_and(|animation| animation.is_none() && layout.trailer_len > 0)
 }
 
 pub(super) fn prepare_static_png(
@@ -478,7 +524,7 @@ pub(super) fn prepare_static_png(
         .first_idat
         .ok_or_else(|| invalid_png("missing PNG IDAT"))?;
     let late_exif = layout.exif.filter(|range| range.start > idat);
-    if late_exif.is_none() && layout.padding == 0 {
+    if late_exif.is_none() && layout.trailer_len == 0 {
         drop(data);
         validate_png_content(path)?;
         return Ok(Some(PixelInput::Original));
@@ -486,7 +532,7 @@ pub(super) fn prepare_static_png(
 
     // Rotate the complete CRC-checked chunk. Never decode/re-encode the IDAT
     // stream or write back to the source. Preserve all other chunk ordering.
-    data.truncate(data.len() - layout.padding);
+    data.truncate(data.len() - layout.trailer_len);
     if let Some(range) = &late_exif {
         data[idat..range.end].rotate_right(range.len());
     }
@@ -501,7 +547,7 @@ pub(super) fn prepare_static_png(
     validate_png_content(copy.path())?;
     tracing::info!(
         late_exif = late_exif.is_some(),
-        zero_padding_bytes = layout.padding,
+        redundant_trailer_bytes = layout.trailer_len,
         "Validated temporary PNG for lossless encoding; original retained for verification"
     );
     Ok(Some(PixelInput::NormalizedPng(copy)))
@@ -695,7 +741,10 @@ mod tests {
             };
             assert_eq!(std::fs::read(copy.path())?, expected);
             assert_eq!(std::fs::read(path)?, bytes);
-            assert_eq!(has_only_static_padding(path), bytes.len() > late.len());
+            assert_eq!(
+                has_only_redundant_static_trailer(path),
+                bytes.len() > late.len()
+            );
         }
         let mut corrupt = late.clone();
         corrupt[42] ^= 1;
@@ -707,8 +756,49 @@ mod tests {
         ] {
             std::fs::write(path, &rejected)?;
             assert!(prepare_static_png(path).is_err());
-            assert!(!has_only_static_padding(path));
+            assert!(!has_only_redundant_static_trailer(path));
             assert_eq!(std::fs::read(path)?, rejected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn static_trailer_repair_requires_a_complete_proof_on_the_original() -> Result<()> {
+        use super::super::modern_lossy_static::PixelInput;
+        let source = NamedTempFile::new()?;
+        let path = source.path();
+        let png = ONE_BY_ONE_RGBA_PNG;
+        let iend = &png[png.len() - 12..];
+        for tail in [iend.to_vec(), vec![0; MAX_ZERO_PADDING]] {
+            let bytes = [png, tail.as_slice()].concat();
+            std::fs::write(path, &bytes)?;
+            assert!(parse_apng_animation(&bytes).is_err());
+            let Some(PixelInput::NormalizedPng(copy)) = prepare_static_png(path)? else {
+                panic!("expected a validated private copy");
+            };
+            assert_eq!(std::fs::read(copy.path())?, png);
+            assert!(has_only_redundant_static_trailer(path));
+            assert_eq!(std::fs::read(path)?, bytes);
+        }
+
+        let mut damaged_iend = iend.to_vec();
+        damaged_iend[11] ^= 1;
+        let mut late_payload = vec![0; MAX_ZERO_PADDING];
+        late_payload[MAX_ZERO_PADDING - 1] = 1;
+        let apng = crate::image_detection::synthetic_two_frame_apng_for_test();
+        for bytes in [
+            [png, &damaged_iend].concat(),
+            [png, &late_payload].concat(),
+            [png, iend, &[0]].concat(),
+            [png, iend, iend].concat(),
+            [png, png].concat(),
+            [png, &chunk(*b"tEXt", b"Title\0Synthetic")].concat(),
+            [&apng[..], iend].concat(),
+        ] {
+            std::fs::write(path, &bytes)?;
+            assert!(prepare_static_png(path).is_err());
+            assert!(!has_only_redundant_static_trailer(path));
+            assert_eq!(std::fs::read(path)?, bytes);
         }
         Ok(())
     }

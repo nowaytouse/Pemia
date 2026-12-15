@@ -114,6 +114,10 @@ fn additional_png_text_fields(path: &std::path::Path) -> std::io::Result<Vec<(St
 const PNG_TO_XMP: &[(&str, &str)] = &[
     ("PNG:CreationTime", "XMP-xmp:CreateDate"),
     ("PNG:Software", "XMP-xmp:CreatorTool"),
+    (
+        "PNG:SignificantBits",
+        "XMP-pemiaPNG:TextSignificantBitsValue",
+    ),
     ("PNG:Title", "XMP-dc:Title"),
     ("PNG:Description", "XMP-dc:Description"),
     ("PNG:Author", "XMP-dc:Creator"),

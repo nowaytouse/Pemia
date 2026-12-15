@@ -1142,6 +1142,9 @@ fn metadata_tag_maps_with_exif_custody<const N: usize>(
             .arg("-5PNG-TextualData:all")
             .arg("-5PNG-InternationalText:all")
             .arg("-5PNG-CompressedText:all");
+        if tag_args == PRESERVABLE_TAG_ARGS {
+            builder.arg("-PNG:SignificantBits");
+        }
     }
     for arg in tag_args {
         builder.arg(*arg);
@@ -1629,10 +1632,10 @@ fn audit_metadata_records(
                     == Some(crate::image::png_validation::TRAILER_WARNING)
                 && pair.is_some_and(|[src, _]| {
                     src == Path::new(path)
-                        && crate::image::png_validation::has_only_static_padding(src)
+                        && crate::image::png_validation::has_only_redundant_static_trailer(src)
                 })
             {
-                tracing::info!(target: "mfb.metadata", "Verified zero padding after PNG IEND");
+                tracing::info!(target: "mfb.metadata", "Verified redundant trailer after PNG IEND");
                 continue;
             }
             // In read mode ExifTool continues past IDAT and reads these chunks.
@@ -2005,6 +2008,77 @@ mod tests {
         assert_eq!(
             crate::metadata::additional_png_text_fields(&source)?.len(),
             0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn png_mixed_text_keeps_original_xmp_and_camera_dates() -> anyhow::Result<()> {
+        use std::io::Write;
+        if !crate::CjxlBuilder::check_available() || !crate::ExiftoolBuilder::check_available() {
+            return Ok(());
+        }
+        let temp = TempDir::new()?;
+        let src = temp.path().join("camera.png");
+        let dst = temp.path().join("pixels.jxl");
+        image::RgbImage::new(16, 16).save(&src)?;
+        // Start without any embedded source tags, as when encoding raw pixels.
+        assert!(
+            crate::CjxlBuilder::new()
+                .input(&src)
+                .output(&dst)
+                .arg("--container=1")
+                .distance(0.0)
+                .effort(1)
+                .build()
+                .output()?
+                .status
+                .success()
+        );
+        write_metadata_tag(&src, "-EXIF:ModifyDate=2024:01:02 03:04:05");
+        let mut png = std::fs::read(&src)?;
+        let exif = png.windows(4).position(|w| w == b"eXIf").unwrap();
+        let len = u32::from_be_bytes(png[exif - 4..exif].try_into()?) as usize;
+        let end = exif + 4 + len;
+        let offset = png.windows(10).position(|w| w == b"2024:01:02").unwrap();
+        png[offset..offset + 10].copy_from_slice(b"2024-01-02");
+        let crc = crc32fast::hash(&png[exif..end]);
+        png[end..end + 4].copy_from_slice(&crc.to_be_bytes());
+        let packet = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:vendor="https://example.org/fixture/" vendor:AppName="Synthetic" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:CreatorTool="Camera" xmlns:exif="http://ns.adobe.com/exif/1.0/" exif:ApertureValue="113/17"/></rdf:RDF></x:xmpmeta>"#;
+        let mut compressed =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        compressed.write_all(b"Editor & Co")?;
+        for (kind, payload) in [
+            (
+                b"iTXt",
+                [b"XML:com.adobe.xmp\0\0\0\0\0".as_slice(), packet].concat(),
+            ),
+            (
+                b"zTXt",
+                [b"Software\0\0".as_slice(), &compressed.finish()?].concat(),
+            ),
+            (
+                b"iTXt",
+                b"Creation Time\0\0\0\0\x002024-03-04T05:06:07Z".to_vec(),
+            ),
+        ] {
+            let mut chunk = u32::try_from(payload.len())?.to_be_bytes().to_vec();
+            chunk.extend_from_slice(kind);
+            chunk.extend_from_slice(&payload);
+            chunk.extend_from_slice(&crc32fast::hash(&chunk[4..]).to_be_bytes());
+            png.splice(33..33, chunk);
+        }
+        std::fs::write(&src, png)?;
+        crate::metadata::exif::preserve_internal(&src, &dst)?;
+        verify_output_embedded_metadata(&src, &dst, MetadataOutputPolicy::PreserveSource)?;
+        let fields = preservable_tag_map(&dst)?;
+        assert_eq!(fields["XMP-pemiaPNG:TextSoftwareValue"], "Editor & Co");
+        assert_eq!(fields["XMP-xmp:CreatorTool"], "Camera");
+        assert_eq!(fields["IFD0:ModifyDate"], "2024-01-02 03:04:05");
+        assert!(
+            std::fs::read(&dst)?
+                .windows(packet.len())
+                .any(|v| v == packet)
         );
         Ok(())
     }

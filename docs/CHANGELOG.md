@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Check native metadata on the accepted JPEG reconstruction candidate before publication, including refreshed deliveries. Preserve earlier output when the check fails.
+- Keep mixed PNG text and original XMP together, preserve eligible EXIF dates, and encode full samples for PNGs with significant-bit declarations. Verify the stored precision and the declaration independently.
+- On private static PNG copies, accept up to 1 MiB of zero padding or one exact duplicate of the validated IEND. Retain files with unidentified trailers.
+- Avoid JPEG reconstruction attempts on proven pixel-only JXL files. Report invalid AVIF grids once and distinguish truncated JPEG main scans from thumbnail markers.
+
 - Use English for processing diagnostics across interface languages.
 - Add **Process special media** in Archive settings, on by default. Regular IMG can verify native HDR gain maps and lossless 16-bit PQ/HLG JXL. Regular VID can verify PQ/HLG hvc1 MOV stream copies. Resume checks the saved choice.
 - Preserve compressed PNG XMP and identity orientation without truncating long history lists. Require matching original EXIF when maker-note offsets are suspect.
