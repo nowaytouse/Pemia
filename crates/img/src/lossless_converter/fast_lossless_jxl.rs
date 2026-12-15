@@ -76,7 +76,7 @@ fn png_header(path: &Path, source_png: bool) -> Result<(png::Info<'static>, bool
 // profile ID and descriptive strings do not define color. The complete original
 // profile, including these fields, must still survive both independent reads.
 #[cfg(target_os = "macos")]
-fn display_p3_tags(profile: &[u8]) -> Option<std::collections::BTreeMap<&[u8], &[u8]>> {
+fn color_transform_tags(profile: &[u8]) -> Option<std::collections::BTreeMap<&[u8], &[u8]>> {
     let word = |bytes: &[u8]| usize::try_from(u32::from_be_bytes(bytes.try_into().ok()?)).ok();
     let end = 132usize.checked_add(word(profile.get(128..132)?)?.checked_mul(12)?)?;
     let mut tags = std::collections::BTreeMap::new();
@@ -106,16 +106,21 @@ fn icc_cicp(profile: &[u8]) -> Option<[u8; 4]> {
         return None;
     }
     #[cfg(target_os = "macos")]
-    if let Ok(reference) = fs::read("/System/Library/ColorSync/Profiles/Display P3.icc")
-        && profile.len() >= 132
-        && reference.len() >= 132
-        && reference[4..24] == profile[4..24]
-        && reference[26..84] == profile[26..84]
-        && reference[100..132] == profile[100..132]
-        && let Some(tags) = display_p3_tags(&reference)
-        && display_p3_tags(profile).as_ref() == Some(&tags)
-    {
-        return Some([12, 13, 0, 1]);
+    for (path, primaries) in [
+        ("/System/Library/ColorSync/Profiles/Display P3.icc", 12),
+        ("/System/Library/ColorSync/Profiles/sRGB Profile.icc", 1),
+    ] {
+        if let Ok(reference) = fs::read(path)
+            && profile.len() >= 132
+            && reference.len() >= 132
+            && reference[4..24] == profile[4..24]
+            && reference[26..84] == profile[26..84]
+            && reference[100..132] == profile[100..132]
+            && let Some(tags) = color_transform_tags(&reference)
+            && color_transform_tags(profile).as_ref() == Some(&tags)
+        {
+            return Some([primaries, 13, 0, 1]);
+        }
     }
     let count = word(profile.get(128..132)?)?;
     let end = 132usize.checked_add(count.checked_mul(12)?)?;
@@ -487,39 +492,42 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn display_p3_requires_matching_color_tags_and_header() -> Result<()> {
-        let mut profile = fs::read("/System/Library/ColorSync/Profiles/Display P3.icc")?;
-        assert_eq!(icc_cicp(&profile), Some([12, 13, 0, 1]));
-        profile[84] ^= 1;
-        assert_eq!(icc_cicp(&profile), Some([12, 13, 0, 1]));
-        profile[100] ^= 1;
-        assert_eq!(icc_cicp(&profile), None);
-        profile[100] ^= 1;
-        profile[20] ^= 1;
-        assert_eq!(icc_cicp(&profile), None);
-        profile[20] ^= 1;
-        profile[24..26].copy_from_slice(&2020u16.to_be_bytes());
-        let offset = |tag: &[u8]| -> Result<usize> {
-            let record = profile[132..]
-                .as_chunks::<12>()
-                .0
-                .iter()
-                .find(|record| &record[..4] == tag)
-                .context("missing profile tag")?;
-            Ok(usize::try_from(u32::from_be_bytes(
-                record[4..8].try_into()?,
-            ))?)
-        };
-        let copyright = offset(b"cprt")?;
-        let curve = offset(b"rTRC")?;
-        let primary = offset(b"rXYZ")?;
-        profile[copyright + 31] ^= 1;
-        assert_eq!(icc_cicp(&profile), Some([12, 13, 0, 1]));
-        profile[curve + 15] ^= 1;
-        assert_eq!(icc_cicp(&profile), None);
-        profile[curve + 15] ^= 1;
-        profile[primary + 11] ^= 1;
-        assert_eq!(icc_cicp(&profile), None);
+    fn colorsync_requires_matching_color_tags_and_header() -> Result<()> {
+        for (name, primaries) in [("Display P3", 12), ("sRGB Profile", 1)] {
+            let mut profile = fs::read(format!("/System/Library/ColorSync/Profiles/{name}.icc"))?;
+            let expected = Some([primaries, 13, 0, 1]);
+            assert_eq!(icc_cicp(&profile), expected);
+            profile[84] ^= 1;
+            assert_eq!(icc_cicp(&profile), expected);
+            profile[100] ^= 1;
+            assert_eq!(icc_cicp(&profile), None);
+            profile[100] ^= 1;
+            profile[20] ^= 1;
+            assert_eq!(icc_cicp(&profile), None);
+            profile[20] ^= 1;
+            profile[24..26].copy_from_slice(&2020u16.to_be_bytes());
+            let offset = |tag: &[u8]| -> Result<usize> {
+                let record = profile[132..]
+                    .as_chunks::<12>()
+                    .0
+                    .iter()
+                    .find(|record| &record[..4] == tag)
+                    .context("missing profile tag")?;
+                Ok(usize::try_from(u32::from_be_bytes(
+                    record[4..8].try_into()?,
+                ))?)
+            };
+            let copyright = offset(b"cprt")?;
+            let curve = offset(b"rTRC")?;
+            let primary = offset(b"rXYZ")?;
+            profile[copyright + 31] ^= 1;
+            assert_eq!(icc_cicp(&profile), expected);
+            profile[curve + 15] ^= 1;
+            assert_eq!(icc_cicp(&profile), None);
+            profile[curve + 15] ^= 1;
+            profile[primary + 11] ^= 1;
+            assert_eq!(icc_cicp(&profile), None);
+        }
         Ok(())
     }
 

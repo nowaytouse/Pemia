@@ -246,6 +246,14 @@ visibly instead of silently reverting to defaults. JSON schema validation
 remains owned by the shared Rust model. Tool executable paths remain available through JSON or
 the private worker’s tool overrides.
 
+Regular IMG (Fast IMG JXL and AVIF) always uses the primary encoder with
+strict recovery policy. Quality inference and quality database lookups are
+off. The launcher and worker enforce this after merging preferences and
+configuration files, before tool selection, preview and resume. A checkpoint
+with different recovery or tool permissions keeps its files and receipts
+and requires a separate task. Effort search, size limits, XMP handling,
+verification and failure handling keep their own settings.
+
 The launcher accepts `--img-config`, `--img-fallback-policy`,
 `--img-jpeg-effort`, `--img-jpeg-effort-search`, `--img-jxl-effort`, `--img-jxl-distance`,
 `--img-jxl-effort-search`, `--img-quality-search`,
@@ -652,7 +660,7 @@ remain subject to macOS behavior.
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `execution.error_mode` | `log-and-continue` | IMG/VID recoverable failure policy, including Fast IMG encoding waves and independently isolatable local verification failures. `fail-fast` stops after draining current work; shared safety failures always block and intentional skips remain skips. `--error-mode` overrides files. |
-| `img.allow_database` | `false` | Controls optional database access. Quality inference is frozen. Photos custody verification and explicit database maintenance retain their own settings. |
+| `img.allow_database` | `false` | Fixed off in regular IMG. The advanced preference is inactive while quality inference is frozen. Photos custody verification and explicit database maintenance retain their own settings. |
 | `img.quality_heuristic` | `false` | Frozen. The resolver converts previously saved `true` values to `false`. Delivery uses measured candidates and verification. |
 | `img.allow_size_tolerance` | `false` | Opt into per-image growth in IMG or Advanced IMG. Fast IMG checks the complete delivery size, and AVIF candidates also check the media payload. Advanced IMG measures the encoded media payload. |
 | `img.size_tolerance_bytes` | `0` | Shared IMG/VID growth budget in bytes. Settings offers 512 KiB and 1 MiB presets and an exact byte field. Editing the budget alone does not enable it. A change to the active budget requires compatible checkpoint evidence. |
@@ -664,9 +672,9 @@ remain subject to macOS behavior.
 | `img.quality_search` | `adaptive` | Guarded standard D or Fast AVIF Q exploration. |
 | `img.avif_speed` | `0` | Speed 0–10 for Fast AVIF final comparison. |
 | `img.avif_metadata_policy` | `clear` | Explicit private Fast AVIF removable-metadata policy; currently the only supported value. Does not change standard JXL preservation or authorize source/sidecar deletion. |
-| `img.fallback_policy` | `strict` | `strict`: no compatibility/repair retries for a requested encode. `same-semantics`: allows compatibility retries and e11 to e10 on original JPEG bytes. `repair`: also permits the existing guarded repair paths. Full JPEG comparison never changes candidate parameters or repairs input. All delivery and exact reconstruction checks remain mandatory. |
+| `img.fallback_policy` | `strict` | Fixed in regular IMG. Advanced IMG supports `strict`: no compatibility/repair retries for a requested encode. `same-semantics`: allows compatibility retries and e11 to e10 on original JPEG bytes. `repair`: also permits the existing guarded repair paths. Full JPEG comparison never changes candidate parameters or repairs input. All delivery and exact reconstruction checks remain mandatory. |
 | `vid.codec` | `hevc` | Standard video-run output codec, `hevc` or `av1`. VID `--codec` overrides the file and marks its source CLI. |
-| `tools.policy` | `single` | `single` forbids governed alternate image encoding/recovery tools. `fallback` permits alternatives only with the route's other required permissions; it does not itself authorize repair. Required detection, decoding, metadata and verification are unaffected. |
+| `tools.policy` | `single` | Fixed in regular IMG. In Advanced IMG, `single` forbids governed alternate image encoding/recovery tools. `fallback` permits alternatives only with the route's other required permissions; it does not itself authorize repair. Required detection, decoding, metadata and verification are unaffected. |
 | `tools.paths` | `{}` | Tool-name to absolute executable-path overrides, also accepted as repeated `--tool NAME=PATH` flags. Existing tool health checks still apply. |
 | `performance.mode` | `adaptive` | Shared IMG/VID memory-aware scheduling. `relaxed`, `balanced`, and `tight` request fixed tiers without removing memory safety caps. `--performance` overrides JSON; legacy `MFB_PERF_TIER` remains lower priority. |
 | `photos.backend` | `native` | Requires PhotoKit with a proven target library. `auto` opts into observable AppleScript fallback before import intent; `applescript` explicitly selects compatibility. `photokit` is an alias for `native`. |
@@ -683,13 +691,17 @@ remain subject to macOS behavior.
 
 ### Recovery Operations Versus Encoding Tools
 
-The GUI calls `img.fallback_policy` **Encoding retries and repair**, and
+Advanced IMG exposes `img.fallback_policy` as **Encoding retries and repair**, and
 `tools.policy` **Permitted encoding tools**. The defaults use the primary
 encoder directly. A library caller with no installed runtime configuration
 also needs an explicit configuration to authorize compatibility retries, repair
 or alternate encoders. A recorded permission describes the eligible attempts.
 The per-file receipt describes what actually ran.
 
+- For a single EXIF orientation entry missing only the next-directory offset,
+  Advanced IMG with `repair` can use a private reference to determine display
+  orientation. The published JXL must reconstruct the unchanged JPEG bytes
+  and prove its displayed orientation. Regular IMG retains mismatches.
 - JPEG compatibility retries use `same-semantics` or `repair`; a supported E11 to
   E10 retry still requires exact reconstruction from the original JPEG bytes.
 - The supported ICC D50 repair requires `repair` and its specific error trigger.
@@ -833,8 +845,8 @@ pair comparison returned identical maps in 115 ms versus 238 ms separately.
 Sidecar precedence, wrong-source rejection and exact APP13/JXL reconstruction
 requirements remain covered by regression tests.
 
-The legacy `--allow_expert_options` flag maps to `repair`; an explicit
-`--fallback-policy` takes precedence. The default remains strict. Full JPEG
+Advanced IMG maps the legacy `--allow_expert_options` flag to `repair` unless
+`--fallback-policy` overrides it. Regular IMG ignores both flags. The default remains strict. Full JPEG
 comparison never silently changes a requested effort, even if recovery is enabled;
 adaptive comparison retains their explicitly permitted compatibility rules. No setting disables exact
 JPEG reconstruction, metadata preservation, source retention on failure or

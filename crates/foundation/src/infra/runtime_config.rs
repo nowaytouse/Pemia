@@ -830,6 +830,27 @@ pub fn environment_log_receipt() -> Value {
 }
 
 impl LoadedConfig {
+    /// Bind ordinary IMG after merging settings, before tool selection, receipts and resume.
+    pub fn enforce_regular_img(&mut self) {
+        self.config.img.fallback_policy = FallbackPolicy::Strict;
+        self.config.tools.policy = ToolPolicy::Single;
+        self.config.img.allow_database = false;
+        self.config.img.quality_heuristic = false;
+        for key in [
+            "img.fallback_policy",
+            "tools.policy",
+            "img.allow_database",
+            "img.quality_heuristic",
+        ] {
+            record_source(
+                &mut self.sources,
+                &mut self.source_chain,
+                key,
+                "regular IMG policy",
+            );
+        }
+    }
+
     pub fn to_json(&self, pretty: bool) -> Result<String> {
         if pretty {
             Ok(serde_json::to_string_pretty(self)?)

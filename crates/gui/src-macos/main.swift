@@ -1218,9 +1218,9 @@ private struct FastImgConflictPreview: Decodable {
 }
 
 private enum MediaSetting: String, CaseIterable {
-    case imgConfig, imgFallback, imgJxlDistance, imgJxlEffort, imgJpegEffort, imgJpegSearch, imgHeuristic, imgDatabase, imgSizeTolerance, imgSizeToleranceBytes, imgErrorMode, imgToolPolicy
+    case imgConfig, imgFallback, imgJxlDistance, imgJxlEffort, imgJpegEffort, imgJpegSearch, imgSizeTolerance, imgSizeToleranceBytes, imgErrorMode, imgToolPolicy
     case vidCodec, vidErrorMode, vidConfig, vidForceMsSsimLong
-    case fastConfig, fastFallback, fastLosslessPixelEffort, fastJpegEffort, fastJpegSearch, fastAvifSpeed, fastHeuristic, fastDatabase, fastToolPolicy, fastErrorMode
+    case fastConfig, fastLosslessPixelEffort, fastJpegEffort, fastJpegSearch, fastAvifSpeed, fastErrorMode
     case photosBackend, photosNativeBatch, photosAppleScriptBatch, photosVerificationBatch
     case photosAdaptive, photosMinimumBatch, photosMaximumBatch, photosTargetSeconds
     case photosRoot, photosAlbum, photosPreserveTree
@@ -1276,17 +1276,15 @@ private enum MediaSetting: String, CaseIterable {
         case .cacheMaxBytes: "--cache-max-bytes"
         case .cacheTtlSeconds: "--cache-ttl-seconds"
         case .imgConfig, .fastConfig: "--img-config"
-        case .imgFallback, .fastFallback: "--img-fallback-policy"
+        case .imgFallback: "--img-fallback-policy"
         case .imgJpegEffort, .fastJpegEffort: "--img-jpeg-effort"
         case .imgJxlDistance: "--img-jxl-distance"
         case .imgJxlEffort, .fastLosslessPixelEffort: "--img-jxl-effort"
         case .imgJpegSearch, .fastJpegSearch: "--img-jpeg-effort-search"
         case .fastAvifSpeed: "--img-avif-speed"
-        case .imgHeuristic, .fastHeuristic: "--img-quality-heuristic"
-        case .imgDatabase, .fastDatabase: "--img-allow-database"
         case .imgSizeTolerance: "--img-allow-size-tolerance"
         case .imgSizeToleranceBytes: "--img-size-tolerance-bytes"
-        case .imgToolPolicy, .fastToolPolicy: "--img-tool-policy"
+        case .imgToolPolicy: "--img-tool-policy"
         case .imgErrorMode, .fastErrorMode: "--img-error-mode"
         case .vidCodec: "--vid-codec"
         case .vidErrorMode: "--vid-error-mode"
@@ -1308,8 +1306,8 @@ private enum MediaSetting: String, CaseIterable {
     var choices: [String] {
         switch self {
         case .performance: ["adaptive", "relaxed", "balanced", "tight"]
-        case .imgFallback, .fastFallback: ["strict", "same-semantics", "repair"]
-        case .imgHeuristic, .imgDatabase, .imgSizeTolerance, .fastHeuristic, .fastDatabase,
+        case .imgFallback: ["strict", "same-semantics", "repair"]
+        case .imgSizeTolerance,
              .photosAdaptive, .photosPreserveTree, .vidForceMsSsimLong, .externalToolSnapshot, .mergeXmp, .preferMov, .specialMedia: ["true", "false"]
         case .imgErrorMode, .vidErrorMode, .fastErrorMode: ["log-and-continue", "fail-fast"]
         case .imgJpegEffort, .fastJpegEffort: (2...11).map(String.init)
@@ -1317,7 +1315,7 @@ private enum MediaSetting: String, CaseIterable {
         case .imgJpegSearch, .fastJpegSearch: ["full", "adaptive"]
         case .fastAvifSpeed: (0...10).map(String.init)
         case .vidCodec: ["hevc", "av1"]
-        case .imgToolPolicy, .fastToolPolicy: ["fallback", "single"]
+        case .imgToolPolicy: ["fallback", "single"]
         case .photosBackend: ["auto", "native", "applescript"]
         default: []
         }
@@ -1341,17 +1339,15 @@ private enum MediaSetting: String, CaseIterable {
         case .specialMedia: "execution.special_media"
         case .cacheMaxBytes: "cache.path_tree_max_bytes"
         case .cacheTtlSeconds: "cache.path_tree_ttl_seconds"
-        case .imgFallback, .fastFallback: "img.fallback_policy"
+        case .imgFallback: "img.fallback_policy"
         case .imgJpegEffort, .fastJpegEffort: "img.jpeg_effort"
         case .imgJxlDistance: "img.jxl_distance"
         case .imgJxlEffort, .fastLosslessPixelEffort: "img.jxl_effort"
         case .imgJpegSearch, .fastJpegSearch: "img.jpeg_effort_search"
         case .fastAvifSpeed: "img.avif_speed"
-        case .imgHeuristic, .fastHeuristic: "img.quality_heuristic"
-        case .imgDatabase, .fastDatabase: "img.allow_database"
         case .imgSizeTolerance: "img.allow_size_tolerance"
         case .imgSizeToleranceBytes: "img.size_tolerance_bytes"
-        case .imgToolPolicy, .fastToolPolicy: "tools.policy"
+        case .imgToolPolicy: "tools.policy"
         case .imgErrorMode, .vidErrorMode, .fastErrorMode: "execution.error_mode"
         case .vidCodec: "vid.codec"
         case .vidForceMsSsimLong: "vid.force_ms_ssim_long"
@@ -1373,13 +1369,9 @@ private enum MediaSetting: String, CaseIterable {
     var labelKey: String {
         switch self {
         case .fastConfig: "fastConfig"
-        case .fastFallback: "imgFallback"
         case .fastJpegEffort: "fastJpegEffort"
         case .fastJpegSearch: "imgJpegSearch"
         case .fastAvifSpeed: "fastAvifSpeed"
-        case .fastHeuristic: "imgHeuristic"
-        case .fastDatabase: "imgDatabase"
-        case .fastToolPolicy: "imgToolPolicy"
         default: rawValue
         }
     }
@@ -1424,8 +1416,6 @@ private struct ImageSettings {
     var jxlDistance: Float?
     var jxlEffort: Int?
     var avifSpeed: Int?
-    var qualityHeuristic: Bool?
-    var allowDatabase: Bool?
     var toolPolicy: ToolSelectionPolicy?
 }
 
@@ -1500,20 +1490,19 @@ private struct MediaSettings {
                 .specialMedia: specialMedia.map(String.init),
                 .cacheMaxBytes: cacheMaxBytes.map(String.init), .cacheTtlSeconds: cacheTtlSeconds.map(String.init),
                 .imgConfig: image.configurationFile, .imgFallback: image.fallback?.rawValue,
-                .imgJpegEffort: image.jpegEffort.map(String.init), .imgHeuristic: image.qualityHeuristic.map(String.init),
+                .imgJpegEffort: image.jpegEffort.map(String.init),
                 .imgJxlEffort: image.jxlEffort.map(String.init),
                 .imgJxlDistance: image.jxlDistance.map { $0.rounded() == $0 ? String(Int($0)) : String($0) },
                 .imgJpegSearch: image.jpegEffortSearch?.rawValue,
-                .imgDatabase: image.allowDatabase.map(String.init), .imgErrorMode: imageFailure?.rawValue,
+                .imgErrorMode: imageFailure?.rawValue,
                 .imgSizeTolerance: imageSizeTolerance.map(String.init),
                 .imgSizeToleranceBytes: imageSizeToleranceBytes.map(String.init),
                 .imgToolPolicy: image.toolPolicy?.rawValue,
-                .fastConfig: fastImage.configurationFile, .fastFallback: fastImage.fallback?.rawValue,
-                .fastJpegEffort: fastImage.jpegEffort.map(String.init), .fastHeuristic: fastImage.qualityHeuristic.map(String.init),
+                .fastConfig: fastImage.configurationFile,
+                .fastJpegEffort: fastImage.jpegEffort.map(String.init),
                 .fastJpegSearch: fastImage.jpegEffortSearch?.rawValue,
                 .fastLosslessPixelEffort: fastImage.jxlEffort.map(String.init),
                 .fastAvifSpeed: fastImage.avifSpeed.map(String.init),
-                .fastDatabase: fastImage.allowDatabase.map(String.init), .fastToolPolicy: fastImage.toolPolicy?.rawValue,
                 .fastErrorMode: fastImageFailure?.rawValue,
                 .vidCodec: videoCodec?.rawValue, .vidConfig: videoConfigurationFile,
                 .vidErrorMode: videoFailure?.rawValue, .photosBackend: photos.backend?.rawValue,
@@ -1558,21 +1547,15 @@ private struct MediaSettings {
                 case .imgJxlDistance: image.jxlDistance = Float(value)
                 case .imgJxlEffort: image.jxlEffort = Int(value)
                 case .imgJpegSearch: image.jpegEffortSearch = JpegEffortSearchMode(rawValue: value)
-                case .imgHeuristic: image.qualityHeuristic = Bool(value)
-                case .imgDatabase: image.allowDatabase = Bool(value)
                 case .imgSizeTolerance: imageSizeTolerance = Bool(value)
                 case .imgSizeToleranceBytes: imageSizeToleranceBytes = Int(value)
                 case .imgToolPolicy: image.toolPolicy = ToolSelectionPolicy(rawValue: value)
                 case .imgErrorMode: imageFailure = FileFailurePolicy(rawValue: value)
                 case .fastConfig: fastImage.configurationFile = value
-                case .fastFallback: fastImage.fallback = ImageFallback(rawValue: value)
                 case .fastJpegEffort: fastImage.jpegEffort = Int(value)
                 case .fastJpegSearch: fastImage.jpegEffortSearch = JpegEffortSearchMode(rawValue: value)
                 case .fastLosslessPixelEffort: fastImage.jxlEffort = Int(value)
                 case .fastAvifSpeed: fastImage.avifSpeed = Int(value)
-                case .fastHeuristic: fastImage.qualityHeuristic = Bool(value)
-                case .fastDatabase: fastImage.allowDatabase = Bool(value)
-                case .fastToolPolicy: fastImage.toolPolicy = ToolSelectionPolicy(rawValue: value)
                 case .fastErrorMode: fastImageFailure = FileFailurePolicy(rawValue: value)
                 case .vidCodec: videoCodec = VideoCodec(rawValue: value)
                 case .vidConfig: videoConfigurationFile = value
@@ -1698,7 +1681,6 @@ private struct MediaSettings {
     }
 
     private func argumentValue(for field: MediaSetting) -> String? {
-        if [.imgHeuristic, .fastHeuristic].contains(field) { return nil }
         if field == .imgJpegEffort && image.jpegEffortSearch != .adaptive { return nil }
         if field == .fastJpegEffort && fastImage.jpegEffortSearch != .adaptive { return nil }
         return values[field]
@@ -1742,6 +1724,10 @@ private struct MediaSettings {
         return arguments
     }
 
+    // Standalone config queries lack the regular IMG strategy selected by the launcher.
+    static let regularImageQueryPolicy = ["--fallback-policy", "strict", "--tool-policy", "single",
+                                          "--allow-database=false", "--quality-heuristic=false"]
+
     func runtimeArguments(fast: Bool, inheritedOnly: Bool, avif: Bool = false, fastVidOriginals: Bool = false) -> [String] {
         var arguments = MediaSetting.allCases.filter {
             if $0 == .preferMov { return fastVidOriginals && !inheritedOnly }
@@ -1756,6 +1742,7 @@ private struct MediaSettings {
                 argument.hasPrefix("--img-") ? "--" + argument.dropFirst(6) : argument
             }
         }
+        if fast && !fastVidOriginals { arguments += Self.regularImageQueryPolicy }
         if !inheritedOnly && !fastVidOriginals { arguments += toolArguments(fast ? .fastImage : .image) }
         return arguments
     }
@@ -3114,12 +3101,11 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
             : ["general", "archive", "img", "vid", "photos", "performance"] + (developer ? ["developer"] : []) + ["cache"]
         for section in interfaceOnly ? ["general", "archive", "performance", "cache"] : mediaSections {
             let fields = MediaSetting.allCases.filter { field in
-                if [.imgHeuristic, .fastHeuristic].contains(field) { return false }
                 if field.isImageSizePolicy { return section == "general" }
                 if field == .externalToolSnapshot || field.isArchiveToggle { return section == "archive" }
                 if interfaceOnly { return section == "cache" && field.isCache }
-                if [.imgFallback, .fastFallback, .imgToolPolicy, .fastToolPolicy].contains(field) {
-                    return section == "archive" && !videos && !fastVidOriginals && (fast ? field.isFastImage : field.isImage)
+                if field == .imgFallback || field == .imgToolPolicy {
+                    return section == "archive" && !videos && !fast
                 }
                 if fast && field.isFastImage && !field.appliesToFast(avif: avif) { return false }
                 if field == .performance { return section == "performance" }
@@ -3197,7 +3183,7 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
                 }
                 control.setContentHuggingPriority(.defaultLow, for: .horizontal)
                 let fieldView: NSView
-                if [.imgFallback, .fastFallback, .imgToolPolicy, .fastToolPolicy, .fastErrorMode, .externalToolSnapshot].contains(field) {
+                if [.imgFallback, .imgToolPolicy, .fastErrorMode, .externalToolSnapshot].contains(field) {
                     let note = NSTextField(wrappingLabelWithString: localized("settings.\(field.labelKey).note"))
                     note.font = .systemFont(ofSize: 11)
                     note.textColor = .secondaryLabelColor
@@ -3356,9 +3342,13 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         restore(openedMediaSettings)
     }
 
+    private func sectionTitle(_ section: String) -> String {
+        localized(section == "img" && fast ? "settings.section.fast" : "settings.section.\(section)")
+    }
+
     private func installTab(_ section: String, grid: NSGridView) {
         let tab = NSTabViewItem(identifier: section)
-        tab.label = localized("settings.section.\(section)")
+        tab.label = sectionTitle(section)
         grids[section] = grid
         let content = NSView()
         grid.translatesAutoresizingMaskIntoConstraints = false
@@ -3397,6 +3387,10 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
     }
 
     private func addArchiveControls(to grid: NSGridView) {
+        if fast && !fastVidOriginals && !interfaceOnly {
+            let policy = NSTextField(wrappingLabelWithString: localized("settings.regular_img.policy"))
+            grid.addRow(with: [NSTextField(labelWithString: localized("settings.section.fast")), policy]).yPlacement = .top
+        }
         profilePopup.setAccessibilityLabel(localized("settings.default_profile"))
         grid.addRow(with: [NSTextField(labelWithString: localized("settings.default_profile")), profilePopup])
         let choices = ["strict", "quick", "skip"]
@@ -3751,10 +3745,10 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         switch destination {
         case let .setting(field):
             let section = fieldSections[field] ?? field.section
-            return field.title + " · " + localized("settings.section.\(section)")
+            return field.title + " · " + sectionTitle(section)
         case let .general(key):
             let section = ["settings.default_profile", "settings.archive.library", "verification.choice.label"].contains(key) ? "archive" : "general"
-            return localized(key) + " · " + localized("settings.section.\(section)")
+            return localized(key) + " · " + sectionTitle(section)
         case let .resource(key): return localized(key) + " · " + localized("settings.section.performance")
         case .about: return localized("settings.section.about")
         case .cache: return localized("settings.section.cache")
@@ -5291,8 +5285,8 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
                   try saved.arguments(operation: .restoreJpeg, processing: .imagesOnly) == [flag],
                   try saved.arguments(operation: .adjacent, processing: .videosOnly).isEmpty,
                   try saved.arguments(operation: .fastVid, processing: .videosOnly).isEmpty,
-                  saved.runtimeArguments(fast: fast, inheritedOnly: false) == [flag],
-                  saved.runtimeArguments(fast: fast, inheritedOnly: true).isEmpty,
+                  saved.runtimeArguments(fast: fast, inheritedOnly: false) == [flag] + (fast ? MediaSettings.regularImageQueryPolicy : []),
+                  saved.runtimeArguments(fast: fast, inheritedOnly: true) == (fast ? MediaSettings.regularImageQueryPolicy : []),
                   saved.videoRuntimeArguments(inheritedOnly: false).isEmpty else {
                 throw HostError(message: "External tool pinning preference did not reach the correct image modes")
             }
@@ -5305,7 +5299,7 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         try validateEncodingScopesForSelfTest()
         try validateXmpMergeForSelfTest()
         try validateExternalToolSnapshotForSelfTest()
-        for field in [MediaSetting.imgFallback, .fastFallback, .imgToolPolicy, .fastToolPolicy, .fastErrorMode] {
+        for field in [MediaSetting.imgFallback, .imgToolPolicy, .fastErrorMode] {
             guard let row = rows[field] else { continue }
             guard let stack = row.cell(at: 1).contentView as? NSStackView,
                   let note = stack.arrangedSubviews.last as? NSTextField,
@@ -5321,7 +5315,7 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         let fastArguments = try pixelEffort.arguments(operation: .fastImgJxl, processing: .imagesOnly)
         guard imageArguments.contains("8"), imageArguments.contains("--img-jxl-effort"),
               fastArguments == ["--img-jxl-effort", "7"],
-              pixelEffort.runtimeArguments(fast: true, inheritedOnly: false) == ["--jxl-effort", "7"],
+              pixelEffort.runtimeArguments(fast: true, inheritedOnly: false) == ["--jxl-effort", "7"] + MediaSettings.regularImageQueryPolicy,
               (try pixelEffort.arguments(operation: .fastImgAvif, processing: .imagesOnly)).isEmpty,
               !pixelEffort.runtimeArguments(fast: false, inheritedOnly: true).contains("--jxl-effort"),
               pixelEffort.runtimeArguments(fast: false, inheritedOnly: false).contains("--jxl-effort"),
@@ -5428,9 +5422,8 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         var settings = MediaSettings()
         let effort: MediaSetting = fast ? .fastJpegEffort : .imgJpegEffort
         let searchMode: MediaSetting = fast ? .fastJpegSearch : .imgJpegSearch
-        let database: MediaSetting = fast ? .fastDatabase : .imgDatabase
-        let fallback: MediaSetting = fast ? .fastFallback : .imgFallback
-        settings.values = [fallback: "strict", effort: "9", searchMode: "adaptive", database: "false",
+        let pinning = MediaSetting.externalToolSnapshot
+        settings.values = [.imgFallback: "strict", effort: "9", searchMode: "adaptive",
                            .vidCodec: "av1", .vidErrorMode: "fail-fast"]
         restore(settings)
         guard draft().values == settings.values, popups[effort]?.selectedItem?.representedObject as? String == "9" else {
@@ -5459,7 +5452,7 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         }
         tabs.selectTabViewItem(withIdentifier: "img")
         resetTab()
-        guard draft().values == [fallback: "strict", .vidCodec: "av1", .vidErrorMode: "fail-fast"], popups[effort]?.indexOfSelectedItem == 0 else {
+        guard draft().values == [.imgFallback: "strict", .vidCodec: "av1", .vidErrorMode: "fail-fast"], popups[effort]?.indexOfSelectedItem == 0 else {
             throw HostError(message: "Resetting image settings changed video settings")
         }
         for index in 0..<tabs.numberOfTabViewItems {
@@ -5498,19 +5491,19 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
             }
         }
         var invalid = MediaSettings()
-        invalid.values = [database: "invalid"]
+        invalid.values = [pinning: "invalid"]
         restore(invalid)
         restore(invalid)
-        guard draft().values[database] == "invalid" else {
+        guard draft().values[pinning] == "invalid" else {
             throw HostError(message: "Invalid saved checkbox was silently converted to a valid value")
         }
-        guard popups[database]?.numberOfItems == database.choices.count + 1 else {
+        guard popups[pinning]?.numberOfItems == pinning.choices.count + 1 else {
             throw HostError(message: "Reloading invalid settings duplicated menu entries")
         }
         var independent = MediaSettings()
         independent.values = [.imgJpegEffort: "11", .fastJpegEffort: "8", .photosNativeBatch: "250", .photosAlbum: "Selected"]
         restore(independent)
-        guard popups[database]?.numberOfItems == database.choices.count else {
+        guard popups[pinning]?.numberOfItems == pinning.choices.count else {
             throw HostError(message: "Recovered settings kept stale invalid menu entries")
         }
         tabs.selectTabViewItem(withIdentifier: "img")
@@ -5518,10 +5511,10 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         independent.values.removeValue(forKey: effort)
         guard draft().values == independent.values else { throw HostError(message: "Fast IMG reset affected other groups") }
         inherited[effort] = "11"
-        inherited[database] = "true"
+        inherited[pinning] = "true"
         restore(MediaSettings())
         guard popups[effort]?.selectedItem?.representedObject as? String == "11",
-              popups[database]?.selectedItem?.representedObject as? String == "true",
+              popups[pinning]?.selectedItem?.representedObject as? String == "true",
               draft().values[effort] == "11", toggles.values.allSatisfy({ !$0.allowsMixedState }) else {
             throw HostError(message: "Resolved choices must be explicit and toggles must not be mixed")
         }
@@ -5569,12 +5562,8 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
                 throw HostError(message: "Performance inheritance used the wrong pipeline")
             }
         }
-        if !videos {
-            let tool: MediaSetting = fast ? .fastToolPolicy : .imgToolPolicy
-            guard popups[tool] != nil, fieldSections[tool] == "archive",
-                  inherited[tool] == (fast ? "fallback" : "single") else {
-                throw HostError(message: "Image tool policy is missing or inherited from another pipeline")
-            }
+        if !fast && !videos && inherited[.imgToolPolicy] != "single" {
+            throw HostError(message: "Advanced IMG inherited a tool policy from another pipeline")
         }
         inherited.removeAll()
         inheritedSources.removeAll()
@@ -5586,8 +5575,26 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         let suite = "MFBSettingsConflictSelfTest_\(UUID().uuidString)"
         guard let isolated = UserDefaults(suiteName: suite) else { throw HostError(message: "Synthetic settings unavailable") }
         defer { isolated.removePersistentDomain(forName: suite) }
+        for (key, value) in ["fastDatabase": "true", "fastHeuristic": "true", "fastToolPolicy": "fallback",
+                             "fastFallback": "repair", "imgHeuristic": "true", "imgDatabase": "true"] {
+            isolated.set(value, forKey: "MFBGuiMediaSettings.\(key)")
+        }
+        var scoped = MediaSettings(preferences: isolated)
+        guard scoped.values.isEmpty else { throw HostError(message: "Retired IMG preferences were restored") }
+        scoped.values = [.imgFallback: "repair", .imgToolPolicy: "fallback"]
+        for mode in [OperationMode.fastImgJxl, .fastImgAvif] {
+            guard try scoped.arguments(operation: mode, processing: .imagesOnly).isEmpty,
+                  scoped.runtimeArguments(fast: true, inheritedOnly: false, avif: mode == .fastImgAvif)
+                    == MediaSettings.regularImageQueryPolicy else {
+                throw HostError(message: "Regular IMG applied advanced or legacy processing policies")
+            }
+        }
+        guard try scoped.arguments(operation: .adjacent, processing: .imagesOnly)
+                == ["--img-fallback-policy", "repair", "--img-tool-policy", "fallback"] else {
+            throw HostError(message: "Advanced IMG lost its settings when switching modes")
+        }
         var baseline = MediaSettings()
-        baseline.values = [.imgJxlEffort: "7", .fastDatabase: "false"]
+        baseline.values = [.imgJxlEffort: "7", .fastJpegSearch: "full"]
         try baseline.save(to: isolated)
         let opened = MediaSettings(preferences: isolated)
         var interfaceApplied = false
@@ -5621,7 +5628,7 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         }
         try Self.validateMediaSave(draft, baseline: opened, currentDraft: draft, preferences: isolated)
         var external = opened
-        external.values[.fastDatabase] = "true"
+        external.values[.fastJpegSearch] = "adaptive"
         try external.save(to: isolated)
         isolated.set(true, forKey: ResourcePreferences.lowMemoryKey)
         isolated.set(DeliveryProfile.distribution.rawValue, forKey: DeliveryProfile.key)
@@ -5834,6 +5841,12 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
     }
 
     func validateEncodingScopesForSelfTest() throws {
+        for field in [MediaSetting.imgFallback, .imgToolPolicy] {
+            guard (fieldSections[field] == "archive") == (!fast && !videos),
+                  (popups[field] != nil) == (!fast && !videos) else {
+                throw HostError(message: "Repair and alternate tool controls must be exclusive to Advanced IMG")
+            }
+        }
         try validateAvifMetadataForSelfTest()
         defer { restore(MediaSettings()) }
         if !videos && (!fast || !avif) {
@@ -5848,7 +5861,7 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
                   popup.itemArray.compactMap({ $0.representedObject as? String }) == ["full", "adaptive"],
                   rows[effort]?.isHidden == true, draft().values[effort] == "7",
                   try draft().arguments(operation: operation, processing: .imagesOnly) == ["--img-jpeg-effort-search", "full"],
-                  draft().runtimeArguments(fast: fast, inheritedOnly: false) == ["--jpeg-effort-search", "full"] else {
+                  draft().runtimeArguments(fast: fast, inheritedOnly: false) == ["--jpeg-effort-search", "full"] + (fast ? MediaSettings.regularImageQueryPolicy : []) else {
                 throw HostError(message: "Full JPEG search used a limit or mixed image profiles")
             }
             popup.select(popup.itemArray.first { ($0.representedObject as? String) == "adaptive" })
@@ -5919,7 +5932,7 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
             guard let popup = popups[field], popup.accessibilityLabel() == field.title,
                   popup.selectedItem?.representedObject as? String == "0",
                   try draft().arguments(operation: .fastImgAvif, processing: .imagesOnly) == ["--img-avif-speed", "0"],
-                  draft().runtimeArguments(fast: true, inheritedOnly: false, avif: true) == ["--avif-speed", "0"],
+                  draft().runtimeArguments(fast: true, inheritedOnly: false, avif: true) == ["--avif-speed", "0"] + MediaSettings.regularImageQueryPolicy,
                   try draft().arguments(operation: .adjacent, processing: .imagesOnly).isEmpty else {
                 throw HostError(message: "AVIF search speed did not stay in its selected route")
             }
@@ -5952,7 +5965,7 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
             guard try independent.arguments(operation: operation, processing: .imagesOnly)
                     == ["--img-error-mode", "log-and-continue"],
                   independent.runtimeArguments(fast: true, inheritedOnly: false, avif: operation == .fastImgAvif)
-                    == ["--error-mode", "log-and-continue"] else {
+                    == ["--error-mode", "log-and-continue"] + MediaSettings.regularImageQueryPolicy else {
                 throw HostError(message: "Fast IMG failure handling leaked another mode's setting")
             }
         }
@@ -17607,18 +17620,17 @@ private func runSelfTest() -> Int32 {
             archive: true, force: true, dryRun: true, plain: true, inPlace: true, watch: true
         )
         var configured = request
-        configured.mediaSettings.values = [.imgFallback: "same-semantics", .imgJpegEffort: "11", .imgJpegSearch: "adaptive",
+        configured.mediaSettings.values = [.imgFallback: "repair", .imgToolPolicy: "fallback", .imgJpegEffort: "11", .imgJpegSearch: "adaptive",
                                             .imgJxlDistance: "0.25", .imgJxlEffort: "8",
-                                            .fastFallback: "strict", .fastLosslessPixelEffort: "7", .fastJpegEffort: "9", .fastJpegSearch: "adaptive", .fastDatabase: "false", .fastErrorMode: "fail-fast",
+                                            .fastLosslessPixelEffort: "7", .fastJpegEffort: "9", .fastJpegSearch: "adaptive", .fastErrorMode: "fail-fast",
                                            .photosBackend: "native", .photosNativeBatch: "200", .photosPreserveTree: "false",
-                                           .imgDatabase: "false", .imgSizeTolerance: "true", .imgSizeToleranceBytes: "4096", .imgErrorMode: "log-and-continue",
+                                           .imgSizeTolerance: "true", .imgSizeToleranceBytes: "4096", .imgErrorMode: "log-and-continue",
                                            .vidCodec: "av1", .vidErrorMode: "fail-fast", .vidForceMsSsimLong: "false"]
         let configuredArguments = try ProcessorCommand.arguments(from: configured)
-        guard configuredArguments.contains("--img-fallback-policy"),
-              configuredArguments.contains("strict"), !configuredArguments.contains("same-semantics"),
+        guard !configuredArguments.contains("--img-fallback-policy"), !configuredArguments.contains("--img-tool-policy"),
               configuredArguments.contains("--photos-native-batch-size"),
               configuredArguments.contains("--preserve-folder-structure=false"),
-              configuredArguments.contains("--img-allow-database=false"),
+              !configuredArguments.contains(where: { $0.hasPrefix("--img-allow-database") || $0.hasPrefix("--img-quality-heuristic") }),
               configuredArguments.contains("--img-error-mode"), configuredArguments.contains("fail-fast"),
               !configuredArguments.contains("log-and-continue"),
               configuredArguments.contains("--img-allow-size-tolerance=true"),
@@ -17634,6 +17646,8 @@ private func runSelfTest() -> Int32 {
             + configured.mediaSettings.runtimeArguments(fast: true, inheritedOnly: false))
         guard effective["img.jpeg_effort"] == "9", effective["img.jxl_effort"] == "7",
               effective.sourceChain["img.jxl_effort"]?.last == "CLI", effective["img.allow_database"] == "false",
+              effective["img.fallback_policy"] == "strict", effective["tools.policy"] == "single",
+              effective["img.quality_heuristic"] == "false",
               effective["img.allow_size_tolerance"] == "true", effective["img.size_tolerance_bytes"] == "4096",
               effective["execution.error_mode"] == "fail-fast",
               effective.sourceChain["execution.error_mode"]?.last == "CLI",
@@ -17658,6 +17672,7 @@ private func runSelfTest() -> Int32 {
         let imageEffective = try queryRuntimeSettings(arguments: ["--no-config"]
             + configured.mediaSettings.runtimeArguments(fast: false, inheritedOnly: false))
         guard imageEffective["execution.error_mode"] == "log-and-continue",
+               imageEffective["img.fallback_policy"] == "repair", imageEffective["tools.policy"] == "fallback",
                imageEffective["img.jxl_distance"] == "0.25", imageEffective["img.jxl_effort"] == "8",
                imageEffective["img.quality_search"] == "adaptive", imageEffective["img.jxl_effort_search"] == "full",
                imageEffective.sourceChain["img.jxl_distance"]?.last == "CLI",
@@ -17673,14 +17688,6 @@ private func runSelfTest() -> Int32 {
               !configured.mediaSettings.runtimeArguments(fast: true, inheritedOnly: true).contains("--error-mode") else {
             throw HostError(message: "Failure query arguments lost per-mode overrides or invented inherited policies")
         }
-        configured.mediaSettings.values[.fastToolPolicy] = "single"
-        let toolEffective = try queryRuntimeSettings(arguments: ["--no-config"]
-            + configured.mediaSettings.runtimeArguments(fast: true, inheritedOnly: false))
-        guard toolEffective["tools.policy"] == "single", toolEffective.sources["tools.policy"] == "CLI",
-              try configured.mediaSettings.arguments(operation: .adjacent, processing: .videosOnly)
-                == ["--vid-codec", "av1", "--vid-error-mode", "fail-fast", "--vid-force-ms-ssim-long=false"] else {
-            throw HostError(message: "Tool selection was not resolved or leaked into video settings")
-        }
         var cacheSettings = MediaSettings()
         cacheSettings.values = [.cacheMaxBytes: "123456789", .cacheTtlSeconds: "654321"]
         let cacheArguments = ["--cache-max-bytes", "123456789", "--cache-ttl-seconds", "654321"]
@@ -17691,7 +17698,7 @@ private func runSelfTest() -> Int32 {
         }
         guard try cacheSettings.arguments(operation: .restoreJpeg, processing: .imagesOnly).isEmpty,
               cacheSettings.runtimeArguments(fast: false, inheritedOnly: true).isEmpty,
-              cacheSettings.runtimeArguments(fast: true, inheritedOnly: true).isEmpty,
+              cacheSettings.runtimeArguments(fast: true, inheritedOnly: true) == MediaSettings.regularImageQueryPolicy,
               cacheSettings.videoRuntimeArguments(inheritedOnly: true).isEmpty else {
             throw HostError(message: "Cache overrides leaked into inherited config or restoration")
         }

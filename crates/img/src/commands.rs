@@ -198,8 +198,8 @@ pub(crate) enum Commands {
         #[arg(long, default_value_t = false, conflicts_with_all = ["retry", "retry_failed"])]
         no_resume: bool,
 
-        /// Enable explicitly gated lab-only encoder/decoder fallbacks. Final verification is unchanged.
-        #[arg(long = "allow_expert_options", default_value_t = false)]
+        /// Legacy flag. Regular IMG never enables advanced recovery.
+        #[arg(long = "allow_expert_options", hide = true, default_value_t = false)]
         allow_expert_options: bool,
 
         /// Meme mode strategy. "jxl" (default) or "avif" (Meme Mode).

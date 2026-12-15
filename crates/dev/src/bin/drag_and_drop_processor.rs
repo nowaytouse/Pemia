@@ -205,11 +205,11 @@ struct Args {
     #[command(flatten)]
     cache: foundation::runtime_config::cache_args::CacheArgs,
 
-    /// Permit supported image compatibility retries or repairs; separate from tool permission and batch continuation.
+    /// Advanced IMG only. Permit supported compatibility retries or repairs.
     #[arg(long, value_enum)]
     img_fallback_policy: Option<FallbackPolicy>,
 
-    /// Permit alternate image encoding/recovery tools, not repairs by itself; required analysis, decoding, metadata and verification tools remain available.
+    /// Advanced IMG only. Permit alternative encoders independently of repair permission.
     #[arg(long, value_enum)]
     img_tool_policy: Option<ToolPolicy>,
 
@@ -235,11 +235,11 @@ struct Args {
     #[arg(long, value_parser = clap::value_parser!(u8).range(0..=10))]
     img_avif_speed: Option<u8>,
 
-    /// Override image quality inference without affecting video settings.
+    /// Advanced IMG compatibility preference. Quality heuristics remain disabled.
     #[arg(long, num_args = 1, require_equals = true)]
     img_quality_heuristic: Option<bool>,
 
-    /// Permit or deny optional image database access, not database credentials.
+    /// Advanced IMG compatibility preference. Quality database lookups remain frozen.
     #[arg(long, num_args = 1, require_equals = true)]
     img_allow_database: Option<bool>,
     /// Enable the configured image growth budget.
@@ -670,6 +670,13 @@ const fn mode_uses_external_tool_snapshot(mode: &LaunchMode) -> bool {
 }
 
 impl Args {
+    const fn has_advanced_img_overrides(&self) -> bool {
+        self.img_fallback_policy.is_some()
+            || self.img_tool_policy.is_some()
+            || self.img_quality_heuristic.is_some()
+            || self.img_allow_database.is_some()
+    }
+
     fn uses_checkpoint(&self) -> bool {
         self.mode == LaunchMode::FastImg || (self.mode == LaunchMode::FastVid && self.shortest_path)
     }
@@ -868,8 +875,7 @@ fn validate_media_options(args: &Args) -> Result<()> {
         "external tool pinning applies to IMG, Fast IMG, and JPEG restoration"
     );
     let image_options = args.img_config.is_some()
-        || args.img_fallback_policy.is_some()
-        || args.img_tool_policy.is_some()
+        || args.has_advanced_img_overrides()
         || args.img_jpeg_effort.is_some()
         || args.img_jpeg_effort_search.is_some()
         || args.img_jxl_distance.is_some()
@@ -877,8 +883,6 @@ fn validate_media_options(args: &Args) -> Result<()> {
         || args.img_jxl_effort_search.is_some()
         || args.img_quality_search.is_some()
         || args.img_avif_speed.is_some()
-        || args.img_quality_heuristic.is_some()
-        || args.img_allow_database.is_some()
         || args.img_allow_size_tolerance.is_some()
         || args.img_size_tolerance_bytes.is_some()
         || args.img_error_mode.is_some();
@@ -3006,20 +3010,28 @@ fn push_img_policy_args(command: &mut Vec<String>, args: &Args) -> Result<()> {
     if let Some(path) = &args.img_config {
         command.extend(["--config".to_owned(), path.to_string_lossy().into_owned()]);
     }
-    if let Some(policy) = args.img_fallback_policy {
-        let value = match policy {
-            FallbackPolicy::Strict => "strict",
-            FallbackPolicy::SameSemantics => "same-semantics",
-            FallbackPolicy::Repair => "repair",
-        };
-        command.extend(["--fallback-policy".to_owned(), value.to_owned()]);
-    }
-    if let Some(policy) = args.img_tool_policy {
-        let value = match policy {
-            ToolPolicy::Single => "single",
-            ToolPolicy::Fallback => "fallback",
-        };
-        command.extend(["--tool-policy".to_owned(), value.to_owned()]);
+    if matches!(args.mode, LaunchMode::Auto | LaunchMode::Images) {
+        if let Some(policy) = args.img_fallback_policy {
+            let value = match policy {
+                FallbackPolicy::Strict => "strict",
+                FallbackPolicy::SameSemantics => "same-semantics",
+                FallbackPolicy::Repair => "repair",
+            };
+            command.extend(["--fallback-policy".to_owned(), value.to_owned()]);
+        }
+        if let Some(policy) = args.img_tool_policy {
+            let value = match policy {
+                ToolPolicy::Single => "single",
+                ToolPolicy::Fallback => "fallback",
+            };
+            command.extend(["--tool-policy".to_owned(), value.to_owned()]);
+        }
+        if let Some(heuristic) = args.img_quality_heuristic {
+            command.push(format!("--quality-heuristic={heuristic}"));
+        }
+        if let Some(database) = args.img_allow_database {
+            command.push(format!("--allow-database={database}"));
+        }
     }
     if let Some(effort) = args.img_jpeg_effort {
         command.extend(["--jpeg-effort".to_owned(), effort.to_string()]);
@@ -3054,12 +3066,6 @@ fn push_img_policy_args(command: &mut Vec<String>, args: &Args) -> Result<()> {
     }
     if let Some(speed) = args.img_avif_speed {
         command.extend(["--avif-speed".to_owned(), speed.to_string()]);
-    }
-    if let Some(heuristic) = args.img_quality_heuristic {
-        command.push(format!("--quality-heuristic={heuristic}"));
-    }
-    if let Some(database) = args.img_allow_database {
-        command.push(format!("--allow-database={database}"));
     }
     if let Some(tolerance) = args.img_allow_size_tolerance {
         command.push(format!("--allow-size-tolerance={tolerance}"));
@@ -3628,6 +3634,13 @@ fn run_drag_drop_inner(
         .context("record per-run processing output boundary")?;
     foundation::batch_control::checkpoint()?;
     validate_media_options(args)?;
+    if args.mode == LaunchMode::FastImg && args.has_advanced_img_overrides() {
+        let notice = "[SETTINGS] Regular IMG ignores advanced overrides. Primary encoder only. Repair, quality heuristics and optional quality database disabled.";
+        if let Some(session) = session {
+            session.append_line(session.session_log(), notice)?;
+        }
+        println!("{notice}");
+    }
     if args.photos_album_id.is_some() || args.photos_folder_id.is_some() {
         anyhow::ensure!(
             args.mode == LaunchMode::RestoreJpeg && args.inputs.len() == 1,
@@ -4470,6 +4483,9 @@ fn initialize_launcher_runtime(args: &Args) -> Result<()> {
     args.performance.apply_to(&mut runtime);
     args.cache.apply_to(&mut runtime);
     args.photos.apply_to(&mut runtime);
+    if args.mode == LaunchMode::FastImg {
+        runtime.enforce_regular_img();
+    }
     foundation::runtime_config::install(runtime.config)
 }
 
@@ -9068,6 +9084,60 @@ mod tests {
     }
 
     #[test]
+    #[serial]
+    fn regular_img_ignores_stale_advanced_overrides_on_preview_and_resume() -> Result<()> {
+        if isolated_state_test() {
+            return Ok(());
+        }
+        let (input, _guard) = fast_img_plan_fixture();
+        for strategy in ["jxl", "avif"] {
+            let mut args = apply_mode_overrides(Args::try_parse_from([
+                "pemia",
+                "--images-only",
+                "--mode",
+                "fast-img",
+                "--strategy",
+                strategy,
+                "--img-config",
+                "/synthetic/preferences.json",
+                "--img-fallback-policy",
+                "repair",
+                "--img-tool-policy",
+                "fallback",
+                "--img-quality-heuristic=true",
+                "--img-allow-database=true",
+                input.path().to_str().context("synthetic input")?,
+            ])?);
+            for resume in [false, true] {
+                args.resume = resume;
+                validate_media_options(&args)?;
+                let (command, _) =
+                    fast_img_launch_command(&args, Path::new("/repo"), input.path())?;
+                let preview = plan_cli_invocations(&args, Path::new("/repo"), None)?;
+                assert_eq!(command.args, preview[0].args);
+                for flag in [
+                    "--fallback-policy",
+                    "--tool-policy",
+                    "--quality-heuristic",
+                    "--allow-database",
+                ] {
+                    assert!(
+                        !command.args.iter().any(|arg| arg.starts_with(flag)),
+                        "{flag}"
+                    );
+                }
+                assert!(
+                    command
+                        .args
+                        .windows(2)
+                        .any(|pair| pair == ["--config", "/synthetic/preferences.json"])
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn media_settings_are_typed_scoped_and_forwarded() {
         let args = apply_mode_overrides(
             Args::try_parse_from([
@@ -9554,7 +9624,12 @@ mod tests {
             Err(error) => return Err(error).context("Invalid launcher startup test case"),
         };
         if let Some(case) = case {
-            let args = Args::try_parse_from(["mfb", "--mode", "images"])?;
+            let mode = if case == "regular" {
+                "fast-img"
+            } else {
+                "images"
+            };
+            let args = Args::try_parse_from(["mfb", "--mode", mode])?;
             let result = initialize_launcher_runtime(&args);
             if case == "invalid" {
                 assert!(result.is_err());
@@ -9562,6 +9637,14 @@ mod tests {
                 return Ok(());
             }
             result?;
+            if case == "regular" {
+                let config = foundation::runtime_config::active().context("launcher runtime")?;
+                assert_eq!(config.img.fallback_policy, FallbackPolicy::Strict);
+                assert_eq!(config.tools.policy, ToolPolicy::Single);
+                assert!(!config.img.allow_database && !config.img.quality_heuristic);
+                assert_eq!(config.img.avif_speed, 7);
+                return Ok(());
+            }
             let expected = if case == "file" {
                 BatchErrorMode::LogAndContinue
             } else {
@@ -9601,7 +9684,7 @@ mod tests {
         let before = ["MFB_ERROR_MODE", "MFB_HOME_ROOT", "TMPDIR"]
             .map(|name| (name, std::env::var_os(name)));
         let temp = tempfile::tempdir()?;
-        for case in ["environment", "file", "invalid"] {
+        for case in ["environment", "file", "regular", "invalid"] {
             let directory = temp.path().join(case);
             let bootstrap = directory.join("bootstrap");
             let root = directory.join("state");
@@ -9613,7 +9696,12 @@ mod tests {
                     "MFB_HOME_ROOT": root,
                 }))?,
             )?;
-            if case == "file" {
+            if case == "regular" {
+                fs::write(
+                    directory.join("mfb.json"),
+                    r#"{"config_version":1,"img":{"fallback_policy":"repair","allow_database":true,"quality_heuristic":true,"avif_speed":7},"tools":{"policy":"fallback"}}"#,
+                )?;
+            } else if case == "file" {
                 fs::write(
                     directory.join("mfb.json"),
                     r#"{"config_version":1,"execution":{"error_mode":"log-and-continue"}}"#,

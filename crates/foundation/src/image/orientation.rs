@@ -265,6 +265,18 @@ pub fn verify_orientation_pixel_diff(
                 ))
             })?;
         let codestream = read_jxl_codestream_info(output)?;
+        if source_orientation != codestream.orientation
+            && source_dimensions == codestream.dimensions
+            && let Ok(bytes) = super::modern_lossy_static::read_static_probe_input(source_image)
+            && super::image_jpeg_analysis::short_orientation_ifd(&bytes).is_some()
+        {
+            return Err(ImgQualityError::AnalysisError(format!(
+                "pixel-diff: JPEG/JXL orientation or geometry mismatch: source_orientation={source_orientation} \
+                 codestream_orientation={}. EXIF IFD0 lacks its next-directory offset. \
+                 Original retained. Retry in Advanced IMG with controlled repair enabled.",
+                codestream.orientation
+            )));
+        }
         let dimensions = decode_jxl_display_dimensions(&decoder_path, output)?;
         verify_reconstruction_geometry(
             source_orientation,
@@ -1716,6 +1728,12 @@ mod tests {
             } else {
                 let error =
                     evidence.expect_err("byte reconstruction cannot excuse lost orientation");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("Advanced IMG with controlled repair"),
+                    "{error}"
+                );
                 assert!(
                     error
                         .to_string()

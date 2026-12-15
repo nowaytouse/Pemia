@@ -830,20 +830,10 @@ fn main_inner() -> anyhow::Result<()> {
         cli.policy.validate_fast_strategy(strategy)?;
     }
     cli.policy.validate_size_tolerance_scope(&cli.command)?;
-    let legacy_expert = matches!(
-        &cli.command,
-        Commands::Run {
-            allow_expert_options: true,
-            ..
-        } | Commands::FastImg {
-            allow_expert_options: true,
-            ..
-        }
-    );
     if let Commands::Config { command } = &cli.command {
         return cli.policy.inspect(command);
     }
-    let resolved = cli.policy.resolve(legacy_expert)?;
+    let resolved = cli.policy.resolve_for_processing(&mut cli.command)?;
     if let Some(mut options) = FastImgRunOptions::for_command(&cli.command) {
         if options
             .local_vid_original()
@@ -861,20 +851,6 @@ fn main_inner() -> anyhow::Result<()> {
     let _production_lease = command_requires_production_lease(&cli.command)
         .then(foundation::production_lock::acquire_production_lease)
         .transpose()?;
-    let allow_recovery = resolved.config.img.fallback_policy
-        == foundation::infra::runtime_config::FallbackPolicy::Repair
-        && resolved.config.tools.policy == foundation::infra::runtime_config::ToolPolicy::Fallback;
-    match &mut cli.command {
-        Commands::Run {
-            allow_expert_options,
-            ..
-        }
-        | Commands::FastImg {
-            allow_expert_options,
-            ..
-        } => *allow_expert_options = allow_recovery,
-        _ => {}
-    }
     if matches!(
         &cli.command,
         Commands::Run { .. } | Commands::FastImg { .. } | Commands::RestoreJpeg { .. }
@@ -5589,6 +5565,14 @@ fn fast_img_validate_processing_contract(
         .validate(current_strategy)
         .map_err(anyhow::Error::msg)?;
     if !saved.matches_current_settings(current) {
+        if matches!(current_strategy, "jxl" | "avif")
+            && (saved.fallback_policy != current.fallback_policy
+                || saved.tool_policy != current.tool_policy)
+        {
+            return Err(resume_admission::SettingsError::Changed(
+                "The saved task used a recovery or tool policy unavailable in regular IMG. Files and receipts were retained. Start a separate task with the current settings.".into()
+            ).into());
+        }
         if saved.special_media != current.special_media {
             return Err(resume_admission::SettingsError::Changed(format!(
                 "Archive > Process special media changed. Set it to {} to resume this task, or start a separate task.",
@@ -16783,10 +16767,16 @@ mod fast_img_hardening_tests {
         );
         let mut permissions = config.clone();
         permissions.tools.policy = ToolPolicy::Fallback;
-        assert_ne!(
-            super::fast_img_processing_contract(&permissions, "jxl", false, false)?,
-            jxl
-        );
+        let mut marker = super::WorkingCopyMarker::new("input".into(), "output".into(), 1)
+            .with_strategy("jxl".into());
+        marker.processing_contract = Some(super::fast_img_processing_contract(
+            &permissions,
+            "jxl",
+            false,
+            false,
+        )?);
+        let error = super::fast_img_validate_processing_contract(&marker, &jxl).unwrap_err();
+        assert!(error.to_string().contains("unavailable in regular IMG"));
         permissions = config;
         permissions.img.fallback_policy = FallbackPolicy::Repair;
         assert_ne!(

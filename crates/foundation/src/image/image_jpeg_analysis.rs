@@ -469,6 +469,16 @@ const ZIGZAG_ORDER: [usize; 64] = [
 /// where its null next-directory pointer should start. Never an archive source.
 #[must_use]
 pub fn jpeg_orientation_reference(data: &[u8]) -> Option<Vec<u8>> {
+    let segment = short_orientation_ifd(data)?;
+    let length = u16::try_from(segment.len() + 2).ok()?;
+    let mut reference = data.to_vec();
+    reference[segment.start + 2..segment.start + 4].copy_from_slice(&length.to_be_bytes());
+    reference.splice(segment.end..segment.end, [0; 4]);
+    Some(reference)
+}
+
+// Return the complete APP1 span, including its marker and length.
+pub(super) fn short_orientation_ifd(data: &[u8]) -> Option<std::ops::Range<usize>> {
     let mut exif = None;
     let primary = scan_jpeg_primary_image(data, |start, marker, payload| {
         if marker == 0xe1
@@ -499,12 +509,7 @@ pub fn jpeg_orientation_reference(data: &[u8]) -> Option<Vec<u8>> {
     {
         return None;
     }
-    let length = u16::try_from(tiff.len() + 12).ok()?;
-    let end = start + 10 + tiff.len();
-    let mut reference = data.to_vec();
-    reference[start + 2..start + 4].copy_from_slice(&length.to_be_bytes());
-    reference.splice(end..end, [0; 4]);
-    Some(reference)
+    Some(start..start + 10 + tiff.len())
 }
 
 /// Check the primary JPEG's scan and end marker.

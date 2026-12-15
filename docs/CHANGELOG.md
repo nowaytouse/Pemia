@@ -2,9 +2,11 @@
 
 ## Unreleased
 
+- Regular IMG uses primary encoders without repair or quality database lookups, even with old preferences or custom configuration. Advanced IMG keeps separate recovery and tool choices. JPEG orientation failures now identify when controlled repair is available.
+
 - IMG accepts both `iptc` and ExifTool's `IPTC profile` in supported PNG resources. Verify resource bytes and sidecar metadata before cleanup.
 - Advanced IMG with Repair can recover display orientation from a JPEG whose single orientation entry is missing only the next-directory pointer. Verify the original JPEG byte for byte. Regular IMG keeps the source on an orientation mismatch.
-- Check multipart JPEG ICC numbering and length before encoding. Distinguish missing color evidence from conflicting color declarations.
+- Check multipart JPEG ICC numbering and length before encoding. Verify macOS sRGB and Display P3 color transforms against retained ICC profiles when decoded PNG lacks explicit color codes. Keep originals on missing or conflicting color evidence.
 
 - Preserve the PNG `Warning` keyword alongside literal dates and independent XMP. Verify embedded Photoshop IPTC resources byte for byte in eligible PNG to JXL conversions. Report delivery I/O failures once per diagnostic.
 - Preserve literal percent signs when copying metadata in IMG and VID. Keep nested EXIF XMP, original PNG XMP precision and empty creation times through JXL delivery.

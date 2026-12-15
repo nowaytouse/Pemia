@@ -355,18 +355,14 @@ pub(super) fn verify_output_embedded_metadata_with_discovery(
             "delivery_metadata_output_audit",
             dst,
             format!(
-                "Metadata Audit: output embedded metadata policy {policy:?} failed {} -> {}: {}",
-                src.display(),
-                dst.display(),
-                audit.mismatches.join("; ")
+                "Metadata Audit: output embedded metadata policy {policy:?} failed ({} differences)",
+                audit.mismatches.len()
             ),
         );
         Err(io::Error::new(
             io::ErrorKind::InvalidData,
             crate::UnifiedError::analysis_error(format!(
-                "Output embedded metadata policy {policy:?} failed for {} -> {}: {}",
-                src.display(),
-                dst.display(),
+                "Output embedded metadata policy {policy:?} failed: {}",
                 audit.mismatches.join("; ")
             )),
         ))
@@ -813,14 +809,12 @@ fn clear_mismatches(dst: &Path, output_payload_bytes: u64) -> io::Result<Vec<Str
             .collect::<Vec<_>>()
             .join(", ");
         mismatches.push(format!(
-            "cleared-policy residual removable tags remain on {}: {preview}",
-            dst.display()
+            "cleared-policy residual removable tags remain: {preview}"
         ));
     }
     if output_payload_bytes > 0 {
         mismatches.push(format!(
-            "cleared-policy residual removable payload {output_payload_bytes}B on {}",
-            dst.display()
+            "cleared-policy residual removable payload {output_payload_bytes}B"
         ));
     }
     Ok(mismatches)
@@ -2711,6 +2705,9 @@ mod tests {
             verify_output_embedded_metadata(&src, &dst, MetadataOutputPolicy::PreserveSource)
                 .expect_err("changed embedded date must reject this candidate");
         assert_eq!(mismatch.kind(), io::ErrorKind::InvalidData);
+        let diagnostic = mismatch.to_string();
+        assert!(!diagnostic.contains(&src.display().to_string()));
+        assert!(!diagnostic.contains(&dst.display().to_string()));
         assert!(crate::UnifiedError::from(mismatch).is_recoverable());
         write_metadata_tag(&src, "-XMP-xmp:CreateDate=2020:01:02 00:00:00Z");
         crate::metadata::exif::preserve_internal(&src, &dst).unwrap();
