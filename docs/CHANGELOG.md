@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Preserve the PNG `Warning` keyword alongside literal dates and independent XMP. Verify embedded Photoshop IPTC resources byte for byte in eligible PNG to JXL conversions. Report delivery I/O failures once per diagnostic.
 - Preserve literal percent signs when copying metadata in IMG and VID. Keep nested EXIF XMP, original PNG XMP precision and empty creation times through JXL delivery.
 - Verify identical EXIF blocks on opposite sides of PNG image data. Recover a missing zlib checksum only for a complete, CRC-verified RGB profile whose original bytes survive JXL and decoded PNG readback.
 - Distinguish JPEG decode rejection from an unsuccessful effort search. Explain why unsupported PNG trailers require source retention. Include actual Finder metadata removals in the source directory timestamp check.

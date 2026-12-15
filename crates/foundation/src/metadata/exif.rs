@@ -518,7 +518,7 @@ fn png_overlay_field(keyword: &[u8]) -> Option<(String, String)> {
         .collect();
     if let Some((png, xmp)) = super::PNG_TO_XMP
         .iter()
-        .find(|(key, _)| key[4..].eq_ignore_ascii_case(&identifier))
+        .find(|(key, _)| key[4..].eq_ignore_ascii_case(super::png_text_tag(&identifier)))
     {
         let mut name = xmp.strip_prefix("XMP-")?.to_owned();
         if let Some(dc) = name.strip_prefix("dc:") {
@@ -574,6 +574,10 @@ pub(super) fn png_xmp_packets(src: &Path) -> io::Result<Vec<Vec<u8>>> {
             return Ok(true);
         };
         let (keyword, payload) = (&data[..end], &data[end + 1..]);
+        // A separate binary copy preserves the Photoshop resources in TIFF tag 34377.
+        if kind == b"zTXt" && data.starts_with(crate::image::png_validation::PNG_IPTC) {
+            return Ok(false);
+        }
         if keyword != b"XML:com.adobe.xmp" {
             // Keep the original XMP verbatim, even when text was compressed or
             // the camera and a later editor supplied different values.
@@ -768,9 +772,20 @@ fn preserve_internal_core(src: &Path, dst: &Path) -> io::Result<()> {
 
     // Copy TIFF as a block to retain nested tag 700 XMP. A block copy can
     // restore the original orientation even when the command also clears it.
-    let png_exif = png_to_jxl
-        && crate::image::png_validation::inspect_chunks(src, |kind, _, _| Ok(kind == b"eXIf"))
-            .map_err(io::Error::other)?;
+    let (png_exif, iptc) = if png_to_jxl {
+        crate::image::png_validation::exif_and_iptc(src).map_err(io::Error::other)?
+    } else {
+        (false, None)
+    };
+    let mut iptc_file;
+    if let Some(bytes) = iptc {
+        iptc_file = tempfile::NamedTempFile::new()?;
+        std::io::Write::write_all(&mut iptc_file, &bytes)?;
+        builder.arg(format!(
+            "-IFD0:PhotoshopSettings<={}",
+            iptc_file.path().display()
+        ));
+    }
     let strip_png_orientation =
         png_exif && crate::image::orientation::verify_pixel_jxl_orientation_metadata(src).is_err();
     if png_exif {

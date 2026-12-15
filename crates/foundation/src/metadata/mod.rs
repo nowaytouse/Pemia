@@ -77,6 +77,14 @@ pub use exif::preserve_internal;
 
 const MAX_ADDITIONAL_PNG_FIELDS: usize = 128;
 
+// ExifTool distinguishes this PNG keyword from its own diagnostic field.
+fn png_text_tag(keyword: &str) -> &str {
+    match keyword {
+        "Warning" => "PNGWarning",
+        other => other,
+    }
+}
+
 // Keep unknown simple keywords in the same namespace as known literal PNG text.
 // Only bounded identifiers can enter the ExifTool schema. Values stay in the file.
 fn additional_png_text_fields(path: &std::path::Path) -> std::io::Result<Vec<(String, String)>> {
@@ -93,7 +101,7 @@ fn additional_png_text_fields(path: &std::path::Path) -> std::io::Result<Vec<(St
                 && buf[..end]
                     .iter()
                     .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                && let Ok(tag) = std::str::from_utf8(&buf[..end])
+                && let Ok(tag) = std::str::from_utf8(&buf[..end]).map(png_text_tag)
                 && !PNG_TO_XMP
                     .iter()
                     .any(|(key, _)| key[4..].eq_ignore_ascii_case(tag))

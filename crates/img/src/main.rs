@@ -9969,6 +9969,19 @@ fn fast_img_skipped_source_proof(
     })
 }
 
+fn fast_img_failure_detail(error: &anyhow::Error) -> String {
+    // UnifiedError already renders the I/O cause. Preserve all other context chains.
+    let mut chain = error.chain();
+    if let Some(foundation::UnifiedError::IoError(_)) = chain
+        .next()
+        .and_then(|e| e.downcast_ref::<foundation::UnifiedError>())
+        && chain.len() == 1
+    {
+        return error.to_string();
+    }
+    format!("{error:#}")
+}
+
 fn fast_img_run_encode_job(
     job: &FastImgTranscodeJob,
     src_dir: &Path,
@@ -9990,7 +10003,7 @@ fn fast_img_run_encode_job(
     .map_err(|err| FastImgTranscodeError {
         rel_key: job.rel_key.clone(),
         src_hash: job.src_hash.clone(),
-        reason: format!("{err:#}"),
+        reason: fast_img_failure_detail(&err),
         reason_code: image_failure_reason_code(&err).map(str::to_owned),
     })
 }
@@ -22030,6 +22043,19 @@ mod fast_img_hardening_tests {
     }
 
     #[test]
+    fn fast_img_io_failure_reports_the_cause_once() {
+        let error = anyhow::Error::new(foundation::UnifiedError::IoError(std::io::Error::other(
+            "JXL delivery integrity failed before publication",
+        )));
+        let detail = super::fast_img_failure_detail(&error);
+        assert_eq!(detail.matches("integrity failed").count(), 1);
+        let context = std::io::Error::other("filename mismatch");
+        let detail =
+            super::fast_img_failure_detail(&anyhow::Error::new(context).context("metadata"));
+        assert_eq!(detail, "metadata: filename mismatch");
+    }
+
+    #[test]
     fn fast_img_failed_encode_preserves_actual_failure_reason() {
         let failure = foundation::TaskResult::failed(
             Path::new("input.jpg"),
@@ -22042,7 +22068,7 @@ mod fast_img_hardening_tests {
             super::image_failure_reason_code(&error),
             Some("jpeg_lossless_encode_unavailable")
         );
-        let detail = format!("{error:#}");
+        let detail = super::fast_img_failure_detail(&error);
         assert_eq!(detail.matches("EncodeImageJXL() failed").count(), 1);
         assert!(detail.contains("jpeg_lossless_encode_unavailable"));
         assert!(!detail.contains("no output path"));

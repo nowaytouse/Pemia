@@ -940,6 +940,23 @@ fn preservable_delivery_tag_maps(
         }
     }
     if paired_source_format == Some(FormatKind::Png) {
+        if let (_, Some(resources)) =
+            crate::image::png_validation::exif_and_iptc(paths[0]).map_err(io::Error::other)?
+        {
+            // JSON output can strip NULs when a binary tag happens to be valid UTF-8.
+            let raw = crate::ExiftoolBuilder::new()
+                .arg("-a")
+                .arg("-b")
+                .arg("-IFD0:PhotoshopSettings")
+                .input(paths[1])
+                .build()
+                .output()?;
+            if !raw.status.success() || !raw.stderr.is_empty() || raw.stdout != resources {
+                return Err(io::Error::other(
+                    "PNG IPTC resources missing, changed or ambiguous in JXL",
+                ));
+            }
+        }
         let embedded = |payload: &&str| payload.starts_with("IFD0-XMP:");
         if !ordered_xmp_packets(&maps[0])
             .into_iter()
@@ -2152,6 +2169,7 @@ mod tests {
 
     #[test]
     fn png_nested_xmp_text_packets_and_literal_dates_survive_raw_encoding() -> anyhow::Result<()> {
+        use std::io::Write;
         if !crate::CjxlBuilder::check_available() || !crate::ExiftoolBuilder::check_available() {
             return Ok(());
         }
@@ -2181,7 +2199,13 @@ mod tests {
         tiff.extend_from_slice(packet);
         let mut text = b"XML:com.adobe.xmp\0".to_vec();
         text.extend_from_slice(packet);
+        let mut compressed =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        compressed.write_all(b"\niptc\n18\n3842494d04040000000000061c026e000141\n")?;
+        let mut iptc = b"Raw profile type iptc\0\0".to_vec();
+        iptc.extend(compressed.finish()?);
         for (kind, data) in [
+            (b"zTXt", iptc),
             (b"eXIf", tiff),
             (b"tEXt", text),
             (b"tEXt", b"Creation Time\0".to_vec()),
@@ -2192,6 +2216,11 @@ mod tests {
             chunk.extend_from_slice(&data);
             chunk.extend_from_slice(&crc32fast::hash(&chunk[4..]).to_be_bytes());
             bytes.splice(33..33, chunk);
+            if data == b"Creation Time\0" {
+                let mut warning = b"\0\0\0\x08tEXtWarning\0".to_vec();
+                warning.extend_from_slice(&crc32fast::hash(&warning[4..]).to_be_bytes());
+                bytes.splice(33..33, warning);
+            }
             std::fs::write(&src, &bytes)?;
             let dst = temp.path().join("output.jxl");
             std::fs::copy(&raw, &dst)?;
@@ -2200,7 +2229,23 @@ mod tests {
             crate::image::orientation::verify_pixel_jxl_orientation_metadata(&dst)?;
             assert_eq!(std::fs::read(&src)?, bytes);
             let fields = preservable_tag_map(&dst)?;
-            if data == b"Creation Time\0" {
+            if kind == b"zTXt" {
+                assert_eq!(fields["IPTC:Credit"], "A");
+                let mut delivered = std::fs::read(&dst)?;
+                let pos = delivered.windows(4).position(|s| s == b"8BIM").unwrap();
+                // Change only the resource name padding. Credit still reads as "A".
+                delivered[pos + 7] ^= 1;
+                std::fs::write(&dst, delivered)?;
+                assert!(
+                    verify_output_embedded_metadata(
+                        &src,
+                        &dst,
+                        MetadataOutputPolicy::PreserveSource
+                    )
+                    .is_err()
+                );
+            } else if data == b"Creation Time\0" {
+                assert_eq!(fields["XMP-pemiaPNG:TextPNGWarningValue"], "");
                 assert_eq!(fields["XMP-pemiaPNG:TextCreationTimeValue"], "");
                 assert!(!fields.contains_key("XMP-xmp:CreateDate"));
             } else {

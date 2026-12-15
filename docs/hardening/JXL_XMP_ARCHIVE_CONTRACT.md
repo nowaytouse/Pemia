@@ -126,6 +126,12 @@ the complete earlier chunk byte for byte may be removed from a private
 working copy. Verify the original again before accepting that copy.
 PNG text fields with standard equivalents use writable metadata fields
 in the JXL. Retain empty or incomplete creation dates as literal text.
+Map the PNG keyword `Warning` to ExifTool's `PNGWarning` on both write and readback.
+
+For a single compressed `Raw profile type iptc` without competing EXIF,
+preserve the complete Photoshop resource block in TIFF tag 34377. Only
+IPTC records and their optional digests qualify. Verify the extracted
+resource bytes in addition to the parsed fields and any independent XMP.
 
 A source iCCP chunk with a missing Adler-32 footer must have a valid
 chunk CRC, a complete DEFLATE stream with no unconsumed bytes and a

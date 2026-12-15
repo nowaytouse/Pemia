@@ -253,6 +253,101 @@ pub(crate) fn presentation_reason(path: &Path) -> Result<Option<&'static str>> {
     Ok(reason)
 }
 
+pub(crate) const PNG_IPTC: &[u8] = b"Raw profile type iptc\0";
+
+// ImageMagick stores Photoshop resources as a length and hex lines. Only
+// relocate self-contained IPTC records (0x0404) and their digests (0x0425).
+fn iptc_resources(text: &[u8]) -> Option<Vec<u8>> {
+    let mut fields = std::str::from_utf8(text).ok()?.split_ascii_whitespace();
+    if fields.next()? != "iptc" {
+        return None;
+    }
+    let size = fields.next()?.parse::<usize>().ok()?;
+    let hex: String = fields.collect();
+    if size.checked_mul(2)? != hex.len() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let bytes = hex
+        .as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+        .collect::<Option<Vec<_>>>()?;
+    let mut rest = bytes.as_slice();
+    let mut has_iptc = false;
+    while !rest.is_empty() {
+        rest = rest.strip_prefix(b"8BIM")?;
+        let [4, id @ (4 | 0x25), name_len, ..] = rest else {
+            return None;
+        };
+        let start = 2 + (usize::from(*name_len) + 1).next_multiple_of(2);
+        let len = usize::try_from(u32::from_be_bytes(
+            rest.get(start..start + 4)?.try_into().ok()?,
+        ))
+        .ok()?;
+        if len == 0 || (*id == 0x25 && len != 16) {
+            return None;
+        }
+        has_iptc |= *id == 4;
+        rest = rest.get((start + 4).checked_add(len)?.checked_add(len % 2)?..)?;
+    }
+    has_iptc.then_some(bytes)
+}
+
+pub(crate) fn exif_and_iptc(path: &Path) -> Result<(bool, Option<Vec<u8>>)> {
+    use std::io::Read;
+    let mut exif = false;
+    let mut resources = None;
+    inspect_chunks(path, |kind, len, reader| {
+        exif |= kind == b"eXIf";
+        if kind != b"zTXt" || (len as usize) < PNG_IPTC.len() {
+            return Ok(false);
+        }
+        let mut name = [0; PNG_IPTC.len()];
+        reader.read_exact(&mut name)?;
+        reader.seek_relative(
+            -i64::try_from(PNG_IPTC.len()).map_err(|_| invalid_png("IPTC keyword too long"))?,
+        )?;
+        if name != PNG_IPTC {
+            return Ok(false);
+        }
+        let budget = crate::constants::PNG_TEXT_CHUNK_SIZE_LIMIT;
+        if resources.is_some() || len as usize > budget {
+            return Err(invalid_png("Duplicate or oversized PNG IPTC profile"));
+        }
+        let mut chunk = vec![0; len as usize];
+        reader.read_exact(&mut chunk)?;
+        reader.seek_relative(-i64::from(len))?;
+        let Some((&0, compressed)) = chunk[PNG_IPTC.len()..].split_first() else {
+            return Err(invalid_png("Invalid PNG IPTC compression method"));
+        };
+        let mut decoder = flate2::Decompress::new(true);
+        let mut text = Vec::with_capacity(budget + 1);
+        if !matches!(
+            decoder.decompress_vec(compressed, &mut text, flate2::FlushDecompress::Finish),
+            Ok(flate2::Status::StreamEnd)
+        ) || decoder.total_in() != compressed.len() as u64
+            || text.len() > budget
+        {
+            return Err(invalid_png(
+                "Invalid or oversized compressed PNG IPTC profile",
+            ));
+        }
+        resources = Some(
+            iptc_resources(&text)
+                .ok_or_else(|| invalid_png("Unsupported PNG IPTC resource layout"))?,
+        );
+        Ok(false)
+    })?;
+    if exif && resources.is_some() {
+        return Err(invalid_png(
+            "PNG has both EXIF and a separate Photoshop profile; cannot safely combine them",
+        ));
+    }
+    Ok((exif, resources))
+}
+
 pub(crate) fn inspect_chunks(
     path: &Path,
     mut matches: impl FnMut(&[u8], u32, &mut BufReader<std::fs::File>) -> Result<bool>,
@@ -940,6 +1035,28 @@ mod tests {
         hasher.update(payload);
         bytes.extend_from_slice(&hasher.finalize().to_be_bytes());
         bytes
+    }
+
+    #[test]
+    fn png_iptc_resource_rejects_truncation_and_unrelated_blocks() {
+        let valid = b"\niptc\n18\n3842494d04040000000000061c026e000141\n";
+        assert_eq!(
+            iptc_resources(valid).unwrap(),
+            b"8BIM\x04\x04\0\0\0\0\0\x06\x1c\x02n\0\x01A"
+        );
+        for (from, to) in [
+            ("18", "17"),
+            ("0404", "0405"),
+            ("0404", "0425"),
+            ("061c", "081c"),
+            ("41\n", "zz\n"),
+        ] {
+            let broken = std::str::from_utf8(valid).unwrap().replace(from, to);
+            assert!(
+                iptc_resources(broken.as_bytes()).is_none(),
+                "{from} to {to}"
+            );
+        }
     }
 
     #[test]
