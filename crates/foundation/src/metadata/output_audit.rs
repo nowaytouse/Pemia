@@ -900,40 +900,8 @@ fn preservable_delivery_tag_maps(
         maps[0].remove(START);
         maps[1].remove(START);
     }
-    if paired_source_format == Some(FormatKind::Png)
-        && let Some(tail) =
-            crate::image::png_validation::archive_trailer(paths[0]).map_err(io::Error::other)?
-    {
-        let packet = super::exif::png_trailer_packet(&tail);
-        // The container packet, including all framing bytes, must match. A
-        // same-named field on a sidecar cannot stand in for that proof.
-        let expected = format!(":{}", blake3::hash(&packet));
-        let native = ordered_xmp_packets(&maps[1]);
-        let field = "XMP-pemiaPNG:TrailerBase64";
-        if native.iter().filter(|&&p| p == expected).count() != 1
-            || maps[0].contains_key(field)
-            || xmp_sidecar.is_some() && maps[2].contains_key(field)
-            || maps[1]
-                .keys()
-                .filter(|key| metadata_comparison_key(key) == field)
-                .count()
-                != 1
-        {
-            return Err(io::Error::other(
-                "PNG trailer is missing, changed or ambiguous in the JXL archive",
-            ));
-        }
-        maps[1].remove(field);
-        // ExifTool also exposes this SEF value as a standalone Samsung tag.
-        // Account for it only if the verified packet contains its exact bytes.
-        let capture = "Samsung:SamsungCaptureInfo";
-        if let Some(value) = crate::image::png_validation::samsung_capture_info(&tail)
-            && maps[0].get(capture).is_some_and(|s| s.as_bytes() == value)
-        {
-            maps[0].remove(capture);
-        }
-    }
     if paired_source_format == Some(FormatKind::Png) {
+        verify_png_trailer(paths[0], maps)?;
         if let (_, Some(resources)) =
             crate::image::png_validation::exif_and_iptc(paths[0]).map_err(io::Error::other)?
         {
@@ -986,6 +954,51 @@ fn preservable_delivery_tag_maps(
         });
     }
     Ok((observed, reused_xmp_layers))
+}
+
+fn verify_png_trailer(source: &Path, maps: &mut [BTreeMap<String, String>; 4]) -> io::Result<()> {
+    let tail = crate::image::png_validation::archive_trailer(source).map_err(io::Error::other)?;
+    let field = "XMP-pemiaPNG:TrailerBase64";
+    let count = |tags: &BTreeMap<String, String>| {
+        tags.keys()
+            .filter(|key| key.ends_with("TrailerBase64") && metadata_comparison_key(key) == field)
+            .count()
+    };
+    let mismatch = |reason| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            crate::UnifiedError::analysis_error(reason),
+        )
+    };
+    // The reserved field belongs only to the archive packet, never to a sidecar.
+    if count(&maps[0]) != 0
+        || count(&maps[2]) != 0
+        || count(&maps[1]) != usize::from(tail.is_some())
+    {
+        return Err(mismatch(
+            "Missing, unexpected or ambiguous PNG trailer in JXL",
+        ));
+    }
+    let Some(tail) = tail else { return Ok(()) };
+    let packet = super::exif::png_trailer_packet(&tail);
+    let expected = format!(":{}", blake3::hash(&packet));
+    if ordered_xmp_packets(&maps[1])
+        .into_iter()
+        .filter(|&p| p == expected)
+        .count()
+        != 1
+    {
+        return Err(mismatch("PNG trailer packet differs from source"));
+    }
+    maps[1].remove(field);
+    // ExifTool also exposes this SEF value as a standalone Samsung tag.
+    let capture = "Samsung:SamsungCaptureInfo";
+    if let Some(value) = crate::image::png_validation::samsung_capture_info(&tail)
+        && maps[0].get(capture).is_some_and(|s| s.as_bytes() == value)
+    {
+        maps[0].remove(capture);
+    }
+    Ok(())
 }
 
 fn embedded_other_image_extent(
@@ -2142,6 +2155,8 @@ mod tests {
                     .status
                     .success()
             );
+            let plain = dir.path().join("plain.png");
+            std::fs::copy(&src, &plain)?;
             std::fs::OpenOptions::new()
                 .append(true)
                 .open(&src)?
@@ -2151,6 +2166,10 @@ mod tests {
             assert!(verify().is_err());
             crate::metadata::exif::preserve_internal(&src, &dst)?;
             verify()?;
+            let mismatch =
+                verify_output_embedded_metadata(&plain, &dst, MetadataOutputPolicy::PreserveSource)
+                    .expect_err("a trailer from another image is not a codec addition");
+            assert!(crate::UnifiedError::from(mismatch).is_recoverable());
             let mut data = std::fs::read(&dst)?;
             let key = b"TrailerBase64=\"";
             let start = data.windows(key.len()).position(|s| s == key).unwrap() + key.len();

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Regular IMG can archive verified Samsung screenshot records together with capture mode or app metadata. JXL delivery checks the complete PNG trailer, including when identical EXIF chunks are consolidated. Unknown payloads, extra images and byte references retain the source.
+
 - Regular IMG uses primary encoders without repair or quality database lookups, even with old preferences or custom configuration. Advanced IMG keeps separate recovery and tool choices. JPEG orientation failures now identify when controlled repair is available.
 
 - IMG accepts both `iptc` and ExifTool's `IPTC profile` in supported PNG resources. Verify resource bytes and sidecar metadata before cleanup.

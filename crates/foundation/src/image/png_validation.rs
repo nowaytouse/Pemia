@@ -410,17 +410,67 @@ pub fn parse_apng_animation(data: &[u8]) -> Result<Option<ApngAnimationInfo>> {
 // byte, including framing, in an independently verified JXL XML box.
 const MAX_ARCHIVE_TRAILER: usize = 4096;
 
-// Samsung SEF: a single Capture_Info record followed by its directory.
+// Only accept a self-contained SEF directory. Each reverse offset must point
+// to the next record with no gaps, aliases or unaccounted bytes.
 pub(crate) fn samsung_capture_info(tail: &[u8]) -> Option<&[u8]> {
-    (tail.len() == 72
-        && tail.starts_with(b"\0\0\x51\x0c\x14\0\0\0Samsung_Capture_Info")
-        && tail[28..40].iter().all(|b| matches!(b, 32..=126))
-        && &tail[40..44] == b"SEFH"
-        && matches!(&tail[44..48], [100..=109, 0, 0, 0])
-        && &tail[48..52] == b"\x01\0\0\0"
-        && tail[52..56] == tail[..4]
-        && &tail[56..] == b"\x28\0\0\0\x28\0\0\0\x18\0\0\0SEFT")
-        .then(|| &tail[28..40])
+    let word = |bytes: &[u8]| usize::try_from(u32::from_le_bytes(bytes.try_into().ok()?)).ok();
+    if tail.len() > MAX_ARCHIVE_TRAILER {
+        return None;
+    }
+    // A repeated IEND may precede the entire SEF block. Keep it in the archive packet.
+    let tail = tail.strip_prefix(EMPTY_IEND).unwrap_or(tail);
+    let (body, footer) = tail.split_at_checked(tail.len().checked_sub(8)?)?;
+    let size = word(&footer[..4])?;
+    if &footer[4..] != b"SEFT" || !matches!(size, 24 | 36 | 48) {
+        return None;
+    }
+    let (mut records, dir) = body.split_at_checked(body.len().checked_sub(size)?)?;
+    if &dir[..4] != b"SEFH"
+        || !matches!(&dir[4..8], [100..=109, 0, 0, 0])
+        || word(&dir[8..12])? != (size - 12) / 12
+    {
+        return None;
+    }
+    let mut capture = None;
+    let mut app = false;
+    let mut mode = false;
+    for entry in dir[12..].as_chunks::<12>().0 {
+        if word(&entry[4..8])? != records.len() {
+            return None;
+        }
+        let (record, rest) = records.split_at_checked(word(&entry[8..])?)?;
+        records = rest;
+        if record.get(..4)? != &entry[..4] {
+            return None;
+        }
+        let (name, value) = record
+            .get(8..)?
+            .split_at_checked(word(record.get(4..8)?)?)?;
+        match (&entry[..4], name) {
+            (b"\0\0\x51\x0c", b"Samsung_Capture_Info")
+                if capture.is_none()
+                    && (1..=64).contains(&value.len())
+                    && value.iter().all(|b| matches!(b, 32..=126)) =>
+            {
+                capture = Some(value);
+            }
+            (b"\0\0\x61\x0c", b"Camera_Capture_Mode_Info")
+                if !mode
+                    && (1..=10).contains(&value.len())
+                    && value.iter().all(u8::is_ascii_digit) =>
+            {
+                mode = true;
+            }
+            (b"\0\0\xa1\x0d", b"Captured_App_Info") if !app && is_capture_json(value, true) => {
+                app = true;
+            }
+            _ => return None,
+        }
+    }
+    if !records.is_empty() {
+        return None;
+    }
+    capture
 }
 
 fn is_capture_metadata(tail: &[u8]) -> bool {
@@ -439,33 +489,64 @@ fn is_capture_metadata(tail: &[u8]) -> bool {
         || tail[end..end + 4] != u32::try_from(json.len()).unwrap_or_default().to_be_bytes()
         || !json.starts_with(b"{\"")
         || !json.ends_with(b"}")
-        || crate::common_utils::validate_unique_json_members(json).is_err()
     {
+        return false;
+    }
+    is_capture_json(json, false)
+}
+
+fn is_capture_json(json: &[u8], app_record: bool) -> bool {
+    if crate::common_utils::validate_unique_json_members(json).is_err() {
         return false;
     }
     let Ok(serde_json::Value::Object(fields)) = serde_json::from_slice(json) else {
         return false;
     };
-    fields.len() <= 32
+    if app_record {
+        return fields
+            .get("packageName")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|name| {
+                name.contains('.')
+                    && name.split('.').all(|part| {
+                        !part.is_empty()
+                            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    })
+            })
+            && fields
+                .keys()
+                .all(|k| matches!(k.as_str(), "packageName" | "version"))
+            && fields
+                .get("version")
+                .is_none_or(|v| v.is_string() || v.is_u64());
+    }
+    (1..=32).contains(&fields.len())
         && fields.iter().all(|(key, value)| {
-            let key = key.to_ascii_lowercase();
-            ![
-                "video",
-                "motion",
-                "livephoto",
-                "hdr",
-                "depth",
-                "stereo",
-                "spatial",
-                "orientation",
-                "rotation",
-                "projection",
-                "gainmap",
-                "offset",
-                "attachment",
-            ]
-            .iter()
-            .any(|tag| key.contains(tag))
+            let mut key = key.to_ascii_lowercase();
+            key.retain(|c| c.is_ascii_alphanumeric());
+            !key.is_empty()
+                && ![
+                    "video",
+                    "motion",
+                    "livephoto",
+                    "microimage",
+                    "audio",
+                    "thumbnail",
+                    "previewimage",
+                    "hdr",
+                    "depth",
+                    "stereo",
+                    "spatial",
+                    "orientation",
+                    "rotation",
+                    "projection",
+                    "gainmap",
+                    "offset",
+                    "byterange",
+                    "attachment",
+                ]
+                .iter()
+                .any(|tag| key.contains(tag))
                 && !matches!(
                     value,
                     serde_json::Value::Array(_) | serde_json::Value::Object(_)
@@ -488,7 +569,7 @@ fn needs_trailer_packet(tail: &[u8]) -> Result<bool> {
     } else if tail.len() > MAX_ZERO_PADDING {
         "trailer exceeds padding scan limit"
     } else if tail.ends_with(b"SEFT") && tail.windows(4).any(|v| v == b"SEFH") {
-        "SEF directory outside the single capture record supported for archiving"
+        "SEF directory contains invalid, unsupported or non-static records"
     } else if tail.windows(EMPTY_IEND.len()).any(|v| v == EMPTY_IEND) {
         "additional data around a second PNG end marker"
     } else if tail
@@ -511,8 +592,8 @@ fn needs_trailer_packet(tail: &[u8]) -> Result<bool> {
 }
 
 pub(crate) fn archive_trailer(path: &Path) -> Result<Option<Vec<u8>>> {
-    use std::io::Read;
-    let mut tail = Vec::new();
+    use std::io::{BufRead, Read, Seek};
+    let mut tail = None;
     inspect_chunks(path, |kind, len, reader| {
         if kind != b"IEND" {
             return Ok(false);
@@ -525,12 +606,35 @@ pub(crate) fn archive_trailer(path: &Path) -> Result<Option<Vec<u8>>> {
         if crc != EMPTY_IEND[8..] {
             return Err(invalid_png("Invalid PNG end marker CRC"));
         }
-        reader
-            .take((MAX_ZERO_PADDING + 1) as u64)
-            .read_to_end(&mut tail)?;
+        // Keep the no-trailer path header-only. For a trailer, validate the PNG
+        // and its tail together on the original no-follow file handle.
+        if !reader.fill_buf()?.is_empty() {
+            let limit = crate::constants::MAX_IMAGE_ANALYSIS_FILE_SIZE;
+            let size = reader.get_ref().metadata()?.len();
+            if size > limit
+                || size.saturating_sub(reader.stream_position()?) > MAX_ZERO_PADDING as u64
+            {
+                return Err(invalid_png("PNG exceeds the static trailer analysis limit"));
+            }
+            reader.rewind()?;
+            let mut data = Vec::new();
+            reader.take(size + 1).read_to_end(&mut data)?;
+            let mut layout = StaticLayout::default();
+            if data.len() as u64 != size
+                || inspect_png(&data, Some(&mut layout))?.is_some()
+                || layout.trailer_len == 0
+            {
+                return Err(invalid_png(
+                    "PNG trailer requires an unchanged static image",
+                ));
+            }
+            if layout.metadata_trailer {
+                tail = Some(data.split_off(data.len() - layout.trailer_len));
+            }
+        }
         Ok(true)
     })?;
-    Ok(needs_trailer_packet(&tail)?.then_some(tail))
+    Ok(tail)
 }
 
 #[derive(Default)]
@@ -773,7 +877,7 @@ fn inspect_png(
                     let Some(info) = layout.as_deref_mut() else {
                         return Err(invalid_png(PNG_TRAILING_DATA));
                     };
-                    if animation.is_some() || info.duplicate_exif.is_some() {
+                    if animation.is_some() {
                         return Err(invalid_png(PNG_TRAILING_DATA));
                     }
                     info.metadata_trailer = needs_trailer_packet(tail)?;
@@ -842,7 +946,7 @@ pub(crate) fn single_exif_copy(path: &Path) -> Result<Option<tempfile::NamedTemp
     })? {
         return Ok(None);
     }
-    match prepare_static_png(path)? {
+    match static_png_input(path, true)? {
         Some(super::modern_lossy_static::PixelInput::NormalizedPng(copy)) => Ok(Some(copy)),
         _ => Err(invalid_png("could not verify duplicate static PNG EXIF")),
     }
@@ -850,6 +954,13 @@ pub(crate) fn single_exif_copy(path: &Path) -> Result<Option<tempfile::NamedTemp
 
 pub(super) fn prepare_static_png(
     path: &Path,
+) -> Result<Option<super::modern_lossy_static::PixelInput>> {
+    static_png_input(path, false)
+}
+
+fn static_png_input(
+    path: &Path,
+    for_metadata: bool,
 ) -> Result<Option<super::modern_lossy_static::PixelInput>> {
     use super::modern_lossy_static::PixelInput;
     use std::io::Write;
@@ -870,7 +981,10 @@ pub(super) fn prepare_static_png(
 
     // Rotate the complete CRC-checked chunk. Never decode/re-encode the IDAT
     // stream or write back to the source. Preserve all other chunk ordering.
-    data.truncate(data.len() - layout.trailer_len);
+    // Metadata readers must see the same trailer even when they need a single EXIF copy.
+    let end = data.len() - layout.trailer_len;
+    let trailer = (for_metadata && layout.metadata_trailer).then(|| data.split_off(end));
+    data.truncate(end);
     if let Some(range) = &layout.duplicate_exif {
         data.drain(range.clone());
     }
@@ -886,6 +1000,10 @@ pub(super) fn prepare_static_png(
     copy.flush()?;
     drop(data);
     validate_png_content(copy.path())?;
+    if let Some(bytes) = trailer {
+        copy.write_all(&bytes)?;
+        copy.flush()?;
+    }
     tracing::info!(
         late_exif = late_exif.is_some(),
         duplicate_exif = layout.duplicate_exif.is_some(),
@@ -1145,6 +1263,14 @@ mod tests {
             expected
         );
         assert_eq!(std::fs::read(path)?, duplicate);
+        let tail = sef(&[SCREEN, APP]);
+        std::fs::write(path, [&duplicate[..], &tail].concat())?;
+        let canonical = single_exif_copy(path)?.unwrap();
+        assert_eq!(
+            std::fs::read(canonical.path())?,
+            [&expected[..], &tail].concat()
+        );
+        assert_eq!(archive_trailer(path)?, Some(tail));
         for bytes in [late.clone(), [&late[..], &[0; 32]].concat()] {
             std::fs::write(path, &bytes)?;
             let Some(PixelInput::NormalizedPng(copy)) = prepare_static_png(path)? else {
@@ -1169,6 +1295,64 @@ mod tests {
             assert_eq!(std::fs::read(path)?, rejected);
         }
         Ok(())
+    }
+
+    fn sef(records: &[&[u8]]) -> Vec<u8> {
+        let le = |n| u32::try_from(n).unwrap().to_le_bytes();
+        let mut bytes = records.concat();
+        let mut remaining = bytes.len();
+        bytes.extend(b"SEFH\x65\0\0\0");
+        bytes.extend(le(records.len()));
+        for record in records {
+            bytes.extend(&record[..4]);
+            bytes.extend(le(remaining));
+            bytes.extend(le(record.len()));
+            remaining -= record.len();
+        }
+        bytes.extend(le(12 + 12 * records.len()));
+        bytes.extend(b"SEFT");
+        bytes
+    }
+
+    const SCREEN: &[u8] = b"\0\0\x51\x0c\x14\0\0\0Samsung_Capture_InfoScreenshot";
+    const APP: &[u8] =
+        b"\0\0\xa1\x0d\x11\0\0\0Captured_App_Info{\"packageName\":\"org.example.synthetic\"}";
+    const MODE: &[u8] = b"\0\0\x61\x0c\x18\0\0\0Camera_Capture_Mode_Info1";
+
+    #[test]
+    fn png_sef_requires_an_exact_static_capture_directory() {
+        let pair = sef(&[APP, SCREEN]);
+        for n in 0..pair.len() {
+            assert!(samsung_capture_info(&pair[..n]).is_none());
+        }
+        for pos in [
+            0,
+            4,
+            pair.len() - 36,
+            pair.len() - 28,
+            pair.len() - 16,
+            pair.len() - 12,
+        ] {
+            let mut corrupted = pair.clone();
+            corrupted[pos] ^= 1;
+            assert!(samsung_capture_info(&corrupted).is_none());
+        }
+        for invalid in [
+            sef(&[APP]),
+            sef(&[SCREEN, SCREEN]),
+            sef(&[SCREEN, APP, APP]),
+            sef(&[SCREEN, MODE, MODE]),
+            sef(&[SCREEN, b"\0\0\x30\x0a\x10\0\0\0MotionPhoto_Dataclip"]),
+            sef(&[
+                SCREEN,
+                b"\0\0\xa1\x0d\x11\0\0\0Captured_App_Info{\"offset\":42}",
+            ]),
+            [b"x".as_slice(), &pair].concat(),
+            [EMPTY_IEND, EMPTY_IEND, &pair].concat(),
+            [EMPTY_IEND, b"x", &pair].concat(),
+        ] {
+            assert!(needs_trailer_packet(&invalid).is_err());
+        }
     }
 
     #[test]
@@ -1196,7 +1380,14 @@ mod tests {
             assert!(error.contains(PNG_TRAILING_DATA) && error.contains(detail));
         }
         let json = frame(br#"{"editor":"fixture"}"#);
-        for tail in [capture.as_slice(), json.as_slice()] {
+        for tail in [
+            capture.as_slice(),
+            &json,
+            &sef(&[SCREEN]),
+            &sef(&[APP, SCREEN]),
+            &sef(&[SCREEN, APP, MODE]),
+            &[EMPTY_IEND, &sef(&[APP, SCREEN])].concat(),
+        ] {
             let input = [ONE_BY_ONE_RGBA_PNG, tail].concat();
             std::fs::write(source.path(), &input)?;
             assert!(prepare_static_png(source.path())?.is_some());
@@ -1210,8 +1401,19 @@ mod tests {
             std::fs::write(source.path(), [ONE_BY_ONE_RGBA_PNG, &corrupt].concat())?;
             assert!(archive_trailer(source.path()).is_err());
         }
+        let apng = crate::image_detection::synthetic_two_frame_apng_for_test();
+        let mut damaged = ONE_BY_ONE_RGBA_PNG.to_vec();
+        damaged[42] ^= 1;
+        for bytes in [apng.as_slice(), &damaged] {
+            std::fs::write(source.path(), [bytes, &json].concat())?;
+            assert!(archive_trailer(source.path()).is_err());
+        }
         for tail in [
             frame(br#"{"VideoOffset":12}"#),
+            frame(br#"{"off-set":1,"length":44}"#),
+            frame(br#"{"gain_map":true}"#),
+            frame(br#"{"live.Photo":true}"#),
+            frame(br#"{"byte\u005frange":12}"#),
             frame(br#"{"a":{}}"#),
             frame(br#"{"a":{"video":1},"\u0061":"ok"}"#),
             frame(b"{}"),
