@@ -1907,6 +1907,15 @@ fn prepare_reconstructible_jxl_candidate(source: &Path, output: &Path) -> std::i
             "JXL delivery integrity failed before publication",
             output,
         );
+        // A measured image mismatch belongs to this file. Missing proof or I/O stays fatal.
+        if let crate::UnifiedError::ImageAnalysisError(detail) = error {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                crate::UnifiedError::ImageAnalysisError(format!(
+                    "JXL delivery integrity failed before publication: {detail}"
+                )),
+            ));
+        }
         return Err(std::io::Error::other(format!(
             "JXL delivery integrity failed before publication: {error}"
         )));

@@ -270,7 +270,7 @@ pub fn verify_orientation_pixel_diff(
             && let Ok(bytes) = super::modern_lossy_static::read_static_probe_input(source_image)
             && super::image_jpeg_analysis::short_orientation_ifd(&bytes).is_some()
         {
-            return Err(ImgQualityError::AnalysisError(format!(
+            return Err(ImgQualityError::ImageAnalysisError(format!(
                 "pixel-diff: JPEG/JXL orientation or geometry mismatch: source_orientation={source_orientation} \
                  codestream_orientation={}. EXIF IFD0 lacks its next-directory offset. \
                  Original retained. Retry in Advanced IMG with controlled repair enabled.",
@@ -424,7 +424,7 @@ fn verify_reconstruction_geometry(
         || source_dimensions != codestream.dimensions
         || display_dimensions != decoded_dimensions
     {
-        return Err(ImgQualityError::AnalysisError(format!(
+        return Err(ImgQualityError::ImageAnalysisError(format!(
             "pixel-diff: JPEG/JXL orientation or geometry mismatch: source_orientation={source_orientation} \
              codestream_orientation={} source_raw={source_dimensions:?} codestream_raw={:?} \
              expected_display={display_dimensions:?} decoded_display={decoded_dimensions:?}",
@@ -1728,6 +1728,17 @@ mod tests {
             } else {
                 let error =
                     evidence.expect_err("byte reconstruction cannot excuse lost orientation");
+                let destination = root.path().join("rejected.jxl");
+                let rejected =
+                    crate::conversion::commit_reconstructible_jxl_to_output_with_metadata(
+                        &output,
+                        &destination,
+                        false,
+                        Some(&source),
+                    )
+                    .expect_err("orientation mismatch cannot be published");
+                assert!(crate::UnifiedError::from(rejected).is_recoverable());
+                assert!(!destination.exists());
                 assert!(
                     error
                         .to_string()
