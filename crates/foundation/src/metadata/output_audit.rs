@@ -895,8 +895,10 @@ fn preservable_delivery_tag_maps(
         maps[1].remove(START);
     }
     if paired_source_format == Some(FormatKind::Png)
-        && let Some(packet) = super::exif::png_trailer_packet(paths[0])?
+        && let Some(tail) =
+            crate::image::png_validation::archive_trailer(paths[0]).map_err(io::Error::other)?
     {
+        let packet = super::exif::png_trailer_packet(&tail);
         // The container packet, including all framing bytes, must match. A
         // same-named field on a sidecar cannot stand in for that proof.
         let expected = format!(":{}", blake3::hash(&packet));
@@ -916,6 +918,14 @@ fn preservable_delivery_tag_maps(
             ));
         }
         maps[1].remove(field);
+        // ExifTool also exposes this SEF value as a standalone Samsung tag.
+        // Account for it only if the verified packet contains its exact bytes.
+        let capture = "Samsung:SamsungCaptureInfo";
+        if let Some(value) = crate::image::png_validation::samsung_capture_info(&tail)
+            && maps[0].get(capture).is_some_and(|s| s.as_bytes() == value)
+        {
+            maps[0].remove(capture);
+        }
     }
     let reused_xmp_layers =
         xmp_sidecar.is_some() && ordered_xmp_packets(&maps[0]) == ordered_xmp_packets(&maps[1]);
@@ -1858,8 +1868,10 @@ fn original_xmp_packet_mismatch(
     }
     if delivered.len() > originals.len()
         && detect_true_format(src).map_err(io::Error::other)? == FormatKind::Png
-        && let Some(packet) = super::exif::png_trailer_packet(src)?
+        && let Some(tail) =
+            crate::image::png_validation::archive_trailer(src).map_err(io::Error::other)?
     {
+        let packet = super::exif::png_trailer_packet(&tail);
         let expected = format!(":{}", blake3::hash(&packet));
         let Some(index) = delivered.iter().position(|v| *v == expected) else {
             return Ok(Some("PNG trailer packet missing"));
@@ -2064,43 +2076,50 @@ mod tests {
             return Ok(());
         }
         let dir = TempDir::new()?;
-        let src = dir.path().join("fixture.png");
-        let dst = dir.path().join("archive.jxl");
-        image::RgbImage::new(16, 16).save(&src)?;
-        assert!(
-            crate::CjxlBuilder::new()
-                .input(&src)
-                .output(&dst)
-                .arg("--container=1")
-                .distance(0.0)
-                .effort(1)
-                .build()
-                .output()?
-                .status
-                .success()
-        );
         let body = br#"{"editor":"fixture"}"#;
-        let trailer = [
+        let framed = [
             b"TEST".as_slice(),
             body,
             &u32::try_from(body.len())?.to_be_bytes(),
             b"MetaFooter!",
         ]
         .concat();
-        std::fs::OpenOptions::new()
-            .append(true)
-            .open(&src)?
-            .write_all(&trailer)?;
-        let verify = || verify_output_embedded_metadata(&src, &dst, MetadataOutputPolicy::Preserve);
-        assert!(verify().is_err());
-        crate::metadata::exif::preserve_internal(&src, &dst)?;
-        verify()?;
-        let mut data = std::fs::read(&dst)?;
-        let key = b"TrailerBase64=\"";
-        let start = data.windows(key.len()).position(|s| s == key).unwrap() + key.len();
-        data[start] ^= 1;
-        std::fs::write(&dst, data)?;
-        assert!(verify().is_err());
+        let capture = b"\0\0\x51\x0c\x14\0\0\0Samsung_Capture_InfoCapture testSEFH\x6a\0\0\0\x01\0\0\0\0\0\x51\x0c\x28\0\0\0\x28\0\0\0\x18\0\0\0SEFT";
+        for (stem, trailer) in [
+            ("capture", capture.as_slice()),
+            ("editor", framed.as_slice()),
+        ] {
+            let src = dir.path().join(format!("{stem}.png"));
+            let dst = dir.path().join(format!("{stem}.jxl"));
+            image::RgbImage::new(16, 16).save(&src)?;
+            assert!(
+                crate::CjxlBuilder::new()
+                    .input(&src)
+                    .output(&dst)
+                    .arg("--container=1")
+                    .distance(0.0)
+                    .effort(1)
+                    .build()
+                    .output()?
+                    .status
+                    .success()
+            );
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&src)?
+                .write_all(trailer)?;
+            let verify =
+                || verify_output_embedded_metadata(&src, &dst, MetadataOutputPolicy::Preserve);
+            assert!(verify().is_err());
+            crate::metadata::exif::preserve_internal(&src, &dst)?;
+            verify()?;
+            let mut data = std::fs::read(&dst)?;
+            let key = b"TrailerBase64=\"";
+            let start = data.windows(key.len()).position(|s| s == key).unwrap() + key.len();
+            data[start] ^= 1;
+            std::fs::write(&dst, data)?;
+            assert!(verify().is_err());
+        }
         Ok(())
     }
 

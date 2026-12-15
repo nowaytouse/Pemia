@@ -58,7 +58,7 @@ pub fn measure_as(path: &Path, format: FormatKind) -> anyhow::Result<u64> {
     }
 }
 
-/// JPEG bytes excluding `APPn` and COM metadata segments.
+/// JPEG bytes excluding `APPn`, verified application padding and COM metadata.
 ///
 /// # Errors
 /// Returns an error for malformed or truncated JPEG streams.
@@ -78,6 +78,7 @@ pub(super) fn jpeg_stream(
     let mut quantization = false;
     let mut huffman = false;
     let mut dct_frame = false;
+    let mut padded_app = false;
     let mut scan = false;
     let mut signature = [0_u8; 2];
     file.read_exact(&mut signature)?;
@@ -129,6 +130,7 @@ pub(super) fn jpeg_stream(
         };
 
         if marker == 0xD9 {
+            anyhow::ensure!(!padded_app || scan, "JPEG alignment without a scan");
             anyhow::ensure!(
                 !standalone_chunk
                     || (quantization && huffman && dct_frame && scan && file.limit() == 0),
@@ -162,11 +164,33 @@ pub(super) fn jpeg_stream(
                 .ok_or_else(|| anyhow::anyhow!("JPEG metadata size overflow"))?;
         }
         let mut remaining = usize::from(segment_length - 2);
+        let mut prefix = [0; super::image_jpeg_analysis::APP_HEADER_LEN];
+        let can_align = if !standalone_chunk
+            && !scan
+            && !padded_app
+            && matches!(marker, 0xE0 | 0xE1)
+            && remaining >= prefix.len()
+        {
+            file.read_exact(&mut prefix)?;
+            remaining -= prefix.len();
+            super::image_jpeg_analysis::app_allows_zero_padding(marker, &prefix)
+        } else {
+            false
+        };
         while remaining > 0 {
             let count = remaining.min(file.fill_buf()?.len());
             anyhow::ensure!(count > 0, "truncated JPEG segment payload");
             file.consume(count);
             remaining -= count;
+        }
+        // Alignment belongs to the metadata segment. The next iteration
+        // still requires a marker prefix, including at read-buffer boundaries.
+        if can_align && file.fill_buf()?.first() == Some(&0) {
+            file.consume(1);
+            padded_app = true;
+            metadata_size = metadata_size
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("JPEG metadata size overflow"))?;
         }
         in_scan = marker == 0xDA;
     }
@@ -558,6 +582,34 @@ mod tests {
         assert!(probe().is_err());
         std::fs::write(path, b"not a JPEG XL file")?;
         assert!(probe().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn jpeg_payload_excludes_only_verified_app_alignment() -> anyhow::Result<()> {
+        let mut jpeg = Vec::new();
+        image::DynamicImage::new_rgb8(16, 16).write_to(
+            &mut std::io::Cursor::new(&mut jpeg),
+            image::ImageFormat::Jpeg,
+        )?;
+        let measure = |bytes: &[u8], chunk| jpeg_stream(bytes, u64::try_from(bytes.len())?, chunk);
+        assert_eq!(&jpeg[2..4], &[0xff, 0xe0]);
+        let jfif_end = 4 + usize::from(u16::from_be_bytes([jpeg[4], jpeg[5]]));
+        let scan = &jpeg[jfif_end..];
+        let expected = u64::try_from(scan.len() + JPEG_SOI.len())?;
+        assert_eq!(measure(&jpeg, false)?, expected);
+        let exif = b"\xff\xd8\xff\xe1\x00\x16Exif\0\0MM\0*\0\0\0\x08\0\0\0\0\0\0";
+        for header in [&jpeg[..jfif_end], &exif[..]] {
+            let padded = [header, &[0], scan].concat();
+            assert_eq!(measure(&padded, false)?, expected);
+            assert!(measure(&padded, true).is_err());
+            assert!(measure(&padded[..padded.len() - 2], false).is_err());
+            for gap in [&[1][..], &[0, 0]] {
+                assert!(measure(&[header, gap, scan].concat(), false).is_err());
+            }
+        }
+        let repeated = [&jpeg[..jfif_end], &[0], &exif[2..], &[0], scan].concat();
+        assert!(measure(&repeated, false).is_err());
         Ok(())
     }
 

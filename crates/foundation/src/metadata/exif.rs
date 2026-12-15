@@ -635,15 +635,10 @@ pub(super) fn png_xmp_packets(src: &Path) -> io::Result<Vec<Vec<u8>>> {
     Ok(vec![raw, overlay.into_bytes()])
 }
 
-pub(super) fn png_trailer_packet(src: &Path) -> io::Result<Option<Vec<u8>>> {
+pub(super) fn png_trailer_packet(tail: &[u8]) -> Vec<u8> {
     use base64::Engine;
-    let Some(tail) =
-        crate::image::png_validation::archive_trailer(src).map_err(io::Error::other)?
-    else {
-        return Ok(None);
-    };
     let data = base64::engine::general_purpose::STANDARD.encode(tail);
-    Ok(Some(format!(r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:pemiaPNG="https://github.com/nowaytouse/Pemia/ns/png-text/1.0/" pemiaPNG:TrailerBase64="{data}"/></rdf:RDF></x:xmpmeta>"#).into_bytes()))
+    format!(r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:pemiaPNG="https://github.com/nowaytouse/Pemia/ns/png-text/1.0/" pemiaPNG:TrailerBase64="{data}"/></rdf:RDF></x:xmpmeta>"#).into_bytes()
 }
 
 fn preserve_internal_core(src: &Path, dst: &Path) -> io::Result<()> {
@@ -848,8 +843,11 @@ fn preserve_internal_core(src: &Path, dst: &Path) -> io::Result<()> {
         audit_exiftool_output("exiftool metadata repair", &output);
     }
 
-    if png_to_jxl {
-        packets.extend(png_trailer_packet(src)?);
+    if png_to_jxl
+        && let Some(tail) =
+            crate::image::png_validation::archive_trailer(src).map_err(io::Error::other)?
+    {
+        packets.push(png_trailer_packet(&tail));
     }
     for packet in packets.into_iter().filter(|_| {
         output.status.success()

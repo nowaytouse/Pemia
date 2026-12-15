@@ -844,6 +844,17 @@ pub fn is_unprofiled_color_jfif(data: &[u8]) -> bool {
     })
 }
 
+pub(super) const APP_HEADER_LEN: usize = 14;
+
+// Shared with the streaming size gate. No bytes after the prefix are required.
+pub(super) fn app_allows_zero_padding(marker: u8, payload: &[u8]) -> bool {
+    payload.len() >= APP_HEADER_LEN
+        && ((marker == 0xE0 && payload.starts_with(b"JFIF\0"))
+            || (marker == 0xE1
+                && (payload.starts_with(b"Exif\0\0II*\0")
+                    || payload.starts_with(b"Exif\0\0MM\0*"))))
+}
+
 struct JpegPrimary {
     end: usize,
     saw_scan: bool,
@@ -955,11 +966,7 @@ fn scan_jpeg_primary_image(
         if !saw_scan
             && padded_app.is_none()
             && data[pos..].starts_with(&[0, 0xFF])
-            && payload.len() >= 14
-            && ((marker == 0xE0 && payload.starts_with(b"JFIF\0"))
-                || (marker == 0xE1
-                    && (payload.starts_with(b"Exif\0\0II*\0")
-                        || payload.starts_with(b"Exif\0\0MM\0*"))))
+            && app_allows_zero_padding(marker, payload)
         {
             padded_app = Some(marker);
             pos += 1;

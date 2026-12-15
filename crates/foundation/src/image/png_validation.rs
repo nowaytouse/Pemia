@@ -222,15 +222,22 @@ pub fn parse_apng_animation(data: &[u8]) -> Result<Option<ApngAnimationInfo>> {
 // byte, including framing, in an independently verified JXL XML box.
 const MAX_ARCHIVE_TRAILER: usize = 4096;
 
+// Samsung SEF: a single Capture_Info record followed by its directory.
+pub(crate) fn samsung_capture_info(tail: &[u8]) -> Option<&[u8]> {
+    (tail.len() == 72
+        && tail.starts_with(b"\0\0\x51\x0c\x14\0\0\0Samsung_Capture_Info")
+        && tail[28..40].iter().all(|b| matches!(b, 32..=126))
+        && &tail[40..44] == b"SEFH"
+        && matches!(&tail[44..48], [100..=109, 0, 0, 0])
+        && &tail[48..52] == b"\x01\0\0\0"
+        && tail[52..56] == tail[..4]
+        && &tail[56..] == b"\x28\0\0\0\x28\0\0\0\x18\0\0\0SEFT")
+        .then(|| &tail[28..40])
+}
+
 fn is_capture_metadata(tail: &[u8]) -> bool {
-    // Samsung SEF: a single Capture_Info record followed by its directory.
-    if tail.len() == 72 && tail.starts_with(b"\0\0\x51\x0c\x14\0\0\0Samsung_Capture_Info") {
-        return tail[28..40].iter().all(|b| matches!(b, 32..=126))
-            && &tail[40..44] == b"SEFH"
-            && matches!(&tail[44..48], [100..=109, 0, 0, 0])
-            && &tail[48..52] == b"\x01\0\0\0"
-            && tail[52..56] == tail[..4]
-            && &tail[56..] == b"\x28\0\0\0\x28\0\0\0\x18\0\0\0SEFT";
+    if samsung_capture_info(tail).is_some() {
+        return true;
     }
     // Framed, length-delimited metadata only. Do not accept a JSON prefix
     // followed by binary content, nested attachments or presentation hints.
