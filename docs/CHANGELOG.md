@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- VID recognizes an exact GIF checksum suffix and verifies it again after XMP merging. Resume distinguishes files outside the saved task from unsupported formats.
+- IMG includes admission failures in the final count when no output was produced. A verified retention report cannot authorize cleanup. History identifies damaged GIF metadata, Samsung PNG edits and PNG checksum failures.
+
 - VID resumes partial Photos cleanup against the recorded original and XMP removals. A fresh batch check still covers all eligible receipts. Each pending deletion gets another independent check, including a remaining sidecar.
 - Direct original imports can bind an anonymous source quarantine placeholder to a verified Photos provenance mark. Both marks are rechecked without modifying either file. Starting fresh with previous Photos receipts now asks for confirmation.
 - VID preserves the MP4 video clock when making MOV files. Expected differences retain the original MP4 with a specific reason. GIF metadata merging rejects repacked XMP with damaged XML before changing any fields.

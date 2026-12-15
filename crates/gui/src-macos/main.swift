@@ -8087,7 +8087,7 @@ private struct BatchResults {
               !fastDeliveries.contains(where: \.hasEmptyDiscovery), pendingTotals.count == 1,
               let counts = fastCounts, let pending = counts.pending,
               pending == 0, pending == fastDeliveryCount(\.unprocessed),
-              fastDeliveries.allSatisfy({ (!photos || ($0.failuresOutsideRetryInventory ?? 0) == 0)
+              fastDeliveries.allSatisfy({ (!photos || $0.isRetainedOnly || ($0.failuresOutsideRetryInventory ?? 0) == 0)
                   && ($0.isRetainedOnly || $0.confirmedPureOriginalDelivery || $0.primaryVerificationComplete == true)
                   && $0.verificationDeferred != true && $0.originalVerificationDeferred != true && !$0.isDeferred
                   && $0.finalizationError == nil && $0.failedSourcesRetained == $0.failed
@@ -15416,7 +15416,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             "photos_verified": 0, "source_retained": 8, "failed_sources_retained": 4,
             "failed_sources_verified": 4, "failed_source_verification_error": NSNull(),
             "retention_unknown_reason": NSNull(), "primary_cleanup_complete": false,
-            "finalization_error": NSNull(), "retained_only_complete": true]
+            "finalization_error": NSNull(), "retained_only_complete": true, "failures_outside_retry_inventory": 2]
         let retainedOnlyBatch = #"MFB_BATCH_RESULT={"schema_version":1,"media":"img","succeeded":0,"skipped":4,"failed":4,"ignored":9,"unprocessed":0,"exit_code":1}"#
         let retainedOnlyCompletion = #"MFB_BATCH_FILE_ERRORS_COMPLETE={"schema_version":1,"failed":4}"#
         let noCleanup: [String: Any] = ["schema_version": 1, "run_id": "synthetic-retained-only-run",

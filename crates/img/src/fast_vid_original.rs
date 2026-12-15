@@ -405,7 +405,7 @@ pub(super) fn scan_originals(
                 ignored.push((
                     path.to_owned(),
                     match original {
-                        FastVidOriginal::AppleVid => IgnoredReason::OutsideCurrentPolicyScope,
+                        FastVidOriginal::AppleVid => IgnoredReason::OutsideSavedVidTask,
                         FastVidOriginal::AnimatedGif => IgnoredReason::OutsideSavedGifTask,
                         FastVidOriginal::HevcMov => IgnoredReason::OutsideSavedMovTask,
                     },
@@ -473,7 +473,7 @@ pub(super) fn scan_originals(
         .context("overlapping Fast VID source classifications")?;
     if deferred > 0 {
         println!(
-            "[RESUME  ] {deferred} file(s) outside the saved {label} Photos task retained in place. After verified cleanup, start a new task (--no-resume) for the remaining files."
+            "[RESUME  ] {deferred} file(s) outside the saved {label} Photos task were not rechecked. This includes files excluded before admission. Select only unprocessed files for a new task to avoid duplicate imports."
         );
     }
     println!(

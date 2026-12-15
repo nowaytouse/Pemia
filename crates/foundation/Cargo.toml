@@ -57,6 +57,7 @@ arbitrary = { features = ["derive"], optional = true, version = ">= 1.0" }
 rug = { workspace = true, optional = true }
 gmp-mpfr-sys = { workspace = true, optional = true }
 gif = ">= 0.12"
+md-5 = "0.11"
 webp = ">= 0.2"
 jxl-oxide = { git = "https://github.com/tirr-c/jxl-oxide.git", version = ">= 0.12" }
 

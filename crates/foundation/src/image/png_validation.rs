@@ -18,6 +18,7 @@ pub const PNG_LOSSLESS_JXL_EFFORT: u8 = 10;
 
 /// Unaccounted bytes cannot be silently discarded when archiving a PNG.
 pub const PNG_TRAILING_DATA: &str = "PNG has trailing data after IEND";
+pub const PNG_EDIT_DATA: &str = "PNG has trailing data after IEND (Samsung SEF edit history cannot be preserved in a static image)";
 
 // Bound the additional scan for proven NUL padding on static inputs.
 const MAX_ZERO_PADDING: usize = 1024 * 1024;
@@ -569,6 +570,11 @@ fn needs_trailer_packet(tail: &[u8]) -> Result<bool> {
     } else if tail.len() > MAX_ZERO_PADDING {
         "trailer exceeds padding scan limit"
     } else if tail.ends_with(b"SEFT") && tail.windows(4).any(|v| v == b"SEFH") {
+        // An edit record may refer to the original by hash. Never treat it as capture metadata.
+        const EDIT: &[u8] = b"\0\0\xa1\x0b\x18\0\0\0PhotoEditor_Re_Edit_Data";
+        if tail.windows(EDIT.len()).any(|v| v == EDIT) {
+            return Err(invalid_png(PNG_EDIT_DATA));
+        }
         "SEF directory contains invalid, unsupported or non-static records"
     } else if tail.windows(EMPTY_IEND.len()).any(|v| v == EMPTY_IEND) {
         "additional data around a second PNG end marker"
@@ -1321,6 +1327,10 @@ mod tests {
 
     #[test]
     fn png_sef_requires_an_exact_static_capture_directory() {
+        let edits = sef(&[SCREEN, b"\0\0\xa1\x0b\x18\0\0\0PhotoEditor_Re_Edit_Data{}"]);
+        assert!(
+            matches!(needs_trailer_packet(&edits), Err(ImgQualityError::AnalysisError(reason)) if reason == PNG_EDIT_DATA)
+        );
         let pair = sef(&[APP, SCREEN]);
         for n in 0..pair.len() {
             assert!(samsung_capture_info(&pair[..n]).is_none());

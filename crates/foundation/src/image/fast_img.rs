@@ -4696,11 +4696,23 @@ fn import_modern_lossy_static_tier_with_checkpoint(
             }
             Err(error) => {
                 metadata_failures += 1;
+                let (code, reason) = match &error {
+                    ImgQualityError::IoError(e) if matches!(e.get_ref(), Some(cause) if cause.is::<crate::metadata::DamagedGifXmp>()) => {
+                        (
+                            "gif_xmp_damaged",
+                            "GIF embedded XMP is damaged and cannot be safely merged",
+                        )
+                    }
+                    _ => (
+                        "original_xmp_preparation_failed",
+                        "Original-media XMP delivery verification failed",
+                    ),
+                };
                 log_file_failure_with_source_hash(
                     "img",
                     &candidate.path,
                     &error.to_string(),
-                    Some("original_xmp_preparation_failed"),
+                    Some(code),
                     FileFailurePhase::MetadataPreparation,
                     Some(&candidate.blake3),
                 );
@@ -4708,7 +4720,7 @@ fn import_modern_lossy_static_tier_with_checkpoint(
                     &mut failures,
                     previous.as_ref(),
                     &candidate,
-                    "Original-media XMP delivery verification failed",
+                    reason,
                 );
                 tracing::error!(
                     target: "photos_import",
@@ -4717,7 +4729,7 @@ fn import_modern_lossy_static_tier_with_checkpoint(
                     "tier-2 XMP delivery failed; source and sidecar retained"
                 );
                 println!(
-                    "[FAIL    ]   {}: original-media XMP delivery verification failed; source and sidecar retained",
+                    "[FAIL    ]   {}: {reason}; source and sidecar retained",
                     candidate.rel_path.replace(['\r', '\n'], " ")
                 );
             }
@@ -14127,9 +14139,23 @@ mod tests {
     #[test]
     #[cfg(target_os = "macos")]
     fn gif_xmp_cleanup_requires_current_sidecar_and_delivered_photos_bytes() -> anyhow::Result<()> {
+        use md5::{Digest, Md5};
         if !crate::ExiftoolBuilder::check_available() {
             return Ok(());
         }
+        let gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00;";
+        check_gif_xmp_cleanup(gif)?;
+        let mut animated = [
+            &gif[..gif.len() - 1],
+            b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00;",
+        ]
+        .concat();
+        animated.extend_from_slice(&Md5::digest(&animated));
+        check_gif_xmp_cleanup(&animated)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn check_gif_xmp_cleanup(gif: &[u8]) -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
         let input = root.join("input");
@@ -14140,7 +14166,6 @@ mod tests {
         let source = input.join("clip.unknown");
         let sidecar = input.join("clip.unknown.xmp");
         let original = originals.join("clip.gif");
-        let gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00;";
         let packet = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4"/></rdf:RDF></x:xmpmeta>"#;
         std::fs::write(&source, gif)?;
         std::fs::write(&sidecar, packet)?;

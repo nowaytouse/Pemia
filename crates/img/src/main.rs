@@ -6268,6 +6268,14 @@ fn scan_fast_img_sources_unchecked(
                             foundation::image::format_detect::AVIF_GRID_DIMENSIONS => {
                                 Some("avif_grid_dimensions")
                             }
+                            foundation::image::png_validation::PNG_EDIT_DATA => {
+                                Some("png_edit_data")
+                            }
+                            text if text.starts_with("PNG ")
+                                && text.ends_with(" chunk CRC mismatch") =>
+                            {
+                                Some("png_crc_mismatch")
+                            }
                             text if text.starts_with(
                                 foundation::image::png_validation::PNG_TRAILING_DATA,
                             ) =>
@@ -14604,7 +14612,7 @@ fn fast_img_run_encode_phase(mut context: FastImgEncodeContext<'_>) -> anyhow::R
         }
         if summary.session_failed > 0 {
             println!(
-                "[FAIL    ] {} {source_kind}(s) failed and were left in place",
+                "[ENCODE  ] {} admitted {source_kind}(s) failed during processing and were left in place",
                 summary.session_failed
             );
             // Enumerate per-file reasons so the user knows exactly which files
@@ -14622,7 +14630,7 @@ fn fast_img_run_encode_phase(mut context: FastImgEncodeContext<'_>) -> anyhow::R
         }
         if !marker.failed_sources.is_empty() || !marker.skipped_sources.is_empty() {
             println!(
-                "[RETAIN  ] {} source file(s) retained in: {}",
+                "[RETAIN  ] {} admitted source file(s) retained after processing in: {}",
                 marker.failed_sources.len() + marker.skipped_sources.len(),
                 src_dir.display()
             );

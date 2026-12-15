@@ -1462,8 +1462,7 @@ fn fast_img_file_failure_receipt(
 ) -> Option<Value> {
     let report = fast_img_counted_failure_receipt(text, stats)?;
     let count = |key| usize::try_from(report.get(key)?.as_u64()?).ok();
-    if failures_outside_checkpoint(&report, stats.failed)? != 0
-        || count("failed_sources_retained") != Some(stats.failed)
+    if count("failed_sources_retained") != Some(stats.failed)
         || count("failed_sources_verified") != Some(stats.failed)
         || !report.get("finalization_error")?.is_null()
         || !report.get("retention_unknown_reason")?.is_null()
@@ -1483,6 +1482,9 @@ pub fn fast_img_partial_cleanup_verified(
     photos: bool,
 ) -> Option<usize> {
     let report = fast_img_file_failure_receipt(text, stats)?;
+    if failures_outside_checkpoint(&report, stats.failed)? != 0 {
+        return None;
+    }
     (fast_img_delivery_matches(&report, stats, source, output, photos)
         && report["retained_only_complete"].as_bool() != Some(true))
     .then_some(stats.failed)
@@ -1607,7 +1609,9 @@ pub fn fast_img_retained_only_verified(
     let Some(report) = fast_img_file_failure_receipt(text, stats) else {
         return false;
     };
-    stats.succeeded == 0
+    // A retained-only receipt never authorizes cleanup or expands a retry.
+    failures_outside_checkpoint(&report, stats.failed).is_some()
+        && stats.succeeded == 0
         && report["encoded"].as_u64() == Some(0)
         && report["photos_verified"].as_u64() == Some(0)
         && report["retained_only_complete"].as_bool() == Some(true)
@@ -4317,6 +4321,11 @@ printf '%s\n' "$MFB_TEST_VERIFY_SUMMARY"
             )
         };
         assert!(verified(&receipt));
+        let mut scanned = receipt.clone();
+        scanned["failures_outside_retry_inventory"] = 1.into();
+        assert!(verified(&scanned));
+        scanned["failures_outside_retry_inventory"] = 2.into();
+        assert!(!verified(&scanned));
         for (key, value) in [
             ("source_directory", "/other".into()),
             ("output_directory", "/other".into()),

@@ -21,6 +21,7 @@ pub enum IgnoredReason {
     XmpCompanion,
     XmpMergeDisabled,
     OutsideCurrentPolicyScope,
+    OutsideSavedVidTask,
     OutsideSavedGifTask,
     OutsideSavedMovTask,
     ModernTierNotAdmitted,
@@ -34,6 +35,7 @@ impl IgnoredReason {
             Self::LivePhotoPairMember => "live_photo_pair_member",
             Self::AnimatedImageContainer => "animated_image_container",
             Self::OutsideCurrentPolicyScope => "outside_current_policy_scope",
+            Self::OutsideSavedVidTask => "outside_saved_vid_task",
             Self::StaticGif => "static_gif",
             Self::XmpCompanion => "xmp_companion",
             Self::XmpMergeDisabled => "xmp_merge_disabled",
@@ -69,6 +71,9 @@ impl IgnoredReason {
             }
             Self::OutsideSavedMovTask => {
                 "File retained for a new task; outside the saved HEVC hvc1 (MOV/MP4) Photos delivery"
+            }
+            Self::OutsideSavedVidTask => {
+                "Outside the saved VID Photos task. This resume did not inspect the file."
             }
             Self::OutsideSavedGifTask => {
                 "File retained for a new task; outside the saved GIF Photos delivery"
@@ -532,8 +537,9 @@ mod tests {
                 "unknown.jxl",
                 IgnoredReason::Modern(super::ModernRetention::CompressionUnproven),
             ),
+            ("deferred.mp4", IgnoredReason::OutsideSavedVidTask),
         ])?;
-        assert_eq!(values.count(), 5);
+        assert_eq!(values.count(), 6);
 
         let lines = values.marker_lines("run-1", "invocation-1")?;
         assert!(
@@ -545,7 +551,7 @@ mod tests {
             .iter()
             .map(|line| serde_json::from_slice::<serde_json::Value>(&line[MARKER_PREFIX.len()..]))
             .collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(decoded.len(), 5);
+        assert_eq!(decoded.len(), 6);
         assert_eq!(decoded[0]["reason_code"], "live_photo_pair_member");
         assert_eq!(decoded[1]["reason_code"], "animated_image_container");
         assert_eq!(decoded[2]["reason_code"], "outside_current_policy_scope");
@@ -554,9 +560,10 @@ mod tests {
             "modern_tier_not_admitted_for_original_delivery"
         );
         assert_eq!(decoded[4]["reason_code"], "compression_unproven");
+        assert_eq!(decoded[5]["reason_code"], "outside_saved_vid_task");
         for (index, marker) in decoded.iter().enumerate() {
             assert_eq!(marker["ordinal"], index + 1);
-            assert_eq!(marker["total"], 5);
+            assert_eq!(marker["total"], 6);
             assert_eq!(marker["pipeline"], "img");
             assert_eq!(marker["schema_version"], 1);
         }

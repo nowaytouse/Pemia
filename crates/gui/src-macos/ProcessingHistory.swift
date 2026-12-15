@@ -116,8 +116,16 @@ struct HistoryFileFailure: Codable, Hashable {
         if failure_phase == .admission, detected_format == .avif, reason_code == "avif_grid_dimensions" {
             return localized("history.file_failure.retry.avif_grid_dimensions")
         }
-        if failure_phase == .admission, detected_format == .png, reason_code == "png_trailing_data" {
-            return localized("history.file_failure.retry.png_trailing_data")
+        if failure_phase == .metadataPreparation, detected_format == .gif, reason_code == "gif_xmp_damaged" {
+            return localized("history.file_failure.retry.gif_xmp_damaged")
+        }
+        if failure_phase == .admission, detected_format == .png {
+            switch reason_code {
+            case "png_trailing_data": return localized("history.file_failure.retry.png_trailing_data")
+            case "png_edit_data": return localized("history.file_failure.retry.png_edit_data")
+            case "png_crc_mismatch": return localized("history.file_failure.retry.png_crc_mismatch")
+            default: break
+            }
         }
         return localized("history.file_failure.retry.unknown")
     }
@@ -134,6 +142,12 @@ struct HistoryFileFailure: Codable, Hashable {
             localized("history.file_failure.reason.gif_trailing_data")
         case "gif_palette_index" where failure_phase == .admission && detected_format == .gif:
             localized("history.file_failure.reason.gif_palette_index")
+        case "gif_xmp_damaged" where failure_phase == .metadataPreparation && detected_format == .gif:
+            localized("history.file_failure.reason.gif_xmp_damaged")
+        case "png_edit_data" where failure_phase == .admission && detected_format == .png:
+            localized("history.file_failure.reason.png_edit_data")
+        case "png_crc_mismatch" where failure_phase == .admission && detected_format == .png:
+            localized("history.file_failure.reason.png_crc_mismatch")
         case "png_trailing_data" where failure_phase == .admission:
             localized("history.file_failure.reason.png_trailing_data")
         case "avif_grid_dimensions" where failure_phase == .admission:
@@ -11249,6 +11263,16 @@ func runProcessingHistorySelfTests() throws {
     try require(gridFailure?.userReason == localized("history.file_failure.reason.avif_grid_dimensions")
                 && gridFailure?.retryGuidance == localized("history.file_failure.retry.avif_grid_dimensions"),
                 "AVIF grid admission lost its failure reason or recovery instructions")
+    for (code, format, phase) in [("gif_xmp_damaged", "gif", "metadata_preparation"),
+                                 ("png_edit_data", "png", "admission"), ("png_crc_mismatch", "png", "admission")] {
+        var fields = markerValue.merging(["failure_phase": phase, "reason_code": code, "detected_format": format]) { _, new in new }
+        let failure = try HistoryFileFailure.decode(payload("MFB_FILE_FAILURE", fields))
+        try require(failure?.userReason == localized("history.file_failure.reason.\(code)")
+                    && failure?.retryGuidance == localized("history.file_failure.retry.\(code)"), "Missing media recovery guidance")
+        fields["detected_format"] = "mp4"
+        try require(try HistoryFileFailure.decode(payload("MFB_FILE_FAILURE", fields))?.retryGuidance == localized("history.file_failure.retry.unknown"),
+                    "Media recovery guidance requires matching format evidence")
+    }
     for code in ["gif_missing_end_code", "gif_trailing_data", "gif_palette_index"] {
         var gif = markerValue.merging(["failure_phase": "admission", "reason_code": code, "detected_format": "gif"]) { _, new in new }
         let failure = try HistoryFileFailure.decode(payload("MFB_FILE_FAILURE", gif))

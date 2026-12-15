@@ -804,13 +804,28 @@ pub(super) fn finish(
     import_activity: foundation::image::PhotosImportActivity,
     execution: anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let execution = execution.and_then(|()| {
+    let mut execution = execution.and_then(|()| {
         anyhow::ensure!(
             !marker.tier2_in_progress,
             "fast-img original-format delivery or source cleanup remains pending"
         );
         Ok(())
     });
+    // The primary worker counts only admitted sources. A fresh scan can also
+    // reject inputs before the checkpoint. Never rewrite a wrapped error.
+    if retry.is_none()
+        && probe_failures.total > 0
+        && let Err(error) = &mut execution
+        && error.chain().count() == 1
+        && let Some(recorded) = error.downcast_mut::<FileFailures>()
+        && recorded.originals == 0
+        && recorded.total == marker.failed_sources.len()
+    {
+        recorded.total = recorded
+            .total
+            .checked_add(probe_failures.total)
+            .ok_or_else(|| anyhow::anyhow!("fast-img failure count overflow"))?;
+    }
     let recorded_failures = execution
         .as_ref()
         .err()
@@ -1692,6 +1707,55 @@ mod tests {
         assert!(!report.primary_verification_complete);
         assert_eq!(report.source_retained, Some(2));
         assert_eq!(report.finalization_error, None);
+        let rejected = marker.src_dir.join("rejected.png");
+        std::fs::write(&rejected, b"synthetic failed admission")?;
+        let probes = ProbeFailures {
+            total: 1,
+            hashes: BTreeMap::from([("rejected.png".into(), calculate_blake3_hash(&rejected)?)]),
+        };
+        let mixed = finish(
+            &marker,
+            None,
+            true,
+            &[],
+            &probes,
+            0,
+            crate::fast_vid_original::ArchiveAnimations::default(),
+            None,
+            foundation::image::PhotosImportActivity::default(),
+            Err(FileFailures::primary(1).into()),
+        )
+        .err()
+        .context("mixed file failures must remain an error")?;
+        assert_eq!(
+            mixed.downcast_ref::<FileFailures>().map(|v| v.total),
+            Some(2)
+        );
+        let combined = Report::from_execution(
+            &marker,
+            None,
+            true,
+            &[],
+            &probes,
+            mixed.downcast_ref(),
+            None,
+        )?;
+        assert!(combined.retained_only_complete);
+        assert_eq!(combined.source_retained, Some(3));
+        assert_eq!(combined.failures_outside_retry_inventory, Some(1));
+        std::fs::write(&rejected, b"changed")?;
+        assert!(
+            !Report::from_execution(
+                &marker,
+                None,
+                true,
+                &[],
+                &probes,
+                mixed.downcast_ref(),
+                None
+            )?
+            .retained_only_complete
+        );
         let wrapped = anyhow::Error::new(FileFailures::primary(1)).context("marker write failed");
         assert!(!build_report(Err(wrapped))?.retained_only_complete);
         std::fs::write(&skipped, b"modified retained source")?;

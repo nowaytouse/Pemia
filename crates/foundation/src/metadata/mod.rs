@@ -38,6 +38,9 @@ mod xmp_preview;
 mod xmp_sidecar_index;
 pub use xmp_preview::compare_xmp_document_ids;
 
+#[derive(Debug)]
+pub(crate) struct DamagedGifXmp;
+
 /// Both relationship previews use the remaining inspection budget and disable
 /// executable `ExifTool` configuration before passing any arguments.
 pub(crate) fn preflight_metadata_output(

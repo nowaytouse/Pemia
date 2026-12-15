@@ -188,9 +188,9 @@ by default; `--no-apple-compat` still disables it. Video quality and preset are 
 CLI and therefore are not editable controls.
 Video encoder settings apply to standard `vid run` processing.
 `vid fast-vid INPUT` checks the selected original-media strategy and retains
-eligible files in place. The desktop VID operation admits animated GIF and HEVC
-video in a QuickTime MOV container. GIF signatures on static images, filename
-extensions and HEVC in other containers do not establish eligibility.
+eligible files in place. The desktop VID operation admits animated GIF and
+HEVC video with verified hvc1 sample entries in MOV or MP4. The filename
+extension alone cannot establish motion or codec compatibility.
 `vid fast-vid --shortest-path INPUT` selects Apple Photos delivery and
 uses the shared Photos checkpoint and original-resource verification. This
 is the GUI's **Import into Photos** checkbox. For a verified GIF, a new task
@@ -206,7 +206,11 @@ For a unique valid UTF-8 XMP sidecar, Fast VID prepares a GIF with the complete
 packet embedded or merges it with existing XMP using the Tier 2 field policy.
 Sidecar fields take precedence, and embedded-only fields are preserved. Fast VID
 verifies the metadata and the source, sidecar and delivered GIF hashes. Frames,
-timing and trailing padding are preserved. Ambiguous XMP packets, a signed GIF
+timing and trailing padding are preserved. A GIF may also end with a 16-byte
+MD5 checksum of all bytes through the GIF trailer. VID verifies that exact
+format, recalculates the checksum when embedding XMP and checks the result.
+The complete source and delivered files remain bound by BLAKE3. Unrecognized
+suffixes, ambiguous XMP packets, a signed GIF
 requiring a rewrite, or an AAE edit without custody retain the original and its companion. Cleanup requires fresh verification of the Photos resource.
 Use `--dry-run` to preview, or `--shortest-path --retry` to continue a saved import.
 For a committed native import, continuing reads the saved Photos resource IDs and
@@ -214,8 +218,9 @@ checks any outstanding receipts before submitting new files. If an original chan
 during the check, verification retries on the same open file and checks the full
 delivery hash. An unstable original stays pending while verified peers keep their
 receipts. Once all admitted GIFs have receipts, continuing can recheck their
-custody and finish cleanup. Additional GIFs recognized by
-the current decoder stay in place for a fresh import with `--shortest-path --no-resume`.
+custody and finish cleanup. A receipt-only resume does not recheck files
+outside the original admission list. Select just those files for a new task
+to avoid submitting previously imported material again.
 Fast IMG accepts the same typed `execution.error_mode` through its own GUI override
 and launcher `--img-error-mode`. The default is `log-and-continue` (record failures,
 preserve sources and continue independent work). Fail-fast drains and checkpoints

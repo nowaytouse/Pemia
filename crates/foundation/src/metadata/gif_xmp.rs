@@ -1,9 +1,19 @@
 //! Merge metadata into a private GIF without rewriting its frames or timing.
+use super::DamagedGifXmp;
+use md5::{Digest, Md5};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
 const XMP_HEADER: &[u8] = b"\x21\xff\x0bXMP DataXMP";
+
+impl std::fmt::Display for DamagedGifXmp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GIF XMP packet opening is damaged. Merging could discard embedded fields. Original GIF and XMP sidecar retained")
+    }
+}
+
+impl std::error::Error for DamagedGifXmp {}
 
 // The GIF application extension embeds the UTF-8 XMP packet, followed by
 // Adobe's landing zone for readers that consume the packet as GIF sub-blocks.
@@ -45,10 +55,15 @@ impl crate::XmpMerger {
     ) -> io::Result<()> {
         let mut media = Vec::new();
         crate::io_utils::open_regular_nofollow(source)?.read_to_end(&mut media)?;
-        if blake3::hash(&media).to_hex().as_str() != source_digest
-            || !crate::media_meta_utils::verify_gif_reader(media.as_slice())?
-        {
+        if blake3::hash(&media).to_hex().as_str() != source_digest {
             return Err(io::Error::other("GIF changed since admission"));
+        }
+        let layout = crate::media_meta_utils::verified_gif_layout(io::Cursor::new(&media), true)?;
+        if layout.frames == 0 {
+            return Err(io::Error::other("GIF changed since admission"));
+        }
+        if layout.has_md5 {
+            media.truncate(media.len() - 16);
         }
         let mut spans = Vec::new();
         crate::media_meta_utils::scan_gif_headers_from_bytes(&media, |span| spans.push(span))?;
@@ -76,9 +91,7 @@ impl crate::XmpMerger {
             && *first != b'<'
             && rest.starts_with(b"?xpacket")
         {
-            return Err(io::Error::other(
-                "GIF XMP packet opening is damaged. Merging could discard embedded fields. Original GIF and XMP sidecar retained",
-            ));
+            return Err(io::Error::other(DamagedGifXmp));
         }
         if spans.len() > 1 {
             // Keep every copy in place only after proving identical framing and valid XML.
@@ -123,9 +136,13 @@ impl crate::XmpMerger {
         let mut expected = blake3::Hasher::new();
         {
             let mut output = File::create_new(staged)?;
+            let mut checksum = layout.has_md5.then(Md5::new);
             let mut write = |part: &[u8]| -> io::Result<()> {
                 output.write_all(part)?;
                 expected.update(part);
+                if let Some(md5) = &mut checksum {
+                    md5.update(part);
+                }
                 Ok(())
             };
             write(if changes { b"GIF89a" } else { &media[..6] })?;
@@ -136,6 +153,11 @@ impl crate::XmpMerger {
                 cursor = span.end;
             }
             write(&media[cursor..])?;
+            if let Some(md5) = checksum {
+                let suffix = md5.finalize();
+                output.write_all(&suffix)?;
+                expected.update(&suffix);
+            }
         }
         let actual = blake3::Hasher::new()
             .update_reader(File::open(staged)?)?
@@ -322,10 +344,70 @@ mod tests {
                 &blake3::hash(overlay.as_bytes()).to_hex(),
             )
             .unwrap_err();
-            assert!(error.to_string().contains("packet opening is damaged"));
+            assert!(matches!(error.get_ref(), Some(e) if e.is::<DamagedGifXmp>()));
             assert!(!staged.exists());
             assert_eq!(fs::read(&source)?, raw);
             assert_eq!(fs::read(&sidecar)?, overlay.as_bytes());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gif_xmp_recomputes_only_a_verified_checksum() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source.gif");
+        let sidecar = temp.path().join("source.xmp");
+        let staged = temp.path().join("staged.gif");
+        let white = b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00";
+        let raw = [HEADER, GCE, FRAME, GCE, white, b";"].concat();
+        let mut input = [raw.as_slice(), &Md5::digest(&raw)].concat();
+        let overlay = packet(r#"xmp:Rating="4""#);
+        fs::write(&sidecar, &overlay)?;
+        let deliver = |data: &[u8]| {
+            fs::write(&source, data)?;
+            crate::XmpMerger::write_gif_delivery(
+                &source,
+                &sidecar,
+                &staged,
+                &blake3::hash(data).to_hex(),
+                &blake3::hash(overlay.as_bytes()).to_hex(),
+            )
+        };
+        input[raw.len()] ^= 1;
+        assert!(deliver(&input).is_err());
+        assert!(!staged.exists());
+        input[raw.len()] ^= 1;
+        if crate::ExiftoolBuilder::check_available() {
+            deliver(&input)?;
+            let output = fs::read(&staged)?;
+            let (body, checksum) = output.split_at(output.len() - 16);
+            assert_eq!(checksum, &Md5::digest(body)[..]);
+            assert_eq!(
+                body,
+                [
+                    &raw[..raw.len() - 1],
+                    &application_block(&sidecar, None)?,
+                    b";"
+                ]
+                .concat()
+            );
+            assert!(crate::media_meta_utils::gif_has_displayed_motion(&staged)?);
+            assert_eq!(fs::read(source)?, input);
+            assert_eq!(fs::read(&sidecar)?, overlay.as_bytes());
+            let merged = temp.path().join("merged.gif");
+            let extra = packet(r#"xmp:Label="second""#);
+            fs::write(&sidecar, &extra)?;
+            crate::XmpMerger::write_gif_delivery(
+                &staged,
+                &sidecar,
+                &merged,
+                &blake3::hash(&output).to_hex(),
+                &blake3::hash(extra.as_bytes()).to_hex(),
+            )?;
+            let second = fs::read(merged)?;
+            let (updated, suffix) = second.split_at(second.len() - 16);
+            assert_ne!(body, updated);
+            assert_eq!(suffix, &Md5::digest(updated)[..]);
         }
         Ok(())
     }

@@ -13,8 +13,8 @@ pub fn is_verified_gif(path: &Path) -> std::io::Result<bool> {
     verify_gif_reader(crate::io_utils::open_regular_nofollow(path)?)
 }
 
-pub(crate) fn verify_gif_reader(file: impl std::io::Read) -> std::io::Result<bool> {
-    Ok(verified_gif_frame_count(file, false)? > 0)
+pub(crate) fn verify_gif_reader(file: impl std::io::Read + std::io::Seek) -> std::io::Result<bool> {
+    Ok(verified_gif_layout(file, false)?.frames > 0)
 }
 
 /// Displayed motion of a fully decoded standalone GIF.
@@ -57,7 +57,7 @@ pub(crate) fn gif_motion_reader(
 ) -> std::io::Result<GifMotion> {
     use std::io::{self, BufReader};
 
-    let frame_count = verified_gif_frame_count(&mut file, true)?;
+    let frame_count = verified_gif_layout(&mut file, true)?.frames;
     match frame_count {
         0 => return Ok(GifMotion::NotGif),
         1 => return Ok(GifMotion::Still),
@@ -89,27 +89,35 @@ pub(crate) fn gif_motion_reader(
     Ok(GifMotion::Still)
 }
 
-fn verified_gif_frame_count(mut file: impl std::io::Read, strict: bool) -> std::io::Result<u64> {
-    use std::io::{self, BufRead, Read};
+#[derive(Default)]
+pub(crate) struct GifLayout {
+    pub(crate) frames: u64,
+    pub(crate) has_md5: bool,
+}
+
+pub(crate) fn verified_gif_layout(
+    mut file: impl std::io::Read + std::io::Seek,
+    strict: bool,
+) -> std::io::Result<GifLayout> {
+    use std::io::{self, BufRead};
     let mut signature = [0; 6];
     if let Err(error) = file.read_exact(&mut signature) {
         return if error.kind() == io::ErrorKind::UnexpectedEof {
-            Ok(0)
+            Ok(GifLayout::default())
         } else {
             Err(error)
         };
     }
     if !matches!(&signature, b"GIF87a" | b"GIF89a") {
-        return Ok(0);
+        return Ok(GifLayout::default());
     }
     let mut options = gif::DecodeOptions::new();
     options.check_frame_consistency(true);
     // Generic byte-preservation checks also support complete legacy rasters lacking an
     // LZW end code. New motion-based admissions require the frame terminator.
     options.check_lzw_end_code(strict);
-    let mut decoder = options
-        .read_info(signature.as_slice().chain(file))
-        .map_err(io::Error::other)?;
+    file.rewind()?;
+    let mut decoder = options.read_info(file).map_err(io::Error::other)?;
     let global_colors = decoder.global_palette().map(|palette| palette.len() / 3);
     let mut frame_count = 0u64;
     while let Some(frame) = decoder.read_next_frame().map_err(io::Error::other)? {
@@ -155,25 +163,65 @@ fn verified_gif_frame_count(mut file: impl std::io::Read, strict: bool) -> std::
             "GIF contains no image frames",
         ));
     }
-    // The decoder has consumed the GIF trailer. Permit NUL or ASCII whitespace
-    // padding only. Custody hashes and imports the entire original, including padding.
+    // Only a raw checksum directly after the decoded trailer qualifies.
+    // MD5 identifies the suffix format. BLAKE3 still binds the entire file.
     let mut tail = decoder.into_inner();
+    let mut suffix = [0u8; 16];
+    let mut len = 0usize;
+    let mut padding = true;
     loop {
         let chunk = tail.fill_buf()?;
         if chunk.is_empty() {
-            return Ok(frame_count);
+            break;
         }
-        if !chunk
+        padding &= chunk
             .iter()
-            .all(|&byte| byte == 0 || byte.is_ascii_whitespace())
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "additional non-padding data follows the GIF trailer",
-            ));
+            .all(|&byte| byte == 0 || byte.is_ascii_whitespace());
+        let end = len.saturating_add(chunk.len());
+        if end <= suffix.len() {
+            suffix[len..end].copy_from_slice(chunk);
         }
-        let len = chunk.len();
-        tail.consume(len);
+        len = end;
+        if !padding && len > suffix.len() {
+            break;
+        }
+        let used = chunk.len();
+        tail.consume(used);
+    }
+    let has_md5 = len == suffix.len() && gif_md5_matches(tail, &suffix)?;
+    if !has_md5 && !padding {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "additional non-padding data follows the GIF trailer",
+        ));
+    }
+    Ok(GifLayout {
+        frames: frame_count,
+        has_md5,
+    })
+}
+
+fn gif_md5_matches(
+    mut file: impl std::io::BufRead + std::io::Seek,
+    suffix: &[u8; 16],
+) -> std::io::Result<bool> {
+    use md5::{Digest, Md5};
+    use std::io::BufRead;
+    let length = file
+        .stream_position()?
+        .checked_sub(16)
+        .ok_or(std::io::ErrorKind::UnexpectedEof)?;
+    file.rewind()?;
+    let mut body = file.take(length);
+    let mut md5 = Md5::new();
+    loop {
+        let buf = body.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(body.limit() == 0 && &md5.finalize()[..] == suffix);
+        }
+        md5.update(buf);
+        let used = buf.len();
+        body.consume(used);
     }
 }
 
@@ -398,7 +446,12 @@ pub(crate) fn scan_gif_headers_from_bytes(
                 // Always count frames when we encounter an image descriptor
                 frame_payload_sizes.push(payload_size.max(1));
             }
-            crate::constants::GIF_BLOCK_TRAILER => break,
+            crate::constants::GIF_BLOCK_TRAILER => {
+                needs_original_container |= buf[pos + 1..]
+                    .iter()
+                    .any(|b| *b != 0 && !b.is_ascii_whitespace());
+                break;
+            }
             _ => {
                 pos += 1;
             }
@@ -635,22 +688,51 @@ mod tests {
     }
 
     #[test]
+    fn gif_checksum_requires_exact_payload_and_complete_frames() -> anyhow::Result<()> {
+        use md5::{Digest, Md5};
+        use std::io::Cursor;
+        let header = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff";
+        let frame = b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00";
+        let white = b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00";
+        let checksummed = |bytes: &[u8]| [bytes, &Md5::digest(bytes)].concat();
+        let gif = [header.as_slice(), frame, white, b";"].concat();
+        let mut checked = checksummed(&gif);
+        assert_eq!(
+            gif_motion_reader(Cursor::new(&checked))?,
+            GifMotion::Animated
+        );
+        assert!(verify_gif_reader(Cursor::new(&checked))?);
+        let still = checksummed(&[header.as_slice(), frame, b";"].concat());
+        assert_eq!(gif_motion_reader(Cursor::new(&still))?, GifMotion::Still);
+        assert!(scan_gif_headers_from_bytes(&still, |_| {})?.needs_original_container);
+        assert!(gif_motion_reader(Cursor::new(checksummed(&gif[..gif.len() - 1]))).is_err());
+        assert!(gif_motion_reader(Cursor::new(&checked[..checked.len() - 1])).is_err());
+        checked.push(0);
+        assert!(gif_motion_reader(Cursor::new(&checked)).is_err());
+        checked.pop();
+        checked[13] ^= 1;
+        assert!(gif_motion_reader(Cursor::new(&checked)).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn verified_gif_accepts_only_padding_after_a_decoded_image() -> anyhow::Result<()> {
         let image = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00;";
         let mut padded = image.to_vec();
         padded.extend_from_slice(b"\r\n\t ");
         padded.extend(std::iter::repeat_n(0, 24 * 1024));
-        assert!(verify_gif_reader(padded.as_slice())?);
+        assert!(verify_gif_reader(std::io::Cursor::new(&padded))?);
         for payload in [image.as_slice(), b"data".as_slice(), b"\xff".as_slice()] {
             let stream = [padded.as_slice(), payload].concat();
-            let error = verify_gif_reader(stream.as_slice()).expect_err("unverified trailing data");
+            let error = verify_gif_reader(std::io::Cursor::new(stream))
+                .expect_err("unverified trailing data");
             assert!(error.to_string().contains("non-padding data follows"));
         }
         let missing_trailer = [&image[..image.len() - 1], b"\0\n "].concat();
-        assert!(verify_gif_reader(missing_trailer.as_slice()).is_err());
+        assert!(verify_gif_reader(std::io::Cursor::new(missing_trailer)).is_err());
         let empty = [&image[..19], b";\0"].concat();
-        let error =
-            verify_gif_reader(empty.as_slice()).expect_err("a palette alone is not an image");
+        let error = verify_gif_reader(std::io::Cursor::new(empty))
+            .expect_err("a palette alone is not an image");
         assert!(error.to_string().contains("no image frames"));
         Ok(())
     }

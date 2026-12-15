@@ -929,6 +929,7 @@ dependencies = [
  "jxl-oxide",
  "libc",
  "libheif-rs",
+ "md-5",
  "pgvector",
  "pkg-config",
  "postgres",
