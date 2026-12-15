@@ -18708,6 +18708,38 @@ mod fast_img_hardening_tests {
         let plan = resumed.admission_plan(&source)?;
         super::fast_img_check_admission_resume(&marker, &plan)?;
         assert_eq!(plan, original);
+
+        let mut partial = marker;
+        let failed = partial
+            .tier2_imported_assets
+            .pop()
+            .context("second receipt")?;
+        super::write_marker_atomic(&partial)?;
+        assert!(super::fast_vid_original::pending_receipt_scope(&partial)?.is_none());
+        partial.tier2_failed_sources.insert(
+            failed.rel_path,
+            SkippedSourceEntry {
+                src: failed.blake3,
+                reason: "synthetic XMP preparation failure".into(),
+            },
+        );
+        super::write_marker_atomic(&partial)?;
+        let mut partial = super::read_marker(&partial.working_copy)?;
+        let scope = super::fast_vid_original::pending_receipt_scope(&partial)?
+            .context("saved plan with an isolated preparation failure")?;
+        assert_eq!(scope, original);
+        let pending = scan(Some(&scope))?;
+        super::fast_img_check_admission_resume(&partial, &pending.admission_plan(&source)?)?;
+        let reused = super::fast_img_import_originals_with_failures(
+            &mut partial,
+            &source,
+            &pending.modern_lossy_candidates,
+            None,
+            |_, _| panic!("cleanup must not retry a recorded failure or import new files"),
+        )?;
+        assert_eq!(reused.imported_assets.len(), 0);
+        let marker = partial;
+
         let cli = Cli::try_parse_from(
             [
                 "img",

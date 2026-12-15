@@ -581,6 +581,11 @@ fn remux_hvc1(source: &Path, staged: &Path, sidecar: Option<&Path>) -> Result<St
             .arg(crate::path_safety::exiftool_source_path(source).as_ref())
             .args([
                 "-ItemList:all",
+                // ExifTool otherwise rewrites desc to ©des, hiding it from FFmpeg.
+                "--ItemList:Description",
+                "-ItemList:ID-desc:Description<ItemList:ID-desc:Description",
+                "-ItemList:ID-a9des:Description<ItemList:ID-a9des:Description",
+                "-ItemList:ID-dscp:Description<ItemList:ID-dscp:Description",
                 "-Keys:all",
                 "-UserData:all",
                 "-QuickTime:CreateDate",
@@ -1010,6 +1015,8 @@ mod tests {
                     "-metadata",
                     "title=synthetic",
                     "-metadata",
+                    "description=synthetic description",
+                    "-metadata",
                     "creation_time=2021-11-09T06:00:00Z",
                     "-f",
                     "mp4",
@@ -1027,13 +1034,24 @@ mod tests {
             crate::ffprobe::validate_hvc1_video(&mov)?,
             Some(FormatKind::Mov)
         );
-        let mut changed = simple_movie(&mov)?;
+        let delivered = simple_movie(&mov)?;
         let original = simple_movie(&input)?;
+        assert_eq!(
+            original["format"]["tags"]["description"],
+            "synthetic description"
+        );
+        assert_eq!(
+            delivered["format"]["tags"]["description"],
+            "synthetic description"
+        );
+        let mut changed = delivered.clone();
         changed["streams"][1]["sample_rate"] = "44100".into();
         assert!(verify_mov_tracks(&original, &changed).is_err());
-        let mut drift = simple_movie(&mov)?;
-        drift["format"]["tags"]["title"] = "changed".into();
-        assert!(verify_mov_tracks(&original, &drift).is_err());
+        for key in ["title", "description"] {
+            let mut drift = delivered.clone();
+            drift["format"]["tags"][key] = "changed".into();
+            assert!(verify_mov_tracks(&original, &drift).is_err());
+        }
         let held = dir.path().join("held.mov");
         assert!(prepare_hvc1_mov(&mov, &hash, &held, None)?.is_none());
         assert!(!held.exists());

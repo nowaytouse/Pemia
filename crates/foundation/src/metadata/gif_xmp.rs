@@ -3,12 +3,14 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
+const XMP_HEADER: &[u8] = b"\x21\xff\x0bXMP DataXMP";
+
 // The GIF application extension embeds the UTF-8 XMP packet, followed by
 // Adobe's landing zone for readers that consume the packet as GIF sub-blocks.
 fn application_block(path: &Path, expected: Option<&str>) -> io::Result<Vec<u8>> {
     let mut file = crate::io_utils::open_regular_nofollow(path)?;
     let length = super::validate_xmp_preview_document(&mut file, path)?;
-    let mut block = b"\x21\xff\x0bXMP DataXMP".to_vec();
+    let mut block = XMP_HEADER.to_vec();
     let start = block.len();
     file.take(length).read_to_end(&mut block)?;
     let packet = &block[start..];
@@ -51,23 +53,35 @@ impl crate::XmpMerger {
         let mut spans = Vec::new();
         crate::media_meta_utils::scan_gif_headers_from_bytes(&media, |span| spans.push(span))?;
         let mut block = application_block(xmp, Some(xmp_digest))?;
-        let span = match spans.as_slice() {
-            [] => {
-                let trailer = media
-                    .iter()
-                    .rposition(|&b| b != 0 && !b.is_ascii_whitespace())
-                    .filter(|&i| media[i] == b';')
-                    .ok_or_else(|| io::Error::other("verified GIF trailer unavailable"))?;
-                trailer..trailer
-            }
-            [span] => span.clone(),
-            _ => {
+        if spans.is_empty() {
+            let trailer = media
+                .iter()
+                .rposition(|&b| b != 0 && !b.is_ascii_whitespace())
+                .filter(|&i| media[i] == b';')
+                .ok_or_else(|| io::Error::other("verified GIF trailer unavailable"))?;
+            spans.push(trailer..trailer);
+        }
+        let original = &media[spans[0].clone()];
+        if spans.len() > 1 {
+            if spans
+                .iter()
+                .skip(1)
+                .any(|span| &media[span.clone()] != original)
+            {
                 return Err(io::Error::other(
-                    "multiple embedded GIF XMP packets are ambiguous; originals retained",
+                    "conflicting embedded GIF XMP packets; originals retained",
                 ));
             }
-        };
-        let changes = media[span.clone()] != block;
+            // Keep every copy in place only after proving identical framing and valid XML.
+            let landing_zone = &block[block.len() - 258..];
+            let mut packet = original
+                .strip_prefix(XMP_HEADER)
+                .and_then(|payload| payload.strip_suffix(landing_zone))
+                .filter(|xml| xml.len() as u64 <= super::MAX_XMP_PREVIEW_BYTES)
+                .ok_or_else(|| io::Error::other("unsupported repeated GIF XMP packet"))?;
+            super::xmp_preview::validate(&mut packet, source)?;
+        }
+        let changes = original != block;
         if changes
             && crate::image_formats::gif::has_c2pa_application_extension(&media)
                 .map_err(io::Error::other)?
@@ -76,20 +90,38 @@ impl crate::XmpMerger {
                 "GIF has signed provenance; original and XMP retained",
             ));
         }
-        if changes && !span.is_empty() {
+        if changes && !original.is_empty() {
             let merged =
                 Self::combined_xmp_packet(xmp, source, xmp_digest).map_err(io::Error::other)?;
             block = application_block(&merged, None)?;
         }
 
-        let mut output = File::create_new(staged)?;
-        let mut expected = blake3::Hasher::new();
-        let version = if changes { b"GIF89a" } else { &media[..6] };
-        for part in [version, &media[6..span.start], &block, &media[span.end..]] {
-            output.write_all(part)?;
-            expected.update(part);
+        if changes
+            && (block.len() as u64).saturating_mul(spans.len() as u64)
+                > super::XMP_OVERLAY_MAX_BYTES
+        {
+            return Err(io::Error::other(
+                "repeated GIF XMP exceeds the archive size limit",
+            ));
         }
-        drop(output);
+
+        let mut expected = blake3::Hasher::new();
+        {
+            let mut output = File::create_new(staged)?;
+            let mut write = |part: &[u8]| -> io::Result<()> {
+                output.write_all(part)?;
+                expected.update(part);
+                Ok(())
+            };
+            write(if changes { b"GIF89a" } else { &media[..6] })?;
+            let mut cursor = 6;
+            for span in spans {
+                write(&media[cursor..span.start])?;
+                write(&block)?;
+                cursor = span.end;
+            }
+            write(&media[cursor..])?;
+        }
         let actual = blake3::Hasher::new()
             .update_reader(File::open(staged)?)?
             .finalize();
@@ -186,6 +218,58 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["synthetic", "4", "overlay", "created", "2"]
         );
+        assert_eq!(fs::read(source)?, raw);
+        assert_eq!(fs::read(sidecar)?, overlay.as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn gif_xmp_merges_identical_copies_in_place_and_rejects_conflicts() -> anyhow::Result<()> {
+        if !crate::ExiftoolBuilder::check_available() {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("animation.gif");
+        let sidecar = dir.path().join("animation.xmp");
+        let staged = dir.path().join("delivery.gif");
+        fs::write(
+            &sidecar,
+            packet(r#"xmp:CreatorTool="fixture" xmp:Rating="1""#),
+        )?;
+        let original = application_block(&sidecar, None)?;
+        let overlay = packet(r#"xmp:Rating="4" xmp:Label="overlay""#);
+        fs::write(&sidecar, &overlay)?;
+        let other = application_block(&sidecar, None)?;
+        let white = b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00";
+        let gif = |a: &[u8], b: &[u8]| [HEADER, a, GCE, FRAME, b, GCE, white, b";\0\r\n"].concat();
+        let deliver = |input: &[u8]| -> io::Result<()> {
+            fs::write(&source, input)?;
+            crate::XmpMerger::write_gif_delivery(
+                &source,
+                &sidecar,
+                &staged,
+                &blake3::hash(input).to_hex(),
+                &blake3::hash(overlay.as_bytes()).to_hex(),
+            )
+        };
+        assert!(
+            deliver(&gif(&original, &other))
+                .unwrap_err()
+                .to_string()
+                .contains("conflicting")
+        );
+        assert!(!staged.exists());
+        let raw = gif(&original, &original);
+        deliver(&raw)?;
+        let data = fs::read(&staged)?;
+        let mut spans = Vec::new();
+        crate::media_meta_utils::scan_gif_headers_from_bytes(&data, |span| spans.push(span))?;
+        assert_eq!(spans.len(), 2);
+        let merged = &data[spans[0].clone()];
+        assert_eq!(data, gif(merged, merged));
+        assert_ne!(merged, original);
+        assert_ne!(merged, other);
+        assert!(crate::media_meta_utils::gif_has_displayed_motion(&staged)?);
         assert_eq!(fs::read(source)?, raw);
         assert_eq!(fs::read(sidecar)?, overlay.as_bytes());
         Ok(())

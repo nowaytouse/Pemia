@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- VID checks a movie with an appended XMP atom against the complete original and the bound sidecar before cleanup. MOV stream copies still require fresh timeline and track checks. Cleanup resumes against the saved file list even when some originals have recorded preparation failures.
+- VID preserves the original description tag when remuxing and merges identical repeated GIF XMP packets without removing any copies.
+- VID accepts shorter playback only when discard flags account for every hidden frame and all stored frames decode. IMG recognizes matching ColorSync profiles with different creation dates while verifying the full source ICC in the output.
+
 - Regular IMG can archive verified Samsung screenshot records together with capture mode or app metadata. JXL delivery checks the complete PNG trailer, including when identical EXIF chunks are consolidated. Unknown payloads, extra images and byte references retain the source.
 
 - Regular IMG uses primary encoders without repair or quality database lookups, even with old preferences or custom configuration. Advanced IMG keeps separate recovery and tool choices. JPEG orientation failures now identify when controlled repair is available.

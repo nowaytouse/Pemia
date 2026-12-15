@@ -1502,9 +1502,7 @@ fn safe_delete_modern_lossy_static_source_after_reverify_observed(
         ));
     }
 
-    if library_blake3 != current_source_hash && !import_proof.has_mov_stream_copy() {
-        require_safe_original_rewrite(source)?;
-    }
+    verify_tier2_rewrite(source, import_proof)?;
     let matching_xmp_sidecar =
         verified_tier2_sidecar_for_cleanup(source, import_proof.xmp_sidecar_blake3.as_deref())?;
     if let Some(sidecar) = &matching_xmp_sidecar {
@@ -1798,11 +1796,23 @@ fn reverify_tier2_photos_custody_excluding(
             Ok(probes)
         },
         &mut |asset, path| {
-            if asset.has_mov_stream_copy()
-                && let Some(root) = cleanup_root
+            if let Some(root) = cleanup_root
+                && (asset.has_mov_stream_copy()
+                    || (matches!(mode, Tier2CleanupMode::AppleVid)
+                        && asset.xmp_sidecar_blake3.is_some()))
             {
                 let source = root.join(&asset.rel_path);
-                if source.try_exists()? {
+                // Older XMP receipts record the delivered digest without a separate remux flag.
+                let brand = |file: &Path| {
+                    crate::format_detect::movie_brand(&mut crate::io_utils::open_regular_nofollow(
+                        file,
+                    )?)
+                };
+                if source.try_exists()?
+                    && (asset.has_mov_stream_copy()
+                        || (brand(path)? == Some(crate::format_detect::FormatKind::Mov)
+                            && brand(&source)? == Some(crate::format_detect::FormatKind::Mp4)))
+                {
                     super::vid_delivery::reverify_mov(&source, path).map_err(|error| {
                         ImgQualityError::AnalysisError(format!(
                             "Photos MOV verification failed: {error:#}"
@@ -2214,10 +2224,7 @@ fn preflight_modern_lossy_static_source_deletion(
                     source.display()
                 )));
             }
-            if asset.library_blake3.as_ref().is_some_and(|hash| hash != &current) && !asset.has_mov_stream_copy() {
-                require_safe_original_rewrite(&source)?;
-            }
-            Ok(())
+            verify_tier2_rewrite(&source, asset)
         })()
         .inspect_err(|error| {
             log_file_failure_with_source_hash("img", &source, &error.to_string(),
@@ -2225,6 +2232,35 @@ fn preflight_modern_lossy_static_source_deletion(
         })?;
     }
     Ok(())
+}
+
+fn verify_tier2_rewrite(source: &Path, receipt: &LibraryAssetRecord) -> Result<()> {
+    use crate::format_detect::FormatKind;
+    let Some(delivered) = receipt.library_blake3.as_deref() else {
+        return Ok(());
+    };
+    if delivered == receipt.blake3 || receipt.has_mov_stream_copy() {
+        return Ok(());
+    }
+    // An appended XMP atom changes the hash, but the entire movie can still be proven intact.
+    if let Some(hash) = receipt.xmp_sidecar_blake3.as_deref()
+        && matches!(
+            crate::format_detect::movie_brand(&mut crate::io_utils::open_regular_nofollow(
+                source
+            )?)?,
+            Some(FormatKind::Mov | FormatKind::Mp4)
+        )
+    {
+        let sidecar = crate::metadata::standalone_delivery_xmp(source)?.ok_or_else(|| {
+            ImgQualityError::AnalysisError("Missing original movie XMP at cleanup".into())
+        })?;
+        let exact =
+            crate::XmpMerger::original_mov_xmp_digest(source, &sidecar, &receipt.blake3, hash)?;
+        if exact.to_hex().as_str() == delivered {
+            return Ok(());
+        }
+    }
+    require_safe_original_rewrite(source)
 }
 
 fn verify_tier2_source_quarantine(source: &Path, receipt: &LibraryAssetRecord) -> Result<()> {
@@ -12006,12 +12042,12 @@ mod tests {
     #[test]
     fn mov_transport_keeps_original_bytes_and_rejects_drift() -> anyhow::Result<()> {
         for container in ["mov", "mp4"] {
-            check_hvc1_transport(container)?;
+            check_hvc1_transport(container, false)?;
         }
-        Ok(())
+        check_hvc1_transport("mp4", true)
     }
 
-    fn check_hvc1_transport(container: &str) -> anyhow::Result<()> {
+    fn check_hvc1_transport(container: &str, offset: bool) -> anyhow::Result<()> {
         use crate::fast_img_store::{
             FastImgAdmissionRoute, FastImgAdmissionSidecar, FastImgSourceAdmission,
         };
@@ -12033,6 +12069,8 @@ mod tests {
                 "hvc1",
                 "-threads",
                 "1",
+                "-output_ts_offset",
+                if offset { "1" } else { "0" },
                 "-f",
                 container,
                 "-y",
@@ -12096,7 +12134,18 @@ mod tests {
         };
         verify(&candidate.blake3)?;
         assert!(verify(blake3::hash(b"different").to_hex().as_str()).is_err());
-        if container == "mp4" && crate::ExiftoolBuilder::check_available() {
+        if offset {
+            assert!(require_safe_original_rewrite(&source).is_err());
+            assert!(
+                crate::image::vid_delivery::prepare_hvc1_mov(
+                    &source,
+                    &candidate.blake3,
+                    &staging.path().join("blocked.mov"),
+                    None
+                )?
+                .is_none()
+            );
+        } else if container == "mp4" && crate::ExiftoolBuilder::check_available() {
             let mov = staging.path().join("normalized.mov");
             let hash = crate::image::vid_delivery::prepare_hvc1_mov(
                 &source,
@@ -12187,6 +12236,40 @@ mod tests {
             };
             verify_enriched(&enriched)?;
             assert!(verify_enriched(&source).is_err());
+            if offset {
+                let mut stale = handle.imported_assets[0].clone();
+                stale.library_blake3 = Some(blake3::hash(b"wrong movie").to_hex().to_string());
+                assert!(verify_tier2_rewrite(&source, &stale).is_err());
+                let cleanup = || {
+                    delete_verified_modern_lossy_static_sources_with(
+                        dir.path(),
+                        &handle,
+                        &mut Vec::new(),
+                        None,
+                        |_, _| verify_enriched(&enriched),
+                    )
+                };
+                std::fs::write(&xmp, b"changed")?;
+                assert!(cleanup().is_err());
+                assert!(source.exists() && xmp.exists());
+                std::fs::write(&xmp, packet)?;
+                assert_eq!(cleanup()?, (1, 0));
+                assert!(!source.exists() && !xmp.exists());
+                assert_eq!(std::fs::read(enriched)?, bytes);
+                return Ok(());
+            }
+            if container == "mp4" {
+                let remux = staging.path().join("normalized.mov");
+                let with_sidecar = staging.path().join("normalized-xmp.mov");
+                crate::XmpMerger::write_mov_delivery(
+                    &remux,
+                    &xmp,
+                    &with_sidecar,
+                    &crate::common_utils::calculate_blake3_hash(&remux)?,
+                    &digest,
+                )?;
+                crate::image::vid_delivery::reverify_mov(&source, &with_sidecar)?;
+            }
             let mut entry = FastImgSourceAdmission {
                 source_blake3: candidate.blake3.clone(),
                 route: FastImgAdmissionRoute::Original,

@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use foundation::ModernLossyStaticCandidate;
 use foundation::batch::AdmittedImageFile;
 use foundation::delivery_codec_strategy::FastVidOriginal;
-use foundation::fast_img_store::FastImgAdmissionPlan;
+use foundation::fast_img_store::{FastImgAdmissionPlan, FastImgAdmissionRoute};
 use foundation::media_meta_utils::GifMotion;
 use foundation::metadata::XmpSidecarIndex;
 use foundation::pipeline::verification::fast_img_relative_key;
@@ -332,8 +332,7 @@ fn deliver_local_original(
     Ok(published || delete)
 }
 
-/// An original-delivery task with receipts for its entire immutable plan only needs to reverify its
-/// existing Photos assets. A newer decoder may recognize additional files in the folder.
+/// Keep newly decodable files out of cleanup when receipts and recorded failures cover the plan.
 pub(super) fn pending_receipt_scope(
     marker: &WorkingCopyMarker,
 ) -> Result<Option<FastImgAdmissionPlan>> {
@@ -351,16 +350,30 @@ pub(super) fn pending_receipt_scope(
     let Some(plan) = foundation::fast_img_store::read_admission_plan(marker)? else {
         return Ok(None);
     };
-    if plan.len() != marker.tier2_imported_assets.len() {
+    if marker
+        .tier2_imported_assets
+        .len()
+        .checked_add(marker.tier2_failed_sources.len())
+        != Some(plan.len())
+    {
         return Ok(None);
+    }
+    for (rel, failure) in &marker.tier2_failed_sources {
+        anyhow::ensure!(
+            plan.get(rel).is_some_and(|entry| {
+                entry.route == FastImgAdmissionRoute::Original && entry.source_blake3 == failure.src
+            }),
+            "saved Fast VID preparation failure differs from its original admission; sources retained"
+        );
     }
     // Loading the saved marker rejects duplicate receipt paths and UUIDs.
     for asset in &marker.tier2_imported_assets {
         anyhow::ensure!(
-            asset
-                .photos_uuid
-                .as_ref()
-                .is_some_and(|uuid| !uuid.is_empty())
+            !marker.tier2_failed_sources.contains_key(&asset.rel_path)
+                && asset
+                    .photos_uuid
+                    .as_ref()
+                    .is_some_and(|uuid| !uuid.is_empty())
                 && plan
                     .get(&asset.rel_path)
                     .is_some_and(|entry| entry.matches_fast_vid_receipt(original, asset)),

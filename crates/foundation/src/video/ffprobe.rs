@@ -714,7 +714,10 @@ pub fn validate_hvc1_video(
     Ok(decode_movie_frames(path)?.then_some(kind))
 }
 
-fn decode_movie_frames(path: &Path) -> Result<bool, FFprobeError> {
+fn movie_frame_inventory(
+    path: &Path,
+    all_samples: bool,
+) -> Result<serde_json::Value, FFprobeError> {
     let mut command = crate::ffmpeg_builder::FfprobeBuilder::new();
     command
         .input(path)
@@ -725,6 +728,9 @@ fn decode_movie_frames(path: &Path) -> Result<bool, FFprobeError> {
         .count_frames()
         .arg("-err_detect")
         .arg("explode");
+    if all_samples {
+        command.arg("-ignore_editlist").arg("1");
+    }
     let context = format!("full QuickTime video decode for {}", path.display());
     let output = crate::process_runner::ManagedProcess::spawn(&mut command.build())
         .and_then(|process| process.wait_timeout(Duration::from_secs(3600), &context))
@@ -736,8 +742,56 @@ fn decode_movie_frames(path: &Path) -> Result<bool, FFprobeError> {
             output.stderr.trim(),
         )));
     }
-    let json: serde_json::Value = serde_json::from_str(&output.stdout)
-        .map_err(|error| FFprobeError::ParseError(error.to_string()))?;
+    serde_json::from_str(&output.stdout)
+        .map_err(|error| FFprobeError::ParseError(error.to_string()))
+}
+
+// Edited movies can hide preroll samples. Require both the exact discard count
+// and a second, error-free decode of every stored frame.
+fn verified_edit_list(
+    path: &Path,
+    declared: u64,
+    visible: u64,
+    index: u64,
+) -> Result<bool, FFprobeError> {
+    let mut command = crate::ffmpeg_builder::FfprobeBuilder::new();
+    command
+        .input(path)
+        .loglevel("error")
+        .select_streams_custom("V")
+        .show_entries("packet=flags")
+        .print_format("csv=p=0");
+    let flags = run_ffprobe_command(&mut command.build(), path, "QuickTime edit list packets")?;
+    if !flags.status.success() || !flags.stderr.trim().is_empty() {
+        return Err(FFprobeError::ExecutionFailed(contextual_ffprobe_error(
+            path,
+            "QuickTime edit list packets",
+            flags.stderr.trim(),
+        )));
+    }
+    let mut packets = 0u64;
+    let mut discarded = 0u64;
+    for flag in flags.stdout.lines() {
+        if flag.is_empty() || !flag.bytes().all(|b| matches!(b, b'_' | b'K' | b'D')) {
+            return Ok(false);
+        }
+        packets += 1;
+        discarded += u64::from(flag.contains('D'));
+    }
+    if packets != declared || packets - discarded != visible {
+        return Ok(false);
+    }
+    let raw = movie_frame_inventory(path, true)?;
+    let Some([track]) = raw["streams"].as_array().map(Vec::as_slice) else {
+        return Ok(false);
+    };
+    Ok(track["index"].as_u64() == Some(index)
+        && parse_u64_string_field(&track["nb_frames"]) == Some(declared)
+        && parse_u64_string_field(&track["nb_read_frames"]) == Some(declared))
+}
+
+fn decode_movie_frames(path: &Path) -> Result<bool, FFprobeError> {
+    let json = movie_frame_inventory(path, false)?;
     let streams = json["streams"]
         .as_array()
         .ok_or_else(|| FFprobeError::ParseError("missing decoded stream inventory".into()))?;
@@ -750,6 +804,20 @@ fn decode_movie_frames(path: &Path) -> Result<bool, FFprobeError> {
     for stream in streams {
         let declared = parse_u64_string_field(&stream["nb_frames"]);
         let decoded = parse_u64_string_field(&stream["nb_read_frames"]);
+        if let (Some(total), Some(visible), Some(index)) =
+            (declared, decoded, stream["index"].as_u64())
+            && streams.len() == 1
+            && visible > 0
+            && visible < total
+            && verified_edit_list(path, total, visible, index)?
+        {
+            tracing::info!(
+                total,
+                visible,
+                "VID edit list verified against all stored video samples"
+            );
+            return Ok(visible >= 2);
+        }
         if !matches!((declared, decoded), (Some(a), Some(b)) if a > 0 && a == b) {
             return Err(FFprobeError::ParseError(format!(
                 "video completeness could not be verified: declared {declared:?}, decoded {decoded:?}"
@@ -2956,6 +3024,50 @@ mod tests {
                 );
             }
         }
+        let edited = dir.path().join("edited.mp4");
+        assert!(
+            Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=s=96x64:r=10",
+                    "-t",
+                    "2",
+                    "-c:v",
+                    "libx265",
+                    "-threads",
+                    "1",
+                    "-tag:v",
+                    "hvc1",
+                    "-x265-params",
+                    "pools=1:log-level=error:keyint=30"
+                ])
+                .arg(&edited)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let trimmed = dir.path().join("trim.mp4");
+        assert!(
+            Command::new("ffmpeg")
+                .args(["-v", "error", "-ss", "0.1", "-i"])
+                .arg(&edited)
+                .args(["-c", "copy"])
+                .arg(&trimmed)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(super::verified_edit_list(&trimmed, 20, 19, 0).unwrap());
+        assert!(!super::verified_edit_list(&trimmed, 20, 18, 0).unwrap());
+        assert!(!super::verified_edit_list(&edited, 20, 19, 0).unwrap());
+        assert_eq!(
+            super::validate_hvc1_video(&trimmed).unwrap(),
+            Some(crate::format_detect::FormatKind::Mp4)
+        );
         let mixed = dir.path().join("mixed.mov");
         let multi = dir.path().join("multi.mov");
         let output = Command::new("ffmpeg")

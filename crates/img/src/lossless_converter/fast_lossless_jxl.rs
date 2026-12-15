@@ -72,7 +72,7 @@ fn png_header(path: &Path, source_png: bool) -> Result<(png::Info<'static>, bool
     Ok((info, recover_icc))
 }
 
-// Compare the color transform to the local ColorSync reference. Edition year,
+// Compare the color transform to the local ColorSync reference. Creation time,
 // profile ID and descriptive strings do not define color. The complete original
 // profile, including these fields, must still survive both independent reads.
 #[cfg(target_os = "macos")]
@@ -114,7 +114,7 @@ fn icc_cicp(profile: &[u8]) -> Option<[u8; 4]> {
             && profile.len() >= 132
             && reference.len() >= 132
             && reference[4..24] == profile[4..24]
-            && reference[26..84] == profile[26..84]
+            && reference[36..84] == profile[36..84]
             && reference[100..132] == profile[100..132]
             && let Some(tags) = color_transform_tags(&reference)
             && color_transform_tags(profile).as_ref() == Some(&tags)
@@ -505,7 +505,9 @@ mod tests {
             profile[20] ^= 1;
             assert_eq!(icc_cicp(&profile), None);
             profile[20] ^= 1;
-            profile[24..26].copy_from_slice(&2020u16.to_be_bytes());
+            let timestamp = [2022_u16, 7, 3, 14, 20, 13].map(u16::to_be_bytes);
+            profile[24..36].copy_from_slice(timestamp.as_flattened());
+            assert_eq!(icc_cicp(&profile), expected);
             let offset = |tag: &[u8]| -> Result<usize> {
                 let record = profile[132..]
                     .as_chunks::<12>()
@@ -528,6 +530,41 @@ mod tests {
             profile[primary + 11] ^= 1;
             assert_eq!(icc_cicp(&profile), None);
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn colorsync_reference_match_still_requires_exact_icc_custody() -> Result<()> {
+        let mut profile = fs::read("/System/Library/ColorSync/Profiles/Display P3.icc")?;
+        let mut color = png::Info::with_size(1, 1);
+        color.icc_profile = Some(profile.clone().into());
+        color.coding_independent_code_points = Some(png::CodingIndependentCodePoints {
+            color_primaries: 12,
+            transfer_function: 13,
+            matrix_coefficients: 0,
+            is_video_full_range_image: true,
+        });
+        let mut output = color.clone();
+        output.coding_independent_code_points = None;
+        let source = SourceRaster {
+            path: PathBuf::new(),
+            _temp_png: None,
+            color,
+            recovered_icc: false,
+        };
+        let witness = NamedTempFile::new()?;
+        let check = |png: &png::Info<'_>| source.check_color(png, Some(witness.path()), None);
+        fs::write(witness.path(), &profile)?;
+        check(&output)?;
+        profile[35] ^= 1;
+        fs::write(witness.path(), &profile)?;
+        assert!(check(&output).is_err());
+        profile[35] ^= 1;
+        fs::write(witness.path(), &profile)?;
+        profile[84] ^= 1;
+        output.icc_profile = Some(profile.into());
+        assert!(check(&output).is_err());
         Ok(())
     }
 
