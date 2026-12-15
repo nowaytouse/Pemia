@@ -842,6 +842,8 @@ mod tests {
         let compressed = compressor.finish()?;
         for chunk in [
             b"sTER\0".to_vec(),
+            b"tEXtXML:com.adobe.xmp\0GPano:ProjectionType".to_vec(),
+            [b"zTXtXML:com.adobe.xmp\0\0".as_slice(), &compressed].concat(),
             b"iTXtXML:com.adobe.xmp\0\0\0\0\0GPano:ProjectionType".to_vec(),
             [b"iTXtXML:com.adobe.xmp\0\x01\0\0\0".as_slice(), &compressed].concat(),
         ] {

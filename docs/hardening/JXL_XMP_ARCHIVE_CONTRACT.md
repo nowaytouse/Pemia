@@ -119,9 +119,19 @@ metadata:
 
 For PNG with sBIT, the stored samples, including low bits, are the pixel
 reference. Preserve the significant-bit declaration separately in XMP.
-Eligible PNG EXIF is copied as a block after checking that it cannot
-reintroduce a display rotation. PNG text fields with standard equivalents
-use writable metadata fields in the JXL.
+Copy eligible PNG EXIF as a block. After applying a source rotation to
+the pixels, strip residual orientation and check the delivered orientation
+and the nested XMP packet independently. A single late eXIf that repeats
+the complete earlier chunk byte for byte may be removed from a private
+working copy. Verify the original again before accepting that copy.
+PNG text fields with standard equivalents use writable metadata fields
+in the JXL. Retain empty or incomplete creation dates as literal text.
+
+A source iCCP chunk with a missing Adler-32 footer must have a valid
+chunk CRC, a complete DEFLATE stream with no unconsumed bytes and a
+length-consistent RGB ICC profile. Require the same bytes in the JXL
+original profile and the decoded PNG. A partial footer, conflicting
+profiles or a damaged stream prevents delivery.
 When the PNG and its embedded XMP name different software, both values must survive.
 Supported literal text keywords such as `EXIF:Orientation` and `parameters` are
 stored in the `pemiaPNG` XMP namespace and checked on readback. Literal orientation

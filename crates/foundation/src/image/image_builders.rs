@@ -773,9 +773,7 @@ impl ExiftoolBuilder {
 
     pub fn tags_from_file<P: AsRef<Path>>(&mut self, path: P) -> &mut Self {
         self.arg(constants::EXIFTOOL_ARG_TAGS_FROM_FILE);
-        // ExifTool format-interprets % in tagsfromfile argument, so we must double
-        // them.
-        self.arg(crate::path_safety::property_safe_path(path.as_ref()));
+        self.arg(crate::path_safety::exiftool_source_path(path.as_ref()));
         self
     }
 
@@ -1012,6 +1010,35 @@ mod tests {
         assert!(args.contains(&"--ignore-exif"));
         assert!(args.contains(&"--ignore-xmp"));
         assert!(args.contains(&"--ignore-icc"));
+    }
+
+    #[test]
+    fn exiftool_source_path_copies_the_literal_file_not_a_filename_template() -> anyhow::Result<()>
+    {
+        if !ExiftoolBuilder::check_available() {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("result.jpg");
+        let src = dir.path().join("a%20b%f%3F%%.jpg");
+        image::RgbImage::new(8, 8).save(&src)?;
+        std::fs::copy(&src, &dest)?;
+        let mut write = ExiftoolBuilder::new();
+        write
+            .arg("-Artist=fixture")
+            .overwrite_original()
+            .input(&src);
+        assert!(write.build().output()?.status.success());
+        let mut copy = ExiftoolBuilder::new();
+        copy.tags_from_file(&src)
+            .arg("-Artist")
+            .overwrite_original()
+            .input(&dest);
+        assert!(copy.build().output()?.status.success());
+        let mut read = ExiftoolBuilder::new();
+        read.arg("-b").arg("-Artist").input(&dest);
+        assert_eq!(read.build().output()?.stdout, b"fixture");
+        Ok(())
     }
 
     #[test]

@@ -23,12 +23,13 @@ fn scratch(suffix: &str) -> std::io::Result<NamedTempFile> {
     )
 }
 
-fn png_header(path: &Path) -> Result<png::Info<'static>> {
+fn png_header(path: &Path, source_png: bool) -> Result<(png::Info<'static>, bool)> {
     let mut options = png::DecodeOptions::default();
     options.set_ignore_text_chunk(true);
     options.set_skip_ancillary_crc_failures(false);
     let decoder = png::Decoder::new_with_options(BufReader::new(File::open(path)?), options);
-    let info = decoder.read_info()?.info().clone();
+    let mut info = decoder.read_info()?.info().clone();
+    let mut recover_icc = false;
     // A permissive raster decoder may discard malformed ancillary color chunks,
     // notably a broken deflate stream in iCCP. Absence must be proven separately.
     let mut missing = None;
@@ -38,7 +39,8 @@ fn png_header(path: &Path) -> Result<png::Info<'static>> {
         missing = match kind {
             b"iCCP" if saw_idat => Some("iCCP (after image data)"),
             b"iCCP" if info.icc_profile.is_none() => {
-                Some("iCCP (unreadable or beyond decoder limits)")
+                recover_icc = true;
+                None
             }
             b"cICP" if info.coding_independent_code_points.is_none() => Some("cICP"),
             b"sRGB" if info.srgb.is_none() => Some("sRGB"),
@@ -54,7 +56,20 @@ fn png_header(path: &Path) -> Result<png::Info<'static>> {
     if let Some(field) = missing {
         anyhow::bail!("could not read declared PNG {field} color field");
     }
-    Ok(info)
+    if recover_icc {
+        ensure!(
+            source_png && info.srgb.is_none(),
+            "could not read declared PNG iCCP color field"
+        );
+        let profile = foundation::image::png_validation::icc_without_zlib_checksum(path)?.context(
+            "could not read declared PNG iCCP (incomplete stream, bad checksum or decoder limit)",
+        )?;
+        info.icc_profile = Some(profile.into());
+        tracing::info!(
+            "Recovered complete RGB profile from CRC-verified PNG iCCP without Adler-32 footer"
+        );
+    }
+    Ok((info, recover_icc))
 }
 
 // Compare the color transform to the local ColorSync reference. Edition year,
@@ -138,6 +153,7 @@ struct SourceRaster {
     path: PathBuf,
     _temp_png: Option<NamedTempFile>,
     color: png::Info<'static>,
+    recovered_icc: bool,
 }
 
 impl SourceRaster {
@@ -177,7 +193,7 @@ impl SourceRaster {
             }
             _ => anyhow::bail!("unsupported lossless pixel source: {format:?}"),
         };
-        let mut color = png_header(&path)?;
+        let (mut color, recovered_icc) = png_header(&path, format == FormatKind::Png)?;
         if format == FormatKind::WebP {
             use image::ImageDecoder;
             let mut decoder =
@@ -202,6 +218,7 @@ impl SourceRaster {
             path,
             _temp_png: temp,
             color,
+            recovered_icc,
         })
     }
 
@@ -217,6 +234,10 @@ impl SourceRaster {
                 !profile.is_empty()
                     && fs::read(original_icc.context("missing JXL ICC witness")?)? == profile,
                 "JXL original ICC profile differs from the source"
+            );
+            ensure!(
+                !self.recovered_icc || output.icc_profile.as_deref() == Some(profile),
+                "Decoded JXL did not retain the recovered PNG ICC profile"
             );
         }
         if let Some(cicp) = source.coding_independent_code_points {
@@ -299,7 +320,7 @@ impl SourceRaster {
             String::from_utf8_lossy(&process.stderr).trim()
         );
         self.check_color(
-            &png_header(decoded.path())?,
+            &png_header(decoded.path(), false)?.0,
             icc.as_ref().map(NamedTempFile::path),
             cicp,
         )?;
@@ -537,7 +558,7 @@ mod tests {
         writer.write_image_data(b"RGB")?;
         writer.write_chunk(png::chunk::iCCP, b"late\0\0invalid-deflate")?;
         writer.finish()?;
-        assert!(png_header(file.path()).is_err());
+        assert!(png_header(file.path(), true).is_err());
         Ok(())
     }
 
@@ -551,7 +572,7 @@ mod tests {
         writer.write_image_data(&[11, 22, 33])?;
         writer.finish()?;
         assert!(
-            png_header(file.path())
+            png_header(file.path(), true)
                 .unwrap_err()
                 .to_string()
                 .contains("iCCP")

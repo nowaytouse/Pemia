@@ -2616,6 +2616,24 @@ pub fn prune_empty_source_dirs_for_tier2_assets(
     imported_assets: &[crate::pipeline::verification::LibraryAssetRecord],
     remove_selected_root: bool,
 ) -> Result<usize> {
+    prune_tier2_source_dirs_recorded(
+        src_dir,
+        imported_assets,
+        remove_selected_root,
+        &mut Vec::new(),
+    )
+}
+
+/// Prune delivered tier-2 source directories and record Finder file removals.
+///
+/// # Errors
+/// Returns an error if the scoped directory cleanup fails.
+pub fn prune_tier2_source_dirs_recorded(
+    src_dir: &Path,
+    imported_assets: &[crate::pipeline::verification::LibraryAssetRecord],
+    remove_selected_root: bool,
+    removed_files: &mut Vec<PathBuf>,
+) -> Result<usize> {
     let mut dirs = Vec::new();
     for asset in imported_assets {
         let source = src_dir.join(&asset.rel_path);
@@ -2623,11 +2641,12 @@ pub fn prune_empty_source_dirs_for_tier2_assets(
             dirs.push(dir.to_path_buf());
         }
     }
-    let result = if remove_selected_root {
-        crate::io_utils::prune_delivered_directories_within(src_dir, &dirs)
-    } else {
-        crate::io_utils::prune_delivered_descendants_within(src_dir, &dirs)
-    };
+    let result = crate::io_utils::prune_delivered_directories_recorded(
+        src_dir,
+        &dirs,
+        remove_selected_root,
+        removed_files,
+    );
     result.map_err(|err| {
         ImgQualityError::AnalysisError(format!(
             "prune empty tier-2 source directories under {}: {err}",

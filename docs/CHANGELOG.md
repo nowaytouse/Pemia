@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Preserve literal percent signs when copying metadata in IMG and VID. Keep nested EXIF XMP, original PNG XMP precision and empty creation times through JXL delivery.
+- Verify identical EXIF blocks on opposite sides of PNG image data. Recover a missing zlib checksum only for a complete, CRC-verified RGB profile whose original bytes survive JXL and decoded PNG readback.
+- Distinguish JPEG decode rejection from an unsuccessful effort search. Explain why unsupported PNG trailers require source retention. Include actual Finder metadata removals in the source directory timestamp check.
+
 - Check native metadata on the accepted JPEG reconstruction candidate before publication, including refreshed deliveries. Preserve earlier output when the check fails.
 - Keep mixed PNG text and original XMP together, preserve eligible EXIF dates, and encode full samples for PNGs with significant-bit declarations. Verify the stored precision and the declaration independently.
 - Accept up to 1 MiB of zero padding or one exact duplicate IEND on a private PNG encoding copy. Archive supported capture metadata after IEND in a separate JXL XML box and verify it before delivery. Keep the source for unidentified trailers.

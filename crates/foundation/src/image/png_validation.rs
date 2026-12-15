@@ -30,6 +30,76 @@ pub fn has_matching_chunk(path: &Path, mut matches: impl FnMut(&[u8]) -> bool) -
     inspect_chunks(path, |kind, _, _| Ok(matches(kind)))
 }
 
+// A few writers omit the entire Adler-32 footer. Never accept a partial
+// DEFLATE stream or discard bytes from an existing checksum.
+fn icc_without_adler(payload: &[u8]) -> Option<Vec<u8>> {
+    use flate2::{Decompress, FlushDecompress, Status};
+    let name = payload.iter().position(|&b| b == 0)?;
+    if !(1..=79).contains(&name) {
+        return None;
+    }
+    let [0, 0, cmf, flg, raw @ ..] = &payload[name..] else {
+        return None;
+    };
+    if cmf & 15 != 8
+        || cmf >> 4 > 7
+        || flg & 32 != 0
+        || !u16::from_be_bytes([*cmf, *flg]).is_multiple_of(31)
+    {
+        return None;
+    }
+    let mut profile = vec![0; crate::constants::ICC_SEARCH_LIMIT_BYTES + 1];
+    let mut decoder = Decompress::new(false);
+    let status = decoder
+        .decompress(raw, &mut profile, FlushDecompress::Finish)
+        .ok()?;
+    let size = usize::try_from(decoder.total_out()).ok()?;
+    if status != Status::StreamEnd
+        || usize::try_from(decoder.total_in()).ok()? != raw.len()
+        || !(132..profile.len()).contains(&size)
+        || profile[..4] != u32::try_from(size).ok()?.to_be_bytes()
+        || &profile[16..20] != b"RGB "
+        || &profile[36..40] != b"acsp"
+    {
+        return None;
+    }
+    profile.truncate(size);
+    Some(profile)
+}
+
+/// Recover an intact RGB profile only from a single CRC-verified PNG iCCP
+/// before PLTE and IDAT. The caller still has to prove the JXL profile.
+/// # Errors
+/// Returns an error when the PNG chunks cannot be read.
+pub fn icc_without_zlib_checksum(path: &Path) -> Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let mut profile = None;
+    let mut late = false;
+    let blocked = inspect_chunks(path, |kind, len, reader| {
+        late |= matches!(kind, b"PLTE" | b"IDAT");
+        if kind != b"iCCP" {
+            return Ok(false);
+        }
+        if late || profile.is_some() || len as usize > crate::constants::ICC_SEARCH_LIMIT_BYTES {
+            return Ok(true);
+        }
+        let mut payload = vec![0; len as usize];
+        let mut crc = [0; 4];
+        reader.read_exact(&mut payload)?;
+        reader.read_exact(&mut crc)?;
+        reader.seek_relative(-i64::from(len) - 4)?;
+        let mut hash = crc32fast::Hasher::new();
+        hash.update(kind);
+        hash.update(&payload);
+        if hash.finalize().to_be_bytes() != crc {
+            return Ok(true);
+        }
+        profile = icc_without_adler(&payload);
+        Ok(profile.is_none())
+    })?;
+    Ok(if blocked { None } else { profile })
+}
+
 /// Restrict HDR replacement to a single explicit full-range Rec.2100 RGB declaration.
 /// Competing profiles, mastering data and auxiliary chunks need independent proofs.
 /// # Errors
@@ -120,6 +190,27 @@ pub(crate) fn xmp_text<'a>(
     }
 }
 
+// Preserve the original XML bytes regardless of the text carrier.
+pub(crate) fn xmp_payload<'a>(
+    kind: &[u8],
+    data: &'a [u8],
+    remaining: &mut usize,
+) -> Result<std::borrow::Cow<'a, [u8]>> {
+    match (kind, data) {
+        (b"iTXt", _) => xmp_text(data, remaining),
+        (b"tEXt", _) => {
+            *remaining = remaining
+                .checked_sub(data.len())
+                .ok_or_else(|| invalid_png("XMP text exceeds remaining budget"))?;
+            Ok(data.into())
+        }
+        (b"zTXt", [0, compressed @ ..]) => {
+            Ok(super::image_detection::decompress_png_text_bounded(compressed, remaining)?.into())
+        }
+        _ => Err(invalid_png("Invalid PNG XMP text carrier")),
+    }
+}
+
 /// Inspect bounded declarations without inflating IDAT, including for APNG.
 pub(crate) fn presentation_reason(path: &Path) -> Result<Option<&'static str>> {
     use super::special_media::{HDR, SPATIAL, xmp_reason};
@@ -139,7 +230,7 @@ pub(crate) fn presentation_reason(path: &Path) -> Result<Option<&'static str>> {
                 file.seek_relative(-4)?;
                 matches!(cicp[1], 16 | 18).then_some(HDR)
             }
-            b"iTXt" if len >= 18 => {
+            b"iTXt" | b"tEXt" | b"zTXt" if len >= 18 => {
                 let mut keyword = [0; 18];
                 file.read_exact(&mut keyword)?;
                 file.seek_relative(-18)?;
@@ -153,7 +244,7 @@ pub(crate) fn presentation_reason(path: &Path) -> Result<Option<&'static str>> {
                 let mut data = vec![0; len as usize];
                 file.read_exact(&mut data)?;
                 file.seek_relative(-i64::from(len))?;
-                xmp_reason(&xmp_text(&data[18..], &mut remaining)?)
+                xmp_reason(&xmp_payload(kind, &data[18..], &mut remaining)?)
             }
             _ => None,
         };
@@ -299,6 +390,18 @@ fn needs_trailer_packet(tail: &[u8]) -> Result<bool> {
         "additional PNG signature"
     } else if tail.len() > MAX_ZERO_PADDING {
         "trailer exceeds padding scan limit"
+    } else if tail.ends_with(b"SEFT") && tail.windows(4).any(|v| v == b"SEFH") {
+        "SEF directory outside the single capture record supported for archiving"
+    } else if tail.windows(EMPTY_IEND.len()).any(|v| v == EMPTY_IEND) {
+        "additional data around a second PNG end marker"
+    } else if tail
+        .windows(8)
+        .any(|v| v.eq_ignore_ascii_case(b"\"offset\""))
+        && tail
+            .windows(8)
+            .any(|v| v.eq_ignore_ascii_case(b"\"length\""))
+    {
+        "trailer references byte ranges that cannot be safely relocated"
     } else {
         "unrecognized nonzero trailer"
     };
@@ -307,7 +410,7 @@ fn needs_trailer_packet(tail: &[u8]) -> Result<bool> {
         reason,
         "Retaining PNG with trailing data"
     );
-    Err(invalid_png(PNG_TRAILING_DATA))
+    Err(invalid_png(format!("{PNG_TRAILING_DATA} ({reason})")))
 }
 
 pub(crate) fn archive_trailer(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -339,6 +442,7 @@ struct StaticLayout {
     exif: Option<std::ops::Range<usize>>,
     trailer_len: usize,
     metadata_trailer: bool,
+    duplicate_exif: Option<std::ops::Range<usize>>,
 }
 
 // Only the static pixel encoder can consume a corrected copy. Other callers
@@ -454,8 +558,19 @@ fn inspect_png(
         if let Some(info) = layout.as_deref_mut() {
             if chunk_type == *b"IDAT" {
                 info.first_idat.get_or_insert(pos);
-            } else if chunk_type == *b"eXIf" && info.exif.replace(pos..next).is_some() {
-                return Err(invalid_png("multiple eXIf chunks are not allowed"));
+            } else if chunk_type == *b"eXIf" {
+                if let Some(first) = &info.exif {
+                    // Only a byte-identical second copy straddling IDAT is redundant.
+                    if info.first_idat.is_none_or(|idat| first.end > idat)
+                        || info.duplicate_exif.is_some()
+                        || data[first.clone()] != data[pos..next]
+                    {
+                        return Err(invalid_png("conflicting or ambiguous PNG eXIf chunks"));
+                    }
+                    info.duplicate_exif = Some(pos..next);
+                } else {
+                    info.exif = Some(pos..next);
+                }
             }
         }
         match &chunk_type {
@@ -561,7 +676,7 @@ fn inspect_png(
                     let Some(info) = layout.as_deref_mut() else {
                         return Err(invalid_png(PNG_TRAILING_DATA));
                     };
-                    if animation.is_some() {
+                    if animation.is_some() || info.duplicate_exif.is_some() {
                         return Err(invalid_png(PNG_TRAILING_DATA));
                     }
                     info.metadata_trailer = needs_trailer_packet(tail)?;
@@ -604,6 +719,14 @@ fn inspect_png(
 
 pub(crate) const TRAILER_WARNING: &str = "[minor] Trailer data after PNG IEND chunk";
 
+pub(crate) fn verified_source_warning(path: &Path, warning: &str) -> bool {
+    match crate::metadata::exiftool_warning_text(warning) {
+        TRAILER_WARNING => has_verified_static_trailer(path),
+        "Error inflating iCCP" => matches!(icc_without_zlib_checksum(path), Ok(Some(_))),
+        _ => false,
+    }
+}
+
 /// Recheck the actual bytes whenever `ExifTool` reports a trailer. Never infer
 /// a supported trailer from a diagnostic alone. Metadata requires separate custody proof.
 pub(crate) fn has_verified_static_trailer(path: &Path) -> bool {
@@ -611,6 +734,21 @@ pub(crate) fn has_verified_static_trailer(path: &Path) -> bool {
     super::modern_lossy_static::read_static_probe_input(path)
         .and_then(|data| inspect_png(&data, Some(&mut layout)))
         .is_ok_and(|animation| animation.is_none() && layout.trailer_len > 0)
+}
+
+// ExifTool reports each tag twice even when the whole late EXIF block
+// duplicates the first. Re-prove equality from the original for each audit.
+pub(crate) fn single_exif_copy(path: &Path) -> Result<Option<tempfile::NamedTempFile>> {
+    let mut seen = false;
+    if !inspect_chunks(path, |kind, _, _| {
+        Ok(kind == b"eXIf" && std::mem::replace(&mut seen, true))
+    })? {
+        return Ok(None);
+    }
+    match prepare_static_png(path)? {
+        Some(super::modern_lossy_static::PixelInput::NormalizedPng(copy)) => Ok(Some(copy)),
+        _ => Err(invalid_png("could not verify duplicate static PNG EXIF")),
+    }
 }
 
 pub(super) fn prepare_static_png(
@@ -627,7 +765,7 @@ pub(super) fn prepare_static_png(
         .first_idat
         .ok_or_else(|| invalid_png("missing PNG IDAT"))?;
     let late_exif = layout.exif.filter(|range| range.start > idat);
-    if late_exif.is_none() && layout.trailer_len == 0 {
+    if late_exif.is_none() && layout.trailer_len == 0 && layout.duplicate_exif.is_none() {
         drop(data);
         validate_png_content(path)?;
         return Ok(Some(PixelInput::Original));
@@ -636,6 +774,9 @@ pub(super) fn prepare_static_png(
     // Rotate the complete CRC-checked chunk. Never decode/re-encode the IDAT
     // stream or write back to the source. Preserve all other chunk ordering.
     data.truncate(data.len() - layout.trailer_len);
+    if let Some(range) = &layout.duplicate_exif {
+        data.drain(range.clone());
+    }
     if let Some(range) = &late_exif {
         data[idat..range.end].rotate_right(range.len());
     }
@@ -650,6 +791,7 @@ pub(super) fn prepare_static_png(
     validate_png_content(copy.path())?;
     tracing::info!(
         late_exif = late_exif.is_some(),
+        duplicate_exif = layout.duplicate_exif.is_some(),
         trailer_bytes = layout.trailer_len,
         archive_metadata_trailer = layout.metadata_trailer,
         "Validated temporary PNG for lossless encoding; original retained for verification"
@@ -801,6 +943,42 @@ mod tests {
     }
 
     #[test]
+    fn png_iccp_recovery_requires_crc_and_exact_deflate_end() -> Result<()> {
+        let file = NamedTempFile::new()?;
+        let mut profile = [0; 160];
+        profile[..4].copy_from_slice(&160_u32.to_be_bytes());
+        profile[16..20].copy_from_slice(b"RGB ");
+        profile[36..40].copy_from_slice(b"acsp");
+        let mut zlib =
+            flate2::write::ZlibEncoder::new(b"test\0\0".to_vec(), flate2::Compression::fast());
+        zlib.write_all(&profile)?;
+        let bytes = zlib.finish()?;
+        let n = bytes.len() - 4;
+        let read = |chunks: &[u8]| -> Result<_> {
+            let (header, pixels) = ONE_BY_ONE_RGBA_PNG.split_at(33);
+            std::fs::write(file.path(), [header, chunks, pixels].concat())?;
+            icc_without_zlib_checksum(file.path())
+        };
+        let mut record = chunk(*b"iCCP", &bytes[..n]);
+        assert_eq!(read(&record)?.as_deref(), Some(profile.as_slice()));
+        assert!(read(&record.repeat(2))?.is_none());
+        let mut small_window = bytes[..n].to_vec();
+        small_window[6..8].copy_from_slice(&[0x28, 0x15]);
+        assert_eq!(
+            icc_without_adler(&small_window).as_deref(),
+            Some(profile.as_slice())
+        );
+        small_window[7] ^= 1;
+        assert!(icc_without_adler(&small_window).is_none());
+        for len in [n - 1, n + 1, bytes.len()] {
+            assert!(read(&chunk(*b"iCCP", &bytes[..len]))?.is_none());
+        }
+        record[8] ^= 1;
+        assert!(read(&record)?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn png_xmp_has_one_budget_for_both_compression_modes() -> Result<()> {
         let raw = b"<x>saved</x>";
         let mut writer =
@@ -838,6 +1016,13 @@ mod tests {
             Some(PixelInput::Original)
         ));
         let late = [&png[..iend], &exif, &png[iend..]].concat();
+        let duplicate = [&late[..33], &exif, &late[33..]].concat();
+        std::fs::write(path, &duplicate)?;
+        assert_eq!(
+            std::fs::read(single_exif_copy(path)?.unwrap().path())?,
+            expected
+        );
+        assert_eq!(std::fs::read(path)?, duplicate);
         for bytes in [late.clone(), [&late[..], &[0; 32]].concat()] {
             std::fs::write(path, &bytes)?;
             let Some(PixelInput::NormalizedPng(copy)) = prepare_static_png(path)? else {
@@ -852,7 +1037,8 @@ mod tests {
         for rejected in [
             [png, &[0, 0, 1]].concat(),
             [png, &vec![0; MAX_ZERO_PADDING + 1]].concat(),
-            [&late[..33], &exif, &late[33..]].concat(),
+            [&late[..33], &chunk(*b"eXIf", b"different"), &late[33..]].concat(),
+            [&late[..33], &exif, &exif, &late[33..]].concat(),
             corrupt,
         ] {
             std::fs::write(path, &rejected)?;
@@ -876,6 +1062,17 @@ mod tests {
             .concat()
         };
         let capture = b"\0\0\x51\x0c\x14\0\0\0Samsung_Capture_InfoCapture testSEFH\x6a\0\0\0\x01\0\0\0\0\0\x51\x0c\x28\0\0\0\x28\0\0\0\x18\0\0\0SEFT";
+        for (tail, detail) in [
+            (b"SEFHotherSEFT".as_slice(), "SEF directory"),
+            (
+                &[b"data".as_slice(), EMPTY_IEND].concat(),
+                "second PNG end marker",
+            ),
+            (br#"[{"Offset":0,"Length":1}]"#, "byte ranges"),
+        ] {
+            let error = needs_trailer_packet(tail).unwrap_err().to_string();
+            assert!(error.contains(PNG_TRAILING_DATA) && error.contains(detail));
+        }
         let json = frame(br#"{"editor":"fixture"}"#);
         for tail in [capture.as_slice(), json.as_slice()] {
             let input = [ONE_BY_ONE_RGBA_PNG, tail].concat();

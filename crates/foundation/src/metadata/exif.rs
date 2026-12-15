@@ -532,6 +532,14 @@ fn png_overlay_field(keyword: &[u8]) -> Option<(String, String)> {
         .then(|| (format!("pemiaPNG:Text{identifier}Value"), identifier))
 }
 
+// PNG text may be empty or date-only. A timestamp inferred from it is not equivalent.
+pub(super) fn png_date_is_literal(value: &str) -> bool {
+    value
+        .get(10..)
+        .is_none_or(|s| !s.starts_with(['T', ' ']) || !s.contains(':'))
+        && chrono::DateTime::parse_from_rfc2822(value).is_err()
+}
+
 // Keep the complete packet, including unknown namespaces and long lists.
 // Preserve simple companion text in a separate, independently reproducible packet.
 pub(super) fn png_xmp_packets(src: &Path) -> io::Result<Vec<Vec<u8>>> {
@@ -581,38 +589,47 @@ pub(super) fn png_xmp_packets(src: &Path) -> io::Result<Vec<Vec<u8>>> {
             }
             return Ok(text.insert(tag, (literal, value)).is_some());
         }
-        if kind != b"iTXt" || packet.is_some() {
+        if packet.is_some() {
             return Ok(true);
         }
-        let raw = crate::image::png_validation::xmp_text(payload, &mut budget)?;
-        if raw.is_empty()
-            || raw.contains(&0)
-            || (raw
-                .windows(11)
-                .any(|w| w.eq_ignore_ascii_case(b"orientation"))
-                && crate::image::orientation::verify_pixel_jxl_orientation_metadata(src).is_err())
-        {
+        let raw = crate::image::png_validation::xmp_payload(kind, payload, &mut budget)?;
+        if raw.is_empty() || raw.contains(&0) {
             return Ok(true);
+        }
+        if raw
+            .windows(11)
+            .any(|w| w.eq_ignore_ascii_case(b"orientation"))
+        {
+            // A conflicting XMP-only rotation cannot be silently stripped.
+            crate::image::orientation::verify_pixel_jxl_orientation_metadata(src)?;
         }
         packet = Some(raw.into_owned());
         Ok(false)
     })
     .map_err(io::Error::other)?;
-    let Some(raw) = packet.filter(|_| !mixed) else {
+    let literal_date = text
+        .get("xmp:CreateDate")
+        .is_some_and(|(_, v)| png_date_is_literal(v));
+    if mixed || (packet.is_none() && !literal_date) {
         return Ok(Vec::new());
-    };
+    }
+    let mut packets = Vec::new();
+    if let Some(raw) = packet {
+        packets.push(raw);
+    }
     if text.is_empty() {
-        return Ok(vec![raw]);
+        return Ok(packets);
     }
     let mut overlay = String::from(
         r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:exif="http://ns.adobe.com/exif/1.0/" xmlns:pemiaPNG="https://github.com/nowaytouse/Pemia/ns/png-text/1.0/">"#,
     );
     for (tag, (literal, value)) in text {
-        let tag = if !tag.starts_with("pemiaPNG:")
-            && raw
-                .windows(tag.len())
-                .any(|w| w.eq_ignore_ascii_case(tag.as_bytes()))
-        {
+        let tag = if (tag == "xmp:CreateDate" && literal_date)
+            || (!tag.starts_with("pemiaPNG:")
+                && packets.first().is_some_and(|raw| {
+                    raw.windows(tag.len())
+                        .any(|w| w.eq_ignore_ascii_case(tag.as_bytes()))
+                })) {
             format!("pemiaPNG:Text{literal}Value")
         } else {
             tag
@@ -632,7 +649,8 @@ pub(super) fn png_xmp_packets(src: &Path) -> io::Result<Vec<Vec<u8>>> {
         }.map_err(io::Error::other)?;
     }
     overlay.push_str("</rdf:Description></rdf:RDF></x:xmpmeta>");
-    Ok(vec![raw, overlay.into_bytes()])
+    packets.push(overlay.into_bytes());
+    Ok(packets)
 }
 
 pub(super) fn png_trailer_packet(tail: &[u8]) -> Vec<u8> {
@@ -717,6 +735,14 @@ fn preserve_internal_core(src: &Path, dst: &Path) -> io::Result<()> {
             crate::format_detect::detect_true_format(src),
             Ok(crate::format_detect::FormatKind::Png)
         );
+    let canonical = if png_to_jxl {
+        crate::image::png_validation::single_exif_copy(src).map_err(io::Error::other)?
+    } else {
+        None
+    };
+    let src = canonical
+        .as_ref()
+        .map_or(src, tempfile::NamedTempFile::path);
     let mut packets = if png_to_jxl
         && super::validate_appendable_jxl_container(dst)
             .is_ok_and(|c| c.jbrd.is_none() && c.xml_box_count <= 1)
@@ -740,14 +766,23 @@ fn preserve_internal_core(src: &Path, dst: &Path) -> io::Result<()> {
         crate::image::orientation::append_strip_residual_orientation_args(&mut builder);
     }
 
-    // Field-by-field rewriting normalizes camera timestamps and can lose
-    // embedded IPTC. Copy a PNG's TIFF block only if it cannot undo rotation.
-    if png_to_jxl
+    // Copy TIFF as a block to retain nested tag 700 XMP. A block copy can
+    // restore the original orientation even when the command also clears it.
+    let png_exif = png_to_jxl
         && crate::image::png_validation::inspect_chunks(src, |kind, _, _| Ok(kind == b"eXIf"))
-            .map_err(io::Error::other)?
-        && crate::image::orientation::verify_pixel_jxl_orientation_metadata(src).is_ok()
-    {
-        builder.arg("-EXIF");
+            .map_err(io::Error::other)?;
+    let strip_png_orientation =
+        png_exif && crate::image::orientation::verify_pixel_jxl_orientation_metadata(src).is_err();
+    if png_exif {
+        if strip_png_orientation {
+            crate::image::orientation::read_exif_orientation(src).map_err(io::Error::other)?;
+        }
+        // The TIFF block already carries tag 700. Rewriting its fields separately rounds rationals.
+        builder
+            .arg("-api")
+            .arg("SavePath=1")
+            .arg("--5PNG-EXIF-IFD0-XMP:all")
+            .arg("-EXIF");
     }
 
     if !jxl_already_has_icc {
@@ -843,6 +878,11 @@ fn preserve_internal_core(src: &Path, dst: &Path) -> io::Result<()> {
         audit_exiftool_output("exiftool metadata repair", &output);
     }
 
+    if strip_png_orientation && output.status.success() {
+        crate::image::orientation::strip_residual_orientation_tag(dst).map_err(io::Error::other)?;
+        crate::image::orientation::verify_pixel_jxl_orientation_metadata(dst)
+            .map_err(io::Error::other)?;
+    }
     if png_to_jxl
         && let Some(tail) =
             crate::image::png_validation::archive_trailer(src).map_err(io::Error::other)?

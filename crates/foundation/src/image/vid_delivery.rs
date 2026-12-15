@@ -578,7 +578,7 @@ fn remux_hvc1(source: &Path, staged: &Path, sidecar: Option<&Path>) -> Result<St
     run(
         tool("exiftool")?
             .args(["-config", "", "-overwrite_original", "-tagsfromfile"])
-            .arg(source)
+            .arg(crate::path_safety::exiftool_source_path(source).as_ref())
             .args([
                 "-ItemList:all",
                 "-Keys:all",

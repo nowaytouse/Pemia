@@ -84,6 +84,19 @@ pub fn safe_path_arg(path: &Path) -> Cow<'_, str> {
     }
 }
 
+/// `ExifTool` expands filename tokens only in arguments such as `-tagsFromFile`.
+/// Doubling '%' leaves both copies literal or expands the second as a token.
+/// A zero-width filename token after a literal '%' prevents either outcome.
+#[must_use]
+pub(crate) fn exiftool_source_path(path: &Path) -> Cow<'_, str> {
+    let s = safe_path_arg(path);
+    if s.contains('%') {
+        Cow::Owned(s.replace('%', "%%0f"))
+    } else {
+        s
+    }
+}
+
 /// Specialized path argument escaping for format-interpreted strings.
 /// (e.g. `ImageMagick`'s internal property interpretation).
 #[inline]

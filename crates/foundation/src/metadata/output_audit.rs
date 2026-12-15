@@ -184,11 +184,19 @@ pub(super) fn verify_output_embedded_metadata_with_discovery(
                 source_format,
                 FormatKind::Jpeg | FormatKind::Jxl | FormatKind::Png
             ) && output_format == FormatKind::Jxl;
+            let canonical = if paired_jxl_custody && source_format == FormatKind::Png {
+                crate::image::png_validation::single_exif_copy(src).map_err(io::Error::other)?
+            } else {
+                None
+            };
+            let metadata_src = canonical
+                .as_ref()
+                .map_or(src, tempfile::NamedTempFile::path);
             let (observed, reused_xmp_layers) = preservable_delivery_tag_maps(
                 [
-                    src,
+                    metadata_src,
                     dst,
-                    src_sidecar.as_deref().unwrap_or(src),
+                    src_sidecar.as_deref().unwrap_or(metadata_src),
                     dst_sidecar.as_deref().unwrap_or(dst),
                 ],
                 paired_jxl_custody.then_some(source_format),
@@ -208,9 +216,13 @@ pub(super) fn verify_output_embedded_metadata_with_discovery(
                 {
                     let literal;
                     let xmp = if !xmp.starts_with("XMP-pemiaPNG:")
-                        && src_tags
+                        && (src_tags
                             .keys()
                             .any(|key| metadata_comparison_key(key) == xmp)
+                            || (png == "PNG:CreationTime"
+                                && src_tags
+                                    .get(png)
+                                    .is_some_and(|v| super::exif::png_date_is_literal(v))))
                     {
                         literal =
                             format!("XMP-pemiaPNG:Text{}Value", png.trim_start_matches("PNG:"));
@@ -927,6 +939,18 @@ fn preservable_delivery_tag_maps(
             maps[0].remove(capture);
         }
     }
+    if paired_source_format == Some(FormatKind::Png) {
+        let embedded = |payload: &&str| payload.starts_with("IFD0-XMP:");
+        if !ordered_xmp_packets(&maps[0])
+            .into_iter()
+            .filter(embedded)
+            .eq(ordered_xmp_packets(&maps[1]).into_iter().filter(embedded))
+        {
+            return Err(io::Error::other(
+                "Embedded PNG XMP differs from the delivered EXIF packet",
+            ));
+        }
+    }
     let reused_xmp_layers =
         xmp_sidecar.is_some() && ordered_xmp_packets(&maps[0]) == ordered_xmp_packets(&maps[1]);
     if paired_source_format == Some(FormatKind::Jxl)
@@ -1501,11 +1525,14 @@ fn normalize_located_metadata(
             let carrier = match *path {
                 "JPEG-APP1-XMP"
                 | "PNG-InternationalText-XMP"
+                | "PNG-TextualData-XMP"
+                | "PNG-CompressedText-XMP"
                 | "JXL-JP2-XMP"
                 | "JXL-JP2-BrotliXMP"
                 | "XMP" => "",
                 other => other
                     .strip_prefix("JPEG-APP1-")
+                    .or_else(|| other.strip_prefix("PNG-EXIF-"))
                     .or_else(|| other.strip_prefix("JXL-JP2-BrotliEXIF-"))
                     .or_else(|| other.strip_prefix("JXL-JP2-EXIF-"))
                     .unwrap_or(other),
@@ -1661,14 +1688,14 @@ fn audit_metadata_records(
                 continue;
             }
             if file_warning
-                && diagnostic.as_str().map(super::exiftool_warning_text)
-                    == Some(crate::image::png_validation::TRAILER_WARNING)
-                && pair.is_some_and(|[src, _]| {
+                && let Some(warning) = diagnostic.as_str()
+                && pair.is_some_and(|[src, dst]| {
                     src == Path::new(path)
-                        && crate::image::png_validation::has_verified_static_trailer(src)
+                        && crate::image::png_validation::verified_source_warning(src, warning)
+                        && matches!(detect_true_format(dst), Ok(FormatKind::Jxl))
                 })
             {
-                tracing::info!(target: "mfb.metadata", "Verified PNG trailer structure after IEND");
+                tracing::info!(target: "mfb.metadata", "Verified source PNG structure for JXL delivery");
                 continue;
             }
             if file_warning
@@ -2119,6 +2146,70 @@ mod tests {
             data[start] ^= 1;
             std::fs::write(&dst, data)?;
             assert!(verify().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn png_nested_xmp_text_packets_and_literal_dates_survive_raw_encoding() -> anyhow::Result<()> {
+        if !crate::CjxlBuilder::check_available() || !crate::ExiftoolBuilder::check_available() {
+            return Ok(());
+        }
+        let temp = TempDir::new()?;
+        let src = temp.path().join("source.png");
+        let raw = temp.path().join("raw.jxl");
+        image::RgbImage::new(16, 16).save(&src)?;
+        let baseline = std::fs::read(&src)?;
+        assert!(
+            crate::CjxlBuilder::new()
+                .input(&src)
+                .output(&raw)
+                .arg("--container=1")
+                .distance(0.0)
+                .effort(1)
+                .build()
+                .output()?
+                .status
+                .success()
+        );
+        let packet = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:vendor="https://example.org/fixture/" vendor:AppName="Synthetic" xmlns:exif="http://ns.adobe.com/exif/1.0/" exif:ApertureValue="1949/8713"/></rdf:RDF></x:xmpmeta>"#;
+        // Little-endian IFD0 with Orientation=6 and an embedded XMP byte field.
+        let mut tiff =
+            b"II*\0\x08\0\0\0\x02\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\xbc\x02\x01\0".to_vec();
+        tiff.extend_from_slice(&u32::try_from(packet.len())?.to_le_bytes());
+        tiff.extend_from_slice(b"\x26\0\0\0\0\0\0\0");
+        tiff.extend_from_slice(packet);
+        let mut text = b"XML:com.adobe.xmp\0".to_vec();
+        text.extend_from_slice(packet);
+        for (kind, data) in [
+            (b"eXIf", tiff),
+            (b"tEXt", text),
+            (b"tEXt", b"Creation Time\0".to_vec()),
+        ] {
+            let mut bytes = baseline.clone();
+            let mut chunk = u32::try_from(data.len())?.to_be_bytes().to_vec();
+            chunk.extend_from_slice(kind);
+            chunk.extend_from_slice(&data);
+            chunk.extend_from_slice(&crc32fast::hash(&chunk[4..]).to_be_bytes());
+            bytes.splice(33..33, chunk);
+            std::fs::write(&src, &bytes)?;
+            let dst = temp.path().join("output.jxl");
+            std::fs::copy(&raw, &dst)?;
+            crate::metadata::exif::preserve_internal(&src, &dst)?;
+            verify_output_embedded_metadata(&src, &dst, MetadataOutputPolicy::PreserveSource)?;
+            crate::image::orientation::verify_pixel_jxl_orientation_metadata(&dst)?;
+            assert_eq!(std::fs::read(&src)?, bytes);
+            let fields = preservable_tag_map(&dst)?;
+            if data == b"Creation Time\0" {
+                assert_eq!(fields["XMP-pemiaPNG:TextCreationTimeValue"], "");
+                assert!(!fields.contains_key("XMP-xmp:CreateDate"));
+            } else {
+                assert!(
+                    fields
+                        .iter()
+                        .any(|(name, value)| name.ends_with(":AppName") && value == "Synthetic")
+                );
+            }
         }
         Ok(())
     }

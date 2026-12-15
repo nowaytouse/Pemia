@@ -1662,8 +1662,17 @@ fn cjxl_failure_summary(stage: &str, output: &foundation::process_runner::Proces
     } else {
         truncate_jpeg_ladder_stderr(&output.stderr)
     };
+    let cause = if output.status.code() == Some(1)
+        && output.stderr.lines().any(|line| {
+            line.trim_start()
+                .starts_with("Error while decoding the JPEG image.")
+        }) {
+        "cjxl rejected the JPEG during decoding (unsupported feature or damaged input). No valid candidate to compare. "
+    } else {
+        ""
+    };
     format!(
-        "{stage}: {} | stderr: {diagnostic}",
+        "{cause}{stage}: {} | stderr: {diagnostic}",
         cjxl_exit_summary(output.status)
     )
 }
@@ -3260,7 +3269,7 @@ pub fn convert_jpeg_to_jxl_at_observed(
                 cleanup_temp_output(&temp_output, input);
             }
             return Err(ImgQualityError::ConversionError(format!(
-                "cjxl JPEG lossless transcode process failed: {e:#}"
+                "JPEG to JXL: {e:#}"
             )));
         }
     };
@@ -8357,6 +8366,12 @@ exit 1
         let summary = cjxl_failure_summary("full effort candidate", &observation);
         assert!(summary.contains("exit_code(1)"), "{summary}");
         assert!(summary.contains(stderr.trim()), "{summary}");
+        assert!(summary.starts_with("cjxl rejected the JPEG during decoding"));
+        assert_eq!(summary.matches("EncodeImageJXL() failed.").count(), 1);
+
+        observation.stderr = "EncodeImageJXL() failed.".to_owned();
+        let generic = cjxl_failure_summary("full effort candidate", &observation);
+        assert!(!generic.contains("during decoding"), "{generic}");
 
         observation.stderr = format!("{}{}", stderr, "界".repeat(512));
         let summary = cjxl_failure_summary("full effort candidate", &observation);

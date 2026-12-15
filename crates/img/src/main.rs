@@ -32,10 +32,9 @@ use foundation::fast_img::{
     FinalJxlVerificationTimings, IntegrityResult, PhotosImportCandidate,
     apply_library_assets_to_marker, apply_tier2_library_assets_to_marker,
     build_fast_img_output_import_candidates,
-    import_media_outputs_with_checkpointed_library_verifier,
-    prune_empty_source_dirs_for_tier2_assets, reverify_media_outputs_in_library_with_quarantine,
-    verify_final_avif_delivery_integrity, verify_final_jxl_delivery_integrity,
-    verify_final_jxl_delivery_integrity_with_timings,
+    import_media_outputs_with_checkpointed_library_verifier, prune_tier2_source_dirs_recorded,
+    reverify_media_outputs_in_library_with_quarantine, verify_final_avif_delivery_integrity,
+    verify_final_jxl_delivery_integrity, verify_final_jxl_delivery_integrity_with_timings,
 };
 use foundation::fast_img_store::{
     AvifEncoderInvocation, FailedRetryAdmission, FailedRetryContext, FailedRetryDeliveryIntent,
@@ -6285,7 +6284,10 @@ fn scan_fast_img_sources_unchecked(
                             foundation::image::format_detect::AVIF_GRID_DIMENSIONS => {
                                 Some("avif_grid_dimensions")
                             }
-                            foundation::image::png_validation::PNG_TRAILING_DATA => {
+                            text if text.starts_with(
+                                foundation::image::png_validation::PNG_TRAILING_DATA,
+                            ) =>
+                            {
                                 Some("png_trailing_data")
                             }
                             other => fast_vid_original::gif_failure_code(other),
@@ -6832,6 +6834,7 @@ fn fast_img_prepare_retry_plan(
     retry_requested: bool,
     primary_cleanup_started: bool,
     dry_run: DryRunFlag,
+    removed_files: &mut Vec<PathBuf>,
 ) -> anyhow::Result<Option<FastImgRetryPlan>> {
     if let Some(marker) = existing_marker.as_ref()
         && marker.is_delivery_complete()
@@ -6949,8 +6952,13 @@ fn fast_img_prepare_retry_plan(
                 && marker.photos_imported_assets.is_empty()
                 && marker.tier2_imported_assets.is_empty()
             {
-                foundation::io_utils::prune_delivered_directories_within(context.src_dir, &[])
-                    .context("finish pruning the selected Fast IMG source directory")?;
+                foundation::io_utils::prune_delivered_directories_recorded(
+                    context.src_dir,
+                    &[],
+                    true,
+                    removed_files,
+                )
+                .context("finish pruning the selected Fast IMG source directory")?;
             }
             println!(
                 "[DONE    ] existing cleanup_complete marker at {}",
@@ -7552,6 +7560,7 @@ fn run_fast_img_with_format_resolver(
             retry_requested,
             primary_cleanup_started,
             dry_run,
+            &mut removed_source_files,
         )?
         else {
             return Ok(());
@@ -11268,6 +11277,7 @@ fn fast_img_prune_empty_source_dirs(
     marker: &WorkingCopyMarker,
     src_dir: &Path,
     remove_selected_root: bool,
+    removed_files: &mut Vec<PathBuf>,
 ) -> anyhow::Result<usize> {
     let mut dirs = Vec::new();
     for rel in marker.blake3_log.keys() {
@@ -11279,11 +11289,12 @@ fn fast_img_prune_empty_source_dirs(
     // A verified delivery may leave Finder's generated `.DS_Store` as the only
     // entry. Treat that metadata exactly like an empty directory, while still
     // preserving every non-Finder hidden/user file through the scoped helper.
-    let result = if remove_selected_root {
-        foundation::io_utils::prune_delivered_directories_within(src_dir, &dirs)
-    } else {
-        foundation::io_utils::prune_delivered_descendants_within(src_dir, &dirs)
-    };
+    let result = foundation::io_utils::prune_delivered_directories_recorded(
+        src_dir,
+        &dirs,
+        remove_selected_root,
+        removed_files,
+    );
     result.with_context(|| {
         format!(
             "prune empty fast-img source directories under {}",
@@ -14901,19 +14912,25 @@ fn fast_img_deliver_modern_lossy_static_tier(
             "original-format Photos custody remains quarantined or unconfirmed for {quarantine_pending} item(s); those sources retained"
         );
     }
-    let prune = |complete| {
+    let mut prune = |complete| {
         if complete {
             return if remove_selected_root {
-                foundation::io_utils::prune_delivered_directories_within(src_dir, &[])
-                    .context("prune the selected Tier-2 source directory")
+                foundation::io_utils::prune_delivered_directories_recorded(
+                    src_dir,
+                    &[],
+                    true,
+                    removed_files,
+                )
+                .context("prune the selected Tier-2 source directory")
             } else {
                 Ok(0)
             };
         }
-        prune_empty_source_dirs_for_tier2_assets(
+        prune_tier2_source_dirs_recorded(
             src_dir,
             &complete_library_handle.imported_assets,
             false,
+            removed_files,
         )
         .context("prune verified Tier-2 source subdirectories")
     };
@@ -15230,7 +15247,12 @@ fn fast_img_finalize_sources(
                 journal.as_mut(),
             )
             .context(fast_img_result::PrimarySourceCleanupStopped)?;
-            let pruned = fast_img_prune_empty_source_dirs(marker, src_dir, false)?;
+            let pruned = fast_img_prune_empty_source_dirs(
+                marker,
+                src_dir,
+                false,
+                &mut removed_files.borrow_mut(),
+            )?;
             Ok((deleted, absent, pruned))
         },
         |marker| {
@@ -15244,8 +15266,13 @@ fn fast_img_finalize_sources(
         },
     )?;
     if remove_selected_root {
-        pruned += foundation::io_utils::prune_delivered_directories_within(src_dir, &[])
-            .context("prune the selected Fast IMG source directory")?;
+        pruned += foundation::io_utils::prune_delivered_directories_recorded(
+            src_dir,
+            &[],
+            true,
+            removed_files.into_inner(),
+        )
+        .context("prune the selected Fast IMG source directory")?;
     }
     Ok(((deleted, absent, pruned), tier2))
 }
@@ -20631,6 +20658,7 @@ mod fast_img_hardening_tests {
                 true,
                 false,
                 DryRunFlag(false),
+                &mut Vec::new(),
             )?
             .is_some(),
             "primary cleanup cannot silently terminate a pending original-media transaction"
@@ -21653,6 +21681,7 @@ mod fast_img_hardening_tests {
             true,
             false,
             super::DryRunFlag(false),
+            &mut Vec::new(),
         )?
         .context("expected a saved retry plan")?;
         assert_eq!(plan.primary, super::FastImgPrimaryResume::RecheckGate1);
@@ -21669,6 +21698,7 @@ mod fast_img_hardening_tests {
             true,
             false,
             super::DryRunFlag(false),
+            &mut Vec::new(),
         )?
         .context("expected interrupted encoding to remain resumable")?;
         assert_eq!(retry.primary, super::FastImgPrimaryResume::RetryFailures);
@@ -22641,6 +22671,7 @@ mod fast_img_hardening_tests {
             true,
             true,
             super::DryRunFlag(false),
+            &mut Vec::new(),
         )?
         .context("pending source recovery must reach the final gate")?;
         let mut marker = saved.unwrap();
@@ -22754,6 +22785,7 @@ mod fast_img_hardening_tests {
                     true,
                     false,
                     DryRunFlag(dry_run),
+                    &mut Vec::new(),
                 )?
                 .is_none()
             );
@@ -22831,7 +22863,24 @@ mod fast_img_hardening_tests {
             },
         );
 
-        let pruned = fast_img_prune_empty_source_dirs(&marker, &src_root, true)?;
+        let finder = empty_leaf.join(".DS_Store");
+        let source = empty_leaf.join("a.jpg");
+        std::fs::write(&source, b"fixture")?;
+        let snapshot = || {
+            foundation::metadata::SourceDirectoryCleanupSnapshot::capture(
+                &src_root,
+                std::slice::from_ref(&source),
+            )
+        };
+        let without_finder_receipt = snapshot()?;
+        let before_cleanup = snapshot()?;
+        std::fs::remove_file(&source)?;
+        let mut removed = vec![source.clone()];
+        let pruned = fast_img_prune_empty_source_dirs(&marker, &src_root, true, &mut removed)?;
+
+        assert_eq!(removed, vec![source.clone(), finder]);
+        assert!(!without_finder_receipt.restore_after_cleanup(&[source])?);
+        assert_eq!(before_cleanup.restore_after_cleanup(&removed)?, cfg!(unix));
 
         assert_eq!(pruned, 2);
         assert!(!empty_leaf.exists());
@@ -22844,7 +22893,8 @@ mod fast_img_hardening_tests {
         // root replaced by a file; the latter is not successful cleanup.
         let replaced_root = root.path().join("replaced-source-root");
         std::fs::write(&replaced_root, b"user replacement")?;
-        let jpeg_cleanup = fast_img_prune_empty_source_dirs(&marker, &replaced_root, true);
+        let jpeg_cleanup =
+            fast_img_prune_empty_source_dirs(&marker, &replaced_root, true, &mut Vec::new());
         let tier2_cleanup =
             foundation::prune_empty_source_dirs_for_tier2_assets(&replaced_root, &[], true);
         assert!(
@@ -22855,7 +22905,7 @@ mod fast_img_hardening_tests {
 
         let removed_root = root.path().join("already-removed-source-root");
         assert_eq!(
-            fast_img_prune_empty_source_dirs(&marker, &removed_root, true)?,
+            fast_img_prune_empty_source_dirs(&marker, &removed_root, true, &mut Vec::new())?,
             0
         );
         assert_eq!(
@@ -22882,7 +22932,7 @@ mod fast_img_hardening_tests {
         );
 
         assert_eq!(
-            fast_img_prune_empty_source_dirs(&marker, &src_root, false)?,
+            fast_img_prune_empty_source_dirs(&marker, &src_root, false, &mut Vec::new())?,
             0
         );
         assert!(src_root.is_dir());
@@ -27191,6 +27241,7 @@ esac
                 true,
                 false,
                 DryRunFlag(false),
+                &mut Vec::new(),
             )?
             .unwrap();
             assert_ne!(plan.primary, super::FastImgPrimaryResume::RetryFailures);
