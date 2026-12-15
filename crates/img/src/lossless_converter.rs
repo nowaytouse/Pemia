@@ -1654,6 +1654,32 @@ fn cjxl_exit_summary(status: ExitStatus) -> String {
     format!("{termination}; native status: {status}")
 }
 
+fn cjxl_rejected_jpeg_decode(output: &foundation::process_runner::ProcessOutput) -> bool {
+    output.status.code() == Some(1)
+        && output.stderr.lines().any(|line| {
+            line.trim_start()
+                .starts_with("Error while decoding the JPEG image.")
+        })
+}
+
+#[derive(Debug)]
+struct JpegDecodeRejection(String);
+
+impl std::fmt::Display for JpegDecodeRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn jpeg_candidate_failure(output: &foundation::process_runner::ProcessOutput) -> anyhow::Error {
+    let detail = cjxl_failure_summary("full effort candidate", output);
+    if cjxl_rejected_jpeg_decode(output) {
+        anyhow::Error::msg(JpegDecodeRejection(detail))
+    } else {
+        anyhow::Error::msg(detail)
+    }
+}
+
 fn cjxl_failure_summary(stage: &str, output: &foundation::process_runner::ProcessOutput) -> String {
     // The last line is often only "EncodeImageJXL() failed."; preserve the
     // preceding decoder or reconstruction cause within the existing byte limit.
@@ -1662,11 +1688,7 @@ fn cjxl_failure_summary(stage: &str, output: &foundation::process_runner::Proces
     } else {
         truncate_jpeg_ladder_stderr(&output.stderr)
     };
-    let cause = if output.status.code() == Some(1)
-        && output.stderr.lines().any(|line| {
-            line.trim_start()
-                .starts_with("Error while decoding the JPEG image.")
-        }) {
+    let cause = if cjxl_rejected_jpeg_decode(output) {
         "cjxl rejected the JPEG during decoding (unsupported feature or damaged input). No valid candidate to compare. "
     } else {
         ""
@@ -2102,11 +2124,9 @@ fn run_cjxl_jpeg_full_effort_search(
                         effort,
                         invocation_observation,
                     )?;
-                    anyhow::ensure!(
-                        observation.process.status.success(),
-                        "{}",
-                        cjxl_failure_summary("full effort candidate", &observation.process)
-                    );
+                    if !observation.process.status.success() {
+                        return Err(jpeg_candidate_failure(&observation.process));
+                    }
                     let mut encoded = reserved
                         .reopen()
                         .context("cjxl candidate was replaced during encoding")?;
@@ -3355,6 +3375,14 @@ fn convert_jpeg_to_jxl_inner(
             }
             return Ok(handle_irreversible_jpeg_encode_failure(
                 input, input_size, options, &failure,
+            ));
+        }
+        Err(e) if reserved_output.is_some() && e.is::<JpegDecodeRejection>() => {
+            return Ok(TaskResult::failed(
+                input,
+                input_size,
+                &format!("JPEG to JXL: {e:#}"),
+                "jpeg_decode_rejected",
             ));
         }
         Err(e) => {
@@ -8463,8 +8491,15 @@ exit 1
         assert!(summary.contains(stderr.trim()), "{summary}");
         assert!(summary.starts_with("cjxl rejected the JPEG during decoding"));
         assert_eq!(summary.matches("EncodeImageJXL() failed.").count(), 1);
+        let search_error = jpeg_candidate_failure(&observation).context("search incomplete");
+        assert!(search_error.is::<JpegDecodeRejection>());
+        assert!(format!("{search_error:#}").contains(&summary));
+        observation.status = ExitStatus::from_raw(6);
+        assert!(!jpeg_candidate_failure(&observation).is::<JpegDecodeRejection>());
+        observation.status = ExitStatus::from_raw(1 << 8);
 
         observation.stderr = "EncodeImageJXL() failed.".to_owned();
+        assert!(!jpeg_candidate_failure(&observation).is::<JpegDecodeRejection>());
         let generic = cjxl_failure_summary("full effort candidate", &observation);
         assert!(!generic.contains("during decoding"), "{generic}");
 

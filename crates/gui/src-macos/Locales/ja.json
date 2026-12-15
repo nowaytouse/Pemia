@@ -566,6 +566,8 @@
   "history.file_failure.failure_reason_unknown": "この失敗結果に対応する理由は記録されていません。",
   "history.file_failure.note": "問題の記録件数は最終結果の件数や共通の根本原因を表しません。",
   "history.file_failure.reason.jpeg_lossless_encode_unavailable": "元の JPEG を完全には復元できず、可逆変換の結果は採用されませんでした。",
+  "history.file_failure.reason.jpeg_decode_rejected": "cjxl がこの JPEG をデコードできず、可逆変換を完了できませんでした。元ファイルは保持されています。",
+  "history.file_failure.retry.jpeg_decode_rejected": "未対応の符号化方式またはファイル破損の可能性があります。元ファイルを確認するか、エンコーダーの更新後にこのファイルだけ再試行してください。",
   "history.file_failure.retry.incomplete_jpeg": "完全な JPEG を用意してから再試行してください。同じ内容ではこの検証が再び失敗します。",
   "history.file_failure.retry.unknown": "この記録から再試行が有効かどうかは判断できません。",
   "history.file_failure.reason.gif_missing_end_code": "GIF フレームに LZW 終了コードがありません。元のファイルを保持しました。",

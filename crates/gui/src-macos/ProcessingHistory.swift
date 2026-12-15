@@ -110,8 +110,12 @@ struct HistoryFileFailure: Codable, Hashable {
             default: break
             }
         }
-        if failure_phase == .encodeOrPublish, detected_format == .jpeg, reason_code == "jpeg_missing_eoi" {
-            return localized("history.file_failure.retry.incomplete_jpeg")
+        if failure_phase == .encodeOrPublish, detected_format == .jpeg {
+            switch reason_code {
+            case "jpeg_missing_eoi": return localized("history.file_failure.retry.incomplete_jpeg")
+            case "jpeg_decode_rejected": return localized("history.file_failure.retry.jpeg_decode_rejected")
+            default: break
+            }
         }
         if failure_phase == .admission, detected_format == .avif, reason_code == "avif_grid_dimensions" {
             return localized("history.file_failure.retry.avif_grid_dimensions")
@@ -136,6 +140,8 @@ struct HistoryFileFailure: Codable, Hashable {
         switch reason_code {
         case "jpeg_lossless_encode_unavailable": localized("history.file_failure.reason.jpeg_lossless_encode_unavailable")
         case "jpeg_missing_eoi": localized("history.file_failure.reason.jpeg_missing_eoi")
+        case "jpeg_decode_rejected" where failure_phase == .encodeOrPublish && detected_format == .jpeg:
+            localized("history.file_failure.reason.jpeg_decode_rejected")
         case "gif_missing_end_code" where failure_phase == .admission && detected_format == .gif:
             localized("history.file_failure.reason.gif_missing_end_code")
         case "gif_trailing_data" where failure_phase == .admission && detected_format == .gif:
@@ -11263,7 +11269,8 @@ func runProcessingHistorySelfTests() throws {
     try require(gridFailure?.userReason == localized("history.file_failure.reason.avif_grid_dimensions")
                 && gridFailure?.retryGuidance == localized("history.file_failure.retry.avif_grid_dimensions"),
                 "AVIF grid admission lost its failure reason or recovery instructions")
-    for (code, format, phase) in [("gif_xmp_damaged", "gif", "metadata_preparation"),
+    for (code, format, phase) in [("jpeg_decode_rejected", "jpeg", "encode_or_publish"),
+                                 ("gif_xmp_damaged", "gif", "metadata_preparation"),
                                  ("png_edit_data", "png", "admission"), ("png_crc_mismatch", "png", "admission")] {
         var fields = markerValue.merging(["failure_phase": phase, "reason_code": code, "detected_format": format]) { _, new in new }
         let failure = try HistoryFileFailure.decode(payload("MFB_FILE_FAILURE", fields))

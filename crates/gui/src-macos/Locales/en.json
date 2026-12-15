@@ -566,6 +566,8 @@
   "history.file_failure.failure_reason_unknown": "No reason was recorded for this failed outcome.",
   "history.file_failure.note": "Recorded issues are not final outcome counts and do not establish a common root cause.",
   "history.file_failure.reason.jpeg_lossless_encode_unavailable": "The original JPEG could not be reconstructed exactly; no reversible result was accepted.",
+  "history.file_failure.reason.jpeg_decode_rejected": "cjxl could not decode this JPEG for reversible transcoding. The original was retained.",
+  "history.file_failure.retry.jpeg_decode_rejected": "The JPEG may use unsupported coding or be damaged. Check the original or retry this file after updating the encoder.",
   "history.file_failure.retry.incomplete_jpeg": "Retry with a complete copy of the JPEG. The same bytes will fail this check again.",
   "history.file_failure.retry.unknown": "This record does not establish whether a retry would help.",
   "history.file_failure.reason.gif_missing_end_code": "A GIF frame is missing its LZW end code. The original was kept.",
