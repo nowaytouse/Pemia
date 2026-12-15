@@ -120,10 +120,15 @@ struct HistoryFileFailure: Codable, Hashable {
         }
         if failure_phase == .encodeOrPublish, detected_format == .jpeg {
             switch reason_code {
-            case "jpeg_missing_eoi": return localized("history.file_failure.retry.incomplete_jpeg")
+            case "jpeg_missing_eoi", "jpeg_incomplete_container": return localized("history.file_failure.retry.incomplete_jpeg")
             case "jpeg_decode_rejected": return localized("history.file_failure.retry.jpeg_decode_rejected")
+            case "jpeg_short_orientation_ifd": return localized("history.file_failure.retry.jpeg_short_orientation_ifd")
+            case "jpeg_exif_not_preserved": return localized("history.file_failure.retry.jpeg_exif_not_preserved")
             default: break
             }
+        }
+        if failure_phase == .encodeOrPublish, detected_format == .png, reason_code == "png_cicp_unverified" {
+            return localized("history.file_failure.retry.png_cicp_unverified")
         }
         if failure_phase == .admission, detected_format == .avif, reason_code == "avif_grid_dimensions" {
             return localized("history.file_failure.retry.avif_grid_dimensions")
@@ -150,6 +155,14 @@ struct HistoryFileFailure: Codable, Hashable {
         case "jpeg_missing_eoi": localized("history.file_failure.reason.jpeg_missing_eoi")
         case "jpeg_decode_rejected" where failure_phase == .encodeOrPublish && detected_format == .jpeg:
             localized("history.file_failure.reason.jpeg_decode_rejected")
+        case "jpeg_incomplete_container" where failure_phase == .encodeOrPublish && detected_format == .jpeg:
+            localized("history.file_failure.reason.jpeg_incomplete_container")
+        case "jpeg_short_orientation_ifd" where failure_phase == .encodeOrPublish && detected_format == .jpeg:
+            localized("history.file_failure.reason.jpeg_short_orientation_ifd")
+        case "jpeg_exif_not_preserved" where failure_phase == .encodeOrPublish && detected_format == .jpeg:
+            localized("history.file_failure.reason.jpeg_exif_not_preserved")
+        case "png_cicp_unverified" where failure_phase == .encodeOrPublish && detected_format == .png:
+            localized("history.file_failure.reason.png_cicp_unverified")
         case "gif_missing_end_code" where failure_phase == .admission && detected_format == .gif:
             localized("history.file_failure.reason.gif_missing_end_code")
         case "gif_trailing_data" where failure_phase == .admission && detected_format == .gif:
@@ -1000,6 +1013,7 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
         if isRetainedOnly {
             guard !isDeferred, !primaryCleanupComplete, succeeded == 0, unprocessed == 0,
                   encoded == 0, photosVerified == 0, failed > 0,
+                  (photosImportActivity?.submitted ?? 0) == 0, (photosImportActivity?.acknowledged ?? 0) == 0,
                   let retained = processingCountTotal([failed, skipped]), sourceRetained == retained,
                   failedSourcesRetained == failed, failedSourcesVerified == failed,
                   failedSourceVerificationError == nil, finalizationError == nil,
@@ -9097,6 +9111,13 @@ func runProcessingHistorySelfTests() throws {
         && !retainedOnlyEntry.hasCleanupAttention && retainedOnlyEntry.needsAttention
         && ProcessingHistoryPanel.render(retainedOnlyEntry).contains(localized("result.retained_only_facts", "8")),
         "History lost corroborated retained originals or marked their lack of output as a cleanup failure")
+    var submittedOnly = retainedOnly
+    submittedOnly["photos_import_activity"] = ["submitted": 1, "acknowledged": 0]
+    let conflictingEntry = try parsed([
+        deferredContext, notRequested, payload("MFB_HISTORY_FAST_IMG_RESULT", submittedOnly), retainedOnlyCounts, retainedOnlyEnd,
+    ]).entries[0]
+    try require(conflictingEntry.retainedOnlySourceCount == nil,
+        "History accepted a retained-only receipt despite an import submission")
     let unconfirmedRetainedOnly = try parsed([
         deferredContext, notRequested, retainedOnlyDelivery, retainedOnlyCounts, deferredFinal,
     ]).entries[0]
@@ -11309,6 +11330,9 @@ func runProcessingHistorySelfTests() throws {
                 && gridFailure?.retryGuidance == localized("history.file_failure.retry.avif_grid_dimensions"),
                 "AVIF grid admission lost its failure reason or recovery instructions")
     for (code, format, phase) in [("jpeg_decode_rejected", "jpeg", "encode_or_publish"),
+                                 ("jpeg_short_orientation_ifd", "jpeg", "encode_or_publish"),
+                                 ("jpeg_exif_not_preserved", "jpeg", "encode_or_publish"),
+                                 ("png_cicp_unverified", "png", "encode_or_publish"),
                                  ("movie_audio_decode", "mp4", "admission"),
                                  ("movie_video_decode", "mov", "admission"),
                                  ("gif_xmp_damaged", "gif", "metadata_preparation"),
@@ -11321,6 +11345,12 @@ func runProcessingHistorySelfTests() throws {
         try require(try HistoryFileFailure.decode(payload("MFB_FILE_FAILURE", fields))?.retryGuidance == localized("history.file_failure.retry.unknown"),
                     "Media recovery guidance requires matching format evidence")
     }
+    let brokenSegment = markerValue.merging(["failure_phase": "encode_or_publish", "reason_code": "jpeg_incomplete_container",
+                                             "detected_format": "jpeg"]) { _, new in new }
+    let incomplete = try HistoryFileFailure.decode(payload("MFB_FILE_FAILURE", brokenSegment))
+    try require(incomplete?.userReason == localized("history.file_failure.reason.jpeg_incomplete_container")
+                && incomplete?.retryGuidance == localized("history.file_failure.retry.incomplete_jpeg"),
+                "A broken JPEG segment should not suggest a codec retry")
     for code in ["png_extra_iend", "png_range_hints"] {
         let fields = markerValue.merging(["failure_phase": "admission", "reason_code": code, "detected_format": "png"]) { _, new in new }
         let failure = try HistoryFileFailure.decode(payload("MFB_FILE_FAILURE", fields))

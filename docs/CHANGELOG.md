@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- IMG and VID report files retained before import separately from blocked cleanup, including batches with both scan and metadata failures. History explains incomplete JPEG structures, missing EXIF evidence and unverified PNG color information.
+- On macOS, IMG accepts a different ICC creator identifier when matching an otherwise equivalent system color profile. The original profile must still survive both readbacks byte for byte.
+
 - VID checks audio during full hvc1 playback verification. History distinguishes audio errors, video errors, incomplete GIFs and unrecognized GIF blocks. IMG distinguishes extra PNG end markers from possible references to other bytes in the file.
 - Photos history shows verified original imports alongside retained failures even when no files were encoded. Rejected originals with verified retention no longer imply a failed output cleanup.
 

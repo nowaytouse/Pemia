@@ -73,7 +73,7 @@ fn png_header(path: &Path, source_png: bool) -> Result<(png::Info<'static>, bool
 }
 
 // Compare the color transform to the local ColorSync reference. Creation time,
-// profile ID and descriptive strings do not define color. The complete original
+// creator signature, profile ID and descriptions do not define color. The original
 // profile, including these fields, must still survive both independent reads.
 #[cfg(target_os = "macos")]
 fn color_transform_tags(profile: &[u8]) -> Option<std::collections::BTreeMap<&[u8], &[u8]>> {
@@ -114,7 +114,7 @@ fn icc_cicp(profile: &[u8]) -> Option<[u8; 4]> {
             && profile.len() >= 132
             && reference.len() >= 132
             && reference[4..24] == profile[4..24]
-            && reference[36..84] == profile[36..84]
+            && reference[36..80] == profile[36..80]
             && reference[100..132] == profile[100..132]
             && let Some(tags) = color_transform_tags(&reference)
             && color_transform_tags(profile).as_ref() == Some(&tags)
@@ -256,10 +256,7 @@ impl SourceRaster {
                 .filter(|bytes| Some(*bytes) == output.icc_profile.as_deref())
                 .and_then(icc_cicp);
             let evidence = [decoded, codestream_cicp, profile];
-            ensure!(
-                evidence.iter().any(Option::is_some),
-                "Missing independent color evidence for source CICP in JXL, decoded PNG and verified ICC. Original retained"
-            );
+            ensure!(evidence.iter().any(Option::is_some), MissingCicpEvidence);
             ensure!(
                 evidence.contains(&Some(expected))
                     && evidence.iter().flatten().all(|v| *v == expected)
@@ -342,6 +339,17 @@ impl SourceRaster {
         Ok(())
     }
 }
+
+#[derive(Debug)]
+pub struct MissingCicpEvidence;
+
+impl std::fmt::Display for MissingCicpEvidence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Missing independent color evidence for source CICP in JXL, decoded PNG and verified ICC. Original retained")
+    }
+}
+
+impl std::error::Error for MissingCicpEvidence {}
 
 /// Independently decode the source and the final JXL, checking displayed sample and color identity.
 /// # Errors
@@ -497,6 +505,11 @@ mod tests {
             let mut profile = fs::read(format!("/System/Library/ColorSync/Profiles/{name}.icc"))?;
             let expected = Some([primaries, 13, 0, 1]);
             assert_eq!(icc_cicp(&profile), expected);
+            profile[80..84].copy_from_slice(b"TEST");
+            assert_eq!(icc_cicp(&profile), expected);
+            profile[79] ^= 1;
+            assert_eq!(icc_cicp(&profile), None);
+            profile[79] ^= 1;
             profile[84] ^= 1;
             assert_eq!(icc_cicp(&profile), expected);
             profile[100] ^= 1;
@@ -557,6 +570,10 @@ mod tests {
         let check = |png: &png::Info<'_>| source.check_color(png, Some(witness.path()), None);
         fs::write(witness.path(), &profile)?;
         check(&output)?;
+        profile[80] ^= 1;
+        fs::write(witness.path(), &profile)?;
+        assert!(check(&output).is_err());
+        profile[80] ^= 1;
         profile[35] ^= 1;
         fs::write(witness.path(), &profile)?;
         assert!(check(&output).is_err());

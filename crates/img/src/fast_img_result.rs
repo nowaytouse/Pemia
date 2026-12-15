@@ -572,31 +572,38 @@ impl Report {
                     verified_relative_paths,
                 })
         };
-        // An original-only batch can reach the terminal stage without ever submitting to Photos.
-        let rejected_originals = photos
+        // Scan rejections are outside the checkpoint. A fully accounted original
+        // batch can finish normally even when no file reached the import tool.
+        let rejected_before_delivery = ((photos
             && marker.is_terminal()
-            && !marker.retained_delivery_complete
-            && marker.tier2_failed_sources.len() == failed
+            && marker
+                .tier2_failed_sources
+                .len()
+                .checked_add(unbound_failures)
+                == Some(failed))
+            || (marker.stage == FastImgStageName::ScanComplete
+                && marker.src_jpeg_count == 0
+                && failed == unbound_failures))
             && marker
                 .photos_submission_history()
                 .is_none_or(|history| history.intents.is_empty());
-        let retained_only_complete =
-            recorded_failures.is_some_and(|failures| {
+        let retained_only_complete = failed > 0
+            && succeeded == 0
+            && unprocessed == 0
+            && marker.blake3_log.is_empty()
+            && photos_verified == 0
+            && !marker.tier2_in_progress
+            && recorded_failures.map_or(rejected_before_delivery, |failures| {
                 failures.total == failed
-                    && failed > 0
-                    && succeeded == 0
-                    && unprocessed == 0
-                    && marker.blake3_log.is_empty()
-                    && photos_verified == 0
-                    && !marker.tier2_in_progress
-                    && (rejected_originals
+                    && (rejected_before_delivery
                         || matches!(
                             marker.stage,
                             FastImgStageName::TranscodeComplete | FastImgStageName::Gate1Failed
                         ))
-                    && failed_sources_verified == Some(failed)
-                    && source_retained == Some(dispositions)
-            }) && match marker.skipped_sources.iter().try_for_each(|(rel, entry)| {
+            })
+            && failed_sources_verified == Some(failed)
+            && source_retained == Some(dispositions)
+            && match marker.skipped_sources.iter().try_for_each(|(rel, entry)| {
                 verify_retained_source(&marker.src_dir, rel, &entry.src)
             }) {
                 Ok(()) => true,
@@ -640,8 +647,7 @@ impl Report {
             failed_source_verification_error,
             failed_source_proof,
             retention_unknown_reason,
-            primary_cleanup_complete: marker.stage == FastImgStageName::CleanupComplete
-                && !retained_only_complete,
+            primary_cleanup_complete: marker.stage == FastImgStageName::CleanupComplete,
             retained_delivery_complete: marker.retained_delivery_complete,
             retained_only_complete,
             finalization_error: None,
@@ -798,7 +804,14 @@ impl Report {
                     });
             (!isolated_file_failures).then(|| format!("{error:#}"))
         });
-        self.retained_only_complete &= self.finalization_error.is_none() && execution.is_err();
+        self.retained_only_complete &= self.finalization_error.is_none()
+            && self
+                .photos_import_activity
+                .is_none_or(|activity| activity.submitted == 0 && activity.acknowledged == 0);
+        if self.retained_only_complete {
+            self.primary_cleanup_complete = false;
+            self.retained_delivery_complete = false;
+        }
     }
 }
 
@@ -821,15 +834,14 @@ pub(super) fn finish(
         );
         Ok(())
     });
-    // The primary worker counts only admitted sources. A fresh scan can also
-    // reject inputs before the checkpoint. Never rewrite a wrapped error.
+    // Count scan rejections once, only for an exact, unwrapped worker count.
     if retry.is_none()
         && probe_failures.total > 0
         && let Err(error) = &mut execution
         && error.chain().count() == 1
         && let Some(recorded) = error.downcast_mut::<FileFailures>()
-        && recorded.originals == 0
-        && recorded.total == marker.failed_sources.len()
+        && recorded.originals == marker.tier2_failed_sources.len()
+        && recorded.total == marker.failed_source_count()
     {
         recorded.total = recorded
             .total
@@ -864,6 +876,7 @@ pub(super) fn finish(
     report.skipped += animations.retained;
     report.failed += animations.failed;
     if animations.total() > 0 {
+        report.retained_only_complete = false;
         report.source_retained = report
             .source_retained
             .and_then(|n| n.checked_add(animations.delivered + animations.retained));
@@ -881,7 +894,6 @@ pub(super) fn finish(
         }
         Ok(())
     });
-    report.record_execution(&execution, photos);
     if photos {
         report.photos_import_activity = Some(import_activity);
         println!(
@@ -889,6 +901,7 @@ pub(super) fn finish(
             import_activity.submitted, import_activity.acknowledged, report.photos_verified
         );
     }
+    report.record_execution(&execution, photos);
     let mut payload = serde_json::to_string(&report)?;
     if payload.len() > 16_384 && report.failed_source_proof.take().is_some() {
         payload = serde_json::to_string(&report)?;
@@ -1670,6 +1683,94 @@ mod tests {
         assert_eq!(report.final_photos_quarantine_observation, Some(locations));
         assert_eq!(report.failed, 1);
         assert!(!report.primary_cleanup_complete);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_delivery_counts_rejected_originals_and_scan_failures_together() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let src = root.path().join("source");
+        std::fs::create_dir(&src)?;
+        let mut marker = WorkingCopyMarker::new(src.clone(), root.path().join("output"), 0);
+        let mut probes = ProbeFailures::default();
+        for index in 0..43 {
+            let rel = format!("rejected-{index}.gif");
+            let path = src.join(&rel);
+            std::fs::write(&path, rel.as_bytes())?;
+            probes.hashes.insert(rel, calculate_blake3_hash(&path)?);
+        }
+        probes.total = probes.hashes.len();
+        let build =
+            |marker: &WorkingCopyMarker, execution: anyhow::Result<()>| -> anyhow::Result<Report> {
+                let mut report = Report::from_execution(
+                    marker,
+                    None,
+                    true,
+                    &[],
+                    &probes,
+                    execution.as_ref().err().and_then(|e| e.downcast_ref()),
+                    None,
+                )?;
+                report.record_execution(&execution, true);
+                Ok(report)
+            };
+        let scan = build(&marker, Ok(()))?;
+        assert!(scan.retained_only_complete);
+        assert_eq!((scan.failed, scan.source_retained), (43, Some(43)));
+        let file = src.join("metadata.gif");
+        std::fs::write(&file, b"synthetic metadata failure")?;
+        marker.tier2_failed_sources.insert(
+            "metadata.gif".into(),
+            SkippedSourceEntry {
+                src: calculate_blake3_hash(&file)?,
+                reason: "damaged metadata".into(),
+            },
+        );
+        marker.stage = FastImgStageName::CleanupComplete;
+        for keep_sources in [false, true] {
+            marker.retained_delivery_complete = keep_sources;
+            let report = build(&marker, Ok(()))?;
+            assert_eq!((report.failed, report.source_retained), (44, Some(44)));
+            assert_eq!(report.failures_outside_retry_inventory, Some(43));
+            assert!(report.retained_only_complete);
+            assert!(!report.primary_cleanup_complete && !report.retained_delivery_complete);
+            assert!(report.failed_source_proof.is_none());
+        }
+        marker.retained_delivery_complete = false;
+        let mut submitted = Report::from_execution(&marker, None, true, &[], &probes, None, None)?;
+        submitted.photos_import_activity = Some(foundation::image::PhotosImportActivity {
+            submitted: 1,
+            acknowledged: 0,
+        });
+        submitted.record_execution(&Ok(()), true);
+        assert!(!submitted.retained_only_complete);
+        let err = finish(
+            &marker,
+            None,
+            true,
+            &[],
+            &probes,
+            0,
+            crate::fast_vid_original::ArchiveAnimations::default(),
+            None,
+            foundation::image::PhotosImportActivity::default(),
+            Err(FileFailures::originals(1).into()),
+        )
+        .err()
+        .context("rejections must remain file failures")?;
+        assert_eq!(
+            err.downcast_ref::<FileFailures>().map(|f| f.total),
+            Some(44)
+        );
+        assert!(build(&marker, Err(err))?.retained_only_complete);
+        assert!(
+            !build(&marker, Err(anyhow::anyhow!("checkpoint unavailable")))?.retained_only_complete
+        );
+        marker.tier2_in_progress = true;
+        assert!(!build(&marker, Ok(()))?.retained_only_complete);
+        marker.tier2_in_progress = false;
+        std::fs::write(src.join("rejected-0.gif"), b"changed")?;
+        assert!(!build(&marker, Ok(()))?.retained_only_complete);
         Ok(())
     }
 

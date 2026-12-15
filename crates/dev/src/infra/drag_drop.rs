@@ -1634,8 +1634,13 @@ pub fn fast_img_retained_only_verified(
         return false;
     };
     // A retained-only receipt never authorizes cleanup or expands a retry.
+    let activity = &report["photos_import_activity"];
     failures_outside_checkpoint(&report, stats.failed).is_some()
         && stats.succeeded == 0
+        && (activity.is_null()
+            || (activity["submitted"].as_u64() == Some(0)
+                && activity["acknowledged"].as_u64() == Some(0)))
+        && report["retained_delivery_complete"].as_bool() != Some(true)
         && report["encoded"].as_u64() == Some(0)
         && report["photos_verified"].as_u64() == Some(0)
         && report["retained_only_complete"].as_bool() == Some(true)
@@ -4347,6 +4352,7 @@ printf '%s\n' "$MFB_TEST_VERIFY_SUMMARY"
         assert!(verified(&receipt));
         let mut scanned = receipt.clone();
         scanned["failures_outside_retry_inventory"] = 1.into();
+        scanned["photos_import_activity"] = serde_json::json!({"submitted":0,"acknowledged":0});
         assert!(verified(&scanned));
         scanned["failures_outside_retry_inventory"] = 2.into();
         assert!(!verified(&scanned));
@@ -4354,6 +4360,11 @@ printf '%s\n' "$MFB_TEST_VERIFY_SUMMARY"
             ("source_directory", "/other".into()),
             ("output_directory", "/other".into()),
             ("retained_only_complete", false.into()),
+            ("retained_delivery_complete", true.into()),
+            (
+                "photos_import_activity",
+                serde_json::json!({"submitted":1,"acknowledged":0}),
+            ),
             ("source_retained", 1.into()),
             ("encoded", 1.into()),
             ("photos_verified", 1.into()),

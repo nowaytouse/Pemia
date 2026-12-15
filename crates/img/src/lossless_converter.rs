@@ -11,7 +11,8 @@
 
 mod fast_lossless_jxl;
 pub use fast_lossless_jxl::{
-    encode_fast_lossless_jxl, fast_lossless_jxl_fits, verify_fast_lossless_jxl_pixels,
+    MissingCicpEvidence, encode_fast_lossless_jxl, fast_lossless_jxl_fits,
+    verify_fast_lossless_jxl_pixels,
 };
 mod jxl_fallback_probe;
 mod jxl_probe_cache;
@@ -3280,9 +3281,12 @@ fn convert_jpeg_to_jxl_inner(
                 "Incomplete JPEG container: {reason} at byte {offset}; encoding was not started"
             ),
         );
-        if missing_eoi {
-            result.skip_reason = Some("jpeg_missing_eoi".to_owned());
-        }
+        let code = if missing_eoi {
+            "jpeg_missing_eoi"
+        } else {
+            "jpeg_incomplete_container"
+        };
+        result.skip_reason = Some(code.to_owned());
         return Ok(result);
     }
 
@@ -9251,7 +9255,7 @@ exit 1
         let other = convert_jpeg_to_jxl(&input, &options, None).unwrap();
         assert_eq!(
             other.skip_reason.as_deref(),
-            Some(JPEG_LOSSLESS_TRANSCODE_UNAVAILABLE_SKIP_REASON)
+            Some("jpeg_incomplete_container")
         );
         assert!(!other.message.contains("end-of-image marker is missing"));
         assert_eq!(

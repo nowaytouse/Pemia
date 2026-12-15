@@ -1936,9 +1936,29 @@ fn image_task_failure(result: &foundation::TaskResult) -> anyhow::Error {
 }
 
 fn image_failure_reason_code(error: &anyhow::Error) -> Option<&str> {
-    error
-        .downcast_ref::<ImageTaskFailure>()
-        .and_then(|failure| failure.reason_code.as_deref())
+    if let Some(failure) = error.downcast_ref::<ImageTaskFailure>() {
+        return failure.reason_code.as_deref();
+    }
+    if error.is::<img::lossless_converter::MissingCicpEvidence>() {
+        return Some("png_cicp_unverified");
+    }
+    // Only the verifier can establish these causes. Never infer them from a path or an I/O error.
+    match error.downcast_ref::<foundation::UnifiedError>()? {
+        foundation::UnifiedError::ImageAnalysisError(detail)
+            if detail.starts_with("JXL delivery integrity failed before publication: pixel-diff: JPEG/JXL orientation or geometry mismatch: ")
+                && detail.contains(". EXIF IFD0 lacks its next-directory offset.") =>
+        {
+            Some("jpeg_short_orientation_ifd")
+        }
+        foundation::UnifiedError::AnalysisError(detail)
+            if detail.strip_prefix("Output embedded metadata policy Preserve failed: metadata ExifIFD:")
+                .and_then(|fields| fields.split("; ").next())
+                .is_some_and(|field| field.ends_with(" missing from output")) =>
+        {
+            Some("jpeg_exif_not_preserved")
+        }
+        _ => None,
+    }
 }
 
 fn convert_result_to_output(result: foundation::TaskResult) -> anyhow::Result<ConversionOutput> {
@@ -22089,6 +22109,43 @@ mod fast_img_hardening_tests {
         let detail =
             super::fast_img_failure_detail(&anyhow::Error::new(context).context("metadata"));
         assert_eq!(detail, "metadata: filename mismatch");
+    }
+
+    #[test]
+    fn fast_img_publish_diagnostics_require_verifier_evidence() {
+        use foundation::UnifiedError;
+        let code =
+            |err: UnifiedError| super::image_failure_reason_code(&err.into()).map(str::to_owned);
+        let geometry = "JXL delivery integrity failed before publication: pixel-diff: JPEG/JXL orientation or geometry mismatch: source_orientation=6 codestream_orientation=1";
+        let short =
+            format!("{geometry}. EXIF IFD0 lacks its next-directory offset. Original retained.");
+        let missing = "Output embedded metadata policy Preserve failed: metadata ExifIFD:ColorSpace missing from output";
+        assert_eq!(
+            code(UnifiedError::ImageAnalysisError(short.clone())).as_deref(),
+            Some("jpeg_short_orientation_ifd")
+        );
+        assert_eq!(
+            code(UnifiedError::AnalysisError(missing.into())).as_deref(),
+            Some("jpeg_exif_not_preserved")
+        );
+        assert_eq!(
+            code(UnifiedError::ImageAnalysisError(geometry.into())),
+            None
+        );
+        assert_eq!(
+            code(UnifiedError::IoError(std::io::Error::other(short))),
+            None
+        );
+        assert_eq!(
+            code(UnifiedError::AnalysisError(format!(
+                "read failed: {missing}"
+            ))),
+            None
+        );
+        assert_eq!(
+            super::image_failure_reason_code(&img::lossless_converter::MissingCicpEvidence.into()),
+            Some("png_cicp_unverified")
+        );
     }
 
     #[test]
