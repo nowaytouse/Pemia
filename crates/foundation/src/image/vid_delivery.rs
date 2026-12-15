@@ -493,6 +493,10 @@ pub fn prepare_hvc1_mov(
             tracing::info!(source_blake3 = expected, mov_blake3 = %hash, "VID hvc1 MP4 → MOV verified, all streams copied");
             Ok(Some(hash))
         }
+        Err(error) if error.is::<KeepSource>() => {
+            tracing::info!(reason = %error, "VID kept original MP4 because MOV equivalence was not established");
+            Ok(None)
+        }
         Err(error) => {
             tracing::warn!(%error, "VID MOV preference unavailable, keeping the original MP4 container");
             Ok(None)
@@ -552,6 +556,15 @@ fn remux_hvc1(source: &Path, staged: &Path, sidecar: Option<&Path>) -> Result<St
             && before["chapters"].as_array().is_some_and(Vec::is_empty),
         "MP4 contains extra resources, cover art or chapters"
     );
+    // The MOV muxer otherwise rescales low-frequency video clocks (e.g. 600 to 19200).
+    let timescale = streams
+        .iter()
+        .find(|track| track["codec_type"] == "video")
+        .and_then(|track| track["time_base"].as_str())
+        .and_then(|base| base.strip_prefix("1/"))
+        .and_then(|den| den.parse::<i32>().ok())
+        .filter(|den| *den > 0)
+        .context("Invalid MP4 video time base")?;
     run(
         tool("ffmpeg")?
             .args(["-nostdin", "-v", "error", "-xerror", "-n", "-i"])
@@ -559,6 +572,8 @@ fn remux_hvc1(source: &Path, staged: &Path, sidecar: Option<&Path>) -> Result<St
             .args([
                 "-map",
                 "0",
+                "-video_track_timescale",
+                &timescale.to_string(),
                 "-map_metadata:g",
                 "-1",
                 "-map_chapters",
@@ -631,11 +646,11 @@ fn verify_stream_copy(
     let after = simple_movie(output)?;
     verify_mov_tracks(before, &after)?;
     let hashes = tempfile::tempdir()?;
-    ensure!(
-        movie_frame_hash(source, hashes.path(), "source.hash", true)?
-            == movie_frame_hash(output, hashes.path(), "mov.hash", true)?,
-        "MOV changed compressed packets, codec configuration or timestamps"
-    );
+    if movie_frame_hash(source, hashes.path(), "source.hash", true)?
+        != movie_frame_hash(output, hashes.path(), "mov.hash", true)?
+    {
+        return Err(mov_packet_difference(hashes.path())?.into());
+    }
     if hdr {
         super::special_media::verify_delivery(source, output, false)?;
     } else {
@@ -645,12 +660,47 @@ fn verify_stream_copy(
     Ok(())
 }
 
+// Diagnostic only. Even a side-data-only difference can trim decoded audio.
+fn mov_packet_difference(work: &Path) -> Result<KeepSource> {
+    use std::io::BufRead;
+    let mut a = BufReader::new(fs::File::open(work.join("source.hash"))?);
+    let mut b = BufReader::new(fs::File::open(work.join("mov.hash"))?);
+    let (mut left, mut right) = (String::new(), String::new());
+    loop {
+        left.clear();
+        right.clear();
+        let n = a.read_line(&mut left)?;
+        let m = b.read_line(&mut right)?;
+        if n == 0 || m == 0 {
+            return Ok(KeepSource("MOV packet count or manifest differs"));
+        }
+        if left != right {
+            if left.starts_with('#') || right.starts_with('#') {
+                return Ok(KeepSource(
+                    "MOV codec configuration or stream header differs",
+                ));
+            }
+            let mut fields = right.trim_end().splitn(7, ',');
+            let field = left
+                .trim_end()
+                .splitn(7, ',')
+                .position(|s| Some(s) != fields.next());
+            return Ok(KeepSource(match field {
+                Some(0) => "MOV packet stream order differs",
+                Some(1..=3) => "MOV packet timestamps or duration differ",
+                Some(4..=5) => "MOV compressed packet bytes differ",
+                _ => "MOV packet side data differs",
+            }));
+        }
+    }
+}
+
 fn verify_mov_tracks(before: &serde_json::Value, after: &serde_json::Value) -> Result<()> {
     let source = before["streams"].as_array().context("MP4 missing tracks")?;
     let output = after["streams"].as_array().context("MOV missing tracks")?;
     ensure!(
         !source.is_empty() && source.len() == output.len(),
-        "MOV track count changed"
+        KeepSource("MOV track count changed")
     );
     for (a, b) in source
         .iter()
@@ -664,10 +714,10 @@ fn verify_mov_tracks(before: &serde_json::Value, after: &serde_json::Value) -> R
             ) {
                 continue;
             }
-            ensure!(
-                b.get(key) == Some(value),
-                "MOV track property changed: {key}"
-            );
+            if b.get(key) != Some(value) {
+                return Err(anyhow::Error::new(KeepSource("MOV track property changed"))
+                    .context(format!("MOV track property changed: {key}")));
+            }
         }
         if let Some(tags) = a["tags"].as_object() {
             for (key, value) in tags {
@@ -677,7 +727,7 @@ fn verify_mov_tracks(before: &serde_json::Value, after: &serde_json::Value) -> R
                 ) {
                     ensure!(
                         b["tags"].get(key) == Some(value),
-                        "MOV metadata changed: {key}"
+                        KeepSource("MOV metadata changed")
                     );
                 }
             }
@@ -981,6 +1031,25 @@ mod tests {
     use image::codecs::gif::{GifEncoder, Repeat};
 
     #[test]
+    fn mov_packet_diagnostics_distinguish_side_data_from_sample_loss() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let packet = "1, 60544, 60544, 736, 216, synthetic";
+        fs::write(dir.path().join("source.hash"), format!("{packet}\n"))?;
+        let output = dir.path().join("mov.hash");
+        for (line, reason) in [
+            (format!("{packet}, S=1, 10, padding"), "side data"),
+            (packet.replace("736", "1024"), "duration"),
+            (packet.replace("synthetic", "other"), "compressed"),
+        ] {
+            fs::write(&output, format!("{line}\n"))?;
+            let diagnostic = mov_packet_difference(dir.path())?;
+            assert!(diagnostic.0.contains(reason));
+            assert!(!diagnostic.0.contains("synthetic"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn hvc1_mov_preference_copies_all_packets_and_preserves_metadata() -> Result<()> {
         if !crate::ExiftoolBuilder::check_available() || tool("ffmpeg").is_err() {
             return Ok(());
@@ -1016,6 +1085,8 @@ mod tests {
                     "title=synthetic",
                     "-metadata",
                     "description=synthetic description",
+                    "-video_track_timescale",
+                    "600",
                     "-metadata",
                     "creation_time=2021-11-09T06:00:00Z",
                     "-f",
@@ -1036,6 +1107,8 @@ mod tests {
         );
         let delivered = simple_movie(&mov)?;
         let original = simple_movie(&input)?;
+        assert_eq!(original["streams"][0]["time_base"], "1/600");
+        assert_eq!(delivered["streams"][0]["time_base"], "1/600");
         assert_eq!(
             original["format"]["tags"]["description"],
             "synthetic description"
@@ -1046,7 +1119,7 @@ mod tests {
         );
         let mut changed = delivered.clone();
         changed["streams"][1]["sample_rate"] = "44100".into();
-        assert!(verify_mov_tracks(&original, &changed).is_err());
+        assert!(verify_mov_tracks(&original, &changed).is_err_and(|e| e.is::<KeepSource>()));
         for key in ["title", "description"] {
             let mut drift = delivered.clone();
             drift["format"]["tags"][key] = "changed".into();

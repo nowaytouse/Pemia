@@ -2414,9 +2414,13 @@ fn delete_verified_modern_lossy_static_sources_with(
     if cleanup.imported_assets.is_empty() {
         return Ok((0, 0));
     }
+    let mut settled = BTreeSet::new();
     preflight_modern_lossy_static_source_deletion(src_dir, cleanup, |asset, source| {
         if let Some(observer) = observer.as_deref_mut() {
-            observer.observed_absent(asset, source)?;
+            let (removed, pending_xmp) = observer.observed_absent(asset, source)?;
+            if removed && !pending_xmp {
+                settled.insert(source.to_owned());
+            }
             Ok(())
         } else {
             check_absent_tier2_source_xmp(source)
@@ -2444,6 +2448,24 @@ fn delete_verified_modern_lossy_static_sources_with(
     let mut already_deleted = 0usize;
     for asset in &cleanup.imported_assets {
         let source = src_dir.join(&asset.rel_path);
+        // The fresh batch check covers completed unlinks. Recheck absence before counting them.
+        if settled.contains(&source)
+            && let Some(observer) = observer.as_deref_mut()
+        {
+            crate::pipeline::verification::validate_no_symlink_components(
+                src_dir,
+                Path::new(&asset.rel_path),
+            )
+            .map_err(ImgQualityError::AnalysisError)?;
+            if observer.observed_absent(asset, &source)? != (true, false) {
+                return Err(ImgQualityError::AnalysisError(
+                    "Completed source cleanup changed during Photos verification; files retained"
+                        .into(),
+                ));
+            }
+            already_deleted += 1;
+            continue;
+        }
         let current = LibraryHandle {
             imported_assets: vec![asset.clone()],
             import_error_count: 0,
@@ -10712,6 +10734,10 @@ fn import_quarantine_with_kind(
 
 #[cfg(target_os = "macos")]
 fn valid_source_quarantine(mark: &[u8]) -> bool {
+    // A source-only placeholder can be paired with a separately proven Photos mark.
+    if mark == b"0081;00000000;;" {
+        return true;
+    }
     let Ok(value) = std::str::from_utf8(mark) else {
         return false;
     };
@@ -13740,12 +13766,13 @@ mod tests {
         let other_mark = b"0083;6af525b4;Browser;download";
         let gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x01\x04\x00;";
         let opaque = b"\xffopaque;synthetic";
-        let fixtures: [(&str, &Path, &[u8], &[u8]); 5] = [
+        let fixtures: [(&str, &Path, &[u8], &[u8]); 6] = [
             ("good.gif", &originals, gif, opaque),
             ("normalized.gif", &originals, gif, photos_mark),
             ("browser.gif", &originals, gif, other_mark),
             ("outside.gif", &root, gif, photos_mark),
             ("fake.gif", &originals, b"GIF89a", photos_mark),
+            ("anonymous.gif", &originals, gif, photos_mark),
         ];
         let mut probes = Vec::new();
         for (name, parent, bytes, mark) in fixtures {
@@ -13770,11 +13797,12 @@ mod tests {
         }
         xattr::set(src.join("good.gif"), key, opaque)?;
         xattr::set(src.join("normalized.gif"), key, other_mark)?;
+        xattr::set(src.join("anonymous.gif"), key, b"0081;00000000;;")?;
         let refreshed = refresh_tier2_quarantine_receipts_with(&mut marker, &library, |ids| {
             assert_eq!(ids.len(), probes.len());
             Ok(probes.clone())
         })?;
-        assert_eq!(refreshed, 2);
+        assert_eq!(refreshed, 3);
         for (asset, expected_source, expected_target) in [
             (&marker.tier2_imported_assets[0], opaque.as_slice(), None),
             (
@@ -13805,7 +13833,10 @@ mod tests {
         for asset in &marker.tier2_imported_assets {
             assert_eq!(
                 asset.quarantined,
-                !matches!(asset.rel_path.as_str(), "good.gif" | "normalized.gif")
+                !matches!(
+                    asset.rel_path.as_str(),
+                    "good.gif" | "normalized.gif" | "anonymous.gif"
+                )
             );
         }
         assert!(
@@ -13836,15 +13867,35 @@ mod tests {
             Some(&mut journal),
             |eligible, targets| reverify_synthetic_photos_custody(eligible, targets, &probes),
         )?;
-        assert_eq!(counts, (2, 0));
-        assert_eq!(removed, [src.join("good.gif"), src.join("normalized.gif")]);
+        assert_eq!(counts, (3, 0));
+        let mut checks = Vec::new();
+        let replay = delete_verified_modern_lossy_static_sources_with(
+            &src,
+            &handle,
+            &mut removed,
+            Some(&mut journal),
+            |eligible, targets| {
+                checks.push(eligible.imported_assets.len());
+                reverify_synthetic_photos_custody(eligible, targets, &probes)
+            },
+        )?;
+        assert_eq!(replay, (0, 3));
+        assert_eq!(checks, [3]);
+        assert_eq!(
+            removed,
+            [
+                src.join("good.gif"),
+                src.join("normalized.gif"),
+                src.join("anonymous.gif")
+            ]
+        );
         assert_eq!(
             crate::fast_img_store::count_recorded_tier2_unlinks(&marker)?,
-            2
+            3
         );
         for (name, parent, bytes, mark) in fixtures {
             let source = src.join(name);
-            if matches!(name, "good.gif" | "normalized.gif") {
+            if matches!(name, "good.gif" | "normalized.gif" | "anonymous.gif") {
                 assert!(!source.try_exists()?);
             } else {
                 assert_eq!(std::fs::read(source)?, bytes);
@@ -13900,6 +13951,19 @@ mod tests {
             (download.as_slice(), Some(photos.as_slice()), true),
             (opaque.as_slice(), Some(opaque.as_slice()), true),
             (opaque.as_slice(), Some(photos.as_slice()), false),
+            (b"0081;00000000;;".as_slice(), Some(photos.as_slice()), true),
+            (b"0081;00000000;;".as_slice(), Some(other.as_slice()), false),
+            (b"0081;00000000;;".as_slice(), None, false),
+            (
+                b"0081;00000000;;event".as_slice(),
+                Some(photos.as_slice()),
+                false,
+            ),
+            (
+                b"0082;00000000;;".as_slice(),
+                Some(photos.as_slice()),
+                false,
+            ),
             (download.as_slice(), Some(other.as_slice()), false),
             (download.as_slice(), None, false),
             (&[][..], Some(&[][..]), false),

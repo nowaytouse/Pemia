@@ -902,6 +902,8 @@
   "preflight.fast.saved_photos_verified": "All %@ originals recorded by the previous task matched their full byte hashes in the current Photos library.",
   "preflight.fast.verified_overlap": "At least %@ current inputs match sources from the previous verified delivery. Other overlaps remain unknown; this does not authorize deletion.",
   "preflight.fast.saved_photos_unknown": "Could not confirm all %@ saved Photos receipts. Check that the previous library is open and its originals are available locally.",
+  "preflight.fast.restart_warning": "Starting fresh may duplicate items in Photos",
+  "preflight.fast.restart_receipts": "The selected task has %@ import receipts. Starting fresh ignores those receipts and can import remaining files again. To finish verification and cleanup, cancel and resume the saved task.",
   "preflight.fast.unchecked_receipts": "The previous task recorded %@ Photos import receipts. They have not been rechecked. Starting fresh may import matching inputs again.",
   "checkpoint.initial": "Starting profile %@ · Initial verification choice %@",
   "checkpoint.title": "Choose a saved task",

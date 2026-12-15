@@ -569,7 +569,8 @@ pub fn check_admission_resume(
     if marker.strategy == "apple-vid" {
         for (rel, entry) in &saved {
             ensure!(
-                entry.route == FastImgAdmissionRoute::Original && current.contains_key(rel),
+                // Missing originals must pass the journal and receipt checks below.
+                entry.route == FastImgAdmissionRoute::Original,
                 "MFB_RESUME_INPUT_CHANGED: saved VID admission cannot be verified against the current GIF / HEVC hvc1 (MOV/MP4) policy for {rel}; retain the saved task and review its recovery evidence"
             );
         }
@@ -651,6 +652,102 @@ mod tests {
     use super::super::{inspect_integrity, read_marker, row_count, write_marker};
     use super::*;
     use std::fs;
+
+    #[test]
+    fn fast_vid_resume_requires_journaled_absence_after_partial_cleanup() -> Result<()> {
+        use super::super::Tier2CleanupJournal;
+        use crate::image::fast_img::{
+            SourceUnlinkEvent::{Intent, Ready, Removed},
+            SourceUnlinkKind::{Media, Xmp},
+            Tier2CleanupObserver,
+        };
+        use crate::pipeline::verification::LibraryAssetRecord;
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let _store =
+            crate::mfb_sqlite_store::set_test_store_path_for_tests(root.join("state.sqlite"));
+        let mut marker = WorkingCopyMarker::new(root.join("input"), root.join("output"), 0)
+            .with_strategy("apple-vid".into());
+        fs::create_dir(&marker.src_dir)?;
+        fs::create_dir(&marker.working_copy)?;
+        let media = marker.src_dir.join("done.mp4");
+        let xmp = media.with_extension("xmp");
+        let pending = marker.src_dir.join("pending.gif");
+        fs::write(&media, b"synthetic movie")?;
+        fs::write(&xmp, b"<xmp/>")?;
+        fs::write(&pending, b"synthetic animation")?;
+        let hash = |path: &Path| -> Result<String> {
+            Ok(blake3::hash(&fs::read(path)?).to_hex().to_string())
+        };
+        let xmp_hash = hash(&xmp)?;
+        let admitted = |source_blake3, xmp| FastImgSourceAdmission {
+            source_blake3,
+            route: FastImgAdmissionRoute::Original,
+            xmp: Some(xmp),
+            aae: Some(FastImgAdmissionSidecar::Absent),
+        };
+        let mut plan = BTreeMap::from([
+            (
+                "done.mp4".into(),
+                admitted(
+                    hash(&media)?,
+                    FastImgAdmissionSidecar::Present {
+                        relative_path: "done.xmp".into(),
+                        blake3: xmp_hash.clone(),
+                    },
+                ),
+            ),
+            (
+                "pending.gif".into(),
+                admitted(hash(&pending)?, FastImgAdmissionSidecar::Absent),
+            ),
+        ]);
+        initialize_with_admission(&mut marker, &plan)?;
+        marker.tier2_cleanup_journal = true;
+        marker.tier2_in_progress = true;
+        marker.stage = FastImgStageName::CleanupComplete;
+        marker.photos_library_path = Some(root.join("Synthetic.photoslibrary"));
+        let asset = LibraryAssetRecord {
+            rel_path: "done.mp4".into(),
+            blake3: hash(&media)?,
+            sync_status: "photos_local".into(),
+            photos_uuid: Some("synthetic-movie".into()),
+            library_blake3: Some(blake3::hash(b"movie with XMP").to_hex().to_string()),
+            xmp_sidecar_blake3: Some(xmp_hash.clone()),
+            ..Default::default()
+        };
+        marker.tier2_imported_assets = vec![
+            asset,
+            LibraryAssetRecord {
+                rel_path: "pending.gif".into(),
+                blake3: hash(&pending)?,
+                sync_status: "photos_local".into(),
+                photos_uuid: Some("synthetic-animation".into()),
+                quarantined: true,
+                ..Default::default()
+            },
+        ];
+        write_marker(&marker)?;
+        plan.remove("done.mp4");
+        assert!(check_admission_resume(&marker, &plan).is_err());
+        {
+            let asset = &marker.tier2_imported_assets[0];
+            let mut journal = Tier2CleanupJournal::open(&marker)?;
+            journal.observe(asset, Intent, Xmp, &xmp, &xmp_hash)?;
+            journal.observe(asset, Intent, Media, &media, &asset.blake3)?;
+            journal.observe(asset, Ready, Media, &media, &asset.blake3)?;
+            fs::remove_file(&media)?;
+            journal.observe(asset, Removed, Media, &media, &asset.blake3)?;
+            fs::remove_file(&xmp)?;
+            journal.observe(asset, Removed, Xmp, &xmp, &xmp_hash)?;
+        }
+        let saved = read_marker(&marker.working_copy)?;
+        check_admission_resume(&saved, &plan)?;
+        fs::remove_file(&pending)?;
+        assert!(check_admission_resume(&saved, &BTreeMap::new()).is_err());
+        Ok(())
+    }
 
     #[test]
     fn schema13_migrates_v12_without_inventing_or_rewriting_xmp() -> Result<()> {

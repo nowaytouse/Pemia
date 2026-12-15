@@ -902,6 +902,8 @@
   "preflight.fast.saved_photos_verified": "上次任务有 %@ 份回执对应的原件，已在当前图库重新核对完整字节。",
   "preflight.fast.verified_overlap": "已核实与上次交付重合的当前输入至少 %@ 项；其他重合情况未知，此计数不授权删除。",
   "preflight.fast.saved_photos_unknown": "上次任务的 %@ 份图库回执未能全部核实。请确认已打开上次使用的图库，且原件在本机可读。",
+  "preflight.fast.restart_warning": "重新开始可能重复导入照片",
+  "preflight.fast.restart_receipts": "所选任务已有 %@ 份导入回执。重新开始不会复用这些回执，仍在来源中的媒体可能再次导入。若只需完成核验和清理，请取消并继续原任务。",
   "preflight.fast.unchecked_receipts": "上次任务记录了 %@ 份照片导入回执，本次尚未复核。重新开始可能再次导入相同的媒体。",
   "checkpoint.initial": "开始时的策略 %@ · 初始核验选择 %@",
   "checkpoint.title": "选择要核对的历史任务",

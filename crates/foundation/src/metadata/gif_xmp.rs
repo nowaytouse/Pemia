@@ -62,23 +62,38 @@ impl crate::XmpMerger {
             spans.push(trailer..trailer);
         }
         let original = &media[spans[0].clone()];
+        if spans
+            .iter()
+            .skip(1)
+            .any(|span| &media[span.clone()] != original)
+        {
+            return Err(io::Error::other(
+                "conflicting embedded GIF XMP packets; originals retained",
+            ));
+        }
+        // Repacked GIF sub-block lengths can overwrite XML bytes while ExifTool still reads some fields.
+        if let Some([first, rest @ ..]) = original.strip_prefix(XMP_HEADER)
+            && *first != b'<'
+            && rest.starts_with(b"?xpacket")
+        {
+            return Err(io::Error::other(
+                "GIF XMP packet opening is damaged. Merging could discard embedded fields. Original GIF and XMP sidecar retained",
+            ));
+        }
         if spans.len() > 1 {
-            if spans
-                .iter()
-                .skip(1)
-                .any(|span| &media[span.clone()] != original)
-            {
-                return Err(io::Error::other(
-                    "conflicting embedded GIF XMP packets; originals retained",
-                ));
-            }
             // Keep every copy in place only after proving identical framing and valid XML.
             let landing_zone = &block[block.len() - 258..];
             let mut packet = original
                 .strip_prefix(XMP_HEADER)
                 .and_then(|payload| payload.strip_suffix(landing_zone))
-                .filter(|xml| xml.len() as u64 <= super::MAX_XMP_PREVIEW_BYTES)
-                .ok_or_else(|| io::Error::other("unsupported repeated GIF XMP packet"))?;
+                .ok_or_else(|| io::Error::other(
+                    "repeated GIF XMP has an unrecognized packet boundary. Original GIF and XMP sidecar retained",
+                ))?;
+            if packet.len() as u64 > super::MAX_XMP_PREVIEW_BYTES {
+                return Err(io::Error::other(
+                    "repeated GIF XMP exceeds the XML size limit",
+                ));
+            }
             super::xmp_preview::validate(&mut packet, source)?;
         }
         let changes = original != block;
@@ -272,6 +287,46 @@ mod tests {
         assert!(crate::media_meta_utils::gif_has_displayed_motion(&staged)?);
         assert_eq!(fs::read(source)?, raw);
         assert_eq!(fs::read(sidecar)?, overlay.as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn gif_xmp_refuses_repacked_broken_xml_even_for_a_single_copy() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("animation.gif");
+        let sidecar = dir.path().join("animation.xmp");
+        let staged = dir.path().join("delivery.gif");
+        let xml = packet(r#"xmp:CreatorTool="fixture" xmp:Rating="1""#);
+        let overlay = packet(r#"xmp:Label="overlay""#);
+        fs::write(&sidecar, &overlay)?;
+        let mut block = XMP_HEADER.to_vec();
+        block.extend_from_slice(
+            format!(r#"<?xpacket begin=""?>{xml}<?xpacket end="w"?>"#).as_bytes(),
+        );
+        for length in block[XMP_HEADER.len()..].iter_mut().step_by(256) {
+            *length = u8::MAX;
+        }
+        block.extend((0..=255_u8).rev());
+        block.push(0);
+        let white = b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00";
+        for (first, repeated) in [(255, true), (31, false)] {
+            block[XMP_HEADER.len()] = first;
+            let second = if repeated { block.as_slice() } else { &[] };
+            let raw = [HEADER, &block, GCE, FRAME, second, GCE, white, b";"].concat();
+            fs::write(&source, &raw)?;
+            let error = crate::XmpMerger::write_gif_delivery(
+                &source,
+                &sidecar,
+                &staged,
+                &blake3::hash(&raw).to_hex(),
+                &blake3::hash(overlay.as_bytes()).to_hex(),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("packet opening is damaged"));
+            assert!(!staged.exists());
+            assert_eq!(fs::read(&source)?, raw);
+            assert_eq!(fs::read(&sidecar)?, overlay.as_bytes());
+        }
         Ok(())
     }
 

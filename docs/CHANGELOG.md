@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- VID resumes partial Photos cleanup against the recorded original and XMP removals. A fresh batch check still covers all eligible receipts. Each pending deletion gets another independent check, including a remaining sidecar.
+- Direct original imports can bind an anonymous source quarantine placeholder to a verified Photos provenance mark. Both marks are rechecked without modifying either file. Starting fresh with previous Photos receipts now asks for confirmation.
+- VID preserves the MP4 video clock when making MOV files. Expected differences retain the original MP4 with a specific reason. GIF metadata merging rejects repacked XMP with damaged XML before changing any fields.
+
 - VID checks a movie with an appended XMP atom against the complete original and the bound sidecar before cleanup. MOV stream copies still require fresh timeline and track checks. Cleanup resumes against the saved file list even when some originals have recorded preparation failures.
 - VID preserves the original description tag when remuxing and merges identical repeated GIF XMP packets without removing any copies.
 - VID accepts shorter playback only when discard flags account for every hidden frame and all stored frames decode. IMG recognizes matching ColorSync profiles with different creation dates while verifying the full source ICC in the output.

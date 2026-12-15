@@ -11281,7 +11281,14 @@ private final class AppController: NSObject, NSWindowDelegate {
                                 self.previewFastImg(freshRequest, context: context, inspectSavedPhotos: previous.output_path, returnToConflict: request, launch: launch)
                                 return
                             }
-                            guard options.indices.contains(selected), let output = options[selected].output else {
+                            guard self.preflightGeneration == generation, !self.host.isRunning,
+                                  !self.historyRemovalInProgress else { return }
+                            let selectedOption = options[safe: selected]
+                            let warning = selectedOption.flatMap { option in
+                                option.decision == .fresh ? self.photosRestartAlert(preview, action: option.title) : nil
+                            }
+                            guard let option = selectedOption, let output = option.output,
+                                  warning == nil || warning?.runModal() == .alertSecondButtonReturn else {
                                 if !self.pendingTargets.isEmpty {
                                     self.appendLog(englishLog("home.selection.remaining", String(self.pendingTargets.count + 1)))
                                     self.pendingTargets = []
@@ -11289,7 +11296,6 @@ private final class AppController: NSObject, NSWindowDelegate {
                                 self.setLocalizedStatus("status.resume_choice_cancelled")
                                 return
                             }
-                            let option = options[selected]
                             guard self.preflightGeneration == generation, !self.host.isRunning,
                                   !self.historyRemovalInProgress else { return }
                             switch option.decision {
@@ -11400,6 +11406,19 @@ private final class AppController: NSObject, NSWindowDelegate {
                 }
             }
         }
+    }
+
+    private func photosRestartAlert(_ preview: FastImgConflictPreview, action: String) -> NSAlert? {
+        guard preview.photos, let count = preview.previous?.recorded_photos_receipts
+              ?? preview.previous?.inspectable_photos_receipts, count > 0 else { return nil }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = localized("preflight.fast.restart_warning")
+        alert.informativeText = localized("preflight.fast.restart_receipts", String(count))
+        alert.addButton(withTitle: localized("alert.cancel")).keyEquivalent = "\u{1B}"
+        alert.addButton(withTitle: localized(action))
+        alert.window.defaultButtonCell = alert.buttons.first?.cell as? NSButtonCell
+        return alert
     }
 
     private func fastImgPreviewAlert(_ preview: FastImgConflictPreview, inspection: Bool) -> NSAlert {
@@ -12592,7 +12611,12 @@ private final class AppController: NSObject, NSWindowDelegate {
               FastImgConflictPreview.LocalCounts.description(countsLine.replacingOccurrences(of: saved, with: child), for: local) == nil else {
             throw HostError(message: "Local inspection lost counts or accepted another output")
         }
-        guard pendingPreview.details(privacy: true).contains(localized("preflight.fast.unchecked_receipts", "1")),
+        guard let warning = photosRestartAlert(pendingPreview, action: "alert.resume.fresh_skip"),
+              warning.buttons.map(\.title) == [localized("alert.cancel"), localized("alert.resume.fresh_skip")],
+              warning.window.defaultButtonCell === warning.buttons.first?.cell,
+              warning.informativeText == localized("preflight.fast.restart_receipts", "1"),
+              photosRestartAlert(preview, action: "alert.resume.fresh") == nil,
+              pendingPreview.details(privacy: true).contains(localized("preflight.fast.unchecked_receipts", "1")),
               pendingPreview.previous?.inspectable_photos_receipts == nil, pendingPreview.potential_duplicate_photos == nil else {
             throw HostError(message: "Interrupted imports lost their historical receipt scope")
         }
