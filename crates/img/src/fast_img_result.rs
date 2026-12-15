@@ -572,6 +572,14 @@ impl Report {
                     verified_relative_paths,
                 })
         };
+        // An original-only batch can reach the terminal stage without ever submitting to Photos.
+        let rejected_originals = photos
+            && marker.is_terminal()
+            && !marker.retained_delivery_complete
+            && marker.tier2_failed_sources.len() == failed
+            && marker
+                .photos_submission_history()
+                .is_none_or(|history| history.intents.is_empty());
         let retained_only_complete =
             recorded_failures.is_some_and(|failures| {
                 failures.total == failed
@@ -581,10 +589,11 @@ impl Report {
                     && marker.blake3_log.is_empty()
                     && photos_verified == 0
                     && !marker.tier2_in_progress
-                    && matches!(
-                        marker.stage,
-                        FastImgStageName::TranscodeComplete | FastImgStageName::Gate1Failed
-                    )
+                    && (rejected_originals
+                        || matches!(
+                            marker.stage,
+                            FastImgStageName::TranscodeComplete | FastImgStageName::Gate1Failed
+                        ))
                     && failed_sources_verified == Some(failed)
                     && source_retained == Some(dispositions)
             }) && match marker.skipped_sources.iter().try_for_each(|(rel, entry)| {
@@ -631,7 +640,8 @@ impl Report {
             failed_source_verification_error,
             failed_source_proof,
             retention_unknown_reason,
-            primary_cleanup_complete: marker.stage == FastImgStageName::CleanupComplete,
+            primary_cleanup_complete: marker.stage == FastImgStageName::CleanupComplete
+                && !retained_only_complete,
             retained_delivery_complete: marker.retained_delivery_complete,
             retained_only_complete,
             finalization_error: None,
@@ -1660,6 +1670,37 @@ mod tests {
         assert_eq!(report.final_photos_quarantine_observation, Some(locations));
         assert_eq!(report.failed, 1);
         assert!(!report.primary_cleanup_complete);
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_originals_report_retention_without_claiming_cleanup() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let src = root.path().join("source");
+        std::fs::create_dir(&src)?;
+        let file = src.join("bad.gif");
+        std::fs::write(&file, b"synthetic rejected original")?;
+        let mut marker = WorkingCopyMarker::new(src, root.path().join("output"), 0);
+        marker.stage = FastImgStageName::CleanupComplete;
+        marker.tier2_failed_sources.insert(
+            "bad.gif".into(),
+            SkippedSourceEntry {
+                src: calculate_blake3_hash(&file)?,
+                reason: "damaged metadata".into(),
+            },
+        );
+        let build = || -> anyhow::Result<Report> {
+            let failures = FileFailures::originals(1);
+            let mut report = Report::from_marker(&marker, true, &[], 0, Some(&failures))?;
+            report.record_execution(&Err(failures.into()), true);
+            Ok(report)
+        };
+        let report = build()?;
+        assert!(report.retained_only_complete);
+        assert!(!report.primary_cleanup_complete);
+        assert_eq!((report.failed, report.source_retained), (1, Some(1)));
+        std::fs::write(file, b"changed")?;
+        assert!(!build()?.retained_only_complete);
         Ok(())
     }
 

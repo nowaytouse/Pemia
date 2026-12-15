@@ -6271,6 +6271,12 @@ fn scan_fast_img_sources_unchecked(
                             foundation::image::png_validation::PNG_EDIT_DATA => {
                                 Some("png_edit_data")
                             }
+                            foundation::image::png_validation::PNG_EXTRA_IEND => {
+                                Some("png_extra_iend")
+                            }
+                            foundation::image::png_validation::PNG_RANGE_HINTS => {
+                                Some("png_range_hints")
+                            }
                             text if text.starts_with("PNG ")
                                 && text.ends_with(" chunk CRC mismatch") =>
                             {

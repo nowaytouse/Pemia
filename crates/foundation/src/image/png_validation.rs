@@ -19,6 +19,10 @@ pub const PNG_LOSSLESS_JXL_EFFORT: u8 = 10;
 /// Unaccounted bytes cannot be silently discarded when archiving a PNG.
 pub const PNG_TRAILING_DATA: &str = "PNG has trailing data after IEND";
 pub const PNG_EDIT_DATA: &str = "PNG has trailing data after IEND (Samsung SEF edit history cannot be preserved in a static image)";
+pub const PNG_EXTRA_IEND: &str =
+    "PNG has trailing data after IEND (additional data around a second PNG end marker)";
+pub const PNG_RANGE_HINTS: &str =
+    "PNG has trailing data after IEND (offset and length labels may refer to byte ranges)";
 
 // Bound the additional scan for proven NUL padding on static inputs.
 const MAX_ZERO_PADDING: usize = 1024 * 1024;
@@ -566,18 +570,21 @@ fn needs_trailer_packet(tail: &[u8]) -> Result<bool> {
         return Ok(true);
     }
     let reason = if tail.starts_with(PNG_SIGNATURE) {
-        "additional PNG signature"
+        format!("{PNG_TRAILING_DATA} (additional PNG signature)")
     } else if tail.len() > MAX_ZERO_PADDING {
-        "trailer exceeds padding scan limit"
+        format!("{PNG_TRAILING_DATA} (trailer exceeds padding scan limit)")
     } else if tail.ends_with(b"SEFT") && tail.windows(4).any(|v| v == b"SEFH") {
         // An edit record may refer to the original by hash. Never treat it as capture metadata.
         const EDIT: &[u8] = b"\0\0\xa1\x0b\x18\0\0\0PhotoEditor_Re_Edit_Data";
         if tail.windows(EDIT.len()).any(|v| v == EDIT) {
-            return Err(invalid_png(PNG_EDIT_DATA));
+            PNG_EDIT_DATA.to_owned()
+        } else {
+            format!(
+                "{PNG_TRAILING_DATA} (SEF directory contains invalid, unsupported or non-static records)"
+            )
         }
-        "SEF directory contains invalid, unsupported or non-static records"
     } else if tail.windows(EMPTY_IEND.len()).any(|v| v == EMPTY_IEND) {
-        "additional data around a second PNG end marker"
+        PNG_EXTRA_IEND.to_owned()
     } else if tail
         .windows(8)
         .any(|v| v.eq_ignore_ascii_case(b"\"offset\""))
@@ -585,16 +592,16 @@ fn needs_trailer_packet(tail: &[u8]) -> Result<bool> {
             .windows(8)
             .any(|v| v.eq_ignore_ascii_case(b"\"length\""))
     {
-        "trailer references byte ranges that cannot be safely relocated"
+        PNG_RANGE_HINTS.to_owned()
     } else {
-        "unrecognized nonzero trailer"
+        format!("{PNG_TRAILING_DATA} (unrecognized nonzero trailer)")
     };
     tracing::debug!(
         trailer_bytes = tail.len(),
         reason,
         "Retaining PNG with trailing data"
     );
-    Err(invalid_png(format!("{PNG_TRAILING_DATA} ({reason})")))
+    Err(invalid_png(reason))
 }
 
 pub(crate) fn archive_trailer(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -1380,11 +1387,8 @@ mod tests {
         let capture = b"\0\0\x51\x0c\x14\0\0\0Samsung_Capture_InfoCapture testSEFH\x6a\0\0\0\x01\0\0\0\0\0\x51\x0c\x28\0\0\0\x28\0\0\0\x18\0\0\0SEFT";
         for (tail, detail) in [
             (b"SEFHotherSEFT".as_slice(), "SEF directory"),
-            (
-                &[b"data".as_slice(), EMPTY_IEND].concat(),
-                "second PNG end marker",
-            ),
-            (br#"[{"Offset":0,"Length":1}]"#, "byte ranges"),
+            (&[b"data".as_slice(), EMPTY_IEND].concat(), PNG_EXTRA_IEND),
+            (br#"[{"Offset":0,"Length":1}]"#, PNG_RANGE_HINTS),
         ] {
             let error = needs_trailer_packet(tail).unwrap_err().to_string();
             assert!(error.contains(PNG_TRAILING_DATA) && error.contains(detail));

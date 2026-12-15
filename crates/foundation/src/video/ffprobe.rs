@@ -19,6 +19,8 @@ use std::time::Duration;
 pub enum FFprobeError {
     ToolNotFound(String),
     ExecutionFailed(String),
+    AudioDecode(&'static str),
+    VideoDecode(&'static str),
     ParseError(String),
     IoError(io::Error),
 }
@@ -28,6 +30,8 @@ impl std::fmt::Display for FFprobeError {
         match self {
             Self::ToolNotFound(s) => write!(f, "Tool not found: {s}"),
             Self::ExecutionFailed(s) => write!(f, "FFprobe failed: {s}"),
+            Self::AudioDecode(reason) => write!(f, "Audio decode failed: {reason}"),
+            Self::VideoDecode(reason) => write!(f, "Video decode failed: {reason}"),
             Self::ParseError(s) => write!(f, "Parse error: {s}"),
             Self::IoError(e) => write!(f, "IO error: {e}"),
         }
@@ -606,6 +610,31 @@ pub fn hvc1_container(
     }
 }
 
+fn movie_probe_error(path: &Path, query: &'static str, stderr: &str) -> FFprobeError {
+    // Classify decoder diagnostics before adding a possibly user-controlled path.
+    for line in stderr.lines().map(str::trim) {
+        if line.starts_with("[aac @ ") {
+            return FFprobeError::AudioDecode(
+                if line.contains("Input buffer exhausted before END element found") {
+                    "AAC packet ended before its END element"
+                } else {
+                    "AAC decoder reported an error"
+                },
+            );
+        }
+        if line.starts_with("[hevc @ ") {
+            return FFprobeError::VideoDecode(
+                if line.contains("cu_qp_delta") && line.contains("outside the valid range") {
+                    "HEVC cu_qp_delta is outside the valid range"
+                } else {
+                    "HEVC decoder reported an error"
+                },
+            );
+        }
+    }
+    FFprobeError::ExecutionFailed(contextual_ffprobe_error(path, query, stderr.trim()))
+}
+
 fn hevc_inventory(path: &Path, hvc1_only: bool) -> Result<bool, FFprobeError> {
     if !is_ffprobe_available() {
         return Err(FFprobeError::ToolNotFound(
@@ -622,11 +651,11 @@ fn hevc_inventory(path: &Path, hvc1_only: bool) -> Result<bool, FFprobeError> {
         .show_format();
     let output = run_ffprobe_command(&mut command.build(), path, "QuickTime stream inventory")?;
     if !output.status.success() || !output.stderr.trim().is_empty() {
-        return Err(FFprobeError::ExecutionFailed(contextual_ffprobe_error(
+        return Err(movie_probe_error(
             path,
             "QuickTime stream inventory",
-            output.stderr.trim(),
-        )));
+            &output.stderr,
+        ));
     }
     let json: serde_json::Value = serde_json::from_str(&output.stdout)
         .map_err(|error| FFprobeError::ParseError(error.to_string()))?;
@@ -698,7 +727,7 @@ fn has_only_hevc_video(streams: &[serde_json::Value], hvc1_only: bool) -> bool {
 /// # Errors
 /// Returns an error if decoding fails or completeness cannot be established.
 pub fn validate_hevc_quicktime_mov(path: &Path) -> Result<bool, FFprobeError> {
-    Ok(is_hevc_quicktime_mov(path)? && decode_movie_frames(path)?)
+    Ok(is_hevc_quicktime_mov(path)? && decode_movie_frames(path, MoviePass::Video)?)
 }
 
 /// Return the real container only for a complete, multi-frame hvc1 movie.
@@ -711,24 +740,32 @@ pub fn validate_hvc1_video(
     let Some(kind) = hvc1_container(path)? else {
         return Ok(None);
     };
-    Ok(decode_movie_frames(path)?.then_some(kind))
+    Ok(decode_movie_frames(path, MoviePass::Audiovisual)?.then_some(kind))
 }
 
-fn movie_frame_inventory(
-    path: &Path,
-    all_samples: bool,
-) -> Result<serde_json::Value, FFprobeError> {
+#[derive(Clone, Copy)]
+enum MoviePass {
+    Video,
+    Audiovisual,
+    StoredVideo,
+}
+
+fn movie_frame_inventory(path: &Path, pass: MoviePass) -> Result<serde_json::Value, FFprobeError> {
     let mut command = crate::ffmpeg_builder::FfprobeBuilder::new();
     command
         .input(path)
         .loglevel("error")
         .print_format("json")
-        .select_streams_custom("V")
         .show_streams()
         .count_frames()
         .arg("-err_detect")
         .arg("explode");
-    if all_samples {
+    // The initial stream probe only samples audio. Decode it during the same
+    // sequential read as video so a damaged late packet cannot pass admission.
+    if !matches!(pass, MoviePass::Audiovisual) {
+        command.select_streams_custom("V");
+    }
+    if matches!(pass, MoviePass::StoredVideo) {
         command.arg("-ignore_editlist").arg("1");
     }
     let context = format!("full QuickTime video decode for {}", path.display());
@@ -736,11 +773,11 @@ fn movie_frame_inventory(
         .and_then(|process| process.wait_timeout(Duration::from_secs(3600), &context))
         .map_err(|error| FFprobeError::ExecutionFailed(format!("{context}: {error}")))?;
     if !output.status.success() || !output.stderr.trim().is_empty() {
-        return Err(FFprobeError::ExecutionFailed(contextual_ffprobe_error(
+        return Err(movie_probe_error(
             path,
             "full QuickTime video decode",
-            output.stderr.trim(),
-        )));
+            &output.stderr,
+        ));
     }
     serde_json::from_str(&output.stdout)
         .map_err(|error| FFprobeError::ParseError(error.to_string()))
@@ -781,7 +818,7 @@ fn verified_edit_list(
     if packets != declared || packets - discarded != visible {
         return Ok(false);
     }
-    let raw = movie_frame_inventory(path, true)?;
+    let raw = movie_frame_inventory(path, MoviePass::StoredVideo)?;
     let Some([track]) = raw["streams"].as_array().map(Vec::as_slice) else {
         return Ok(false);
     };
@@ -790,11 +827,31 @@ fn verified_edit_list(
         && parse_u64_string_field(&track["nb_read_frames"]) == Some(declared))
 }
 
-fn decode_movie_frames(path: &Path) -> Result<bool, FFprobeError> {
-    let json = movie_frame_inventory(path, false)?;
+fn decode_movie_frames(path: &Path, pass: MoviePass) -> Result<bool, FFprobeError> {
+    let json = movie_frame_inventory(path, pass)?;
     let streams = json["streams"]
         .as_array()
         .ok_or_else(|| FFprobeError::ParseError("missing decoded stream inventory".into()))?;
+    let mut video = Vec::new();
+    for stream in streams {
+        match stream["codec_type"].as_str() {
+            Some("video") if stream["disposition"]["attached_pic"].as_u64() == Some(0) => {
+                video.push(stream);
+            }
+            Some("audio")
+                if parse_u64_string_field(&stream["nb_read_frames"]).unwrap_or(0) == 0 =>
+            {
+                return Err(FFprobeError::AudioDecode("no decodable audio frames"));
+            }
+            None => {
+                return Err(FFprobeError::ParseError(
+                    "missing decoded stream type".into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    let streams = video.as_slice();
     if streams.is_empty() {
         return Err(FFprobeError::ParseError(
             "expected decoded video streams".into(),
@@ -3034,6 +3091,12 @@ mod tests {
                     "lavfi",
                     "-i",
                     "testsrc2=s=96x64:r=10",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=48000",
+                    "-c:a",
+                    "aac",
                     "-t",
                     "2",
                     "-c:v",
@@ -3050,6 +3113,37 @@ mod tests {
                 .unwrap()
                 .success()
         );
+        assert!(super::validate_hvc1_video(&edited).unwrap().is_some());
+        let packets = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_packets",
+                "-show_entries",
+                "packet=pos,size",
+                "-of",
+                "json",
+            ])
+            .arg(&edited)
+            .output()
+            .unwrap();
+        assert!(packets.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&packets.stdout).unwrap();
+        let audio = json["packets"].as_array().unwrap();
+        let late = &audio[audio.len() * 3 / 4];
+        let pos = late["pos"].as_str().unwrap().parse::<usize>().unwrap();
+        let size = late["size"].as_str().unwrap().parse::<usize>().unwrap();
+        let mut data = std::fs::read(&edited).unwrap();
+        data[pos..pos + size].fill(0);
+        let damaged = dir.path().join("late-audio.mp4");
+        std::fs::write(&damaged, data).unwrap();
+        assert!(super::hvc1_container(&damaged).unwrap().is_some());
+        assert!(matches!(
+            super::validate_hvc1_video(&damaged),
+            Err(super::FFprobeError::AudioDecode(_))
+        ));
         let trimmed = dir.path().join("trim.mp4");
         assert!(
             Command::new("ffmpeg")

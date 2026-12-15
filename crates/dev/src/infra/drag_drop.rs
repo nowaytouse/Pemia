@@ -1498,6 +1498,22 @@ fn fast_img_delivery_matches(
     output: &Path,
     photos: bool,
 ) -> bool {
+    fast_img_delivery_scope_matches(report, stats, source, output, photos)
+        && (report["primary_verification_complete"].as_bool() == Some(true)
+            || (photos
+                && report["encoded"].as_u64() == Some(0)
+                && report["retained_delivery_complete"].as_bool() == Some(true)))
+        && (report["primary_cleanup_complete"].as_bool() == Some(true)
+            || report["retained_delivery_complete"].as_bool() == Some(true))
+}
+
+fn fast_img_delivery_scope_matches(
+    report: &Value,
+    stats: &crate::infra::process_stream::ProcessorStats,
+    source: &Path,
+    output: &Path,
+    photos: bool,
+) -> bool {
     let Ok(succeeded) = u64::try_from(stats.succeeded) else {
         return false;
     };
@@ -1515,12 +1531,6 @@ fn fast_img_delivery_matches(
     delivered
         && report["source_directory"].as_str().map(Path::new) == Some(source)
         && report["output_directory"].as_str().map(Path::new) == Some(output)
-        && (report["primary_verification_complete"].as_bool() == Some(true)
-            || (photos
-                && encoded == 0
-                && report["retained_delivery_complete"].as_bool() == Some(true)))
-        && (report["primary_cleanup_complete"].as_bool() == Some(true)
-            || report["retained_delivery_complete"].as_bool() == Some(true))
 }
 
 /// Display evidence only; does not authorize output cleanup or retry.
@@ -1589,15 +1599,29 @@ pub fn fast_img_partial_delivery_presentation(
         || verified.as_u64() != Some(failed)
         || !reason.is_null()
         || !verification_error.is_null();
+    // Original-only imports have no encoded-output gate. Their own proof can
+    // explain a partial result, never authorize cleanup of the working copy.
+    let originals_complete = photos
+        && original_count == succeeded
+        && original["source_cleanup_confirmed"].as_u64() == Some(succeeded)
+        && report["primary_verification_complete"].as_bool() == Some(false)
+        && report["primary_cleanup_complete"].as_bool() == Some(true)
+        && report["original_verification_deferred"].as_bool() == Some(false)
+        && report["verification_deferred"].as_bool() == Some(false)
+        && report["source_retained"]
+            .as_u64()
+            .is_some_and(|n| n >= failed)
+        && !retention_unverified
+        && fast_img_delivery_scope_matches(&report, stats, source, output, photos);
     stats.succeeded > 0
-        && fast_img_delivery_matches(&report, stats, source, output, photos)
+        && (originals_complete || fast_img_delivery_matches(&report, stats, source, output, photos))
         && report["encoded"]
             .as_u64()
             .and_then(|count| count.checked_add(original_count))
             == Some(succeeded)
         && report["photos_delivery_deferred"].as_bool() == Some(false)
         && finalization.is_null()
-        && (retention_unverified || outside_checkpoint > 0)
+        && (originals_complete || retention_unverified || outside_checkpoint > 0)
 }
 
 pub fn fast_img_retained_only_verified(

@@ -1030,7 +1030,11 @@ fn run_scheduled_workers(
         update_terminal_title(started.elapsed());
         let media = ResultMedia::for_command(&args.mode, &command);
         draw_separator(&command_phase_label(&command.program, media));
-        let pipeline = command.pipeline_label();
+        // Regular VID shares the img executable. Report the requested media here.
+        let pipeline = match media {
+            Some(ResultMedia::Vid) => "VID",
+            _ => command.pipeline_label(),
+        };
         let command_error_mode = match pipeline {
             "IMG" => image_error_mode,
             "VID" => video_error_mode,
@@ -1073,10 +1077,7 @@ fn run_scheduled_workers(
                     && command.args.first().is_some_and(|action| action == "run")
                     && child_pending.is_some_and(|pending| pending > 0)
                 {
-                    bail!(
-                        "{} command left files unprocessed",
-                        command.pipeline_label()
-                    );
+                    bail!("{pipeline} command left files unprocessed");
                 }
                 if child_result_needs_error(
                     dry_run,
@@ -1088,16 +1089,11 @@ fn run_scheduled_workers(
                         CompletedWithFileFailures::LocalGifInspection(child_failed).into()
                     } else if child_counts_complete {
                         anyhow::anyhow!(
-                            "{} command exited with code {} and reported {} failed file(s)",
-                            command.pipeline_label(),
-                            child_exit_code,
-                            child_failed
+                            "{pipeline} command exited with code {child_exit_code} and reported {child_failed} failed file(s)"
                         )
                     } else {
                         anyhow::anyhow!(
-                            "{} command exited with code {}; final file counts are incomplete or invalid",
-                            command.pipeline_label(),
-                            child_exit_code
+                            "{pipeline} command exited with code {child_exit_code}; final file counts are incomplete or invalid"
                         )
                     };
                     if !child_counts_complete
@@ -5428,6 +5424,36 @@ mod tests {
         complete_proof["source_retained"] = 2.into();
         complete_proof["failures_outside_retry_inventory"] = 1.into();
         assert!(classify(&complete_proof));
+        let mut originals = complete_proof.clone();
+        originals["encoded"] = 0.into();
+        originals["primary_verification_complete"] = false.into();
+        originals["original_verification_deferred"] = false.into();
+        originals["verification_deferred"] = false.into();
+        originals["original_delivery"] =
+            serde_json::json!({"photos_verified":12,"source_cleanup_confirmed":12});
+        assert!(classify(&originals));
+        assert!(
+            fast_img_partial_cleanup_verified(
+                &format!("MFB_FAST_IMG_RESULT={originals}"),
+                &stats,
+                Path::new("/source"),
+                Path::new("/output"),
+                true,
+            )
+            .is_none()
+        );
+        for (key, value) in [
+            ("failed_sources_verified", 1.into()),
+            ("original_verification_deferred", true.into()),
+            ("primary_cleanup_complete", false.into()),
+            ("source_directory", "/wrong".into()),
+        ] {
+            let mut invalid = originals.clone();
+            invalid[key] = value;
+            assert!(!classify(&invalid), "{key}");
+        }
+        originals["original_delivery"]["source_cleanup_confirmed"] = 11.into();
+        assert!(!classify(&originals));
         assert_eq!(
             fast_img_partial_cleanup_verified(
                 &format!("MFB_FAST_IMG_RESULT={complete_proof}"),

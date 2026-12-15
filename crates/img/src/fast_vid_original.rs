@@ -164,9 +164,9 @@ pub(super) fn verify_local(
             Ok(OriginalProbe::Ignored(reason)) => ignored.push((path.to_owned(), reason)),
             Err(error) => {
                 failed += 1;
-                let reason = error.to_string();
-                let hash = gif_failure_code(&reason).and_then(|_| source.content_blake3().ok());
-                report_admission_failure(path, &rel, &reason, hash.as_deref());
+                let hash =
+                    admission_failure_code(&error).and_then(|_| source.content_blake3().ok());
+                report_admission_failure(path, &rel, &error, hash.as_deref());
             }
         }
         Ok(())
@@ -426,7 +426,7 @@ pub(super) fn scan_originals(
             Err(error) => {
                 let rel = fast_img_relative_key(path, root, "Fast VID original")
                     .map_err(anyhow::Error::msg)?;
-                record_failure(&mut failures, source, &rel, &error.to_string());
+                record_failure(&mut failures, source, &rel, &error);
             }
         }
         Ok(())
@@ -459,7 +459,7 @@ pub(super) fn scan_originals(
                 format,
                 blake3,
             }),
-            Err(error) => record_failure(&mut failures, source, &rel, &error.to_string()),
+            Err(error) => record_failure(&mut failures, source, &rel, &error),
         }
     }
     sidecars.verify_unchanged()?;
@@ -495,7 +495,7 @@ fn record_failure(
     failures: &mut ProbeFailures,
     source: &AdmittedImageFile,
     rel: &str,
-    reason: &str,
+    error: &anyhow::Error,
 ) {
     failures.total += 1;
     match source.content_blake3() {
@@ -509,7 +509,7 @@ fn record_failure(
     report_admission_failure(
         source.path(),
         rel,
-        reason,
+        error,
         failures.hashes.get(rel).map(String::as_str),
     );
 }
@@ -519,20 +519,32 @@ pub(super) fn gif_failure_code(reason: &str) -> Option<&'static str> {
         "End-Code Not Found" => Some("gif_missing_end_code"),
         "additional non-padding data follows the GIF trailer" => Some("gif_trailing_data"),
         "GIF palette index out of bounds" => Some("gif_palette_index"),
+        "unknown block type encountered" => Some("gif_unknown_block"),
+        "Unexpected End of File" => Some("gif_incomplete"),
         _ => None,
     }
 }
 
-fn report_admission_failure(path: &Path, rel: &str, reason: &str, hash: Option<&str>) {
+fn admission_failure_code(error: &anyhow::Error) -> Option<&'static str> {
+    use foundation::ffprobe::FFprobeError;
+    match error.downcast_ref::<FFprobeError>() {
+        Some(FFprobeError::AudioDecode(_)) => Some("movie_audio_decode"),
+        Some(FFprobeError::VideoDecode(_)) => Some("movie_video_decode"),
+        _ => gif_failure_code(&error.to_string()),
+    }
+}
+
+fn report_admission_failure(path: &Path, rel: &str, error: &anyhow::Error, hash: Option<&str>) {
+    let reason = error.to_string();
     super::log_file_failure_with_source_hash(
         "img",
         path,
-        reason,
-        gif_failure_code(reason),
+        &reason,
+        admission_failure_code(error),
         super::FileFailurePhase::Admission,
         hash,
     );
-    println!("{}", fast_img_file_failure_line(rel, reason));
+    println!("{}", fast_img_file_failure_line(rel, &reason));
 }
 
 #[cfg(test)]
@@ -560,6 +572,8 @@ mod tests {
                 "gif_missing_end_code",
             ),
             (FRAME, b";payload", "gif_trailing_data"),
+            (FRAME, b"?;", "gif_unknown_block"),
+            (FRAME, b"", "gif_incomplete"),
             (bad_index.as_slice(), b";", "gif_palette_index"),
         ] {
             fs::write(&path, [HEADER, FRAME, frame, trailer].concat())?;

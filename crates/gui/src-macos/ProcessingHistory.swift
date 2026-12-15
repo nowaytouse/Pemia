@@ -106,7 +106,15 @@ struct HistoryFileFailure: Codable, Hashable {
         if failure_phase == .admission, detected_format == .gif {
             switch reason_code {
             case "gif_trailing_data": return localized("history.file_failure.retry.gif_trailing_data")
-            case "gif_missing_end_code", "gif_palette_index": return localized("history.file_failure.retry.gif_invalid_frame")
+            case "gif_missing_end_code", "gif_palette_index", "gif_unknown_block", "gif_incomplete":
+                return localized("history.file_failure.retry.gif_invalid_frame")
+            default: break
+            }
+        }
+        if failure_phase == .admission, detected_format == .mp4 || detected_format == .mov {
+            switch reason_code {
+            case "movie_audio_decode": return localized("history.file_failure.retry.movie_audio_decode")
+            case "movie_video_decode": return localized("history.file_failure.retry.movie_video_decode")
             default: break
             }
         }
@@ -125,7 +133,7 @@ struct HistoryFileFailure: Codable, Hashable {
         }
         if failure_phase == .admission, detected_format == .png {
             switch reason_code {
-            case "png_trailing_data": return localized("history.file_failure.retry.png_trailing_data")
+            case "png_trailing_data", "png_extra_iend", "png_range_hints": return localized("history.file_failure.retry.png_trailing_data")
             case "png_edit_data": return localized("history.file_failure.retry.png_edit_data")
             case "png_crc_mismatch": return localized("history.file_failure.retry.png_crc_mismatch")
             default: break
@@ -148,12 +156,24 @@ struct HistoryFileFailure: Codable, Hashable {
             localized("history.file_failure.reason.gif_trailing_data")
         case "gif_palette_index" where failure_phase == .admission && detected_format == .gif:
             localized("history.file_failure.reason.gif_palette_index")
+        case "gif_unknown_block" where failure_phase == .admission && detected_format == .gif:
+            localized("history.file_failure.reason.gif_unknown_block")
+        case "gif_incomplete" where failure_phase == .admission && detected_format == .gif:
+            localized("history.file_failure.reason.gif_incomplete")
+        case "movie_audio_decode" where failure_phase == .admission && (detected_format == .mp4 || detected_format == .mov):
+            localized("history.file_failure.reason.movie_audio_decode")
+        case "movie_video_decode" where failure_phase == .admission && (detected_format == .mp4 || detected_format == .mov):
+            localized("history.file_failure.reason.movie_video_decode")
         case "gif_xmp_damaged" where failure_phase == .metadataPreparation && detected_format == .gif:
             localized("history.file_failure.reason.gif_xmp_damaged")
         case "png_edit_data" where failure_phase == .admission && detected_format == .png:
             localized("history.file_failure.reason.png_edit_data")
         case "png_crc_mismatch" where failure_phase == .admission && detected_format == .png:
             localized("history.file_failure.reason.png_crc_mismatch")
+        case "png_extra_iend" where failure_phase == .admission && detected_format == .png:
+            localized("history.file_failure.reason.png_extra_iend")
+        case "png_range_hints" where failure_phase == .admission && detected_format == .png:
+            localized("history.file_failure.reason.png_range_hints")
         case "png_trailing_data" where failure_phase == .admission:
             localized("history.file_failure.reason.png_trailing_data")
         case "avif_grid_dimensions" where failure_phase == .admission:
@@ -1028,7 +1048,13 @@ struct FastImgDeliveryReceipt: Codable, Equatable {
         succeeded > 0 && failed > 0 && unprocessed == 0 && photosVerified == succeeded
             && processingCountTotal([encoded, originalDelivery?.photosVerified ?? 0]) == succeeded
             && failedSourcesRetained == failed && failedSourcesVerified == failed
-            && failedSourceVerificationError == nil && primaryVerificationComplete == true
+            && failedSourceVerificationError == nil
+            && (primaryVerificationComplete == true
+                || (primaryVerificationComplete == false && confirmedPureOriginalDelivery
+                    && primaryCleanupComplete && originalDelivery?.sourceCleanupConfirmed == succeeded
+                    && verificationDeferred == false && originalVerificationDeferred == false
+                    && photosDeliveryDeferred == false && retentionUnknownReason == nil
+                    && (sourceRetained ?? -1) >= failed))
             && (primaryCleanupComplete || retainedDeliveryComplete == true)
             && finalizationError == nil && !isDeferred && !isRetainedOnly
     }
@@ -9112,6 +9138,19 @@ func runProcessingHistorySelfTests() throws {
         && exactMixed.statusLabel.contains(localized("result.mixed_delivery_facts", "2", "69"))
         && exactMixed.fastDeliveries.first?.allFailedSourcesEligibleForRetry == false,
         "History lost mixed delivery evidence or granted retry eligibility")
+    var originalOnly = mixedReceipt
+    originalOnly.merge(["encoded": 0, "primary_verification_complete": false,
+        "source_retained": 69, "retention_unknown_reason": NSNull(),
+        "verification_deferred": false, "original_verification_deferred": false,
+        "original_delivery": ["photos_verified": 2, "source_cleanup_confirmed": 2]] as [String: Any]) { _, new in new }
+    let originalMixed = try parsed([deferredContext, quarantineCleanup,
+        payload("MFB_HISTORY_FAST_IMG_RESULT", originalOnly), payload("MFB_HISTORY_SUMMARY", exactMixedSummary), exactMixedEnd]).entries[0]
+    try require(originalMixed.hasMixedDeliveryFacts && originalMixed.fastDeliveries.first?.allFailedSourcesEligibleForRetry == false,
+        "Verified originals should not require an encoded-output receipt or extend retry eligibility")
+    originalOnly["original_delivery"] = ["photos_verified": 2, "source_cleanup_confirmed": 1]
+    try require(try !parsed([deferredContext, quarantineCleanup,
+        payload("MFB_HISTORY_FAST_IMG_RESULT", originalOnly), payload("MFB_HISTORY_SUMMARY", exactMixedSummary), exactMixedEnd]).entries[0].hasMixedDeliveryFacts,
+        "History overstated partial original cleanup")
     mixedReceipt["failed_sources_verified"] = 68
     let unprovenMixed = try parsed([deferredContext, quarantineCleanup,
         payload("MFB_HISTORY_FAST_IMG_RESULT", mixedReceipt), payload("MFB_HISTORY_SUMMARY", exactMixedSummary), exactMixedEnd]).entries[0]
@@ -11270,17 +11309,25 @@ func runProcessingHistorySelfTests() throws {
                 && gridFailure?.retryGuidance == localized("history.file_failure.retry.avif_grid_dimensions"),
                 "AVIF grid admission lost its failure reason or recovery instructions")
     for (code, format, phase) in [("jpeg_decode_rejected", "jpeg", "encode_or_publish"),
+                                 ("movie_audio_decode", "mp4", "admission"),
+                                 ("movie_video_decode", "mov", "admission"),
                                  ("gif_xmp_damaged", "gif", "metadata_preparation"),
                                  ("png_edit_data", "png", "admission"), ("png_crc_mismatch", "png", "admission")] {
         var fields = markerValue.merging(["failure_phase": phase, "reason_code": code, "detected_format": format]) { _, new in new }
         let failure = try HistoryFileFailure.decode(payload("MFB_FILE_FAILURE", fields))
         try require(failure?.userReason == localized("history.file_failure.reason.\(code)")
                     && failure?.retryGuidance == localized("history.file_failure.retry.\(code)"), "Missing media recovery guidance")
-        fields["detected_format"] = "mp4"
+        fields["detected_format"] = "webp"
         try require(try HistoryFileFailure.decode(payload("MFB_FILE_FAILURE", fields))?.retryGuidance == localized("history.file_failure.retry.unknown"),
                     "Media recovery guidance requires matching format evidence")
     }
-    for code in ["gif_missing_end_code", "gif_trailing_data", "gif_palette_index"] {
+    for code in ["png_extra_iend", "png_range_hints"] {
+        let fields = markerValue.merging(["failure_phase": "admission", "reason_code": code, "detected_format": "png"]) { _, new in new }
+        let failure = try HistoryFileFailure.decode(payload("MFB_FILE_FAILURE", fields))
+        try require(failure?.userReason == localized("history.file_failure.reason.\(code)")
+                    && failure?.retryGuidance == localized("history.file_failure.retry.png_trailing_data"), "Lost PNG trailer evidence")
+    }
+    for code in ["gif_missing_end_code", "gif_trailing_data", "gif_palette_index", "gif_unknown_block", "gif_incomplete"] {
         var gif = markerValue.merging(["failure_phase": "admission", "reason_code": code, "detected_format": "gif"]) { _, new in new }
         let failure = try HistoryFileFailure.decode(payload("MFB_FILE_FAILURE", gif))
         let retry = code == "gif_trailing_data" ? code : "gif_invalid_frame"

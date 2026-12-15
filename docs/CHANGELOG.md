@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- VID checks audio during full hvc1 playback verification. History distinguishes audio errors, video errors, incomplete GIFs and unrecognized GIF blocks. IMG distinguishes extra PNG end markers from possible references to other bytes in the file.
+- Photos history shows verified original imports alongside retained failures even when no files were encoded. Rejected originals with verified retention no longer imply a failed output cleanup.
+
 - VID recognizes an exact GIF checksum suffix and verifies it again after XMP merging. Resume distinguishes files outside the saved task from unsupported formats.
 - IMG includes admission failures in the final count when no output was produced. A verified retention report cannot authorize cleanup. History identifies damaged GIF metadata, Samsung PNG edits and PNG checksum failures.
 
