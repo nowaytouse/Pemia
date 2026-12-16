@@ -14,7 +14,7 @@ use crate::builder_base::ToolBuilder;
 use anyhow::Context;
 use rug::Rational;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -63,7 +63,8 @@ pub struct Info {
 /// Strict packet-payload measurement for a video delivery decision.
 ///
 /// Unlike [`Info`], this value cannot be produced from a bitrate or container
-/// estimate: it is the sum of ffprobe-reported video and audio packet bytes.
+/// estimate. Movies use packet sizes. Animated image containers use their
+/// encoded payload because demuxers may include comments and XMP in packets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StrictPureMediaMeasurement {
     pub video_packet_bytes: u64,
@@ -126,6 +127,7 @@ pub fn strict_pure_media_measurement_from_info(
 enum PacketStreamKind {
     Video,
     Audio,
+    Other,
 }
 
 fn parse_packet_payload_row(line: &str) -> Result<(u32, u64), String> {
@@ -147,6 +149,27 @@ fn parse_packet_payload_row(line: &str) -> Result<(u32, u64), String> {
     Ok((stream_index, size))
 }
 
+/// Sum actual palette and encoded LZW bytes, excluding comments, XMP and
+/// sub-block framing. Never allocate the decompressed image to measure it.
+pub(crate) fn gif_payload_bytes(path: &Path) -> anyhow::Result<u64> {
+    let mut options = gif::DecodeOptions::new();
+    options.skip_frame_decoding(true);
+    let mut reader = options.read_info(std::fs::File::open(path)?)?;
+    let mut size = reader.global_palette().map_or(0, <[u8]>::len);
+    let mut has_frame = false;
+    while let Some(frame) = reader.read_next_frame()? {
+        // Compressed buffers begin with one byte for the minimum code size.
+        anyhow::ensure!(frame.buffer.len() > 1, "empty GIF image payload");
+        size = size
+            .checked_add(frame.buffer.len())
+            .and_then(|sum| sum.checked_add(frame.palette.as_ref().map_or(0, Vec::len)))
+            .context("GIF payload size overflow")?;
+        has_frame = true;
+    }
+    anyhow::ensure!(has_frame, "GIF lacks image frames");
+    Ok(u64::try_from(size)?)
+}
+
 /// Measure video and audio packet payload bytes without using container ratios,
 /// metadata margins, or bitrate-duration estimates.
 ///
@@ -157,21 +180,26 @@ fn parse_packet_payload_row(line: &str) -> Result<(u32, u64), String> {
 /// Returns an error if ffprobe cannot identify streams, packet output is
 /// malformed, the scan times out, or no video payload is present.
 pub fn measure_strict_pure_media(path: &Path) -> anyhow::Result<StrictPureMediaMeasurement> {
+    use crate::image::format_detect::{FormatKind, detect_true_format};
+
     let total_file_size = crate::io_utils::metadata_with_retry(path)
         .map_err(|err| anyhow::anyhow!("read media size for {}: {err}", path.display()))?
         .len();
-    let stream_kinds = strict_stream_kinds(path)?;
-    let (video_packet_bytes, audio_packet_bytes, video_packets) =
-        scan_packet_payload_bytes(path, &stream_kinds)?;
+    let format = detect_true_format(path).map_err(|error| anyhow::anyhow!("{error}"))?;
+    let (video_packet_bytes, audio_packet_bytes) = match format {
+        FormatKind::Gif | FormatKind::WebP | FormatKind::Png | FormatKind::Jxl => {
+            (crate::image::static_payload::measure_as(path, format)?, 0)
+        }
+        _ => scan_packet_payload_bytes(path, strict_stream_kinds(path)?)?,
+    };
     video_packet_bytes
         .checked_add(audio_packet_bytes)
-        .ok_or_else(|| anyhow::anyhow!("strict pure-media packet byte total overflow"))?;
-    if video_packets == 0 {
-        anyhow::bail!(
-            "strict pure-media measurement found no video packets in {}",
-            path.display()
-        );
-    }
+        .context("strict pure-media packet byte total overflow")?;
+    anyhow::ensure!(
+        video_packet_bytes > 0,
+        "no video payload in {}",
+        path.display()
+    );
     Ok(StrictPureMediaMeasurement {
         video_packet_bytes,
         audio_packet_bytes,
@@ -186,9 +214,9 @@ fn strict_stream_kinds(path: &Path) -> anyhow::Result<BTreeMap<u32, PacketStream
             "-v",
             "error",
             "-show_entries",
-            "stream=index,codec_type",
+            "stream=index,codec_type:stream_disposition=attached_pic,timed_thumbnails",
             "-of",
-            "csv=p=0",
+            "json",
         ])
         .arg(path);
     let context = format!("strict pure-media stream map for {}", path.display());
@@ -199,40 +227,62 @@ fn strict_stream_kinds(path: &Path) -> anyhow::Result<BTreeMap<u32, PacketStream
             &context,
         )
         .map_err(|err| anyhow::anyhow!("{context}: {err}"))?;
-    if !output.status.success() {
+    // With -v error, even exit code zero may carry a partial-read diagnostic.
+    if !output.status.success() || !output.stderr.trim().is_empty() {
         anyhow::bail!(
-            "{context}: ffprobe exited {:?}: {}",
+            "{context}: ffprobe failed (exit {:?}): {}",
             output.status.code(),
             output.stderr
         );
     }
 
+    parse_stream_kinds(&output.stdout).context(context)
+}
+
+fn parse_stream_kinds(json: &str) -> anyhow::Result<BTreeMap<u32, PacketStreamKind>> {
+    #[derive(Deserialize)]
+    struct StreamMap {
+        streams: Vec<Stream>,
+    }
+    #[derive(Deserialize)]
+    struct Stream {
+        index: u32,
+        codec_type: String,
+        disposition: Disposition,
+    }
+    #[derive(Deserialize)]
+    struct Disposition {
+        attached_pic: u8,
+        timed_thumbnails: u8,
+    }
+
     let mut kinds = BTreeMap::new();
-    for line in output.stdout.lines().filter(|line| !line.trim().is_empty()) {
-        let Some((index, codec_type)) = line.split_once(',') else {
-            anyhow::bail!("{context}: malformed stream row {line:?}");
-        };
-        let index = index
-            .trim()
-            .parse::<u32>()
-            .map_err(|err| anyhow::anyhow!("{context}: invalid stream index {index:?}: {err}"))?;
-        let kind = match codec_type.trim() {
-            "video" => PacketStreamKind::Video,
+    for stream in serde_json::from_str::<StreamMap>(json)?.streams {
+        let kind = match stream.codec_type.as_str() {
+            "video"
+                if stream.disposition.attached_pic == 0
+                    && stream.disposition.timed_thumbnails == 0 =>
+            {
+                PacketStreamKind::Video
+            }
             "audio" => PacketStreamKind::Audio,
-            _ => continue,
+            _ => PacketStreamKind::Other,
         };
-        kinds.insert(index, kind);
+        anyhow::ensure!(
+            kinds.insert(stream.index, kind).is_none(),
+            "duplicate stream index"
+        );
     }
     if !kinds.values().any(|kind| *kind == PacketStreamKind::Video) {
-        anyhow::bail!("{context}: no video stream");
+        anyhow::bail!("no video stream");
     }
     Ok(kinds)
 }
 
 fn scan_packet_payload_bytes(
     path: &Path,
-    stream_kinds: &BTreeMap<u32, PacketStreamKind>,
-) -> anyhow::Result<(u64, u64, u64)> {
+    stream_kinds: BTreeMap<u32, PacketStreamKind>,
+) -> anyhow::Result<(u64, u64)> {
     let stderr_capture = crate::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
         "ffprobe_packet_scan_stderr",
         None,
@@ -265,11 +315,13 @@ fn scan_packet_payload_bytes(
         .stdout
         .take()
         .ok_or_else(|| anyhow::anyhow!("{context}: ffprobe stdout unavailable"))?;
-    let stream_kinds = stream_kinds.clone();
-    let reader = thread::spawn(move || -> anyhow::Result<(u64, u64, u64)> {
+    let reader = thread::spawn(move || -> anyhow::Result<(u64, u64)> {
         let mut video_bytes = 0u64;
         let mut audio_bytes = 0u64;
-        let mut video_packets = 0u64;
+        let mut missing: BTreeSet<_> = stream_kinds
+            .iter()
+            .filter_map(|(&index, &kind)| (kind != PacketStreamKind::Other).then_some(index))
+            .collect();
         let mut first_error = None;
         for line in BufReader::new(stdout).lines() {
             let line = match line {
@@ -289,6 +341,9 @@ fn scan_packet_payload_bytes(
                     continue;
                 }
             };
+            if size > 0 && !missing.is_empty() {
+                missing.remove(&stream_index);
+            }
             match stream_kinds.get(&stream_index) {
                 Some(PacketStreamKind::Video) => {
                     let Some(next_bytes) = video_bytes.checked_add(size) else {
@@ -296,12 +351,7 @@ fn scan_packet_payload_bytes(
                             .get_or_insert_with(|| "video packet byte total overflow".into());
                         break;
                     };
-                    let Some(next_packets) = video_packets.checked_add(1) else {
-                        first_error.get_or_insert_with(|| "video packet count overflow".into());
-                        break;
-                    };
                     video_bytes = next_bytes;
-                    video_packets = next_packets;
                 }
                 Some(PacketStreamKind::Audio) => {
                     let Some(next_bytes) = audio_bytes.checked_add(size) else {
@@ -311,13 +361,22 @@ fn scan_packet_payload_bytes(
                     };
                     audio_bytes = next_bytes;
                 }
-                None => {}
+                Some(PacketStreamKind::Other) => {}
+                None => {
+                    first_error.get_or_insert_with(|| {
+                        format!("packet has unmapped stream {stream_index}")
+                    });
+                }
             }
         }
         if let Some(error) = first_error {
             anyhow::bail!("{error}");
         }
-        Ok((video_bytes, audio_bytes, video_packets))
+        anyhow::ensure!(
+            missing.is_empty(),
+            "no nonempty packets for streams {missing:?}"
+        );
+        Ok((video_bytes, audio_bytes))
     });
 
     let status = crate::process_runner::wait_child_with_timeout(
@@ -332,9 +391,9 @@ fn scan_packet_payload_bytes(
     let stderr = crate::infra::logging::read_bounded_diagnostic_file(stderr_capture.path())
         .with_context(|| format!("{context}: failed to read ffprobe diagnostics"))?;
     crate::infra::logging::log_captured_process_output(&command_line, status, "", &stderr);
-    if !status.success() {
+    if !status.success() || !stderr.trim().is_empty() {
         anyhow::bail!(
-            "{context}: ffprobe exited {:?}: {}",
+            "{context}: ffprobe failed (exit {:?}): {}",
             status.code(),
             if stderr.trim().is_empty() {
                 "no diagnostic output"
@@ -795,6 +854,51 @@ mod tests {
             parse_packet_payload_row("1,493,Skip Samples,1024,0,0,0"),
             Ok((1, 493))
         );
+    }
+
+    #[test]
+    fn strict_stream_map_excludes_covers_and_timed_thumbnails() -> anyhow::Result<()> {
+        let map = parse_stream_kinds(
+            r#"{"streams":[
+            {"index":0,"codec_type":"video","disposition":{"attached_pic":0,"timed_thumbnails":0}},
+            {"index":1,"codec_type":"audio","disposition":{"attached_pic":0,"timed_thumbnails":0}},
+            {"index":2,"codec_type":"video","disposition":{"attached_pic":1,"timed_thumbnails":0}},
+            {"index":3,"codec_type":"video","disposition":{"attached_pic":0,"timed_thumbnails":1}}
+        ]}"#,
+        )?;
+        assert_eq!(map[&0], PacketStreamKind::Video);
+        assert_eq!(map[&1], PacketStreamKind::Audio);
+        assert_eq!(map[&2], PacketStreamKind::Other);
+        assert_eq!(map[&3], PacketStreamKind::Other);
+        assert!(
+            parse_stream_kinds(
+                r#"{"streams":[
+            {"index":0,"codec_type":"video","disposition":{"attached_pic":1,"timed_thumbnails":0}}
+        ]}"#
+            )
+            .is_err()
+        );
+        assert!(parse_stream_kinds(r#"{"streams":[{"index":0,"codec_type":"video"}]}"#).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn gif_payload_counts_both_palettes_and_frames_but_ignores_comments() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("animation.mp4");
+        let mut data = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff".to_vec();
+        data.extend_from_slice(b",\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0");
+        data.extend_from_slice(b",\0\0\0\0\x01\0\x01\0\x80\0\0\0\xff\0\0\x02\x02\x4c\x01\0;");
+        std::fs::write(&file, &data)?;
+        let media = measure_strict_pure_media(&file)?;
+        assert_eq!(media.pure_media_size(), 18);
+        data.pop();
+        data.extend_from_slice(b"!\xfe\x04test\0;");
+        std::fs::write(&file, &data)?;
+        let tagged = measure_strict_pure_media(&file)?;
+        assert!(tagged.total_file_size > media.total_file_size);
+        assert_eq!(tagged.pure_media_size(), media.pure_media_size());
+        Ok(())
     }
 
     #[test]

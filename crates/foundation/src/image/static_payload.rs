@@ -34,18 +34,17 @@ pub fn measure_as(path: &Path, format: FormatKind) -> anyhow::Result<u64> {
         FormatKind::Jpeg => jpeg(path),
         FormatKind::Tiff => super::image_formats::tiff_family::measure_encoded_bytes(path),
         FormatKind::Png => png(path),
-        FormatKind::Avif | FormatKind::Heic | FormatKind::Heif => isobmff_mdat(path),
+        FormatKind::Avif | FormatKind::Heic | FormatKind::Heif => heif(path),
         FormatKind::Jxl => jxl(path),
-        FormatKind::WebP
-        | FormatKind::Gif
-        | FormatKind::Bmp
-        | FormatKind::Qoi
+        FormatKind::WebP => webp(path),
+        FormatKind::Gif => crate::stream_size::gif_payload_bytes(path),
+        FormatKind::Bmp | FormatKind::Pnm => super::legacy_raster::encoded_bytes(path, format),
+        FormatKind::Qoi
         | FormatKind::Jp2
         | FormatKind::Ico
         | FormatKind::Exr
         | FormatKind::Flif
         | FormatKind::Psd
-        | FormatKind::Pnm
         | FormatKind::Dds => crate::metadata::stripped_embedded_metadata_size(path)
             .map_err(|error| anyhow::anyhow!("metadata-free image measurement failed: {error}")),
         FormatKind::Mp4
@@ -225,11 +224,17 @@ pub fn png(path: &Path) -> anyhow::Result<u64> {
                 .is_some_and(|end| end <= total_size),
             "truncated PNG chunk"
         );
-        if matches!(chunk_type, b"IHDR" | b"PLTE" | b"tRNS" | b"IDAT") {
-            pure_size = pure_size
-                .checked_add(payload_size)
-                .ok_or_else(|| anyhow::anyhow!("PNG payload size overflow"))?;
-        }
+        let media_bytes = match chunk_type {
+            b"IHDR" | b"PLTE" | b"tRNS" | b"IDAT" => payload_size,
+            b"acTL" if payload_size == 8 => 8,
+            b"fcTL" if payload_size == 26 => 26,
+            b"fdAT" if payload_size >= 4 => payload_size - 4,
+            b"acTL" | b"fcTL" | b"fdAT" => anyhow::bail!("invalid APNG chunk size"),
+            _ => 0,
+        };
+        pure_size = pure_size
+            .checked_add(media_bytes)
+            .ok_or_else(|| anyhow::anyhow!("PNG payload size overflow"))?;
         saw_ihdr |= chunk_type == b"IHDR";
         saw_idat |= chunk_type == b"IDAT";
         saw_iend |= chunk_type == b"IEND";
@@ -242,16 +247,87 @@ pub fn png(path: &Path) -> anyhow::Result<u64> {
     Ok(pure_size)
 }
 
+// Count encoded color and alpha chunks only. Animation frames contain their
+// own padded RIFF chunks after the frame header. Never descend a second time.
+fn webp(path: &Path) -> anyhow::Result<u64> {
+    use anyhow::ensure;
+    fn chunks(file: &mut std::fs::File, end: u64, frame: bool) -> anyhow::Result<u64> {
+        let mut bytes = 0;
+        let mut images = 0;
+        let mut frames = 0;
+        while file.stream_position()? < end {
+            let mut header = [0; 8];
+            file.read_exact(&mut header)?;
+            let len = u64::from(u32::from_le_bytes(header[4..].try_into()?));
+            let start = file.stream_position()?;
+            let padded = len + len % 2;
+            ensure!(
+                padded <= end.saturating_sub(start) && start <= end,
+                "truncated WebP chunk"
+            );
+            match &header[..4] {
+                b"VP8 " | b"VP8L" => {
+                    ensure!(len != 0, "empty WebP frame");
+                    images += 1;
+                    bytes += len;
+                }
+                b"ALPH" => bytes += len,
+                b"ANMF" => {
+                    ensure!(!frame && len >= 16, "invalid WebP frame");
+                    file.seek(SeekFrom::Start(start + 16))?;
+                    bytes += chunks(file, start + len, true)?;
+                    frames += 1;
+                }
+                _ => {}
+            }
+            file.seek(SeekFrom::Start(start + len))?;
+            if padded != len {
+                let mut padding = [0];
+                file.read_exact(&mut padding)?;
+                ensure!(padding == [0], "nonzero WebP padding");
+            }
+        }
+        ensure!(
+            matches!((images, frames), (1, 0) | (0, 1..)),
+            "ambiguous WebP payload"
+        );
+        Ok(bytes)
+    }
+    let mut file = std::fs::File::open(path)?;
+    let mut header = [0; 12];
+    file.read_exact(&mut header)?;
+    let end = u64::from(u32::from_le_bytes(header[4..8].try_into()?)) + 8;
+    ensure!(
+        &header[..4] == b"RIFF" && &header[8..] == b"WEBP" && end == file.metadata()?.len(),
+        "invalid WebP container"
+    );
+    chunks(&mut file, end, false)
+}
+
 /// Sum `mdat` payload bytes in an AVIF/HEIF container.
 ///
 /// # Errors
 /// Returns an error for malformed boxes or a missing media payload.
 pub fn isobmff_mdat(path: &Path) -> anyhow::Result<u64> {
+    isobmff_bytes(path, false)
+}
+
+/// Sum only the coded primary picture and its auxiliary planes.
+///
+/// # Errors
+/// Missing or conflicting HEIF item locations cannot prove a saving.
+pub fn heif(path: &Path) -> anyhow::Result<u64> {
+    isobmff_bytes(path, true)
+}
+
+fn isobmff_bytes(path: &Path, image_items: bool) -> anyhow::Result<u64> {
     let total_size = std::fs::metadata(path)?.len();
     let mut file = std::fs::File::open(path)?;
     let mut offset = 0_u64;
     let mut pure_size = 0_u64;
     let mut box_count = 0_u32;
+    let mut meta = None;
+    let mut media = Vec::new();
 
     while offset < total_size {
         box_count = box_count.saturating_add(1);
@@ -279,12 +355,29 @@ pub fn isobmff_mdat(path: &Path) -> anyhow::Result<u64> {
             "invalid ISOBMFF box size"
         );
         if &header[4..8] == b"mdat" {
+            media.push(offset + header_size..offset + box_size);
             pure_size = pure_size
                 .checked_add(box_size - header_size)
                 .ok_or_else(|| anyhow::anyhow!("ISOBMFF payload size overflow"))?;
+        } else if image_items && &header[4..8] == b"meta" {
+            let len = usize::try_from(box_size - header_size)?;
+            anyhow::ensure!(
+                meta.is_none() && len <= 16 * 1024 * 1024,
+                "duplicate or excessive HEIF meta box"
+            );
+            let mut data = vec![0; len];
+            file.read_exact(&mut data)?;
+            meta = Some(data);
         }
         offset += box_size;
         file.seek(SeekFrom::Start(offset))?;
+    }
+    if image_items {
+        return meta
+            .as_deref()
+            .and_then(|data| data.strip_prefix(&[0; 4]))
+            .and_then(|data| super::image_formats::heif_items::encoded_bytes(data, &media))
+            .ok_or_else(|| anyhow::anyhow!("missing or ambiguous HEIF image item locations"));
     }
     anyhow::ensure!(pure_size > 0, "ISOBMFF container has no mdat payload");
     Ok(pure_size)
@@ -495,6 +588,103 @@ fn inspect_open_jxl_boxes(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn heif_ignores_thumbnail_metadata_and_padding_in_shared_mdat() -> anyhow::Result<()> {
+        fn boxed(kind: [u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut data = u32::try_from(body.len() + 8)
+                .unwrap()
+                .to_be_bytes()
+                .to_vec();
+            data.extend(kind);
+            data.extend(body);
+            data
+        }
+        let fixture = |metadata_offset: u32| {
+            let mut iinf = vec![0, 0, 0, 0, 0, 4];
+            let mut iloc = vec![0, 0, 0, 0, 0x44, 0, 0, 4];
+            for (id, kind, offset, len) in [
+                (1, b"av01", 8u32, 6u32),
+                (2, b"mime", metadata_offset, 17),
+                (3, b"av01", 32, 3),
+                (4, b"av01", 35, 2),
+            ] {
+                let mut info = vec![2, 0, 0, 0, 0, id, 0, 0];
+                info.extend(kind);
+                info.push(0);
+                iinf.extend(boxed(*b"infe", &info));
+                iloc.extend([0, id, 0, 0, 0, 1]);
+                iloc.extend(offset.to_be_bytes());
+                iloc.extend(len.to_be_bytes());
+            }
+            let mut refs = vec![0; 4];
+            refs.extend(boxed(*b"thmb", &[0, 3, 0, 1, 0, 1]));
+            refs.extend(boxed(*b"auxl", &[0, 4, 0, 1, 0, 1]));
+            let mut meta = vec![0; 4];
+            meta.extend(boxed(*b"pitm", &[0, 0, 0, 0, 0, 1]));
+            meta.extend(boxed(*b"iinf", &iinf));
+            meta.extend(boxed(*b"iref", &refs));
+            meta.extend(boxed(*b"iloc", &iloc));
+            [boxed(*b"mdat", &[0; 40]), boxed(*b"meta", &meta)].concat()
+        };
+        let f = tempfile::NamedTempFile::new()?;
+        std::fs::write(f.path(), fixture(14))?;
+        assert_eq!(measure_as(f.path(), FormatKind::Avif)?, 8);
+        for invalid in [13, 34, u32::MAX] {
+            std::fs::write(f.path(), fixture(invalid))?;
+            assert!(heif(f.path()).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn apng_counts_frame_payloads_without_sequence_numbers_or_text() -> anyhow::Result<()> {
+        let mut bytes = PNG_SIGNATURE.to_vec();
+        for (kind, length) in [
+            (b"IHDR", 13u32),
+            (b"acTL", 8),
+            (b"fcTL", 26),
+            (b"IDAT", 10),
+            (b"tEXt", 512),
+            (b"fcTL", 26),
+            (b"fdAT", 17),
+            (b"IEND", 0),
+        ] {
+            bytes.extend(length.to_be_bytes());
+            bytes.extend(kind);
+            bytes.resize(bytes.len() + usize::try_from(length)? + 4, 0);
+        }
+        let f = tempfile::NamedTempFile::new()?;
+        std::fs::write(f.path(), bytes)?;
+        assert_eq!(png(f.path())?, 13 + 8 + 26 * 2 + 10 + 17 - 4);
+        Ok(())
+    }
+
+    #[test]
+    fn webp_counts_alpha_and_animation_frames_without_riff_padding_or_xmp() -> anyhow::Result<()> {
+        fn chunk(kind: [u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut bytes = kind.to_vec();
+            bytes.extend(u32::try_from(payload.len()).unwrap().to_le_bytes());
+            bytes.extend(payload);
+            bytes.resize(bytes.len().next_multiple_of(2), 0);
+            bytes
+        }
+        let f = tempfile::NamedTempFile::new()?;
+        let pixels = [chunk(*b"ALPH", &[1; 3]), chunk(*b"VP8 ", &[2; 5])].concat();
+        let frame = chunk(*b"ANMF", &[&[0; 16][..], &pixels].concat());
+        for (images, expected) in [(pixels, 8), (frame.repeat(2), 16)] {
+            let mut webp = b"WEBP".to_vec();
+            webp.extend(chunk(*b"XMP ", &[0; 999]));
+            webp.extend(images);
+            let mut data = chunk(*b"RIFF", &webp);
+            std::fs::write(f.path(), &data)?;
+            assert_eq!(measure_as(f.path(), FormatKind::WebP)?, expected);
+            data.pop();
+            std::fs::write(f.path(), data)?;
+            assert!(measure_as(f.path(), FormatKind::WebP).is_err());
+        }
+        Ok(())
+    }
 
     fn synthetic_tiff(tags: &[(u16, u32)], next: u32, chunks: &[u8]) -> Vec<u8> {
         let mut data = b"II\x2a\0\x08\0\0\0".to_vec();

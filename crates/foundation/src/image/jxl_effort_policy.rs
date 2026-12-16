@@ -217,6 +217,7 @@ pub fn run_jpeg_full_effort_search_for_worker<T>(
         output,
         original_output.as_ref(),
         attempt,
+        JxlSizeBasis::CompleteFile,
         |effort, path, _| run(effort, path),
         successful,
         verify_reconstruction,
@@ -230,6 +231,35 @@ pub struct JpegFullEffortDigests {
     pub winner_blake3: String,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum JxlSizeBasis {
+    CompleteFile,
+    Codestream,
+}
+
+impl JxlSizeBasis {
+    #[must_use]
+    pub const fn for_conversion(options: &crate::conversion::ConvertOptions) -> Self {
+        if options
+            .flags
+            .contains(crate::conversion::ConvertFlags::IMAGE_PAYLOAD_ONLY)
+        {
+            Self::Codestream
+        } else {
+            Self::CompleteFile
+        }
+    }
+
+    /// # Errors
+    /// An unreadable or ambiguous codestream cannot participate in ranking.
+    pub fn measure(self, path: &std::path::Path) -> anyhow::Result<u64> {
+        match self {
+            Self::CompleteFile => Ok(std::fs::metadata(path)?.len()),
+            Self::Codestream => crate::image::static_payload::jxl(path),
+        }
+    }
+}
+
 /// Select the full-effort winner and return the exact identities verified before its rename.
 ///
 /// # Errors
@@ -239,6 +269,7 @@ pub fn run_jpeg_full_effort_search_for_worker_observed<T>(
     output: &std::path::Path,
     reserved_output: Option<&std::fs::Metadata>,
     attempt: Option<&crate::fast_img_store::JpegExecutionAttempt>,
+    basis: JxlSizeBasis,
     mut run: impl FnMut(u8, &std::path::Path, &str) -> anyhow::Result<T>,
     successful: impl Fn(&T) -> bool,
     mut verify_reconstruction: impl FnMut(&std::path::Path) -> anyhow::Result<()>,
@@ -297,7 +328,7 @@ pub fn run_jpeg_full_effort_search_for_worker_observed<T>(
                 !crate::checkpoint::files_alias_same_inode(input, &candidate)?,
                 "JPEG full effort search incomplete: e{effort} candidate aliases its source"
             );
-            let size = metadata.len();
+            let size = basis.measure(&candidate)?;
             anyhow::ensure!(
                 crate::common_utils::calculate_blake3_hash(input)? == identity,
                 "JPEG full effort search incomplete: input changed after e{effort}"
@@ -334,7 +365,8 @@ pub fn run_jpeg_full_effort_search_for_worker_observed<T>(
                     .context("remove larger JPEG effort candidate")?;
             }
             crate::log_detail!(&format!(
-                "JPEG full effort candidate e{effort}: file={size}B, reconstruction_verified={contender}, candidate_total_ms={}",
+                "JPEG full effort candidate e{effort}: file={}B, reconstruction_verified={contender}, basis={basis:?}, measured={size}B, candidate_total_ms={}",
+                metadata.len(),
                 started.elapsed().as_millis()
             ));
         }
@@ -351,7 +383,7 @@ pub fn run_jpeg_full_effort_search_for_worker_observed<T>(
         let metadata = std::fs::symlink_metadata(&candidate)?;
         anyhow::ensure!(
             metadata.file_type().is_file()
-                && metadata.len() == size
+                && basis.measure(&candidate)? == size
                 && crate::common_utils::calculate_blake3_hash(&candidate)? == verified_hash,
             "JPEG full effort search incomplete: verified winner changed before selection"
         );
@@ -359,7 +391,8 @@ pub fn run_jpeg_full_effort_search_for_worker_observed<T>(
             .publish(&candidate)
             .context("publish complete JPEG effort search winner")?;
         crate::log_detail!(&format!(
-            "JPEG full effort selected e{effort}: file={size}B, covered=11/11, equivalent_efforts_skipped=0, winning_file_reused=true; final delivery verification remains required"
+            "JPEG full effort selected e{effort}: file={}B, covered=11/11, equivalent_efforts_skipped=0, winning_file_reused=true, basis={basis:?}, measured={size}B; final delivery verification remains required",
+            metadata.len()
         ));
         Ok((
             observation,
@@ -469,6 +502,40 @@ fn jpeg_transcode_effort(configured: Option<u8>) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jpeg_effort_winner_uses_the_selected_byte_basis() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source");
+        std::fs::write(&source, b"synthetic JPEG")?;
+        for (basis, expected) in [
+            (JxlSizeBasis::CompleteFile, 1),
+            (JxlSizeBasis::Codestream, 7),
+        ] {
+            let output = dir.path().join(format!("winner-{expected}"));
+            let ((), effort, _) = run_jpeg_full_effort_search_for_worker_observed(
+                &source,
+                &output,
+                None,
+                None,
+                basis,
+                |effort, path, _| {
+                    let mut data = b"\0\0\0\x0cJXL \x0d\x0a\x87\x0a".to_vec();
+                    if effort == 7 {
+                        data.extend_from_slice(b"\0\0\0\x0cxml test\0\0\0\x0ajxlcAB");
+                    } else {
+                        data.extend_from_slice(b"\0\0\0\x0bjxlcABC");
+                    }
+                    std::fs::write(path, data)?;
+                    Ok(())
+                },
+                |()| true,
+                |_| Ok(()),
+            )?;
+            assert_eq!(effort, expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn jpeg_full_search_starts_with_a_reference_but_low_efforts_can_still_win() -> anyhow::Result<()>

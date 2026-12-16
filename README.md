@@ -19,6 +19,12 @@ Open **Pemia.app**, click the source picker or drop files and folders, then choo
 
 **Allow lossy re-encoding** is off by default in advanced processing. Selecting it permits eligible additional routes to change pixels. It resets on media or mode changes. Selecting source deletion turns it off. JPEG reconstruction and mandatory lossless checks still apply.
 
+**Advanced size and quality search.** Pemia looks for the highest quality among tested candidates that save at least one byte of media. IMG compares encoded image data. VID compares video and audio packets, excluding attached covers and thumbnails. Container overhead and separate metadata do not count. A file can therefore grow on disk while its media shrinks. An optional size allowance applies only at delivery. Pemia checks metadata and integrity separately.
+
+**Small videos.** If the native frame is too small for CAMBI, Advanced VID can still search lossy HEVC or AV1 for eligible 8-bit or 10-bit SDR 4:2:0 clips. Both dimensions must be even and at least 32 but below 216 pixels. Keep the original, enable **Allow lossy re-encoding** and leave **Extended search** on.
+
+For measurement only, Pemia mirrors each frame without scaling and runs CAMBI on both source and candidate. It also checks the original dimensions for new continuous brightness steps. The usual quality thresholds still apply. Missing measurements or a failed check block lossy delivery. These checks cannot prove equal viewer ratings. Other eligible small clips can still use sample-exact encoding with the original retained.
+
 Advanced Photos delivery includes verified originals and conversions. When resuming, Pemia checks the saved scope, processing settings, source, companions and output before reuse. A checkpoint without matching evidence cannot authorize cleanup.
 
 With **Import to Photos**, regular IMG delivers static PSD documents without flattening their layers. It never converts them to JXL. A matched XMP can be added to a private copy without changing the layer or composite bytes. A byte-identical embedded XMP packet needs no rewrite. Conflicting XMP, animation timelines and unsupported layouts keep the originals. Single-raster BMP, binary PBM/PGM/PPM and simple 8- or 16-bit lossless TIFF can use the same JXL distance 0 search as PNG (E1 through E10). Supported bitmaps include full 8-bit palettes, opaque 32-bit RGB and standard sRGB V5 layouts with explicit channel masks. Indexed colors, color intent and alpha must be unambiguous. A pixel match does not reconstruct the original container bytes.

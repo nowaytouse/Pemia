@@ -955,9 +955,9 @@ fn delivery_settings_id(
 ) -> anyhow::Result<String> {
     let settings = serde_json::to_vec(&(
         if foundation::delivery_codec_strategy::exclude_regular() {
-            "advanced-vid-only-v2"
+            "advanced-vid-only-v3"
         } else {
-            "standard-vid-delivery-v2"
+            "standard-vid-delivery-v3"
         },
         config
             .output_dir
@@ -971,6 +971,12 @@ fn delivery_settings_id(
         config.flags.difference(ConfigFlags::FORCE).bits(),
         config.min_ssim,
         config.codec,
+        config.allow_size_tolerance().then(|| {
+            runtime.map_or_else(
+                foundation::exploration_policy::configured_size_tolerance_bytes,
+                |cfg| cfg.img.size_tolerance_bytes,
+            )
+        }),
         foundation::delivery_codec_strategy::advanced_regular_policy(),
         runtime.map(|config| {
             (
@@ -1101,7 +1107,7 @@ mod cli_tests {
     #[test]
     fn video_delivery_settings_bind_codec_and_output_layout() -> anyhow::Result<()> {
         let mut config = super::ConversionConfig::default();
-        let runtime = foundation::runtime_config::RuntimeConfig::default();
+        let mut runtime = foundation::runtime_config::RuntimeConfig::default();
         let original = super::delivery_settings_id(&config, false, Some(&runtime))?;
         config.flags.insert(super::ConfigFlags::FORCE);
         config.child_threads = 8;
@@ -1118,6 +1124,16 @@ mod cli_tests {
         config.base_dir = Some(PathBuf::from("different-layout"));
         assert_ne!(
             original,
+            super::delivery_settings_id(&config, false, Some(&runtime))?
+        );
+        config
+            .flags
+            .insert(super::ConfigFlags::ALLOW_SIZE_TOLERANCE);
+        runtime.img.size_tolerance_bytes = 512;
+        let allowed = super::delivery_settings_id(&config, false, Some(&runtime))?;
+        runtime.img.size_tolerance_bytes = 1;
+        assert_ne!(
+            allowed,
             super::delivery_settings_id(&config, false, Some(&runtime))?
         );
         Ok(())

@@ -1155,6 +1155,8 @@ bitflags::bitflags! {
         const AVIF_PROGRESSIVE = 1 << 17;
         /// The Fast IMG publication journal delivers AAE beside the final media.
         const DEFER_AAE_PUBLICATION = 1 << 18;
+        /// Advanced IMG ranks and accepts conversions by encoded media bytes.
+        const IMAGE_PAYLOAD_ONLY = 1 << 19;
     }
 }
 

@@ -976,7 +976,7 @@ fn publish_animation(
                 .map_err(std::io::Error::other)
         },
     )? {
-        VideoCommit::Published => Ok(None),
+        VideoCommit::Published(_) => Ok(None),
         VideoCommit::Existing => skipped_output_exists(input, output).map(Some),
         VideoCommit::SizeRejected(reason) => {
             skipped_with_fallback(input, options, &reason, "size_increase_beyond_tolerance")
@@ -1286,6 +1286,7 @@ pub fn convert_to_mp4_matched(
     input: &Path,
     options: &ConvertOptions,
     initial_crf: f32,
+    source: foundation::StrictPureMediaMeasurement,
     has_alpha: bool,
 ) -> Result<TaskResult> {
     if !options.force() && is_already_processed(input) {
@@ -1636,7 +1637,9 @@ pub fn convert_to_mp4_matched(
     let explore_result = options
         .codec
         .explore_with_gpu(&foundation::GpuSearchRequest {
-            input: final_input,
+            input: input.to_path_buf(),
+            source,
+            prepared_input: (final_input != input).then_some(final_input),
             output: temp_output.clone(),
             vf_args: vf_args.clone(),
             baseline_crf: actual_initial_crf,
@@ -1668,63 +1671,8 @@ pub fn convert_to_mp4_matched(
         log_detail!("{log}");
     }
 
-    let is_guard_active = foundation::is_size_guard_active(&input_ext, options.apple_compat());
-    if is_guard_active {
-        let verification = foundation::verify_strict_pure_media_paths(
-            input,
-            &temp_output,
-            options.allow_size_tolerance(),
-        )
-        .map_err(|err| {
-            VidQualityError::ConversionError(format!(
-                "Strict animated pure-media verification failed for {} -> {}: {err}",
-                input.display(),
-                temp_output.display()
-            ))
-        })?;
-        if !verification.pure_media_compressed {
-            let size_increase_pct = verification.pure_media_size_change_percent();
-            let codec_name = options.codec.as_str().to_uppercase();
-            if let Err(e) = fs::remove_file(&temp_output) {
-                log_detail!(&format!(
-                    "Cleanup Audit: Failed to remove pure-media-oversized {codec_name} temporary output at {}. Error: {e}",
-                    temp_output.display()
-                ));
-            }
-            if options.allow_size_tolerance() {
-                log_detail!(
-                    "   Skipping: {} pure media larger than input by {:.1}% (allowed growth: {} bytes)",
-                    codec_name,
-                    size_increase_pct,
-                    foundation::exploration_policy::configured_size_tolerance_bytes()
-                );
-            } else {
-                log_detail!(
-                    "   Skipping: {} pure media larger than input by {:.1}% (strict mode: no tolerance)",
-                    codec_name,
-                    size_increase_pct
-                );
-            }
-            log_detail!(
-                "   Pure-media comparison: {} → {} bytes ({:+.1}%)",
-                verification.input_pure_media_size,
-                verification.output_pure_media_size,
-                size_increase_pct
-            );
-            return skipped_with_fallback_owned(
-                input,
-                options,
-                format!(
-                    "Skipped: {codec_name} pure media larger than input by {size_increase_pct:.1}% ({width}x{height}, tolerance exceeded)"
-                ),
-                "size_increase_beyond_tolerance".to_string(),
-            );
-        }
-    }
-
-    // apple_compat: if exploration gates failed only because the file couldn't be compressed
-    // (not because of actual quality degradation), still accept the HEVC output.
-    // A larger-but-playable HEVC is always better than a non-playable original (e.g. AVIF).
+    // The common publication path checks payload after metadata transfer,
+    // including candidates admitted by the Apple compatibility policy.
     let pipeline_ok =
         explore_result.pipeline_acceptable(options.match_quality(), options.explore());
     let quality_or_compat_ok = pipeline_ok
@@ -1909,17 +1857,10 @@ pub fn convert_to_mkv_lossless(input: &Path, options: &ConvertOptions) -> Result
 
     match result {
         Ok(output_cmd) if output_cmd.status.success() => {
-            let output_size = fs::metadata(&temp_output)?.len();
-
-            if !foundation::conversion::commit_temp_to_output_with_metadata(
-                &temp_output,
-                &output,
-                options.force(),
-                Some(input),
-            )? {
-                return skipped_output_exists(input, &output);
+            if let Some(skip) = publish_animation(input, &temp_output, &output, options)? {
+                return Ok(skip);
             }
-
+            let output_size = fs::metadata(&output)?.len();
             mark_as_processed(input);
 
             if options.should_delete_original()
@@ -2243,55 +2184,6 @@ pub(crate) fn convert_to_gif_with_playback(
             "GIF output invalid; original copied",
             "gif_invalid_output",
         );
-    }
-
-    // apple_compat: compatibility takes priority — a playable GIF is always
-    // better than a non-playable original (e.g. animated AVIF).
-    // But if the source is already playable (like APNG or GIF), size guard stays active.
-    let is_guard_active = foundation::is_size_guard_active(&input_ext, options.apple_compat());
-
-    if is_guard_active {
-        let verification = foundation::verify_strict_pure_media_paths(
-            input,
-            &temp_output,
-            options.allow_size_tolerance(),
-        )
-        .map_err(|err| {
-            VidQualityError::ConversionError(format!(
-                "Strict GIF pure-media verification failed for {} -> {}: {err}",
-                input.display(),
-                temp_output.display()
-            ))
-        })?;
-        if !verification.pure_media_compressed {
-            let size_increase_pct = verification.pure_media_size_change_percent();
-            if let Err(e) = fs::remove_file(&temp_output) {
-                log_detail!("[cleanup] Failed to remove pure-media-oversized GIF output: {e}");
-            }
-            if options.allow_size_tolerance() {
-                log_detail!(
-                    "   Skipping: GIF pure media larger than input by {size_increase_pct:.1}% (allowed growth: {} bytes)",
-                    foundation::exploration_policy::configured_size_tolerance_bytes(),
-                );
-            } else {
-                log_detail!(
-                    "   Skipping: GIF pure media larger than input by {size_increase_pct:.1}% (strict mode: no tolerance)",
-                );
-            }
-            log_detail!(
-                "   Pure-media comparison: {} → {} bytes ({size_increase_pct:+.1}%)",
-                verification.input_pure_media_size,
-                verification.output_pure_media_size,
-            );
-            return skipped_with_fallback_owned(
-                input,
-                options,
-                format!(
-                    "Skipped: GIF pure media larger than input by {size_increase_pct:.1}% (tolerance exceeded)"
-                ),
-                "size_increase_beyond_tolerance".to_string(),
-            );
-        }
     }
 
     if let Some(skip) = publish_animation(input, &temp_output, &output, options)? {

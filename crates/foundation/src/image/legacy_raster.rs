@@ -21,7 +21,7 @@ pub(super) fn single_lossless_raster(
     (&mut file).take(4096).read_to_end(&mut prefix)?;
     match format {
         FormatKind::Bmp => match bitmap(&prefix, size) {
-            Ok(input) => {
+            Ok((input, _)) => {
                 // BI_RGB's unused fourth byte is also interpreted as alpha by some readers.
                 if prefix[28] == 32 && prefix[30] == 0 {
                     let offset = u64::from(u32::from_le_bytes([
@@ -47,12 +47,28 @@ pub(super) fn single_lossless_raster(
                 Ok(None)
             }
         },
-        FormatKind::Pnm => Ok(netpbm(&prefix, size)?.then_some(PixelInput::Original)),
+        FormatKind::Pnm => Ok(netpbm(&prefix, size)?.map(|_| PixelInput::Original)),
         _ => Ok(None),
     }
 }
 
-fn bitmap(header: &[u8], size: u64) -> std::result::Result<PixelInput, &'static str> {
+pub(super) fn encoded_bytes(path: &Path, format: FormatKind) -> anyhow::Result<u64> {
+    let file = crate::io_utils::open_regular_nofollow(path)?;
+    let size = file.metadata()?.len();
+    let mut prefix = Vec::new();
+    file.take(4096).read_to_end(&mut prefix)?;
+    match format {
+        FormatKind::Bmp => bitmap(&prefix, size)
+            .map(|(_, bytes)| bytes)
+            .map_err(anyhow::Error::msg),
+        FormatKind::Pnm => {
+            netpbm(&prefix, size)?.ok_or_else(|| anyhow::anyhow!("unsupported Netpbm raster"))
+        }
+        _ => anyhow::bail!("unsupported raster format"),
+    }
+}
+
+fn bitmap(header: &[u8], size: u64) -> std::result::Result<(PixelInput, u64), &'static str> {
     if header.len() < 54 || !header.starts_with(b"BM") {
         return Err("short or invalid BMP header");
     }
@@ -123,7 +139,15 @@ fn bitmap(header: &[u8], size: u64) -> std::result::Result<PixelInput, &'static 
     {
         return Err("BMP length or pixel offset mismatch, missing or trailing bytes");
     }
-    Ok(input)
+    // Exclude row padding, reserved palette bytes and the unused BI_RGB byte.
+    let sample_bits = if bits == 32 && word(30) == 0 {
+        24
+    } else {
+        bits
+    };
+    let row = (u64::from(width) * u64::from(sample_bits)).div_ceil(8);
+    let palette_bytes = if bits <= 8 { 3u64 << bits } else { 0 };
+    Ok((input, row * u64::from(height) + palette_bytes))
 }
 
 /// BMP stores physical resolution in pixels/metre. EXIF uses pixels/cm.
@@ -145,15 +169,15 @@ pub(crate) fn bmp_resolution_cm(path: &Path) -> io::Result<Option<[String; 2]>> 
         .then(|| density.map(|n| (f64::from(n) / 100.0).to_string())))
 }
 
-fn netpbm(prefix: &[u8], size: u64) -> Result<bool> {
+fn netpbm(prefix: &[u8], size: u64) -> Result<Option<u64>> {
     if !matches!(prefix, [b'P', b'4'..=b'6', ..]) {
-        return Ok(false);
+        return Ok(None);
     }
     let decoder = image::codecs::pnm::PnmDecoder::new(prefix)?;
     let (remaining, header) = decoder.into_inner();
     let start = prefix.len() - remaining.len();
     if prefix[..start].contains(&b'#') || header.width() == 0 || header.height() == 0 {
-        return Ok(false);
+        return Ok(None);
     }
     let width = u64::from(header.width());
     let row = match (prefix[1], header.maximal_sample()) {
@@ -161,12 +185,11 @@ fn netpbm(prefix: &[u8], size: u64) -> Result<bool> {
         (b'5' | b'6', max @ (255 | 65535)) => {
             width * if prefix[1] == b'5' { 1 } else { 3 } * if max == 255 { 1 } else { 2 }
         }
-        _ => return Ok(false),
+        _ => return Ok(None),
     };
     Ok(row
         .checked_mul(u64::from(header.height()))
-        .and_then(|n| n.checked_add(start as u64))
-        == Some(size))
+        .filter(|n| n.checked_add(start as u64) == Some(size)))
 }
 
 #[cfg(test)]
@@ -228,25 +251,25 @@ mod tests {
         image::RgbImage::new(3, 2).write_to(&mut bmp, image::ImageFormat::Bmp)?;
         let bytes = bmp.into_inner();
         let length = u64::try_from(bytes.len())?;
-        assert!(bitmap(&bytes, length).is_ok());
+        assert_eq!(bitmap(&bytes, length).unwrap().1, 3 * 2 * 3);
         assert!(bitmap(&bytes, length + 1).is_err());
         for (offset, bad) in [(30, 4), (30, 5), (28, 16), (10, 55), (14, 124), (42, 1)] {
             let mut changed = bytes.clone();
             changed[offset] = bad;
             assert!(bitmap(&changed, length).is_err());
         }
-        for data in [
-            b"P4\n8 1\n\x00".as_slice(),
-            b"P5\n1 1\n65535\n\x01\x02",
-            b"P6\n1 1\n255\nRGB",
+        for (data, expected) in [
+            (b"P4\n8 1\n\x00".as_slice(), 1),
+            (b"P5\n1 1\n65535\n\x01\x02", 2),
+            (b"P6\n1 1\n255\nRGB", 3),
         ] {
             let size = u64::try_from(data.len())?;
-            assert!(netpbm(data, size)?);
-            assert!(!netpbm(&data.repeat(2), 2 * size)?);
-            assert!(!netpbm(data, size - 1)?);
+            assert_eq!(netpbm(data, size)?, Some(expected));
+            assert!(netpbm(&data.repeat(2), 2 * size)?.is_none());
+            assert!(netpbm(data, size - 1)?.is_none());
         }
         let comments = b"P6\n# copyright\n1 1\n255\nRGB";
-        assert!(!netpbm(comments, u64::try_from(comments.len())?)?);
+        assert!(netpbm(comments, u64::try_from(comments.len())?)?.is_none());
         let dir = tempfile::tempdir()?;
         let tiff = dir.path().join("sample.tif");
         image::RgbImage::new(5, 8).save_with_format(&tiff, image::ImageFormat::Tiff)?;

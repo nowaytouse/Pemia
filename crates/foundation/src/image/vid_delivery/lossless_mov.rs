@@ -193,12 +193,19 @@ fn encode(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy)]
+enum PresetSize {
+    CompleteFile,
+    MediaPayload,
+}
+
 fn search(
     source: &Path,
     work: &Path,
     target: TargetVideoFormat,
     archive: bool,
     restore_quicktime: bool,
+    basis: PresetSize,
 ) -> Result<(&'static str, std::path::PathBuf)> {
     let reference = movie_frame_hash(source, work, "reference.hash", false)?;
     let mut winner = None;
@@ -218,9 +225,14 @@ fn search(
         let candidate = work.join(format!("{preset}.{}", target.extension()));
         let start = Instant::now();
         encode(source, &candidate, preset, target, restore_quicktime)?;
-        let bytes = fs::metadata(&candidate)?.len();
+        let bytes = match basis {
+            PresetSize::CompleteFile => fs::metadata(&candidate)?.len(),
+            PresetSize::MediaPayload => {
+                crate::measure_strict_pure_media(&candidate)?.pure_media_size()
+            }
+        };
         ensure!(bytes > 0, "empty video candidate");
-        tracing::info!(?target, preset, bytes, elapsed_ms = %start.elapsed().as_millis(),"VID lossless video preset completed");
+        tracing::info!(?target, preset, ?basis, bytes, elapsed_ms = %start.elapsed().as_millis(),"VID lossless video preset completed");
         if bytes < best {
             // A preset name and encoder flags never prove sample identity.
             let hash_file = format!("{preset}.hash");
@@ -272,7 +284,14 @@ pub fn encode_exact_movie(
     let quicktime = info["format"]["format_name"]
         .as_str()
         .is_some_and(|names| names.split(',').any(|name| name == "mov"));
-    let (preset, winner) = search(source, work.path(), target, archive, quicktime)?;
+    let (preset, winner) = search(
+        source,
+        work.path(),
+        target,
+        archive,
+        quicktime,
+        PresetSize::MediaPayload,
+    )?;
     crate::batch_control::checkpoint()?;
     fs::hard_link(winner, output)?;
     tracing::info!(
@@ -314,6 +333,7 @@ pub fn prepare(
         TargetVideoFormat::HevcMov,
         false,
         matches!(kind, FormatKind::Mov | FormatKind::Mp4),
+        PresetSize::CompleteFile,
     )?;
     let size = fs::metadata(&path)?.len();
     let original = fs::metadata(source)?.len();

@@ -246,6 +246,95 @@ impl<'a> CommitSource<'a> {
     }
 }
 
+/// Measure the final staged payload using the same readers as the explorer.
+/// # Errors
+/// Refuse publication if either payload cannot be measured.
+pub fn image_payload_sizes(source: &Path, staged: &Path) -> std::io::Result<(u64, u64)> {
+    let measure = |path| {
+        foundation::image::static_payload::measure(path)
+        .map_err(|error| std::io::Error::other(format!(
+            "Pure image payload measurement failed; source preserved without complete-file fallback: {error}"
+        )))
+    };
+    let input = measure(source)?;
+    let output = measure(staged)?;
+    if input == 0 || output == 0 {
+        return Err(std::io::Error::other(
+            "Empty image payload; source retained",
+        ));
+    }
+    log_detail!(&format!(
+        "{} Pure image payload decision: {}B -> {}B (Efficiency: {})",
+        foundation::infra::static_logs::messages::LABEL_PHASE_5,
+        input,
+        output,
+        format_output_size_ratio_pct(input, output),
+    ));
+    Ok((input, output))
+}
+
+fn check_staged_image_size(
+    source: CommitSource<'_>,
+    candidate: &Path,
+    options: &ConvertOptions,
+    format_label: &str,
+) -> std::io::Result<Option<TaskResult>> {
+    let input = source.original;
+    let input_size = source.complete_size;
+    let complete_output_size = fs::metadata(candidate)?.len();
+    let delivery;
+    let policy = if options.flags.contains(ConvertFlags::IMAGE_PAYLOAD_ONLY) {
+        // Preserve the shared rejection/cleanup path, even for a requested destination.
+        delivery = ConvertOptions {
+            flags: (options.flags | ConvertFlags::COMPRESS) - ConvertFlags::REQUIRE_OUTPUT_DELIVERY,
+            ..options.clone()
+        };
+        &delivery
+    } else {
+        if options.effective_allow_size_tolerance()
+            && !options
+                .effective_size_policy()
+                .fits(complete_output_size, input_size)
+        {
+            return Ok(Some(TaskResult::skipped_size_increase(
+                input,
+                input_size,
+                complete_output_size,
+            )));
+        }
+        if let Some(skipped) = foundation::conversion::check_complete_image_savings(
+            input,
+            candidate,
+            input_size,
+            options,
+            format_label,
+        )? {
+            return Ok(Some(skipped));
+        }
+        if !options.compress()
+            && !options.require_output_delivery()
+            && !options.effective_allow_size_tolerance()
+        {
+            return Ok(None);
+        }
+        options
+    };
+    let (input_payload, output_payload) = image_payload_sizes(source.payload, candidate)?;
+    let mut result = check_size_tolerance(
+        input,
+        candidate,
+        input_payload,
+        output_payload,
+        policy,
+        format_label,
+    )?;
+    if let Some(skipped) = &mut result {
+        skipped.input_size = input_size;
+        skipped.output_size = Some(complete_output_size);
+    }
+    Ok(result)
+}
+
 fn commit_with_size_check(
     source: CommitSource<'_>,
     temp_output: &Path,
@@ -301,63 +390,8 @@ fn commit_with_size_check(
                     ));
                 }
             }
-            let complete_output_size = fs::metadata(candidate)?.len();
-            if options.effective_allow_size_tolerance()
-                && !options
-                    .effective_size_policy()
-                    .fits(complete_output_size, input_size)
-            {
-                rejected = Some(TaskResult::skipped_size_increase(
-                    input,
-                    input_size,
-                    complete_output_size,
-                ));
-                return Ok(false);
-            }
-            if let Some(skipped) = foundation::conversion::check_complete_image_savings(
-                input,
-                candidate,
-                input_size,
-                options,
-                format_label,
-            )? {
-                rejected = Some(skipped);
-                return Ok(false);
-            }
-            if !options.compress()
-                && !options.require_output_delivery()
-                && !options.effective_allow_size_tolerance()
-            {
-                return Ok(true);
-            }
-            let (input_payload, output_payload) =
-            foundation::image::static_payload::measure(source.payload).and_then(|input_payload| {
-                foundation::image::static_payload::measure(candidate)
-                    .map(|output_payload| (input_payload, output_payload))
-            }).map_err(|error| std::io::Error::other(format!(
-                "Pure image payload measurement failed; source preserved without complete-file fallback: {error}"
-            )))?;
-            log_detail!(&format!(
-                "{} Pure image payload decision: {}B -> {}B (Efficiency: {})",
-                foundation::infra::static_logs::messages::LABEL_PHASE_5,
-                input_payload,
-                output_payload,
-                format_output_size_ratio_pct(input_payload, output_payload),
-            ));
-            if let Some(mut skipped) = check_size_tolerance(
-                input,
-                candidate,
-                input_payload,
-                output_payload,
-                options,
-                format_label,
-            )? {
-                skipped.input_size = input_size;
-                skipped.output_size = Some(complete_output_size);
-                rejected = Some(skipped);
-                return Ok(false);
-            }
-            Ok(true)
+            rejected = check_staged_image_size(source, candidate, options, format_label)?;
+            Ok(rejected.is_none())
         },
     )?;
     if let Some(skipped) = rejected {
@@ -2027,8 +2061,9 @@ fn run_cjxl_jpeg_full_effort_search(
     } else {
         JpegInvocationObservation::Disabled
     };
+    let basis = foundation::jxl_effort_policy::JxlSizeBasis::for_conversion(options);
     log_detail!(&format!(
-        "JPEG full effort search: E1..E11, exact requested efforts, complete JXL bytes after delivery metadata; cjxl_blake3={tool_hash}; compatibility retries disabled"
+        "JPEG full effort search: E1..E11, exact requested efforts, basis={basis:?} after delivery metadata; cjxl_blake3={tool_hash}; compatibility retries disabled"
     ));
     let attempt = match (
         std::env::var("MFB_RUN_ID"),
@@ -2054,6 +2089,7 @@ fn run_cjxl_jpeg_full_effort_search(
             temp_output,
             None,
             attempt.as_ref(),
+            basis,
             |effort, candidate, input_blake3| {
                 if metadata.is_none() {
                     metadata = Some(foundation::conversion::JpegEffortMetadata::prepare(
@@ -2331,8 +2367,9 @@ pub fn prepare_existing_jxl(
         "reconstructed JPEG changed before searching JPEG efforts"
     );
     verify_existing_jxl_candidate(input, jpeg.path(), &output)?;
-    let candidate_size = fs::metadata(&output)?.len();
-    let keep = candidate_size >= source.len()
+    let basis = foundation::jxl_effort_policy::JxlSizeBasis::for_conversion(options);
+    let candidate_size = basis.measure(&output)?;
+    let keep = candidate_size >= basis.measure(input)?
         && foundation::fast_img::verify_final_jxl_delivery_integrity(jpeg.path(), input).is_ok();
     anyhow::ensure!(
         calculate_blake3_hash(input)? == source_hash,
@@ -5126,7 +5163,7 @@ fn measure_avif_probe_payload(
     quality: u8,
     complete_file_size: u64,
 ) -> std::result::Result<u64, String> {
-    foundation::image::static_payload::isobmff_mdat(path).map_err(|error| {
+    foundation::image::static_payload::heif(path).map_err(|error| {
         format!(
             "AVIF q={quality} payload measurement failed after complete_file={complete_file_size}B: {error}"
         )
@@ -5186,7 +5223,9 @@ fn try_jxl_to_avif_extreme_handoff(
     let mut best_probe = None;
     let (quality, probe_count) = search_highest_fitting_avif_quality_with(
         input_payload_size,
-        (!options.require_output_delivery()).then_some(SizePolicy::SEARCH_TARGET),
+        (options.flags.contains(ConvertFlags::IMAGE_PAYLOAD_ONLY)
+            || !options.require_output_delivery())
+        .then_some(SizePolicy::SEARCH_TARGET),
         |quality| {
             log_detail!(&format!(
                 "JXL->AVIF quality probe: q={quality}, speed=0 for {}",
@@ -5221,13 +5260,7 @@ fn try_jxl_to_avif_extreme_handoff(
                     // smallest verified excess. Neither uses the delivery budget.
                     let retain = payload_result.as_ref().is_ok_and(|&payload| {
                         let missed = !SizePolicy::SEARCH_TARGET.fits(payload, input_payload_size);
-                        let growth = if missed {
-                            payload
-                                .saturating_sub(input_payload_size)
-                                .max(output_size.saturating_sub(input_size))
-                        } else {
-                            0
-                        };
+                        let growth = payload.saturating_sub(input_payload_size);
                         let rank = (missed, growth, std::cmp::Reverse(quality));
                         if best_probe.is_some_and(|best| rank >= best) {
                             return false;
@@ -5363,13 +5396,14 @@ fn try_jxl_to_avif_extreme_handoff(
         identity.validate_inputs()?;
         identity.validate_sidecar_association()?;
     }
-    let avif_payload_size = foundation::image::static_payload::isobmff_mdat(&avif_temp_output)
-        .map_err(|error| {
+    let avif_payload_size =
+        foundation::image::static_payload::heif(&avif_temp_output).map_err(|error| {
             ImgQualityError::ConversionError(format!(
                 "Final AVIF payload measurement failed without complete-file fallback: {error}"
             ))
         })?;
-    if !options.require_output_delivery()
+    if (options.flags.contains(ConvertFlags::IMAGE_PAYLOAD_ONLY)
+        || !options.require_output_delivery())
         && !options
             .effective_size_policy()
             .fits(avif_payload_size, input_payload_size)
@@ -7767,6 +7801,56 @@ mod tests {
                 assert!(!reserved.path().exists());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn advanced_img_size_gate_ignores_metadata_in_both_directions() -> anyhow::Result<()> {
+        use image::ImageEncoder;
+        let dir = tempdir()?;
+        let raw = dir.path().join("raw.png");
+        let compressed = dir.path().join("compressed.png");
+        let pixels = image::RgbImage::from_pixel(16, 16, image::Rgb([10, 20, 30]));
+        image::codecs::png::PngEncoder::new_with_quality(
+            fs::File::create(&raw)?,
+            image::codecs::png::CompressionType::Uncompressed,
+            image::codecs::png::FilterType::NoFilter,
+        )
+        .write_image(&pixels, 16, 16, image::ExtendedColorType::Rgb8)?;
+        let mut encoder = png::Encoder::new(fs::File::create(&compressed)?, 16, 16);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.add_text_chunk("Title".to_owned(), "A".repeat(2048))?;
+        encoder.write_header()?.write_image_data(&pixels)?;
+        let raw_file = fs::metadata(&raw)?.len();
+        let compressed_file = fs::metadata(&compressed)?.len();
+        assert!(compressed_file > raw_file);
+        let (before, after) = image_payload_sizes(&raw, &compressed)?;
+        assert!(before > after);
+        let mut options = ConvertOptions {
+            flags: ConvertFlags::IMAGE_PAYLOAD_ONLY | ConvertFlags::REQUIRE_OUTPUT_DELIVERY,
+            ..ConvertOptions::default()
+        };
+        assert!(
+            check_staged_image_size(
+                CommitSource::new(&raw, raw_file),
+                &compressed,
+                &options,
+                "PNG"
+            )?
+            .is_none()
+        );
+        let source = CommitSource::new(&compressed, compressed_file);
+        options.flags.insert(ConvertFlags::ALLOW_SIZE_TOLERANCE);
+        options.size_tolerance_bytes = before - after;
+        assert!(check_staged_image_size(source, &raw, &options, "PNG")?.is_none());
+        options.flags.remove(ConvertFlags::ALLOW_SIZE_TOLERANCE);
+        let skip = check_staged_image_size(source, &raw, &options, "PNG")?.unwrap();
+        assert!(skip.skipped);
+        assert_eq!(skip.input_size, compressed_file);
+        assert_eq!(skip.output_size, Some(raw_file));
+        assert!(compressed.is_file());
+        assert!(!raw.exists());
         Ok(())
     }
 

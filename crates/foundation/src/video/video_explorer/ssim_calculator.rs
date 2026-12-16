@@ -7,6 +7,8 @@
 use crate::builder_base::ToolBuilder;
 use std::path::Path;
 
+mod small;
+
 fn common_even_metric_dimensions(
     input_width: u32,
     input_height: u32,
@@ -407,6 +409,10 @@ pub fn calculate_ms_ssim(input: &Path, output: &Path) -> anyhow::Result<Option<f
 }
 
 fn pooled_metric_mean_from_json(stdout: &str, metric: &str) -> anyhow::Result<Option<f64>> {
+    Ok(pooled_metric(stdout, metric)?.map(|(v, _)| v))
+}
+
+fn pooled_metric(stdout: &str, metric: &str) -> anyhow::Result<Option<(f64, usize)>> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -436,7 +442,7 @@ fn pooled_metric_mean_from_json(stdout: &str, metric: &str) -> anyhow::Result<Op
         }
     }
     mean.as_f64()
-        .map(Some)
+        .map(|v| Some((v, root["frames"].as_array().map_or(0, Vec::len))))
         .ok_or_else(|| anyhow::anyhow!("libvmaf pooled metric {metric}.mean must be a JSON number"))
 }
 
@@ -616,10 +622,53 @@ pub fn calculate_cambi(output: &Path, sample_rate: usize) -> anyhow::Result<Opti
         anyhow::bail!(issue);
     }
 
+    measure_cambi(output, sample_rate, (width, height), "[0:V:0]").map(|(v, _)| Some(v))
+}
+
+/// Conservative envelope for the full-frame small SDR movie check.
+#[must_use]
+pub const fn small_movie_guard_supported(width: u32, height: u32) -> bool {
+    width >= 32
+        && height >= 32
+        && width < 216
+        && height < 216
+        && width.is_multiple_of(2)
+        && height.is_multiple_of(2)
+}
+
+pub(super) fn small_movie_banding(
+    input: &Path,
+    output: &Path,
+    width: u32,
+    height: u32,
+) -> anyhow::Result<(f64, f64, Option<usize>)> {
+    let size = (width, height);
+    anyhow::ensure!(
+        small_movie_guard_supported(width, height)
+            && crate::conversion::get_input_dimensions(output).ok() == Some(size),
+        "Small movie banding check requires matching native dimensions"
+    );
+    let filter = small::reflected_filter(width, height);
+    let (src, frames) = measure_cambi(input, 1, size, &filter)?;
+    let (dst, actual) = measure_cambi(output, 1, size, &filter)?;
+    anyhow::ensure!(
+        frames == actual && frames > 0,
+        "Incomplete mirrored CAMBI frame coverage ({frames} vs {actual})"
+    );
+    let first = small::check_contours(input, output, width, height, frames)?;
+    Ok((src, dst, first))
+}
+
+fn measure_cambi(
+    output: &Path,
+    sample_rate: usize,
+    (width, height): (u32, u32),
+    prefix: &str,
+) -> anyhow::Result<(f64, usize)> {
     // CAMBI needs no reference. Split one native decode for libvmaf's two
     // inputs without resizing or quantizing high-bit-depth video to 8 bits.
     let filter_complex = format!(
-        "[0:V:0]split[ref][dist];[dist][ref]libvmaf=feature=name=cambi:n_threads={nt}:\
+        "{prefix}split[ref][dist];[dist][ref]libvmaf=feature=name=cambi:n_threads={nt}:\
          n_subsample={ns}:log_fmt=json:log_path=/dev/stdout",
         nt = num_cpus_capped(),
         ns = sample_rate.max(1),
@@ -639,12 +688,12 @@ pub fn calculate_cambi(output: &Path, sample_rate: usize) -> anyhow::Result<Opti
     match result {
         Ok(out) if out.status.success() => {
             let json = std::str::from_utf8(&out.stdout)?;
-            let score = parse_cambi_mean_from_json(json)?.ok_or_else(|| {
+            let score = parse_cambi_observation(json)?.ok_or_else(|| {
                 anyhow::anyhow!(
                     "libvmaf returned no valid CAMBI score for {width}x{height}. Check FFmpeg CAMBI support."
                 )
             })?;
-            Ok(Some(score))
+            Ok(score)
         }
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -746,12 +795,17 @@ fn parse_vmaf_mean_from_json(stdout: &str) -> anyhow::Result<Option<f64>> {
     Ok(None)
 }
 
+#[cfg(test)]
 fn parse_cambi_mean_from_json(stdout: &str) -> anyhow::Result<Option<f64>> {
-    let Some(value) = pooled_metric_mean_from_json(stdout, "cambi")? else {
+    Ok(parse_cambi_observation(stdout)?.map(|(v, _)| v))
+}
+
+fn parse_cambi_observation(stdout: &str) -> anyhow::Result<Option<(f64, usize)>> {
+    let Some((value, count)) = pooled_metric(stdout, "cambi")? else {
         return Ok(None);
     };
     if let Some(sealed) = crate::video_explorer::precision::seal_cambi(value) {
-        return Ok(Some(sealed));
+        return Ok(Some((sealed, count)));
     }
     crate::media_conversion_gate::explore_metric_parse_reject_audit(
         "cambi",

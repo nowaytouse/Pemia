@@ -501,7 +501,9 @@ pub fn encode_fast_lossless_jxl(
             Ok(())
         },
         |()| true,
-        |candidate| Ok(fs::metadata(candidate)?.len()),
+        |candidate| {
+            foundation::jxl_effort_policy::JxlSizeBasis::for_conversion(options).measure(candidate)
+        },
     )?;
     let candidate_hash = foundation::common_utils::calculate_blake3_hash(staged_output)?;
     raster.verify(source, staged_output)?;

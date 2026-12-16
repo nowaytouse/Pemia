@@ -1124,43 +1124,43 @@ pub(super) mod heif_items {
         {
             return true;
         }
-        let Some(primary) = primary_id(meta) else {
-            return false;
-        };
-        let Some(mut refs) = unique_child(meta, *b"iref") else {
-            return false;
-        };
-        let Some([version @ (0 | 1), 0, 0, 0]) = refs.split_off(..4) else {
-            return false;
+        linked_items(meta, items, true).is_some_and(|visited| {
+            items
+                .iter()
+                .all(|(id, (kind, _))| !picture(kind) || visited.contains(id))
+        })
+    }
+
+    fn linked_items(
+        meta: &[u8],
+        items: &ItemTable<'_>,
+        include_thumbnails: bool,
+    ) -> Option<HashSet<u32>> {
+        let primary = primary_id(meta)?;
+        let mut refs = unique_child(meta, *b"iref")?;
+        let [version @ (0 | 1), 0, 0, 0] = refs.split_off(..4)? else {
+            return None;
         };
         let wide = *version == 1;
         let mut links = HashMap::<u32, Vec<u32>>::new();
         let mut remaining = items.len() * 4;
         while !refs.is_empty() {
-            let Some((kind, mut r, next)) = crate::common_utils::parse_isobmff_box(refs, 0) else {
-                return false;
-            };
+            let (kind, mut r, next) = crate::common_utils::parse_isobmff_box(refs, 0)?;
             refs = &refs[next..];
             if !matches!(&kind, b"dimg" | b"thmb" | b"auxl") {
                 continue;
             }
-            let Some(from) = read_item_id(&mut r, wide) else {
-                return false;
-            };
-            let Some([a, b]) = r.split_off(..2) else {
-                return false;
-            };
-            let count = usize::from(u16::from_be_bytes([*a, *b]));
+            let from = read_item_id(&mut r, wide)?;
+            let count = usize::from(u16::from_be_bytes(r.split_off(..2)?.try_into().ok()?));
             if count == 0 || count > remaining || !items.contains_key(&from) {
-                return false;
+                return None;
             }
             remaining -= count;
             for _ in 0..count {
-                let Some(to) = read_item_id(&mut r, wide) else {
-                    return false;
-                };
-                if !items.contains_key(&to) {
-                    return false;
+                let to = read_item_id(&mut r, wide)?;
+                items.get(&to)?;
+                if !include_thumbnails && kind == *b"thmb" {
+                    continue;
                 }
                 let (parent, component) = if kind == *b"dimg" {
                     (from, to)
@@ -1170,7 +1170,7 @@ pub(super) mod heif_items {
                 links.entry(parent).or_default().push(component);
             }
             if !r.is_empty() {
-                return false;
+                return None;
             }
         }
         let mut pending = vec![primary];
@@ -1182,9 +1182,100 @@ pub(super) mod heif_items {
                 pending.extend(children);
             }
         }
-        items
-            .iter()
-            .all(|(id, (kind, _))| !picture(kind) || visited.contains(id))
+        Some(visited)
+    }
+
+    // HEIF stores Exif, XMP, thumbnails and padding alongside the image in mdat.
+    // Charge only the primary picture, its tiles and auxiliary planes. Require
+    // disjoint local extents so a corrupt offset cannot create a false saving.
+    pub(in crate::image) fn encoded_bytes(
+        meta: &[u8],
+        media: &[std::ops::Range<u64>],
+    ) -> Option<u64> {
+        fn number(bytes: &mut &[u8], width: u8) -> Option<u64> {
+            if !matches!(width, 0 | 2 | 4 | 8) {
+                return None;
+            }
+            Some(
+                bytes
+                    .split_off(..usize::from(width))?
+                    .iter()
+                    .fold(0, |v, b| (v << 8) | u64::from(*b)),
+            )
+        }
+        let items = item_table(meta)?;
+        let mut wanted = if items
+            .values()
+            .filter(|(kind, _)| matches!(kind, b"hvc1" | b"hev1" | b"av01" | b"grid"))
+            .count()
+            == 1
+        {
+            HashSet::from([primary_id(meta)?])
+        } else {
+            linked_items(meta, &items, false)?
+        };
+        for id in &wanted {
+            if !matches!(&items.get(id)?.0, b"hvc1" | b"hev1" | b"av01" | b"grid") {
+                return None;
+            }
+        }
+        let mut loc = unique_child(meta, *b"iloc")?;
+        let [version @ 0..=2, 0, 0, 0, sizes, base] = *loc.split_off(..6)? else {
+            return None;
+        };
+        let wide = version == 2;
+        let count = read_item_id(&mut loc, wide)?;
+        if usize::try_from(count).ok()? > items.len() {
+            return None;
+        }
+        let idat_len = unique_child(meta, *b"idat").map_or(0, <[u8]>::len);
+        let mut seen = HashSet::new();
+        let mut extents = Vec::new();
+        let mut bytes = 0u64;
+        for _ in 0..count {
+            let id = read_item_id(&mut loc, wide)?;
+            let coded = wanted.remove(&id) && items.get(&id)?.0 != *b"grid";
+            let method = if version == 0 {
+                0
+            } else {
+                number(&mut loc, 2)?
+            };
+            if !seen.insert(id) || method > 1 || number(&mut loc, 2)? != 0 {
+                return None;
+            }
+            let start = number(&mut loc, base >> 4)?;
+            let n = number(&mut loc, 2)?;
+            if n == 0 || extents.len().checked_add(usize::try_from(n).ok()?)? > 65536 {
+                return None;
+            }
+            for _ in 0..n {
+                if version > 0 {
+                    number(&mut loc, base & 15)?;
+                }
+                let offset = start.checked_add(number(&mut loc, sizes >> 4)?)?;
+                let length = number(&mut loc, sizes & 15)?;
+                let end = offset.checked_add(length)?;
+                let within = if method == 1 {
+                    end <= u64::try_from(idat_len).ok()?
+                } else {
+                    media
+                        .get(media.partition_point(|r| r.end <= offset))
+                        .is_some_and(|r| r.start <= offset && end <= r.end)
+                };
+                if length == 0 || !within {
+                    return None;
+                }
+                extents.push((method, offset, end));
+                if coded {
+                    bytes = bytes.checked_add(length)?;
+                }
+            }
+        }
+        extents.sort_unstable();
+        let disjoint = extents
+            .windows(2)
+            .all(|pair| pair[0].0 != pair[1].0 || pair[0].2 <= pair[1].1);
+        (disjoint && loc.is_empty() && wanted.is_empty() && bytes > 0).then_some(bytes)
     }
 
     fn coded_image_items(meta: &[u8], primary: u32, coded: [u8; 4]) -> Option<HashSet<u32>> {

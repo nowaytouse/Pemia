@@ -1392,9 +1392,9 @@ impl AutoConvertConfig {
     ) -> anyhow::Result<String> {
         let settings = serde_json::to_vec(&(
             if exclude_regular() {
-                "advanced-img-only-v1"
+                "advanced-img-only-payload-v2"
             } else {
-                "standard-img-delivery-v1"
+                "standard-img-delivery-payload-v2"
             },
             foundation::delivery_codec_strategy::advanced_regular_policy(),
             self.output_dir
@@ -1793,6 +1793,7 @@ fn optimize_existing_static_jxl(
     foundation::conversion::validate_output_path(&output, config.base_dir.as_deref())
         .map_err(anyhow::Error::msg)?;
     let mut receipt = None;
+    let mut size_rejected = false;
     let committed = foundation::conversion::commit_temp_to_output_preserving_exact_payload_checked(
         &temp,
         &output,
@@ -1800,6 +1801,11 @@ fn optimize_existing_static_jxl(
         Some(input),
         |candidate| {
             verify_existing_jxl_replacement(input, candidate).map_err(std::io::Error::other)?;
+            let (before, after) = img::lossless_converter::image_payload_sizes(input, candidate)?;
+            if !options.effective_size_policy().fits(after, before) {
+                size_rejected = true;
+                return Ok(false);
+            }
             let bytes = fs::metadata(candidate)?.len();
             let hash = calculate_blake3_hash(candidate).map_err(std::io::Error::other)?;
             check_cancelled()?;
@@ -1815,6 +1821,11 @@ fn optimize_existing_static_jxl(
             Ok(true)
         },
     )?;
+    if size_rejected {
+        return retain(
+            "Retained existing JPEG XL: candidate exceeds the encoded media budget".into(),
+        );
+    }
     if !committed {
         return retain("Retained existing JPEG XL: output already exists".into());
     }
@@ -2222,6 +2233,11 @@ mod conversion_result_adapter_tests {
             error_mode: foundation::BatchErrorMode::LogAndContinue,
         };
         let options = super::auto_convert_build_options(&config, "PNG".into(), "lossless".into());
+        assert!(
+            options
+                .flags
+                .contains(img::lossless_converter::ConvertFlags::IMAGE_PAYLOAD_ONLY)
+        );
         assert_eq!(options.size_tolerance_bytes, 17);
         assert!(!options.allow_size_tolerance());
         config.flags.insert(ConfigFlags::ALLOW_SIZE_TOLERANCE);
@@ -9947,6 +9963,7 @@ fn publish_lossless_pixels(
     );
     foundation::ensure_parent_dir_exists(output)?;
     let mut final_bytes = None;
+    let mut rejected = None;
     let committed = foundation::conversion::commit_temp_to_output_with_metadata_checked(
         &candidate,
         output,
@@ -9957,7 +9974,28 @@ fn publish_lossless_pixels(
         |staged| {
             let size = std::fs::metadata(staged)?.len();
             final_bytes = Some(size);
-            if !fast_img_complete_size_fits(source_bytes, size, options.effective_size_policy()) {
+            let payload_only = options
+                .flags
+                .contains(img::lossless_converter::ConvertFlags::IMAGE_PAYLOAD_ONLY);
+            let (before, after) = if payload_only {
+                img::lossless_converter::image_payload_sizes(source, staged)?
+            } else {
+                (source_bytes, size)
+            };
+            let policy = options.effective_size_policy();
+            let fits = if payload_only {
+                policy.fits(after, before)
+            } else {
+                fast_img_complete_size_fits(before, after, policy)
+            };
+            if !fits {
+                let mut skip = if before == after {
+                    foundation::TaskResult::skipped_size_unchanged(source, before, "JXL")
+                } else {
+                    foundation::TaskResult::skipped_size_increase(source, before, after)
+                };
+                skip.input_size = source_bytes;
+                rejected = Some(skip);
                 return Ok(false);
             }
             // Reuse only the exact same verified source and complete candidate
@@ -9986,25 +10024,7 @@ fn publish_lossless_pixels(
             Some("verified lossless pixels (d=0)"),
             None,
         )),
-        Some(bytes) if bytes == source_bytes => Ok(foundation::TaskResult::skipped_size_unchanged(
-            source,
-            source_bytes,
-            "JXL",
-        )),
-        Some(bytes)
-            if !fast_img_complete_size_fits(
-                source_bytes,
-                bytes,
-                options.effective_size_policy(),
-            ) =>
-        {
-            Ok(foundation::TaskResult::skipped_size_increase(
-                source,
-                source_bytes,
-                bytes,
-            ))
-        }
-        _ => anyhow::bail!("IMG JXL output destination is already occupied; source retained"),
+        _ => rejected.context("IMG JXL output destination is already occupied; source retained"),
     }
 }
 
@@ -16640,7 +16660,7 @@ fn auto_convert_build_options(
         base_dir: config.base_dir.clone(),
         size_tolerance_bytes: config.size_tolerance_bytes,
         flags: {
-            img::lossless_converter::ConvertFlags::empty()
+            img::lossless_converter::ConvertFlags::IMAGE_PAYLOAD_ONLY
                 | if config.force() {
                     img::lossless_converter::ConvertFlags::FORCE
                 } else {

@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-- Size tolerance only affects delivery. Video CRF, JXL distance and AVIF quality searches use the same target at every allowance. Rejected video outputs no longer seed the next search as successes.
-- Advanced VID can try lossless HEVC or AV1 for eligible small SDR videos when CAMBI cannot run at their resolution and originals are retained. Every decoded frame must match exactly. Timing, color, audio and final file size still have to pass. Missing CAMBI scores still block lossy delivery.
+- Advanced IMG and VID target at least one byte of media savings during quality search. Image data or audio and video packets determine the size comparison. Separate metadata, attached covers and container overhead no longer affect it. Size tolerance affects delivery only, leaving CRF, JXL distance and AVIF quality search targets unchanged. Rejected outputs do not seed the next video search.
+- Eligible small SDR clips can use lossy HEVC or AV1 with Extended search, explicit consent and retained originals. Advanced VID measures CAMBI on mirrored frames without scaling and checks for new contours at native resolution. Missing evidence blocks lossy delivery. The sample-exact route remains available for other eligible small clips.
 - Loop prediction is disabled. Short silent movies stay on the video route. Animated GIFs and other confirmed animations keep their existing routes.
 - Advanced IMG avoids repeating JXL checks at higher distances once a verified candidate fits. Screening, effort selection and refinement are unchanged.
 - VID measures U and V chroma PSNR together, decoding the source and candidate once per comparison.
@@ -14,7 +14,7 @@
 - Advanced IMG uses the regular lossless JXL path without a minimum PNG size and can stage verified originals such as PSD for Photos.
 - Advanced VID shares animated GIF, hvc1 remux and lossless MOV delivery. It uses the actual target codec in output names and recognizes supported AVI by content.
 - Lossy re-encoding requires explicit consent and retained originals. The option to skip regular coverage remains independent.
-- Re-encoded videos must fit the configured limit after metadata is written.
+- Re-encoded videos must meet the media size limit when rechecked after metadata is written.
 - Advanced resume checks saved settings and revalidates individual outputs. Verified reuse can complete pending cleanup without another encode. Conflicting XMP blocks cleanup before Photos import.
 
 - Smart Build 0.10 reports per-component build decisions and self-test timings. Packaging now runs the Photos helper’s synthetic tests alongside the required host checks. Local builds use the current CLI on PATH. Release automation installs a separately verified revision.
