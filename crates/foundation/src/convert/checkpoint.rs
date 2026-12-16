@@ -1592,6 +1592,39 @@ pub fn safe_delete_original_observed(
     safe_delete_original_checked(input, output, min_output_size, Some((source, delivery)))
 }
 
+/// Verify that the delivery preserves a source XMP packet before import and
+/// again before unlink. Only byte-recoverable packets may also be removed.
+pub(crate) fn verify_cleanup_xmp(
+    input: &Path,
+    output: &Path,
+    packet: &crate::pipeline::verification::FinalInputObservation,
+    destination: Option<&crate::pipeline::verification::FinalInputObservation>,
+    require_embedded: bool,
+) -> io::Result<bool> {
+    let embedded_jxl = crate::image::format_detect::detect_true_format(output)
+        .map_err(io::Error::other)?
+        == crate::image::format_detect::FormatKind::Jxl;
+    if embedded_jxl {
+        crate::metadata::verify_jxl_xmp_sidecar_custody(packet.path(), output)?;
+    } else if require_embedded || destination.is_none() {
+        crate::metadata::verify_output_embedded_metadata_with_explicit_xmp(
+            input,
+            packet.path(),
+            output,
+        )?;
+    }
+    if let Some(copy) = destination {
+        if packet.blake3() != copy.blake3() {
+            return Err(io::Error::other(
+                "output has a conflicting adjacent XMP; originals retained",
+            ));
+        }
+        return Ok(!files_alias_same_inode(packet.path(), copy.path())?);
+    }
+    // A field-level merge does not prove recovery of the original XML packet.
+    Ok(embedded_jxl)
+}
+
 fn safe_delete_original_checked(
     input: &Path,
     output: &Path,
@@ -1684,44 +1717,11 @@ fn safe_delete_original_checked(
         .as_deref()
         .map(FinalInputObservation::capture)
         .transpose()?;
-    let embedded_jxl = if let Some(packet) = &xmp
-        && crate::image::format_detect::detect_true_format(output).map_err(io::Error::other)?
-            == crate::image::format_detect::FormatKind::Jxl
-    {
-        crate::metadata::verify_jxl_xmp_sidecar_custody(packet.path(), output)?;
-        true
+    let remove_xmp = if let Some(packet) = &xmp {
+        verify_cleanup_xmp(input, output, packet, destination.as_ref(), false)?
+            && !crate::metadata::xmp_has_other_source(input, packet.path())?
     } else {
         false
-    };
-    let can_remove_packet = match (&xmp, &destination) {
-        (None, _) => false,
-        (Some(packet), Some(copy)) => {
-            if packet.blake3() != copy.blake3() {
-                return Err(io::Error::other(
-                    "output has a conflicting adjacent XMP; originals retained",
-                ));
-            }
-            !files_alias_same_inode(packet.path(), copy.path())?
-        }
-        (Some(packet), None) => {
-            if embedded_jxl {
-                true
-            } else {
-                crate::metadata::verify_output_embedded_metadata_with_explicit_xmp(
-                    input,
-                    packet.path(),
-                    output,
-                )?;
-                // A field-level merge does not prove recovery of the original XML packet.
-                false
-            }
-        }
-    };
-    let remove_xmp = match &xmp {
-        Some(packet) if can_remove_packet => {
-            !crate::metadata::xmp_has_other_source(input, packet.path())?
-        }
-        _ => false,
     };
     let adjustments = if let Some(aae) = &companions.aae {
         let copied = crate::metadata::aae_sidecar_destination(aae, output)?;

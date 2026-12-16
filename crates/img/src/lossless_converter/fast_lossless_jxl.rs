@@ -472,7 +472,7 @@ pub fn encode_fast_lossless_jxl(
         (None, PixelInput::Original | PixelInput::BmpSrgb(_)) => raster.path.as_path(),
     };
     let efforts = foundation::jxl_effort_policy::pixel_effort_candidates();
-    let ((), _) = foundation::jxl_effort_policy::run_effort_search(
+    let ((), effort) = foundation::jxl_effort_policy::run_effort_search(
         source,
         staged_output,
         &efforts,
@@ -513,6 +513,10 @@ pub fn encode_fast_lossless_jxl(
         foundation::common_utils::calculate_blake3_hash(staged_output)? == candidate_hash,
         "lossless candidate changed during verification"
     );
+    foundation::log_detail!(&format!(
+        "JXL d=0 candidate passed pixel and color verification: effort={effort}, bytes={}, metadata and final size checks pending",
+        fs::metadata(staged_output)?.len()
+    ));
     Ok((before, candidate_hash))
 }
 

@@ -326,6 +326,22 @@ fn verify_with_companion(
         anyhow::bail!("XMP sidecar declares special media: {reason}");
     }
     let format = detect_true_format(source)?;
+    if format == FormatKind::Psd
+        && detect_true_format(output)? == FormatKind::Psd
+        && let Some(sidecar) = xmp
+    {
+        // Layer data and the composite must still be identical. Reconstruct the
+        // sole permitted resource insertion rather than trusting a raster match.
+        let _uncached = crate::common_utils::UncachedVerificationScope::new()?;
+        let digest = crate::common_utils::calculate_blake3_hash;
+        let expected =
+            super::psd::with_sidecar(source, sidecar, &digest(source)?, &digest(sidecar)?, None)?;
+        ensure!(
+            expected.to_hex().as_str() == digest(output)?,
+            "PSD document or XMP differs from the exact delivery"
+        );
+        return Ok(());
+    }
     if video(format) || (format == FormatKind::Unknown && video(detect_true_format(output)?)) {
         let _uncached = crate::common_utils::UncachedVerificationScope::new()?;
         let (probe, after) = crate::ffprobe::verified_video_pair(source, output, static_fallback)?;

@@ -22,7 +22,7 @@ pub const SKIP_EXTS: &[&str] = &[
     "json", "jsonl", "txt", "log", "md", "sqlite", "db", "sh", "py", "rs", "toml",
 ];
 
-pub const PURE_VIDEO_FORMATS: &[&str] = &["mp4", "mov", "mkv", "webm"];
+pub const PURE_VIDEO_FORMATS: &[&str] = &["mp4", "mov", "mkv", "webm", "avi"];
 
 pub const VID_STATIC_IGNORE_CLASSES: &[&str] =
     &["vid_static_single_frame", "vid_static_unknown_frames"];
@@ -57,18 +57,26 @@ fn read_prefix(path: &Path, limit: usize) -> Result<Vec<u8>> {
 }
 
 pub fn detect_true_format(path: &Path) -> Result<String> {
-    Ok(media_format_name(rust_detect_true_format(path)?))
+    media_format_name(path, rust_detect_true_format(path)?)
 }
 
 /// Detect a verification input without following a file symlink.
 pub fn detect_regular_media_format(path: &Path) -> Result<String> {
-    Ok(media_format_name(
+    media_format_name(
+        path,
         foundation::image::format_detect::detect_regular_file_format(path)?,
-    ))
+    )
 }
 
-fn media_format_name(kind: FormatKind) -> String {
-    match kind {
+fn media_format_name(path: &Path, kind: FormatKind) -> Result<String> {
+    // AVI has no FormatKind variant. Share the regular VID proof across
+    // the launcher, single-file inspection and final delivery inventory.
+    if kind == FormatKind::Unknown
+        && foundation::image::vid_delivery::lossless_mov::admit(path)? == Some(FormatKind::Unknown)
+    {
+        return Ok("avi".to_owned());
+    }
+    Ok(match kind {
         FormatKind::Jpeg => "jpeg".to_string(),
         FormatKind::Png => "png".to_string(),
         FormatKind::Heic => "heic".to_string(),
@@ -92,7 +100,7 @@ fn media_format_name(kind: FormatKind) -> String {
         FormatKind::Mkv => "mkv".to_string(),
         FormatKind::Webm => "webm".to_string(),
         FormatKind::Unknown => "unknown".to_string(),
-    }
+    })
 }
 
 pub fn is_animated_webp(path: &Path) -> Result<bool> {
@@ -321,7 +329,7 @@ pub(crate) fn observe_scanned_media(
     let kind = source
         .observed_format()
         .context("missing scanned media format")?;
-    let owner = true_format_owner(path, &media_format_name(kind))?;
+    let owner = true_format_owner(path, &media_format_name(path, kind)?)?;
     Ok((source, owner))
 }
 
@@ -1663,6 +1671,51 @@ mod tests {
         let path = tempdir.path().join("unknown.xyz");
         fs::write(&path, b"some random data of unknown format").unwrap();
         assert_eq!(detect_true_format(&path).unwrap(), "unknown");
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg and ffprobe"]
+    fn lossless_avi_uses_vid_for_scan_and_final_verification() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let ffmpeg = foundation::common_utils::resolve_tool_path("ffmpeg").context("ffmpeg")?;
+        for (name, frames, expected) in [
+            ("motion.bin", "4", Some(PIPELINE_VIDEO)),
+            ("still.avi", "1", None),
+        ] {
+            let path = root.path().join(name);
+            let output = Command::new(&ffmpeg)
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=s=64x64:r=4",
+                    "-frames:v",
+                    frames,
+                    "-c:v",
+                    "ffv1",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-f",
+                    "avi",
+                ])
+                .arg(&path)
+                .output()?;
+            anyhow::ensure!(output.status.success(), "synthetic AVI generation failed");
+            let (_, owner) = observe_scanned_media(&path, &fs::metadata(&path)?)?;
+            assert_eq!(owner.as_deref(), expected);
+            assert_eq!(classify_media_owner(&path)?.as_deref(), expected);
+            let format = detect_regular_media_format(&path)?;
+            assert_eq!(format, if expected.is_some() { "avi" } else { "unknown" });
+            assert!(!true_format_matches_processing_mode(
+                &path,
+                &format,
+                "images_only"
+            )?);
+        }
+        Ok(())
     }
 
     #[test]

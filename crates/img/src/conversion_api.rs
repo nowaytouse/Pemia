@@ -560,18 +560,10 @@ fn finalize_conversion_output(
             && foundation::image::format_detect::detect_true_format(output_path)?
                 == foundation::image::format_detect::FormatKind::Jxl
         {
-            use foundation::pipeline::verification::FinalInputObservation;
-            let source = FinalInputObservation::capture(input_path)?;
-            let delivery = FinalInputObservation::capture(output_path)?;
-            crate::lossless_converter::verify_advanced_lossless_output(input_path, output_path)
-                .map_err(|error| ImgQualityError::ConversionError(error.to_string()))?;
-            foundation::metadata::verify_exact_metadata_copy(input_path, output_path)?;
-            foundation::checkpoint::safe_delete_original_observed(
+            crate::lossless_converter::delete_verified_lossless_source(
                 input_path,
                 output_path,
-                foundation::MIN_OUTPUT_SIZE_BEFORE_DELETE_IMAGE,
-                &source,
-                &delivery,
+                None,
             )?;
         } else {
             foundation::conversion::safe_delete_original(

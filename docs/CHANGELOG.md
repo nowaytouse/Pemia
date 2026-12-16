@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Help opens the guide for the selected IMG or VID mode with ⌘?. The guide explains quality, exclusions and which outputs reach Photos.
+- The visible destination controls delivery across mode switches. Switching back to regular processing retains the media type. Advanced Photos tasks exclude folder watching.
+- Advanced IMG uses the regular lossless JXL path without a minimum PNG size and can stage verified originals such as PSD for Photos.
+- Advanced VID shares animated GIF, hvc1 remux and lossless MOV delivery. It uses the actual target codec in output names and recognizes supported AVI by content.
+- Lossy re-encoding requires explicit consent and retained originals. The option to skip regular coverage remains independent.
+- Advanced resume checks saved settings and revalidates individual outputs. Verified reuse can complete pending cleanup without another encode. Conflicting XMP blocks cleanup before Photos import.
+
 - Smart Build 0.10 reports per-component build decisions and self-test timings. Packaging now runs the Photos helper’s synthetic tests alongside the required host checks. Local builds use the current CLI on PATH. Release automation installs a separately verified revision.
 - The native self-test runs six read-only configuration checks alongside history tests and waits for cancelled readers to finish before checking the UI. It prints timings for each group. Live diagnostics and history scans reuse the classification of repeated log text while still counting and validating each record.
 

@@ -1,6 +1,7 @@
 #![cfg_attr(windows, feature(windows_by_handle))]
 
 use anyhow::Context;
+mod advanced_static;
 pub mod commands;
 pub mod fast_img_ignored;
 mod fast_img_publication;
@@ -190,27 +191,6 @@ fn validate_command_strategy(command: &Commands) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn canonicalize_img_run_roots(input: &Path, base_dir: Option<&Path>) -> (PathBuf, Option<PathBuf>) {
-    let resolved_base =
-        base_dir.map(foundation::media_conversion_gate::canonicalize_for_tool_input);
-    if input.is_symlink() && !input.is_dir() {
-        return (input.to_owned(), resolved_base);
-    }
-    if let (Some(base), Some(resolved)) = (base_dir, resolved_base.as_ref())
-        && let Ok(relative) = input.strip_prefix(base)
-        && relative
-            .components()
-            .all(|part| matches!(part, std::path::Component::Normal(_)))
-    {
-        // The relative name is the delivery location, including when an input directory is an alias.
-        return (resolved.join(relative), resolved_base);
-    }
-    (
-        foundation::media_conversion_gate::canonicalize_for_tool_input(input),
-        resolved_base,
-    )
-}
-
 fn main() -> anyhow::Result<()> {
     let result = main_inner();
     foundation::progress_mode::flush_log_file();
@@ -356,7 +336,8 @@ fn run_img_command(
         force,
         in_place || output.is_none(),
     )?;
-    let (input, base_dir) = canonicalize_img_run_roots(&input, base_dir.as_deref());
+    let (input, base_dir) =
+        foundation::cli_runner::canonicalize_run_roots(&input, base_dir.as_deref());
     let apple_compat = apple_compat && !no_apple_compat;
     let image_policy = &foundation::infra::runtime_config::active()
         .context("IMG runtime configuration must be installed before processing")?
@@ -401,8 +382,8 @@ fn run_img_command(
             config.log_effective_settings();
         }
         foundation::log_eprintln!(
-            "IMG run: codec={}, recursive={}, force={}, delete_original={}, in_place={}, explore={}, match_quality={}, compress={}, apple_compat={}, ultimate={}, archive={}, recovery={}, jxl_fixed_features={}, preserve_timestamps={}, preserve={}, resume={}",
-            codec,
+            "IMG run: static_target={}, recursive={}, force={}, delete_original={}, in_place={}, explore={}, match_quality={}, compress={}, apple_compat={}, ultimate={}, archive={}, recovery={}, jxl_fixed_features={}, preserve_timestamps={}, preserve={}, resume={}",
+            img_static_delivery.static_format_label(),
             recursive,
             force,
             delete_original,
@@ -422,7 +403,7 @@ fn run_img_command(
     }
     foundation::log_summary_header!(&format!(
         "{} {}",
-        symbols::VIDEO,
+        symbols::IMAGE,
         flag_mode.description_en()
     ));
     foundation::log_stat!(
@@ -438,7 +419,7 @@ fn run_img_command(
         log_stat!(
             foundation::infra::static_logs::messages::LABEL_CONFIG,
             format!(
-                "{shield} {bold}Apple Compatibility Audit: Hardware-optimized encoding enabled{reset}",
+                "{shield} {bold}Apple compatibility enabled for eligible still images{reset}",
                 shield = symbols::SHIELD,
                 bold = colors::BOLD,
                 reset = colors::RESET,
@@ -469,6 +450,16 @@ fn run_img_command(
             )
         );
     }
+    log_stat!(
+        foundation::infra::static_logs::messages::LABEL_STRATEGY,
+        format!(
+            "Advanced IMG policy: regular_coverage={} allow_lossy={} fallback={:?} tools={:?}; JPEG reconstruction and d=0 lossless proof remain mandatory",
+            !exclude_regular(),
+            foundation::delivery_codec_strategy::advanced_allows_lossy(),
+            image_policy.fallback_policy,
+            foundation::runtime_config::active().map(|config| config.tools.policy)
+        )
+    );
     if archive {
         log_stat!(
             foundation::infra::static_logs::messages::LABEL_CONFIG,
@@ -1405,6 +1396,7 @@ impl AutoConvertConfig {
             } else {
                 "standard-img-delivery-v1"
             },
+            foundation::delivery_codec_strategy::advanced_regular_policy(),
             self.output_dir
                 .as_deref()
                 .map(|p| p.as_os_str().as_encoded_bytes()),
@@ -1758,12 +1750,19 @@ fn optimize_existing_static_jxl(
     );
     let options =
         auto_convert_build_options(config, "JPEG".into(), "Exact JPEG XL reconstruction".into());
+    let adopt_hash = advanced_static::photos_enabled()
+        .then(|| foundation::common_utils::calculate_blake3_hash(input))
+        .transpose()?;
     let prepared = prepare_existing_jxl(input, &options, false);
     check_cancelled()?;
     let temp = match prepared {
         Ok(ExistingJxlCandidate::Replace { candidate, .. }) => candidate,
         Ok(ExistingJxlCandidate::Keep(reason)) => {
             source.verify_unchanged()?;
+            if let Some(hash) = adopt_hash {
+                foundation::log_detail!(&reason);
+                return advanced_static::verified_existing_jxl(input, hash, config);
+            }
             return retain(reason);
         }
         Err(error) => {
@@ -1856,6 +1855,7 @@ fn emit_img_processing_decision(result: &anyhow::Result<ConversionOutput>) {
     let route = match result {
         Ok(output) if output.ignored => "ignored",
         Ok(output) if output.skipped => "skipped",
+        Ok(output) if output.message == advanced_static::ORIGINAL => "original",
         Ok(_) => "encoded",
         Err(_) => "failed",
     };
@@ -2768,19 +2768,22 @@ mod conversion_result_adapter_tests {
     }
 
     #[test]
-    fn default_image_conversion_keeps_disguised_source_name() -> anyhow::Result<()> {
+    fn advanced_small_png_uses_lossless_pixels_without_force_or_renaming() -> anyhow::Result<()> {
         let _env_lock = super::FAST_IMG_TEST_ENV_LOCK
             .lock()
             .expect("shared CLI test environment lock");
         let temporary = tempfile::tempdir()?;
         let input = temporary.path().join("actual-png.jpg");
-        image::RgbImage::from_pixel(2, 2, image::Rgb([18, 52, 86]))
-            .save_with_format(&input, image::ImageFormat::Png)?;
+        image::RgbaImage::from_fn(128, 96, |x, _| {
+            image::Rgba([18, 52, 86, if x % 2 == 0 { 0 } else { 255 }])
+        })
+        .save_with_format(&input, image::ImageFormat::Png)?;
         let original = std::fs::read(&input)?;
+        assert!(original.len() < 500 * 1024);
         let config = AutoConvertConfig {
             output_dir: None,
             base_dir: None,
-            flags: ConfigFlags::FORCE,
+            flags: ConfigFlags::empty(),
             size_tolerance_bytes: foundation::constants::DEFAULT_SIZE_TOLERANCE_BYTES,
             child_threads: 1,
             cache: None,
@@ -2791,12 +2794,30 @@ mod conversion_result_adapter_tests {
         assert!(!outcome.skipped && !outcome.ignored, "{}", outcome.message);
         assert_eq!(std::fs::read(&input)?, original);
         assert!(!input.with_extension("png").exists());
+        img::lossless_converter::verify_advanced_lossless_output(
+            &input,
+            std::path::Path::new(&outcome.output_path),
+        )?;
         assert_eq!(
             foundation::image::format_detect::detect_true_format(std::path::Path::new(
                 &outcome.output_path
             ))?,
             foundation::image::format_detect::FormatKind::Jxl
         );
+        let removal = temporary.path().join("in-place.png");
+        std::fs::write(&removal, &original)?;
+        let _strict = foundation::common_utils::EnvGuard::set("PEMIA_VERIFY_IN_PLACE_REMOVAL", "1");
+        let delete = AutoConvertConfig {
+            flags: ConfigFlags::DELETE_ORIGINAL,
+            ..config
+        };
+        let result = super::auto_convert_single_file(&removal, &delete)?;
+        assert!(!result.skipped && !result.ignored, "{}", result.message);
+        assert!(!removal.try_exists()?);
+        img::lossless_converter::verify_advanced_lossless_output(
+            &input,
+            std::path::Path::new(&result.output_path),
+        )?;
         Ok(())
     }
 
@@ -3359,13 +3380,32 @@ fn auto_convert_single_file(
     input: &Path,
     config: &AutoConvertConfig,
 ) -> anyhow::Result<ConversionOutput> {
-    let snapshot = foundation::advanced_photos::SourceSnapshot::from_environment(input)?;
+    let snapshot = foundation::advanced_photos::SourceSnapshot::for_worker(
+        input,
+        Some((
+            "IMG",
+            config.delivery_settings_id(false, foundation::runtime_config::active())?,
+        )),
+    )?;
     if let Some(snapshot) = &snapshot {
         anyhow::ensure!(
             !config.delete_original() && !config.in_place() && config.output_dir.is_some(),
             "advanced Photos conversion requires a separate output and retained source"
         );
         snapshot.require_output_root(config.output_dir.as_deref())?;
+        if snapshot.reuse_recorded()? {
+            return Ok(ConversionOutput {
+                original_path: input.display().to_string(),
+                output_path: input.display().to_string(),
+                skipped: true,
+                ignored: false,
+                message: "Resume checkpoint: delivery verified".to_owned(),
+                original_size: std::fs::metadata(input)?.len(),
+                output_size: None,
+                size_reduction: None,
+                blake3: None,
+            });
+        }
     }
     let result = auto_convert_single_file_inner(input, config)?;
     if let Some(snapshot) = snapshot
@@ -3415,7 +3455,22 @@ fn auto_convert_single_file_inner(
         std::process::exit(foundation::constants::EXIT_CODE_ERROR);
     }
 
-    if let Some(reason) = archival_original_only_reason(input)? {
+    let policy = foundation::delivery_codec_strategy::advanced_regular_policy();
+    let retain = if !policy.merge_xmp && foundation::metadata::find_xmp_sidecar(input)?.is_some() {
+        Some("XMP merging disabled; source and companion retained")
+    } else if !policy.special_media {
+        foundation::image::special_media::advanced_original_only(input)?
+    } else {
+        None
+    };
+    if retain.is_none()
+        && advanced_static::photos_enabled()
+        && let Some(original) = advanced_static::photos_original(input, config)?
+    {
+        return Ok(original);
+    }
+
+    if let Some(reason) = retain.or(archival_original_only_reason(input)?) {
         let file_size = foundation::io_utils::metadata_with_retry(input)
             .map_err(|error| anyhow::anyhow!("Failed to inspect {}: {error}", input.display()))?
             .len();
@@ -3494,6 +3549,12 @@ fn auto_convert_single_file_inner(
             size_reduction: None,
             blake3: None,
         });
+    }
+
+    if !exclude_regular()
+        && let Some(result) = advanced_static::lossless_pixels(input, config)?
+    {
+        return Ok(result);
     }
 
     if let Some(preflight_output) = fast_static_skip_or_ignore(input, config)? {
@@ -3638,8 +3699,8 @@ fn dispatch_static_conversion(
         ("PNG", _) if is_genuine_png => {
             if config.verbose() {
                 foundation::log_detail!(&format!(
-                    "{} Genuine PNG→Lossless JXL (adaptive effort, no size gate): {}",
-                    foundation::infra::static_logs::messages::LABEL_DONE,
+                    "{} Checking PNG eligibility for lossless JXL (d=0, size policy applies): {}",
+                    foundation::infra::static_logs::messages::LABEL_PROBE,
                     input.display()
                 ));
             }
@@ -3699,11 +3760,11 @@ fn dispatch_static_conversion(
         _ => {
             if config.verbose() {
                 log_detail!(&format!(
-                    " {} Lossy→JXL (configured quality target): {}",
-                    match format.to_uppercase().as_str() {
-                        "PNG" => "Quantized PNG",
-                        "GIF" => "Static GIF",
-                        _ => "Legacy",
+                    " {format} JXL request: {}; final distance requires source evidence and configured limits: {}",
+                    if foundation::delivery_codec_strategy::advanced_allows_lossy() {
+                        "configured quality target"
+                    } else {
+                        "lossless d=0 only"
                     },
                     input.display()
                 ));
@@ -9755,7 +9816,7 @@ fn fast_img_run_encode_job_inner(
                 Some(&mut jpeg_invocation),
             )?
         } else {
-            fast_img_publish_lossless_pixels(job, &output, &options)?
+            publish_lossless_pixels(&job.source, &job.src_hash, &output, &options)?
         }
     };
     anyhow::ensure!(
@@ -9828,14 +9889,15 @@ fn fast_img_run_encode_job_inner(
     )))
 }
 
-fn fast_img_publish_lossless_pixels(
-    job: &FastImgTranscodeJob,
+fn publish_lossless_pixels(
+    source: &Path,
+    source_hash: &str,
     output: &Path,
     options: &LosslessConvertOptions,
 ) -> anyhow::Result<foundation::TaskResult> {
     use img::lossless_converter::encode_fast_lossless_jxl;
 
-    let source_bytes = std::fs::metadata(&job.source)?.len();
+    let source_bytes = std::fs::metadata(source)?.len();
     let candidate = foundation::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
         "fast_img_lossless_pixels",
         None,
@@ -9843,9 +9905,9 @@ fn fast_img_publish_lossless_pixels(
     )?
     .into_temp_path();
     let (encoded_source_hash, encoded_candidate_hash) =
-        encode_fast_lossless_jxl(&job.source, &candidate, options)?;
+        encode_fast_lossless_jxl(source, &candidate, options)?;
     anyhow::ensure!(
-        encoded_source_hash == job.src_hash,
+        encoded_source_hash == source_hash,
         "lossless input changed before encoding"
     );
     foundation::ensure_parent_dir_exists(output)?;
@@ -9853,8 +9915,8 @@ fn fast_img_publish_lossless_pixels(
     let committed = foundation::conversion::commit_temp_to_output_with_metadata_checked(
         &candidate,
         output,
-        false,
-        Some(&job.source),
+        options.force(),
+        Some(source),
         true,
         false,
         |staged| {
@@ -9868,10 +9930,10 @@ fn fast_img_publish_lossless_pixels(
             let reuse = calculate_blake3_hash(staged).map_err(std::io::Error::other)?
                 == encoded_candidate_hash;
             if !reuse {
-                img::lossless_converter::verify_fast_lossless_jxl_pixels(&job.source, staged)
+                img::lossless_converter::verify_fast_lossless_jxl_pixels(source, staged)
                     .map_err(std::io::Error::other)?;
             }
-            fast_img_verify_source_hash_unchanged(&job.source, &job.src_hash)
+            fast_img_verify_source_hash_unchanged(source, source_hash)
                 .map_err(std::io::Error::other)?;
             if reuse {
                 tracing::info!("reused byte-identical lossless pixel proof before publication");
@@ -9881,7 +9943,7 @@ fn fast_img_publish_lossless_pixels(
     )?;
     match final_bytes {
         Some(bytes) if committed => Ok(foundation::TaskResult::success(
-            &job.source,
+            source,
             output,
             source_bytes,
             bytes,
@@ -9890,7 +9952,7 @@ fn fast_img_publish_lossless_pixels(
             None,
         )),
         Some(bytes) if bytes == source_bytes => Ok(foundation::TaskResult::skipped_size_unchanged(
-            &job.source,
+            source,
             source_bytes,
             "JXL",
         )),
@@ -9902,12 +9964,12 @@ fn fast_img_publish_lossless_pixels(
             ) =>
         {
             Ok(foundation::TaskResult::skipped_size_increase(
-                &job.source,
+                source,
                 source_bytes,
                 bytes,
             ))
         }
-        _ => anyhow::bail!("Fast IMG JXL output destination is already occupied; source retained"),
+        _ => anyhow::bail!("IMG JXL output destination is already occupied; source retained"),
     }
 }
 
@@ -17086,7 +17148,7 @@ mod fast_img_hardening_tests {
         FastImgPostGate1Policy, FastImgRunOptions, FreshFlag, RESTORE_JPEG_MANIFEST_NAME,
         RecursiveFlag, RestoreJpegAuditRecord, RestoreJpegAuditStatus, RestoreJpegCommitProof,
         RetryFlag, ShortestPathFlag, append_restore_jpeg_manifest_record, calculate_blake3_hash,
-        canonicalize_img_run_roots, command_requires_database, fast_img_archive_stale_working_copy,
+        command_requires_database, fast_img_archive_stale_working_copy,
         fast_img_cleanup_complete_has_shortest_path_proof,
         fast_img_cleanup_complete_should_resume_shortest_path_import,
         fast_img_cleanup_complete_source_state, fast_img_cleanup_resume_source_subset_matches,
@@ -17321,28 +17383,37 @@ mod fast_img_hardening_tests {
 
     #[cfg(unix)]
     #[test]
-    fn img_run_canonicalizes_input_and_base_to_the_same_filesystem_identity() -> anyhow::Result<()>
-    {
+    fn worker_run_canonicalizes_input_and_base_to_the_same_filesystem_identity()
+    -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let real = temp.path().join("Album");
         let alias = temp.path().join("AlbumAlias");
         std::fs::create_dir_all(&real)?;
         std::os::unix::fs::symlink(&real, &alias)?;
 
-        let (input, base) = canonicalize_img_run_roots(&alias, Some(&real));
+        let (input, base) = foundation::cli_runner::canonicalize_run_roots(&alias, Some(&real));
 
         assert_eq!(input, real.canonicalize()?);
+        assert_eq!(base, Some(real.canonicalize()?));
+        let original = real.join("clip.mp4");
+        std::fs::write(&original, b"synthetic")?;
+        let (input, base) =
+            foundation::cli_runner::canonicalize_run_roots(&alias.join("clip.mp4"), Some(&alias));
+        assert_eq!(input, original.canonicalize()?);
         assert_eq!(base, Some(real.canonicalize()?));
 
         let external = temp.path().join("external");
         std::fs::create_dir(&external)?;
         std::fs::write(external.join("frame.jpg"), b"synthetic")?;
         std::os::unix::fs::symlink(&external, real.join("album"))?;
-        let (input, _) = canonicalize_img_run_roots(&alias.join("album/frame.jpg"), Some(&alias));
+        let (input, _) = foundation::cli_runner::canonicalize_run_roots(
+            &alias.join("album/frame.jpg"),
+            Some(&alias),
+        );
         assert_eq!(input, real.canonicalize()?.join("album/frame.jpg"));
         let leaf = real.join("linked.jpg");
         std::os::unix::fs::symlink(external.join("frame.jpg"), &leaf)?;
-        let (input, _) = canonicalize_img_run_roots(&leaf, Some(&leaf));
+        let (input, _) = foundation::cli_runner::canonicalize_run_roots(&leaf, Some(&leaf));
         assert_eq!(input, leaf);
         Ok(())
     }

@@ -239,7 +239,7 @@ pub fn prepare(
     calculate_blake3_hash(output).map(Some)
 }
 
-fn preserve_filesystem(source: &Path, output: &Path) -> Result<()> {
+pub(super) fn preserve_filesystem(source: &Path, output: &Path) -> Result<()> {
     let report = crate::metadata::preserve_filesystem_for_delivery(source, output)?;
     ensure!(
         ![report.timestamps, report.xattr]
@@ -349,10 +349,21 @@ pub(super) fn verify(source: &Path, output: &Path) -> Result<()> {
         supported(&before) && crate::ffprobe::validate_hvc1_video(output)? == Some(FormatKind::Mov),
         "Not an eligible lossless video / hvc1 MOV pair"
     );
+    verify_samples(source, output, &before, &after)
+}
+
+pub(super) fn verify_samples(
+    source: &Path,
+    output: &Path,
+    before: &Value,
+    after: &Value,
+) -> Result<()> {
     let a = before["streams"]
         .as_array()
         .context("Missing video source tracks")?;
-    let b = after["streams"].as_array().context("Missing MOV tracks")?;
+    let b = after["streams"]
+        .as_array()
+        .context("Missing movie tracks")?;
     ensure!(a.len() == b.len(), "Track count changed");
     verify_tags(&before["format"], &after["format"])?;
     for (left, right) in a.iter().zip(b) {
@@ -397,7 +408,7 @@ pub(super) fn verify(source: &Path, output: &Path) -> Result<()> {
             );
         }
     }
-    crate::ffprobe::verify_movie_timeline(source, output, &before, &after)?;
+    crate::ffprobe::verify_movie_timeline(source, output, before, after)?;
     let work = tempfile::tempdir()?;
     ensure!(
         movie_frame_hash(source, work.path(), "input.hash", false)?
@@ -507,7 +518,9 @@ mod tests {
         input.verify_unchanged()?;
         xmp.verify_unchanged()?;
         super::super::reverify_mov(&source, merged.path())?;
+        super::super::advanced::verify_lossless_samples(&source, merged.path())?;
         create("color=blue:s=192x128:r=10")?;
+        assert!(super::super::advanced::verify_lossless_samples(&source, merged.path()).is_err());
         assert!(verify(&source, merged.path()).is_err());
         Ok(())
     }

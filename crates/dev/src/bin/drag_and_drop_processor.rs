@@ -706,11 +706,35 @@ fn validate_photos_route(args: &Args) -> Result<()> {
 
 fn validate_media_options(args: &Args) -> Result<()> {
     validate_photos_route(args)?;
+    let advanced = mode_uses_standard_pipeline(&args.mode)
+        && processing_filter(args) != ProcessingFilter::Both;
+    for name in [
+        "PEMIA_ADVANCED_ALLOW_LOSSY",
+        "PEMIA_ADVANCED_MERGE_XMP",
+        "PEMIA_ADVANCED_PREFER_MOV",
+        "PEMIA_ADVANCED_SPECIAL_MEDIA",
+        "PEMIA_ADVANCED_AV1",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            anyhow::ensure!(
+                advanced && (value == "0" || value == "1"),
+                "Invalid or out-of-scope advanced setting: {name}"
+            );
+            if name == "PEMIA_ADVANCED_AV1" {
+                anyhow::ensure!(
+                    (value == "1") == (args.vid_codec == Some(VidCodec::Av1)),
+                    "Advanced delivery policy differs from the selected video codec"
+                );
+            }
+        }
+    }
+    anyhow::ensure!(
+        !args.delete_source || !foundation::delivery_codec_strategy::advanced_allows_lossy(),
+        "Lossy processing requires keeping source files"
+    );
     if let Some(value) = std::env::var_os("PEMIA_ADVANCED_EXCLUDE_REGULAR") {
         anyhow::ensure!(
-            value == "1"
-                && mode_uses_standard_pipeline(&args.mode)
-                && processing_filter(args) != ProcessingFilter::Both,
+            value == "1" && advanced,
             "Regular scope exclusion requires advanced IMG or VID"
         );
         foundation::delivery_codec_strategy::check_advanced_overwrite(args.force, args.in_place)?;
@@ -718,9 +742,13 @@ fn validate_media_options(args: &Args) -> Result<()> {
     if let Some(value) = std::env::var_os("PEMIA_VID_VERYSLOW") {
         anyhow::ensure!(
             value == "1"
-                && args.mode == LaunchMode::FastVid
-                && args.delivery_strategy() == Some("apple-vid"),
-            "The veryslow preset requires regular Apple VID"
+                && ((args.mode == LaunchMode::FastVid
+                    && args.delivery_strategy() == Some("apple-vid"))
+                    || (advanced
+                        && processing_filter(args) == ProcessingFilter::VideosOnly
+                        && args.vid_codec == Some(VidCodec::Hevc)
+                        && !foundation::delivery_codec_strategy::exclude_regular())),
+            "The veryslow preset requires the Apple lossless MOV route"
         );
     }
     anyhow::ensure!(
@@ -1358,7 +1386,9 @@ fn advanced_photos_output(input: &Path, filter: ProcessingFilter, resume: bool) 
     } else {
         ""
     };
-    let prefix = format!("advanced-{kind}-{scope}{key}-");
+    let policy = foundation::delivery_codec_strategy::advanced_regular_policy();
+    let fingerprint = blake3::hash(&serde_json::to_vec(&policy)?);
+    let prefix = format!("advanced-{kind}-{scope}{fingerprint}-{key}-");
     let mut latest = 0u64;
     match fs::read_dir(directory) {
         Ok(entries) => {
@@ -1386,7 +1416,7 @@ fn advanced_photos_output(input: &Path, filter: ProcessingFilter, resume: bool) 
     let generation = if resume {
         anyhow::ensure!(
             latest > 0,
-            "there is no saved advanced Photos delivery for this selection"
+            "no saved advanced Photos delivery matches this selection, scope and processing policy. Restore the previous settings or start a new task"
         );
         latest
     } else {
@@ -1395,6 +1425,22 @@ fn advanced_photos_output(input: &Path, filter: ProcessingFilter, resume: bool) 
             .context("too many private delivery generations")?
     };
     Ok(directory.join(format!("{prefix}{generation}")))
+}
+
+fn advanced_adjacent_output(args: &Args, input: &Path, destination: &Path) -> Result<PathBuf> {
+    if args.delete_source && (args.resume || args.retry) {
+        let worker = match processing_filter(args) {
+            ProcessingFilter::ImagesOnly => "IMG",
+            ProcessingFilter::VideosOnly => "VID",
+            ProcessingFilter::Both => bail!("Resume local cleanup with a single media type"),
+        };
+        return foundation::advanced_local_delete::resume_output(
+            input,
+            &adjacent_output(destination, "optimized"),
+            worker,
+        );
+    }
+    Ok(unique_adjacent_output(destination, "optimized"))
 }
 
 fn bind_processing_output(args: &Args) -> Result<Args> {
@@ -1438,10 +1484,11 @@ fn bind_processing_output(args: &Args) -> Result<Args> {
         let source_name = args.inputs[0]
             .file_name()
             .context("select a named source directory")?;
-        bound.output = Some(unique_adjacent_output(
+        bound.output = Some(advanced_adjacent_output(
+            args,
+            &args.inputs[0],
             &parent.join(source_name),
-            "optimized",
-        ));
+        )?);
     }
     Ok(bound)
 }
@@ -1535,7 +1582,7 @@ fn standard_input_plans(args: &Args) -> Result<Vec<Args>> {
                     index.checked_add(1).context("input index overflow")?
                 ))
             } else {
-                unique_adjacent_output(input, "optimized")
+                advanced_adjacent_output(args, input, input)?
             };
             let output = std::path::absolute(output)?;
             let resolved = resolve_planned_output(&output)?;
@@ -2061,6 +2108,18 @@ fn finish_standard_workers(
                 );
                 continue;
             }
+            let reused = plan.delete_source
+                && (plan.resume || plan.retry)
+                && completed_workers[index] == InputWorkerOutcome::NoConversion
+                && foundation::advanced_local_delete::has_current_proofs(
+                    &advanced_source_root(&plan.inputs[0])?,
+                    plan.output
+                        .as_deref()
+                        .context("missing local delivery directory")?,
+                    session
+                        .run_id()
+                        .context("missing local cleanup run identity")?,
+                )?;
             let verified = if fs::metadata(&plan.inputs[0])?.is_dir() {
                 run_post_adjacent_steps(
                     plan,
@@ -2070,7 +2129,7 @@ fn finish_standard_workers(
                     summary,
                     completed_workers[index] == InputWorkerOutcome::ReportedConversion,
                 )
-            } else if completed_workers[index] == InputWorkerOutcome::ReportedConversion {
+            } else if reused || completed_workers[index] == InputWorkerOutcome::ReportedConversion {
                 // Single-file workers validate the committed output as part of conversion.
                 Ok(AdjacentVerification::Verified)
             } else {
@@ -2080,7 +2139,7 @@ fn finish_standard_workers(
                 if matches!(verification, AdjacentVerification::Verified) && plan.delete_source {
                     // The directory can contain only byte-preserved skips. Its
                     // verification is required, but it authorizes no cleanup.
-                    if completed_workers[index] == InputWorkerOutcome::NoConversion {
+                    if !reused && completed_workers[index] == InputWorkerOutcome::NoConversion {
                         println!(
                             "[CLEANUP ] No files were converted successfully. Sources retained."
                         );
@@ -3212,6 +3271,10 @@ fn rust_run_command(
                 .env_overrides
                 .push((name.into(), value.map(|p| p.to_string_lossy().into_owned())));
         }
+        launch.env_overrides.push((
+            "PEMIA_ADVANCED_RESUME".into(),
+            ((args.resume || args.retry) && (advanced_photos || local_cleanup)).then(|| "1".into()),
+        ));
         launch.env_overrides.push((
             "PEMIA_ADVANCED_DELETE_SOURCE".into(),
             (!args.in_place && args.delete_source).then(|| "1".into()),
@@ -7234,6 +7297,25 @@ mod tests {
         let destination = tempfile::tempdir()?;
         foundation::advanced_local_delete::open(temp.path(), destination.path(), &image, true)?;
         foundation::advanced_local_delete::open(temp.path(), destination.path(), &image, false)?;
+        {
+            let _lossy = foundation::common_utils::EnvGuard::set("PEMIA_ADVANCED_ALLOW_LOSSY", "1");
+            validate_media_options(&args)?;
+            assert!(foundation::delivery_codec_strategy::advanced_allows_lossy());
+            assert!(
+                foundation::advanced_local_delete::open(
+                    temp.path(),
+                    destination.path(),
+                    &image,
+                    false
+                )
+                .is_err()
+            );
+        }
+        {
+            let _bad = foundation::common_utils::EnvGuard::set("PEMIA_ADVANCED_ALLOW_LOSSY", "yes");
+            assert!(validate_media_options(&args).is_err());
+            assert!(!foundation::delivery_codec_strategy::advanced_allows_lossy());
+        }
         args.mode = LaunchMode::FastImg;
         assert!(validate_media_options(&args).is_err());
         args.mode = LaunchMode::Images;
@@ -8365,6 +8447,40 @@ mod tests {
     }
 
     #[test]
+    fn advanced_history_persists_policy_and_accepts_verified_photos_receipt() -> Result<()> {
+        if isolated_state_test() {
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        let session = AppSession::start_in(root.path())?;
+        let _photos = foundation::common_utils::EnvGuard::set("PEMIA_ADVANCED_PHOTOS", "1");
+        let mut args = apply_mode_overrides(Args::try_parse_from(["pemia", "--images-only"])?);
+        args.inputs = vec![root.path().join("synthetic")];
+        args.output = Some(root.path().join("staged"));
+        run_with_history(&args, Some(&session), || {
+            session.append_history_event("PEMIA_ADVANCED_PHOTOS_DELIVERY", serde_json::json!({
+                "schema_version": 1, "selected_input": args.inputs[0], "output_path": args.output,
+                "photos_verified": 1, "source_deleted": 0, "delete_requested": false
+            }))
+        })?;
+        let context = &history_payloads(&session, "MFB_HISTORY_CONTEXT")[0];
+        assert_eq!(
+            context["advanced_policy"]["processing"]["allow_lossy"],
+            false
+        );
+        assert_eq!(context["advanced_photos"], true);
+        assert_eq!(
+            history_payloads(&session, "PEMIA_ADVANCED_PHOTOS_DELIVERY")[0]["photos_verified"],
+            1
+        );
+        assert_eq!(
+            history_payloads(&session, "MFB_HISTORY_FINISHED")[0]["outcome"],
+            "completed"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn history_preserves_escaped_context_and_separate_run_outcomes() {
         let temp = tempfile::tempdir().unwrap();
         let session = AppSession::start_in(temp.path()).unwrap();
@@ -9198,6 +9314,7 @@ mod tests {
             [
                 ("PEMIA_ADVANCED_DELETE_SOURCE", None),
                 ("PEMIA_ADVANCED_PHOTOS_OUTPUT", None),
+                ("PEMIA_ADVANCED_RESUME", None),
                 ("PEMIA_ADVANCED_SOURCE_ROOT", None),
                 ("PEMIA_VERIFY_IN_PLACE_REMOVAL", None),
             ]

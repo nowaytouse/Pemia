@@ -7,6 +7,48 @@ use crate::pipeline::verification::{
     FinalInputObservation, WorkingCopyMarker, read_marker, write_marker_atomic,
 };
 
+/// A resume must use a matching saved destination, never allocate the next suffix.
+pub fn resume_output(selected: &Path, base: &Path, worker: &str) -> Result<PathBuf> {
+    use crate::pipeline::verification::{
+        allocated_working_copy_name, matching_working_copy_markers, selected_working_copy_marker,
+    };
+    let input = selected.canonicalize()?;
+    let source = if input.is_dir() {
+        &input
+    } else {
+        input.parent().context("missing source folder")?
+    };
+    let single = super::advanced_photos::selected_single_source(source, selected)?;
+    let parent = base
+        .parent()
+        .context("missing destination folder")?
+        .canonicalize()?;
+    let name = base
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("invalid output name")?;
+    let mut markers = matching_working_copy_markers(source, "advanced-photos")?;
+    let policy = crate::delivery_codec_strategy::advanced_regular_policy();
+    markers.retain(|m| {
+        m.working_copy.parent() == Some(&parent)
+            && m.working_copy
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| allocated_working_copy_name(name, n))
+            && m.advanced_single_source == single
+            && (m.advanced_worker_settings.is_empty()
+                || m.advanced_worker_settings.contains_key(worker))
+            && m.advanced_policy == Some(policy)
+            && m.advanced_exclude_regular == crate::delivery_codec_strategy::exclude_regular()
+            && m.delete_source == Some(true)
+            && m.photos_library_path.is_none()
+    });
+    let saved = selected_working_copy_marker(&markers)?.context(
+        "No matching local cleanup checkpoint. Restore the previous settings or start a new task",
+    )?;
+    Ok(saved.working_copy.clone())
+}
+
 /// Reserve a local delivery checkpoint before any worker starts.
 pub fn open(source: &Path, output: &Path, selected: &Path, fresh: bool) -> Result<()> {
     let source = source.canonicalize()?;
@@ -32,27 +74,50 @@ pub fn open(source: &Path, output: &Path, selected: &Path, fresh: bool) -> Resul
         marker.delete_source = Some(true);
         marker.advanced_single_source = single;
         marker.advanced_exclude_regular = crate::delivery_codec_strategy::exclude_regular();
+        marker.advanced_policy = Some(crate::delivery_codec_strategy::advanced_regular_policy());
         marker
             .validate_advanced_source_scope()
             .map_err(anyhow::Error::msg)?;
         write_marker_atomic(&marker)?;
     } else {
-        let marker = read_marker(&output)?;
+        let marker = load_local(&source, &output)?;
         ensure!(
-            marker.strategy == "advanced-photos"
-                && marker.src_dir == source
-                && marker.working_copy == output
-                && marker.advanced_single_source == single
-                && marker.advanced_exclude_regular
-                    == crate::delivery_codec_strategy::exclude_regular()
-                && marker.delete_source == Some(true),
-            "saved local cleanup choice or task roots differ"
+            marker.advanced_single_source == single,
+            "saved local cleanup selection differs"
         );
-        marker
-            .validate_advanced_source_scope()
-            .map_err(anyhow::Error::msg)?;
     }
     Ok(())
+}
+
+fn load_local(source: &Path, output: &Path) -> Result<WorkingCopyMarker> {
+    let marker = super::advanced_photos::load(source, output)?;
+    ensure!(
+        marker.delete_source == Some(true)
+            && marker.photos_library_path.is_none()
+            && marker.photos_package_binding.is_none()
+            && marker.photos_imported_assets.is_empty()
+            && marker
+                .photos_submission_history()
+                .is_some_and(|history| history.intents.is_empty()),
+        "local cleanup requires a local checkpoint with source deletion enabled"
+    );
+    Ok(marker)
+}
+
+pub(super) fn has_run_entries(marker: &WorkingCopyMarker, run_id: &str) -> bool {
+    marker
+        .advanced_source_inputs
+        .values()
+        .any(|(run, _)| run == run_id)
+}
+
+/// Reused outputs count as skips. Only a freshly rechecked delivery may
+/// proceed to final verification when there were no new conversions.
+pub fn has_current_proofs(source: &Path, output: &Path, run_id: &str) -> Result<bool> {
+    let source = source.canonicalize()?;
+    let output = output.canonicalize()?;
+    let _lock = super::advanced_photos::marker_lock(&output)?;
+    Ok(has_run_entries(&load_local(&source, &output)?, run_id))
 }
 
 /// Delete only current-run successful sources after fresh proof of their exact delivery.
@@ -65,15 +130,7 @@ pub fn finish(
     let source = source.canonicalize()?;
     let output = output.canonicalize()?;
     let _lock = super::advanced_photos::marker_lock(&output)?;
-    let marker = read_marker(&output)?;
-    ensure!(
-        marker.strategy == "advanced-photos"
-            && marker.src_dir == source
-            && marker.working_copy == output
-            && marker.advanced_exclude_regular == crate::delivery_codec_strategy::exclude_regular()
-            && marker.delete_source == Some(true),
-        "local cleanup checkpoint or choice differs"
-    );
+    let marker = load_local(&source, &output)?;
     finish_locked(&marker, run_id, verify_extra, &|_, _| Ok(()))
 }
 
@@ -153,6 +210,23 @@ pub(super) fn prepare_locked<'a>(
             "source or output changed since delivery"
         );
         crate::metadata::verify_exact_metadata_copy(&input, &delivered)?;
+        if let Some(xmp) = index.find(&input)? {
+            let packet = FinalInputObservation::capture(&xmp)?;
+            let destination = crate::metadata::find_xmp_sidecar(&delivered)?
+                .as_deref()
+                .map(FinalInputObservation::capture)
+                .transpose()?;
+            // Photos only imports the media, not an adjacent XML file.
+            crate::checkpoint::verify_cleanup_xmp(
+                &input,
+                &delivered,
+                &packet,
+                destination.as_ref(),
+                marker.photos_library_path.is_some(),
+            )
+            .context("source XMP preservation could not be verified before cleanup")?;
+            packet.verify_unchanged()?;
+        }
         if source_proof.blake3() != output_proof.blake3() {
             use crate::image::format_detect::FormatKind;
             super::special_media::verify_indexed_replacement(&input, &delivered, &index)?;
@@ -165,6 +239,11 @@ pub(super) fn prepare_locked<'a>(
                             if source_hash == entry.src && output_hash == entry.out),
                     "JPEG reconstruction proof did not match the recorded delivery"
                 );
+            } else if matches!(
+                crate::image::format_detect::detect_true_format(&delivered)?,
+                FormatKind::Mov | FormatKind::Mp4 | FormatKind::Gif | FormatKind::Mkv
+            ) {
+                super::vid_delivery::advanced::verify(&source_proof, &output_proof)?;
             } else {
                 verify_extra(&input, &delivered).context(
                     "no strict source deletion proof for this conversion; source retained",
@@ -181,6 +260,7 @@ pub(super) fn prepare_locked<'a>(
         });
     }
     paired.verify_unchanged()?;
+    index.verify_unchanged()?;
     Ok(verified)
 }
 
@@ -293,6 +373,78 @@ mod tests {
     }
 
     #[test]
+    fn verified_reuse_activates_cleanup_but_xmp_conflicts_fail_before_import() -> Result<()> {
+        use crate::advanced_photos::SourceSnapshot;
+        use crate::common_utils::EnvGuard;
+
+        if crate::common_utils::isolated_test_process() {
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("source");
+        let output = root.path().join("output");
+        std::fs::create_dir(&source)?;
+        std::fs::create_dir(&output)?;
+        let source = source.canonicalize()?;
+        let output = output.canonicalize()?;
+        let _environment = [
+            EnvGuard::set(
+                crate::constants::ENV_MFB_HOME_ROOT,
+                root.path().join("state").to_str().unwrap(),
+            ),
+            EnvGuard::set("PEMIA_ADVANCED_DELETE_SOURCE", "1"),
+            EnvGuard::set("PEMIA_ADVANCED_SOURCE_ROOT", source.to_str().unwrap()),
+            EnvGuard::set("PEMIA_ADVANCED_PHOTOS_OUTPUT", output.to_str().unwrap()),
+        ];
+        let input = source.join("clip.gif");
+        let delivered = output.join("clip.gif");
+        let bytes =
+            b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+        std::fs::write(&input, bytes)?;
+        std::fs::write(source.join("clip.xmp"), b"synthetic packet")?;
+        open(&source, &output, &source, true)?;
+        let snapshot = || {
+            SourceSnapshot::for_worker(&input, Some(("VID", "synthetic-settings".into())))?
+                .context("expected cleanup snapshot")
+        };
+        {
+            let _id = EnvGuard::set("MFB_RUN_ID", "first");
+            let proof = snapshot()?;
+            std::fs::copy(&input, &delivered)?;
+            proof.record(&delivered)?;
+        }
+        let _id = EnvGuard::set("MFB_RUN_ID", "resume");
+        open(&source, &output, &source, false)?;
+        assert!(!snapshot()?.reuse_recorded()?);
+        let _resume = EnvGuard::set("PEMIA_ADVANCED_RESUME", "1");
+        assert_eq!(resume_output(&source, &output, "VID")?, output);
+        assert!(resume_output(&source, &output, "IMG").is_err());
+        assert!(SourceSnapshot::for_worker(&input, Some(("VID", "changed".into()))).is_err());
+        std::fs::write(&delivered, b"changed output")?;
+        assert!(snapshot()?.reuse_recorded().is_err());
+        assert!(!has_current_proofs(&source, &output, "resume")?);
+        std::fs::copy(&input, &delivered)?;
+        std::fs::File::open(&delivered)?.set_modified(std::fs::metadata(&input)?.modified()?)?;
+        assert!(snapshot()?.reuse_recorded()?);
+        assert!(has_current_proofs(&source, &output, "resume")?);
+        let marker = read_marker(&output)?;
+        let no_extra = |_: &Path, _: &Path| anyhow::bail!("unexpected conversion");
+        let xmp = output.join("clip.xmp");
+        std::fs::write(&xmp, b"conflicting packet")?;
+        let blocked = prepare_locked(&marker, "resume", &no_extra)
+            .err()
+            .context("XMP conflict accepted")?;
+        assert!(format!("{blocked:#}").contains("conflicting adjacent XMP"));
+        assert_eq!(std::fs::read(&input)?, bytes);
+        std::fs::copy(source.join("clip.xmp"), &xmp)?;
+        assert_eq!(finish(&source, &output, "resume", &no_extra)?, 1);
+        assert!(!input.exists());
+        assert_eq!(std::fs::read(delivered)?, bytes);
+        assert_eq!(std::fs::read(xmp)?, b"synthetic packet");
+        Ok(())
+    }
+
+    #[test]
     fn local_cleanup_uses_only_current_run_and_rechecks_companions() -> Result<()> {
         if crate::common_utils::isolated_test_process() {
             return Ok(());
@@ -322,6 +474,7 @@ mod tests {
         let mut marker = WorkingCopyMarker::new(source.clone(), output.clone(), 1)
             .with_strategy("advanced-photos".into());
         marker.delete_source = Some(true);
+        marker.advanced_policy = Some(crate::delivery_codec_strategy::advanced_regular_policy());
         marker.blake3_log.insert(
             "example.gif".into(),
             Blake3Entry {

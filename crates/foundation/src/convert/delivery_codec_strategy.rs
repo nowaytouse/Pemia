@@ -49,7 +49,8 @@ use crate::video_explorer::{ExploreResult, VideoEncoder};
 
 mod advanced_scope;
 pub use advanced_scope::{
-    OriginalProbe, RegularScope, check_advanced_overwrite, covered_by_regular, exclude_regular,
+    AdvancedRegularPolicy, OriginalProbe, RegularScope, advanced_allows_lossy,
+    advanced_regular_policy, check_advanced_overwrite, covered_by_regular, exclude_regular,
     probe_original, regular_coverage,
 };
 

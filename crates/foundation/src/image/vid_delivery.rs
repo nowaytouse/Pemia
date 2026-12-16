@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+pub mod advanced;
 pub mod lossless_mov;
 
 /// A single eligible animation or movie. An existing target format is retained in place.
@@ -1061,6 +1062,9 @@ mod tests {
 
     #[test]
     fn hvc1_mov_preference_copies_all_packets_and_preserves_metadata() -> Result<()> {
+        use crate::conversion_types::{
+            ConfigFlags, ConversionConfig, SelectedCodec, TargetVideoFormat,
+        };
         if !crate::ExiftoolBuilder::check_available() || tool("ffmpeg").is_err() {
             return Ok(());
         }
@@ -1134,6 +1138,36 @@ mod tests {
             let mut drift = delivered.clone();
             drift["format"]["tags"][key] = "changed".into();
             assert!(verify_mov_tracks(&original, &drift).is_err());
+        }
+        for (codec, flags, target, reason) in [
+            (
+                SelectedCodec::Hevc,
+                ConfigFlags::APPLE_COMPAT,
+                TargetVideoFormat::HevcMov,
+                advanced::REMUX,
+            ),
+            (
+                SelectedCodec::Av1,
+                ConfigFlags::empty(),
+                TargetVideoFormat::HevcMp4,
+                advanced::ORIGINAL,
+            ),
+        ] {
+            let config = ConversionConfig {
+                output_dir: Some(dir.path().join(codec.as_str())),
+                codec,
+                flags,
+                ..Default::default()
+            };
+            let result = advanced::deliver(&input, &config, FormatKind::Mp4, false)?
+                .context("Missing advanced hvc1 delivery")?;
+            assert_eq!(result.strategy.target, target);
+            assert_eq!(result.strategy.reason, reason);
+            if target == TargetVideoFormat::HevcMov {
+                reverify_mov(&input, Path::new(&result.output_path))?;
+            } else {
+                assert_eq!(result.blake3.as_deref(), Some(source.as_str()));
+            }
         }
         let held = dir.path().join("held.mov");
         assert!(prepare_hvc1_mov(&mov, &hash, &held, None)?.is_none());

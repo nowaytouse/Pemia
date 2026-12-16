@@ -56,7 +56,7 @@ pub use foundation::conversion::{
     determine_output_path_with_base, finalize_task, format_size_change, is_already_processed,
     mark_as_processed,
 };
-use foundation::{EXT_AVIF, EXT_JXL, LABEL_AVIF, LABEL_JXL, log_detail, log_skip, log_stat};
+use foundation::{EXT_AVIF, EXT_JXL, LABEL_AVIF, LABEL_JXL, log_detail, log_stat};
 
 /// Output size as percent of input. Returns `None` when input size is unknown (zero).
 fn output_size_ratio_pct(input_size: u64, output_size: u64) -> Option<f64> {
@@ -1073,6 +1073,9 @@ fn resolved_jxl_distance_for_source(
 
 /// Upper bound for lossy JXL only. It cannot widen the source or probe policy.
 pub(crate) fn jxl_lossy_distance_limit() -> f32 {
+    if !foundation::delivery_codec_strategy::advanced_allows_lossy() {
+        return 0.0;
+    }
     runtime_config::active()
         .and_then(|config| config.img.jxl_distance)
         .unwrap_or(25.0)
@@ -1120,25 +1123,6 @@ pub fn convert_to_jxl(
     let is_genuine_png = foundation::image::png_validation::is_true_png(input)?;
     let source_semantics = detect_jxl_source_semantics(input)?;
 
-    if should_skip_small_png(input, options.force(), is_genuine_png, input_size)? {
-        if options.verbose() {
-            log_skip!(
-                &foundation::media_conversion_gate::path_file_name_for_log(input),
-                &format!(
-                    "{} Skipped: Source asset below optimization threshold (PNG < 500KB) | Integrity: Preserved",
-                    foundation::infra::static_logs::messages::LABEL_PHASE_5
-                )
-            );
-        }
-        copy_original_on_skip(input, options)?;
-        mark_as_processed(input);
-        return Ok(TaskResult::skipped_custom(
-            input,
-            input_size,
-            "Skipped: Small PNG (< 500KB)",
-            "small_file",
-        ));
-    }
     let output = get_output_path(input, EXT_JXL, options)?;
 
     if let Some(parent) = output.parent() {
@@ -1209,7 +1193,9 @@ pub fn convert_to_jxl(
         && !is_extreme_explore
     {
         log_detail!(&format!(
-            "Quality search not applicable: source={source_semantics:?}, genuine_png={is_genuine_png}, input_bytes={input_size}; confirmed-lossy non-JPEG input of at least {JXL_DISTANCE_EXPLORATION_MIN_INPUT_BYTES} bytes is required"
+            "Distance search inactive: source={source_semantics:?}, genuine_png={is_genuine_png}, input_bytes={input_size}, minimum_bytes={JXL_DISTANCE_EXPLORATION_MIN_INPUT_BYTES}, archive={}, distance_limit={}; requires a confirmed lossy non-JPEG source and positive distance allowance",
+            options.archive(),
+            jxl_lossy_distance_limit()
         ));
     }
     let requested_dist =
@@ -1523,18 +1509,6 @@ pub fn convert_to_jxl(
             Err(ImgQualityError::ConversionError(e))
         }
     }
-}
-
-fn should_skip_small_png(
-    input: &Path,
-    force: bool,
-    is_genuine_png: bool,
-    input_size: u64,
-) -> Result<bool> {
-    Ok(!force
-        && is_genuine_png
-        && input_size < crate::constants::SMALL_PNG_THRESHOLD_BYTES
-        && foundation::image::png_validation::archival_hdr(input)?.is_none())
 }
 
 /// Returns `(temp_output_path, output_size_bytes)` on success.
@@ -2235,6 +2209,33 @@ pub fn verify_existing_jxl_replacement(input: &Path, output: &Path) -> anyhow::R
     verify_existing_jxl_candidate(input, jpeg.path(), output)
 }
 
+/// Remove a still only after a fresh proof of the delivered pixels and metadata.
+///
+/// # Errors
+/// Retains the source when either file changed or the proof is incomplete.
+pub fn delete_verified_lossless_source(
+    input: &Path,
+    output: &Path,
+    expected_source: Option<&str>,
+) -> std::io::Result<()> {
+    use foundation::pipeline::verification::FinalInputObservation;
+    let source = FinalInputObservation::capture(input)?;
+    if expected_source.is_some_and(|hash| hash != source.blake3()) {
+        return Err(std::io::Error::other("Source changed after encoding"));
+    }
+    let delivery = FinalInputObservation::capture(output)?;
+    let verified_size = output.metadata()?.len();
+    verify_advanced_lossless_output(input, output).map_err(std::io::Error::other)?;
+    foundation::metadata::verify_exact_metadata_copy(input, output)?;
+    foundation::checkpoint::safe_delete_original_observed(
+        input,
+        output,
+        verified_size,
+        &source,
+        &delivery,
+    )
+}
+
 /// Verify a normalized JXL or a lossless still against its delivered pixels and metadata.
 /// Both the worker and the final delivery check use this proof before removing a source.
 ///
@@ -2243,13 +2244,39 @@ pub fn verify_existing_jxl_replacement(input: &Path, output: &Path) -> anyhow::R
 pub fn verify_advanced_lossless_output(source: &Path, output: &Path) -> anyhow::Result<()> {
     use foundation::image::format_detect::{FormatKind, detect_true_format};
     let _uncached = foundation::common_utils::UncachedVerificationScope::new()?;
-    anyhow::ensure!(
-        detect_true_format(output)? == FormatKind::Jxl,
-        "no strict proof for this output format"
-    );
+    let format = detect_true_format(source)?;
+    let target = detect_true_format(output)?;
     let source_hash = foundation::common_utils::calculate_blake3_hash(source)?;
     let output_hash = foundation::common_utils::calculate_blake3_hash(output)?;
-    if detect_true_format(source)? == FormatKind::Jxl {
+    if format == target
+        && foundation::image::modern_lossy_static::supports_original_delivery(format)
+        && let Some(xmp) = foundation::metadata::standalone_delivery_xmp(source)?
+    {
+        use foundation::image::modern_lossy_static::{StaticProbe, inspect_regular_static};
+        anyhow::ensure!(
+            matches!(
+                inspect_regular_static(source, format)?,
+                StaticProbe::Admitted(_, None)
+            ),
+            "source lacks original-format delivery evidence"
+        );
+        foundation::image::special_media::verify_delivery(source, output, false)?;
+        if format != FormatKind::Psd {
+            anyhow::ensure!(
+                foundation::fast_img::image_data_sha256(source)?
+                    == foundation::fast_img::image_data_sha256(output)?,
+                "original image data changed after XMP merge"
+            );
+        }
+        foundation::metadata::validate_xmp_sidecar(&xmp)?;
+        foundation::metadata::verify_output_embedded_metadata(
+            source,
+            output,
+            foundation::metadata::MetadataOutputPolicy::PreserveSource,
+        )?;
+    } else if target != FormatKind::Jxl {
+        anyhow::bail!("no strict proof for this output format");
+    } else if format == FormatKind::Jxl {
         anyhow::ensure!(
             foundation::metadata::find_xmp_sidecar(source)?.is_none()
                 && foundation::metadata::find_aae_sidecar(source)?.is_none(),
@@ -5693,11 +5720,12 @@ pub fn convert_to_jxl_matched(
         .map_err(|e| ImgQualityError::ConversionError(e.to_string()))?;
 
     let source_semantics = detect_jxl_source_semantics(input)?;
-    let requested_distance = if jxl_distance_exploration_allowed(source_semantics) {
-        calculate_matched_distance_for_static(analysis, input_size)?
-    } else {
-        0.0
-    };
+    let requested_distance =
+        if jxl_lossy_distance_limit() > 0.0 && jxl_distance_exploration_allowed(source_semantics) {
+            calculate_matched_distance_for_static(analysis, input_size)?
+        } else {
+            0.0
+        };
     let actual_dist =
         resolved_jxl_distance_for_source(requested_distance, options.ultimate(), source_semantics)?;
     log_stat!(
@@ -7654,7 +7682,11 @@ fn prepare_input_for_cjxl(
     }
 }
 
-fn get_output_path(
+/// Reserve and validate the destination for an admitted image.
+///
+/// # Errors
+/// Rejects aliases, unsafe paths and inaccessible output directories.
+pub fn get_output_path(
     input: &Path,
     extension: &str,
     options: &ConvertOptions,
@@ -7924,29 +7956,6 @@ mod tests {
             Ok(status) => status.success(),
             Err(_err) => false,
         }
-    }
-
-    #[test]
-    fn small_png_skip_uses_detected_content_not_suffix() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("still.dat");
-        for transfer in [13, 16, 18] {
-            let mut png = png::Encoder::new(std::fs::File::create(&path)?, 1, 1);
-            png.set_color(png::ColorType::Rgb);
-            png.set_depth(png::BitDepth::Sixteen);
-            let mut writer = png.write_header()?;
-            writer.write_chunk(png::chunk::cICP, &[9, transfer, 0, 1])?;
-            writer.write_image_data(&[0; 6])?;
-            writer.finish()?;
-            let size = path.metadata()?.len();
-            assert_eq!(
-                should_skip_small_png(&path, false, true, size)?,
-                transfer == 13
-            );
-            assert!(!should_skip_small_png(&path, false, false, size)?);
-            assert!(!should_skip_small_png(&path, true, true, size)?);
-        }
-        Ok(())
     }
 
     #[test]
@@ -9352,7 +9361,7 @@ exit 1
             config.img.jxl_distance = Some(0.25);
             config.img.quality_search = match mode.as_str() {
                 "fixed" => runtime_config::QualitySearch::Fixed,
-                "adaptive" => runtime_config::QualitySearch::Adaptive,
+                "adaptive" | "forbid_lossy" => runtime_config::QualitySearch::Adaptive,
                 "exact_only" => {
                     config.img.jxl_distance = Some(0.0);
                     runtime_config::QualitySearch::Adaptive
@@ -9362,7 +9371,11 @@ exit 1
             };
             runtime_config::install(config)?;
             for ultimate in [false, true] {
-                let ceiling = if mode == "exact_only" { 0.0 } else { 0.25 };
+                let ceiling = if matches!(mode.as_str(), "exact_only" | "forbid_lossy") {
+                    0.0
+                } else {
+                    0.25
+                };
                 let expected =
                     foundation::constants::jxl_distance_for_mode(1.0, ultimate).min(ceiling);
                 assert_eq!(
@@ -9391,8 +9404,15 @@ exit 1
             );
             return Ok(());
         }
-        for mode in ["fixed", "adaptive", "mode_default", "exact_only"] {
+        for mode in [
+            "fixed",
+            "adaptive",
+            "mode_default",
+            "exact_only",
+            "forbid_lossy",
+        ] {
             let status = Command::new(std::env::current_exe()?)
+                .env("PEMIA_ADVANCED_ALLOW_LOSSY", if mode == "forbid_lossy" { "0" } else { "1" })
                 .args(["--exact", "lossless_converter::tests::saved_distance_applies_only_in_the_active_private_policy_mode"])
                 .env(CHILD, mode)
                 .status()?;
@@ -10705,7 +10725,7 @@ exec "$PEMIA_TEST_REAL_JXLINFO" "$@"
         assert_eq!(
             resolved_jxl_distance_for_source(0.4, true, JxlSourceSemantics::ConfirmedLossy)
                 .unwrap(),
-            foundation::constants::JXL_ULTIMATE_DISTANCE
+            foundation::constants::JXL_ULTIMATE_DISTANCE.min(jxl_lossy_distance_limit())
         );
         for distance in [f32::NAN, f32::INFINITY, -0.1, 25.1] {
             assert!(

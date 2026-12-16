@@ -3,8 +3,8 @@ import AppKit
 @MainActor
 final class ProcessingGuideController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate {
     private static let sections: [(String, Int)] = [
-        ("policy", 4), ("metadata", 5), ("routes", 4), ("search", 5), ("safety", 4), ("results", 5), ("tools", 5),
-        ("history", 4),
+        ("policy", 4), ("routes", 4), ("video", 4), ("advancedImg", 4), ("advancedVid", 4),
+        ("metadata", 5), ("search", 5), ("safety", 4), ("results", 5), ("tools", 5), ("history", 4),
     ]
     private let text: (String) -> String
     private let navigation = NSTableView()
@@ -45,6 +45,7 @@ final class ProcessingGuideController: NSWindowController, NSTableViewDataSource
         navigation.reloadData()
         if let topic, let row = Self.sections.firstIndex(where: { $0.0 == topic }) {
             navigation.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            navigation.scrollRowToVisible(row)
         }
         displaySection(max(0, navigation.selectedRow))
         contextLabel.stringValue = context.isEmpty ? text("helpguide.context") : context
@@ -78,7 +79,10 @@ final class ProcessingGuideController: NSWindowController, NSTableViewDataSource
         navigation.style = .sourceList
         navigation.allowsEmptySelection = false
         navigation.focusRingType = .default
-        navigation.addTableColumn(NSTableColumn(identifier: NSUserInterfaceItemIdentifier("topic")))
+        let topicColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("topic"))
+        topicColumn.resizingMask = .autoresizingMask
+        navigation.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
+        navigation.addTableColumn(topicColumn)
         navigation.setAccessibilityLabel(text("helpguide.topics"))
         let sidebar = NSScrollView()
         sidebar.documentView = navigation
@@ -187,17 +191,17 @@ final class ProcessingGuideController: NSWindowController, NSTableViewDataSource
         guard Self.sections.indices.contains(row) else { return }
         let (section, blocks) = Self.sections[row]
         let result = NSMutableAttributedString(string: "")
-        func append(_ value: String, heading: Bool) {
+        func append(_ value: String, heading: Bool, size: CGFloat = 13) {
             let paragraph = NSMutableParagraphStyle()
             paragraph.paragraphSpacing = heading ? 5 : 16
             paragraph.lineSpacing = 3
             result.append(NSAttributedString(string: value + "\n", attributes: [
-                .font: NSFont.systemFont(ofSize: 13, weight: heading ? .semibold : .regular),
+                .font: NSFont.systemFont(ofSize: size, weight: heading ? .semibold : .regular),
                 .foregroundColor: NSColor.labelColor,
                 .paragraphStyle: paragraph,
             ]))
         }
-        append(text("helpguide.\(section).title"), heading: true)
+        append(text("helpguide.\(section).title"), heading: true, size: 17)
         append(text("helpguide.\(section).intro"), heading: false)
         for index in 1...blocks {
             append(text("helpguide.\(section).\(index).title"), heading: true)
@@ -251,8 +255,12 @@ final class ProcessingGuideController: NSWindowController, NSTableViewDataSource
                 try require(false, "Missing processing guide text container")
                 continue
             }
-            for row in sections.indices {
-                controller.displaySection(row)
+            for (row, section) in sections.enumerated() {
+                controller.show(relativeTo: nil, topic: section.0)
+                try require(controller.navigation.selectedRow == row
+                    && controller.textView.string.hasPrefix(translate("helpguide.\(section.0).title"))
+                    && controller.textView.string.contains(translate("helpguide.\(section.0).\(section.1).body")),
+                    "Wrong processing guide destination: \(language)/\(section.0)")
                 controller.textView.layoutManager?.ensureLayout(for: textContainer)
                 try require(controller.documentScroll.frame.width >= 480
                     && controller.documentScroll.frame.height >= 300,

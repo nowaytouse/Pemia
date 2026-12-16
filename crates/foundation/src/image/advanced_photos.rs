@@ -24,11 +24,18 @@ pub struct SourceSnapshot {
     hash: String,
     inputs: crate::checkpoint::DeliveryInputs,
     run_id: String,
+    resume_recorded: bool,
 }
 
 impl SourceSnapshot {
     /// Capture source bytes before a conversion in an explicitly enabled advanced Photos task.
     pub fn from_environment(source: &Path) -> Result<Option<Self>> {
+        Self::for_worker(source, None)
+    }
+
+    /// Single-file dispatch bypasses directory checkpoints. Bind the same effective
+    /// codec settings before allowing it to reuse or add an output.
+    pub fn for_worker(source: &Path, settings: Option<(&str, String)>) -> Result<Option<Self>> {
         let photos = std::env::var_os("PEMIA_ADVANCED_PHOTOS");
         let deletion = std::env::var_os("PEMIA_ADVANCED_DELETE_SOURCE");
         if photos.is_none() && deletion.is_none() {
@@ -59,9 +66,9 @@ impl SourceSnapshot {
             .strip_prefix(&source_root)?
             .to_str()
             .context("source path is not UTF-8")?;
-        {
+        let resume_recorded = {
             let _lock = marker_lock(&output_root)?;
-            let marker = load(&source_root, &output_root)?;
+            let mut marker = load(&source_root, &output_root)?;
             ensure!(
                 marker
                     .advanced_single_source
@@ -69,7 +76,26 @@ impl SourceSnapshot {
                     .is_none_or(|single| single == relative),
                 "advanced source is outside the selected file scope"
             );
-        }
+            if let Some((worker, id)) = settings {
+                if let Some(previous) = marker.advanced_worker_settings.get(worker) {
+                    ensure!(
+                        previous == &id,
+                        "Advanced {worker} encoding settings changed. Restore the settings or start a new task."
+                    );
+                } else {
+                    ensure!(
+                        !marker.blake3_log.contains_key(relative),
+                        "Missing original encoding settings. Start a new task."
+                    );
+                    marker
+                        .advanced_worker_settings
+                        .insert(worker.to_owned(), id);
+                    write_marker_atomic(&marker)?;
+                }
+            }
+            std::env::var_os("PEMIA_ADVANCED_RESUME").is_some_and(|value| value == "1")
+                && marker.blake3_log.contains_key(relative)
+        };
         let metadata = std::fs::symlink_metadata(source)?;
         ensure!(metadata.is_file(), "advanced source is not a regular file");
         let sidecars =
@@ -85,10 +111,11 @@ impl SourceSnapshot {
             hash,
             inputs,
             run_id,
+            resume_recorded,
         }))
     }
 
-    pub fn record(&self, output: &Path) -> Result<()> {
+    fn verify_inputs(&self) -> Result<()> {
         let sidecars = crate::metadata::XmpSidecarIndex::capture_xmp_and_aae(
             std::slice::from_ref(&self.source),
         )?;
@@ -96,8 +123,13 @@ impl SourceSnapshot {
             crate::checkpoint::DeliveryInputs::capture(&self.source_root, &self.source, &sidecars)?;
         ensure!(
             current == self.inputs,
-            "advanced source or companion changed during conversion"
+            "advanced source or companion changed during processing"
         );
+        Ok(())
+    }
+
+    pub fn record(&self, output: &Path) -> Result<()> {
+        self.verify_inputs()?;
         record(
             &self.source_root,
             &self.output_root,
@@ -120,9 +152,18 @@ impl SourceSnapshot {
         Ok(())
     }
 
+    /// The launcher dispatches each file separately, outside the worker's
+    /// directory checkpoint. Never fall back to encoding a conflicting entry.
+    pub fn reuse_recorded(&self) -> Result<bool> {
+        if self.resume_recorded {
+            self.require_recorded()?;
+        }
+        Ok(self.resume_recorded)
+    }
+
     pub fn require_recorded(&self) -> Result<()> {
         let _lock = marker_lock(&self.output_root)?;
-        let marker = load(&self.source_root, &self.output_root)?;
+        let mut marker = load(&self.source_root, &self.output_root)?;
         let source = self.source.canonicalize()?;
         let relative = source
             .strip_prefix(&self.source_root)?
@@ -132,18 +173,23 @@ impl SourceSnapshot {
             .blake3_log
             .get(relative)
             .context("reused conversion has no advanced Photos record")?;
+        let (recorded_run, saved) = marker
+            .advanced_source_inputs
+            .get_mut(relative)
+            .context("reused conversion has no saved source observation")?;
         ensure!(
-            entry.src == self.hash
-                && marker
-                    .advanced_source_inputs
-                    .get(relative)
-                    .is_some_and(|(_, saved)| saved.matches_observation(&self.inputs)),
+            entry.src == self.hash && saved.matches_observation(&self.inputs),
             "reused conversion source evidence changed"
         );
         let output = entry
             .out_rel
             .as_deref()
             .context("reused conversion output missing")?;
+        crate::pipeline::verification::validate_no_symlink_components(
+            &self.output_root,
+            Path::new(output),
+        )
+        .map_err(anyhow::Error::msg)?;
         crate::pipeline::verification::verify_regular_file_blake3(
             &self.output_root.join(output),
             &entry.out,
@@ -153,6 +199,13 @@ impl SourceSnapshot {
                 &source,
                 &self.output_root.join(output),
             )?;
+        }
+        self.verify_inputs()?;
+        // Only a source actually re-admitted and verified by this worker can
+        // enter the current cleanup pass. Keep the original Photos receipt.
+        if marker.delete_source == Some(true) && *recorded_run != self.run_id {
+            recorded_run.clone_from(&self.run_id);
+            write_marker_atomic(&marker)?;
         }
         Ok(())
     }
@@ -222,15 +275,17 @@ pub(crate) fn marker_lock(output: &Path) -> Result<crate::process_lock::DirLock>
     bail!("advanced Photos checkpoint lock unavailable; saved state retained")
 }
 
-fn load(source: &Path, output: &Path) -> Result<WorkingCopyMarker> {
+pub(super) fn load(source: &Path, output: &Path) -> Result<WorkingCopyMarker> {
     let marker = read_marker(output).context("read advanced Photos checkpoint")?;
     ensure!(
         marker.strategy == STRATEGY && marker.src_dir == source && marker.working_copy == output,
         "advanced Photos checkpoint belongs to another task"
     );
     ensure!(
-        marker.advanced_exclude_regular == crate::delivery_codec_strategy::exclude_regular(),
-        "Advanced media scope changed. Restore the previous scope or start a new task."
+        marker.advanced_exclude_regular == crate::delivery_codec_strategy::exclude_regular()
+            && marker.advanced_policy
+                == Some(crate::delivery_codec_strategy::advanced_regular_policy()),
+        "Advanced media scope or processing policy changed or is missing. Restore the previous settings or start a new task."
     );
     marker
         .validate_advanced_source_scope()
@@ -263,6 +318,7 @@ pub fn open(
         marker.delete_source = Some(delete_source);
         marker.advanced_single_source.clone_from(&single);
         marker.advanced_exclude_regular = crate::delivery_codec_strategy::exclude_regular();
+        marker.advanced_policy = Some(crate::delivery_codec_strategy::advanced_regular_policy());
         marker
             .validate_advanced_source_scope()
             .map_err(anyhow::Error::msg)?;
@@ -417,6 +473,7 @@ fn verify_sources(marker: &WorkingCopyMarker, run_id: &str) -> Result<()> {
             !paired.is_live(&source)? && sidecars.find_aae(&source)?.is_none(),
             "A Live Photo or Apple edit record cannot be imported as a standalone file"
         );
+        sidecars.find_exclusive(&source)?;
         let (_, saved) = marker
             .advanced_source_inputs
             .get(relative)
@@ -490,7 +547,9 @@ pub fn finish(
         });
     }
     verify_sources(&marker, run_id)?;
-    let cleanup_requested = delete_source && converted_this_run > 0;
+    let cleanup_requested = delete_source
+        && (converted_this_run > 0
+            || (resume && super::advanced_local_delete::has_run_entries(&marker, run_id)));
     if cleanup_requested {
         // Discard local proofs before import. Only a fresh check with Photos custody can delete.
         super::advanced_local_delete::prepare_locked(&marker, run_id, extra)

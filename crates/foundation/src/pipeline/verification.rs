@@ -5316,6 +5316,10 @@ pub struct WorkingCopyMarker {
     /// Older checkpoints always include the regular media scope.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub advanced_exclude_regular: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advanced_policy: Option<crate::delivery_codec_strategy::AdvancedRegularPolicy>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub advanced_worker_settings: BTreeMap<String, String>,
     /// Naming policy bound before Photos import, so resume cannot change destinations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub photos_import_naming_policy: Option<String>,
@@ -5495,7 +5499,11 @@ pub fn validate_no_symlink_components(root: &Path, rel: &Path) -> Result<(), Str
 
 impl WorkingCopyMarker {
     pub fn validate_advanced_source_scope(&self) -> Result<(), String> {
-        if self.advanced_exclude_regular && self.strategy != "advanced-photos" {
+        if (self.advanced_exclude_regular
+            || self.advanced_policy.is_some()
+            || !self.advanced_worker_settings.is_empty())
+            && self.strategy != "advanced-photos"
+        {
             return Err("advanced scope belongs to another task".into());
         }
         if let Some(single) = &self.advanced_single_source {
@@ -5564,6 +5572,8 @@ impl WorkingCopyMarker {
             advanced_source_inputs: BTreeMap::new(),
             advanced_single_source: None,
             advanced_exclude_regular: false,
+            advanced_policy: None,
+            advanced_worker_settings: BTreeMap::new(),
             error: None,
             strategy: "jxl".to_string(),
             metadata_policy_version: 0,

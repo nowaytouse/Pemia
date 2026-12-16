@@ -586,6 +586,7 @@ fn validate_history_event(event: &str) -> Result<()> {
                 | "MFB_HISTORY_OUTPUT_CLEANUP"
                 | "MFB_HISTORY_PHOTOS_CLEANUP_RECOVERY"
                 | "MFB_HISTORY_HISTORICAL_OUTPUT_CLEANUP"
+                | "PEMIA_ADVANCED_PHOTOS_DELIVERY"
                 | "MFB_HISTORY_FAST_IMG_RESULT"
                 | "MFB_HISTORY_FAST_IMG_FAILED_RETRY_REQUEST"
                 | "MFB_HISTORY_FAST_IMG_RETRY_REUSED"

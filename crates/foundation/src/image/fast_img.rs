@@ -4689,7 +4689,13 @@ fn import_modern_lossy_static_tier_with_checkpoint(
                 require_hvc1_video(&staged_path)?;
                 Some(digest)
             } else {
-                stage_original_with_xmp(&candidate, &staged_path, &xmp_path, &source_hash_before)?;
+                stage_original_with_xmp(
+                    &candidate.path,
+                    &candidate.rel_path,
+                    &staged_path,
+                    &xmp_path,
+                    &source_hash_before,
+                )?;
                 None
             };
             let metadata_report =
@@ -4899,67 +4905,116 @@ fn require_safe_original_rewrite(path: &Path) -> Result<()> {
         .map_err(|error| ImgQualityError::AnalysisError(error.to_string()))
 }
 
+/// Prepare a regular static original for an advanced Photos checkpoint. The
+/// destination must be a new file inside the caller's private staging directory.
+///
+/// # Errors
+/// Refuses unexpected companions, changed files and unverified metadata merges.
+pub fn stage_advanced_static_original(
+    candidate: &super::modern_lossy_static::ModernLossyStaticCandidate,
+    staged: &Path,
+) -> anyhow::Result<()> {
+    use crate::common_utils::calculate_blake3_hash as digest;
+    let source = &candidate.path;
+    let xmp = crate::metadata::standalone_delivery_xmp(source)?;
+    if let Some(packet) = &xmp {
+        anyhow::ensure!(
+            crate::delivery_codec_strategy::advanced_regular_policy().merge_xmp,
+            "XMP merging is disabled; source and companion retained"
+        );
+        anyhow::ensure!(
+            !crate::metadata::xmp_has_other_source(source, packet)?,
+            "Ambiguous IMG sidecar: another source can claim this XMP"
+        );
+        crate::metadata::validate_xmp_sidecar(packet)?;
+        let hash = digest(packet)?;
+        if candidate.format == crate::format_detect::FormatKind::Psd {
+            let expected =
+                super::psd::with_sidecar(source, packet, &candidate.blake3, &hash, Some(staged))?;
+            anyhow::ensure!(
+                expected.to_hex().as_str() == digest(staged)?,
+                "PSD staging mismatch"
+            );
+        } else {
+            stage_original_with_xmp(
+                source,
+                &candidate.rel_path,
+                staged,
+                packet,
+                &candidate.blake3,
+            )?;
+        }
+        anyhow::ensure!(digest(packet)? == hash, "XMP changed while staging");
+    } else {
+        let mut input = crate::io_utils::open_regular_nofollow(source)?;
+        std::io::copy(&mut input, &mut File::create_new(staged)?)?;
+        anyhow::ensure!(
+            digest(staged)? == candidate.blake3,
+            "Original copy mismatch"
+        );
+    }
+    anyhow::ensure!(
+        digest(source)? == candidate.blake3
+            && crate::metadata::standalone_delivery_xmp(source)? == xmp,
+        "Static original or its companion changed during staging"
+    );
+    Ok(())
+}
+
 fn stage_original_with_xmp(
-    candidate: &PhotosImportCandidate,
+    source: &Path,
+    rel_path: &str,
     staged_path: &Path,
     xmp_path: &Path,
     source_hash_before: &str,
 ) -> Result<()> {
-    require_safe_original_rewrite(&candidate.path)?;
-    let source_image_data_hash = image_data_sha256(&candidate.path)?;
-    let copied = std::fs::copy(&candidate.path, staged_path).map_err(|error| {
+    require_safe_original_rewrite(source)?;
+    let source_image_data_hash = image_data_sha256(source)?;
+    let copied = std::fs::copy(source, staged_path).map_err(|error| {
         ImgQualityError::AnalysisError(format!(
-            "tier-2 XMP staging copy failed for {}: {error}",
-            candidate.rel_path
+            "tier-2 XMP staging copy failed for {rel_path}: {error}"
         ))
     })?;
-    let source_len = std::fs::metadata(&candidate.path)
+    let source_len = std::fs::metadata(source)
         .map_err(|error| {
             ImgQualityError::AnalysisError(format!(
-                "tier-2 XMP source stat failed for {}: {error}",
-                candidate.rel_path
+                "tier-2 XMP source stat failed for {rel_path}: {error}"
             ))
         })?
         .len();
     if copied != source_len {
         return Err(ImgQualityError::AnalysisError(format!(
-            "tier-2 XMP staging copy length mismatch for {}: source={source_len} copied={copied}",
-            candidate.rel_path
+            "tier-2 XMP staging copy length mismatch for {rel_path}: source={source_len} copied={copied}"
         )));
     }
     let staged_source_hash =
         crate::common_utils::calculate_blake3_hash(staged_path).map_err(|error| {
             ImgQualityError::AnalysisError(format!(
-                "tier-2 staged source hash failed for {}: {error}",
-                candidate.rel_path
+                "tier-2 staged source hash failed for {rel_path}: {error}"
             ))
         })?;
     if staged_source_hash != source_hash_before {
         return Err(ImgQualityError::AnalysisError(format!(
-            "tier-2 source changed while it was copied for {}; source and sidecar retained",
-            candidate.rel_path
+            "tier-2 source changed while it was copied for {rel_path}; source and sidecar retained"
         )));
     }
     let staged_image_data_hash = image_data_sha256(staged_path)?;
     if staged_image_data_hash != source_image_data_hash {
         return Err(ImgQualityError::AnalysisError(format!(
-            "tier-2 staging changed the admitted image payload for {}; source and sidecar retained",
-            candidate.rel_path
+            "tier-2 staging changed the admitted image payload for {rel_path}; source and sidecar retained"
         )));
     }
     crate::XmpMerger::new(crate::XmpMergerConfig::default())
         .merge_xmp(xmp_path, staged_path)
         .map_err(|error| {
             ImgQualityError::AnalysisError(format!(
-                "tier-2 XMP merge failed for {}: {error}",
-                candidate.rel_path
+                "tier-2 XMP merge failed for {rel_path}: {error}"
             ))
         })?;
     let merged_image_data_hash = image_data_sha256(staged_path)?;
     if merged_image_data_hash != source_image_data_hash {
         return Err(ImgQualityError::AnalysisError(format!(
-            "tier-2 XMP merge changed the image payload for {}; source and sidecar retained",
-            candidate.rel_path
+            "tier-2 XMP merge changed the image payload for {rel_path}; source and sidecar retained"
         )));
     }
     Ok(())

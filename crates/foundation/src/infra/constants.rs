@@ -2062,10 +2062,6 @@ pub const BANDING_DIFF_MIN: i16 = 3;
 /// Scan step for diagonal banding detection (8).
 pub const BANDING_DIAG_SCAN_STEP: usize = 8;
 
-/// Small PNG file threshold (500KB).
-/// PNG files smaller than this will be skipped to avoid overhead.
-pub const SMALL_PNG_THRESHOLD_BYTES: u64 = 500 * KB;
-
 /// Initial buffer size for stderr capture (64KB).
 pub const STDERR_BUFFER_INITIAL: usize = 64 * 1024;
 

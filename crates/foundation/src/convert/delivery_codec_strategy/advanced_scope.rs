@@ -8,6 +8,38 @@ use crate::media_meta_utils::GifMotion;
 use anyhow::Result;
 use std::path::Path;
 
+/// Part of both the delivery fingerprint and the cleanup authorization.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct AdvancedRegularPolicy {
+    pub merge_xmp: bool,
+    pub prefer_mov: bool,
+    pub special_media: bool,
+    pub allow_lossy: bool,
+    pub include_veryslow: bool,
+    pub av1: bool,
+}
+
+#[must_use]
+pub fn advanced_allows_lossy() -> bool {
+    std::env::var_os("PEMIA_ADVANCED_ALLOW_LOSSY").is_some_and(|v| v == "1")
+        && std::env::var_os("PEMIA_ADVANCED_DELETE_SOURCE").is_none()
+        && std::env::var_os("PEMIA_VERIFY_IN_PLACE_REMOVAL").is_none()
+}
+
+#[must_use]
+pub fn advanced_regular_policy() -> AdvancedRegularPolicy {
+    let enabled = |name| std::env::var_os(name).is_none_or(|v| v == "1");
+    AdvancedRegularPolicy {
+        merge_xmp: enabled("PEMIA_ADVANCED_MERGE_XMP"),
+        prefer_mov: enabled("PEMIA_ADVANCED_PREFER_MOV"),
+        special_media: enabled("PEMIA_ADVANCED_SPECIAL_MEDIA"),
+        allow_lossy: advanced_allows_lossy(),
+        include_veryslow: std::env::var_os("PEMIA_VID_VERYSLOW").is_some_and(|v| v == "1"),
+        av1: std::env::var_os("PEMIA_ADVANCED_AV1").is_some_and(|v| v == "1"),
+    }
+}
+
 #[must_use]
 pub fn exclude_regular() -> bool {
     std::env::var_os("PEMIA_ADVANCED_EXCLUDE_REGULAR").is_some_and(|v| v == "1")

@@ -36,8 +36,7 @@ fn test_cjxl_grayscale_icc_fallback() {
     let input = tmp_dir.path().join("test_grayscale_icc.png");
     let output = tmp_dir.path().join("test_grayscale_icc.jxl");
 
-    // 1. Create a large enough grayscale PNG (to avoid the 500KB "small PNG" skip)
-    // Create 1024x1024 grayscale PNG with noise to ensure it's > 500KB
+    // Create a noisy grayscale fixture for the ICC regression.
     let status = Command::new("magick")
         .args([
             "-size",

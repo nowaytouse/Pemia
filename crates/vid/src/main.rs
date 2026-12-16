@@ -532,6 +532,8 @@ fn main() -> anyhow::Result<()> {
                 std::process::exit(foundation::constants::EXIT_CODE_ERROR);
             }
 
+            let (input, base_dir) =
+                foundation::cli_runner::canonicalize_run_roots(&input, base_dir.as_deref());
             let base_dir =
                 foundation::cli_runner::resolve_video_run_base_dir(&input, recursive, base_dir);
 
@@ -684,7 +686,7 @@ fn main() -> anyhow::Result<()> {
                     input: input.clone(),
                     output: output.clone(),
                     recursive,
-                    label: "HEVC Video".to_string(),
+                    label: format!("{} Video", selected_codec.delivery_label_prefix()),
                     base_dir: foundation::media_conversion_gate::delivery_cli_base_dir_or_input_when_output(
                         base_dir,
                         output.as_deref(),
@@ -702,18 +704,25 @@ fn main() -> anyhow::Result<()> {
                     )?,
                 },
                 |file| {
-                    let snapshot = foundation::advanced_photos::SourceSnapshot::from_environment(file)?;
+                    let snapshot = foundation::advanced_photos::SourceSnapshot::for_worker(
+                        file,
+                        Some(("VID", delivery_settings_id(&config, recursive, foundation::runtime_config::active())?)),
+                    )?;
                     if let Some(snapshot) = &snapshot {
                         anyhow::ensure!(!config.delete_original() && !config.in_place() && config.output_dir.is_some(),
                             "advanced Photos conversion requires a separate output and retained source");
                         snapshot.require_output_root(config.output_dir.as_deref())?;
                     }
-                    let result = auto_convert_with_cache(file, &config, cache.as_ref());
+                    let result = if let Some(snapshot) = &snapshot && snapshot.reuse_recorded()? {
+                        vid::conversion_api::retained_output(file, None, "Reused verified advanced VID delivery")
+                    } else {
+                        auto_convert_with_cache(file, &config, cache.as_ref())
+                    };
                     if std::env::var_os("MFB_SESSION_ID").is_some() {
                         let (route, target, crf) = match &result {
                             Ok(output) if output.ignored => ("ignored", None, None),
                             Ok(output) if !output.success => ("failed", None, None),
-                            Ok(output) if output.strategy.reason == "Verified animated GIF or HEVC MOV original retained without transcoding" => ("original", None, None),
+                            Ok(output) if matches!(output.strategy.reason.as_str(), foundation::image::vid_delivery::advanced::ORIGINAL | foundation::image::vid_delivery::advanced::REMUX) => ("original", None, None),
                             Ok(output) if output.strategy.target == vid::TargetVideoFormat::Skip || output.output_size == 0 => ("skipped", None, None),
                             Ok(output) => ("encoded", Some(output.strategy.target), Some(output.final_crf)),
                             Err(_) => ("failed", None, None),
@@ -962,6 +971,7 @@ fn delivery_settings_id(
         config.flags.difference(ConfigFlags::FORCE).bits(),
         config.min_ssim,
         config.codec,
+        foundation::delivery_codec_strategy::advanced_regular_policy(),
         runtime.map(|config| {
             (
                 &config.vid,

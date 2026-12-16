@@ -89,6 +89,28 @@ pub struct Config {
     pub force: bool,
 }
 
+/// Resolve the selected root once while preserving nested names and leaf links for validation.
+#[must_use]
+pub fn canonicalize_run_roots(input: &Path, base_dir: Option<&Path>) -> (PathBuf, Option<PathBuf>) {
+    let resolved_base = base_dir.map(crate::media_conversion_gate::canonicalize_for_tool_input);
+    if input.is_symlink() && !input.is_dir() {
+        return (input.to_owned(), resolved_base);
+    }
+    if let (Some(base), Some(resolved)) = (base_dir, resolved_base.as_ref())
+        && let Ok(relative) = input.strip_prefix(base)
+        && relative
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        // The relative name is the delivery location, including when an input directory is an alias.
+        return (resolved.join(relative), resolved_base);
+    }
+    (
+        crate::media_conversion_gate::canonicalize_for_tool_input(input),
+        resolved_base,
+    )
+}
+
 /// Resolve `base_dir` for video `run` command. Shared by `vid_hevc` and
 /// `vid_av1` to reduce duplication. Returns: explicit override, or when
 /// recursive and input is a dir then input, else parent of input.

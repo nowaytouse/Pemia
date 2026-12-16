@@ -512,6 +512,7 @@ fn commit_video_candidate(
     force: bool,
     source: &Path,
     static_fallback: bool,
+    target: TargetVideoFormat,
 ) -> std::io::Result<bool> {
     foundation::conversion::commit_temp_to_output_with_metadata_checked(
         staged,
@@ -523,6 +524,12 @@ fn commit_video_candidate(
         |candidate| {
             foundation::image::special_media::verify_delivery(source, candidate, static_fallback)
                 .map_err(std::io::Error::other)?;
+            if target == TargetVideoFormat::HevcLosslessMkv {
+                foundation::image::vid_delivery::advanced::verify_lossless_samples(
+                    source, candidate,
+                )
+                .map_err(std::io::Error::other)?;
+            }
             Ok(true)
         },
     )
@@ -940,6 +947,39 @@ pub fn determine_strategy_with_apple_compat(
     }
 }
 
+/// Report retained input without publishing another artifact or authorizing cleanup.
+pub fn retained_output(
+    input: &Path,
+    output: Option<&Path>,
+    reason: &str,
+) -> Result<ConversionOutput> {
+    let file_size = std::fs::metadata(input)
+        .map_err(|err| VidQualityError::ConversionError(err.to_string()))?
+        .len();
+    foundation::progress_mode::video_skipped(input, reason);
+    Ok(ConversionOutput {
+        input_path: input.display().to_string(),
+        output_path: output.map_or_else(String::new, |path| path.display().to_string()),
+        strategy: ConversionStrategy {
+            target: TargetVideoFormat::Skip,
+            reason: reason.to_string(),
+            command: String::new(),
+            preserve_audio: false,
+            crf: 0.0,
+            lossless: false,
+        },
+        input_size: file_size,
+        output_size: 0,
+        size_ratio: 0.0,
+        success: true,
+        message: reason.into(),
+        final_crf: 0.0,
+        exploration_attempts: 0,
+        blake3: None,
+        ignored: false,
+    })
+}
+
 fn ignored_static_output(
     input: &Path,
     reason: &str,
@@ -974,6 +1014,35 @@ fn ignored_static_output(
     })
 }
 
+// Only this non-delegated encoder has a full decoded sample check at commit.
+fn has_exact_video_route(strategy: &ConversionStrategy) -> bool {
+    strategy.lossless && strategy.target == TargetVideoFormat::HevcLosslessMkv
+}
+
+fn delivery_filename(input: &Path, target: TargetVideoFormat, apple_compat: bool) -> String {
+    let stem = foundation::media_conversion_gate::output_stem_for_delivery(input);
+    let ext = target.extension();
+    let source = foundation::media_conversion_gate::path_extension_label(input);
+    let suffix = if source.eq_ignore_ascii_case(ext)
+        || (apple_compat && source.eq_ignore_ascii_case("mov"))
+    {
+        match target {
+            TargetVideoFormat::HevcMov
+            | TargetVideoFormat::HevcMp4
+            | TargetVideoFormat::HevcLosslessMkv => "_hevc",
+            TargetVideoFormat::Av1Mp4 => "_av1",
+            TargetVideoFormat::Av2Mp4 => "_av2",
+            TargetVideoFormat::VvcMp4 => "_vvc",
+            TargetVideoFormat::Ffv1Mkv => "_ffv1",
+            TargetVideoFormat::Gif => "_gif",
+            TargetVideoFormat::Ignored | TargetVideoFormat::Skip => "",
+        }
+    } else {
+        ""
+    };
+    format!("{stem}{suffix}.{ext}")
+}
+
 /// Automatically convert video with caching.
 ///
 /// # Errors
@@ -988,6 +1057,8 @@ pub fn auto_convert_with_cache(
     config: &ConversionConfig,
     cache: Option<&AnalysisCache>,
 ) -> Result<ConversionOutput> {
+    use foundation::delivery_codec_strategy::{FastVidOriginal, OriginalProbe, probe_original};
+    use foundation::image_detection::DetectedFormat;
     let span = tracing::info_span!("video_conversion", file = %input.display());
     let _enter = span.enter();
 
@@ -1023,11 +1094,22 @@ pub fn auto_convert_with_cache(
                 input.display()
             ))
         })?;
-    if detected_input_format == foundation::image_detection::DetectedFormat::GIF
-        && !foundation::media_meta_utils::gif_has_displayed_motion(input).map_err(|err| {
-            VidQualityError::ConversionError(format!("GIF motion verification failed: {err}"))
-        })?
-    {
+    let regular = match detected_input_format {
+        DetectedFormat::GIF
+        | DetectedFormat::MOV
+        | DetectedFormat::MP4
+        | DetectedFormat::MKV
+        | DetectedFormat::WEBM
+        | DetectedFormat::Unknown(_) => probe_original(
+            FastVidOriginal::AppleVid,
+            input,
+            config.apple_compat()
+                || !config.codec.supports_lossless_archival_mkv()
+                || foundation::delivery_codec_strategy::exclude_regular(),
+        )?,
+        _ => OriginalProbe::Outside,
+    };
+    if matches!(regular, OriginalProbe::StaticGif) {
         return ignored_static_output(
             input,
             "GIF has no displayed motion; use IMG",
@@ -1035,8 +1117,10 @@ pub fn auto_convert_with_cache(
         );
     }
 
-    // Skip Live Photos in Apple compat mode
-    if config.apple_compat() && foundation::live_photo::is_live(input) {
+    // A component of a Live Photo is never an independent original delivery.
+    if (config.apple_compat() || !matches!(regular, OriginalProbe::Outside))
+        && foundation::live_photo::LivePhotoScan::default().is_live(input)?
+    {
         let reason = "Live Photo Audit: Asset skipped in Apple Compatibility mode to preserve paired HEIC/MOV association and avoid sidecar fragmentation.";
         foundation::progress_mode::video_skipped(input, reason);
 
@@ -1079,15 +1163,6 @@ pub fn auto_convert_with_cache(
             ignored: false,
         });
     }
-    // Original GIF and HEVC MOV use the same preservation policy in wide VID.
-    // Never let a cache or an encoding setting turn them into a different asset.
-    let original = if detected_input_format == foundation::image_detection::DetectedFormat::GIF {
-        true // The motion check above already rejected still GIFs.
-    } else {
-        foundation::ffprobe::validate_hevc_quicktime_mov(input).map_err(|err| {
-            VidQualityError::ConversionError(format!("MOV original verification failed: {err}"))
-        })?
-    };
     let keep_original = |reason: &str| -> Result<ConversionOutput> {
         let copied = foundation::copy_original_on_skip(
             input,
@@ -1095,36 +1170,33 @@ pub fn auto_convert_with_cache(
             config.base_dir.as_deref(),
         )
         .map_err(|err| VidQualityError::GeneralError(err.to_string()))?;
-        let file_size = std::fs::metadata(input)
-            .map_err(|err| VidQualityError::ConversionError(err.to_string()))?
-            .len();
-        foundation::progress_mode::video_skipped(input, reason);
-        Ok(ConversionOutput {
-            input_path: input.display().to_string(),
-            output_path: copied.as_deref().unwrap_or(input).display().to_string(),
-            strategy: ConversionStrategy {
-                target: TargetVideoFormat::Skip,
-                reason: reason.to_string(),
-                command: String::new(),
-                preserve_audio: false,
-                crf: 0.0,
-                lossless: false,
-            },
-            input_size: file_size,
-            output_size: 0,
-            size_ratio: 0.0,
-            success: true,
-            message: reason.into(),
-            final_crf: 0.0,
-            exploration_attempts: 0,
-            blake3: None,
-            ignored: false,
-        })
+        retained_output(input, copied.as_deref().or(Some(input)), reason)
     };
-    if original {
-        return keep_original(
-            "Verified animated GIF or HEVC MOV original retained without transcoding",
-        );
+    if let OriginalProbe::Eligible(kind) | OriginalProbe::Lossless(kind) = regular {
+        if foundation::delivery_codec_strategy::exclude_regular() {
+            return ignored_static_output(input, "Covered by regular VID", None);
+        }
+        let encode = matches!(regular, OriginalProbe::Lossless(_));
+        if encode && !config.codec.supports_lossless_archival_mkv() {
+            return keep_original(
+                "Distribution cannot preserve this lossless source. Original retained",
+            );
+        }
+        if let Some(result) =
+            foundation::image::vid_delivery::advanced::deliver(input, config, kind, encode)?
+        {
+            return Ok(result);
+        }
+        return keep_original(if encode {
+            "No smaller verified lossless MOV delivery. Original retained"
+        } else {
+            "Verified VID original retained in place or with its companions"
+        });
+    }
+    if foundation::ffprobe::validate_hevc_quicktime_mov(input).map_err(|err| {
+        VidQualityError::ConversionError(format!("MOV original verification failed: {err}"))
+    })? {
+        return keep_original("Legacy HEVC MOV retained without transcoding");
     }
     let mut detection = crate::detection_api::detect_video_with_cache(input, cache)?;
 
@@ -1367,6 +1439,11 @@ pub fn auto_convert_with_cache(
     {
         return keep_original(reason);
     }
+    if detection.is_hdr()
+        && !foundation::delivery_codec_strategy::advanced_regular_policy().special_media
+    {
+        return keep_original("Special media processing disabled. HDR original retained");
+    }
     if detection.flags.hdr.is_dolby_vision && !foundation::is_dovi_tool_available() {
         return keep_original("Dolby Vision dynamic metadata tool unavailable. Original retained");
     }
@@ -1408,10 +1485,37 @@ pub fn auto_convert_with_cache(
         return Err(VidQualityError::GeneralError(e.to_string()));
     }
 
+    if detection.compression == crate::detection_api::CompressionType::Lossless
+        && !config.codec.supports_lossless_archival_mkv()
+    {
+        return keep_original(
+            "Distribution cannot preserve this lossless source. Original retained",
+        );
+    }
     if detection.should_preserve_high_bit_depth() && strategy.target == TargetVideoFormat::Gif {
         return keep_original(
             "GIF cannot preserve high bit depth or HDR video color. Original retained",
         );
+    }
+    let lossless_only = !foundation::delivery_codec_strategy::advanced_allows_lossy()
+        || config.should_delete_original()
+        || std::env::var_os("PEMIA_ADVANCED_DELETE_SOURCE").is_some();
+    if strategy.target == TargetVideoFormat::HevcLosslessMkv
+        && std::env::var_os("PEMIA_ADVANCED_PHOTOS").is_some()
+    {
+        return keep_original("Lossless MKV requires local delivery. Original retained");
+    }
+    if strategy.target != TargetVideoFormat::Skip && lossless_only {
+        if !has_exact_video_route(&strategy) {
+            return keep_original(
+                "This route can change samples. Lossy encoding requires explicit consent and retained sources",
+            );
+        }
+        if should_delegate_to_animated_mp4_matched(input, &detection)? {
+            return keep_original(
+                "Animated preprocessing cannot prove exact samples and timing. Original retained",
+            );
+        }
     }
     if strategy.target == TargetVideoFormat::Skip {
         foundation::progress_mode::video_skipped(input, &strategy.reason);
@@ -1440,6 +1544,10 @@ ignored: false,
 });
     }
 
+    let removal_input = config
+        .should_delete_original()
+        .then(|| foundation::pipeline::verification::FinalInputObservation::capture(input))
+        .transpose()?;
     let output_dir = foundation::media_conversion_gate::resolve_output_dir_for_delivery(
         input,
         config.base_dir.as_deref(),
@@ -1448,19 +1556,14 @@ ignored: false,
 
     std::fs::create_dir_all(&output_dir)?;
 
-    let stem = foundation::media_conversion_gate::output_stem_for_delivery(input);
-    let target_ext = strategy.target.extension();
-    let input_ext = foundation::media_conversion_gate::path_extension_label(input);
     // GIF as source has no Apple compatibility issue; use the already-sniffed codec, not its suffix.
     let source_is_gif = content_codec == Some(foundation::quality_matcher::SourceCodec::Gif);
 
-    let output_path = if input_ext.eq_ignore_ascii_case(target_ext)
-        || (config.apple_compat() && input_ext.eq_ignore_ascii_case("mov"))
-    {
-        output_dir.join(format!("{stem}_hevc.{target_ext}"))
-    } else {
-        output_dir.join(format!("{stem}.{target_ext}"))
-    };
+    let output_path = output_dir.join(delivery_filename(
+        input,
+        strategy.target,
+        config.apple_compat(),
+    ));
     let output_path = foundation::conversion::reserve_output_path(input, &output_path);
     foundation::conversion::validate_output_path(&output_path, config.base_dir.as_deref())
         .map_err(VidQualityError::ConversionError)?;
@@ -1505,7 +1608,7 @@ ignored: false,
         strategy.reason
     ));
 
-    let allow_static = config.allow_hdr10plus_static_fallback() && !config.should_delete_original();
+    let allow_static = config.allow_hdr10plus_static_fallback() && !lossless_only;
     let static_fallback;
     let (output_size, final_crf, attempts, explore_result_opt) = match strategy.target {
         TargetVideoFormat::Ignored => {
@@ -1885,6 +1988,7 @@ ignored: false,
                         config.force(),
                         input,
                         static_fallback,
+                        strategy.target,
                     )? {
                         return Ok(concurrent_output_skip_conversion_output(
                             input,
@@ -2045,6 +2149,7 @@ ignored: false,
         config.force(),
         input,
         static_fallback,
+        strategy.target,
     )
     .map_err(|e| {
         VidQualityError::ConversionError(format!(
@@ -2056,9 +2161,7 @@ ignored: false,
     })? {
         log_detail!("Output was created concurrently, skipping overwrite");
         return Ok(concurrent_output_skip_conversion_output(
-            input,
-            &detection,
-            strategy.clone(),
+            input, &detection, strategy,
         ));
     }
 
@@ -2342,11 +2445,23 @@ ignored: false,
         ratio.to_f64()
     };
 
-    if config.should_delete_original() {
-        foundation::conversion::safe_delete_original(
+    if let Some(source) = removal_input {
+        let delivered =
+            foundation::pipeline::verification::FinalInputObservation::capture(&output_path)?;
+        if !has_exact_video_route(&strategy)
+            || !foundation::live_photo::find_live_companions(input)?.is_empty()
+        {
+            return Err(VidQualityError::ConversionError(
+                "Source removal requires a standalone lossless video".into(),
+            ));
+        }
+        foundation::image::vid_delivery::advanced::verify_lossless_samples(input, &output_path)?;
+        foundation::checkpoint::safe_delete_original_observed(
             input,
             &output_path,
             foundation::MIN_OUTPUT_SIZE_BEFORE_DELETE_VIDEO,
+            &source,
+            &delivered,
         )?;
         foundation::log_detail!(
             foundation::infra::static_logs::messages::ORIGINAL_DELETED_VERIFIED
@@ -2700,6 +2815,22 @@ mod tests {
         assert_eq!(TargetVideoFormat::HevcLosslessMkv.extension(), "MKV");
         assert_eq!(TargetVideoFormat::HevcMov.extension(), "MOV");
         assert_eq!(TargetVideoFormat::HevcMp4.extension(), "MP4");
+    }
+
+    #[test]
+    fn delivery_filename_uses_target_for_collision_suffix() {
+        use TargetVideoFormat::{Av1Mp4, Gif, HevcLosslessMkv, HevcMov, HevcMp4};
+
+        for (input, target, apple, expected) in [
+            ("clip.Mp4", Av1Mp4, false, "clip_av1.MP4"),
+            ("clip.mp4", HevcMp4, false, "clip_hevc.MP4"),
+            ("clip.mov", HevcMov, true, "clip_hevc.MOV"),
+            ("clip.mov", HevcLosslessMkv, true, "clip_hevc.MKV"),
+            ("clip.mov", Gif, true, "clip_gif.GIF"),
+            ("clip.mov", Av1Mp4, false, "clip.MP4"),
+        ] {
+            assert_eq!(delivery_filename(Path::new(input), target, apple), expected);
+        }
     }
 
     #[test]
@@ -4007,7 +4138,53 @@ mod tests {
         assert!(result.success && !result.ignored);
         assert_eq!(result.strategy.target, TargetVideoFormat::Skip);
         assert_eq!(std::fs::read(&path)?, data);
+
+        // A separately staged original must reach the Photos receipt path.
+        let output = directory.path().join("delivery");
+        let config = ConversionConfig {
+            output_dir: Some(output.clone()),
+            base_dir: Some(directory.path().to_path_buf()),
+            ..Default::default()
+        };
+        let delivered = auto_convert_with_cache(&path, &config, None)?;
+        assert_eq!(delivered.strategy.target, TargetVideoFormat::Gif);
+        assert_eq!(
+            delivered.outcome(),
+            foundation::conversion::Outcome::Converted
+        );
+        assert_eq!(
+            delivered.strategy.reason,
+            foundation::image::vid_delivery::advanced::ORIGINAL
+        );
+        assert_eq!(std::fs::read(output.join("animated.gif"))?, data);
+        assert_eq!(std::fs::read(&path)?, data);
+        std::fs::write(output.join("animated.gif"), b"unrelated")?;
+        assert!(auto_convert_with_cache(&path, &config, None).is_err());
+        assert_eq!(std::fs::read(&path)?, data);
+        assert_eq!(std::fs::read(output.join("animated.gif"))?, b"unrelated");
         Ok(())
+    }
+
+    #[test]
+    fn wide_vid_requires_a_proven_lossless_target_for_cleanup() {
+        use TargetVideoFormat::{Av1Mp4, Gif, HevcLosslessMkv, HevcMov};
+        for (target, lossless, eligible) in [
+            (Av1Mp4, false, false),
+            (Gif, true, false),
+            (HevcMov, true, false),
+            (HevcLosslessMkv, false, false),
+            (HevcLosslessMkv, true, true),
+        ] {
+            let strategy = ConversionStrategy {
+                target,
+                lossless,
+                reason: String::new(),
+                command: String::new(),
+                preserve_audio: false,
+                crf: 0.0,
+            };
+            assert_eq!(has_exact_video_route(&strategy), eligible);
+        }
     }
 
     #[test]

@@ -138,7 +138,18 @@ pub enum ModernRetention {
     ProtectedContainer,
 }
 
-enum StaticProbe {
+/// Admission for an isolated advanced image job using the regular still-image rules.
+///
+/// # Errors
+/// Rejects unreadable assets, invalid evidence or changing companions.
+pub fn inspect_regular_static(path: &Path, format: FormatKind) -> Result<StaticProbe> {
+    let mut live = crate::live_photo::LivePhotoScan::default();
+    let decision = probe_static(path, format, true, &mut live)?;
+    live.verify_unchanged()?;
+    Ok(decision)
+}
+
+pub enum StaticProbe {
     OutsideScope,
     Retained(ModernRetention),
     // Only the pixel route has an encoder input. An original need not be lossy.

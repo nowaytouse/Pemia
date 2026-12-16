@@ -958,7 +958,17 @@ pub fn run_with_history(
                 .collect::<Result<Vec<_>>>()?;
             let output = context.output.as_deref().map(absolute).transpose()?;
             let backup = context.backup.as_deref().map(absolute).transpose()?;
+            let advanced_policy = matches!(context.mode.as_str(), "images" | "videos" | "auto").then(|| {
+                serde_json::json!({
+                    "exclude_regular": foundation::delivery_codec_strategy::exclude_regular(),
+                    "processing": foundation::delivery_codec_strategy::advanced_regular_policy(),
+                })
+            });
+            if let Some(policy) = &advanced_policy {
+                println!("[POLICY] Advanced delivery {policy}");
+            }
             session.append_history_event("MFB_HISTORY_CONTEXT", serde_json::json!({
+                "advanced_policy": advanced_policy,
                 "schema_version": 1,
                 "inputs": serde_json::to_value(inputs).context("encode history input paths")?,
                 "output": serde_json::to_value(output).context("encode history output path")?,
