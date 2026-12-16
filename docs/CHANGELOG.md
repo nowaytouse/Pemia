@@ -7,6 +7,7 @@
 - Advanced IMG uses the regular lossless JXL path without a minimum PNG size and can stage verified originals such as PSD for Photos.
 - Advanced VID shares animated GIF, hvc1 remux and lossless MOV delivery. It uses the actual target codec in output names and recognizes supported AVI by content.
 - Lossy re-encoding requires explicit consent and retained originals. The option to skip regular coverage remains independent.
+- Advanced VID keeps short, silent movies on the video route. Re-encoded candidates must fit the configured limit after metadata is written. Missing quality measurements are reported and block delivery.
 - Advanced resume checks saved settings and revalidates individual outputs. Verified reuse can complete pending cleanup without another encode. Conflicting XMP blocks cleanup before Photos import.
 
 - Smart Build 0.10 reports per-component build decisions and self-test timings. Packaging now runs the Photos helper’s synthetic tests alongside the required host checks. Local builds use the current CLI on PATH. Release automation installs a separately verified revision.

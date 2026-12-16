@@ -238,6 +238,10 @@ impl ExploreGateRejectionDecision {
                 explore_result.enhanced_verify_fail_reason.as_deref(),
                 input,
             );
+            let detail = explore_result
+                .ultimate_quality_summary()
+                .unwrap_or_else(|| "VMAF-Y, CAMBI and PSNR-UV unavailable".to_owned());
+            let reason = format!("{reason} ({detail}). Original retained");
             foundation::media_conversion_gate::explore_quality_gate_audit(
                 "explore_quality_ultimate",
                 input,
@@ -504,24 +508,43 @@ fn hdr_pix_fmt(detection: &Detection) -> &'static str {
     foundation::hevc_yuv420_output_pix_fmt(detection)
 }
 
+enum VideoCommit {
+    Published,
+    Existing,
+    SizeRejected(String),
+}
+
 // Both normal and best-effort publication must inspect the final, metadata-mutated
 // file. An encoder can exit successfully after ignoring an RPU option.
 fn commit_video_candidate(
     staged: &Path,
     output: &Path,
-    force: bool,
+    config: &ConversionConfig,
     source: &Path,
     static_fallback: bool,
     target: TargetVideoFormat,
-) -> std::io::Result<bool> {
-    foundation::conversion::commit_temp_to_output_with_metadata_checked(
+) -> std::io::Result<VideoCommit> {
+    let policy = foundation::exploration_policy::SizePolicy::strict_or_allow_growth(
+        config.allow_size_tolerance(),
+        foundation::exploration_policy::configured_size_tolerance_bytes(),
+    );
+    let source_size = source.metadata()?.len();
+    let mut rejected = None;
+    let published = foundation::conversion::commit_temp_to_output_with_metadata_checked(
         staged,
         output,
-        force,
+        config.force(),
         Some(source),
         false,
         false,
         |candidate| {
+            let size = candidate.metadata()?.len();
+            if !policy.fits(size, source_size) {
+                rejected = Some(format!(
+                    "Complete video exceeds size policy {policy:?} after metadata ({source_size} to {size} bytes). Original retained"
+                ));
+                return Ok(false);
+            }
             foundation::image::special_media::verify_delivery(source, candidate, static_fallback)
                 .map_err(std::io::Error::other)?;
             if target == TargetVideoFormat::HevcLosslessMkv {
@@ -532,7 +555,14 @@ fn commit_video_candidate(
             }
             Ok(true)
         },
-    )
+    )?;
+    Ok(if published {
+        VideoCommit::Published
+    } else if let Some(reason) = rejected {
+        VideoCommit::SizeRejected(reason)
+    } else {
+        VideoCommit::Existing
+    })
 }
 
 /// Result of attempting to prepare DV RPU data for x265 injection.
@@ -716,6 +746,19 @@ pub fn determine_strategy_with_apple_compat(
     force: bool,
     codec: SelectedCodec,
 ) -> ConversionStrategy {
+    let format = foundation::image_detection::detect_format_from_bytes(input).ok();
+    strategy_for_format(result, input, apple_compat, force, codec, format.as_ref())
+}
+
+fn strategy_for_format(
+    result: &Detection,
+    input: &Path,
+    apple_compat: bool,
+    force: bool,
+    codec: SelectedCodec,
+    format: Option<&foundation::image_detection::DetectedFormat>,
+) -> ConversionStrategy {
+    use foundation::image_detection::DetectedFormat;
     log_detail!(&format!(
         "Pipeline Decision: Analyzing optimal strategy for {} (AppleCompat={}, Force={}, Codec={})",
         input.display(),
@@ -747,7 +790,16 @@ pub fn determine_strategy_with_apple_compat(
     // For GIF files, use fast-path (from_gif_path) to preserve GIF-specific signals.
     // For videos, use ffprobe path with structural signal refresh.
     let preserve_depth = result.should_preserve_high_bit_depth();
-    let loop_verdict = if preserve_depth {
+    // A short silent movie can score as a loop. GIF would discard its timeline and container tags.
+    let movie = matches!(
+        format,
+        Some(
+            DetectedFormat::MP4 | DetectedFormat::MOV | DetectedFormat::MKV | DetectedFormat::WEBM
+        )
+    ) || result.format.eq_ignore_ascii_case("avi");
+    let loop_verdict = if movie {
+        foundation::LoopIntentVerdict::LoopWeak("Confirmed video container".into())
+    } else if preserve_depth {
         // Short, silent SDR clips can also be 10-bit. GIF bypasses the
         // video candidate verifier and cannot represent those samples.
         foundation::LoopIntentVerdict::LoopWeak(
@@ -804,7 +856,7 @@ pub fn determine_strategy_with_apple_compat(
         force,
     );
 
-    let is_loop_intent = !preserve_depth && loop_verdict.is_keep_gif();
+    let is_loop_intent = !movie && !preserve_depth && loop_verdict.is_keep_gif();
 
     // ══════════════════════════════════════════════════════════════════════════════
     // LOOP ERROR HANDLING: Skip on impossible or conflicting signals
@@ -1458,12 +1510,13 @@ pub fn auto_convert_with_cache(
 
     detection.file_path = input.display().to_string();
 
-    let strategy = determine_strategy_with_apple_compat(
+    let strategy = strategy_for_format(
         &detection,
         input,
         config.apple_compat(),
         config.force(),
         config.codec,
+        Some(&detected_input_format),
     );
 
     log_detail!(&format!(
@@ -1956,24 +2009,26 @@ ignored: false,
                     ExploreGateRejectionDecision::inspect_and_log(input, &explore_result);
                 decision.emit(input);
 
-                // Keep/discard by exact video + audio packet payload; total size is reporting only.
-                if foundation::should_keep_apple_fallback_hevc_output(
-                    foundation::AppleFallbackKeepRequest {
-                        codec_str: detection.codec.as_str(),
-                        input_pure_media_size: explore_result.input_pure_media_size,
-                        output_pure_media_size: explore_result.output_pure_media_size,
-                        flags: foundation::AppleFallbackFlags {
-                            outcome: foundation::AppleOutcomeFlags {
-                                allow_size_tolerance: config.allow_size_tolerance(),
-                            },
-                            context: foundation::AppleContextFlags {
-                                apple_compat: config.apple_compat(),
-                                source_is_gif,
-                                ultimate_explore: explore_result.ultimate_mode,
+                // Compatibility fallback still requires measured quality and a complete-file size check.
+                if !decision.failed
+                    && foundation::should_keep_apple_fallback_hevc_output(
+                        foundation::AppleFallbackKeepRequest {
+                            codec_str: detection.codec.as_str(),
+                            input_pure_media_size: explore_result.input_pure_media_size,
+                            output_pure_media_size: explore_result.output_pure_media_size,
+                            flags: foundation::AppleFallbackFlags {
+                                outcome: foundation::AppleOutcomeFlags {
+                                    allow_size_tolerance: config.allow_size_tolerance(),
+                                },
+                                context: foundation::AppleContextFlags {
+                                    apple_compat: config.apple_compat(),
+                                    source_is_gif,
+                                    ultimate_explore: explore_result.ultimate_mode,
+                                },
                             },
                         },
-                    },
-                ) {
+                    )
+                {
                     foundation::media_conversion_gate::apple_compat_fallback_audit(
                         "apple_compat_hevc_quality",
                         input,
@@ -1982,15 +2037,17 @@ ignored: false,
                             explore_result.optimal_crf, explore_result.iterations
                         ),
                     );
-                    if !commit_video_candidate(
+                    match commit_video_candidate(
                         &temp_path,
                         &output_path,
-                        config.force(),
+                        config,
                         input,
                         static_fallback,
                         strategy.target,
                     )? {
-                        return Ok(concurrent_output_skip_conversion_output(
+                        VideoCommit::Published => {},
+                        VideoCommit::SizeRejected(reason) => return keep_original(&reason),
+                        VideoCommit::Existing => return Ok(concurrent_output_skip_conversion_output(
                             input,
                             &detection,
                             ConversionStrategy {
@@ -2001,7 +2058,7 @@ ignored: false,
                                 crf: explore_result.optimal_crf,
                                 lossless: false,
                             },
-                        ));
+                        )),
                     }
                     return Ok(ConversionOutput {
 input_path: input.display().to_string(),
@@ -2143,10 +2200,10 @@ ignored: false,
         )));
     }
 
-    if !commit_video_candidate(
+    match commit_video_candidate(
         &temp_path,
         &output_path,
-        config.force(),
+        config,
         input,
         static_fallback,
         strategy.target,
@@ -2159,10 +2216,14 @@ ignored: false,
             output_path.display()
         ))
     })? {
-        log_detail!("Output was created concurrently, skipping overwrite");
-        return Ok(concurrent_output_skip_conversion_output(
-            input, &detection, strategy,
-        ));
+        VideoCommit::Published => {}
+        VideoCommit::SizeRejected(reason) => return keep_original(&reason),
+        VideoCommit::Existing => {
+            log_detail!("Output was created concurrently, skipping overwrite");
+            return Ok(concurrent_output_skip_conversion_output(
+                input, &detection, strategy,
+            ));
+        }
     }
 
     if let Some(ref result) = explore_result_opt {
@@ -3782,6 +3843,39 @@ mod tests {
     }
 
     #[test]
+    fn short_silent_movie_uses_the_selected_video_codec() {
+        use foundation::image_detection::DetectedFormat;
+        let detection = Detection {
+            codec: crate::detection_api::DetectedCodec::H264,
+            compression: crate::detection_api::CompressionType::Standard,
+            format: "mov,mp4,m4a,3gp,3g2,mj2".into(),
+            width: Some(160),
+            height: Some(96),
+            frame_count: Some(4),
+            duration_secs: Some(1.0),
+            fps: Some(4.0),
+            file_size: 8037,
+            pkt_sizes: test_pkt_sizes(),
+            pts_deltas: test_pts_deltas(),
+            ..Detection::default()
+        };
+        for (apple, codec, expected) in [
+            (true, SelectedCodec::Hevc, TargetVideoFormat::HevcMov),
+            (false, SelectedCodec::Av1, TargetVideoFormat::Av1Mp4),
+        ] {
+            let plan = super::strategy_for_format(
+                &detection,
+                Path::new("synthetic.gif"),
+                apple,
+                false,
+                codec,
+                Some(&DetectedFormat::MP4),
+            );
+            assert_eq!(plan.target, expected);
+        }
+    }
+
+    #[test]
     fn test_gif_like_video_recovery() {
         use crate::detection_api::{CompressionType, DetectedCodec};
         let det = crate::detection_api::Detection {
@@ -4011,6 +4105,22 @@ mod tests {
             )
             .expect("size gate output");
         assert_eq!(output.outcome(), foundation::conversion::Outcome::Skipped);
+    }
+
+    #[test]
+    fn incomplete_video_quality_proof_names_missing_metric() {
+        let result = foundation::ExploreResult {
+            ultimate_mode: true,
+            quality_passed: foundation::types::CheckResult::Failed("3D quality gate failed".into()),
+            vmaf_y_score: Some(98.0),
+            psnr_uv_score: Some((44.0, 45.0)),
+            ..Default::default()
+        };
+        let decision =
+            ExploreGateRejectionDecision::inspect_and_log(Path::new("synthetic.mov"), &result);
+        assert!(decision.failed);
+        assert!(decision.message.contains("CAMBI=N/A"));
+        assert!(decision.message.contains("Original retained"));
     }
 
     #[test]
