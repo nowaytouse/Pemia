@@ -1549,14 +1549,20 @@ pub(crate) fn resolve_tool_path_with_health(
     if let Some(path) = explicit_override.as_ref() {
         fallbacks.push(path.to_string_lossy().into_owned());
     } else {
-        if name == "osxphotos"
-            && let Ok(root) = crate::process_lock::inspect_mfb_root_path()
-        {
-            fallbacks.push(
-                root.join("tools/bin/osxphotos")
-                    .to_string_lossy()
-                    .into_owned(),
-            );
+        let home = std::env::var(crate::constants::ENV_HOME);
+        if name == "osxphotos" {
+            if let Ok(dir) = &home
+                && Path::new(dir).is_absolute()
+            {
+                fallbacks.push(format!("{dir}/.local/share/pemia/tools/bin/osxphotos"));
+            }
+            if let Ok(root) = crate::process_lock::inspect_mfb_root_path() {
+                fallbacks.push(
+                    root.join("tools/bin/osxphotos")
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
         }
         match which::which(name) {
             Ok(path) => fallbacks.push(path.to_string_lossy().into_owned()),
@@ -1565,7 +1571,7 @@ pub(crate) fn resolve_tool_path_with_health(
                 format!("PATH lookup did not resolve {name}; checking fixed paths: {error}"),
             ),
         }
-        match std::env::var(crate::constants::ENV_HOME) {
+        match home {
             Ok(home_dir) => {
                 fallbacks.push(format!("{home_dir}/.local/bin/{name}"));
                 fallbacks.push(format!("{home_dir}/.cargo/bin/{name}"));
@@ -2331,19 +2337,26 @@ mod tests {
         }
         let root = TempDir::new()?;
         let _root = EnvGuard::set("MFB_HOME_ROOT", &root.path().to_string_lossy());
+        let home = TempDir::new()?;
+        let _home = EnvGuard::set("HOME", &home.path().to_string_lossy());
+        let stable = home.path().join(".local/share/pemia/tools/bin/osxphotos");
         let managed = root.path().join("tools/bin/osxphotos");
         let other = root.path().join("other/osxphotos");
-        for path in [&managed, &other] {
+        for path in [&stable, &managed, &other] {
             ensure_parent_dir_exists(path)?;
             fs::write(path, b"#!/bin/sh\nexit 0\n")?;
             fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
         }
         let _path = EnvGuard::set("PATH", &other.parent().unwrap().to_string_lossy());
-        assert_eq!(resolve_tool_path("osxphotos").as_ref(), Some(&managed));
+        assert_eq!(resolve_tool_path("osxphotos").as_ref(), Some(&stable));
         {
             let _override = EnvGuard::set("MFB_TOOL_OSXPHOTOS", &other.to_string_lossy());
             assert_eq!(resolve_tool_path("osxphotos").as_ref(), Some(&other));
         }
+        fs::remove_file(&managed)?;
+        assert_eq!(resolve_tool_path("osxphotos").as_ref(), Some(&stable));
+        fs::rename(&stable, &managed)?;
+        assert_eq!(resolve_tool_path("osxphotos").as_ref(), Some(&managed));
         fs::set_permissions(&managed, fs::Permissions::from_mode(0o600))?;
         assert_eq!(resolve_tool_path("osxphotos").as_ref(), Some(&other));
         Ok(())

@@ -48,6 +48,8 @@ For staged Photos delivery, Gate 1 checks readiness for import. Gate 2 independe
 
 GUI diagnostics default to warnings. File logging defaults to debug. Both thresholds can be changed independently. Archive settings group Photos library binding, final verification and external tool policy. Resumed imports check the saved library before submission. Selecting a different library stops the import and preserves the checkpoint. Performance settings offer a responsiveness preference. Developer mode exposes processing timeouts and diagnostic controls. Pemia uses `~/.pemia` for runtime data and `~/.pemia/logs` for history. It does not import or resume tasks from older directories. Keep any recovery copies you may still need.
 
+On macOS, install the optional Photos helper at `~/.local/share/pemia/tools/bin/osxphotos` to keep it independent of task data. Explicit tool paths take priority. Pemia then checks this location, the previous installation under `~/.pemia/tools/bin`, and finally the system search paths. Clearing task data removes checkpoints and import receipts.
+
 ## Building on macOS
 
 Install [Smart Build](https://github.com/nowaytouse/smart-build) from the repository root once and again when [SmartBuild.lock](SmartBuild.lock) changes. Run `smart-build` for subsequent builds. The [recipe](SmartBuild.toml) declares the workers, native host, Photos helper, signing, resources and production locks.

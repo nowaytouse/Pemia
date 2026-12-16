@@ -60,6 +60,8 @@ macOS 版本依赖 Homebrew 的 x264、vvenc、vvdec、libheif 等媒体库。�
 
 Pemia 只使用 `~/.pemia` 存放运行数据，处理记录位于 `~/.pemia/logs`。旧目录里的任务不会自动迁移或续跑。仍需恢复的工作副本请单独保留。
 
+macOS 可将照片辅助工具安装到 `~/.local/share/pemia/tools/bin/osxphotos`，独立于任务数据。手动指定的工具路径优先。未指定时依次查找这个位置、`~/.pemia/tools/bin` 和系统搜索路径。清空任务数据会移除检查点和图库回执。
+
 ## 在 macOS 构建
 
 在仓库根目录安装 [Smart Build](https://github.com/nowaytouse/smart-build)。仅在首次使用或 `SmartBuild.lock` 更新后需要重新安装。日常运行 `smart-build` 即可。
