@@ -77,6 +77,8 @@ SB="$HOME/.local/share/pemia/build-tools/bin/smart-build"
 
 [构建配置](../SmartBuild.toml) 列出了组件、签名、本地化资源和生产任务锁。可通过 `CODESIGN_IDENTITY` 指定签名证书。仅测试时可显式使用 `-` 临时签名，改变签名可能影响照片权限。用 `"$SB" --stage` 可单独检查候选包。使用 Smart Build 0.7 或更新版本时，即使已清空 `target`，只要提交号和所有声明的输入仍匹配，也可以用 `"$SB" --stage --from-installed` 从已核验的应用生成独立候选包。
 
+用 0.8 或更新版本完成一次常规构建后，若只改了 Swift 或资源，可用 `"$SB" --stage --from-installed=rust` 预览。需要 Rust 输入、依赖记录、工具链与提交号仍匹配。正式安装仍用常规构建。如果自检通过后因应用占用等原因暂缓安装，一小时内重跑同一命令可重新核对候选包并重试安装。用 `"$SB" --cache` 查看本地构建状态占用的空间。
+
 如果根目录已有可信的旧版 Pemia.app，首次构建请改用 `"$SB" --adopt`。工具会校验身份和签名，并显示旧包的保留位置。`.smart-build/` 同时存放构建回执，请保留。
 
 [英文首页](../README.md) · [更新日志](CHANGELOG.md) · [文档索引](README.md) · [训练命令](PYTHON_RUST_MIGRATION.md)
