@@ -1432,7 +1432,9 @@ mod tests {
             Command::new(crate::constants::TOOL_CJXL)
                 .arg(&src_path)
                 .arg(&dst_path)
-                .arg("--lossless_jpeg=1")
+                // The fixture edits EXIF. A JPEG reconstruction stream forbids that edit.
+                .arg("--lossless_jpeg=0")
+                .arg("--distance=0")
                 .arg("--effort=1"),
             "encode source JXL",
         );

@@ -744,7 +744,7 @@ private struct ProcessorRequest {
                 result["PEMIA_ADVANCED_PREFER_MOV"] = mediaSettings.preferMov == false ? "0" : "1"
             }
         }
-        if includeVerySlow, operationMode == .fastVid || (advancedVideo && mediaSettings.videoCodec == .hevc && !excludeRegular) {
+        if includeVerySlow, operationMode == .fastVid || (advancedVideo && mediaSettings.videoCodec == .hevc) {
             result["PEMIA_VID_VERYSLOW"] = "1"
         }
         if !shortestPath && !advancedPhotos, let regularLocalDestination { result["PEMIA_REGULAR_LOCAL_DESTINATION"] = regularLocalDestination }
@@ -11714,7 +11714,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         allowLossyCheck.isEnabled = configurationControlsEnabled && advanced && deleteSourceCheck.state != .on
         if !advanced || deleteSourceCheck.state == .on { allowLossyCheck.state = .off }
         let showVerySlow = selectedOperation == .fastVid || (advancedVideoSelected
-            && DeliveryProfile.saved(preferences) == .apple && excludeRegularCheck.state != .on)
+            && DeliveryProfile.saved(preferences) == .apple)
         if showVerySlow && verySlowCheck.isHidden {
             verySlowCheck.state = preferences.bool(forKey: optionKey("includeVerySlow", for: selectedOperation)) ? .on : .off
         }
@@ -17367,11 +17367,16 @@ private final class AppController: NSObject, NSWindowDelegate {
         reopened.deliveryChanged()
         let scopedVideo = try reopened.request()
         guard reopened.excludeRegularCheck.state == .on, scopedVideo.processingMode == .videosOnly,
-              reopened.verySlowCheck.isHidden, scopedVideo.outputEnvironment[lossyKey] == "0",
+              reopened.verySlowCheck.isEnabled, scopedVideo.outputEnvironment[lossyKey] == "0",
               reopened.guideTopic == "advancedVid", scopedVideo.mediaSettings.videoCodec == .hevc,
               reopened.metadataSafetyLabel.stringValue.contains(localized("metadata.advanced_vid_apple")),
               reopened.watchCheck.isHidden, !scopedVideo.watch, scopedVideo.advancedPhotos, scopedVideo.outputEnvironment[scopeKey] == "1" else {
             throw HostError(message: "Advanced VID import lost the saved scope")
+        }
+        var exactVideo = scopedVideo
+        exactVideo.includeVerySlow = true
+        guard exactVideo.outputEnvironment["PEMIA_VID_VERYSLOW"] == "1" else {
+            throw HostError(message: "Advanced-only HEVC search lost its optional preset")
         }
         var invalidWatch = scopedVideo
         invalidWatch.watch = true

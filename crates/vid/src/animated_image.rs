@@ -8,11 +8,9 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use foundation::constants::ANIMATION_CLIP_THRESHOLD_SECS;
 use foundation::conversion::{
     determine_output_path_with_base, is_already_processed, mark_as_processed,
 };
-use foundation::loop_intent::{LoopMeta, is_lossless_exploration_safe};
 use foundation::{log_detail, log_info};
 
 fn run_animated_process(mut command: Command) -> std::io::Result<Output> {
@@ -973,7 +971,10 @@ fn publish_animation(
         input,
         options.force(),
         options.effective_size_policy(),
-        |_| Ok(()),
+        |candidate| {
+            foundation::image::special_media::verify_delivery(input, candidate, false)
+                .map_err(std::io::Error::other)
+        },
     )? {
         VideoCommit::Published => Ok(None),
         VideoCommit::Existing => skipped_output_exists(input, output).map(Some),
@@ -982,36 +983,6 @@ fn publish_animation(
                 .map(Some)
         }
     }
-}
-
-/// Return true when the input is either a native GIF or a GIF-like silent loop
-/// video that the scorer says should stay in the GIF domain.
-fn assess_loop_intent_for_path(path: &Path) -> Option<foundation::LoopIntentVerdict> {
-    if foundation::should_use_gif_fast_path(path)
-        && let Some(meta) = foundation::LoopMeta::from_gif_path(path)
-    {
-        return Some(foundation::assess_loop_intent_from_meta(&meta, Some(path)));
-    }
-
-    match foundation::probe_video(path) {
-        Ok(probe) => Some(foundation::assess_loop_intent_from_probe(&probe, path)),
-        Err(err) => {
-            foundation::media_conversion_gate::probe_layer_batch_audit(
-                "loop_intent_probe_failed",
-                format!(
-                    "Loop intent probe failed for {}; refusing GIF-domain fallback: {err}",
-                    path.display()
-                ),
-            );
-            None
-        }
-    }
-}
-
-/// Return true when the input is either a native GIF or a GIF-like silent loop
-/// video that the scorer says should stay in the GIF domain.
-fn is_gif_meme(path: &Path) -> bool {
-    assess_loop_intent_for_path(path).is_some_and(|verdict| verdict.is_keep_gif())
 }
 
 /// Returns true if the file is an animated image format but effectively static (0 or negligible duration).
@@ -1088,14 +1059,12 @@ pub fn convert_to_mp4(input: &Path, options: &ConvertOptions) -> Result<TaskResu
         return ignored_static_animated(input);
     }
 
-    // GIF / GIF-like video meme-score: if the asset behaves like a looping sticker, keep it
-    // in the GIF domain instead of re-encoding to a video container.
-    if is_gif_meme(input) {
+    if foundation::is_gif_magic(input)? {
         return skipped_with_fallback(
             input,
             options,
-            "Skipped: GIF-like asset identified as meme/sticker (meme-score / loop score)",
-            "gif_meme",
+            "Native GIF retained without video encoding",
+            "native_gif",
         );
     }
 
@@ -1333,14 +1302,12 @@ pub fn convert_to_mp4_matched(
         return ignored_static_animated(input);
     }
 
-    // GIF / GIF-like video meme-score: if the asset behaves like a looping sticker, keep it
-    // in the GIF domain instead of re-encoding to a video container.
-    if is_gif_meme(input) {
+    if foundation::is_gif_magic(input)? {
         return skipped_with_fallback(
             input,
             options,
-            "Skipped: GIF-like asset identified as meme/sticker (meme-score / loop score)",
-            "gif_meme",
+            "Native GIF retained without video encoding",
+            "native_gif",
         );
     }
 
@@ -1348,7 +1315,7 @@ pub fn convert_to_mp4_matched(
 
     let input_ext = content_aware_extension_or_path_extension(
         input,
-        &format!("gif meme path {}", input.display()),
+        &format!("animated input {}", input.display()),
     )?;
 
     let ext = if options.apple_compat() { "MOV" } else { "MP4" };
@@ -1627,63 +1594,17 @@ pub fn convert_to_mp4_matched(
         );
     }
 
-    let is_gif = foundation::is_gif_magic(&final_input).map_err(|e| {
-        VidQualityError::ConversionError(format!(
-            "Failed to probe GIF magic for {}: {e}",
-            final_input.display()
-        ))
-    })?;
-    let mut actual_initial_crf = initial_crf;
-
-    let probe = foundation::ffprobe::probe_video(input).map_err(|e| {
-        if options.verbose() {
-            foundation::log_detail!(
-                "{} ffprobe analysis failed for {}: {}",
-                foundation::modern_ui::symbols::pick(
-                    foundation::modern_ui::symbols::WARNING,
-                    foundation::modern_ui::symbols::plain::WARNING,
-                ),
-                input.display(),
-                e
-            );
-        }
-        foundation::media_conversion_gate::probe_layer_audit(
-            "animated_lossless_safety_ffprobe_failed",
-            input,
-            format!("ffprobe failed during animated lossless-safety decision: {e}"),
-        );
-        VidQualityError::ConversionError(format!(
-            "ffprobe failed during animated lossless-safety decision for {}: {e}",
-            input.display()
-        ))
-    })?;
-    let is_safe_for_lossless = if let Some(dur_val) = probe.duration {
-        let duration = foundation::numeric_cast::f64_to_f32_lossy(dur_val);
-        (is_gif && flag_mode.is_ultimate())
-            && (if duration < ANIMATION_CLIP_THRESHOLD_SECS {
-                let meta = LoopMeta::from_ffprobe_result(&probe, input);
-                is_lossless_exploration_safe(&meta, Some(input))
-            } else {
-                false
-            })
-    } else {
-        false
-    };
-
-    if is_safe_for_lossless {
-        // [Data-Driven Optimization]
-        // Allow long, low-entropy memes to undergo CRF 0.00 probing.
-        // High-value artwork still maintains a 30s threshold to prevent overflow.
-        actual_initial_crf = 0.0;
-    } else if let Some(hint) = options.codec.warm_start_crf_hint() {
+    let actual_initial_crf = if let Some(hint) = options.codec.warm_start_crf_hint() {
         if options.verbose() {
             log_detail!(
                 "  Warm Start: Utilizing global {} success CRF ({hint:.1}) for anchor convergence",
                 options.codec.as_str().to_uppercase()
             );
         }
-        actual_initial_crf = foundation::numeric_cast::f64_to_f32_lossy(hint);
-    }
+        foundation::numeric_cast::f64_to_f32_lossy(hint)
+    } else {
+        initial_crf
+    };
 
     if options.verbose() {
         log_detail!(
@@ -1694,9 +1615,7 @@ pub fn convert_to_mp4_matched(
     }
 
     let ultimate = flag_mode.is_ultimate();
-    // An exact animated CRF 0 candidate is verified by integrity, not CAMBI.
     if ultimate
-        && !is_safe_for_lossless
         && let Some(reason) =
             foundation::video_explorer::ssim_calculator::cambi_resolution_issue(width, height)
     {
@@ -1749,13 +1668,7 @@ pub fn convert_to_mp4_matched(
         log_detail!("{log}");
     }
 
-    // apple_compat mode: compatibility takes priority over file size.
-    // However, if the source is already apple-compatible (like GIF/APNG), size guard stays active.
-    // For definitive loop assets, compatibility/domain correctness beats size.
-    // If loop intent says this should stay in the GIF domain, do not apply the size guard.
-    let is_guard_active =
-        foundation::is_size_guard_active(&input_ext, options.apple_compat()) && !is_gif_meme(input);
-
+    let is_guard_active = foundation::is_size_guard_active(&input_ext, options.apple_compat());
     if is_guard_active {
         let verification = foundation::verify_strict_pure_media_paths(
             input,
@@ -2079,6 +1992,16 @@ pub fn convert_to_mkv_lossless(input: &Path, options: &ConvertOptions) -> Result
 /// # Panics
 /// Panics if the tolerance ratio cannot be converted to a finite rational number.
 pub fn convert_to_gif_apple_compat(input: &Path, options: &ConvertOptions) -> Result<TaskResult> {
+    let playback = foundation::image::vid_delivery::flat_animation_playback(input)
+        .map_err(|err| VidQualityError::ConversionError(err.to_string()))?;
+    convert_to_gif_with_playback(input, options, playback)
+}
+
+pub(crate) fn convert_to_gif_with_playback(
+    input: &Path,
+    options: &ConvertOptions,
+    playback: foundation::image::vid_delivery::FlatAnimation,
+) -> Result<TaskResult> {
     if !options.force() && is_already_processed(input) {
         return skipped_already_processed(input, options);
     }
@@ -2109,6 +2032,19 @@ pub fn convert_to_gif_apple_compat(input: &Path, options: &ConvertOptions) -> Re
             "already_gif",
         );
     }
+
+    let (foundation::image::vid_delivery::FlatAnimation::Infinite { frames, .. }, Some(delay)) =
+        (playback, playback.gif_delay_ms())
+    else {
+        return skipped_with_fallback(
+            input,
+            options,
+            playback.retention().unwrap_or(
+                "No verified infinite animation with GIF-compatible timing. Original retained",
+            ),
+            "gif_playback_not_verified",
+        );
+    };
 
     let prep = match prepare_animated_raster_for_encode(
         input,
@@ -2185,33 +2121,18 @@ pub fn convert_to_gif_apple_compat(input: &Path, options: &ConvertOptions) -> Re
                 }
             };
 
-        let probe_res = foundation::probe_video(input).map_err(|e| {
-            VidQualityError::ConversionError(format!("Failed to probe source for FPS: {e}"))
-        })?;
-
-        let duration_val = probe_res.duration.ok_or_else(|| {
-            VidQualityError::ConversionError(
-                "Source duration missing - cannot determine native speed".to_string(),
-            )
-        })?;
-
-        let fps = foundation::media_conversion_gate::gif_encode_fps_from_probe(
-            input,
-            duration_val,
-            extracted_count,
-            probe_res.avg_frame_rate,
-            probe_res.frame_rate,
-        )
-        .ok_or_else(|| {
-            VidQualityError::ConversionError(
-                "Source metadata lacks both duration and frame rate - cannot determine native speed"
-                    .to_string(),
-            )
-        })?;
-
+        if extracted_count != frames {
+            return failed_with_fallback(
+                input,
+                options,
+                "GIF extraction changed the frame count. Original retained",
+                "gif_frame_count_changed",
+            );
+        }
+        let fps = 1000.0 / f64::from(delay);
         if options.verbose() {
             log_detail!(
-                "   🔧 GIF Encoding: Native speed ({extracted_count} frames / {duration_val:.2}s duration) -> target speed: {fps:.3} FPS",
+                "GIF encoding: {frames} frames at {delay} ms each, infinite repeat, {fps:.3} FPS",
             );
         }
         let mut gifski_builder = foundation::GifskiBuilder::new();
@@ -2753,13 +2674,6 @@ mod tests {
     }
 
     #[test]
-    fn loop_intent_probe_failure_returns_no_gif_verdict() {
-        let missing = Path::new("/tmp/mfb_missing_loop_probe_input_123456.mp4");
-
-        assert!(assess_loop_intent_for_path(missing).is_none());
-    }
-
-    #[test]
     fn probe_video_streams_missing_input_returns_error() {
         let missing = Path::new("/tmp/mfb_missing_stream_probe_input_123456.mp4");
 
@@ -2767,9 +2681,7 @@ mod tests {
     }
 
     #[test]
-    fn test_short_gif_loop_intent_uses_gif_header_fast_path() {
-        // Keep the payload intentionally tiny: loop intent should come from the GIF header scan,
-        // not from a fragile ffprobe-only path.
+    fn native_gif_repeat_is_read_from_the_container() -> std::io::Result<()> {
         let gif_data: &[u8] = &[
             b'G', b'I', b'F', b'8', b'9', b'a', // Header
             0x01, 0x00, 0x01, 0x00, // Logical screen: 1x1
@@ -2797,23 +2709,10 @@ mod tests {
         file.write_all(gif_data)
             .unwrap_or_else(|e| panic!("error: {e:?}"));
 
-        let meta = foundation::LoopMeta::from_gif_path(file.path()).unwrap_or_else(|| {
-            panic!(
-                "short looping GIF at {} must yield loop meta",
-                file.path().display()
-            )
-        });
-        let profile = foundation::unit_test_loop_reference_profile();
-        let verdict = foundation::evaluate_loop_tree(&meta, Some(&profile)).verdict;
-
-        assert!(
-            verdict.is_keep_gif(),
-            "expected short looping GIF to stay in GIF domain, got {verdict:?}"
-        );
-        assert!(
-            foundation::should_use_gif_fast_path(file.path()),
-            "GIF fast path must be selected for native GIF input"
-        );
+        let scan = foundation::media_meta_utils::scan_gif_headers(file.path())?;
+        assert_eq!(scan.loop_count, Some(0));
+        assert_eq!(scan.frame_count, 2);
+        Ok(())
     }
 
     #[test]

@@ -237,7 +237,7 @@ pub enum DeliveryProduct {
 #[must_use]
 pub fn vid_run_routing_summary(codec: SelectedCodec) -> String {
     format!(
-        "per-file: loop_intent→GIF? → skip rules → {} delivery (lossless archival→{} MKV today)",
+        "Loop inference disabled. Preserve native GIFs. Apple GIF conversion requires verified infinite playback. Video delivery: {} (lossless archive: {} MKV)",
         codec.delivery_label_prefix(),
         SelectedCodec::Hevc.delivery_label_prefix()
     )

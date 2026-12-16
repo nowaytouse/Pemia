@@ -6351,6 +6351,17 @@ fn compare_jxl_finalists(
         .then_with(|| left_size.cmp(&right_size))
 }
 
+// Screening already measured every shortlisted distance. Once a finalist
+// actually fits, a larger distance cannot win or tighten the lower bracket.
+fn jxl_finalist_dominated(
+    input_size: u64,
+    verified_distance: f32,
+    verified_size: u64,
+    next_distance: f32,
+) -> bool {
+    SizePolicy::SEARCH_TARGET.fits(verified_size, input_size) && next_distance > verified_distance
+}
+
 fn verified_jxl_payload_detail(
     stage: &'static str,
     effort: u8,
@@ -6529,17 +6540,28 @@ fn try_explore_jxl_distance_in_domain(
         return Ok(None);
     };
 
-    let mut best_final: Option<(usize, u64, std::path::PathBuf)> = None;
+    let mut best_final: Option<(
+        &foundation::jxl_explorer::JxlScreenedCandidate,
+        u64,
+        std::path::PathBuf,
+    )> = None;
+    let mut promoted_distances = Vec::with_capacity(screening.finalists.len());
     let mut finalized_sizes = Vec::with_capacity(screening.finalists.len());
     let mut total_iterations = screening.iterations;
     let mut finalist_failures = 0u32;
     let mut finalist_log = Vec::new();
 
-    for (finalist_idx, finalist) in screening.finalists.iter().enumerate() {
+    for finalist in &screening.finalists {
+        if best_final.as_ref().is_some_and(|(best, size, _)| {
+            jxl_finalist_dominated(input_size, best.distance, *size, finalist.distance)
+        }) {
+            continue;
+        }
+        promoted_distances.push(finalist.distance);
         log_detail!(&format!(
             "{} Finalist {}/{}: e{} pass | {}",
             foundation::infra::static_logs::messages::LABEL_PHASE_2,
-            finalist_idx + 1,
+            promoted_distances.len(),
             screening.finalists.len(),
             exploration_effort,
             describe_jxl_finalist_pass(finalist, &screening, input_size, exploration_effort,)
@@ -6576,15 +6598,7 @@ fn try_explore_jxl_distance_in_domain(
                     input_size,
                     active_policy,
                 ));
-                let replace_best = best_final.as_ref().is_none_or(|(best_idx, best_size, _)| {
-                    let best_f = match screening.finalists.get(*best_idx) {
-                        Some(v) => v,
-                        None => unreachable!(
-                            "CRITICAL: best_idx ({}) out of range in finalists (len={}) during JXL exploration",
-                            best_idx,
-                            screening.finalists.len()
-                        ),
-                    };
+                let replace_best = best_final.as_ref().is_none_or(|(best_f, best_size, _)| {
                     compare_jxl_finalists(
                         input_size,
                         finalist.distance,
@@ -6596,7 +6610,7 @@ fn try_explore_jxl_distance_in_domain(
 
                 if replace_best {
                     if let Some((_, _, old_path)) =
-                        best_final.replace((finalist_idx, size, candidate_output.clone()))
+                        best_final.replace((finalist, size, candidate_output.clone()))
                     {
                         foundation::media_conversion_gate::delivery_remove_file_or_audit(
                             "jxl finalist previous best cleanup",
@@ -6630,10 +6644,10 @@ fn try_explore_jxl_distance_in_domain(
         }
     }
 
-    let Some((best_idx, best_size, best_path)) = best_final else {
+    let Some((best_candidate, best_size, best_path)) = best_final else {
         log_detail!(&format!(
             "JXL finalist summary: attempts={} failed={finalist_failures}; no verified finalist; keep baseline",
-            screening.finalists.len(),
+            promoted_distances.len(),
         ));
         log_detail!(foundation::infra::static_logs::messages::JXL_FINALIST_FAILURE_KEEP_BASELINE);
         return Ok(None);
@@ -6651,11 +6665,6 @@ fn try_explore_jxl_distance_in_domain(
         return Ok(None);
     }
 
-    let best_candidate = screening.finalists.get(best_idx).ok_or_else(|| {
-        ImgQualityError::ConversionError(
-            "Failed to find best JXL candidate in finalists".to_string(),
-        )
-    })?;
     foundation::media_conversion_gate::delivery_remove_file_or_audit(
         "jxl best candidate commit pre-clean",
         temp_output,
@@ -6817,12 +6826,13 @@ fn try_explore_jxl_distance_in_domain(
     log.extend(refinement_log);
     let summary = format!(
         "JXL exploration summary: supplied_measurements={} screening_probe_calls={} \
-         finalist_attempts={} finalist_failures={finalist_failures} refinement_attempts={} \
+         finalist_attempts={} finalist_dominated={} finalist_failures={finalist_failures} refinement_attempts={} \
          refinement_budget={} refinement_stop={refinement_stop}; calls are probe requests, \
          not encoder subprocess counts; selected the best verified tested candidate, not a global optimum",
         report.diagnostics.supplied_measurements,
         report.diagnostics.probe_calls(),
-        screening.finalists.len(),
+        promoted_distances.len(),
+        screening.finalists.len() - promoted_distances.len(),
         refinement_iterations,
         MAX_REFINEMENT_ITERATIONS,
     );
@@ -6853,11 +6863,7 @@ fn try_explore_jxl_distance_in_domain(
             && best_candidate.ladder_phase,
         screened_best_distance: screening.best_distance,
         screened_best_size: screening.best_output_size,
-        promoted_distances: screening
-            .finalists
-            .iter()
-            .map(|candidate| candidate.distance)
-            .collect(),
+        promoted_distances,
         log,
         initial_ratio: screening.initial_ratio,
         pressure_stops: screening.pressure_stops,
@@ -10570,6 +10576,32 @@ exec "$PEMIA_TEST_REAL_JXLINFO" "$@"
             compare_jxl_finalists(1_000, 0.1, 999, 0.2, 980),
             std::cmp::Ordering::Less
         );
+    }
+
+    #[test]
+    fn jxl_finalist_pruning_preserves_exhaustive_winner_and_refinement_bracket() {
+        let source = 1_000;
+        // Include equal distances, out-of-order promotion and an oversize
+        // measurement below the winning distance needed by refinement.
+        let candidates = [(0.1, 1_000), (0.3, 900), (0.4, 10), (0.2, 990), (0.2, 980)];
+        let rank =
+            |a: &(f32, u64), b: &(f32, u64)| compare_jxl_finalists(source, a.0, a.1, b.0, b.1);
+        let mut verified = Vec::new();
+        for candidate in candidates {
+            if let Some(best) = verified.iter().copied().min_by(rank)
+                && jxl_finalist_dominated(source, best.0, best.1, candidate.0)
+            {
+                continue;
+            }
+            verified.push(candidate);
+        }
+        assert_eq!(verified.len(), 4);
+        assert_eq!(
+            verified.iter().copied().min_by(rank),
+            candidates.into_iter().min_by(rank)
+        );
+        assert!(verified.contains(&(0.1, 1_000)));
+        assert!(!verified.contains(&(0.4, 10)));
     }
 
     #[test]

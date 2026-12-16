@@ -724,7 +724,7 @@ fn main() -> anyhow::Result<()> {
                             Ok(output) if !output.success => ("failed", None, None),
                             Ok(output) if matches!(output.strategy.reason.as_str(), foundation::image::vid_delivery::advanced::ORIGINAL | foundation::image::vid_delivery::advanced::REMUX) => ("original", None, None),
                             Ok(output) if output.strategy.target == vid::TargetVideoFormat::Skip || output.output_size == 0 => ("skipped", None, None),
-                            Ok(output) => ("encoded", Some(output.strategy.target), Some(output.final_crf)),
+                            Ok(output) => ("encoded", Some(output.strategy.target), (!output.strategy.lossless).then_some(output.final_crf)),
                             Err(_) => ("failed", None, None),
                         };
                         println!("PEMIA_FILE_ROUTE={}", serde_json::json!({"route": route, "target": target, "final_crf": crf}));
@@ -955,9 +955,9 @@ fn delivery_settings_id(
 ) -> anyhow::Result<String> {
     let settings = serde_json::to_vec(&(
         if foundation::delivery_codec_strategy::exclude_regular() {
-            "advanced-vid-only-v1"
+            "advanced-vid-only-v2"
         } else {
-            "standard-vid-delivery-v1"
+            "standard-vid-delivery-v2"
         },
         config
             .output_dir

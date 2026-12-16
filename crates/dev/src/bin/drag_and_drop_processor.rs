@@ -746,9 +746,8 @@ fn validate_media_options(args: &Args) -> Result<()> {
                     && args.delivery_strategy() == Some("apple-vid"))
                     || (advanced
                         && processing_filter(args) == ProcessingFilter::VideosOnly
-                        && args.vid_codec == Some(VidCodec::Hevc)
-                        && !foundation::delivery_codec_strategy::exclude_regular())),
-            "The veryslow preset requires the Apple lossless MOV route"
+                        && args.vid_codec == Some(VidCodec::Hevc))),
+            "The veryslow preset requires a lossless HEVC route"
         );
     }
     anyhow::ensure!(

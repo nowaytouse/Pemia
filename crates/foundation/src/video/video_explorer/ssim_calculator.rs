@@ -671,101 +671,26 @@ pub fn calculate_cambi(output: &Path, sample_rate: usize) -> anyhow::Result<Opti
     }
 }
 
-/// Calculate PSNR for the U and V chroma channels independently.
-///
-/// Returns `(psnr_u, psnr_v)` in dB, or `Ok(None)` when successful output has
-/// no metric. Uses `extractplanes` + ffmpeg's `psnr` filter (no libvmaf
-/// dependency).
+/// Measure both chroma planes in a single decode of the video pair.
 ///
 /// # Errors
-/// Returns an error when probes, command execution, worker joins, or parsing
-/// fails.
+/// Returns an error when probes, decoding, or metric parsing fail.
 pub fn calculate_psnr_uv(
     input: &Path,
     output: &Path,
     sample_rate: usize,
 ) -> anyhow::Result<Option<(f64, f64)>> {
-    use std::thread;
-
-    let (target_width, target_height) = resolve_common_metric_dimensions(input, output)?;
-
-    let input_u = input.to_path_buf();
-    let output_u = output.to_path_buf();
-    let input_v = input.to_path_buf();
-    let output_v = output.to_path_buf();
-
-    let u_handle = thread::spawn(move || {
-        psnr_single_channel(
-            &input_u,
-            &output_u,
-            "u",
-            sample_rate,
-            target_width,
-            target_height,
-        )
-    });
-    let v_handle = thread::spawn(move || {
-        psnr_single_channel(
-            &input_v,
-            &output_v,
-            "v",
-            sample_rate,
-            target_width,
-            target_height,
-        )
-    });
-
-    let psnr_u = match u_handle.join() {
-        Ok(Ok(Some(value))) => value,
-        Ok(Ok(None)) => {
-            crate::log_failure!(
-                crate::infra::static_logs::messages::LABEL_QUALITY,
-                "PSNR-U channel calculation produced no metric"
-            );
-            return Ok(None);
-        }
-        Ok(Err(err)) => anyhow::bail!("PSNR-U channel calculation failed: {err}"),
-        Err(_) => anyhow::bail!("PSNR-U channel worker panicked"),
-    };
-    let psnr_v = match v_handle.join() {
-        Ok(Ok(Some(value))) => value,
-        Ok(Ok(None)) => {
-            crate::log_failure!(
-                crate::infra::static_logs::messages::LABEL_QUALITY,
-                "PSNR-V channel calculation produced no metric"
-            );
-            return Ok(None);
-        }
-        Ok(Err(err)) => anyhow::bail!("PSNR-V channel calculation failed: {err}"),
-        Err(_) => anyhow::bail!("PSNR-V channel worker panicked"),
-    };
-
-    Ok(Some((psnr_u, psnr_v)))
-}
-
-fn psnr_single_channel(
-    input: &Path,
-    output: &Path,
-    channel: &str,
-    sample_rate: usize,
-    target_width: u32,
-    target_height: u32,
-) -> anyhow::Result<Option<f64>> {
-    let sample_filter = if sample_rate > 1 {
+    let (width, height) = resolve_common_metric_dimensions(input, output)?;
+    let sample = if sample_rate > 1 {
         format!("select='not(mod(n\\,{sample_rate}))',setpts=N/FRAME_RATE/TB,")
     } else {
         String::new()
     };
-
-    // Always use 8-bit yuv420p for PSNR calculation compatibility
-    // PSNR filter works best with consistent bit depth
-    let filter = format!(
-        "[0:v]{sample_filter}scale={target_width}:{target_height}:flags=bicubic,format=yuv420p,\
-         extractplanes={channel}[ref];[1:v]{sample_filter}scale={target_width}:{target_height}:\
-         flags=bicubic,format=yuv420p,extractplanes={channel}[dis];[ref][dis]psnr=stats_file=-",
-    );
-
-    let result = crate::ffmpeg_builder::FfmpegBuilder::new()
+    let normalize = format!("{sample}scale={width}:{height}:flags=bicubic,format=yuv420p");
+    let filter = format!("[0:v]{normalize}[ref];[1:v]{normalize}[dis];[ref][dis]psnr");
+    let out = crate::ffmpeg_builder::FfmpegBuilder::new()
+        .arg("-xerror")
+        .arg("-nostats")
         .input(input)
         .input(output)
         .arg("-filter_complex")
@@ -774,57 +699,37 @@ fn psnr_single_channel(
         .arg("null")
         .output_pipe()
         .build()
-        .output();
+        .output()
+        .map_err(|err| anyhow::anyhow!("PSNR-UV command failed: {err}"))?;
 
-    match result {
-        Ok(out) => {
-            // psnr stats_file=- writes per-frame stats to stdout; we need the average from
-            // stderr summary.
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            parse_psnr_average_y_from_stderr(&stderr)
-        }
-        Err(e) => {
-            crate::log_failure!(
-                crate::infra::static_logs::messages::LABEL_QUALITY,
-                &format!("PSNR-{} command failed: {}", channel.to_uppercase(), e)
-            );
-            Err(e).map_err(|err| anyhow::anyhow!("PSNR-{channel} command failed: {err}"))
-        }
-    }
+    parse_psnr_uv(out.status, &String::from_utf8_lossy(&out.stderr))
 }
 
-/// Parse average PSNR from the ffmpeg psnr filter summary line in stderr.
-/// Example: "PSNR y:41.234 u:39.876 v:40.123 average:40.411 min:38.123
-/// max:42.567" Since we already extracted a single plane (which ffmpeg labels
-/// as 'y'), we read the 'y' value.
-fn parse_psnr_average_y_from_stderr(stderr: &str) -> anyhow::Result<Option<f64>> {
-    for line in stderr.lines() {
-        if line.contains("PSNR") && line.contains("average:") {
-            // Try "y:" field first (for single-plane extraction output)
-            if let Some(pos) = line.find("y:")
-                && let Some(sealed) =
-                    crate::video_explorer::precision::parse_explore_psnr_metric_token(
-                        &line[pos + 2..],
-                    )
-                    .map_err(|err| anyhow::anyhow!("failed to parse PSNR-Y metric token: {err}"))?
-            {
-                return Ok(Some(sealed));
-            }
-            // Fallback: "average:" field
-            if let Some(pos) = line.find("average:")
-                && let Some(sealed) =
-                    crate::video_explorer::precision::parse_explore_psnr_metric_token(
-                        &line[pos + 8..],
-                    )
-                    .map_err(|err| {
-                        anyhow::anyhow!("failed to parse PSNR average metric token: {err}")
-                    })?
-            {
-                return Ok(Some(sealed));
-            }
+fn parse_psnr_uv(
+    status: std::process::ExitStatus,
+    stderr: &str,
+) -> anyhow::Result<Option<(f64, f64)>> {
+    anyhow::ensure!(status.success(), "PSNR-UV measurement failed ({status})");
+    // Neither luma nor the aggregate can stand in for an absent chroma plane.
+    let Some(summary) = stderr.lines().rev().find(|line| {
+        line.starts_with("[Parsed_psnr_") && line.contains("] PSNR ") && line.contains(" average:")
+    }) else {
+        return Ok(None);
+    };
+    let channel = |field: &str| -> anyhow::Result<Option<f64>> {
+        let Some(token) = summary
+            .split_once(field)
+            .and_then(|(_, s)| s.split_whitespace().next())
+        else {
+            return Ok(None);
+        };
+        if token != "inf" && !token.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            return Ok(None);
         }
-    }
-    Ok(None)
+        super::precision::parse_explore_psnr_metric_token(token)
+            .map_err(|err| anyhow::anyhow!("Invalid PSNR-UV metric: {err}"))
+    };
+    Ok(channel(" u:")?.zip(channel(" v:")?))
 }
 
 fn parse_vmaf_mean_from_json(stdout: &str) -> anyhow::Result<Option<f64>> {
@@ -1075,83 +980,58 @@ mod tests {
         assert!(ok_metric(parse_cambi_mean_from_json(json)).is_none());
     }
 
-    // ── parse_psnr_average_y_from_stderr ─────────────────────────────────────
-
     #[test]
-    fn test_parse_psnr_standard_ffmpeg_line() {
-        // Standard ffmpeg psnr filter summary line
-        let stderr = "[Parsed_psnr_4 @ 0x123] PSNR y:41.234 u:39.876 v:40.123 average:40.411 \
-                      min:38.123 max:42.567\n";
-        let result = ok_metric(parse_psnr_average_y_from_stderr(stderr));
-        assert!(result.is_some(), "Should parse PSNR from standard line");
-        let v = result.unwrap_or_else(|| panic!("missing value"));
-        assert!((v - 41.234).abs() < 1e-3_f64, "Expected y:41.234, got {v}");
+    fn psnr_reads_both_chroma_planes_from_one_summary() -> anyhow::Result<()> {
+        let stderr = "Input #0: PSNR y:50 u:60 v:70 average:65\n\
+            [Parsed_psnr_4 @ 0x123] PSNR y:inf u:39.876 v:40.123 average:41.1 min:38.1 max:42.6\n\
+            frame=12 fps=25\n";
+        let (u, v) =
+            parse_psnr_uv(std::process::ExitStatus::default(), stderr)?.expect("two chroma planes");
+        assert!((u - 39.876).abs() < 1e-6 && (v - 40.123).abs() < 1e-6);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert!(parse_psnr_uv(std::process::ExitStatus::from_raw(1 << 8), stderr).is_err());
+        }
+        Ok(())
     }
 
     #[test]
-    fn test_parse_psnr_uses_y_field_over_average() {
-        // When both y: and average: are present, y: should be preferred
-        let stderr = "PSNR y:38.5 average:37.0 min:35.0 max:40.0\n";
-        let result = ok_metric(parse_psnr_average_y_from_stderr(stderr));
-        assert!(result.is_some());
-        // Should pick y:38.5, not average:37.0
-        assert!((result.unwrap_or_else(|| panic!("missing value")) - 38.5).abs() < 1e-3_f64);
+    fn psnr_seals_identical_chroma_planes_independently() -> anyhow::Result<()> {
+        for (fields, expected_u, expected_v) in [
+            ("u: inf v: inf", 100.0, 100.0),
+            ("u:inf v:48.130804", 100.0, 48.130_804),
+            ("u:25.5 v:inf", 25.5, 100.0),
+            ("u:99.999 v:25.5", 99.999, 25.5),
+        ] {
+            let line = format!("[Parsed_psnr_0 @ 0x123] PSNR y:inf {fields} average:inf");
+            let (u, v) = parse_psnr_uv(std::process::ExitStatus::default(), &line)?
+                .expect("two chroma planes");
+            assert!((u - expected_u).abs() < 1e-6 && (v - expected_v).abs() < 1e-6);
+        }
+        Ok(())
     }
 
     #[test]
-    fn test_parse_psnr_fallback_to_average() {
-        // No y: field, but average: present
-        let stderr = "PSNR average:39.12 min:37.0 max:41.0\n";
-        let result = ok_metric(parse_psnr_average_y_from_stderr(stderr));
-        assert!(result.is_some());
-        assert!((result.unwrap_or_else(|| panic!("missing value")) - 39.12).abs() < 1e-3_f64);
-    }
-
-    #[test]
-    fn test_parse_psnr_no_psnr_line() {
-        let stderr = "frame=100 fps=25\nEncoding done\n";
-        assert!(ok_metric(parse_psnr_average_y_from_stderr(stderr)).is_none());
-    }
-
-    #[test]
-    fn test_parse_psnr_empty_stderr() {
-        assert!(ok_metric(parse_psnr_average_y_from_stderr("")).is_none());
-    }
-
-    #[test]
-    fn test_parse_psnr_multiline_stderr() {
-        // Realistic multi-line ffmpeg stderr output
-        let stderr = concat!(
-            "ffmpeg version 6.0\n",
-            "  libavcodec 60.3.100\n",
-            "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'test.mp4':\n",
-            "  Stream #0:0: Video: h264\n",
-            "frame=  120 fps= 48 q=-0.0 Lsize=N/A time=00:00:05.00\n",
-            "[Parsed_psnr_1 @ 0xdeadbeef] PSNR y:44.100 u:42.300 v:42.500 average:43.300 \
-             min:41.200 max:46.100\n",
-        );
-        let result = ok_metric(parse_psnr_average_y_from_stderr(stderr));
-        assert!(result.is_some());
-        assert!((result.unwrap_or_else(|| panic!("missing value")) - 44.1).abs() < 1e-3_f64);
-    }
-
-    #[test]
-    fn test_parse_psnr_identical_infinity() {
-        let stderr = "PSNR y:inf u:inf v:inf average:inf min:inf max:inf\n";
-        let result = ok_metric(parse_psnr_average_y_from_stderr(stderr));
-        assert!(result.is_some());
-        assert!(crate::float_compare::approx_eq_f64(
-            result.unwrap_or_else(|| panic!("missing value")),
-            100.0
-        ));
-
-        let stderr_avg = "PSNR average:inf min:inf max:inf\n";
-        let result_avg = ok_metric(parse_psnr_average_y_from_stderr(stderr_avg));
-        assert!(result_avg.is_some());
-        assert!(crate::float_compare::approx_eq_f64(
-            result_avg.unwrap_or_else(|| panic!("missing value")),
-            100.0
-        ));
+    fn psnr_never_substitutes_missing_or_invalid_chroma_scores() -> anyhow::Result<()> {
+        for fields in [
+            "y:50 average:48",
+            "u:44 average:40",
+            "v:45 average:40",
+            "u:40 v:38",
+            "u:-inf v:40 average:40",
+            "u:infjunk v:40 average:40",
+            "u:40 v:nan average:40",
+            "u:42 average:40\n[Parsed_psnr_1 @ 0x123] PSNR v:42 average:40",
+        ] {
+            let line = format!("[Parsed_psnr_0 @ 0x123] PSNR {fields}");
+            assert!(
+                parse_psnr_uv(std::process::ExitStatus::default(), &line)?.is_none(),
+                "{fields}"
+            );
+        }
+        assert!(parse_psnr_uv(std::process::ExitStatus::default(), "")?.is_none());
+        Ok(())
     }
 
     #[test]
@@ -1295,51 +1175,6 @@ mod tests {
     #[test]
     fn test_parse_ms_ssim_legacy_missing_score_keyword() {
         assert!(parse_ms_ssim_from_legacy("MS-SSIM mean: 0.97\n").is_none());
-    }
-
-    // ── PSNR edge-case hardening ──────────────────────────────────────────
-
-    #[test]
-    fn test_parse_psnr_inf_with_spaces() {
-        let s = "PSNR y: inf u: inf v: inf average: inf min: inf max: inf\n";
-        let r = ok_metric(parse_psnr_average_y_from_stderr(s));
-        assert!(r.is_some(), "inf with leading spaces");
-        assert!(crate::float_compare::approx_eq_f64(
-            r.unwrap_or_else(|| panic!("missing value")),
-            100.0
-        ));
-    }
-
-    #[test]
-    fn test_parse_psnr_very_high_value() {
-        let s = "PSNR y:99.999 average:99.999 min:95.0 max:99.999\n";
-        assert!((metric_value(parse_psnr_average_y_from_stderr(s)) - 99.999).abs() < 1e-3_f64);
-    }
-
-    #[test]
-    fn test_parse_psnr_low_value() {
-        let s = "PSNR y:25.5 average:24.0 min:20.0 max:30.0\n";
-        assert!((metric_value(parse_psnr_average_y_from_stderr(s)) - 25.5).abs() < 1e-3_f64);
-    }
-
-    #[test]
-    fn test_parse_psnr_negative_inf() {
-        let s = "PSNR y:-inf average:-inf min:-inf max:-inf\n";
-        assert!(crate::float_compare::approx_eq_f64(
-            metric_value(parse_psnr_average_y_from_stderr(s)),
-            100.0
-        ));
-    }
-
-    #[test]
-    fn test_parse_psnr_no_average_keyword() {
-        // Contains PSNR but no "average:" — should return None
-        assert!(
-            ok_metric(parse_psnr_average_y_from_stderr(
-                "PSNR y:45.0 u:42.0 v:43.0\n"
-            ))
-            .is_none()
-        );
     }
 
     // ── VMAF parser hardening ─────────────────────────────────────────────

@@ -1779,23 +1779,6 @@ fn detect_video_impl(path: &Path) -> std::result::Result<Detection, FFprobeError
         result.frame_count = Some(real_count);
     }
 
-    // Interlace detection is expensive, so we only run it for "gray zone" assets
-    // (4s to 18s) where loop intent might be ambiguous, and only if it's not a
-    // native gif/webp.
-    if result
-        .duration_secs
-        .is_some_and(|d| d >= crate::constants::INTERLACE_DETECTION_MIN_DURATION_SECS)
-        && result
-            .duration_secs
-            .is_some_and(|d| d <= crate::constants::INTERLACE_DETECTION_MAX_DURATION_SECS)
-        && result.format != "gif"
-        && result.format != "webp"
-        && let crate::media_penetration::PenetrationResult::Verified(is_interlaced) =
-            crate::media_penetration::detect_interlacing(path)
-    {
-        result.is_interlaced = Some(is_interlaced);
-    }
-
     Ok(result)
 }
 

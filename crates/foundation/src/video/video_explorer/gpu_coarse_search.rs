@@ -374,6 +374,8 @@ struct FineTuneFeatures {
 /// Arguments for CPU fine-tuning phase.
 struct FineTuneArgs<'a> {
     input: &'a Path,
+    input_size: u64,
+    input_pure_media_size: u64,
     output: &'a Path,
     encoder: VideoEncoder,
     vf_args: Vec<String>,
@@ -1151,6 +1153,8 @@ impl<'a> ExploreSession<'a> {
     fn build_fine_tune_args(&self, plan: CpuSearchPlan) -> FineTuneArgs<'_> {
         FineTuneArgs {
             input: self.input,
+            input_size: self.input_size,
+            input_pure_media_size: self.input_pure_media_size,
             output: self.output,
             encoder: self.encoder,
             vf_args: self.vf_args.clone(),
@@ -2762,6 +2766,8 @@ impl<'a> CpuFineTuneSession<'a> {
     fn new(args: FineTuneArgs<'a>, tracking: &'a mut TrackingState) -> Result<Self> {
         let FineTuneArgs {
             input,
+            input_size,
+            input_pure_media_size,
             output,
             encoder,
             vf_args,
@@ -2789,9 +2795,11 @@ impl<'a> CpuFineTuneSession<'a> {
             gpu_executed,
         } = flags;
 
-        let input_size = fs::metadata(input)
-            .context("Failed to read input file metadata")?
-            .len();
+        // Reuse the session's payload size only during search. Settlement measures both files again.
+        anyhow::ensure!(
+            fs::metadata(input)?.len() == input_size,
+            "Input size changed during video search"
+        );
 
         // Image containers (AVIF, HEIC, GIF, WebP, …) have no audio streams.
         // Mapping all streams (-map 0) causes FFmpeg libx265 to fail with
@@ -2799,14 +2807,6 @@ impl<'a> CpuFineTuneSession<'a> {
         let input_is_image = is_image_container(input);
         let input_is_animated_image_like = is_animated_image_like_input(input, probe_info);
 
-        let input_measurement =
-            crate::stream_size::measure_strict_pure_media(input).with_context(|| {
-                format!(
-                    "Strict pure-media input measurement failed for {}",
-                    input.display()
-                )
-            })?;
-        let input_pure_media_size = input_measurement.pure_media_size();
         let pts_integrity = crate::ffprobe_json::check_pts_integrity(input)?;
         if pts_integrity != crate::ffprobe_json::PtsIntegrity::Healthy {
             let msg = if pts_integrity == crate::ffprobe_json::PtsIntegrity::Broken {

@@ -1,6 +1,7 @@
 //! Ordinary VID accepts only intrinsics that prove losslessness, never a codec tag or bitrate hint.
 use super::{FormatKind, movie_frame_hash, run, simple_movie, tool};
 use crate::common_utils::{UncachedVerificationScope, calculate_blake3_hash};
+use crate::conversion_types::TargetVideoFormat;
 use crate::pipeline::verification::FinalInputObservation;
 use crate::process_runner::{ManagedProcess, video_process_hard_timeout};
 use anyhow::{Context, Result, ensure};
@@ -34,16 +35,22 @@ fn presets(veryslow: bool) -> &'static [&'static str] {
 }
 
 fn supported(info: &Value) -> bool {
+    simple_tracks(info, true)
+}
+
+fn simple_tracks(info: &Value, require_lossless_source: bool) -> bool {
     let Some(tracks) = info["streams"].as_array() else {
         return false;
     };
     let Some(video) = tracks.iter().find(|s| s["codec_type"] == "video") else {
         return false;
     };
-    matches!(
-        video["codec_name"].as_str(),
-        Some("ffv1" | "ffvhuff" | "utvideo" | "rawvideo")
-    ) && matches!(video["pix_fmt"].as_str(), Some("yuv420p" | "yuv420p10le"))
+    (!require_lossless_source
+        || matches!(
+            video["codec_name"].as_str(),
+            Some("ffv1" | "ffvhuff" | "utvideo" | "rawvideo")
+        ))
+        && matches!(video["pix_fmt"].as_str(), Some("yuv420p" | "yuv420p10le"))
         && video["disposition"]["attached_pic"] == 0
         && !matches!(
             video["color_transfer"].as_str(),
@@ -97,8 +104,36 @@ pub fn admit(path: &Path) -> Result<Option<FormatKind>> {
     Ok(crate::ffprobe::lossless_movie_motion(path)?.then_some(kind))
 }
 
-fn encode(source: &Path, output: &Path, preset: &str) -> Result<()> {
+fn encode(source: &Path, output: &Path, preset: &str, target: TargetVideoFormat) -> Result<()> {
     let mut command = tool("ffmpeg")?;
+    let hevc = format!(
+        "{}:pools=1:frame-threads=1:log-level=error:info=0",
+        crate::x265_params::LOSSLESS
+    );
+    let (encoder, flag, params, tag, mux) = match target {
+        TargetVideoFormat::HevcMov | TargetVideoFormat::HevcMp4 => (
+            "libx265",
+            "-x265-params",
+            hevc.as_str(),
+            "hvc1",
+            if target == TargetVideoFormat::HevcMov {
+                "mov"
+            } else {
+                "mp4"
+            },
+        ),
+        TargetVideoFormat::Av1Mp4 => {
+            command.env("SVT_LOG", "0");
+            (
+                "libsvtav1",
+                "-svtav1-params",
+                "lossless=1:lp=1",
+                "av01",
+                "mp4",
+            )
+        }
+        _ => anyhow::bail!("Unsupported exact video target {target:?}"),
+    };
     command
         .args([
             "-nostdin",
@@ -120,38 +155,123 @@ fn encode(source: &Path, output: &Path, preset: &str) -> Result<()> {
             "-c",
             "copy",
             "-c:v",
-            "libx265",
+            encoder,
             "-pix_fmt",
             "+",
             "-preset",
             preset,
-            "-x265-params",
-            &format!(
-                "{}:pools=1:frame-threads=1:log-level=error:info=0",
-                crate::x265_params::LOSSLESS
-            ),
+            flag,
+            params,
             "-fps_mode",
             "passthrough",
             "-tag:v",
-            "hvc1",
+            tag,
             "-fflags",
             "+bitexact",
             "-f",
-            "mov",
+            mux,
         ])
         .arg(output);
     let result = ManagedProcess::spawn_captured(&mut command)?.wait_liveness_timeout_cancellable(
         Duration::from_secs(120),
         video_process_hard_timeout().min(Duration::from_secs(7200)),
-        "lossless HEVC preset",
+        "sample-exact video preset",
         crate::batch_control::is_cancelled,
     )?;
     ensure!(
         result.status.success() && result.stderr.trim().is_empty(),
-        "lossless HEVC preset {preset} rejected ({})",
+        "sample-exact {target:?} preset {preset} rejected ({})",
         result.status
     );
     Ok(())
+}
+
+fn search(
+    source: &Path,
+    work: &Path,
+    target: TargetVideoFormat,
+    archive: bool,
+) -> Result<(&'static str, std::path::PathBuf)> {
+    let reference = movie_frame_hash(source, work, "reference.hash", false)?;
+    let mut winner = None;
+    let mut best = u64::MAX;
+    let av1 = [if archive {
+        crate::constants::FFMPEG_SVTAV1_SLOWEST_PRESET
+    } else {
+        crate::constants::FFMPEG_SVTAV1_SLOWER_PRESET
+    }];
+    let choices = if target == TargetVideoFormat::Av1Mp4 {
+        &av1[..]
+    } else {
+        presets(veryslow_enabled())
+    };
+    for &preset in choices {
+        crate::batch_control::checkpoint()?;
+        let candidate = work.join(format!("{preset}.{}", target.extension()));
+        let start = Instant::now();
+        encode(source, &candidate, preset, target)?;
+        let bytes = fs::metadata(&candidate)?.len();
+        ensure!(bytes > 0, "empty video candidate");
+        tracing::info!(?target, preset, bytes, elapsed_ms = %start.elapsed().as_millis(),"VID lossless video preset completed");
+        if bytes < best {
+            // A preset name and encoder flags never prove sample identity.
+            let hash_file = format!("{preset}.hash");
+            let samples = movie_frame_hash(&candidate, work, &hash_file, false)?;
+            fs::remove_file(work.join(hash_file))?;
+            if samples != reference {
+                tracing::warn!(
+                    preset,
+                    "Rejected video candidate: decoded samples or timing changed"
+                );
+                fs::remove_file(candidate)?;
+                continue;
+            }
+            if let Some((_, path)) = winner.take() {
+                fs::remove_file(path)?;
+            }
+            winner = Some((preset, candidate));
+            best = bytes;
+        } else {
+            fs::remove_file(candidate)?;
+        }
+    }
+    winner.context("No sample-exact video candidate, original retained")
+}
+
+/// Stage an exact copy of the decoded movie for Advanced VID. Final delivery
+/// must still verify metadata, tracks and samples after metadata transfer.
+/// # Errors
+/// Fails on incomplete encoding, sample mismatch or a destination collision.
+pub fn encode_exact_movie(
+    source: &Path,
+    output: &Path,
+    target: TargetVideoFormat,
+    archive: bool,
+) -> Result<bool> {
+    let info = simple_movie(source)?;
+    if !simple_tracks(&info, false) {
+        return Ok(false);
+    }
+    let work = tempfile::tempdir_in(
+        output
+            .parent()
+            .context("Missing video destination parent")?,
+    )?;
+    let (preset, winner) = search(source, work.path(), target, archive)?;
+    if info["format"]["format_name"]
+        .as_str()
+        .is_some_and(|names| names.split(',').any(|name| name == "mov"))
+    {
+        super::restore_mov_metadata(source, &winner)?;
+    }
+    crate::batch_control::checkpoint()?;
+    fs::hard_link(winner, output)?;
+    tracing::info!(
+        ?target,
+        preset,
+        "Advanced VID decoded sample equality verified"
+    );
+    Ok(true)
 }
 
 /// Stage the smallest verified lossless HEVC movie. Never substitute the original after a failed encode.
@@ -179,40 +299,7 @@ pub fn prepare(
         "MOV staging destination already exists"
     );
     let work = tempfile::tempdir_in(output.parent().context("Missing MOV destination parent")?)?;
-    let reference = movie_frame_hash(source, work.path(), "reference.hash", false)?;
-    let mut winner = None;
-    let mut best = u64::MAX;
-    for &preset in presets(veryslow_enabled()) {
-        crate::batch_control::checkpoint()?;
-        let candidate = work.path().join(format!("{preset}.mov"));
-        let start = Instant::now();
-        encode(source, &candidate, preset)?;
-        let bytes = fs::metadata(&candidate)?.len();
-        ensure!(bytes > 0, "empty HEVC candidate");
-        tracing::info!(preset, bytes, elapsed_ms = %start.elapsed().as_millis(),"VID lossless HEVC preset completed");
-        if bytes < best {
-            // A preset name and encoder flags never prove sample identity.
-            let hash_file = format!("{preset}.hash");
-            let samples = movie_frame_hash(&candidate, work.path(), &hash_file, false)?;
-            fs::remove_file(work.path().join(hash_file))?;
-            if samples != reference {
-                tracing::warn!(
-                    preset,
-                    "Rejected HEVC candidate: decoded samples or timing changed"
-                );
-                fs::remove_file(candidate)?;
-                continue;
-            }
-            if let Some((_, path)) = winner.take() {
-                fs::remove_file(path)?;
-            }
-            winner = Some((preset, candidate));
-            best = bytes;
-        } else {
-            fs::remove_file(candidate)?;
-        }
-    }
-    let (preset, path) = winner.context("No sample-exact HEVC candidate, original retained")?;
+    let (preset, path) = search(source, work.path(), TargetVideoFormat::HevcMov, false)?;
     if matches!(kind, FormatKind::Mov | FormatKind::Mp4) {
         super::restore_mov_metadata(source, &path)?;
     }
@@ -453,6 +540,41 @@ mod tests {
         assert!(!supported(&multiple));
     }
     #[test]
+    #[ignore = "requires ffmpeg with libx264, libx265, libsvtav1 lossless, ffprobe and exiftool"]
+    fn small_movie_requires_exact_decoded_samples() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("short.mp4");
+        let other = root.path().join("other.mp4");
+        for (path, src) in [(&source, "testsrc2"), (&other, "color")] {
+            run(
+                tool("ffmpeg")?
+                    .args([
+                        "-v",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        &format!("{src}=s=160x96:r=12:d=1"),
+                        "-c:v",
+                        "libx264",
+                        "-threads",
+                        "1",
+                    ])
+                    .arg(path),
+                "synthetic short movie",
+            )?;
+        }
+        assert_eq!(admit(&source)?, None);
+        for target in [TargetVideoFormat::HevcMov, TargetVideoFormat::Av1Mp4] {
+            let dest = root.path().join(format!("exact.{}", target.extension()));
+            assert!(encode_exact_movie(&source, &dest, target, false)?);
+            super::super::advanced::verify_lossless_samples(&source, &dest)?;
+            assert!(super::super::advanced::verify_lossless_samples(&other, &dest).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires ffmpeg with libx265, ffprobe and exiftool"]
     fn ffv1_search_verifies_samples_and_rejects_a_different_movie() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -493,7 +615,7 @@ mod tests {
         let reference = movie_frame_hash(&source, root.path(), "source.hash", false)?;
         for preset in ["slow", "slower", "veryslow"] {
             let movie = root.path().join(format!("{preset}.mov"));
-            encode(&source, &movie, preset)?;
+            encode(&source, &movie, preset, TargetVideoFormat::HevcMov)?;
             assert_eq!(
                 movie_frame_hash(&movie, root.path(), &format!("{preset}.hash"), false)?,
                 reference,

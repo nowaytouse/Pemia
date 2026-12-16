@@ -187,13 +187,75 @@ fn animation(
     Ok(Timeline { repeats, frames })
 }
 
-/// The generic video encoder has no playback-equivalence proof for finite
-/// repeats, varying frame delays or alpha. The exact GIF/AVIF route below can
-/// still represent these when the final timeline matches.
-///
+/// Native playback evidence for the advanced encoder. An absent loop tag in a
+/// video probe is never treated as permission to add infinite playback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlatAnimation {
+    Other,
+    Retain(&'static str),
+    Infinite {
+        frames: usize,
+        frame_ticks: u64,
+        timescale: u64,
+    },
+}
+
+impl FlatAnimation {
+    #[must_use]
+    pub const fn retention(self) -> Option<&'static str> {
+        match self {
+            Self::Retain(reason) => Some(reason),
+            Self::Other | Self::Infinite { .. } => None,
+        }
+    }
+
+    /// GIF delays are whole centiseconds. Keep fractional source ticks for
+    /// video delivery and never round them to qualify a GIF.
+    #[must_use]
+    pub fn gif_delay_ms(self) -> Option<u32> {
+        let Self::Infinite {
+            frame_ticks,
+            timescale,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let ticks = frame_ticks.checked_mul(100)?;
+        if ticks == 0 || timescale == 0 || !ticks.is_multiple_of(timescale) {
+            return None;
+        }
+        Some(u32::from(u16::try_from(ticks / timescale).ok()?) * 10)
+    }
+
+    pub(super) fn verify_gif(self, path: &Path) -> Result<()> {
+        let Self::Infinite { frames, .. } = self else {
+            anyhow::bail!("Source has no verified infinite animation timeline");
+        };
+        let milliseconds = self.gif_delay_ms().context("Unrepresentable GIF delay")?;
+        let actual = animation(path, ImageFormat::Gif, |_, _| Ok(()))?;
+        ensure!(
+            actual.repeats.is_none()
+                && actual.frames.len() == frames
+                && actual.frames.iter().all(|f| f.milliseconds == milliseconds),
+            "GIF frame count, timing or repetitions differ from source"
+        );
+        Ok(())
+    }
+}
+
 /// # Errors
 /// Returns an error on unreadable media or an incomplete frame sequence.
 pub fn flat_animation_retention(path: &Path) -> Result<Option<&'static str>> {
+    Ok(flat_animation_playback(path)?.retention())
+}
+
+/// Generic video cannot prove finite repeats, varying delays or alpha. The
+/// exact GIF/AVIF route can still represent these when the final timeline matches.
+///
+/// # Errors
+/// Returns an error on unreadable media or an incomplete frame sequence.
+pub fn flat_animation_playback(path: &Path) -> Result<FlatAnimation> {
     let format = match detect_regular_file_format(path)? {
         FormatKind::Png if super::png_validation::is_apng_file(path)? => ImageFormat::Png,
         FormatKind::WebP if crate::image_formats::webp::is_animated(path)? => ImageFormat::WebP,
@@ -204,10 +266,9 @@ pub fn flat_animation_retention(path: &Path) -> Result<Option<&'static str>> {
             )?
             .0 =>
         {
-            let info = avif_info(path)?;
-            return Ok(flat_avif_reason(&info));
+            return flat_avif_playback(&avif_info(path)?);
         }
-        _ => return Ok(None),
+        _ => return Ok(FlatAnimation::Other),
     };
     let mut alpha = false;
     let result = animation(path, format, |_, frame| {
@@ -216,25 +277,39 @@ pub fn flat_animation_retention(path: &Path) -> Result<Option<&'static str>> {
     });
     let timeline = match result {
         Err(error) if error.is::<KeepSource>() => {
-            return Ok(Some(error.downcast::<KeepSource>()?.0));
+            return Ok(FlatAnimation::Retain(error.downcast::<KeepSource>()?.0));
         }
         other => other?,
     };
     if alpha {
-        return Ok(Some(
+        return Ok(FlatAnimation::Retain(
             "Flat video cannot preserve animation transparency. Original retained",
         ));
     }
     if timeline.repeats.is_some() {
-        return Ok(Some(
+        return Ok(FlatAnimation::Retain(
             "Ordinary video cannot preserve a finite loop count. Original retained",
         ));
     }
-    Ok(timeline
+    let milliseconds = timeline
         .frames
-        .windows(2)
-        .any(|p| p[0].milliseconds != p[1].milliseconds)
-        .then_some("Animation has variable frame durations. Original retained"))
+        .first()
+        .context("empty animation")?
+        .milliseconds;
+    if timeline
+        .frames
+        .iter()
+        .any(|f| f.milliseconds != milliseconds)
+    {
+        return Ok(FlatAnimation::Retain(
+            "Animation has variable frame durations. Original retained",
+        ));
+    }
+    Ok(FlatAnimation::Infinite {
+        frames: timeline.frames.len(),
+        frame_ticks: u64::from(milliseconds),
+        timescale: 1000,
+    })
 }
 
 fn png_frame(root: &Path, index: usize) -> PathBuf {
@@ -361,24 +436,61 @@ fn simple_avif_color(info: &str) -> bool {
         && matches!(avif_field(info, "Transfer Char."), Some("13" | "2"))
 }
 
-fn flat_avif_reason(info: &str) -> Option<&'static str> {
+fn avif_timescale(info: &str) -> Result<u64> {
+    let timescale = info
+        .lines()
+        .filter_map(|line| {
+            line.trim()
+                .strip_prefix("* ")?
+                .split_once(" timescales per second,")
+        })
+        .find_map(|(number, _)| number.parse::<u64>().ok())
+        .context("missing AVIF timescale")?;
+    ensure!(timescale > 0, "invalid AVIF timescale");
+    Ok(timescale)
+}
+
+fn flat_avif_playback(info: &str) -> Result<FlatAnimation> {
     if !simple_avif_color(info) || avif_field(info, "Alpha") != Some("Absent") {
-        return Some(
+        return Ok(FlatAnimation::Retain(
             "Animated AVIF transparency, color or display transforms cannot be verified. Original retained",
-        );
+        ));
     }
     if !avif_field(info, "Repeat Count").is_some_and(|v| v.eq_ignore_ascii_case("infinite")) {
-        return Some("Animated AVIF loop count cannot be guaranteed. Original retained");
+        return Ok(FlatAnimation::Retain(
+            "Animated AVIF loop count cannot be guaranteed. Original retained",
+        ));
     }
-    let mut durations = info
+    let timescale = avif_timescale(info)?;
+    let mut frames = 0;
+    let mut frame_ticks = 0;
+    let mut next_pts = 0_u64;
+    for record in info
         .lines()
         .filter(|line| line.contains("* Decoded frame ["))
-        .map(|line| avif_ticks(line, "[duration "));
-    let Some(Ok(first)) = durations.next() else {
-        return Some("Animated AVIF duration is unconfirmed. Original retained");
-    };
-    (first == 0 || durations.any(|value| value.ok() != Some(first)))
-        .then_some("Animated AVIF frame timing cannot be guaranteed. Original retained")
+    {
+        let duration = avif_ticks(record, "[duration ")?;
+        if !record.contains(&format!("Decoded frame [{frames}]"))
+            || avif_ticks(record, "[pts ")? != next_pts
+            || duration == 0
+            || (frames != 0 && frame_ticks != duration)
+        {
+            return Ok(FlatAnimation::Retain(
+                "Animated AVIF frame timing cannot be guaranteed. Original retained",
+            ));
+        }
+        next_pts = next_pts
+            .checked_add(duration)
+            .context("AVIF timestamp overflow")?;
+        frame_ticks = duration;
+        frames += 1;
+    }
+    ensure!(frames >= 2, "Animated AVIF frame sequence is incomplete");
+    Ok(FlatAnimation::Infinite {
+        frames,
+        frame_ticks,
+        timescale,
+    })
 }
 
 fn avif_ticks(record: &str, prefix: &str) -> Result<u64> {
@@ -408,16 +520,7 @@ fn avif_timeline(path: &Path, work: &Path, source: bool) -> Result<Timeline> {
         value if value.eq_ignore_ascii_case("infinite") => None,
         value => Some(value.parse()?),
     };
-    let timescale = info
-        .lines()
-        .filter_map(|line| {
-            line.trim()
-                .strip_prefix("* ")?
-                .split_once(" timescales per second,")
-        })
-        .find_map(|(number, _)| number.parse::<u64>().ok())
-        .context("missing AVIF timescale")?;
-    ensure!(timescale > 0, "invalid AVIF timescale");
+    let timescale = avif_timescale(&info)?;
     let records = info
         .lines()
         .filter(|line| line.contains("* Decoded frame ["))
@@ -1263,7 +1366,34 @@ mod tests {
         let crc = crc32fast::hash(&bytes[37..49]);
         bytes[49..53].copy_from_slice(&crc.to_be_bytes());
         fs::write(&input, &bytes)?;
-        assert_eq!(flat_animation_retention(&input)?, None);
+        let playback = flat_animation_playback(&input)?;
+        assert_eq!(playback.gif_delay_ms(), Some(70));
+        let output = dir.path().join("delivery.gif");
+        for (repeat, delays, expected) in [
+            (Repeat::Infinite, vec![70, 70], true),
+            (Repeat::Finite(1), vec![70, 70], false),
+            (Repeat::Infinite, vec![80, 60], false),
+            (Repeat::Infinite, vec![70, 70, 70], false),
+        ] {
+            let mut gif = GifEncoder::new(fs::File::create(&output)?);
+            gif.set_repeat(repeat)?;
+            for (color, delay) in (1_u8..).zip(delays) {
+                gif.encode_frame(image::Frame::from_parts(
+                    image::RgbaImage::from_pixel(64, 64, image::Rgba([color * 60, 0, 0, 255])),
+                    0,
+                    0,
+                    image::Delay::from_millis(delay),
+                ))?;
+            }
+            drop(gif);
+            assert_eq!(playback.verify_gif(&output).is_ok(), expected);
+        }
+        let fractional = FlatAnimation::Infinite {
+            frames: 2,
+            frame_ticks: 1,
+            timescale: 24,
+        };
+        assert_eq!(fractional.gif_delay_ms(), None);
         bytes[82] = 9; // Low byte of the first fcTL delay numerator.
         let crc = crc32fast::hash(&bytes[57..87]);
         bytes[87..91].copy_from_slice(&crc.to_be_bytes());

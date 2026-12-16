@@ -19,7 +19,8 @@ rules. Cross-effort D assistance is not part of this first closure.
 | Lossless modern inputs may enter the JXL archive route | Product choice constrained by fidelity proof | `img::conversion_api::determine_strategy` |
 | Fast IMG JXL archival delivery and AVIF Meme Mode have different metadata contracts | Explicit mode choice | `img fast-img`, `foundation::image::fast_img` |
 | JPEG effort 11, strict fidelity fallback, analysis/database disabled by default | Current preference/default, not an immutable format limitation | `runtime_config::ImgPolicy::default` |
-| Confirmed video loop intent is routed to animated-image processing unless forced | Product routing choice | `vid::conversion_api::determine_strategy` |
+| Loop prediction is frozen and disabled. Short silent movies stay on the video route. Actual animations follow their format rules. | Product routing choice | `vid::conversion_api::determine_strategy` |
+| When CAMBI cannot run at the source dimensions, Advanced VID may try sample-exact HEVC or AV1 for eligible 8-bit or 10-bit SDR 4:2:0 movies with retained originals. Timing, color, audio and final size checks still apply. Missing scores cannot authorize lossy delivery. | Resolution-specific alternative proof | `foundation::video_explorer::ssim_calculator::cambi_resolution_issue`, `vid::conversion_api` |
 | AV1 with Apple-compatible delivery is rejected | Current backend/delivery capability boundary | `VidCodec::validate_delivery_flags` |
 | Lossless archival MKV currently requires HEVC | Implemented delivery capability, not a claim that other codecs cannot be lossless | `VidCodec::validate_lossless_archival_delivery` |
 | Photos backend, root, album names and folder structure are configurable | User preference constrained by library identity and delivery proof | `runtime_config::PhotosPolicy` |

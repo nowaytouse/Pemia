@@ -8,6 +8,7 @@ use foundation::analysis_cache::AnalysisCache;
 use foundation::conversion_types::{
     ConversionConfig, ConversionOutput, ConversionStrategy, SelectedCodec, TargetVideoFormat,
 };
+use foundation::image::vid_delivery::{FlatAnimation, flat_animation_playback};
 use foundation::{log_detail, log_success};
 use std::path::Path;
 use std::path::PathBuf;
@@ -474,7 +475,7 @@ fn commit_video_candidate(
     config: &ConversionConfig,
     source: &Path,
     static_fallback: bool,
-    target: TargetVideoFormat,
+    strategy: &ConversionStrategy,
 ) -> std::io::Result<VideoCommit> {
     let policy = foundation::exploration_policy::SizePolicy::strict_or_allow_growth(
         config.allow_size_tolerance(),
@@ -489,7 +490,7 @@ fn commit_video_candidate(
         |candidate| {
             foundation::image::special_media::verify_delivery(source, candidate, static_fallback)
                 .map_err(std::io::Error::other)?;
-            if target == TargetVideoFormat::HevcLosslessMkv {
+            if strategy.lossless && strategy.target != TargetVideoFormat::Gif {
                 foundation::image::vid_delivery::advanced::verify_lossless_samples(
                     source, candidate,
                 )
@@ -720,7 +721,20 @@ pub fn determine_strategy_with_apple_compat(
     codec: SelectedCodec,
 ) -> ConversionStrategy {
     let format = foundation::image_detection::detect_format_from_bytes(input).ok();
-    strategy_for_format(result, input, apple_compat, force, codec, format.as_ref())
+    let playback = format.as_ref().map_or(FlatAnimation::Other, |_| {
+        flat_animation_playback(input).unwrap_or(FlatAnimation::Retain(
+            "Animation playback could not be confirmed. Original retained",
+        ))
+    });
+    strategy_for_format(
+        result,
+        input,
+        apple_compat,
+        force,
+        codec,
+        format.as_ref(),
+        playback,
+    )
 }
 
 fn strategy_for_format(
@@ -730,6 +744,7 @@ fn strategy_for_format(
     force: bool,
     codec: SelectedCodec,
     format: Option<&foundation::image_detection::DetectedFormat>,
+    playback: FlatAnimation,
 ) -> ConversionStrategy {
     use foundation::image_detection::DetectedFormat;
     log_detail!(&format!(
@@ -756,87 +771,10 @@ fn strategy_for_format(
         foundation::should_skip_video_codec(result.codec.as_str())
     };
 
-    let mut detection = result.clone();
-    detection.file_path = input.display().to_string();
-
-    // Loop intent predicts playback, not the container. A short silent movie
-    // (including an unrecognized container) must not lose its video timeline.
-    let preserve_depth = result.should_preserve_high_bit_depth();
-    let animated_raster = match format {
-        Some(DetectedFormat::Unknown(_)) => false,
-        Some(format) => {
-            foundation::media_conversion_gate::analysis_format_can_be_animated(format.as_str())
-        }
-        None => foundation::media_conversion_gate::analysis_format_can_be_animated(&result.format),
-    };
-    let loop_verdict = if !animated_raster {
-        foundation::LoopIntentVerdict::LoopWeak("No animated image container confirmed".into())
-    } else if preserve_depth {
-        // Short, silent SDR clips can also be 10-bit. GIF bypasses the
-        // video candidate verifier and cannot represent those samples.
-        foundation::LoopIntentVerdict::LoopWeak(
-            "HDR or high bit depth requires a video destination".into(),
-        )
-    } else if foundation::should_use_gif_fast_path(input) {
-        // GIF file: use header-level detection
-        match foundation::LoopMeta::from_gif_path(input) {
-            None => {
-                foundation::media_conversion_gate::delivery_api_path_fallback_audit(
-                    "gif_loop_meta",
-                    input,
-                    "GIF loop-meta fast path unavailable; using full detection assess",
-                );
-                foundation::assess_loop_intent(&detection)
-            }
-            Some(meta) => foundation::assess_loop_intent_from_meta(&meta, Some(input)),
-        }
-    } else {
-        // Video file: ensure structural signals are available
-        if detection.pkt_sizes.len() < 3 || detection.pts_deltas.len() < 3 {
-            match crate::detection_api::detect_video_with_cache(input, None) {
-                Ok(fresh) => {
-                    detection = fresh;
-                    detection.file_path = input.display().to_string();
-                    foundation::assess_loop_intent(&detection)
-                }
-                Err(err) => {
-                    foundation::media_conversion_gate::probe_layer_batch_audit(
-                        "loop_intent_signal_refresh_failed",
-                        format!(
-                            "loop-intent structural refresh failed for {}: {err}",
-                            input.display()
-                        ),
-                    );
-                    foundation::LoopIntentVerdict::Error(format!(
-                        "structural signal refresh failed for {}: {err}",
-                        input.display()
-                    ))
-                }
-            }
-        } else {
-            foundation::assess_loop_intent(&detection)
-        }
-    };
-
-    // Centralized Apple-compat delivery policy lives in `foundation::loop_intent`.
-    // `vid` should only orchestrate and convert, not define compatibility policy.
-    let meta_for_policy = foundation::LoopMeta::from_video_detection(&detection);
-    let loop_verdict = foundation::apply_apple_compat_modern_animation_policy(
-        loop_verdict,
-        &meta_for_policy,
-        apple_compat,
-        force,
-    );
-
-    let is_loop_intent = animated_raster && !preserve_depth && loop_verdict.is_keep_gif();
-
-    // ══════════════════════════════════════════════════════════════════════════════
-    // LOOP ERROR HANDLING: Skip on impossible or conflicting signals
-    // ══════════════════════════════════════════════════════════════════════════════
-    if let foundation::LoopIntentVerdict::Error(reason) = loop_verdict {
+    if let Some(reason) = playback.retention() {
         return ConversionStrategy {
             target: TargetVideoFormat::Skip,
-            reason: format!("Loop Intent Error: {reason}"),
+            reason: reason.to_owned(),
             command: String::new(),
             preserve_audio: false,
             crf: 0.0,
@@ -844,32 +782,45 @@ fn strategy_for_format(
         };
     }
 
-    // ══════════════════════════════════════════════════════════════════════════════
-    // DEFINITE LOOP INTENT: GIF conversions based on 7-layer decision
-    // ══════════════════════════════════════════════════════════════════════════════
-
-    if is_loop_intent && !force {
+    // Preserve real GIFs independently of duration. Only explicit repeat
+    // metadata from a supported animation can authorize a new looping GIF.
+    let native_gif =
+        matches!(format, Some(DetectedFormat::GIF)) && result.frame_count.is_some_and(|n| n > 1);
+    let apple_animation = apple_compat
+        && matches!(
+            format,
+            Some(DetectedFormat::PNG | DetectedFormat::WebP | DetectedFormat::AVIF)
+        )
+        && matches!(playback, FlatAnimation::Infinite { .. });
+    if !force
+        && !result.should_preserve_high_bit_depth()
+        && !result.flags.streams.has_audio
+        && (native_gif || apple_animation)
+    {
+        if apple_animation && playback.gif_delay_ms().is_none() {
+            return ConversionStrategy {
+                target: TargetVideoFormat::Skip,
+                reason: "GIF cannot represent the source frame duration. Original retained"
+                    .to_owned(),
+                command: String::new(),
+                preserve_audio: false,
+                crf: 0.0,
+                lossless: false,
+            };
+        }
         return ConversionStrategy {
             target: TargetVideoFormat::Gif,
-            reason: format!(
-                "Loop intent confirmed ({}) - routing to animated image pipeline",
-                loop_verdict.reason()
-            ),
+            reason: if native_gif {
+                "Native animated GIF retained".to_owned()
+            } else {
+                "Apple compatibility: verified infinite animation playback".to_owned()
+            },
             command: String::new(),
             preserve_audio: false,
             crf: 0.0,
-            lossless: false,
+            lossless: native_gif,
         };
     }
-
-    // LoopWeak / Uncertain: not intercepted — falls through to standard pipeline
-    // (HEVC optimization, apple compat codec conversion, etc.)
-
-    // ══════════════════════════════════════════════════════════════════════════════
-    // APPLE COMPATIBILITY: Codec-based conversion
-    // ══════════════════════════════════════════════════════════════════════════════
-    // If Apple compat is enabled, convert unsupported codecs to HEVC.
-    // This runs AFTER loop intent interception, so animated images take priority.
 
     if skip_decision.should_skip && !force {
         return ConversionStrategy {
@@ -1038,7 +989,8 @@ fn ignored_static_output(
     })
 }
 
-// Only this non-delegated encoder has a full decoded sample check at commit.
+// Only archival MKV is eligible for source removal. The small-movie
+// fallback preserves decoded samples but cannot reconstruct the input file.
 fn has_exact_video_route(strategy: &ConversionStrategy) -> bool {
     strategy.lossless && strategy.target == TargetVideoFormat::HevcLosslessMkv
 }
@@ -1404,7 +1356,7 @@ pub fn auto_convert_with_cache(
     }
 
     // Short clips may over-report frame_count on first pass; refresh sparse structural signals
-    // before static isolation (matches `determine_strategy_with_apple_compat` refresh path).
+    // before static isolation.
     if detection.pkt_sizes.len() < 3 || detection.pts_deltas.len() < 3 {
         detection = crate::detection_api::detect_video_with_cache(input, cache).map_err(|err| {
             let message = format!(
@@ -1455,12 +1407,13 @@ pub fn auto_convert_with_cache(
     }
 
     if let Some(reason) = foundation::image::special_media::video_retention(input, &detection)
-        .and_then(|reason| match reason {
-            Some(_) => Ok(reason),
-            None => foundation::image::vid_delivery::flat_animation_retention(input),
-        })
         .map_err(|e| VidQualityError::ConversionError(e.to_string()))?
     {
+        return keep_original(reason);
+    }
+    let playback = flat_animation_playback(input)
+        .map_err(|e| VidQualityError::ConversionError(e.to_string()))?;
+    if let Some(reason) = playback.retention() {
         return keep_original(reason);
     }
     if detection.is_hdr()
@@ -1482,21 +1435,61 @@ pub fn auto_convert_with_cache(
 
     detection.file_path = input.display().to_string();
 
-    let strategy = strategy_for_format(
+    let mut strategy = strategy_for_format(
         &detection,
         input,
         config.apple_compat(),
         config.force(),
         config.codec,
         Some(&detected_input_format),
+        playback,
     );
 
+    let removal_requested = config.should_delete_original()
+        || std::env::var_os("PEMIA_VERIFY_IN_PLACE_REMOVAL").is_some()
+        || std::env::var_os("PEMIA_ADVANCED_DELETE_SOURCE").is_some();
+    let small_exact = matches!(
+        strategy.target,
+        TargetVideoFormat::HevcMov | TargetVideoFormat::HevcMp4 | TargetVideoFormat::Av1Mp4
+    ) && matches!(
+        detected_input_format,
+        DetectedFormat::MOV | DetectedFormat::MP4 | DetectedFormat::MKV | DetectedFormat::WEBM
+    ) && detection.width.zip(detection.height).is_some_and(|(w, h)| {
+        foundation::video_explorer::ssim_calculator::cambi_resolution_issue(w, h).is_some()
+    });
+    if small_exact {
+        if matches!(
+            strategy.target,
+            TargetVideoFormat::HevcMov | TargetVideoFormat::HevcMp4
+        ) && detection
+            .width
+            .zip(detection.height)
+            .is_some_and(|(w, h)| w.min(h) < 16 || !w.is_multiple_of(2) || !h.is_multiple_of(2))
+        {
+            return keep_original(
+                "Exact 4:2:0 HEVC requires even dimensions of at least 16 pixels. Original retained without resizing",
+            );
+        }
+        if removal_requested {
+            return keep_original(
+                "CAMBI unsupported at this size. Decoded-sample verification requires retaining the original. Disable source removal to try it",
+            );
+        }
+        strategy.lossless = true;
+        strategy.crf = 0.0;
+        strategy.reason = "CAMBI unsupported at this size. Require exact decoded samples and timing. Original retained".into();
+    }
+
     log_detail!(&format!(
-        "Conversion strategy determined for {}: Target={}, Reason={}, CRF={:.1}, Lossless={}",
+        "Conversion strategy determined for {}: Target={}, Reason={}, CRF={}, Lossless={}",
         input.display(),
         strategy.target.extension(),
         strategy.reason,
-        strategy.crf,
+        if strategy.lossless {
+            "not applicable".to_owned()
+        } else {
+            format!("{:.1}", strategy.crf)
+        },
         strategy.lossless
     ));
 
@@ -1522,16 +1515,15 @@ pub fn auto_convert_with_cache(
             "GIF cannot preserve high bit depth or HDR video color. Original retained",
         );
     }
-    let lossless_only = !foundation::delivery_codec_strategy::advanced_allows_lossy()
-        || config.should_delete_original()
-        || std::env::var_os("PEMIA_ADVANCED_DELETE_SOURCE").is_some();
+    let lossless_only =
+        !foundation::delivery_codec_strategy::advanced_allows_lossy() || removal_requested;
     if strategy.target == TargetVideoFormat::HevcLosslessMkv
         && std::env::var_os("PEMIA_ADVANCED_PHOTOS").is_some()
     {
         return keep_original("Lossless MKV requires local delivery. Original retained");
     }
     if strategy.target != TargetVideoFormat::Skip && lossless_only {
-        if !has_exact_video_route(&strategy) {
+        if !small_exact && !has_exact_video_route(&strategy) {
             return keep_original(
                 "This route can change samples. Lossy encoding requires explicit consent and retained sources",
             );
@@ -1636,6 +1628,31 @@ ignored: false,
     let allow_static = config.allow_hdr10plus_static_fallback() && !lossless_only;
     let static_fallback;
     let (output_size, final_crf, attempts, explore_result_opt) = match strategy.target {
+        _ if small_exact => {
+            static_fallback = false;
+            if !foundation::image::vid_delivery::lossless_mov::encode_exact_movie(
+                input,
+                &temp_path,
+                strategy.target,
+                config.archive_mode(),
+            )? {
+                return keep_original(
+                    "CAMBI unsupported at this size and exact encoding cannot preserve these tracks. Original retained",
+                );
+            }
+            let proof = foundation::verify_strict_pure_media_paths(
+                input,
+                &temp_path,
+                config.allow_size_tolerance(),
+            )?;
+            if !proof.pure_media_compressed {
+                return keep_original(&format!(
+                    "Sample-exact candidate exceeds the pure-media size limit ({} to {} bytes). Original retained",
+                    proof.input_pure_media_size, proof.output_pure_media_size
+                ));
+            }
+            (std::fs::metadata(&temp_path)?.len(), 0.0, 0, None)
+        }
         TargetVideoFormat::Ignored => {
             return Err(VidQualityError::GeneralError(
                 "Unexpected Ignored target reached in conversion flow".to_string(),
@@ -1687,9 +1704,10 @@ ignored: false,
             (size, 0.0, 0, None)
         }
         TargetVideoFormat::Gif => {
-            let result = crate::animated_image::convert_to_gif_apple_compat(
+            let result = crate::animated_image::convert_to_gif_with_playback(
                 input,
                 &convert_options_from_config(config),
+                playback,
             )?;
 
             if result.outcome() != foundation::conversion::Outcome::Converted {
@@ -2031,7 +2049,7 @@ ignored: false,
                         config,
                         input,
                         static_fallback,
-                        strategy.target,
+                        &strategy,
                     )? {
                         VideoCommit::Published => {},
                         VideoCommit::SizeRejected(reason) => return keep_original(&reason),
@@ -2149,7 +2167,7 @@ ignored: false,
         config,
         input,
         static_fallback,
-        strategy.target,
+        &strategy,
     )
     .map_err(|e| {
         VidQualityError::ConversionError(format!(
@@ -2444,7 +2462,9 @@ ignored: false,
         output_size,
         size_ratio,
         success: true,
-        message: if attempts > 0 {
+        message: if small_exact {
+            "Decoded video samples, timing and tracks verified. Original retained".to_owned()
+        } else if attempts > 0 {
             format!("Explored {attempts} CRF values, final CRF: {final_crf}")
         } else {
             "Conversion successful".to_string()
@@ -3750,6 +3770,7 @@ mod tests {
             duration_secs: Some(1.0),
             fps: Some(4.0),
             file_size: 8037,
+            loop_count: Some(0),
             pkt_sizes: test_pkt_sizes(),
             pts_deltas: test_pts_deltas(),
             ..Detection::default()
@@ -3770,6 +3791,7 @@ mod tests {
                     false,
                     codec,
                     format.as_ref(),
+                    FlatAnimation::Other,
                 );
                 assert_eq!(plan.target, expected, "{format:?}");
             }
@@ -3777,194 +3799,71 @@ mod tests {
     }
 
     #[test]
-    fn test_gif_like_video_recovery() {
-        use crate::detection_api::{CompressionType, DetectedCodec};
-        let det = crate::detection_api::Detection {
-            file_path: "sticker.mp4".into(),
-            codec: DetectedCodec::H264,
-            compression: CompressionType::Standard,
-            width: Some(512),
-            height: Some(512),
-            duration_secs: Some(2.0),
+    fn native_gif_detection_uses_input_bytes_without_loop_scoring() -> anyhow::Result<()> {
+        let mut gif = Builder::new().suffix(".mp4").tempfile()?;
+        gif.write_all(MINIMAL_TRANSPARENT_LOOP_GIF)?;
+        let detection = Detection {
+            file_path: "stale.mp4".into(),
+            frame_count: Some(2),
+            ..Detection::default()
+        };
+        for apple in [false, true] {
+            let plan = determine_strategy_with_apple_compat(
+                &detection,
+                gif.path(),
+                apple,
+                false,
+                SelectedCodec::Hevc,
+            );
+            assert_eq!(plan.target, TargetVideoFormat::Gif);
+            assert!(plan.lossless);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn apple_gif_conversion_needs_native_playback_evidence() {
+        use foundation::image_detection::DetectedFormat;
+        let mut detection = Detection {
+            format: "webp".into(),
+            codec: crate::detection_api::DetectedCodec::Unknown("webp".into()),
+            compression: crate::detection_api::CompressionType::Standard,
             frame_count: Some(50),
-            fps: Some(25.0),
-            file_size: 500_000,
-            ..Default::default()
+            loop_count: Some(0),
+            ..Detection::default()
         };
-
-        let meta = foundation::LoopMeta::from_video_detection(&det);
-        let profile = foundation::unit_test_loop_reference_profile();
-        let verdict = foundation::evaluate_loop_tree(&meta, Some(&profile)).verdict;
-        assert!(
-            verdict.is_keep_gif(),
-            "short silent sticker-like clip should stay in GIF domain, got {verdict:?}"
-        );
-        assert!(
-            verdict.reason().contains("Layer"),
-            "unexpected tree reason: {}",
-            verdict.reason()
-        );
-    }
-
-    #[test]
-    fn test_strategy_uses_current_input_path_for_native_gif_loop_intent() {
-        use crate::detection_api::{CompressionType, DetectedCodec};
-
-        let mut gif = Builder::new()
-            .suffix(".gif")
-            .tempfile()
-            .unwrap_or_else(|e| panic!("error: {e:?}"));
-        gif.write_all(MINIMAL_TRANSPARENT_LOOP_GIF)
-            .unwrap_or_else(|e| panic!("error: {e:?}"));
-        let _stale_detection = crate::detection_api::Detection {
-            file_path: "/stale/cache-hit.mp4".to_string(),
-            format: "gif".into(),
-            codec: DetectedCodec::Unknown("gif".into()),
-            compression: CompressionType::Lossless,
-            width: Some(1),
-            height: Some(1),
-            duration_secs: Some(0.2),
-            frame_count: Some(2),
-            fps: Some(10.0),
-            file_size: std::fs::metadata(gif.path())
-                .unwrap_or_else(|e| panic!("error: {e:?}"))
-                .len(),
-            ..Default::default()
-        };
-
-        assert!(foundation::should_use_gif_fast_path(gif.path()));
-        let meta = foundation::LoopMeta::from_gif_path(gif.path()).unwrap_or_else(|| {
-            panic!(
-                "native GIF at {} must yield loop meta",
-                gif.path().display()
+        let plan = |detection: &Detection, apple, playback| {
+            strategy_for_format(
+                detection,
+                Path::new("sticker.webp"),
+                apple,
+                false,
+                SelectedCodec::Hevc,
+                Some(&DetectedFormat::WebP),
+                playback,
             )
-        });
-        let profile = foundation::unit_test_loop_reference_profile();
-        let verdict = foundation::evaluate_loop_tree(&meta, Some(&profile)).verdict;
-        assert!(
-            verdict.is_keep_gif(),
-            "loop tree must use current gif path, not stale detection.file_path; got {verdict:?}"
-        );
-        assert!(
-            verdict.reason().contains("Layer 0") || verdict.reason().contains("Layer 1-B"),
-            "unexpected reason: {}",
-            verdict.reason()
-        );
-    }
-
-    #[test]
-    fn test_strategy_uses_current_input_path_for_native_gif_loop_intent_apple_compat() {
-        use crate::detection_api::{CompressionType, DetectedCodec};
-
-        let mut gif = Builder::new()
-            .suffix(".gif")
-            .tempfile()
-            .unwrap_or_else(|e| panic!("error: {e:?}"));
-        gif.write_all(MINIMAL_TRANSPARENT_LOOP_GIF)
-            .unwrap_or_else(|e| panic!("error: {e:?}"));
-        let _stale_detection = crate::detection_api::Detection {
-            file_path: "/stale/cache-hit.mp4".to_string(),
-            format: "gif".into(),
-            codec: DetectedCodec::Unknown("gif".into()),
-            compression: CompressionType::Lossless,
-            width: Some(1),
-            height: Some(1),
-            duration_secs: Some(0.2),
-            frame_count: Some(2),
-            fps: Some(10.0),
-            file_size: std::fs::metadata(gif.path())
-                .unwrap_or_else(|e| panic!("error: {e:?}"))
-                .len(),
-            ..Default::default()
+            .target
         };
-
-        let meta = foundation::LoopMeta::from_gif_path(gif.path()).unwrap_or_else(|| {
-            panic!(
-                "native GIF at {} must yield loop meta",
-                gif.path().display()
-            )
-        });
-        let profile = foundation::unit_test_loop_reference_profile();
-        let tree_verdict = foundation::evaluate_loop_tree(&meta, Some(&profile)).verdict;
-        let verdict = foundation::apply_apple_compat_modern_animation_policy(
-            tree_verdict,
-            &meta,
-            true,
-            false,
-        );
-        assert!(
-            verdict.is_keep_gif(),
-            "apple-compat GIF loop should keep GIF domain, got {verdict:?}"
-        );
-    }
-
-    #[test]
-    fn test_apple_compat_forces_gif_for_modern_animated_webp_even_if_loop_tree_errors() {
-        use crate::detection_api::{CompressionType, DetectedCodec};
-
-        // Simulate an animated WebP with degenerate duration (the historical edge case).
-        // Apple compat must still force GIF delivery for modern animated formats *when it is
-        // clearly an animated-image (short / sticker-like) asset*.
-        let det = crate::detection_api::Detection {
-            file_path: "IMG_0116.WEBP".into(),
-            format: "webp".into(),
-            codec: DetectedCodec::Unknown("webp".into()),
-            compression: CompressionType::Standard,
-            width: Some(512),
-            height: Some(512),
-            duration_secs: Some(0.0),
-            frame_count: Some(12),
-            fps: Some(0.0),
-            file_size: 500_000,
-            ..Default::default()
+        let infinite = FlatAnimation::Infinite {
+            frames: 50,
+            frame_ticks: 40,
+            timescale: 1000,
         };
-
-        let strategy = determine_strategy_with_apple_compat(
-            &det,
-            Path::new(&det.file_path),
-            true,
-            false,
-            SelectedCodec::Hevc,
-        );
-
-        assert_eq!(strategy.target, TargetVideoFormat::Gif);
-        assert!(
-            strategy
-                .reason
-                .contains("Apple compat policy: modern animated format"),
-            "unexpected reason: {}",
-            strategy.reason
-        );
-    }
-
-    #[test]
-    fn test_apple_compat_does_not_force_gif_for_long_modern_animation() {
-        use crate::detection_api::{CompressionType, DetectedCodec};
-
-        // Long animations are video-like and must remain eligible for HEVC delivery in apple compat.
-        let det = crate::detection_api::Detection {
-            file_path: "LONG_ANIM.WEBP".into(),
-            format: "webp".into(),
-            codec: DetectedCodec::Unknown("webp".into()),
-            compression: CompressionType::Standard,
-            width: Some(720),
-            height: Some(720),
-            duration_secs: Some(foundation::constants::EXTREME_LONG_ABSOLUTE_LIMIT_SECS + 5.0),
-            frame_count: Some(600),
-            fps: Some(30.0),
-            file_size: 5_000_000,
-            ..Default::default()
-        };
-
-        let strategy = determine_strategy_with_apple_compat(
-            &det,
-            Path::new(&det.file_path),
-            true,
-            false,
-            SelectedCodec::Hevc,
-        );
-
-        assert_ne!(strategy.target, TargetVideoFormat::Gif);
+        for duration in [2.0, 600.0] {
+            detection.duration_secs = Some(duration);
+            assert_ne!(
+                plan(&detection, true, FlatAnimation::Other),
+                TargetVideoFormat::Gif
+            );
+            assert_eq!(plan(&detection, true, infinite), TargetVideoFormat::Gif);
+            assert_ne!(plan(&detection, false, infinite), TargetVideoFormat::Gif);
+            assert_eq!(
+                plan(&detection, true, FlatAnimation::Retain("finite loop")),
+                TargetVideoFormat::Skip
+            );
+        }
+        detection.flags.streams.has_audio = true;
+        assert_ne!(plan(&detection, true, infinite), TargetVideoFormat::Gif);
     }
 
     #[test]

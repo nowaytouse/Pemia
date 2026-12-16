@@ -355,8 +355,16 @@ fn verify_with_companion(
         }
     } else {
         require_verified_replacement(source, output)?;
-        if let Some(reason) = super::vid_delivery::flat_animation_retention(source)? {
+        let animation = super::vid_delivery::flat_animation_playback(source)?;
+        if let Some(reason) = animation.retention() {
             anyhow::bail!("{reason}");
+        }
+        if matches!(
+            animation,
+            super::vid_delivery::FlatAnimation::Infinite { .. }
+        ) && detect_true_format(output)? == FormatKind::Gif
+        {
+            animation.verify_gif(output)?;
         }
     }
     Ok(())
