@@ -15,7 +15,7 @@ use vid::{
 
 #[derive(Parser)]
 #[command(name = "vid")]
-#[command(version = foundation::version::BUILD_VERSION, about = "High-performance video and animated media converter", long_about = None)]
+#[command(version = foundation::version::worker_version(), about = "High-performance video and animated media converter", long_about = None)]
 struct Cli {
     #[command(flatten)]
     planned_source: foundation::batch::planned_source::PlannedSourceArgs,

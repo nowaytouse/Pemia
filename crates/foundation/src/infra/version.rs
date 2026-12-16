@@ -1,8 +1,8 @@
 //! 🔢 Unified Version Management
 //!
 //! This module provides a single source of truth for all version numbers in the
-//! project. The semantic version comes from `CARGO_PKG_VERSION`; the displayed
-//! build identity additionally records the Git HEAD when available.
+//! project. The App records the checkout revision in its plist. Standalone
+//! workers identify the executable on disk independently of that revision.
 //!
 //! ## Version Binding Strategy
 //!
@@ -32,10 +32,28 @@ use std::sync::LazyLock;
 /// Format: "MAJOR.MINOR.PATCH" (e.g., "0.11.1")
 pub const PROGRAM_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Human-readable HEAD identity; it does not establish a clean working tree.
-/// The semantic version and cache keys remain stable across commits.
-pub const BUILD_VERSION: &str = env!("PEMIA_BUILD_VERSION");
-pub const BUILD_REVISION: &str = env!("PEMIA_BUILD_REVISION");
+/// Only explicit version queries pay the cost of reading the executable.
+/// Signing can change the file digest. Compare it to the matching raw or bundled file.
+#[must_use]
+pub fn worker_version() -> &'static str {
+    static IDENTITY: LazyLock<String> = LazyLock::new(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|path| crate::common_utils::calculate_blake3_hash(&path).ok())
+            .map_or_else(
+                || format!("{PROGRAM_VERSION} (binary fingerprint unavailable)"),
+                |hash| format!("{PROGRAM_VERSION}+blake3.{hash}"),
+            )
+    });
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--version" || arg == "-V")
+    {
+        &IDENTITY
+    } else {
+        PROGRAM_VERSION
+    }
+}
 
 /// 🧬 Cache Algorithm Version - Automatically bound to program version
 ///

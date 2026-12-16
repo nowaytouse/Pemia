@@ -80,7 +80,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Parser)]
 #[command(name = "img")]
-#[command(version = foundation::version::BUILD_VERSION, about = "Image quality analyzer and format upgrade tool", long_about = None)]
+#[command(version = foundation::version::worker_version(), about = "Image quality analyzer and format upgrade tool", long_about = None)]
 struct Cli {
     #[command(flatten)]
     planned_source: foundation::batch::planned_source::PlannedSourceArgs,

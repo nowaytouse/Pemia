@@ -1,53 +1,8 @@
 fn main() -> Result<(), Box<dyn core::error::Error>> {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(std::path::Path::parent)
-        .ok_or("missing workspace root")?;
-    let git = |args: &[&str]| -> Option<String> {
-        // An extracted source tree can be nested inside an unrelated checkout.
-        if !root.join(".git").exists() {
-            return None;
-        }
-        let output = std::process::Command::new("git")
-            .current_dir(root)
-            .args(args)
-            .output()
-            .ok()?;
-        output
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-    };
-    // Track both symbolic and detached HEAD, including worktrees and packed refs.
-    for name in [
-        Some("HEAD".to_owned()),
-        git(&["symbolic-ref", "-q", "HEAD"]),
-        Some("packed-refs".to_owned()),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if let Some(path) = git(&["rev-parse", "--git-path", &name]) {
-            let path = root.join(path);
-            // A commit on a packed branch creates a loose ref without touching HEAD or packed-refs.
-            let watch = if name.starts_with("refs/") {
-                path.ancestors().find(|p| p.exists())
-            } else {
-                path.is_file().then_some(path.as_path())
-            };
-            if let Some(watch) = watch {
-                println!("cargo:rerun-if-changed={}", watch.display());
-            }
-        }
+    // App revisions are stamped at packaging time. A Git ref is not a Rust input.
+    for variable in ["DOCS_RS", "MFB_HOME_ROOT", "HOME", "SDKROOT"] {
+        println!("cargo:rerun-if-env-changed={variable}");
     }
-    let revision = git(&["rev-parse", "--short=12", "HEAD"])
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_owned());
-    println!("cargo:rustc-env=PEMIA_BUILD_REVISION={revision}");
-    println!(
-        "cargo:rustc-env=PEMIA_BUILD_VERSION={}+git.{revision}",
-        env!("CARGO_PKG_VERSION")
-    );
     // Match libheif-sys's documentation-only build: no native linking or media I/O.
     if std::env::var_os("DOCS_RS").is_some() {
         return Ok(());
