@@ -427,9 +427,11 @@ fn nightly_release_excludes_unrelated_ci_artifacts() {
         .unwrap();
     assert!(download.contains("name: modern-format-boost-aarch64-apple-darwin"));
     assert!(!download.contains("merge-multiple: true"));
-    assert!(
-        source.contains("files: release-assets/modern-format-boost-aarch64-apple-darwin.tar.gz")
-    );
+    let archive = "Pemia-nightly-macos-arm64.zip";
+    assert!(source.contains(&format!("RELEASE_ARCHIVE: {archive}\n")));
+    assert!(source.contains(&format!("path: {archive}\n")));
+    assert!(release.contains(&format!("files: release-assets/{archive}\n")));
+    assert!(release.contains("fail_on_unmatched_files: true"));
 }
 
 #[test]
