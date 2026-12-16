@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Smart Build 0.9 can reuse independently verified workers after clearing Cargo outputs. The app and Photos helper receive the new revision even on a documentation-only commit.
+- Smart Build 0.10 reports per-component build decisions and self-test timings. Packaging now runs the Photos helper’s synthetic tests alongside the required host checks. Local builds use the current CLI on PATH. Release automation installs a separately verified revision.
 - The native self-test runs six read-only configuration checks alongside history tests and waits for cancelled readers to finish before checking the UI. It prints timings for each group. Live diagnostics and history scans reuse the classification of repeated log text while still counting and validating each record.
 
 - Packaging stamps the app and Photos helper with the Git revision. Documentation commits no longer trigger a full Rust rebuild. IMG and VID report their own binary fingerprints on explicit version queries.

@@ -1849,7 +1849,10 @@ func settingsToolOutput(_ binary: URL, arguments: [String], timeout: TimeInterva
     let output = Pipe()
     process.standardOutput = output
     process.standardError = output
+    let spawnStart = SelfTestTiming.start()
     try process.run()
+    SelfTestTiming.record("settings-spawn", since: spawnStart)
+    let waitStart = SelfTestTiming.start()
     let watchdog = timeout.map { interval in
         let item = DispatchWorkItem { if process.isRunning { kill(process.processIdentifier, SIGKILL) } }
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + interval, execute: item)
@@ -1858,6 +1861,7 @@ func settingsToolOutput(_ binary: URL, arguments: [String], timeout: TimeInterva
     defer { watchdog?.cancel() }
     let capture = try readBoundedProcessOutput(output.fileHandleForReading, limit: 1024 * 1024)
     process.waitUntilExit()
+    SelfTestTiming.record("settings-run", since: waitStart)
     guard !capture.exceeded, process.terminationReason == .exit, acceptedExitCodes.contains(process.terminationStatus) else {
         let detail = String(decoding: capture.data.prefix(8192), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         throw HostError(message: detail.isEmpty ? localized("settings.backend_failed", process.terminationStatus) : detail)
@@ -1990,6 +1994,8 @@ private final class PreflightQuery: @unchecked Sendable {
 }
 
 private func queryRuntimeSettings(arguments: [String], tool: String = "img", query: PreflightQuery? = nil) throws -> EffectiveRuntimeSettings {
+    let timingStart = SelfTestTiming.start()
+    defer { SelfTestTiming.record("settings-query", since: timingStart) }
     guard let binary = ProcessorLocator.resolveTool(named: tool) else {
         throw HostError(message: localized(tool == "vid" ? "error.vid_backend_missing" : "error.img_backend_missing"))
     }
@@ -4610,6 +4616,8 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
     }
 
     private func updatePanelSize() {
+        let timingStart = SelfTestTiming.start()
+        defer { SelfTestTiming.record("panel-layout", since: timingStart) }
         guard let section = tabs.selectedTabViewItem?.identifier as? String,
               let grid = grids[section], let tabHeight else { return }
         let about = section == "about"
@@ -10221,6 +10229,8 @@ private final class AppController: NSObject, NSWindowDelegate {
     }
 
     private func configureWindow() {
+        let timingStart = SelfTestTiming.start()
+        defer { SelfTestTiming.record("window-setup", since: timingStart) }
         window.title = isDebugWindow ? localized("window.debug_title", appVersion) : "Pemia · \(appVersion)"
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .visible
@@ -12431,6 +12441,8 @@ private final class AppController: NSObject, NSWindowDelegate {
     }
 
     private func updateWindowSize() {
+        let timingStart = SelfTestTiming.start()
+        defer { SelfTestTiming.record("window-layout", since: timingStart) }
         guard let content = window.contentView else { return }
         let current = content.bounds.size
         let optionWidths = optionColumns.compactMap { column in
@@ -16372,6 +16384,8 @@ private final class AppController: NSObject, NSWindowDelegate {
     }
 
     private func validateDiagnosticFoldingForSelfTest() throws {
+        let timingStart = SelfTestTiming.start()
+        defer { SelfTestTiming.record("log-render", since: timingStart) }
         var folder = ConsecutiveDiagnosticLogFolder()
         let first = "[WARN] /tmp/clip-1.mov frame=17"
         let otherPath = "[WARN] /tmp/clip-2.mov frame=17"
@@ -17619,6 +17633,32 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+enum SelfTestTiming {
+    private static let totals = OSAllocatedUnfairLock(initialState: [String: TimeInterval]())
+
+    static func start() -> TimeInterval? {
+        isBackgroundSelfTest ? ProcessInfo.processInfo.systemUptime : nil
+    }
+
+    static func record(_ group: String, since start: TimeInterval?) {
+        guard let start else { return }
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        totals.withLock { $0[group, default: 0] += elapsed }
+    }
+
+    static func report() {
+        let env = ProcessInfo.processInfo.environment
+        guard env["SMART_BUILD_SELF_TEST_TIMINGS"] == "1", let tmp = env["TMPDIR"] else { return }
+        let path = URL(fileURLWithPath: tmp).appendingPathComponent("self-test-timings.json")
+        let milliseconds = totals.withLock { $0.mapValues { Int($0 * 1_000) } }
+        do {
+            try JSONEncoder().encode(milliseconds).write(to: path, options: .withoutOverwriting)
+        } catch {
+            print("self-test timing report unavailable")
+        }
+    }
+}
+
 // Keep AppKit on the main thread while one worker checks the six read-only CLI requests.
 @MainActor
 private func checkHistoryAndSettings(_ settings: MediaSettings, cache: MediaSettings) throws
@@ -17656,11 +17696,13 @@ private func runSelfTest() -> Int32 {
     func measured(_ group: String) {
         let now = ProcessInfo.processInfo.systemUptime
         print("self-test \(group) \(Int((now - start) * 1_000)) ms")
+        SelfTestTiming.record(group, since: start)
         start = now
     }
     do {
         guard let executable = Bundle.main.executableURL else { throw HostError(message: "Native self-test executable is unavailable") }
         try ApplicationSession.selfTest(executable: executable)
+        measured("session-processes")
         try ProcessingResultNotifier.selfTest()
         try PhotosImportProgress.selfTest()
         try ProcessingGuideController.selfTest()
@@ -18693,6 +18735,7 @@ private func runSelfTest() -> Int32 {
             }
         }
         measured("encoding-scopes")
+        SelfTestTiming.report()
         print("native-host self-test passed")
         return 0
     } catch {
@@ -18753,12 +18796,14 @@ if let status = ApplicationSession.runLeaseTestChildIfRequested() { exit(status)
 
 if isBackgroundSelfTest {
     exit(MainActor.assumeIsolated {
+        let appStart = SelfTestTiming.start()
         let application = NSApplication.shared
         guard application.activationPolicy() == .prohibited || application.setActivationPolicy(.prohibited) else {
             fputs("native-host self-test could not disable application activation\n", stderr)
             return 1
         }
         let presentation = BackgroundPresentationMonitor()
+        SelfTestTiming.record("appkit-start", since: appStart)
         defer { presentation.stop() }
         let result = runSelfTest()
         guard application.activationPolicy() == .prohibited, !application.isActive,

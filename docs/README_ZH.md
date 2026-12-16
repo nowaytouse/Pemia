@@ -64,23 +64,22 @@ macOS 可将照片辅助工具安装到 `~/.local/share/pemia/tools/bin/osxphoto
 
 ## 在 macOS 构建
 
-本机构建只要求 [Smart Build](https://github.com/nowaytouse/smart-build) 0.6.0 或更新的稳定版。首次安装或更新时运行第一行，优先解析最新兼容依赖，保留其他项目使用的全局命令。日常在仓库根目录执行其余三行即可。
+本机使用 [Smart Build](https://github.com/nowaytouse/smart-build) 0.10.0 或更高的稳定版。首次安装或更新时执行第一行，优先选择最新兼容依赖。之后在仓库根目录直接运行 `smart-build`。发布任务另用 `.github/smart-build-revision` 指定的提交。
 
 ```sh
-cargo install --git https://github.com/nowaytouse/smart-build.git --root "$HOME/.local/share/pemia/build-tools" smart-build
-SB="$HOME/.local/share/pemia/build-tools/bin/smart-build"
-"$SB"
-"$SB" --check --installed "$PWD/Pemia.app"
+cargo install --git https://github.com/nowaytouse/smart-build.git smart-build
+smart-build
+smart-build --check --installed "$PWD/Pemia.app"
 ```
 
 打包时，主程序和照片导入助手都会在 `PemiaBuildRevision` 中记录 Git 提交号。仅提交文档不会再触发全部 Rust 组件重新编译。单独查询 IMG 或 VID 的 `--version` 时，`0.13.0+blake3.<摘要>` 标识磁盘上的可执行文件。签名可能改变摘要，请分别对照编译目录或应用包中的对应文件。
 
-[构建配置](../SmartBuild.toml) 列出了组件、签名、本地化资源和生产任务锁。可通过 `CODESIGN_IDENTITY` 指定签名证书。仅测试时可显式使用 `-` 临时签名，改变签名可能影响照片权限。用 `"$SB" --stage` 可单独检查候选包。使用 Smart Build 0.7 或更新版本时，即使已清空 `target`，只要提交号和所有声明的输入仍匹配，也可以用 `"$SB" --stage --from-installed` 从已核验的应用生成独立候选包。
+[构建配置](../SmartBuild.toml) 列出了组件、签名、本地化资源和生产任务锁。可通过 `CODESIGN_IDENTITY` 指定签名证书。仅测试时可显式使用 `-` 临时签名，改变签名可能影响照片权限。用 `smart-build --stage` 可单独检查候选包。即使已清空 `target`，只要提交号和所有声明的输入仍匹配，也可以用 `smart-build --stage --from-installed` 从已核验的应用生成独立候选包。
 
-从 0.8 起可用 `"$SB" --stage --from-installed=rust` 预览 Swift 或资源改动。使用 0.9 更新项目后，先正常构建一次。以后即使清空了 Cargo 产物，也能从已签名的 App 复用核对通过的组件。只改某个程序独用的 Rust 源文件时，可单独构建该程序。共享代码变化或证据不足时，交回 Cargo 判断。只改提交号时，主程序和照片导入助手会一同更新版本标记。重新打包仍执行完整自检和签名核验。
+用 `smart-build --plan` 查看预计复用和重新构建的组件。清空 Cargo 产物后，`smart-build --stage --from-installed=rust` 可以从已核验的应用中复用独立组件。一个文件影响多个程序时，只有依赖证据完整且仍有独立产物才能局部构建。重新打包时，主程序和照片助手都需通过自检。用 `smart-build --status` 查看分项耗时，重叠部分不能相加。
 
-用 `"$SB" --versions` 核对本机各处安装的构建器，用 `"$SB" --cache` 查看构建状态占用的空间。如果自检通过后因应用占用等原因暂缓安装，一小时内重跑同一命令可重新核对候选包并重试安装。
+用 `smart-build --versions` 核对本机各处安装的构建器，用 `smart-build --cache` 查看构建状态占用的空间。如果自检通过后因应用占用等原因暂缓安装，一小时内重跑同一命令可重新核对候选包并重试安装。
 
-如果根目录已有可信的旧版 Pemia.app，首次构建请改用 `"$SB" --adopt`。工具会校验身份和签名，并显示旧包的保留位置。`.smart-build/` 同时存放构建回执，请保留。
+如果根目录已有可信的旧版 Pemia.app，首次构建请改用 `smart-build --adopt`。工具会校验身份和签名，并显示旧包的保留位置。`.smart-build/` 同时存放构建回执，请保留。
 
 [英文首页](../README.md) · [更新日志](CHANGELOG.md) · [文档索引](README.md) · [训练命令](PYTHON_RUST_MIGRATION.md)

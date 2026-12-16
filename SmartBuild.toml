@@ -1,5 +1,5 @@
 # The standalone CLI builds this workspace directly. No project build hook.
-minimum_smart_build = "0.6.0"
+minimum_smart_build = "0.10.0"
 packages = ["img", "vid", "dev"]
 bins = [
     "img", "vid", "verify", "cache_cleaner", "database_manager",
@@ -57,6 +57,7 @@ ja = "crates/gui/src-macos/Locales/ja.json"
 
 [[app.macos.helpers]]
 name = "MFB Photos Import"
+self_test = ["--self-test"]
 plist = "crates/gui/src-macos/PhotosImportHelper-Info.plist"
 swift = ["crates/gui/src-macos/PhotosImportHelper.swift"]
 frameworks = ["Photos"]

@@ -4166,6 +4166,8 @@ private enum HistoryStore {
     }
 
     static func load(directory: URL) throws -> Result {
+        let timingStart = SelfTestTiming.start()
+        defer { SelfTestTiming.record("history-read", since: timingStart) }
         let root = directory.standardizedFileURL.resolvingSymlinksInPath()
         let manager = FileManager.default
         var candidates: [Candidate] = []
@@ -8157,6 +8159,8 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
     }
 
     private func validateRefreshCoalescingForSelfTest() throws {
+        let timingStart = SelfTestTiming.start()
+        defer { SelfTestTiming.record("history-refresh", since: timingStart) }
         let first = URL(fileURLWithPath: "/synthetic/history-a")
         let middle = URL(fileURLWithPath: "/synthetic/history-b")
         let latest = URL(fileURLWithPath: "/synthetic/history-c")
@@ -8221,6 +8225,8 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
     }
 
     func validateDatabaseLoadForSelfTest(expectedStatuses: [String]) throws {
+        let timingStart = SelfTestTiming.start()
+        defer { SelfTestTiming.record("history-async", since: timingStart) }
         refresh(directory: directory)
         let deadline = Date().addingTimeInterval(5)
         while !refreshButton.isEnabled, Date() < deadline {
@@ -8253,6 +8259,8 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
     }
 
     func validateOutputForSelfTest() throws {
+        let timingStart = SelfTestTiming.start()
+        defer { SelfTestTiming.record("history-output", since: timingStart) }
         let readers = DispatchGroup()
         selfTestReaders = readers
         defer { selfTestReaders = nil }
@@ -8540,6 +8548,8 @@ private func runHistoryRemovalSelfTests() throws {
 }
 
 func runProcessingHistorySelfTests() throws {
+    let timingStart = SelfTestTiming.start()
+    defer { SelfTestTiming.record("history-tests", since: timingStart) }
     try runHistoryRemovalSelfTests()
     let fixtureURL = URL(fileURLWithPath: "/synthetic/session_audit_test.jsonl")
     func records(_ events: [String]) throws -> Data {
@@ -10588,6 +10598,8 @@ func runProcessingHistorySelfTests() throws {
 
     let databaseURL = directory.appendingPathComponent("history.sqlite3")
     func writeDatabase(_ sessions: [(String, [String])], schema: Int = 1, destination: URL? = nil) throws {
+        let timingStart = SelfTestTiming.start()
+        defer { SelfTestTiming.record("history-write", since: timingStart) }
         var database: OpaquePointer?
         guard sqlite3_open_v2((destination ?? databaseURL).path, &database, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK,
               let database else { throw HostError(message: "Unable to create synthetic history database") }

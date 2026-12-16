@@ -71,7 +71,7 @@ def test_readmes_link_local_builder_and_rust_training_guide() -> None:
 
     for guide in (english, chinese):
         assert (
-            'cargo install --git https://github.com/nowaytouse/smart-build.git --root "$HOME/.local/share/pemia/build-tools" smart-build'
+            'cargo install --git https://github.com/nowaytouse/smart-build.git smart-build'
             in guide
         )
         assert "PYTHON_RUST_MIGRATION.md" in guide
@@ -166,7 +166,8 @@ def test_desktop_workflows_build_only_the_declared_native_app() -> None:
     assert not (REPO_ROOT / "SmartBuild.lock").exists()
     assert "SmartBuild.lock" not in recipe["inputs"]
     assert ".github/smart-build-revision" not in recipe["inputs"]
-    assert recipe["minimum_smart_build"] == "0.6.0"
+    assert recipe["minimum_smart_build"] == "0.10.0"
+    assert recipe["app"]["macos"]["helpers"][0]["self_test"] == ["--self-test"]
     app = recipe["app"]
     locks = app["coordination"]
     runtime = (REPO_ROOT / "crates/foundation/src/infra/production_lock.rs").read_text()

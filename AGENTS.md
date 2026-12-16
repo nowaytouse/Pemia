@@ -10,4 +10,4 @@ A private index may be available at `${XDG_STATE_HOME:-~/.local/state}/project-i
 
 ## macOS App builds
 
-For local App builds, prefer `$HOME/.local/share/pemia/build-tools/bin/smart-build` as described in README.md. Any stable CLI meeting `minimum_smart_build` in SmartBuild.toml can be used. Leave other projects’ global CLI intact. Run from the Pemia root and verify the installed bundle with the same executable using `--check --installed "$PWD/Pemia.app"`. Keep bundle assembly, signing, verification, and publication in Smart Build. A direct Cargo build verifies Rust compilation only.
+Use the current `smart-build` on PATH for local App builds, subject to `minimum_smart_build` in SmartBuild.toml. Only release automation installs the exact revision in `.github/smart-build-revision`. Run from the Pemia root and verify the installed bundle with the same executable using `--check --installed "$PWD/Pemia.app"`. Keep bundle assembly, signing, verification, and publication in Smart Build. A direct Cargo build verifies Rust compilation only.

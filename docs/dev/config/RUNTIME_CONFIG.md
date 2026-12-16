@@ -2268,7 +2268,7 @@ xcrun swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
   crates/dev/native-qa/BackgroundBuildObserver.swift -o "$qa_root/observer"
 "$qa_root/observer" --self-test
 "$qa_root/observer" "$qa_root/report" /usr/bin/env \
-  "$HOME/.local/share/pemia/build-tools/bin/smart-build" --stage
+  smart-build --stage
 ```
 
 The command must actually run the private native self-test; a skipped GUI build
