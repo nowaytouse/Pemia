@@ -29,11 +29,12 @@ for name in PACKAGES:
         f"{name} lock version differs from {VERSION}"
     )
 
-revision = (ROOT / "SmartBuild.lock").read_text().strip()
+revision = (ROOT / ".github" / "smart-build-revision").read_text().strip()
 assert re.fullmatch(r"[0-9a-f]{40}", revision), (
-    "SmartBuild.lock must pin a full Git commit"
+    "The release builder must specify a full Git commit"
 )
 recipe = tomllib.loads((ROOT / "SmartBuild.toml").read_text())
+assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", recipe["minimum_smart_build"])
 app = recipe["app"]
 mac = app["macos"]
 host = plistlib.loads((ROOT / mac["plist"]).read_bytes())

@@ -64,16 +64,17 @@ macOS 可将照片辅助工具安装到 `~/.local/share/pemia/tools/bin/osxphoto
 
 ## 在 macOS 构建
 
-在仓库根目录安装 [Smart Build](https://github.com/nowaytouse/smart-build)。仅在首次使用或 `SmartBuild.lock` 更新后需要重新安装。日常运行 `smart-build` 即可。
+本机构建只要求 [Smart Build](https://github.com/nowaytouse/smart-build) 0.6.0 或更新的稳定版。首次安装或更新时运行第一行，优先解析最新兼容依赖，保留其他项目使用的全局命令。日常在仓库根目录执行其余三行即可。
 
 ```sh
-cargo install --locked --git https://github.com/nowaytouse/smart-build.git --rev "$(cat SmartBuild.lock)" smart-build
-smart-build
-smart-build --check
+cargo install --git https://github.com/nowaytouse/smart-build.git --root "$HOME/.local/share/pemia/build-tools" smart-build
+SB="$HOME/.local/share/pemia/build-tools/bin/smart-build"
+"$SB"
+"$SB" --check --installed "$PWD/Pemia.app"
 ```
 
-[构建配置](../SmartBuild.toml) 列出了组件、签名、本地化资源和生产任务锁。可通过 `CODESIGN_IDENTITY` 指定签名证书。仅测试时可显式使用 `-` 临时签名，改变签名可能影响照片权限。用 `smart-build --stage` 可单独检查候选包。
+[构建配置](../SmartBuild.toml) 列出了组件、签名、本地化资源和生产任务锁。可通过 `CODESIGN_IDENTITY` 指定签名证书。仅测试时可显式使用 `-` 临时签名，改变签名可能影响照片权限。用 `"$SB" --stage` 可单独检查候选包。
 
-如果根目录已有可信的旧版 Pemia.app，首次构建请改用 `smart-build --adopt`。工具会校验身份和签名，并显示旧包的保留位置。`.smart-build/` 同时存放构建回执，请保留。
+如果根目录已有可信的旧版 Pemia.app，首次构建请改用 `"$SB" --adopt`。工具会校验身份和签名，并显示旧包的保留位置。`.smart-build/` 同时存放构建回执，请保留。
 
 [英文首页](../README.md) · [更新日志](CHANGELOG.md) · [文档索引](README.md) · [训练命令](PYTHON_RUST_MIGRATION.md)

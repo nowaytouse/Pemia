@@ -64,14 +64,14 @@ def test_only_training_and_version_check_python_remain_at_script_root() -> None:
     assert remaining == TRAINING_OR_ML_PYTHON | {"check_version.py"}
 
 
-def test_readmes_link_pinned_builder_and_rust_training_guide() -> None:
+def test_readmes_link_local_builder_and_rust_training_guide() -> None:
     english = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     chinese = (REPO_ROOT / "docs" / "README_ZH.md").read_text(encoding="utf-8")
     rust_command = "cargo run --locked -p dev --bin run_training --"
 
     for guide in (english, chinese):
         assert (
-            'cargo install --locked --git https://github.com/nowaytouse/smart-build.git --rev "$(cat SmartBuild.lock)"'
+            'cargo install --git https://github.com/nowaytouse/smart-build.git --root "$HOME/.local/share/pemia/build-tools" smart-build'
             in guide
         )
         assert "PYTHON_RUST_MIGRATION.md" in guide
@@ -161,7 +161,10 @@ def test_desktop_workflows_build_only_the_declared_native_app() -> None:
     for binary in set(recipe["bins"]) - {"img", "vid"}:
         assert (REPO_ROOT / "crates/dev/src/bin" / f"{binary}.rs").is_file()
     assert recipe["cdylib"] == "foundation"
-    assert "SmartBuild.lock" in recipe["inputs"]
+    assert not (REPO_ROOT / "SmartBuild.lock").exists()
+    assert "SmartBuild.lock" not in recipe["inputs"]
+    assert ".github/smart-build-revision" not in recipe["inputs"]
+    assert recipe["minimum_smart_build"] == "0.6.0"
     app = recipe["app"]
     locks = app["coordination"]
     runtime = (REPO_ROOT / "crates/foundation/src/infra/production_lock.rs").read_text()
@@ -178,7 +181,7 @@ def test_desktop_workflows_build_only_the_declared_native_app() -> None:
     for name in ("desktop-nightly.yml", "desktop-release.yml"):
         workflow = (REPO_ROOT / ".github/workflows" / name).read_text()
         assert "cp -r crates/dev/scripts" not in workflow
-        assert "rev=$(cat SmartBuild.lock)" in workflow
+        assert "rev=$(cat .github/smart-build-revision)" in workflow
         assert (
             'cargo install --locked --git https://github.com/nowaytouse/smart-build.git --rev "$rev"'
             in workflow

@@ -42,7 +42,7 @@ implementation boundary, not a second public command surface.
   with `rustc`, avoiding a Cargo/native-library bootstrap cycle.
 - CI checks versions with `check_version.py`. The separate media-router worker uses its own `build-macos.sh`.
 - `check_all --fix` owns source formatting. App builds leave the Cargo cache in place.
-- Both desktop workflows build the app with the commit in `SmartBuild.lock`.
+- Desktop publication uses the reviewed builder commit in `.github/smart-build-revision`. Local builds use `minimum_smart_build` in `SmartBuild.toml`.
 
 ## Physically retired operational Python
 

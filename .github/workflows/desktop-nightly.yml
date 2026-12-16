@@ -98,7 +98,7 @@ jobs:
           CODESIGN_IDENTITY: "-"
         run: |
           set -euo pipefail
-          rev=$(cat SmartBuild.lock)
+          rev=$(cat .github/smart-build-revision)
           [[ "$rev" =~ ^[0-9a-f]{40}$ ]]
           cargo install --locked --git https://github.com/nowaytouse/smart-build.git --rev "$rev" --root "$RUNNER_TEMP/smart-build" smart-build
           "$RUNNER_TEMP/smart-build/bin/smart-build"

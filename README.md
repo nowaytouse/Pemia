@@ -52,14 +52,15 @@ On macOS, install the optional Photos helper at `~/.local/share/pemia/tools/bin/
 
 ## Building on macOS
 
-Install [Smart Build](https://github.com/nowaytouse/smart-build) from the repository root once and again when [SmartBuild.lock](SmartBuild.lock) changes. Run `smart-build` for subsequent builds. The [recipe](SmartBuild.toml) declares the workers, native host, Photos helper, signing, resources and production locks.
+The [recipe](SmartBuild.toml) requires stable [Smart Build](https://github.com/nowaytouse/smart-build) 0.6.0 or newer. Run the install line once or to update to the latest CLI and compatible dependencies. This keeps Pemia’s builder separate from the global command. Run the other lines from the repository root for daily builds. The recipe declares the workers, native host, Photos helper, signing, resources and production locks.
 
 ```sh
-cargo install --locked --git https://github.com/nowaytouse/smart-build.git --rev "$(cat SmartBuild.lock)" smart-build
-smart-build
-smart-build --check
+cargo install --git https://github.com/nowaytouse/smart-build.git --root "$HOME/.local/share/pemia/build-tools" smart-build
+SB="$HOME/.local/share/pemia/build-tools/bin/smart-build"
+"$SB"
+"$SB" --check --installed "$PWD/Pemia.app"
 ```
 
 The macOS build uses Homebrew codec libraries, including x264, vvenc, vvdec and libheif. Media operations also use external tools such as cjxl, djxl, ffmpeg and ExifTool. Install the required tools and libraries before opening the app. Local builds default to the configured certificate. Set `CODESIGN_IDENTITY` for a different certificate, or explicitly use `CODESIGN_IDENTITY=-` for an ad hoc test build. Changing the signer may affect Photos permissions.
 
-Use `smart-build --stage` to inspect a signed candidate without installing it. If this checkout already contains your trusted legacy Pemia.app, use `smart-build --adopt` once in place of the first build. It checks the identity and signature, keeps the previous app under `.smart-build/` and prints its path. Keep that directory for the build receipt. See the [documentation map](docs/README.md), [training commands](docs/PYTHON_RUST_MIGRATION.md) and [license](LICENSE).
+Use `"$SB" --stage` to inspect a signed candidate without installing it. If this checkout already contains your trusted legacy Pemia.app, use `"$SB" --adopt` once in place of the first build. It checks the identity and signature, keeps the previous app under `.smart-build/` and prints its path. Keep that directory for the build receipt. See the [documentation map](docs/README.md), [training commands](docs/PYTHON_RUST_MIGRATION.md) and [license](LICENSE).
