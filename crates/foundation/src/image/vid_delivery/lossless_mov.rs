@@ -104,7 +104,13 @@ pub fn admit(path: &Path) -> Result<Option<FormatKind>> {
     Ok(crate::ffprobe::lossless_movie_motion(path)?.then_some(kind))
 }
 
-fn encode(source: &Path, output: &Path, preset: &str, target: TargetVideoFormat) -> Result<()> {
+fn encode(
+    source: &Path,
+    output: &Path,
+    preset: &str,
+    target: TargetVideoFormat,
+    restore_quicktime: bool,
+) -> Result<()> {
     let mut command = tool("ffmpeg")?;
     let hevc = format!(
         "{}:pools=1:frame-threads=1:log-level=error:info=0",
@@ -150,8 +156,9 @@ fn encode(source: &Path, output: &Path, preset: &str, target: TargetVideoFormat)
         .args([
             "-map",
             "0",
-            "-map_metadata",
-            "0",
+            // FFmpeg would mirror ItemList titles into UserData before the original atoms are restored.
+            "-map_metadata:g",
+            if restore_quicktime { "-1" } else { "0" },
             "-c",
             "copy",
             "-c:v",
@@ -191,6 +198,7 @@ fn search(
     work: &Path,
     target: TargetVideoFormat,
     archive: bool,
+    restore_quicktime: bool,
 ) -> Result<(&'static str, std::path::PathBuf)> {
     let reference = movie_frame_hash(source, work, "reference.hash", false)?;
     let mut winner = None;
@@ -209,7 +217,7 @@ fn search(
         crate::batch_control::checkpoint()?;
         let candidate = work.join(format!("{preset}.{}", target.extension()));
         let start = Instant::now();
-        encode(source, &candidate, preset, target)?;
+        encode(source, &candidate, preset, target, restore_quicktime)?;
         let bytes = fs::metadata(&candidate)?.len();
         ensure!(bytes > 0, "empty video candidate");
         tracing::info!(?target, preset, bytes, elapsed_ms = %start.elapsed().as_millis(),"VID lossless video preset completed");
@@ -235,7 +243,11 @@ fn search(
             fs::remove_file(candidate)?;
         }
     }
-    winner.context("No sample-exact video candidate, original retained")
+    let (preset, path) = winner.context("No sample-exact video candidate, original retained")?;
+    if restore_quicktime {
+        super::restore_mov_metadata(source, &path)?;
+    }
+    Ok((preset, path))
 }
 
 /// Stage an exact copy of the decoded movie for Advanced VID. Final delivery
@@ -257,13 +269,10 @@ pub fn encode_exact_movie(
             .parent()
             .context("Missing video destination parent")?,
     )?;
-    let (preset, winner) = search(source, work.path(), target, archive)?;
-    if info["format"]["format_name"]
+    let quicktime = info["format"]["format_name"]
         .as_str()
-        .is_some_and(|names| names.split(',').any(|name| name == "mov"))
-    {
-        super::restore_mov_metadata(source, &winner)?;
-    }
+        .is_some_and(|names| names.split(',').any(|name| name == "mov"));
+    let (preset, winner) = search(source, work.path(), target, archive, quicktime)?;
     crate::batch_control::checkpoint()?;
     fs::hard_link(winner, output)?;
     tracing::info!(
@@ -299,10 +308,13 @@ pub fn prepare(
         "MOV staging destination already exists"
     );
     let work = tempfile::tempdir_in(output.parent().context("Missing MOV destination parent")?)?;
-    let (preset, path) = search(source, work.path(), TargetVideoFormat::HevcMov, false)?;
-    if matches!(kind, FormatKind::Mov | FormatKind::Mp4) {
-        super::restore_mov_metadata(source, &path)?;
-    }
+    let (preset, path) = search(
+        source,
+        work.path(),
+        TargetVideoFormat::HevcMov,
+        false,
+        matches!(kind, FormatKind::Mov | FormatKind::Mp4),
+    )?;
     let size = fs::metadata(&path)?.len();
     let original = fs::metadata(source)?.len();
     tracing::info!(
@@ -555,6 +567,8 @@ mod tests {
                         "lavfi",
                         "-i",
                         &format!("{src}=s=160x96:r=12:d=1"),
+                        "-metadata",
+                        "title=Sample",
                         "-c:v",
                         "libx264",
                         "-threads",
@@ -568,8 +582,29 @@ mod tests {
         for target in [TargetVideoFormat::HevcMov, TargetVideoFormat::Av1Mp4] {
             let dest = root.path().join(format!("exact.{}", target.extension()));
             assert!(encode_exact_movie(&source, &dest, target, false)?);
-            super::super::advanced::verify_lossless_samples(&source, &dest)?;
-            assert!(super::super::advanced::verify_lossless_samples(&other, &dest).is_err());
+            let delivered = root.path().join(format!("final.{}", target.extension()));
+            assert!(
+                crate::conversion::commit_temp_to_output_with_metadata_checked(
+                    &dest,
+                    &delivered,
+                    false,
+                    Some(&source),
+                    false,
+                    false,
+                    |candidate| {
+                        crate::image::special_media::verify_delivery(&source, candidate, false)
+                            .map_err(std::io::Error::other)?;
+                        super::super::advanced::verify_lossless_samples(&source, candidate)
+                            .map_err(std::io::Error::other)?;
+                        Ok(true)
+                    }
+                )?
+            );
+            assert_eq!(
+                simple_movie(&delivered)?["format"]["tags"]["title"],
+                "Sample"
+            );
+            assert!(super::super::advanced::verify_lossless_samples(&other, &delivered).is_err());
         }
         Ok(())
     }
@@ -615,7 +650,7 @@ mod tests {
         let reference = movie_frame_hash(&source, root.path(), "source.hash", false)?;
         for preset in ["slow", "slower", "veryslow"] {
             let movie = root.path().join(format!("{preset}.mov"));
-            encode(&source, &movie, preset, TargetVideoFormat::HevcMov)?;
+            encode(&source, &movie, preset, TargetVideoFormat::HevcMov, false)?;
             assert_eq!(
                 movie_frame_hash(&movie, root.path(), &format!("{preset}.hash"), false)?,
                 reference,
