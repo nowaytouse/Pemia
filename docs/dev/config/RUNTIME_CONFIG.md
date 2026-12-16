@@ -2268,7 +2268,7 @@ xcrun swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
   crates/dev/native-qa/BackgroundBuildObserver.swift -o "$qa_root/observer"
 "$qa_root/observer" --self-test
 "$qa_root/observer" "$qa_root/report" /usr/bin/env \
-  smart-build --stage
+  "$HOME/.local/share/pemia/build-tools/bin/smart-build" --stage
 ```
 
 The command must actually run the private native self-test; a skipped GUI build
@@ -2294,8 +2294,7 @@ revision, declared source files and signed contents.
 
 Before replacing the app, Smart Build holds the production and native
 Photos locks and asks a running host to exit only when idle. A busy writer
-or helper defers publication. Use `smart-build --check` to compare the
-installed app and declared inputs with the receipt.
+or helper defers publication. Use `"$SB" --check --installed "$PWD/Pemia.app"` with the CLI from the build guide to compare the installed app and declared inputs with the receipt. Missing intermediate products are reported separately.
 
 ## IMG Tool Runtime Lifetime
 

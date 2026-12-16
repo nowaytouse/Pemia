@@ -88,8 +88,9 @@ backend's exact relative-path or UUID identity rule.
 ```bash
 cargo test -p foundation configure_terminal_ux symbols_pick report --lib
 cargo test -p dev --test test_real_silent_fallbacks ui_ -- --test-threads=1
-smart-build --force
-smart-build --check
+SB="$HOME/.local/share/pemia/build-tools/bin/smart-build"
+"$SB" --force
+"$SB" --check --installed "$PWD/Pemia.app"
 otool -L Pemia.app/Contents/MacOS/Pemia
 ```
 

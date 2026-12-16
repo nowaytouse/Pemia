@@ -1,3 +1,4 @@
+minimum_smart_build = "0.6.0"
 packages = ["pemia-media-router"]
 bins = ["pemia-media-router"]
 inputs = ["Cargo.toml", "Cargo.lock", "worker", "media-jpeg", "media-animation"]
