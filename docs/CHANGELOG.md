@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Packaging stamps the app and Photos helper with the Git revision. Documentation commits no longer trigger a full Rust rebuild. IMG and VID report their own binary fingerprints on explicit version queries.
 - Regular IMG checks the saved Photos library even when a failed-only retry names a specific task. History distinguishes conflicting PSD sidecars from unreadable XMP and explains how to retry.
 - Regular VID uses one admission check for local and Photos delivery. Local Distribution keeps animated GIF and hvc1 originals in their original containers. Only Apple Archive runs the lossless MOV search.
 
