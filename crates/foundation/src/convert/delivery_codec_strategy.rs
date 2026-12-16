@@ -47,6 +47,12 @@ use crate::video_explorer::gpu_coarse_search::{
 };
 use crate::video_explorer::{ExploreResult, VideoEncoder};
 
+mod advanced_scope;
+pub use advanced_scope::{
+    OriginalProbe, RegularScope, check_advanced_overwrite, covered_by_regular, exclude_regular,
+    probe_original, regular_coverage,
+};
+
 /// Committed default video delivery codec (HEVC).
 pub const DEFAULT_DELIVERY_CODEC: SelectedCodec = SelectedCodec::Hevc;
 

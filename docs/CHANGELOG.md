@@ -3,7 +3,10 @@
 ## Unreleased
 
 - Regular IMG imports eligible layered PSD originals into Photos. Supported BMP, binary Netpbm and single-image TIFF now use the PNG lossless JXL search and verification path.
-- Regular VID searches eight lossless x265 presets for eligible lossless video. The smaller MOV must preserve decoded samples, timing, audio and metadata. Adjacent output restores folder metadata before source cleanup.
+- Regular VID disables x265 temporal filtering to keep the original samples at slow and slower. The optional veryslow pass defaults off. The preset choice is part of the resume contract.
+- Advanced IMG and VID can exclude inputs covered by regular processing. Preview, scheduling, verification and resume use the same scope. Sources with inconclusive inspection are retained.
+- Regular IMG accepts additional sRGB V5, fully opaque 32-bit RGB and full-palette bitmaps. PSD import recognizes byte-identical embedded and companion XMP without rewriting layers.
+- Regular VID searches eight lossless x265 presets by default for eligible lossless video. The smaller MOV must preserve decoded samples, timing, audio and metadata. Adjacent output restores folder metadata before source cleanup.
 - GIF motion checks follow actual palette use and displayed frames. WebP frame geometry, AVIF quantization and HEIC primary codec checks now reject contradictory evidence.
 - XMP pairing recognizes canonically equivalent Unicode names. Ambiguous original imports stop before submission. The fallback writer no longer borrows a neighboring XMP filename.
 

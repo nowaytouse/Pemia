@@ -106,6 +106,8 @@ pub fn probe_fast_img_lossless_static(path: &Path) -> Result<bool> {
 /// Only replace the encoder's input. All proofs and metadata use the original path.
 pub enum PixelInput {
     Original,
+    /// Windows bitmap sRGB color space with an explicit rendering intent.
+    BmpSrgb(u32),
     NormalizedPng(tempfile::NamedTempFile),
 }
 
@@ -141,6 +143,29 @@ enum StaticProbe {
     Retained(ModernRetention),
     // Only the pixel route has an encoder input. An original need not be lossy.
     Admitted(ModernLossyStaticCandidate, Option<PixelInput>),
+}
+
+/// The regular JXL route owns both pixel encodes and original-format Photos deliveries.
+pub(crate) fn regular_scope(
+    path: &Path,
+    kind: FormatKind,
+    live: &mut crate::live_photo::LivePhotoScan,
+) -> Result<bool> {
+    let format = match kind {
+        FormatKind::Unknown => super::format_identity::resolve_format_identity(path)?.family,
+        known => known,
+    };
+    if format == FormatKind::Jpeg
+        || (format == FormatKind::Jxl
+            && detect_compression(&DetectedFormat::JXL, path)?
+                == CompressionType::JpegReconstruction)
+    {
+        return Ok(!live.is_live(path)?);
+    }
+    Ok(matches!(
+        probe_static(path, format, true, live)?,
+        StaticProbe::Admitted(..)
+    ))
 }
 
 fn probe_static(
@@ -204,9 +229,10 @@ fn probe_static(
         }
         CompressionType::Lossless
     } else if matches!(format, FormatKind::Bmp | FormatKind::Pnm | FormatKind::Tiff) {
-        if !super::legacy_raster::single_lossless_raster(path, format)? {
+        let Some(raster) = super::legacy_raster::single_lossless_raster(path, format)? else {
             return Ok(StaticProbe::Retained(ModernRetention::ProtectedContainer));
-        }
+        };
+        input = raster;
         CompressionType::Lossless
     } else if format == FormatKind::Png {
         let Some(png) = super::png_validation::prepare_static_png(path)? else {

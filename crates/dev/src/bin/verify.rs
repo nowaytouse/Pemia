@@ -202,11 +202,17 @@ fn verification_inventory_bytes(files: &BTreeMap<String, Vec<PathBuf>>) -> Resul
 
 type MediaFilesByStem = BTreeMap<String, Vec<PathBuf>>;
 
+enum InventoryOrigin<'a> {
+    Source(&'a mut foundation::live_photo::LivePhotoScan),
+    SourceLink,
+    Output,
+}
+
 fn record_media_candidate(
     directory: &Path,
     path: &Path,
     read_path: &Path,
-    source_leaf_link: bool,
+    origin: InventoryOrigin<'_>,
     processing_mode: &str,
     result: &mut MediaFilesByStem,
 ) -> Result<()> {
@@ -227,7 +233,7 @@ fn record_media_candidate(
     }
     let relative = path.strip_prefix(directory)?;
     anyhow::ensure!(
-        !source_leaf_link,
+        !matches!(origin, InventoryOrigin::SourceLink),
         "selected media is a symbolic link: {}",
         relative.display()
     );
@@ -235,6 +241,12 @@ fn record_media_candidate(
         relative.to_str().is_some(),
         "media path cannot be represented in verification report"
     );
+    if let InventoryOrigin::Source(live) = origin
+        && foundation::delivery_codec_strategy::exclude_regular()
+        && foundation::delivery_codec_strategy::regular_coverage(read_path, live)?
+    {
+        return Ok(());
+    }
     result
         .entry(integrity_stem_key(relative))
         .or_default()
@@ -247,6 +259,7 @@ fn collect_source_media_files(
     processing_mode: &str,
 ) -> Result<(MediaFilesByStem, Vec<ScannedDirectory>)> {
     let mut result = BTreeMap::new();
+    let mut live = foundation::live_photo::LivePhotoScan::default();
     let directories = visit_source_entries(
         directory,
         |path, approved_parent, approved_link, metadata| {
@@ -264,7 +277,7 @@ fn collect_source_media_files(
                         directory,
                         path,
                         target,
-                        true,
+                        InventoryOrigin::SourceLink,
                         processing_mode,
                         &mut result,
                     )?;
@@ -278,7 +291,7 @@ fn collect_source_media_files(
                         directory,
                         path,
                         &read_path,
-                        false,
+                        InventoryOrigin::Source(&mut live),
                         processing_mode,
                         &mut result,
                     )?;
@@ -291,6 +304,7 @@ fn collect_source_media_files(
         !directories.is_empty(),
         IntegrityUnavailableReason::DirectoryPair
     );
+    live.verify_unchanged()?;
     Ok((result, directories))
 }
 
@@ -316,7 +330,7 @@ fn collect_media_files(
                 &canonical,
                 entry.path(),
                 entry.path(),
-                false,
+                InventoryOrigin::Output,
                 processing_mode,
                 &mut result,
             )?;

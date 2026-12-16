@@ -1,5 +1,6 @@
 use crate::batch::{PauseController, Summary, disk_full_pause_reason};
 use crate::common_utils::has_extension;
+use crate::delivery_codec_strategy::{RegularScope, covered_by_regular, exclude_regular};
 use crate::file_copier::{
     SUPPORTED_VIDEO_EXTENSIONS, VerifyDomain, copy_unsupported_files, verify_output_count,
 };
@@ -158,25 +159,34 @@ where
 
     let saved_dir_timestamps = crate::metadata::save_directory_timestamps(input)
         .context("snapshot video source directory metadata before processing")?;
-    let files =
+    let mut files =
         crate::batch::collect_admitted_video_files(input, SUPPORTED_VIDEO_EXTENSIONS, recursive)?;
+    let total_files = files.len();
+    let filtered = RegularScope::Video.filter(&mut files, config.error_mode)?;
 
     if files.is_empty() {
-        crate::media_conversion_gate::delivery_pipeline_path_audit(
-            "delivery_pipeline_batch",
-            input,
-            format!(
-                "No video files found in directory: {}\nSupported video formats: {}\nUse img for \
+        if total_files == 0 {
+            crate::media_conversion_gate::delivery_pipeline_path_audit(
+                "delivery_pipeline_batch",
+                input,
+                format!(
+                    "No video files found in directory: {}\nSupported video formats: {}\nUse img for \
                  images",
-                input.display(),
-                SUPPORTED_VIDEO_EXTENSIONS.join(", ")
-            ),
-        );
+                    input.display(),
+                    SUPPORTED_VIDEO_EXTENSIONS.join(", ")
+                ),
+            );
+        }
         print_summary(
-            &Summary::new(),
+            &filtered,
             start_time.elapsed(),
             ConvertedByteTotals::default(),
             &config.label,
+        );
+        anyhow::ensure!(
+            filtered.failed == 0,
+            "Regular VID scope inspection failed for {} files",
+            filtered.failed
         );
         return Ok(());
     }
@@ -234,7 +244,6 @@ where
 
     let checkpoint = checkpoint.map(Arc::new);
 
-    let total_files = files.len();
     let pause_controller = Arc::new(PauseController::new());
     let progress_bar = Arc::new(crate::CoarseProgressBar::new_file_stage(
         crate::numeric_cast::usize_to_u64(total_files),
@@ -247,11 +256,11 @@ where
     let parallel_tasks = thread_config.parallel_tasks.max(1);
     let succeeded = AtomicUsize::new(0);
     let skipped = AtomicUsize::new(0);
-    let ignored = AtomicUsize::new(0);
-    let failed = AtomicUsize::new(0);
-    let processed = AtomicUsize::new(0);
+    let ignored = AtomicUsize::new(filtered.ignored);
+    let failed = AtomicUsize::new(filtered.failed);
+    let processed = AtomicUsize::new(filtered.total);
     let converted_bytes = Mutex::new(ConvertedByteTotals::default());
-    let errors: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+    let errors: Mutex<Vec<(PathBuf, String)>> = Mutex::new(filtered.errors);
     let abort_requested = AtomicBool::new(false);
     let abort_reason: Mutex<Option<String>> = Mutex::new(None);
 
@@ -336,7 +345,7 @@ where
     };
 
     let audit_pipeline = crate::infra::static_logs::audit_pipeline_from_label(&config.label);
-    crate::infra::static_logs::log_batch_start_audit(audit_pipeline, &config.label, files.len());
+    crate::infra::static_logs::log_batch_start_audit(audit_pipeline, &config.label, total_files);
     let request_abort = |file: &Path, reason: &str| {
         if !abort_requested.swap(true, Ordering::SeqCst) {
             *crate::media_conversion_gate::mutex_guard_or_recover(
@@ -912,11 +921,15 @@ where
         }
 
         if let Some(ref output_dir) = config.output {
-            crate::log_info!(
-                crate::infra::static_logs::messages::LABEL_BATCH,
-                crate::infra::static_logs::messages::MSG_COPY_UNSUPPORTED
-            );
-            let copy_result = copy_unsupported_files(input, output_dir, recursive);
+            let copy_result = if exclude_regular() {
+                crate::file_copier::CopyResult::new()
+            } else {
+                crate::log_info!(
+                    crate::infra::static_logs::messages::LABEL_BATCH,
+                    crate::infra::static_logs::messages::MSG_COPY_UNSUPPORTED
+                );
+                copy_unsupported_files(input, output_dir, recursive)
+            };
             if copy_result.copied > 0 {
                 crate::log_info!(
                     crate::infra::static_logs::messages::LABEL_COPY,
@@ -1092,6 +1105,11 @@ where
         return Ok(());
     }
 
+    if exclude_regular() && covered_by_regular(input)? {
+        RegularScope::Video.report_exclusion(input);
+        crate::report::print_single_file_outcome(crate::conversion::Outcome::Ignored);
+        return Ok(());
+    }
     let result = match converter(input) {
         Ok(r) => r,
         Err(e) => {

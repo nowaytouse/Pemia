@@ -63,6 +63,8 @@ pub struct ContentScan {
     pub routed_videos: Vec<String>,
     pub entries: Vec<ScanEntry>,
     pub excluded_non_regular_count: usize,
+    pub excluded_regular_count: usize,
+    pub regular_probe_failures: usize,
     pub source_root: Option<PathBuf>,
     pub directories: Vec<ScannedDirectory>,
 }
@@ -81,6 +83,7 @@ pub struct ScanEntry {
     pub relative_path: PathBuf,
     pub route: ScanRoute,
     pub selected: bool,
+    pub regular_probe_failed: bool,
     pub source: foundation::batch::DiscoveredSource,
 }
 
@@ -559,6 +562,8 @@ fn scan_content_with_options(
 
     let mut scan = ContentScan::default();
 
+    let exclusive = foundation::delivery_codec_strategy::exclude_regular();
+    let mut live = foundation::live_photo::LivePhotoScan::default();
     scan.directories = visit_source_entries_with(target, check_link, |path, _, _, metadata| {
         path.file_name().and_then(|n| n.to_str()).with_context(|| {
             format!(
@@ -597,21 +602,46 @@ fn scan_content_with_options(
                 path.display()
             )
         })?;
+        let is_img = route.as_deref() == Some(PIPELINE_IMAGE);
+        let is_vid = route.as_deref() == Some(PIPELINE_VIDEO);
+        let in_scope = (filter.accepts_image() && is_img) || (filter.accepts_video() && is_vid);
+        let mut regular_probe_failed = false;
+        let covered = if in_scope && exclusive {
+            match foundation::delivery_codec_strategy::regular_coverage(path, &mut live) {
+                Ok(covered) => covered,
+                Err(error) => {
+                    foundation::batch_control::checkpoint()?;
+                    if foundation::BatchErrorMode::current().is_fail_fast() {
+                        return Err(error);
+                    }
+                    if display_summary {
+                        eprintln!(
+                            "[FAIL] Regular scope inspection failed, source retained: {error:#}"
+                        );
+                    }
+                    regular_probe_failed = true;
+                    false
+                }
+            }
+        } else {
+            false
+        };
         observed.verify_discovery_metadata().with_context(|| {
             format!(
                 "source changed during content scan {}; inventory is incomplete",
                 path.display()
             )
         })?;
-        let is_img = route.as_deref() == Some(PIPELINE_IMAGE);
-        let is_vid = route.as_deref() == Some(PIPELINE_VIDEO);
-        if is_img {
+        if regular_probe_failed {
+            scan.regular_probe_failures += 1;
+        } else if covered {
+            scan.excluded_regular_count += 1;
+        } else if is_img {
             scan.img_count = scan
                 .img_count
                 .checked_add(1)
                 .context("content scan image count overflow")?;
-        }
-        if is_vid {
+        } else if is_vid {
             scan.vid_count = scan
                 .vid_count
                 .checked_add(1)
@@ -628,7 +658,7 @@ fn scan_content_with_options(
                 .checked_add(1)
                 .context("content scan other file count overflow")?;
         }
-        let include_size = (filter.accepts_image() && is_img) || (filter.accepts_video() && is_vid);
+        let include_size = in_scope && !covered && !regular_probe_failed;
         let relative = path
             .strip_prefix(target)
             .context("content scan source is outside its root")?;
@@ -649,6 +679,7 @@ fn scan_content_with_options(
                 ScanRoute::CopyOnly
             },
             selected: include_size,
+            regular_probe_failed,
             source: observed,
         });
         if include_size {
@@ -660,6 +691,7 @@ fn scan_content_with_options(
         inspected();
         Ok(())
     })?;
+    live.verify_unchanged()?;
     scan.source_root = scan.directories.first().map(|dir| dir.resolved.clone());
     if !filter.accepts_video() {
         scan.vid_count = 0;
@@ -1111,11 +1143,10 @@ pub fn sync_non_media_files(
     for entry in scan.entries.iter().filter(|entry| entry.selected) {
         include_parents(&entry.relative_path);
     }
-    for entry in scan
-        .entries
-        .iter()
-        .filter(|entry| entry.route == ScanRoute::CopyOnly)
-    {
+    for entry in scan.entries.iter().filter(|entry| {
+        entry.route == ScanRoute::CopyOnly
+            && !foundation::delivery_codec_strategy::exclude_regular()
+    }) {
         let _transaction = foundation::batch_control::begin_transaction()?;
         if foundation::conversion::input_file_is_symlink(entry.source.path())? {
             retained += 1;

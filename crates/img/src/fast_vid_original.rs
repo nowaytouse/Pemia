@@ -11,9 +11,8 @@ use super::{
 use anyhow::{Context, Result};
 use foundation::ModernLossyStaticCandidate;
 use foundation::batch::AdmittedImageFile;
-use foundation::delivery_codec_strategy::FastVidOriginal;
+use foundation::delivery_codec_strategy::{FastVidOriginal, OriginalProbe, probe_original};
 use foundation::fast_img_store::{FastImgAdmissionPlan, FastImgAdmissionRoute};
-use foundation::media_meta_utils::GifMotion;
 use foundation::metadata::XmpSidecarIndex;
 use foundation::pipeline::verification::fast_img_relative_key;
 use foundation::pipeline::verification::{
@@ -32,52 +31,6 @@ pub(super) fn validate_selection(input: &Path) -> Result<()> {
         Err(error) => return Err(error.into()),
     }
     Ok(())
-}
-
-enum OriginalProbe {
-    Eligible(foundation::image::format_detect::FormatKind),
-    Lossless(foundation::image::format_detect::FormatKind),
-    Ignored(IgnoredReason),
-}
-
-fn probe_original(original: FastVidOriginal, path: &Path, lossless: bool) -> Result<OriginalProbe> {
-    match original {
-        FastVidOriginal::AppleVid => {
-            match probe_original(FastVidOriginal::AnimatedGif, path, false)? {
-                OriginalProbe::Ignored(IgnoredReason::OutsideCurrentPolicyScope) => {
-                    let movie = probe_original(FastVidOriginal::HevcMov, path, false)?;
-                    if lossless
-                        && matches!(movie, OriginalProbe::Ignored(_))
-                        && let Some(kind) =
-                            foundation::image::vid_delivery::lossless_mov::admit(path)?
-                    {
-                        return Ok(OriginalProbe::Lossless(kind));
-                    }
-                    Ok(movie)
-                }
-                result => Ok(result),
-            }
-        }
-        FastVidOriginal::AnimatedGif => foundation::media_meta_utils::gif_motion(path)
-            .map(|motion| match motion {
-                GifMotion::Animated => {
-                    OriginalProbe::Eligible(foundation::image::format_detect::FormatKind::Gif)
-                }
-                GifMotion::Still => OriginalProbe::Ignored(IgnoredReason::StaticGif),
-                GifMotion::NotGif => {
-                    OriginalProbe::Ignored(IgnoredReason::OutsideCurrentPolicyScope)
-                }
-            })
-            .map_err(anyhow::Error::from),
-        FastVidOriginal::HevcMov => foundation::ffprobe::validate_hvc1_video(path)
-            .map(|kind| {
-                kind.map_or(
-                    OriginalProbe::Ignored(IgnoredReason::OutsideCurrentPolicyScope),
-                    OriginalProbe::Eligible,
-                )
-            })
-            .map_err(anyhow::Error::from),
-    }
 }
 
 fn inspect_originals<'a>(
@@ -113,7 +66,13 @@ impl ArchiveAnimations {
 pub(super) fn report_mov_policy(enabled: bool, lossless: bool) {
     if lossless {
         foundation::log_eprintln!(
-            "[POLICY  ] Proven lossless movies: x265 lossless=1, all presets ultrafast through slower, keep a smaller hvc1 MOV only after complete sample and timeline verification."
+            "[POLICY  ] Proven lossless movies: x265 {}, all presets ultrafast through {}, keep a smaller hvc1 MOV only after complete sample and timeline verification.",
+            foundation::x265_params::LOSSLESS,
+            if foundation::image::vid_delivery::lossless_mov::veryslow_enabled() {
+                "veryslow"
+            } else {
+                "slower"
+            }
         );
     }
     foundation::log_eprintln!(
@@ -184,7 +143,12 @@ pub(super) fn verify_local(
                     rel.replace(char::is_control, "�")
                 );
             }
-            Ok(OriginalProbe::Ignored(reason)) => ignored.push((path.to_owned(), reason)),
+            Ok(OriginalProbe::StaticGif) => {
+                ignored.push((path.to_owned(), IgnoredReason::StaticGif));
+            }
+            Ok(OriginalProbe::Outside) => {
+                ignored.push((path.to_owned(), IgnoredReason::OutsideCurrentPolicyScope));
+            }
             Err(error) => {
                 failed += 1;
                 let hash =
@@ -589,7 +553,12 @@ pub(super) fn scan_for_contract(
             .map_err(anyhow::Error::from)
             .and_then(|()| probe_original(original, path, lossless))
         {
-            Ok(OriginalProbe::Ignored(reason)) => ignored.push((path.to_owned(), reason)),
+            Ok(OriginalProbe::StaticGif) => {
+                ignored.push((path.to_owned(), IgnoredReason::StaticGif));
+            }
+            Ok(OriginalProbe::Outside) => {
+                ignored.push((path.to_owned(), IgnoredReason::OutsideCurrentPolicyScope));
+            }
             Ok(OriginalProbe::Eligible(_) | OriginalProbe::Lossless(_))
                 if live_photos.is_live(path)? =>
             {
@@ -906,7 +875,7 @@ mod tests {
         for excluded in [&still, &repeated, &png] {
             assert!(matches!(
                 probe_original(FastVidOriginal::AppleVid, excluded, true)?,
-                OriginalProbe::Ignored(_)
+                OriginalProbe::StaticGif | OriginalProbe::Outside
             ));
         }
         assert!(matches!(

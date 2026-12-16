@@ -2245,9 +2245,6 @@ fn verify_tier2_rewrite(source: &Path, receipt: &LibraryAssetRecord) -> Result<(
     let Some(delivered) = receipt.library_blake3.as_deref() else {
         return Ok(());
     };
-    if delivered == receipt.blake3 || receipt.has_mov_stream_copy() {
-        return Ok(());
-    }
     if let Some(hash) = receipt.xmp_sidecar_blake3.as_deref()
         && crate::format_detect::detect_true_format(source)? == FormatKind::Psd
     {
@@ -2263,6 +2260,9 @@ fn verify_tier2_rewrite(source: &Path, receipt: &LibraryAssetRecord) -> Result<(
                 "PSD delivery differs from the verified document and XMP".into(),
             ));
         }
+        return Ok(());
+    }
+    if delivered == receipt.blake3 || receipt.has_mov_stream_copy() {
         return Ok(());
     }
     // An appended XMP atom changes the hash, but the entire movie can still be proven intact.
@@ -19528,8 +19528,25 @@ end mfbResolveAlbumComponent
         assert!(result.ends_with(&bytes[34..]));
         assert_eq!(std::fs::read(&path)?, bytes);
         assert!(psd::static_original(&delivery)?);
-        assert!(psd::with_sidecar(&delivery, &xmp, &receipt.to_string(), &xmp_hash, None).is_err());
+        let repeated = root.join("identical.psd");
+        assert_eq!(
+            psd::with_sidecar(
+                &delivery,
+                &xmp,
+                &receipt.to_string(),
+                &xmp_hash,
+                Some(&repeated)
+            )?,
+            receipt
+        );
+        assert_eq!(std::fs::read(repeated)?, result);
         assert!(psd::with_sidecar(&path, &xmp, "changed", &xmp_hash, None).is_err());
+        let other = String::from_utf8(packet.to_vec())?.replace("rdf:about", "rdf:label");
+        std::fs::write(&xmp, &other)?;
+        let other_hash = blake3::hash(other.as_bytes()).to_hex().to_string();
+        assert!(
+            psd::with_sidecar(&delivery, &xmp, &receipt.to_string(), &other_hash, None).is_err()
+        );
         bytes[30..34].copy_from_slice(&12u32.to_be_bytes());
         bytes.splice(34..34, *b"8BIM\x04\x33\0\0\0\0\0\0");
         std::fs::write(&path, &bytes)?;

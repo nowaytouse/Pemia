@@ -2048,7 +2048,10 @@ pub fn convert_to_mkv_lossless(input: &Path, options: &ConvertOptions) -> Result
     };
 
     let max_threads = get_max_threads(options);
-    let x265_params = format!("lossless=1:log-level=error:pools={max_threads}");
+    let x265_params = format!(
+        "{}:log-level=error:pools={max_threads}",
+        foundation::x265_params::LOSSLESS
+    );
     let mut builder = foundation::FfmpegBuilder::new();
     builder
         .overwrite()

@@ -434,6 +434,7 @@ fn mov_stream_copy_needs_matching_submission_after_reload() -> Result<()> {
     contract.encoding = FastImgEncodingParameters::AppleVid {
         prefer_mov: true,
         lossless_mov: false,
+        veryslow: false,
     };
     marker.processing_contract = Some(contract);
     let mut intent = full.photos_submission_history().unwrap().intents[1].clone();
@@ -457,12 +458,22 @@ fn mov_stream_copy_needs_matching_submission_after_reload() -> Result<()> {
     marker.processing_contract.as_mut().unwrap().encoding = FastImgEncodingParameters::AppleVid {
         prefer_mov: false,
         lossless_mov: false,
+        veryslow: false,
     };
     assert!(marker.validate_library_asset_receipts_unique().is_err());
     marker.processing_contract.as_mut().unwrap().encoding = FastImgEncodingParameters::AppleVid {
         prefer_mov: false,
         lossless_mov: true,
+        veryslow: false,
     };
+    let baseline = marker.processing_contract.as_ref().unwrap();
+    let mut extended = baseline.clone();
+    if let FastImgEncodingParameters::AppleVid { veryslow, .. } = &mut extended.encoding {
+        *veryslow = true;
+    }
+    assert!(!baseline.matches_current_settings(&extended));
+    assert!(!extended.matches_current_settings(baseline));
+    marker.processing_contract = Some(extended);
     write_marker(&marker)?;
     assert_eq!(read_marker(&marker.working_copy)?, marker);
     Ok(())

@@ -31,6 +31,7 @@ pub fn open(source: &Path, output: &Path, selected: &Path, fresh: bool) -> Resul
             WorkingCopyMarker::new(source, output, 0).with_strategy("advanced-photos".into());
         marker.delete_source = Some(true);
         marker.advanced_single_source = single;
+        marker.advanced_exclude_regular = crate::delivery_codec_strategy::exclude_regular();
         marker
             .validate_advanced_source_scope()
             .map_err(anyhow::Error::msg)?;
@@ -42,6 +43,8 @@ pub fn open(source: &Path, output: &Path, selected: &Path, fresh: bool) -> Resul
                 && marker.src_dir == source
                 && marker.working_copy == output
                 && marker.advanced_single_source == single
+                && marker.advanced_exclude_regular
+                    == crate::delivery_codec_strategy::exclude_regular()
                 && marker.delete_source == Some(true),
             "saved local cleanup choice or task roots differ"
         );
@@ -67,6 +70,7 @@ pub fn finish(
         marker.strategy == "advanced-photos"
             && marker.src_dir == source
             && marker.working_copy == output
+            && marker.advanced_exclude_regular == crate::delivery_codec_strategy::exclude_regular()
             && marker.delete_source == Some(true),
         "local cleanup checkpoint or choice differs"
     );

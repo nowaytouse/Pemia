@@ -537,6 +537,20 @@ impl RoutingPlan {
                 }
                 (ScanRoute::Image, true) => (SUBMIT_IMG, "content_routed_to_image_worker"),
                 (ScanRoute::Video, true) => (SUBMIT_VID, "content_routed_to_video_worker"),
+                (_, false) if entry.regular_probe_failed => {
+                    ("retain", "regular_scope_probe_failed")
+                }
+                (ScanRoute::Image, false) if filter.accepts_image() => {
+                    ("retain", "covered_by_regular_processing")
+                }
+                (ScanRoute::Video, false) if filter.accepts_video() => {
+                    ("retain", "covered_by_regular_processing")
+                }
+                (ScanRoute::CopyOnly, _)
+                    if foundation::delivery_codec_strategy::exclude_regular() =>
+                {
+                    ("retain", "non_media_source_retained_in_place")
+                }
                 (ScanRoute::Image | ScanRoute::Video, false) => {
                     ("retain", "excluded_by_selected_media_filter")
                 }
@@ -1465,6 +1479,7 @@ mod tests {
                     relative_path: PathBuf::from(&relative),
                     route,
                     selected: true,
+                    regular_probe_failed: false,
                     source,
                 });
                 entries.push(planned(relative, route));
@@ -1476,6 +1491,7 @@ mod tests {
             relative_path: "pair0.jpg.xmp".into(),
             route: ScanRoute::Sidecar,
             selected: false,
+            regular_probe_failed: false,
             source: foundation::batch::DiscoveredSource::from_metadata(
                 &sidecar,
                 &fs::metadata(&sidecar)?,

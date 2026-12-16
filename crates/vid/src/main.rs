@@ -474,6 +474,10 @@ fn main() -> anyhow::Result<()> {
             no_resume,
             strategy,
         } => {
+            foundation::delivery_codec_strategy::check_advanced_overwrite(
+                force,
+                in_place || output.is_none(),
+            )?;
             // Fail-fast if critical sub-tools are missing
             if let Err(e) = foundation::tools::require(&["ffmpeg", "ffprobe", "exiftool"]) {
                 foundation::log_fatal!(foundation::infra::static_logs::messages::LABEL_TOOLS, &e);
@@ -941,7 +945,11 @@ fn delivery_settings_id(
     runtime: Option<&foundation::runtime_config::RuntimeConfig>,
 ) -> anyhow::Result<String> {
     let settings = serde_json::to_vec(&(
-        "standard-vid-delivery-v1",
+        if foundation::delivery_codec_strategy::exclude_regular() {
+            "advanced-vid-only-v1"
+        } else {
+            "standard-vid-delivery-v1"
+        },
         config
             .output_dir
             .as_deref()

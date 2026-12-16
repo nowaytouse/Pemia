@@ -13,7 +13,7 @@ struct Layout {
     resource_start: u64,
     resource_len: u32,
     timeline: bool,
-    embedded_xmp: bool,
+    embedded_xmp: Option<(u64, u64)>,
 }
 
 fn read_u32(reader: &mut impl Read) -> io::Result<u32> {
@@ -58,7 +58,7 @@ fn inspect(file: &mut std::fs::File) -> io::Result<Layout> {
         resource_start,
         resource_len,
         timeline: false,
-        embedded_xmp: false,
+        embedded_xmp: None,
     };
     let mut cursor = resource_start + 4;
     while cursor < end {
@@ -69,10 +69,19 @@ fn inspect(file: &mut std::fs::File) -> io::Result<Layout> {
         }
         let id = u16::from_be_bytes([head[4], head[5]]);
         layout.timeline |= matches!(id, 1075 | 1078);
-        layout.embedded_xmp |= id == 1060;
         let name = u64::from(head[6]) | 1;
         file.seek(SeekFrom::Start(cursor + 7 + name))?;
         let length = u64::from(read_u32(file)?);
+        if id == 1060
+            && layout
+                .embedded_xmp
+                .replace((cursor + 11 + name, length))
+                .is_some()
+        {
+            return Err(io::Error::other(
+                "Multiple PSD XMP resources. Original retained",
+            ));
+        }
         cursor += 11 + name + length + (length & 1);
         if cursor > end {
             return Err(malformed());
@@ -121,16 +130,17 @@ pub(super) fn with_sidecar(
 ) -> io::Result<blake3::Hash> {
     let mut input = crate::io_utils::open_regular_nofollow(source)?;
     let layout = inspect(&mut input)?;
-    if layout.timeline || layout.embedded_xmp {
+    if layout.timeline {
         return Err(io::Error::other(
-            "PSD has a timeline or existing XMP. Both originals retained",
+            "PSD has a timeline. Both originals retained",
         ));
     }
     let mut sidecar_file = crate::io_utils::open_regular_nofollow(sidecar)?;
     let length = crate::metadata::validate_xmp_preview_document(&mut sidecar_file, sidecar)?;
     let mut packet = Vec::new();
     sidecar_file.take(length).read_to_end(&mut packet)?;
-    if blake3::hash(&packet).to_hex().as_str() != xmp
+    let packet_hash = blake3::hash(&packet);
+    if packet_hash.to_hex().as_str() != xmp
         || packet.contains(&0)
         || std::str::from_utf8(&packet).is_err()
     {
@@ -141,11 +151,19 @@ pub(super) fn with_sidecar(
     if let Some(reason) = super::special_media::xmp_reason(&packet) {
         return Err(io::Error::other(reason));
     }
-    let len = u32::try_from(packet.len()).map_err(|_| malformed())?;
-    let new_len = layout
-        .resource_len
-        .checked_add(12 + len + len % 2)
-        .ok_or_else(malformed)?;
+    if let Some((offset, size)) = layout.embedded_xmp {
+        input.seek(SeekFrom::Start(offset))?;
+        if size != length
+            || blake3::Hasher::new()
+                .update_reader((&mut input).take(size))?
+                .finalize()
+                != packet_hash
+        {
+            return Err(io::Error::other(
+                "Embedded PSD XMP differs from its sidecar. Both originals retained",
+            ));
+        }
+    }
     input.rewind()?;
     let mut target = output.map(std::fs::File::create_new).transpose()?;
     let mut source_hash = blake3::Hasher::new();
@@ -176,15 +194,22 @@ pub(super) fn with_sidecar(
         }
         Ok(())
     };
-    copy(&mut input, layout.resource_start, &mut emit)?;
-    copy(&mut input, 4, &mut |_| Ok(()))?;
-    emit(&new_len.to_be_bytes())?;
-    copy(&mut input, u64::from(layout.resource_len), &mut emit)?;
-    emit(b"8BIM\x04\x24\0\0")?;
-    emit(&len.to_be_bytes())?;
-    emit(&packet)?;
-    if len % 2 != 0 {
-        emit(&[0])?;
+    if layout.embedded_xmp.is_none() {
+        let len = u32::try_from(packet.len()).map_err(|_| malformed())?;
+        let new_len = layout
+            .resource_len
+            .checked_add(12 + len + len % 2)
+            .ok_or_else(malformed)?;
+        copy(&mut input, layout.resource_start, &mut emit)?;
+        copy(&mut input, 4, &mut |_| Ok(()))?;
+        emit(&new_len.to_be_bytes())?;
+        copy(&mut input, u64::from(layout.resource_len), &mut emit)?;
+        emit(b"8BIM\x04\x24\0\0")?;
+        emit(&len.to_be_bytes())?;
+        emit(&packet)?;
+        if len % 2 != 0 {
+            emit(&[0])?;
+        }
     }
     let rest = input
         .metadata()?

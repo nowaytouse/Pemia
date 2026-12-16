@@ -12,8 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-// veryslow and placebo are outside the interactive search budget.
-const PRESETS: [&str; 8] = [
+const PRESETS: [&str; 9] = [
     "ultrafast",
     "superfast",
     "veryfast",
@@ -22,7 +21,17 @@ const PRESETS: [&str; 8] = [
     "medium",
     "slow",
     "slower",
+    "veryslow",
 ];
+
+#[must_use]
+pub fn veryslow_enabled() -> bool {
+    std::env::var_os("PEMIA_VID_VERYSLOW").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+fn presets(veryslow: bool) -> &'static [&'static str] {
+    &PRESETS[..PRESETS.len() - usize::from(!veryslow)]
+}
 
 fn supported(info: &Value) -> bool {
     let Some(tracks) = info["streams"].as_array() else {
@@ -117,7 +126,10 @@ fn encode(source: &Path, output: &Path, preset: &str) -> Result<()> {
             "-preset",
             preset,
             "-x265-params",
-            "lossless=1:pools=1:frame-threads=1:log-level=error:info=0",
+            &format!(
+                "{}:pools=1:frame-threads=1:log-level=error:info=0",
+                crate::x265_params::LOSSLESS
+            ),
             "-fps_mode",
             "passthrough",
             "-tag:v",
@@ -170,7 +182,7 @@ pub fn prepare(
     let reference = movie_frame_hash(source, work.path(), "reference.hash", false)?;
     let mut winner = None;
     let mut best = u64::MAX;
-    for preset in PRESETS {
+    for &preset in presets(veryslow_enabled()) {
         crate::batch_control::checkpoint()?;
         let candidate = work.path().join(format!("{preset}.mov"));
         let start = Instant::now();
@@ -179,8 +191,7 @@ pub fn prepare(
         ensure!(bytes > 0, "empty HEVC candidate");
         tracing::info!(preset, bytes, elapsed_ms = %start.elapsed().as_millis(),"VID lossless HEVC preset completed");
         if bytes < best {
-            // Some x265 builds change decoded samples at slow presets even in
-            // lossless mode. Never discard a verified contender on size alone.
+            // A preset name and encoder flags never prove sample identity.
             let hash_file = format!("{preset}.hash");
             let samples = movie_frame_hash(&candidate, work.path(), &hash_file, false)?;
             fs::remove_file(work.path().join(hash_file))?;
@@ -403,6 +414,8 @@ mod tests {
 
     #[test]
     fn excludes_ambiguous_codecs_and_special_tracks() {
+        assert_eq!(presets(false).last(), Some(&"slower"));
+        assert_eq!(presets(true).last(), Some(&"veryslow"));
         let base = serde_json::json!({
             "streams":[{"codec_type":"video","codec_name":"ffv1","pix_fmt":"yuv420p",
                         "disposition":{"attached_pic":0}}],
@@ -465,6 +478,17 @@ mod tests {
         };
         create("testsrc2=s=192x128:r=10")?;
         assert_eq!(admit(&source)?, Some(FormatKind::Mkv));
+        // A working medium preset must not conceal regressions in slower candidates.
+        let reference = movie_frame_hash(&source, root.path(), "source.hash", false)?;
+        for preset in ["slow", "slower", "veryslow"] {
+            let movie = root.path().join(format!("{preset}.mov"));
+            encode(&source, &movie, preset)?;
+            assert_eq!(
+                movie_frame_hash(&movie, root.path(), &format!("{preset}.hash"), false)?,
+                reference,
+                "{preset}"
+            );
+        }
         let input = FinalInputObservation::capture(&source)?;
         let sidecar = root.path().join("input.xmp");
         let packet = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" photoshop:DateCreated="2020-10-01T01:02:03+08:00"/></rdf:RDF></x:xmpmeta>"#;

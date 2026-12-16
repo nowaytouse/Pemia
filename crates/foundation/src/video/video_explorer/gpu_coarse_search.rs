@@ -2308,11 +2308,9 @@ impl FineTuneEncoder<'_> {
             let existing = crate::media_conversion_gate::x265_params_segment_or_empty(
                 self.hdr_x265_params.as_deref(),
             );
-            if existing.is_empty() {
-                Some("lossless=1".to_string())
-            } else {
-                Some(format!("{existing}:lossless=1"))
-            }
+            let mut params = existing.to_owned();
+            crate::x265_params::push_param(&mut params, crate::x265_params::LOSSLESS);
+            Some(params)
         } else {
             self.hdr_x265_params.clone()
         };

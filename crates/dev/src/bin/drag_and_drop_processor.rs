@@ -706,6 +706,23 @@ fn validate_photos_route(args: &Args) -> Result<()> {
 
 fn validate_media_options(args: &Args) -> Result<()> {
     validate_photos_route(args)?;
+    if let Some(value) = std::env::var_os("PEMIA_ADVANCED_EXCLUDE_REGULAR") {
+        anyhow::ensure!(
+            value == "1"
+                && mode_uses_standard_pipeline(&args.mode)
+                && processing_filter(args) != ProcessingFilter::Both,
+            "Regular scope exclusion requires advanced IMG or VID"
+        );
+        foundation::delivery_codec_strategy::check_advanced_overwrite(args.force, args.in_place)?;
+    }
+    if let Some(value) = std::env::var_os("PEMIA_VID_VERYSLOW") {
+        anyhow::ensure!(
+            value == "1"
+                && args.mode == LaunchMode::FastVid
+                && args.delivery_strategy() == Some("apple-vid"),
+            "The veryslow preset requires regular Apple VID"
+        );
+    }
     anyhow::ensure!(
         args.special_media.is_none()
             || (args.mode == LaunchMode::FastImg
@@ -1336,7 +1353,12 @@ fn advanced_photos_output(input: &Path, filter: ProcessingFilter, resume: bool) 
         _ => bail!("advanced Photos requires a single media type"),
     };
     let key = blake3::hash(input.as_os_str().as_encoded_bytes()).to_hex();
-    let prefix = format!("advanced-{kind}-{key}-");
+    let scope = if foundation::delivery_codec_strategy::exclude_regular() {
+        "exclusive-"
+    } else {
+        ""
+    };
+    let prefix = format!("advanced-{kind}-{scope}{key}-");
     let mut latest = 0u64;
     match fs::read_dir(directory) {
         Ok(entries) => {
@@ -1957,6 +1979,14 @@ fn run_post_adjacent_steps(
     Ok(AdjacentVerification::Verified)
 }
 
+fn excluded_entire_input(plan: &Args, scan: &ContentScan) -> bool {
+    !plan.resume
+        && !plan.retry
+        && (scan.excluded_regular_count > 0 || scan.regular_probe_failures > 0)
+        && scan.img_count == 0
+        && scan.vid_count == 0
+}
+
 fn finish_standard_workers(
     project_root: &Path,
     session: Option<&AppSession>,
@@ -1975,7 +2005,10 @@ fn finish_standard_workers(
     let mut first_error = None;
     let outcome = (|| {
         for (index, (plan, scan)) in plans.iter().zip(scans).enumerate() {
-            if plan.in_place || completed_workers[index] == InputWorkerOutcome::Incomplete {
+            if plan.in_place
+                || excluded_entire_input(plan, scan)
+                || completed_workers[index] == InputWorkerOutcome::Incomplete
+            {
                 continue;
             }
             let scoped = input_audit_session(session, index, plans.len());
@@ -3703,12 +3736,21 @@ fn run_drag_drop_inner(
     }
 
     let _input_locks = acquire_standard_input_locks(args, dir_lock)?;
+    let scans =
+        if !args.dry_run && !args.inputs.is_empty() && mode_uses_standard_pipeline(&args.mode) {
+            scan_standard_inputs(plans, session)?
+        } else {
+            Vec::new()
+        };
     let mut _photos_leases = Vec::new();
     if (advanced_photos_requested()
         || (mode_uses_standard_pipeline(&args.mode) && !args.in_place && args.delete_source))
         && !args.dry_run
     {
-        for plan in plans {
+        for (plan, scan) in plans.iter().zip(&scans) {
+            if excluded_entire_input(plan, scan) {
+                continue;
+            }
             let input = &plan.inputs[0];
             let output = plan
                 .output
@@ -3739,12 +3781,6 @@ fn run_drag_drop_inner(
             _photos_leases.push(lease);
         }
     }
-    let scans =
-        if !args.dry_run && !args.inputs.is_empty() && mode_uses_standard_pipeline(&args.mode) {
-            scan_standard_inputs(plans, session)?
-        } else {
-            Vec::new()
-        };
     let scan = if scans.is_empty() {
         None
     } else {
@@ -3835,6 +3871,27 @@ fn run_drag_drop_inner(
 
     let mut first_error: Option<anyhow::Error> = None;
     let mut summary = PipelineSummary::default();
+    for (plan, scan) in plans.iter().zip(&scans) {
+        if scan.excluded_regular_count > 0 || scan.regular_probe_failures > 0 {
+            let stats = ProcessorStats {
+                ignored: scan.excluded_regular_count,
+                failed: scan.regular_probe_failures,
+                reported: [true; 4],
+                unprocessed: Some(0),
+                ..ProcessorStats::default()
+            };
+            let media = if processing_filter(plan) == ProcessingFilter::VideosOnly {
+                ResultMedia::Vid
+            } else {
+                ResultMedia::Img
+            };
+            media.record(&mut summary, &stats);
+            println!(
+                "[POLICY] Advanced processing excluded {} inputs covered by regular processing, scope inspection failures={}",
+                stats.ignored, stats.failed
+            );
+        }
+    }
 
     dev::infra::elapsed_spinner::hide_cursor();
 
@@ -7151,6 +7208,44 @@ mod tests {
             }
         }
         assert_ne!(remained, 0, "cancelled preflight left a live probe");
+    }
+
+    #[test]
+    fn advanced_scope_exclusion_applies_before_single_and_directory_worker_planning() -> Result<()>
+    {
+        if isolated_state_test() {
+            return Ok(());
+        }
+        let scope = foundation::common_utils::EnvGuard::set("PEMIA_ADVANCED_EXCLUDE_REGULAR", "1");
+        let temp = tempfile::tempdir()?;
+        let image = temp.path().join("still.bin");
+        fs::write(&image, b"\xff\xd8\xff\xe0jpeg")?;
+        let mut args = Args::try_parse_from(["pemia", "--mode", "images"])?;
+        for source in [image.as_path(), temp.path()] {
+            args.inputs = vec![source.to_path_buf()];
+            validate_media_options(&args)?;
+            let scan = dev::infra::drag_drop::inspect_content(source, processing_filter(&args))?;
+            assert_eq!((scan.excluded_regular_count, scan.media_total_size), (1, 0));
+            assert!(excluded_entire_input(&args, &scan));
+            assert!(
+                plan_routed_pipeline_commands(&args, Path::new("/repo"), &scan, false)?.is_empty()
+            );
+        }
+        let destination = tempfile::tempdir()?;
+        foundation::advanced_local_delete::open(temp.path(), destination.path(), &image, true)?;
+        foundation::advanced_local_delete::open(temp.path(), destination.path(), &image, false)?;
+        args.mode = LaunchMode::FastImg;
+        assert!(validate_media_options(&args).is_err());
+        args.mode = LaunchMode::Images;
+        args.in_place = true;
+        args.force = true;
+        assert!(validate_media_options(&args).is_err());
+        drop(scope);
+        assert!(
+            foundation::advanced_local_delete::open(temp.path(), destination.path(), &image, false)
+                .is_err()
+        );
+        Ok(())
     }
 
     #[test]

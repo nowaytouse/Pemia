@@ -11,6 +11,8 @@ private var guiPreferences: UserDefaults { ApplicationSession.activePreferences 
 private func nativeChildEnvironment() -> [String: String] {
     var environment = ApplicationSession.current?.childEnvironment() ?? ProcessInfo.processInfo.environment
     environment.removeValue(forKey: "PEMIA_ADVANCED_PHOTOS")
+    environment.removeValue(forKey: "PEMIA_ADVANCED_EXCLUDE_REGULAR")
+    environment.removeValue(forKey: "PEMIA_VID_VERYSLOW")
     environment.removeValue(forKey: "PEMIA_DELIVERY_INTENT")
     environment.removeValue(forKey: "PEMIA_RESUME_SELECTION")
     environment.removeValue(forKey: "PEMIA_SKIP_FAILED_SELECTION")
@@ -694,6 +696,8 @@ private struct ProcessorRequest {
     var verbose = false
     var shortestPath = false
     var advancedPhotos = false
+    var excludeRegular = false
+    var includeVerySlow = false
     var usesCheckpoint: Bool { operationMode.usesCheckpoint(importToPhotos: shortestPath) }
     var resume = false
     var fresh = false
@@ -726,6 +730,10 @@ private struct ProcessorRequest {
         // An empty parent explicitly selects the normal output next to the selected input.
         result["PEMIA_LOCAL_OUTPUT_PARENT"] = shortestPath || advancedPhotos ? "" : (localOutputParent ?? "")
         if advancedPhotos { result["PEMIA_ADVANCED_PHOTOS"] = "1" }
+        if operationMode == .adjacent, processingMode != .both, excludeRegular {
+            result["PEMIA_ADVANCED_EXCLUDE_REGULAR"] = "1"
+        }
+        if operationMode == .fastVid, includeVerySlow { result["PEMIA_VID_VERYSLOW"] = "1" }
         if !shortestPath && !advancedPhotos, let regularLocalDestination { result["PEMIA_REGULAR_LOCAL_DESTINATION"] = regularLocalDestination }
         return result
     }
@@ -743,6 +751,7 @@ private struct FastImgConflictPreview: Decodable {
                 let jpeg_effort, pixel_effort_ceiling, avif_quality, avif_speed: Int?
                 let jpeg_effort_search, quality_search, avif_metadata_policy: String?
                 let archive, allow_expert_options: Bool?
+                let prefer_mov, lossless_mov, veryslow: Bool?
             }
             let size_tolerance_bytes: UInt64?
             let tool_policy, fallback_policy: String
@@ -803,6 +812,9 @@ private struct FastImgConflictPreview: Decodable {
                 } else if let quality = e.avif_quality {
                     lines.append(localized("checkpoint.avif", String(quality), e.avif_speed.map(String.init) ?? missing,
                                            e.quality_search.map(setting) ?? missing, e.avif_metadata_policy ?? missing))
+                } else if e.strategy == "apple-vid" {
+                    lines.append(localized("checkpoint.apple_vid", flag(e.prefer_mov ?? false),
+                                           flag(e.lossless_mov ?? false), flag(e.veryslow ?? false)))
                 }
                 if e.allow_expert_options != nil { lines.append(localized("checkpoint.expert", flag(e.allow_expert_options))) }
             } else {
@@ -9861,6 +9873,8 @@ private final class AppController: NSObject, NSWindowDelegate {
     private let deliveryLabel = NSTextField(labelWithString: "")
     private let deliveryChoice = NSSegmentedControl(labels: ["", "", ""], trackingMode: .selectOne, target: nil, action: nil)
     private let deleteSourceCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
+    private let excludeRegularCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
+    private let verySlowCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let processingPopup = NSPopUpButton()
     private let operationPopup = NSPopUpButton()
     private let processingLevelLabel = NSTextField(labelWithString: "")
@@ -9869,6 +9883,7 @@ private final class AppController: NSObject, NSWindowDelegate {
     private var processingLevelRow: NSGridRow?
     private var profileRow: NSGridRow?
     private var processingRow: NSGridRow?
+    private var scopeRow: NSGridRow?
     private let ultimateCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let verboseCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let shortestPathCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
@@ -9992,6 +10007,7 @@ private final class AppController: NSObject, NSWindowDelegate {
     private var privacyEnabled: Bool { DisplayPrivacy.enabled(in: preferences) }
 
     private var optionControls: [(NSButton, String)] { [
+        (excludeRegularCheck, "excludeRegular"), (verySlowCheck, "includeVerySlow"),
         (ultimateCheck, "ultimate"), (verboseCheck, "verbose"), (shortestPathCheck, "shortestPath"),
         (resumeCheck, "resume"), (freshCheck, "fresh"),
         (retryCheck, "retry"),
@@ -10278,16 +10294,21 @@ private final class AppController: NSObject, NSWindowDelegate {
         deleteSourceCheck.target = self
         deleteSourceCheck.action = #selector(deleteSourceChanged)
         deleteSourceCheck.state = preferences.bool(forKey: "PemiaDeleteSourceAfterProof") ? .on : .off
+        let scopeOptions = NSStackView(views: [excludeRegularCheck, verySlowCheck])
+        scopeOptions.orientation = .vertical
+        scopeOptions.alignment = .leading
         let grid = NSGridView(views: [
             [processingLevelLabel, modeRow],
             [operationLabel, operationPopup],
             [mediaLabel, processingPopup],
             [profileLabel, profilePopup],
+            [NSTextField(labelWithString: ""), scopeOptions],
             [deliveryLabel, deliveryChoice],
             [NSTextField(labelWithString: ""), deleteSourceCheck],
         ])
         processingLevelRow = grid.row(at: 0)
         profileRow = grid.row(at: 3)
+        scopeRow = grid.row(at: 4)
         operationRow = grid.row(at: 1)
         processingRow = grid.row(at: 2)
         grid.cell(atColumnIndex: 1, rowIndex: 0).xPlacement = .leading
@@ -10322,7 +10343,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         metadataSafetyLabel.maximumNumberOfLines = 3
 
         for control in [
-            ultimateCheck, verboseCheck, shortestPathCheck,
+            excludeRegularCheck, verySlowCheck, ultimateCheck, verboseCheck, shortestPathCheck,
             forceCheck, dryRunCheck, plainCheck, inPlaceCheck, watchCheck,
         ] {
             control.target = self
@@ -10813,6 +10834,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             restoreOptions(for: selectedOperation)
         }
         configurationChanged()
+        if sender === excludeRegularCheck || sender === verySlowCheck { updateWindowSize() }
     }
 
     @objc private func profileChanged() {
@@ -10821,6 +10843,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         preferences.set(profile.rawValue, forKey: DeliveryProfile.key)
         refreshOperationPopup()
         configurationChanged()
+        updateWindowSize()
     }
 
     @objc private func saveBesideChanged() {
@@ -10862,6 +10885,7 @@ private final class AppController: NSObject, NSWindowDelegate {
     @objc private func operationChanged() {
         restoreOptions(for: selectedOperation)
         configurationChanged()
+        updateWindowSize()
     }
 
     private func setDeveloperMode(_ enabled: Bool) {
@@ -11632,6 +11656,12 @@ private final class AppController: NSObject, NSWindowDelegate {
         }
         processingPopup.isEnabled = configurationControlsEnabled && capabilities.usesProcessingSelection
         processingRow?.isHidden = !capabilities.usesProcessingSelection
+        for (control, operation) in [(excludeRegularCheck, OperationMode.adjacent), (verySlowCheck, .fastVid)] {
+            control.isHidden = selectedOperation != operation
+            control.isEnabled = configurationControlsEnabled && !control.isHidden
+            if control.isHidden { control.state = .off }
+        }
+        scopeRow?.isHidden = excludeRegularCheck.isHidden && verySlowCheck.isHidden
         operationRow?.isHidden = selectedOperation == .adjacent
         advancedProcessing.setEnabled([.fastImgJxl, .fastVid, .distributionVid].contains(popupOperation), forSegment: 1)
         let stickerMode = selectedOperation == .fastImgAvif
@@ -11679,6 +11709,10 @@ private final class AppController: NSObject, NSWindowDelegate {
         }
         for control in [forceCheck, plainCheck, inPlaceCheck] {
             control.isEnabled = configurationControlsEnabled && capabilities.supportsStandardOptions
+        }
+        if selectedOperation == .adjacent, excludeRegularCheck.state == .on, deliveryChoice.selectedSegment == 2 {
+            forceCheck.state = .off
+            forceCheck.isEnabled = false
         }
         dryRunCheck.isEnabled = configurationControlsEnabled
         ultimateCheck.isHidden = !developerMode || !selectedOperation.supportsExploration
@@ -11745,11 +11779,13 @@ private final class AppController: NSObject, NSWindowDelegate {
         case .fastImgAvif:
             key = "metadata.meme_avif"
         case .fastVid:
-            key = "profile.apple-vid.help"
+            key = verySlowCheck.state == .on ? "option.vid_veryslow.help" : "profile.apple-vid.help"
         case .distributionVid:
             key = "profile.distribution-vid.help"
         case .fastVidMov:
             key = isFastImgPhotosSelection ? "metadata.fast_mov" : "metadata.fast_mov_local"
+        case .adjacent where excludeRegularCheck.state == .on:
+            key = "option.exclude_regular.help"
         case .adjacent, .mergeXmp:
             key = "metadata.jxl_overlay"
         case .restoreJpeg:
@@ -11826,6 +11862,8 @@ private final class AppController: NSObject, NSWindowDelegate {
             applyResumeDecision(fresh: false, to: &request, updateOptions: false)
         }
         request.advancedPhotos = selectedOperation == .adjacent && deliveryChoice.selectedSegment == 1
+        request.excludeRegular = excludeRegularCheck.state == .on
+        request.includeVerySlow = verySlowCheck.state == .on
         request.saveBesideSource = selectedOperation.isFastVid && deliveryChoice.selectedSegment == 2
         if selectedOperation.checkpointedMedia && !request.shortestPath {
             request.regularLocalDestination = deliveryChoice.selectedSegment == 2 ? "in-place" : "adjacent"
@@ -14093,6 +14131,12 @@ private final class AppController: NSObject, NSWindowDelegate {
         deleteSourceCheck.title = localized("home.delivery.delete_source")
         deleteSourceCheck.toolTip = localized("home.delivery.delete_source.help")
         deleteSourceCheck.setAccessibilityHelp(deleteSourceCheck.toolTip)
+        for (control, key) in [(excludeRegularCheck, "option.exclude_regular"), (verySlowCheck, "option.vid_veryslow")] {
+            control.title = localized(key)
+            control.toolTip = localized(key + ".help")
+            control.setAccessibilityLabel(control.title)
+            control.setAccessibilityHelp(control.toolTip)
+        }
         mediaLabel.stringValue = localized("field.media")
         operationLabel.stringValue = localized("field.operation")
         photosScopeLabel.stringValue = localized("field.photos_scope")
@@ -17174,6 +17218,18 @@ private final class AppController: NSObject, NSWindowDelegate {
         guard selectedOperation == .adjacent, processingPopup.indexOfSelectedItem == 1, freshCheck.state == .on, verboseCheck.state == .on else {
             throw HostError(message: "Saved options were lost after switching modes")
         }
+        let scopeKey = "PEMIA_ADVANCED_EXCLUDE_REGULAR"
+        guard excludeRegularCheck.isEnabled, excludeRegularCheck.state == .off,
+              try request().outputEnvironment[scopeKey] == nil else {
+            throw HostError(message: "Advanced IMG unexpectedly excluded regular files by default")
+        }
+        excludeRegularCheck.state = .on
+        optionChanged(excludeRegularCheck)
+        guard try request().outputEnvironment[scopeKey] == "1",
+              metadataSafetyLabel.stringValue == localized("option.exclude_regular.help"),
+              excludeRegularCheck.accessibilityHelp() == metadataSafetyLabel.stringValue else {
+            throw HostError(message: "Advanced IMG scope disagrees with the visible explanation")
+        }
         verboseCheck.state = .off
         optionChanged(verboseCheck)
         guard verboseCheck.state == .on, !verboseCheck.isEnabled, try request().verbose else {
@@ -17181,6 +17237,10 @@ private final class AppController: NSObject, NSWindowDelegate {
         }
         advancedProcessing.selectedSegment = 0
         advancedProcessingChanged()
+        guard excludeRegularCheck.isHidden, !excludeRegularCheck.isEnabled,
+              try request().outputEnvironment[scopeKey] == nil else {
+            throw HostError(message: "Advanced scope leaked into regular processing")
+        }
         shortestPathCheck.state = .off
         optionChanged(shortestPathCheck)
         setDeveloperMode(true)
@@ -17196,11 +17256,45 @@ private final class AppController: NSObject, NSWindowDelegate {
         guard reopened.shortestPathCheck.state == .off, reopened.watchCheck.state == .on else {
             throw HostError(message: "Fast-img options did not persist")
         }
+        reopened.targetField.stringValue = "/synthetic/videos"
+        reopened.advancedProcessing.selectedSegment = 1
+        reopened.advancedProcessingChanged()
+        reopened.processingPopup.selectItem(at: 2)
+        reopened.deliveryChoice.selectedSegment = 1
+        reopened.deliveryChanged()
+        let scopedVideo = try reopened.request()
+        guard reopened.excludeRegularCheck.state == .on, scopedVideo.processingMode == .videosOnly,
+              scopedVideo.advancedPhotos, scopedVideo.outputEnvironment[scopeKey] == "1" else {
+            throw HostError(message: "Advanced VID import lost the saved scope")
+        }
+        reopened.excludeRegularCheck.state = .off
+        reopened.optionChanged(reopened.excludeRegularCheck)
+        guard try reopened.request().outputEnvironment[scopeKey] == nil else {
+            throw HostError(message: "Advanced VID scope could not be reset")
+        }
         guard let gifItem = operationPopup.itemArray.first(where: { ($0.representedObject as? String) == OperationMode.fastVid.rawValue }) else {
             throw HostError(message: "Missing GIF operation")
         }
         operationPopup.select(gifItem)
         operationChanged()
+        let presetKey = "PEMIA_VID_VERYSLOW"
+        guard verySlowCheck.isEnabled, verySlowCheck.state == .off,
+              try request().outputEnvironment[presetKey] == nil else {
+            throw HostError(message: "Regular VID enabled veryslow by default")
+        }
+        verySlowCheck.state = .on
+        optionChanged(verySlowCheck)
+        guard try request().outputEnvironment[presetKey] == "1",
+              verySlowCheck.accessibilityHelp() == metadataSafetyLabel.stringValue else {
+            throw HostError(message: "VID Photos lost its optional lossless search or cost explanation")
+        }
+        advancedProcessing.selectedSegment = 1
+        advancedProcessingChanged()
+        guard verySlowCheck.isHidden, try request().outputEnvironment[presetKey] == nil else {
+            throw HostError(message: "Regular VID search leaked into advanced VID")
+        }
+        advancedProcessing.selectedSegment = 0
+        advancedProcessingChanged()
         guard !deliveryChoice.isHidden, deliveryChoice.isEnabled(forSegment: 1),
               shortestPathCheck.state == .on, try request().usesCheckpoint else {
             throw HostError(message: "GIF Photos selection is not visible or does not match the import request")
@@ -17210,6 +17304,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         operationChanged()
         let localGIF = try request()
         guard shortestPathCheck.state == .off, !localGIF.usesCheckpoint,
+              verySlowCheck.state == .on, localGIF.outputEnvironment[presetKey] == "1",
               !localGIF.resume, !localGIF.retry, !localGIF.fresh,
               !processingRequiresPhotosAutomation(localGIF), !preflightButton.isEnabled,
               !resumeCheck.isEnabled, !retryCheck.isEnabled else {
@@ -17219,6 +17314,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         profileChanged()
         let distributed = try request()
         guard selectedOperation == .distributionVid, shortestPathCheck.isHidden,
+              verySlowCheck.isHidden, distributed.outputEnvironment[presetKey] == nil,
               !distributed.shortestPath, !saveBesideCheck.isHidden,
               distributed.operationMode.explicitStrategyArguments == ["--strategy", "distribution-vid"],
               !operationPopup.itemArray.contains(where: { $0.representedObject as? String == OperationMode.legacyGif.rawValue }),

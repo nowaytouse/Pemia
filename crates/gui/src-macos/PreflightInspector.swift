@@ -919,6 +919,8 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
         case "source_leaf_symlink": return text("Source is a symbolic link; it is retained", "源文件是符号链接，原位保留", "元ファイルはシンボリックリンクのためそのまま保持")
         case "content_routed_to_video_worker": return text("Video content identified", "内容识别为视频", "内容を動画と識別")
         case "excluded_by_selected_media_filter": return text("Outside selected media filter", "不在选定媒体范围内", "選択したメディア範囲の対象外")
+        case "regular_scope_probe_failed": return text("Could not determine regular coverage. Original retained.", "无法确认常规模式是否覆盖，保留原件", "通常処理の対象か確認できず、元ファイルを保持")
+        case "covered_by_regular_processing": return text("Covered by regular processing", "常规模式已覆盖，本次不处理", "通常処理の対象のため除外")
         case "metadata_sidecar_not_a_separate_media_task": return text("Metadata, not a separate media task", "附属元数据，不单独转码", "付属メタデータ・単独の変換対象ではありません")
         case "non_media_source_retained_in_place": return text("Other file retained in place", "其他文件原位保留", "その他のファイルを元の場所に保持")
         default: return text("Copy only after successful adjacent processing", "相邻处理成功后才复制", "隣接処理の成功後にのみコピー")

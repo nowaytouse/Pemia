@@ -228,6 +228,10 @@ fn load(source: &Path, output: &Path) -> Result<WorkingCopyMarker> {
         marker.strategy == STRATEGY && marker.src_dir == source && marker.working_copy == output,
         "advanced Photos checkpoint belongs to another task"
     );
+    ensure!(
+        marker.advanced_exclude_regular == crate::delivery_codec_strategy::exclude_regular(),
+        "Advanced media scope changed. Restore the previous scope or start a new task."
+    );
     marker
         .validate_advanced_source_scope()
         .map_err(anyhow::Error::msg)?;
@@ -258,6 +262,7 @@ pub fn open(
         let mut marker = WorkingCopyMarker::new(source, output, 0).with_strategy(STRATEGY.into());
         marker.delete_source = Some(delete_source);
         marker.advanced_single_source.clone_from(&single);
+        marker.advanced_exclude_regular = crate::delivery_codec_strategy::exclude_regular();
         marker
             .validate_advanced_source_scope()
             .map_err(anyhow::Error::msg)?;

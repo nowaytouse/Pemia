@@ -4827,6 +4827,8 @@ pub enum FastImgEncodingParameters {
         prefer_mov: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         lossless_mov: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        veryslow: bool,
     },
     Jxl {
         jpeg_effort: u8,
@@ -4890,10 +4892,14 @@ impl FastImgProcessingContract {
     pub fn matches_current_settings(&self, current: &Self) -> bool {
         let mut effective = current.clone();
         if !self.admits_lossless_mov()
-            && let FastImgEncodingParameters::AppleVid { lossless_mov, .. } =
-                &mut effective.encoding
+            && let FastImgEncodingParameters::AppleVid {
+                lossless_mov,
+                veryslow,
+                ..
+            } = &mut effective.encoding
         {
             *lossless_mov = false;
+            *veryslow = false;
         }
         // Existing GIF imports keep the staged filenames bound to their saved Photos requests.
         if self.encoding == FastImgEncodingParameters::Gif
@@ -4937,6 +4943,11 @@ impl FastImgProcessingContract {
             return Err("Special media requires JXL or Apple VID".into());
         }
         match &self.encoding {
+            FastImgEncodingParameters::AppleVid {
+                veryslow: true,
+                lossless_mov: false,
+                ..
+            } => Err("The veryslow preset requires lossless MOV encoding".into()),
             FastImgEncodingParameters::AppleVid { .. }
                 if strategy == "apple-vid" && self.schema == 2 =>
             {
@@ -5302,6 +5313,9 @@ pub struct WorkingCopyMarker {
     /// File-scoped advanced tasks may place their private output beside this one file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advanced_single_source: Option<String>,
+    /// Older checkpoints always include the regular media scope.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub advanced_exclude_regular: bool,
     /// Naming policy bound before Photos import, so resume cannot change destinations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub photos_import_naming_policy: Option<String>,
@@ -5481,6 +5495,9 @@ pub fn validate_no_symlink_components(root: &Path, rel: &Path) -> Result<(), Str
 
 impl WorkingCopyMarker {
     pub fn validate_advanced_source_scope(&self) -> Result<(), String> {
+        if self.advanced_exclude_regular && self.strategy != "advanced-photos" {
+            return Err("advanced scope belongs to another task".into());
+        }
         if let Some(single) = &self.advanced_single_source {
             if self.strategy != "advanced-photos" {
                 return Err("single-file scope belongs to another task".into());
@@ -5546,6 +5563,7 @@ impl WorkingCopyMarker {
             retained_delivery_complete: false,
             advanced_source_inputs: BTreeMap::new(),
             advanced_single_source: None,
+            advanced_exclude_regular: false,
             error: None,
             strategy: "jxl".to_string(),
             metadata_policy_version: 0,

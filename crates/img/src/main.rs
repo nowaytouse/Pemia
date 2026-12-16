@@ -25,7 +25,10 @@ use foundation::batch::AdmittedImageFile;
 use foundation::batch::fast_img_scope::FastImgInputScope;
 use foundation::batch::history_source_set::{HISTORY_SOURCE_SET_PREFIX, HistorySourceSet};
 use foundation::common_utils::calculate_blake3_hash;
-use foundation::delivery_codec_strategy::{FastVidOriginal, resolve_cli_img_static_delivery};
+use foundation::delivery_codec_strategy::{
+    FastVidOriginal, RegularScope, covered_by_regular, exclude_regular,
+    resolve_cli_img_static_delivery,
+};
 #[cfg(test)]
 use foundation::fast_img::safe_delete_jpeg_source;
 use foundation::fast_img::{
@@ -349,6 +352,10 @@ fn run_img_command(
     else {
         unreachable!("run_img_command called with a non-run command");
     };
+    foundation::delivery_codec_strategy::check_advanced_overwrite(
+        force,
+        in_place || output.is_none(),
+    )?;
     let (input, base_dir) = canonicalize_img_run_roots(&input, base_dir.as_deref());
     let apple_compat = apple_compat && !no_apple_compat;
     let image_policy = &foundation::infra::runtime_config::active()
@@ -544,6 +551,14 @@ fn run_img_command(
     if input.is_file() {
         runtime_cli::check_tool_runtime()?;
         let conversion = foundation::progress_mode::with_deferred_skip_reporting(|| {
+            if exclude_regular() && covered_by_regular(&input)? {
+                RegularScope::Image.report_exclusion(&input);
+                return Ok(conversion_output_ignored(
+                    &input,
+                    "Covered by regular processing".to_owned(),
+                    std::fs::metadata(&input)?.len(),
+                ));
+            }
             auto_convert_single_file(&input, &config)
         });
         if conversion.is_err() {
@@ -1426,7 +1441,11 @@ impl AutoConvertConfig {
         runtime: Option<&foundation::runtime_config::RuntimeConfig>,
     ) -> anyhow::Result<String> {
         let settings = serde_json::to_vec(&(
-            "standard-img-delivery-v1",
+            if exclude_regular() {
+                "advanced-img-only-v1"
+            } else {
+                "standard-img-delivery-v1"
+            },
             self.output_dir
                 .as_deref()
                 .map(|p| p.as_os_str().as_encoded_bytes()),
@@ -2979,16 +2998,27 @@ mod conversion_result_adapter_tests {
         let _lock = super::FAST_IMG_TEST_ENV_LOCK
             .lock()
             .expect("shared CLI environment");
-        for kind in ["bmp", "rgba", "pbm", "pgm", "ppm", "tiff"] {
+        for kind in ["bmp", "v5", "rgba", "pbm", "pgm", "ppm", "tiff"] {
             let temp = tempfile::tempdir()?;
             let root = temp.path().canonicalize()?;
             let source = root.join("fixture.jpeg");
             match kind {
-                "bmp" => {
+                "bmp" | "v5" => {
                     let mut data = std::io::Cursor::new(Vec::new());
                     image::RgbImage::new(128, 96).write_to(&mut data, image::ImageFormat::Bmp)?;
                     data.get_mut()[38..42].copy_from_slice(&3780_i32.to_le_bytes());
                     data.get_mut()[42..46].copy_from_slice(&2835_i32.to_le_bytes());
+                    if kind == "v5" {
+                        let bytes = data.get_mut();
+                        bytes.splice(54..54, [0; 84]);
+                        let size = u32::try_from(bytes.len())?;
+                        bytes[2..6].copy_from_slice(&size.to_le_bytes());
+                        bytes[10] = 138;
+                        bytes[14] = 124;
+                        bytes[70..74].copy_from_slice(&0x7352_4742u32.to_le_bytes());
+                        bytes[74] = 1;
+                        bytes[122] = 2; // Relative colorimetric, distinct from the default.
+                    }
                     std::fs::write(&source, data.into_inner())?;
                 }
                 "rgba" => image::RgbaImage::from_fn(128, 96, |x, _| {
@@ -4131,20 +4161,24 @@ impl ImageBatchFinalization<'_> {
             && self.abort_reason.is_none()
             && let Some(output_dir) = self.config.output_dir.as_ref()
         {
-            log_detail!("");
-            foundation::log_static!(
-                info,
-                foundation::infra::static_logs::messages::COPYING_UNSUPPORTED
-            );
-            let unsupported_base = foundation::media_conversion_gate::base_dir_or_default(
-                self.config.base_dir.as_deref(),
-                "copy_unsupported_base",
-            );
-            foundation::siegfried::audit_unsupported_identities(
-                &foundation::collect_unsupported_files(unsupported_base, self.recursive),
-            );
-            let copy_result =
-                foundation::copy_unsupported_files(unsupported_base, output_dir, self.recursive);
+            let copy_result = if exclude_regular() {
+                foundation::file_copier::CopyResult::new()
+            } else {
+                log_detail!("");
+                foundation::log_static!(
+                    info,
+                    foundation::infra::static_logs::messages::COPYING_UNSUPPORTED
+                );
+                let unsupported_base = foundation::media_conversion_gate::base_dir_or_default(
+                    self.config.base_dir.as_deref(),
+                    "copy_unsupported_base",
+                );
+                foundation::siegfried::audit_unsupported_identities(
+                    &foundation::collect_unsupported_files(unsupported_base, self.recursive),
+                );
+
+                foundation::copy_unsupported_files(unsupported_base, output_dir, self.recursive)
+            };
             if copy_result.copied > 0 {
                 log_detail!(&format!("Copied {} unsupported files", copy_result.copied));
             }
@@ -4358,11 +4392,27 @@ fn auto_convert_directory(
 
     let mut img_candidates = foundation::IMAGE_EXTENSIONS_FOR_CONVERT.to_vec();
     img_candidates.extend_from_slice(&["mp4", "m4v", "mov", "mkv", "webm"]);
-    let admitted_files = foundation::collect_admitted_image_files_for_perceived_speed(
+    let mut admitted_files = foundation::collect_admitted_image_files_for_perceived_speed(
         input,
         &img_candidates,
         recursive,
     )?;
+    let total = admitted_files.len();
+    let filtered = RegularScope::Image.filter(&mut admitted_files, config.error_mode)?;
+    if total > 0 && admitted_files.is_empty() {
+        print_summary(
+            &filtered,
+            start_time.elapsed(),
+            foundation::report::ConvertedByteTotals::default(),
+            "Image Conversion",
+        );
+        anyhow::ensure!(
+            filtered.failed == 0,
+            "Regular IMG scope inspection failed for {} files",
+            filtered.failed
+        );
+        return Ok(());
+    }
     let files = admitted_files
         .iter()
         .map(|file| file.path().to_path_buf())
@@ -4394,7 +4444,6 @@ fn auto_convert_directory(
         tracing::trace!(target: "static_log", path = %path.display(), outcome = "queued", "batch_queue");
     }
 
-    let total = files.len();
     foundation::infra::static_logs::log_batch_start_audit("img", "Image Conversion", total);
     if total == 0 {
         foundation::log_detail!(&format!(
@@ -4422,7 +4471,7 @@ fn auto_convert_directory(
         log_detail!(&format!(
             "{} Discovery Audit: Pipeline setup initiated - scanned and identified {} files pending processing",
             foundation::infra::static_logs::messages::LABEL_METADATA,
-            total
+            files.len()
         ));
         log_detail!(
             "  Queue Strategy: deeper paths → fast JPEG/direct encodes → smaller files → lower resolution",
@@ -4470,10 +4519,15 @@ fn auto_convert_directory(
         None
     };
 
-    let counters = ImageBatchCounters::default();
+    let counters = ImageBatchCounters {
+        ignored: AtomicUsize::new(filtered.ignored),
+        failed: AtomicUsize::new(filtered.failed),
+        processed: AtomicUsize::new(filtered.total),
+        ..ImageBatchCounters::default()
+    };
     // Collect (path, reason) for every hard failure so we can enumerate them at
     // session end instead of asking the user to grep log shards.
-    let failed_paths = std::sync::Mutex::new(Vec::new());
+    let failed_paths = std::sync::Mutex::new(filtered.errors);
     let pause_controller = Arc::new(PauseController::new());
     let abort_requested = AtomicBool::new(false);
     let abort_reason = std::sync::Mutex::new(None::<String>);
@@ -4808,6 +4862,7 @@ fn fast_img_processing_contract(
         "apple-vid" => FastImgEncodingParameters::AppleVid {
             prefer_mov: config.execution.prefer_mov,
             lossless_mov: true,
+            veryslow: foundation::image::vid_delivery::lossless_mov::veryslow_enabled(),
         },
         _ => anyhow::bail!("unsupported fast-img strategy for processing contract: {strategy}"),
     };

@@ -164,14 +164,23 @@ struct SourceRaster {
 impl SourceRaster {
     fn read(source: &Path) -> Result<Self> {
         let format = detect_regular_file_format(source)?;
+        let mut bmp_intent = None;
         let (path, temp) = match format {
             FormatKind::Png => (source.to_owned(), None),
             FormatKind::Gif | FormatKind::Bmp | FormatKind::Pnm | FormatKind::Tiff => {
                 // Never use a decoder's first frame alone as evidence of a still.
-                ensure!(
-                    foundation::probe_fast_img_lossless_static(source)?,
-                    "{format:?} requires one complete lossless raster without protected extensions"
-                );
+                let evidence = prepare_lossless_pixel_input(source)?.with_context(|| {
+                    format!("{format:?} requires one complete lossless raster without protected extensions")
+                })?;
+                if let PixelInput::BmpSrgb(intent) = evidence {
+                    bmp_intent = Some(match intent {
+                        1 => png::SrgbRenderingIntent::Saturation,
+                        2 => png::SrgbRenderingIntent::RelativeColorimetric,
+                        4 => png::SrgbRenderingIntent::Perceptual,
+                        8 => png::SrgbRenderingIntent::AbsoluteColorimetric,
+                        _ => anyhow::bail!("Unknown BMP rendering intent"),
+                    });
+                }
                 let mut png = scratch(".png")?;
                 foundation::image_detection::open_image_with_limits(source)?
                     .write_to(&mut png, image::ImageFormat::Png)?;
@@ -199,7 +208,9 @@ impl SourceRaster {
             _ => anyhow::bail!("unsupported lossless pixel source: {format:?}"),
         };
         let (mut color, recovered_icc) = png_header(&path, format == FormatKind::Png)?;
-        if format == FormatKind::WebP {
+        if let Some(intent) = bmp_intent {
+            color.srgb = Some(intent);
+        } else if format == FormatKind::WebP {
             use image::ImageDecoder;
             let mut decoder =
                 image::codecs::webp::WebPDecoder::new(BufReader::new(File::open(source)?))?;
@@ -458,7 +469,7 @@ pub fn encode_fast_lossless_jxl(
     }
     let input = match (&pam, &prepared) {
         (Some(file), _) | (None, PixelInput::NormalizedPng(file)) => file.path(),
-        (None, PixelInput::Original) => raster.path.as_path(),
+        (None, PixelInput::Original | PixelInput::BmpSrgb(_)) => raster.path.as_path(),
     };
     let efforts = foundation::jxl_effort_policy::pixel_effort_candidates();
     let ((), _) = foundation::jxl_effort_policy::run_effort_search(
