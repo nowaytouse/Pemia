@@ -6918,6 +6918,131 @@ private func countStatusValue(in line: String) -> String? {
         .trimmingCharacters(in: .whitespaces)
 }
 
+// Keep the path-free worker evidence separate from editable settings and delivery receipts.
+private struct RunSettings {
+    static let featuresPrefix = "PEMIA_RUNTIME_FEATURES="
+    static let attemptPrefix = "PEMIA_MEDIA_REPAIR="
+    static let summaryPrefix = "PEMIA_MEDIA_REPAIR_SUMMARY="
+
+    struct Features: Decodable, Equatable {
+        enum Operation: String, Decodable {
+            case advanced_img, advanced_vid, regular_img, regular_vid, avif, restore_jpeg
+            var titleKey: String {
+                switch self {
+                case .advanced_img: "helpguide.advancedImg.title"
+                case .advanced_vid: "helpguide.advancedVid.title"
+                case .regular_img: "helpguide.routes.title"
+                case .regular_vid: "helpguide.video.title"
+                case .avif: "operation.fast_avif"
+                case .restore_jpeg: "operation.restore_jpeg"
+                }
+            }
+        }
+        enum Repair: String, Decodable { case strict, compatible = "same-semantics", repair, not_applicable }
+        let operation: Operation
+        let repair: Repair
+        let exclude_regular, extra_tools, merge_xmp, special_media, allow_lossy, extended_search: Bool
+        let size_tolerance_bytes: UInt64
+        let codec: String?
+
+        func lines(photos: Bool, profile: DeliveryProfile?) -> [String] {
+            func flag(_ key: String, _ on: Bool) -> String {
+                localized(key) + " " + localized(on ? "checkpoint.on" : "checkpoint.off")
+            }
+            var heading = localized("runSettings.active", localized(operation.titleKey))
+            if let codec, ["hevc", "av1", "jxl", "avif"].contains(codec) {
+                heading += " · " + codec.uppercased()
+            }
+            var lines = [heading]
+            if operation == .advanced_img || operation == .advanced_vid {
+                lines.append(flag("option.exclude_regular", exclude_regular))
+                lines.append(flag("option.allow_lossy", allow_lossy) + " · " + flag("option.ultimate", extended_search))
+            }
+            if operation == .advanced_img {
+                lines.append(localized("settings.value." + repair.rawValue) + " · "
+                    + localized(extra_tools ? "settings.value.fallback" : "settings.value.single"))
+            } else {
+                lines.append(localized("runSettings.noRepair"))
+            }
+            if operation != .avif && operation != .restore_jpeg && !(operation == .regular_vid && profile == .distribution) {
+                if operation != .regular_vid || photos {
+                    lines.append(flag("settings.mergeXmp", merge_xmp))
+                }
+                lines.append(flag("settings.specialMedia", special_media))
+            }
+            if operation != .restore_jpeg && operation != .regular_vid {
+                lines.append(localized("settings.imgSizeTolerance") + " "
+                    + (size_tolerance_bytes == 0 ? localized("checkpoint.off") : "\(size_tolerance_bytes) B"))
+            }
+            return lines
+        }
+    }
+
+    var profile: DeliveryProfile?
+    var features: [Features] = []
+    var attempts: [String: Int] = [:]
+    var summarized = false
+    var incomplete = false
+
+    mutating func ingest(_ line: String) -> Bool {
+        if line.hasPrefix(Self.featuresPrefix) {
+            let payload = Data(line.dropFirst(Self.featuresPrefix.count).utf8)
+            guard let item = try? JSONDecoder().decode(Features.self, from: payload),
+                  (item.operation == .advanced_img) == (item.repair != .not_applicable) else {
+                incomplete = true
+                return true
+            }
+            if !features.contains(item) {
+                if features.count < 6 { features.append(item) } else { incomplete = true }
+            }
+        } else if line.hasPrefix(Self.attemptPrefix) {
+            let token = String(line.dropFirst(Self.attemptPrefix.count))
+            guard !summarized, Self.actions.contains(token) else { incomplete = true; return true }
+            attempts[token, default: 0] += 1
+        } else if line.hasPrefix(Self.summaryPrefix) {
+            let payload = Data(line.dropFirst(Self.summaryPrefix.count).utf8)
+            guard let counts = try? JSONDecoder().decode([String: Int].self, from: payload),
+                  counts.allSatisfy({ Self.actions.contains($0.key) && $0.value >= 0 && $0.value <= Int.max / Self.actions.count }),
+                  attempts.allSatisfy({ counts[$0.key, default: 0] >= $0.value }) else {
+                incomplete = true
+                return true
+            }
+            attempts = counts
+            summarized = true
+        } else { return false }
+        return true
+    }
+
+    private static let actions = ["jpeg_orientation", "jpeg_tail", "jpeg_reconstruction", "icc_d50",
+                                  "imagemagick", "ffmpeg", "jpegtran", "exiftool"]
+    var attemptCount: Int { attempts.values.reduce(0, +) }
+    func text(request: ProcessorRequest?) -> String {
+        var sections: [String] = []
+        let photos = request?.shortestPath == true || request?.advancedPhotos == true
+        if let request, request.operationMode.checkpointedMedia || request.operationMode == .adjacent {
+            let beside = request.inPlace || request.regularLocalDestination == "in-place"
+            let destination = photos ? "home.delivery.photos" : beside ? "home.delivery.in_place" : "home.delivery.adjacent"
+            let initial = [profile?.title, localized(destination), localized("home.delivery.delete_source")
+                + " " + localized(request.deleteSource ? "checkpoint.on" : "checkpoint.off")]
+            sections.append(localized("runSettings.request", initial.compactMap { $0 }.joined(separator: " · ")))
+        }
+        for feature in features {
+            sections.append(feature.lines(photos: photos, profile: profile).joined(separator: "\n"))
+        }
+        if attemptCount > 0 {
+            let details = Self.actions.compactMap { action -> String? in
+                guard let count = attempts[action], count > 0 else { return nil }
+                return localized("runSettings." + action) + " × \(count)"
+            }
+            sections.append(localized("runSettings.observed") + "\n" + details.joined(separator: " · "))
+        } else if summarized && !incomplete && features.contains(where: { $0.operation == .advanced_img }) {
+            sections.append(localized("runSettings.none"))
+        }
+        if incomplete || features.isEmpty { sections.append(localized("runSettings.incomplete")) }
+        return sections.joined(separator: "\n\n")
+    }
+}
+
 private struct ImgStartupAdmission {
     static let prefix = "MFB_IMG_ADMISSION_BLOCKED="
     struct Event: Decodable, Equatable {
@@ -8944,6 +9069,9 @@ private final class ProcessLogBackpressure: @unchecked Sendable {
             guard let failure = try? HistoryFileFailure.decode(raw) else { return .control }
             return hasSeriousProcessingDiagnostic(failure.message) ? .control : .diagnostic
         }
+        if raw.hasPrefix(RunSettings.featuresPrefix) || raw.hasPrefix(RunSettings.summaryPrefix) {
+            return .control
+        }
         if raw.hasPrefix("MFB_") || raw.hasPrefix(AdvancedPhotosReceipt.prefix) || raw.hasPrefix("[PHOTOS PROFILE]")
             || raw.hasPrefix("[PHOTOS PROGRESS]") || countStatusValue(in: raw) != nil
             || raw.hasPrefix("Integrity:") || raw.hasPrefix("Integrity Issues:")
@@ -9952,6 +10080,9 @@ private final class AppController: NSObject, NSWindowDelegate {
     private let backupPrivacyLabel = NSTextField(labelWithString: "")
     private let logScroll = NSScrollView()
     private let logDetailsButton = NSButton(title: "", target: nil, action: nil)
+    private let runSettingsButton = NSButton()
+    private let runSettingsPopover = NSPopover()
+    private var runSettings = RunSettings()
     private let mainLayout = NSStackView()
     private var logDetailsExpanded = false
     private var processEndedWithError = false
@@ -10510,7 +10641,12 @@ private final class AppController: NSObject, NSWindowDelegate {
         copyVisibleLogButton.action = #selector(copyVisibleLog)
         copyVisibleLogButton.bezelStyle = .inline
         copyVisibleLogButton.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)
-        let logToolbar = NSStackView(views: [logDetailsButton, copyVisibleLogButton])
+        runSettingsButton.target = self
+        runSettingsButton.action = #selector(showRunSettings)
+        runSettingsButton.bezelStyle = .inline
+        runSettingsButton.imagePosition = .imageLeading
+        runSettingsButton.image = NSImage(systemSymbolName: "list.bullet.rectangle", accessibilityDescription: nil)
+        let logToolbar = NSStackView(views: [logDetailsButton, runSettingsButton, copyVisibleLogButton])
         logToolbar.orientation = .horizontal
         logToolbar.spacing = 10
 
@@ -10986,6 +11122,9 @@ private final class AppController: NSObject, NSWindowDelegate {
         refreshLatestDiagnostics()
         fileProgress = FileStageProgress()
         toolSnapshot = ToolSnapshotPresentation()
+        runSettingsPopover.close()
+        runSettingsPopover.contentViewController = nil
+        runSettings = RunSettings()
         startupAdmission = ImgStartupAdmission()
         startupAdmissionHasConflict = false
         refreshToolSnapshot()
@@ -11620,6 +11759,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             failedRetryAvailabilityInvalid = false
             sawFailedRetryDecision = false
             clearBatchLog()
+            if request.operationMode != .fastImgAvif { runSettings.profile = DeliveryProfile.saved(preferences) }
             try host.setControlState("running")
             let choices = ["strict", "quick", "skip"]
             let savedChoice = preferences.string(forKey: "PemiaVerificationChoice") ?? "strict"
@@ -11999,6 +12139,7 @@ private final class AppController: NSObject, NSWindowDelegate {
 
     private func appendLog(_ text: String, captureDiagnostics: Bool = true,
                            now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        var settingsChanged = false
         var latestChanged = false
         var progressChanged = false
         var replacePresentation = false
@@ -12010,6 +12151,10 @@ private final class AppController: NSObject, NSWindowDelegate {
         if text.hasSuffix("\n"), !rawLines.isEmpty { rawLines.removeLast() }
         for line in rawLines {
             let control = LogTone.message(line)
+            if runSettings.ingest(control) {
+                settingsChanged = true
+                continue
+            }
             if batchResults.ingestAdvancedPhotos(control, request: lastRequest, runID: workerExecution.confirmedRunID) {
                 if developerMode { displayLines.append(line) }
                 continue
@@ -12292,6 +12437,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             }
         }
         let displayLevel = DiagnosticLevel.saved(DiagnosticLevel.guiKey, preferences)
+        if settingsChanged { refreshRunSettings() }
         let displayText = displayLines.filter(displayLevel.shows).joined(separator: "\n")
         privateLines = privateLines.filter(displayLevel.shows)
         if progressChanged { refreshFileProgress(now: now) }
@@ -12447,6 +12593,50 @@ private final class AppController: NSObject, NSWindowDelegate {
         }
     }
 
+    private func refreshRunSettings() {
+        runSettingsButton.isHidden = runSettings.features.isEmpty && !runSettings.incomplete && runSettings.attemptCount == 0
+        guard !runSettingsButton.isHidden else { return }
+        var title = localized("runSettings.title")
+        if runSettings.attemptCount > 0 {
+            title += " · " + localized("runSettings.attempts", String(runSettings.attemptCount))
+        } else if runSettings.features.contains(where: { $0.repair == .repair }) {
+            title += " · " + localized("runSettings.allowed")
+        }
+        runSettingsButton.title = title
+        runSettingsButton.setAccessibilityLabel(title)
+        let text = runSettings.text(request: lastRequest)
+        runSettingsButton.toolTip = text
+        runSettingsButton.setAccessibilityHelp(text)
+        if let scroll = runSettingsPopover.contentViewController?.view as? NSScrollView,
+           let view = scroll.documentView as? NSTextView {
+            view.string = text
+        }
+    }
+
+    @objc private func showRunSettings() {
+        if runSettingsPopover.isShown { runSettingsPopover.close(); return }
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 430, height: 250))
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        let view = NSTextView(frame: scroll.bounds)
+        view.textContainer?.widthTracksTextView = true
+        view.textContainerInset = NSSize(width: 12, height: 12)
+        view.isEditable = false
+        view.isSelectable = true
+        view.drawsBackground = false
+        view.font = .systemFont(ofSize: NSFont.systemFontSize * interfaceScale)
+        view.textColor = .labelColor
+        view.setAccessibilityLabel(localized("runSettings.title"))
+        view.string = runSettings.text(request: lastRequest)
+        scroll.documentView = view
+        let controller = NSViewController()
+        controller.view = scroll
+        runSettingsPopover.contentViewController = controller
+        runSettingsPopover.contentSize = scroll.frame.size
+        runSettingsPopover.behavior = .transient
+        runSettingsPopover.show(relativeTo: runSettingsButton.bounds, of: runSettingsButton, preferredEdge: .maxY)
+    }
+
     @objc private func toggleLogDetails() {
         logDetailsExpanded.toggle()
         updateLogPresentation()
@@ -12455,6 +12645,7 @@ private final class AppController: NSObject, NSWindowDelegate {
     }
 
     private func updateLogPresentation() {
+        refreshRunSettings()
         refreshCountStatus()
         logScroll.isHidden = !logDetailsExpanded
         statusLabel.isHidden = !batchOverview.isHidden
@@ -16680,6 +16871,33 @@ private final class AppController: NSObject, NSWindowDelegate {
         toggleDisplayPrivacy()
         guard !privacyEnabled, logView.string.contains(ordinary), !targetField.isHidden else {
             throw HostError(message: "Turning display privacy off lost the retained original presentation")
+        }
+        let settings = #"PEMIA_RUNTIME_FEATURES={"operation":"advanced_img","exclude_regular":true,"repair":"repair","extra_tools":true,"merge_xmp":true,"special_media":true,"allow_lossy":false,"extended_search":true,"size_tolerance_bytes":0,"path":"private-filename"}"#
+        appendLog(settings)
+        toggleDisplayPrivacy()
+        guard !runSettingsButton.isHidden, runSettingsButton.title.contains(localized("runSettings.allowed")),
+              let detail = runSettingsButton.toolTip,
+              detail.contains(localized("option.exclude_regular") + " " + localized("checkpoint.on")),
+              !detail.contains("private-filename"), !detail.contains(localized("runSettings.none")),
+              !logView.string.contains(RunSettings.featuresPrefix) else {
+            throw HostError(message: "Effective processing scope was hidden, leaked a path or inferred repair activity")
+        }
+        appendLog("PEMIA_MEDIA_REPAIR=ffmpeg")
+        guard runSettings.attemptCount == 1 else { throw HostError(message: "Live repair evidence was lost") }
+        appendLog(#"PEMIA_MEDIA_REPAIR_SUMMARY={"ffmpeg":2}"#)
+        guard runSettingsButton.title.contains(localized("runSettings.attempts", "2")),
+              runSettingsButton.toolTip?.contains("FFmpeg × 2") == true else {
+            throw HostError(message: "Final repair counts omitted or duplicated live attempts")
+        }
+        clearBatchLog()
+        guard runSettingsButton.isHidden, runSettings.attemptCount == 0 else {
+            throw HostError(message: "Previous repair settings survived a new batch")
+        }
+        appendLog(#"PEMIA_RUNTIME_FEATURES={"operation":"regular_vid","exclude_regular":false,"repair":"not_applicable","extra_tools":false,"merge_xmp":true,"special_media":true,"allow_lossy":false,"extended_search":false,"size_tolerance_bytes":0}"#)
+        appendLog("PEMIA_MEDIA_REPAIR_SUMMARY={}")
+        guard let regular = runSettingsButton.toolTip, regular.contains(localized("runSettings.noRepair")),
+              !regular.contains(localized("runSettings.none")), !regular.contains(localized("option.exclude_regular")) else {
+            throw HostError(message: "Regular VID showed advanced repair or exclusion controls")
         }
     }
 

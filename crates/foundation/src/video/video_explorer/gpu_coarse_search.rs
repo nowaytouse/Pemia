@@ -1491,10 +1491,8 @@ impl ExploreQualityVerifier<'_> {
             crate::infra::static_logs::messages::LABEL_PHASE_3,
             "Measuring final-product VMAF-Y and PSNR-UV (search metrics are telemetry only)..."
         );
-        let vmaf_y =
-            super::ssim_calculator::calculate_vmaf_y(self.input, self.output, sample_rate)?;
-        let psnr_uv =
-            super::ssim_calculator::calculate_psnr_uv(self.input, self.output, sample_rate)?;
+        let (vmaf_y, psnr_uv) =
+            super::ssim_calculator::quality_pair(self.input, self.output, sample_rate)?;
 
         let (source_cambi, cambi, contour) = if small {
             crate::log_info!(
@@ -2331,6 +2329,16 @@ impl FineTuneEncoder<'_> {
         mode: AnimatedExplorationEncodeMode,
         encode_preset: EncoderPreset,
     ) -> Result<u64> {
+        self.render(crf, mode, encode_preset)?;
+        self.wait_for_output_size()
+    }
+
+    fn render(
+        &self,
+        crf: f32,
+        mode: AnimatedExplorationEncodeMode,
+        encode_preset: EncoderPreset,
+    ) -> Result<()> {
         let crf = encoder_crf(self.encoder, crf);
         let apply_segment_vf = self.should_apply_segment_sampling(mode);
         let vf_for_encode = self.vf_args_for_mode(mode);
@@ -2371,7 +2379,7 @@ impl FineTuneEncoder<'_> {
             verify_svt_crf(&diagnostic, crf)?;
         }
         Self::cleanup_stderr_log(&stderr_path, "after success");
-        self.wait_for_output_size()
+        Ok(())
     }
 
     fn should_apply_segment_sampling(&self, mode: AnimatedExplorationEncodeMode) -> bool {
@@ -3366,8 +3374,7 @@ impl<'a> CpuFineTuneSession<'a> {
 
         let mut gpu_ultimate_metrics_str = String::new();
         if self.ultimate_mode {
-            let vmaf = super::ssim_calculator::calculate_vmaf_y(self.input, self.output, 6)?;
-            let psnr_uv = super::ssim_calculator::calculate_psnr_uv(self.input, self.output, 6)?;
+            let (vmaf, psnr_uv) = super::ssim_calculator::quality_pair(self.input, self.output, 6)?;
             if let (Some(v), Some((u, v_score))) = (vmaf, psnr_uv) {
                 let chroma_avg = f64::midpoint(u, v_score);
                 gpu_ultimate_metrics_str = format!("VMAF:{v:.2} UV:{chroma_avg:.2}");
@@ -3613,10 +3620,8 @@ impl<'a> CpuFineTuneSession<'a> {
                     let mut quality_plateau = false;
                     let mut metrics_measured = false;
 
-                    let vmaf =
-                        super::ssim_calculator::calculate_vmaf_y(self.input, self.output, 6)?;
-                    let psnr_uv =
-                        super::ssim_calculator::calculate_psnr_uv(self.input, self.output, 6)?;
+                    let (vmaf, psnr_uv) =
+                        super::ssim_calculator::quality_pair(self.input, self.output, 6)?;
 
                     if let (Some(v), Some((u, v_score))) = (vmaf, psnr_uv) {
                         metrics_measured = true;
@@ -4184,9 +4189,8 @@ impl<'a> CpuFineTuneSession<'a> {
                 && !is_effectively_compressed
                 && (pure_media_size_pct < 120.0_f64 || self.iterations < 2)
             {
-                let vmaf = super::ssim_calculator::calculate_vmaf_y(self.input, self.output, 6)?;
-                let psnr_uv =
-                    super::ssim_calculator::calculate_psnr_uv(self.input, self.output, 6)?;
+                let (vmaf, psnr_uv) =
+                    super::ssim_calculator::quality_pair(self.input, self.output, 6)?;
 
                 if let (Some(v), Some((u, v_score))) = (vmaf, psnr_uv) {
                     let chroma_avg = f64::midpoint(u, v_score);
@@ -4395,9 +4399,8 @@ impl<'a> CpuFineTuneSession<'a> {
             let mut current_psnr_val = None;
 
             if self.ultimate_mode {
-                let vmaf = super::ssim_calculator::calculate_vmaf_y(self.input, self.output, 6)?;
-                let psnr_uv =
-                    super::ssim_calculator::calculate_psnr_uv(self.input, self.output, 6)?;
+                let (vmaf, psnr_uv) =
+                    super::ssim_calculator::quality_pair(self.input, self.output, 6)?;
 
                 if let (Some(v), Some((u, v_score))) = (vmaf, psnr_uv) {
                     let chroma_avg = f64::midpoint(u, v_score);
@@ -4742,9 +4745,8 @@ impl<'a> CpuFineTuneSession<'a> {
                 consecutive_successes += 1_i32;
 
                 let mut metrics_info = String::new();
-                let vmaf = super::ssim_calculator::calculate_vmaf_y(self.input, self.output, 6)?;
-                let psnr_uv =
-                    super::ssim_calculator::calculate_psnr_uv(self.input, self.output, 6)?;
+                let (vmaf, psnr_uv) =
+                    super::ssim_calculator::quality_pair(self.input, self.output, 6)?;
                 if let (Some(v), Some((u, v_score))) = (vmaf, psnr_uv) {
                     let chroma_avg = f64::midpoint(u, v_score);
                     metrics_info = format!(" │ VMAF:{v:.2} UV:{chroma_avg:.2}");
@@ -4929,7 +4931,12 @@ impl<'a> CpuFineTuneSession<'a> {
     }
 
     fn encode_final_domain(&mut self, crf: f32) -> Result<u64> {
-        let size = self.fine_tune_encoder.encode_full(
+        self.render_final_domain(crf)?;
+        self.fine_tune_encoder.wait_for_output_size()
+    }
+
+    fn render_final_domain(&mut self, crf: f32) -> Result<()> {
+        self.fine_tune_encoder.render(
             crf,
             AnimatedExplorationEncodeMode::FullTimeline,
             self.final_output_preset,
@@ -4940,7 +4947,7 @@ impl<'a> CpuFineTuneSession<'a> {
             preset: self.final_output_preset,
         });
         self.iterations = self.iterations.saturating_add(1);
-        Ok(size)
+        Ok(())
     }
 
     const fn classify_final_domain_size(&self, size: u64) -> ProbeOutcome<u64, String> {
@@ -5384,16 +5391,19 @@ impl<'a> CpuFineTuneSession<'a> {
         let saved = self.rendered_candidate;
         fs::rename(self.output, backup)?;
         let _guard = crate::conversion::TempOutputGuard::new(backup.to_owned());
-        let size = self.encode_final_domain(crf)?;
-        if self.candidate_fits(size) {
-            if let Some(probe) = verifier.probe_result
-                && let Some(frame) =
-                    super::ssim_calculator::retry_contour(self.input, self.output, probe)?
-            {
-                crate::log_detail!(&format!(
-                    "Rejected CRF {crf:.2}: new contour at frame {frame}"
-                ));
-            } else {
+        self.render_final_domain(crf)?;
+        // A new contour alone disqualifies this retry. Never use this shortcut
+        // as acceptance evidence or as a size estimate for a future probe.
+        if let Some(probe) = verifier.probe_result
+            && let Some(frame) =
+                super::ssim_calculator::retry_contour(self.input, self.output, probe)?
+        {
+            crate::log_detail!(&format!(
+                "Rejected CRF {crf:.2}: new contour at frame {frame}. Packet scan unnecessary"
+            ));
+        } else {
+            let size = self.fine_tune_encoder.wait_for_output_size()?;
+            if self.candidate_fits(size) {
                 let mut result = self.build_result(crf, size, source, false)?;
                 let banding = verifier.verify(&mut result, self.encoder)?;
                 if result.quality_passed.is_passed() {

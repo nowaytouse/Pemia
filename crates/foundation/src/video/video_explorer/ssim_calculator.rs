@@ -520,6 +520,25 @@ pub fn calculate_vmaf_y(
     output: &Path,
     sample_rate: usize,
 ) -> anyhow::Result<Option<f64>> {
+    Ok(measure_vmaf(input, output, sample_rate, false)?.0)
+}
+
+type QualityPair = (Option<f64>, Option<(f64, f64)>);
+
+pub(super) fn quality_pair(
+    input: &Path,
+    output: &Path,
+    sample_rate: usize,
+) -> anyhow::Result<QualityPair> {
+    measure_vmaf(input, output, sample_rate, true)
+}
+
+fn measure_vmaf(
+    input: &Path,
+    output: &Path,
+    sample_rate: usize,
+    chroma: bool,
+) -> anyhow::Result<QualityPair> {
     let sample_filter = if sample_rate > 1 {
         format!("select='not(mod(n\\,{sample_rate}))',setpts=N/FRAME_RATE/TB,")
     } else {
@@ -529,16 +548,23 @@ pub fn calculate_vmaf_y(
     let n_threads = num_cpus_capped();
     let (target_width, target_height) = resolve_common_metric_dimensions(input, output)?;
 
-    // Always use 8-bit yuv420p for VMAF calculation compatibility
-    // VMAF models are trained on 8-bit content
+    // Preserve the input order for each metric while sharing the same decoded frames.
+    let normalize =
+        format!("{sample_filter}scale={target_width}:{target_height}:flags=bicubic,format=yuv420p");
+    let (dis, reference, psnr) = if chroma {
+        (",split[duv]", ",split[ruv]", ";[ruv][duv]psnr")
+    } else {
+        ("", "", "")
+    };
     let filter = format!(
-        "[0:v]{sample_filter}scale={target_width}:{target_height}:flags=bicubic,\
-         format=yuv420p[dis];[1:v]{sample_filter}scale={target_width}:{target_height}:\
-         flags=bicubic,format=yuv420p[ref];[dis][ref]libvmaf=shortest=true:ts_sync_mode=nearest:\
-         n_threads={n_threads}:log_fmt=json:log_path=/dev/stdout",
+        "[0:v]{normalize}{dis}[dis];[1:v]{normalize}{reference}[ref];\
+         [dis][ref]libvmaf=shortest=true:ts_sync_mode=nearest:\
+         n_threads={n_threads}:log_fmt=json:log_path=/dev/stdout{psnr}",
     );
 
     let result = crate::ffmpeg_builder::FfmpegBuilder::new()
+        .arg("-xerror")
+        .arg("-nostats")
         .input(output)
         .input(input)
         .arg("-filter_complex")
@@ -552,7 +578,13 @@ pub fn calculate_vmaf_y(
     match result {
         Ok(out) => {
             if out.status.success() {
-                return parse_vmaf_mean_from_json(&String::from_utf8_lossy(&out.stdout));
+                let vmaf = parse_vmaf_mean_from_json(&String::from_utf8_lossy(&out.stdout))?;
+                let uv = if chroma {
+                    parse_psnr_uv(out.status, &String::from_utf8_lossy(&out.stderr))?
+                } else {
+                    None
+                };
+                return Ok((vmaf, uv));
             }
             let stderr = String::from_utf8_lossy(&out.stderr);
             crate::log_failure!(

@@ -393,8 +393,12 @@ fn main() -> anyhow::Result<()> {
         runtime.config.img.allow_size_tolerance && runtime.config.img.size_tolerance_bytes > 0;
     let configured_codec = runtime.config.vid.codec;
     let force_ms_ssim_long = runtime.config.vid.force_ms_ssim_long;
-    if matches!(&cli.command, Commands::Run { .. }) {
-        runtime.emit_history_marker_if_session("vid")?;
+    if let Commands::Run { ultimate, .. } = &cli.command {
+        use foundation::runtime_config::{MediaOperation, RunFeatures};
+        runtime.emit_history_marker_if_session(RunFeatures::advanced(
+            MediaOperation::AdvancedVid,
+            *ultimate,
+        ))?;
     }
     foundation::runtime_config::install(runtime.config)?;
     foundation::init_ghost_mode().context("Failed to initialize ghost mode")?;

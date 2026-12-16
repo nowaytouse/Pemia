@@ -712,6 +712,104 @@ pub struct LoadedConfig {
     pub source_chain: BTreeMap<String, Vec<String>>,
 }
 
+/// User operation and child-only controls. Regular VID shares the IMG worker.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaOperation {
+    RegularImg,
+    RegularVid,
+    AdvancedImg,
+    AdvancedVid,
+    Avif,
+    RestoreJpeg,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct RunFeatures {
+    operation: MediaOperation,
+    exclude_regular: bool,
+    allow_lossy: bool,
+    merge_xmp: bool,
+    special_media: bool,
+    extended_search: bool,
+}
+
+impl RunFeatures {
+    #[must_use]
+    pub fn advanced(operation: MediaOperation, extended_search: bool) -> Self {
+        let policy = crate::delivery_codec_strategy::advanced_regular_policy();
+        Self {
+            operation,
+            exclude_regular: crate::delivery_codec_strategy::exclude_regular(),
+            allow_lossy: policy.allow_lossy,
+            merge_xmp: policy.merge_xmp,
+            special_media: policy.special_media,
+            extended_search,
+        }
+    }
+
+    #[must_use]
+    pub fn regular(strategy: &str, config: &RuntimeConfig) -> Self {
+        Self {
+            operation: match strategy {
+                "jxl" => MediaOperation::RegularImg,
+                "avif" => MediaOperation::Avif,
+                "restore-jpeg" => MediaOperation::RestoreJpeg,
+                _ => MediaOperation::RegularVid,
+            },
+            exclude_regular: false,
+            allow_lossy: false,
+            merge_xmp: matches!(strategy, "jxl" | "apple-vid" | "gif" | "hevc-mov")
+                && config.execution.merge_xmp,
+            special_media: matches!(strategy, "jxl" | "apple-vid")
+                && config.execution.special_media,
+            extended_search: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn pipeline(self) -> &'static str {
+        if matches!(self.operation, MediaOperation::AdvancedVid) {
+            "vid"
+        } else {
+            "img"
+        }
+    }
+
+    /// Only settings usable by this operation, without paths or input values.
+    #[must_use]
+    pub fn log_receipt(self, config: &RuntimeConfig) -> Value {
+        use MediaOperation::{AdvancedImg, AdvancedVid, Avif, RegularImg, RegularVid, RestoreJpeg};
+        let mut value = json!(self);
+        value["repair"] = if self.operation == AdvancedImg {
+            json!(config.img.fallback_policy)
+        } else {
+            json!("not_applicable")
+        };
+        value["extra_tools"] = json!(
+            self.operation == AdvancedImg
+                && config.img.fallback_policy == FallbackPolicy::Repair
+                && config.tools.policy == ToolPolicy::Fallback
+        );
+        value["codec"] = match self.operation {
+            AdvancedVid => json!(config.vid.codec),
+            RegularImg => json!("jxl"),
+            Avif => json!("avif"),
+            _ => Value::Null,
+        };
+        value["size_tolerance_bytes"] = json!(if config.img.allow_size_tolerance
+            && !matches!(self.operation, RegularVid | RestoreJpeg)
+        {
+            config.img.size_tolerance_bytes
+        } else {
+            0
+        });
+        value
+    }
+}
+
 pub fn record_source(
     sources: &mut BTreeMap<String, String>,
     source_chain: &mut BTreeMap<String, Vec<String>>,
@@ -861,20 +959,17 @@ impl LoadedConfig {
 
     fn write_history_marker(
         &self,
-        pipeline: &str,
+        features: RunFeatures,
         session_id: Option<&OsStr>,
         output: &mut impl Write,
     ) -> Result<()> {
         if session_id.is_none_or(OsStr::is_empty) {
             return Ok(());
         }
-        ensure!(
-            matches!(pipeline, "img" | "vid"),
-            "unknown processing pipeline"
-        );
         let marker = json!({
             "schema_version": 1,
-            "pipeline": pipeline,
+            "pipeline": features.pipeline(),
+            "features": features,
             "package_version": env!("CARGO_PKG_VERSION"),
             "config": &self.config,
             "sources": &self.sources,
@@ -889,17 +984,20 @@ impl LoadedConfig {
             .context("flush effective runtime configuration history marker")
     }
 
-    pub fn emit_history_marker_if_session(&self, pipeline: &str) -> Result<()> {
+    pub fn emit_history_marker_if_session(&self, features: RunFeatures) -> Result<()> {
         let session_id = std::env::var_os("MFB_SESSION_ID");
         self.write_history_marker(
-            pipeline,
+            features,
             session_id.as_deref(),
             &mut std::io::stdout().lock(),
         )?;
-        if session_id.as_deref().is_some_and(|id| !id.is_empty())
-            && matches!(pipeline, "img" | "vid")
-        {
+        if session_id.as_deref().is_some_and(|id| !id.is_empty()) {
             crate::process_runner::enable_session_encoder_receipts();
+        } else {
+            crate::log_eprintln!(
+                "Effective media features: {}",
+                features.log_receipt(&self.config)
+            );
         }
         Ok(())
     }
@@ -1834,6 +1932,38 @@ mod tests {
     }
 
     #[test]
+    fn media_repair_uses_effective_route_and_tool_scope() {
+        let mut config = RuntimeConfig::default();
+        config.img.fallback_policy = FallbackPolicy::Repair;
+        config.tools.policy = ToolPolicy::Single;
+        config.photos.album_name = Some("private-album".into());
+        let advanced = RunFeatures::advanced(MediaOperation::AdvancedImg, true);
+        assert_eq!(advanced.log_receipt(&config)["repair"], "repair");
+        assert_eq!(advanced.log_receipt(&config)["extra_tools"], false);
+        config.tools.policy = ToolPolicy::Fallback;
+        assert_eq!(advanced.log_receipt(&config)["extra_tools"], true);
+        for (route, name) in [
+            (
+                RunFeatures::advanced(MediaOperation::AdvancedVid, false),
+                "advanced_vid",
+            ),
+            (RunFeatures::regular("apple-vid", &config), "regular_vid"),
+            (RunFeatures::regular("jxl", &config), "regular_img"),
+            (RunFeatures::regular("avif", &config), "avif"),
+            (
+                RunFeatures::regular("restore-jpeg", &config),
+                "restore_jpeg",
+            ),
+        ] {
+            let receipt = route.log_receipt(&config);
+            assert_eq!(receipt["operation"], name);
+            assert_eq!(receipt["repair"], "not_applicable");
+            assert_eq!(receipt["extra_tools"], false);
+            assert!(!receipt.to_string().contains("private-album"));
+        }
+    }
+
+    #[test]
     fn history_marker_uses_resolved_values_only_for_launcher_sessions() -> Result<()> {
         let mut loaded = LoadedConfig {
             config: RuntimeConfig::default(),
@@ -1848,10 +1978,11 @@ mod tests {
             "CLI",
         );
         let mut output = Vec::new();
-        loaded.write_history_marker("img", None, &mut output)?;
-        loaded.write_history_marker("img", Some(OsStr::new("")), &mut output)?;
+        let features = RunFeatures::regular("jxl", &loaded.config);
+        loaded.write_history_marker(features, None, &mut output)?;
+        loaded.write_history_marker(features, Some(OsStr::new("")), &mut output)?;
         assert_eq!(output, [] as [u8; 0]);
-        loaded.write_history_marker("img", Some(OsStr::new("session")), &mut output)?;
+        loaded.write_history_marker(features, Some(OsStr::new("session")), &mut output)?;
         let line = std::str::from_utf8(&output)?;
         let marker: Value = serde_json::from_str(
             line.strip_prefix("MFB_HISTORY_CONFIG=")
@@ -1860,6 +1991,7 @@ mod tests {
         )?;
         assert_eq!(marker["schema_version"], 1);
         assert_eq!(marker["pipeline"], "img");
+        assert_eq!(marker["features"]["operation"], "regular_img");
         assert_eq!(marker["package_version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(marker["config"]["performance"]["mode"], "tight");
         assert_eq!(marker["sources"]["performance.mode"], "CLI");
@@ -1884,7 +2016,11 @@ mod tests {
             source_chain: BTreeMap::new(),
         };
         let error = loaded
-            .write_history_marker("vid", Some(OsStr::new("session")), &mut BrokenOutput)
+            .write_history_marker(
+                RunFeatures::advanced(MediaOperation::AdvancedVid, false),
+                Some(OsStr::new("session")),
+                &mut BrokenOutput,
+            )
             .err()
             .context("stdout error was not propagated")?;
         assert!(

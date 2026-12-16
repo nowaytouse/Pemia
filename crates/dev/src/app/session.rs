@@ -736,6 +736,11 @@ impl AppSession {
         policy["img"] = processor_history_counts(&summary.img, summary.has_image_stats());
         policy["vid"] = processor_history_counts(&summary.vid, summary.has_video_stats());
         let policy_line = format!("MFB_RUN_POLICY_REPORT={policy}");
+        // Keep the native status independent of the size of the detailed policy record.
+        println!(
+            "PEMIA_MEDIA_REPAIR_SUMMARY={}",
+            policy["media_repair_attempts"]
+        );
         println!("{policy_line}");
         let mut file = fs::OpenOptions::new()
             .create(true)

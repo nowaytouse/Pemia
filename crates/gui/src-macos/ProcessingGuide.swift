@@ -3,7 +3,7 @@ import AppKit
 @MainActor
 final class ProcessingGuideController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate {
     private static let sections: [(String, Int)] = [
-        ("policy", 4), ("routes", 4), ("video", 4), ("advancedImg", 4), ("advancedVid", 4),
+        ("policy", 4), ("routes", 4), ("video", 4), ("firstRun", 4), ("advancedImg", 4), ("advancedVid", 4),
         ("metadata", 5), ("search", 5), ("safety", 4), ("results", 5), ("tools", 5), ("history", 4),
     ]
     private let text: (String) -> String
@@ -278,6 +278,12 @@ final class ProcessingGuideController: NSWindowController, NSTableViewDataSource
             try require(window.styleMask.contains(.closable)
                 && window.standardWindowButton(.closeButton) != nil,
                 "Processing guide standard close control is missing")
+            controller.show(relativeTo: nil, topic: "firstRun")
+            for key in ["option.exclude_regular", "home.delivery.adjacent", "home.delivery.delete_source",
+                        "option.allow_lossy", "runSettings.title"] {
+                try require(controller.textView.string.contains(translate(key)),
+                    "First run guide is missing the current control name: \(language)/\(key)")
+            }
             controller.show(relativeTo: nil, topic: "tools")
             try require(controller.textView.string.hasPrefix(translate("helpguide.tools.title")),
                 "Recovery guide shortcut did not select the tools topic")

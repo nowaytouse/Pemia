@@ -601,6 +601,17 @@ enum FallbackResult {
     Exhausted(std::result::Result<std::process::Output, JxlDirectEncodeError>),
 }
 
+fn record_media_repair(action: &'static str) {
+    tracing::info!(action, "IMG media repair attempted");
+    if std::env::var_os("MFB_SESSION_ID").is_some_and(|id| !id.is_empty()) {
+        // A closed diagnostics pipe must not interrupt a conversion in progress.
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stdout().lock(),
+            format_args!("PEMIA_MEDIA_REPAIR={action}\n"),
+        );
+    }
+}
+
 fn perform_icc_d50_retry(
     input: &Path,
     actual_input: &Path,
@@ -624,6 +635,7 @@ fn perform_icc_d50_retry(
         input,
         "ICC D50 rounding anomaly; retrying with patched profile",
     );
+    record_media_repair("icc_d50");
     let patched_icc = match foundation::jxl_utils::extract_icc_with_d50_patch(input) {
         Ok(patched) => patched,
         Err(err) => {
@@ -711,7 +723,7 @@ fn try_pipeline_recovery_fallbacks(context: JxlRecoveryFallbackContext<'_>) -> F
         foundation::media_conversion_gate::delivery_jxl_path_fallback_audit(
             "cjxl_external_recovery_disabled",
             input,
-            "cjxl failed; ImageMagick/FFmpeg recovery requires --allow_expert_options",
+            "cjxl failed. Recovery with ImageMagick or FFmpeg requires Advanced IMG repair and alternate tools",
         );
         return FallbackResult::Exhausted(original_result);
     }
@@ -725,6 +737,7 @@ fn try_pipeline_recovery_fallbacks(context: JxlRecoveryFallbackContext<'_>) -> F
             "grayscale ICC mismatch; using ImageMagick fallback",
         );
 
+        record_media_repair("imagemagick");
         if foundation::jxl_utils::try_imagemagick_fallback_with_effort(
             input,
             temp_output,
@@ -750,6 +763,7 @@ fn try_pipeline_recovery_fallbacks(context: JxlRecoveryFallbackContext<'_>) -> F
     // that policy in one closure so a new fallback cannot accidentally skip
     // the health and size checks.
     let try_imagemagick_fallback = || {
+        record_media_repair("imagemagick");
         if foundation::jxl_utils::try_imagemagick_fallback_with_effort(
             input,
             temp_output,
@@ -803,6 +817,7 @@ fn try_pipeline_recovery_fallbacks(context: JxlRecoveryFallbackContext<'_>) -> F
         .format("image2pipe")
         .output_pipe(); // output to pipe
 
+    record_media_repair("ffmpeg");
     let ffmpeg_result = ffmpeg_builder
         .build()
         .stdout(Stdio::piped())
@@ -2556,6 +2571,9 @@ fn run_cjxl_jpeg_encode_with_plan_mode(
     allow_jpeg_reconstruction: Option<u8>,
     mode: JpegLosslessTranscodePlanMode,
 ) -> anyhow::Result<foundation::process_runner::ProcessOutput> {
+    if allow_jpeg_reconstruction == Some(0) {
+        record_media_repair("jpeg_reconstruction");
+    }
     run_cjxl_jpeg_encode_with_plan_observed(
         input,
         temp_output,
@@ -2692,6 +2710,7 @@ fn run_jpegtran_layer(
     copy_mode: &str,
     optimize: bool,
 ) -> anyhow::Result<foundation::process_runner::ProcessOutput> {
+    record_media_repair("jpegtran");
     let mut command = std::process::Command::new("jpegtran");
     command.arg("-copy").arg(copy_mode);
     if optimize {
@@ -2712,6 +2731,7 @@ fn run_exiftool_restore_all_metadata(
     source: &Path,
     target: &Path,
 ) -> anyhow::Result<foundation::process_runner::ProcessOutput> {
+    record_media_repair("exiftool");
     let mut builder = foundation::ExiftoolBuilder::new();
     builder
         .overwrite_original()
@@ -2897,7 +2917,10 @@ fn run_standard_jpeg_lossless_fallback(
 
     let (source_to_use, _guard): (std::path::PathBuf, Option<tempfile::NamedTempFile>) =
         match foundation::jxl_utils::strip_jpeg_tail_to_temp(input) {
-            Ok(Some((cleaned, guard))) => (cleaned, Some(guard)),
+            Ok(Some((cleaned, guard))) => {
+                record_media_repair("jpeg_tail");
+                (cleaned, Some(guard))
+            }
             Ok(None) => (input.to_path_buf(), None),
             Err(err) => {
                 foundation::media_conversion_gate::delivery_jxl_path_fallback_audit(
@@ -3379,6 +3402,7 @@ fn convert_jpeg_to_jxl_inner(
         && let Some(bytes) =
             foundation::image_jpeg_analysis::jpeg_orientation_reference(&input_bytes)
     {
+        record_media_repair("jpeg_orientation");
         let mut file =
             foundation::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
                 "jpeg_orientation_reference",
@@ -3501,6 +3525,7 @@ fn convert_jpeg_to_jxl_inner(
         let (source_to_use, _guard): (std::path::PathBuf, Option<tempfile::NamedTempFile>) =
             match foundation::jxl_utils::strip_jpeg_tail_to_temp(input) {
                 Ok(Some((cleaned, guard))) => {
+                    record_media_repair("jpeg_tail");
                     if options.verbose() {
                         log_detail!(
                             foundation::infra::static_logs::messages::JXL_STRIPPED_TAIL_RETRY
@@ -6094,6 +6119,7 @@ fn encode_jxl_probe_observed(
             effort
         ));
         let mut verified_payload = None;
+        record_media_repair("imagemagick");
         foundation::jxl_utils::try_imagemagick_fallback_observed(
             input,
             output,

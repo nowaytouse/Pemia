@@ -67,6 +67,16 @@ fn has_contour(src: &[u8], dst: &[u8], width: usize, height: usize) -> bool {
                     next[x][sign + 2] = extend(sign + 2);
                 }
                 if next[x][sign + 2] >= 6 || next[x][sign] >= along.div_ceil(4).max(12) {
+                    tracing::debug!(
+                        axis = if stride == 1 { "x" } else { "y" },
+                        edge_after = x,
+                        scan_line = y,
+                        step_16bit = left.abs_diff(right),
+                        source_step_16bit = luma(src, 2).abs_diff(luma(src, 3)),
+                        support = next[x][sign],
+                        repeated_support = next[x][sign + 2],
+                        "Native luma step detected. Visibility not established"
+                    );
                     return true;
                 }
             }
@@ -170,6 +180,13 @@ mod tests {
             }
             assert!(super::super::calculate_cambi(&src, 1).is_err());
             let (a, b, first) = super::super::small_movie_banding(&src, &src, w, h)?;
+            for rate in [1, 6] {
+                let pair = super::super::quality_pair(&src, &dst, rate)?;
+                let vmaf = super::super::calculate_vmaf_y(&src, &dst, rate)?;
+                let uv = super::super::calculate_psnr_uv(&src, &dst, rate)?;
+                assert!(pair.0.is_some() && pair.1.is_some());
+                assert_eq!(pair, (vmaf, uv));
+            }
             assert_eq!((a.to_bits(), first), (b.to_bits(), None));
             assert_eq!(
                 super::super::small_movie_banding(&src, &dst, w, h)?.2,
@@ -205,6 +222,25 @@ mod tests {
             assert_eq!(has_contour(&flat, &step, 64, 64), expected);
         }
     }
+    #[test]
+    fn local_quantization_step_requires_connected_support() {
+        let mut src = vec![170u16 * 257; 64 * 64];
+        let mut dst = src.clone();
+        let plane = |samples: &[u16]| {
+            samples
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        for y in 0..6 {
+            for (x, v) in [173, 173, 172, 171, 170, 170].into_iter().enumerate() {
+                src[y * 64 + x] = v * 257;
+                dst[y * 64 + x] = if x < 3 { 173 * 257 } else { 170 * 257 };
+            }
+            assert_eq!(has_contour(&plane(&src), &plane(&dst), 64, 64), y == 5);
+        }
+    }
+
     #[test]
     fn reference_guard_detects_new_horizontal_and_vertical_steps() -> Result<()> {
         for axis in [true, false] {

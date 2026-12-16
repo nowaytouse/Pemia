@@ -703,6 +703,10 @@ impl GpuAccel {
 
     /// Prints GPU detection information to stderr.
     pub fn print_detection_info(&self) {
+        if !hardware_search_allowed(std::env::var_os("PEMIA_GPU_SEARCH").as_deref()) {
+            info!(target: "gpu_detection", "CPU-only search selected. Hardware probe disabled");
+            return;
+        }
         let diagnostics = Self::last_probe_diagnostics();
         if !crate::progress_mode::is_verbose_mode() {
             if self.enabled {

@@ -65,6 +65,7 @@ use foundation::pipeline::verification::{
     write_marker_atomic,
 };
 use foundation::quality_matcher::SourceCodec;
+use foundation::runtime_config::{MediaOperation, RunFeatures};
 use foundation::{
     ModernLossyStaticCandidate, PauseController, Summary, check_dangerous_directory,
     disk_full_pause_reason, log_detail, log_failure, log_fatal, log_hint, log_skip, log_stat,
@@ -805,7 +806,10 @@ fn main_inner() -> anyhow::Result<()> {
             .is_some_and(|original| original != FastVidOriginal::AppleVid)
         {
             // This route only reads media. Skip delivery locks, tools, and persistent task state.
-            resolved.emit_history_marker_if_session("img")?;
+            resolved.emit_history_marker_if_session(RunFeatures::regular(
+                options.strategy,
+                &resolved.config,
+            ))?;
             foundation::infra::runtime_config::install(resolved.config)?;
             foundation::ctrlc_guard::init();
             options.planned_scope = cli.planned_fast_img_scope.as_deref();
@@ -816,11 +820,21 @@ fn main_inner() -> anyhow::Result<()> {
     let _production_lease = command_requires_production_lease(&cli.command)
         .then(foundation::production_lock::acquire_production_lease)
         .transpose()?;
-    if matches!(
-        &cli.command,
-        Commands::Run { .. } | Commands::FastImg { .. } | Commands::RestoreJpeg { .. }
-    ) {
-        resolved.emit_history_marker_if_session("img")?;
+    let features = match &cli.command {
+        Commands::Run { ultimate, .. } => Some(RunFeatures::advanced(
+            MediaOperation::AdvancedImg,
+            *ultimate,
+        )),
+        Commands::FastImg { strategy, .. } => {
+            Some(RunFeatures::regular(strategy, &resolved.config))
+        }
+        Commands::RestoreJpeg { .. } => {
+            Some(RunFeatures::regular("restore-jpeg", &resolved.config))
+        }
+        _ => None,
+    };
+    if let Some(features) = features {
+        resolved.emit_history_marker_if_session(features)?;
     }
     foundation::infra::runtime_config::install(resolved.config)?;
     foundation::ctrlc_guard::init();
