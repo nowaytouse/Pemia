@@ -50,8 +50,8 @@ pub struct LibraryAssetRecord {
     /// Adjacent XMP BLAKE3 proven inside the Photos-delivered original.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xmp_sidecar_blake3: Option<String>,
-    /// A verified MP4 to MOV stream copy with no sidecar. Also bound to the
-    /// matching submission and its archive preference when reading a checkpoint.
+    /// Historical key for a verified MOV delivery without XMP. The input hash
+    /// and contract determine whether to recheck packet copy or decoded samples.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mov_stream_copy: bool,
     /// Source quarantine digest for a byte-identical Fast VID original (historical field name).
@@ -4825,6 +4825,8 @@ pub enum FastImgEncodingParameters {
         // Tasks created before MOV normalization always retained the MP4 container.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         prefer_mov: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        lossless_mov: bool,
     },
     Jxl {
         jpeg_effort: u8,
@@ -4849,8 +4851,26 @@ impl FastImgProcessingContract {
     pub const fn prefers_mov(&self) -> bool {
         matches!(
             self.encoding,
-            FastImgEncodingParameters::AppleVid { prefer_mov: true }
+            FastImgEncodingParameters::AppleVid {
+                prefer_mov: true,
+                ..
+            }
         )
+    }
+
+    #[must_use]
+    pub const fn admits_lossless_mov(&self) -> bool {
+        matches!(
+            self.encoding,
+            FastImgEncodingParameters::AppleVid {
+                lossless_mov: true,
+                ..
+            }
+        )
+    }
+
+    pub(crate) const fn allows_staged_mov(&self) -> bool {
+        self.prefers_mov() || self.admits_lossless_mov()
     }
 
     #[must_use]
@@ -4869,6 +4889,12 @@ impl FastImgProcessingContract {
     #[must_use]
     pub fn matches_current_settings(&self, current: &Self) -> bool {
         let mut effective = current.clone();
+        if !self.admits_lossless_mov()
+            && let FastImgEncodingParameters::AppleVid { lossless_mov, .. } =
+                &mut effective.encoding
+        {
+            *lossless_mov = false;
+        }
         // Existing GIF imports keep the staged filenames bound to their saved Photos requests.
         if self.encoding == FastImgEncodingParameters::Gif
             && effective.encoding == self.encoding
@@ -5796,7 +5822,7 @@ impl WorkingCopyMarker {
             && self
                 .processing_contract
                 .as_ref()
-                .is_some_and(FastImgProcessingContract::prefers_mov)
+                .is_some_and(FastImgProcessingContract::allows_staged_mov)
             && let Some(history) = self.photos_submission_history()
         {
             for (index, intent) in history.intents.iter().enumerate() {

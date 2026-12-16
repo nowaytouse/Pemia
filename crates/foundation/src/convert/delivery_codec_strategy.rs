@@ -159,7 +159,7 @@ impl RegularLocalDestination {
     }
 }
 
-/// Original resources handled by Fast VID without encoding.
+/// Regular VID selection, including legacy original-only checkpoints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FastVidOriginal {
     AppleVid,
@@ -181,7 +181,7 @@ impl FastVidOriginal {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::AppleVid => "GIF / HEVC hvc1 (MOV/MP4)",
+            Self::AppleVid => "GIF / HEVC hvc1 (MOV/MP4) / lossless MOV",
             Self::AnimatedGif => "GIF",
             Self::HevcMov => "HEVC hvc1 (MOV/MP4)",
         }

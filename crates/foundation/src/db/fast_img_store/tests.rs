@@ -431,7 +431,10 @@ fn mov_stream_copy_needs_matching_submission_after_reload() -> Result<()> {
     marker.photos_import_naming_policy = full.photos_import_naming_policy.take();
     let mut contract = full.processing_contract.take().unwrap();
     contract.schema = 2;
-    contract.encoding = FastImgEncodingParameters::AppleVid { prefer_mov: true };
+    contract.encoding = FastImgEncodingParameters::AppleVid {
+        prefer_mov: true,
+        lossless_mov: false,
+    };
     marker.processing_contract = Some(contract);
     let mut intent = full.photos_submission_history().unwrap().intents[1].clone();
     intent.source_rel = "clip.mp4".into();
@@ -451,9 +454,17 @@ fn mov_stream_copy_needs_matching_submission_after_reload() -> Result<()> {
     assert_eq!(restored, marker);
     restored.tier2_imported_assets[0].library_blake3 = Some(digest(b"wrong movie"));
     assert!(restored.validate_library_asset_receipts_unique().is_err());
-    marker.processing_contract.as_mut().unwrap().encoding =
-        FastImgEncodingParameters::AppleVid { prefer_mov: false };
+    marker.processing_contract.as_mut().unwrap().encoding = FastImgEncodingParameters::AppleVid {
+        prefer_mov: false,
+        lossless_mov: false,
+    };
     assert!(marker.validate_library_asset_receipts_unique().is_err());
+    marker.processing_contract.as_mut().unwrap().encoding = FastImgEncodingParameters::AppleVid {
+        prefer_mov: false,
+        lossless_mov: true,
+    };
+    write_marker(&marker)?;
+    assert_eq!(read_marker(&marker.working_copy)?, marker);
     Ok(())
 }
 

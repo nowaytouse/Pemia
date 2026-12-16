@@ -1,8 +1,7 @@
 use crate::ExiftoolBuilder;
 use crate::builder_base::ToolBuilder;
-use crate::path_safety::{exiftool_path_arg, safe_path_arg};
+use crate::path_safety::safe_path_arg;
 use anyhow::{Context, Result, bail, ensure};
-use quick_xml::events::Event;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -12,6 +11,7 @@ use walkdir::WalkDir;
 
 const EXCLUDED_EXTENSIONS: &[&str] = &[
     "xmp",
+    "aae",
     "txt",
     "md",
     "json",
@@ -52,21 +52,6 @@ const EXCLUDED_EXTENSIONS: &[&str] = &[
 #[inline]
 fn is_potential_media(ext: &str) -> bool {
     !EXCLUDED_EXTENSIONS.contains(&ext.to_lowercase().as_str())
-}
-
-fn is_regular_non_symlink(path: &Path) -> bool {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata.is_file() && !metadata.file_type().is_symlink(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => {
-            crate::media_conversion_gate::delivery_metadata_path_audit(
-                "xmp_candidate_stat",
-                path,
-                format!("cannot inspect candidate while matching XMP sidecar: {error}"),
-            );
-            false
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -154,6 +139,8 @@ pub(crate) const fn xmp_rewrite_requires_immutable_container(
             | FormatKind::Heif
             | FormatKind::WebP
             | FormatKind::Jp2
+            | FormatKind::Psd
+            | FormatKind::Gif
             | FormatKind::Unknown
     )
 }
@@ -744,692 +731,59 @@ impl XmpMerger {
         Ok(xmp_files)
     }
 
-    fn read_parent_paths(parent: &Path) -> Option<Vec<PathBuf>> {
-        let entries = match std::fs::read_dir(parent) {
-            Ok(entries) => entries,
-            Err(err) => {
-                crate::media_conversion_gate::delivery_metadata_path_audit(
-                    "delivery_metadata_xmp",
-                    parent,
-                    format!(
-                        "XMP Audit: Failed to read directory {}: {}",
-                        parent.display(),
-                        err
-                    ),
-                );
-                return None;
-            }
-        };
-
-        let mut paths = Vec::new();
-        for entry in entries {
-            match entry {
-                Ok(entry) => paths.push(entry.path()),
-                Err(err) => {
-                    crate::media_conversion_gate::delivery_metadata_path_audit(
-                        "delivery_metadata_xmp",
-                        parent,
-                        format!(
-                            "XMP Audit: Failed to read directory entry in {}: {}",
-                            parent.display(),
-                            err
-                        ),
-                    );
-                }
-            }
-        }
-
-        Some(paths)
-    }
-
-    fn extract_xmp_metadata(xmp_path: &Path, _log_level: LogLevel) -> Result<XmpFile> {
-        let xmp_data = std::fs::read(xmp_path)
-            .with_context(|| format!("Failed to read XMP file: {}", xmp_path.display()))?;
-
-        let mut xmp_info = XmpFile {
-            path: xmp_path.to_path_buf(),
-            document_id: None,
-            derived_from: None,
-            source: None,
-        };
-
-        let mut reader = quick_xml::reader::Reader::from_reader(xmp_data.as_slice());
-        reader.config_mut().trim_text(true);
-
-        loop {
-            match reader.read_event() {
-                Ok(Event::Start(e) | Event::Empty(e)) => {
-                    for attr in e.attributes() {
-                        let attr = attr.with_context(|| {
-                            format!("Failed to parse XMP attribute in {}", xmp_path.display())
-                        })?;
-                        let local_name = attr.key.local_name();
-                        let name_ref = local_name.as_ref();
-
-                        let target = if name_ref.as_bytes().windows(10).any(|w| w == b"DocumentID")
-                        {
-                            Some("DocumentID")
-                        } else if name_ref.as_bytes().windows(11).any(|w| w == b"DerivedFrom") {
-                            Some("DerivedFrom")
-                        } else if name_ref.as_bytes().windows(6).any(|w| w == b"Source") {
-                            Some("Source")
-                        } else {
-                            None
-                        };
-                        let Some(target) = target else {
-                            continue;
-                        };
-
-                        let unescaped = attr
-                            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                            .with_context(|| {
-                            format!(
-                                "Failed to normalize XMP attribute {target} in {}",
-                                xmp_path.display()
-                            )
-                        })?;
-                        let val_str = unescaped.as_ref();
-                        match target {
-                            "DocumentID" => xmp_info.document_id = Some(val_str.to_string()),
-                            "DerivedFrom" => xmp_info.derived_from = Some(val_str.to_string()),
-                            "Source" => xmp_info.source = Some(val_str.to_string()),
-                            _ => unreachable!("target enumerated above"),
-                        }
-                    }
-                }
-                Ok(Event::Eof) => break,
-                Err(err) => {
-                    bail!(
-                        "Failed to parse XMP XML from {}: {}",
-                        xmp_path.display(),
-                        err
-                    );
-                }
-                _ => (),
-            }
-        }
-
-        // Fallback to exiftool only if native parsing found nothing
-        if xmp_info.document_id.is_none()
-            && xmp_info.derived_from.is_none()
-            && xmp_info.source.is_none()
-        {
-            let mut command = crate::ExiftoolBuilder::new()
-                .arg("-charset")
-                .arg("filename=utf8")
-                .arg("-api")
-                .arg("windowsunicode=1")
-                .arg("-api")
-                .arg("LargeFileSupport=1")
-                .arg("-s3")
-                .arg("-DocumentID")
-                .arg("-DerivedFrom")
-                .arg("-Source")
-                .arg("-OriginalDocumentID")
-                .arg(exiftool_path_arg(xmp_path).as_ref())
-                .build();
-            let command_line = crate::common_utils::format_command_for_audit(&command);
-            let output = command.output().context("Failed to run exiftool")?;
-            crate::infra::logging::log_captured_process_output(
-                &command_line,
-                output.status,
-                &String::from_utf8_lossy(&output.stdout),
-                &String::from_utf8_lossy(&output.stderr),
-            );
-
-            if !output.status.success() {
-                let diagnostic = crate::infra::logging::combined_tool_output(
-                    &String::from_utf8_lossy(&output.stdout),
-                    &String::from_utf8_lossy(&output.stderr),
-                );
-                bail!(
-                    crate::infra::static_logs::messages::MSG_XMP_EXTRACT_FAIL
-                        .replacen("{}", &xmp_path.display().to_string(), 1)
-                        .replacen(
-                            "{}",
-                            if diagnostic.is_empty() {
-                                "no diagnostic output"
-                            } else {
-                                diagnostic.as_str()
-                            },
-                            1,
-                        )
-                );
-            }
-
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let lines: Vec<&str> = stdout.lines().collect();
-
-            xmp_info.document_id = lines
-                .first()
-                .map(std::string::ToString::to_string)
-                .filter(|s| !s.is_empty());
-            xmp_info.derived_from = lines
-                .get(1)
-                .map(std::string::ToString::to_string)
-                .filter(|s| !s.is_empty());
-            xmp_info.source = lines
-                .get(2)
-                .map(std::string::ToString::to_string)
-                .filter(|s| !s.is_empty());
-        }
-
-        Ok(xmp_info)
-    }
-
-    fn is_uuid_filename(name: &str) -> bool {
-        let parts: Vec<&str> = name.split('-').collect();
-        if parts.len() != 5 {
-            return false;
-        }
-        let expected_lens = [8, 4, 4, 4, 12];
-        parts
-            .iter()
-            .zip(expected_lens.iter())
-            .all(|(part, &len)| part.len() == len && part.chars().all(|c| c.is_ascii_hexdigit()))
-    }
-
-    fn find_direct_match(xmp_path: &Path) -> Option<PathBuf> {
-        let xmp_str = xmp_path.to_string_lossy();
-        if xmp_str.to_lowercase().ends_with(".xmp") {
-            let base = &xmp_str[..xmp_str.len() - 4];
-            let base_path = PathBuf::from(base);
-            if is_regular_non_symlink(&base_path) {
-                return Some(base_path);
-            }
-        }
-        None
-    }
-
-    fn find_same_name_different_ext(xmp_path: &Path) -> Option<PathBuf> {
-        let parent = xmp_path.parent()?;
-        let xmp_stem_raw = xmp_path.file_stem()?.to_string_lossy().to_lowercase();
-
-        let xmp_root_stem = crate::media_conversion_gate::path_stem_root_segment(&xmp_stem_raw);
-
-        for path in Self::read_parent_paths(parent)? {
-            if !is_regular_non_symlink(&path) {
-                continue;
-            }
-
-            let file_stem_raw = match path.file_stem() {
-                Some(s) => s.to_string_lossy().to_lowercase(),
-                None => continue,
-            };
-
-            let file_root_stem =
-                crate::media_conversion_gate::path_stem_root_segment(&file_stem_raw);
-
-            let ext = match path.extension() {
-                Some(e) => e.to_string_lossy().to_lowercase(),
-                None => continue,
-            };
-
-            if (file_stem_raw == xmp_stem_raw || file_root_stem == xmp_root_stem)
-                && is_potential_media(&ext)
-            {
-                return Some(path);
-            }
-        }
-        None
-    }
-
-    fn find_case_insensitive(xmp_path: &Path) -> Option<PathBuf> {
-        let parent = xmp_path.parent()?;
-        let xmp_stem = xmp_path.file_stem()?.to_string_lossy().to_lowercase();
-
-        for path in Self::read_parent_paths(parent)? {
-            if !is_regular_non_symlink(&path) {
-                continue;
-            }
-
-            let file_stem = match path.file_stem() {
-                Some(stem) => stem.to_string_lossy().to_lowercase(),
-                None => continue,
-            };
-            let ext = match path.extension() {
-                Some(e) => e.to_string_lossy().to_lowercase(),
-                None => continue,
-            };
-
-            if file_stem == xmp_stem && is_potential_media(&ext) {
-                return Some(path);
-            }
-        }
-        None
-    }
-
-    fn find_fuzzy_match(xmp_path: &Path) -> Option<PathBuf> {
-        let parent = xmp_path.parent()?;
-        let stem = xmp_path.file_stem()?.to_string_lossy();
-
-        let normalized_stem = Self::normalize_filename(&stem);
-        let root_normalized_stem =
-            Self::normalize_filename(crate::media_conversion_gate::path_stem_root_segment(&stem));
-
-        if normalized_stem.is_empty() {
-            return None;
-        }
-
-        for path in Self::read_parent_paths(parent)? {
-            if !is_regular_non_symlink(&path) {
-                continue;
-            }
-
-            let ext = match path.extension() {
-                Some(e) => e.to_string_lossy().to_lowercase(),
-                None => continue,
-            };
-
-            if !is_potential_media(&ext) {
-                continue;
-            }
-
-            let file_stem = match path.file_stem() {
-                Some(stem) => stem.to_string_lossy(),
-                None => continue,
-            };
-            let normalized_file = Self::normalize_filename(&file_stem);
-            let root_normalized_file = Self::normalize_filename(
-                crate::media_conversion_gate::path_stem_root_segment(&file_stem),
-            );
-
-            if normalized_file == normalized_stem || root_normalized_file == root_normalized_stem {
-                return Some(path);
-            }
-        }
-        None
-    }
-
-    fn normalize_filename(name: &str) -> String {
-        name.chars()
-            .filter(|c| c.is_alphanumeric())
-            .collect::<String>()
-            .to_lowercase()
-    }
-
-    fn find_by_xmp_reference_scan(xmp_path: &Path) -> Option<PathBuf> {
-        let parent = xmp_path.parent()?;
-        let xmp_filename = xmp_path.file_name()?.to_string_lossy();
-
-        for path in Self::read_parent_paths(parent)? {
-            if !is_regular_non_symlink(&path) {
-                continue;
-            }
-
-            let ext = match path.extension() {
-                Some(e) => e.to_string_lossy().to_lowercase(),
-                None => continue,
-            };
-
-            if !is_potential_media(&ext) {
-                continue;
-            }
-
-            let mut command = crate::ExiftoolBuilder::new()
-                .arg("-s3")
-                .arg("-SidecarForExtension")
-                .arg("-XMPFileRef")
-                .arg(exiftool_path_arg(&path).as_ref())
-                .build();
-            let command_line = crate::common_utils::format_command_for_audit(&command);
-            let output = match command.output() {
-                Ok(output) => {
-                    let stdout_summary = format!(
-                        "<candidate metadata stdout omitted: {} bytes>",
-                        output.stdout.len()
-                    );
-                    crate::infra::logging::log_captured_process_output(
-                        &command_line,
-                        output.status,
-                        &stdout_summary,
-                        &String::from_utf8_lossy(&output.stderr),
-                    );
-                    if !output.status.success() {
-                        crate::media_conversion_gate::delivery_metadata_path_audit(
-                            "delivery_metadata_xmp",
-                            &path,
-                            format!(
-                                "XMP Audit: Sidecar failure for {}: status {}",
-                                path.display(),
-                                output.status
-                            ),
-                        );
-                        continue;
-                    }
-                    output
-                }
-                Err(err) => {
-                    crate::media_conversion_gate::delivery_metadata_path_audit(
-                        "delivery_metadata_xmp",
-                        &path,
-                        format!("XMP Audit: Sidecar error for {}: {err}", path.display()),
-                    );
-                    continue;
-                }
-            };
-
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            if stdout.contains(&*xmp_filename) {
-                return Some(path);
-            }
-        }
-        None
-    }
-
-    fn find_partial_match(xmp_path: &Path) -> Option<PathBuf> {
-        let parent = xmp_path.parent()?;
-        let stem = xmp_path.file_stem()?.to_string_lossy();
-
-        if stem.len() < 4 {
-            return None;
-        }
-
-        for path in Self::read_parent_paths(parent)? {
-            if !is_regular_non_symlink(&path) {
-                continue;
-            }
-
-            let ext = match path.extension() {
-                Some(e) => e.to_string_lossy().to_lowercase(),
-                None => continue,
-            };
-
-            if !is_potential_media(&ext) {
-                continue;
-            }
-
-            let file_stem = match path.file_stem() {
-                Some(stem) => stem.to_string_lossy(),
-                None => continue,
-            };
-
-            if file_stem.contains(&*stem) || stem.contains(&*file_stem) {
-                let shorter = std::cmp::min(stem.len(), file_stem.len());
-                let longer = std::cmp::max(stem.len(), file_stem.len());
-                if shorter * 100 / longer >= 70 {
-                    return Some(path);
-                }
-            }
-        }
-        None
-    }
-
-    fn find_in_subdirectories(xmp_path: &Path) -> Option<PathBuf> {
-        let parent = xmp_path.parent()?;
-        let stem = xmp_path.file_stem()?.to_string_lossy();
-
-        for entry in WalkDir::new(parent).max_depth(2) {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(err) => {
-                    crate::media_conversion_gate::delivery_metadata_path_audit(
-                        "delivery_metadata_xmp",
-                        xmp_path,
-                        format!(
-                            "XMP Audit: Failed to enter subdirectory near {}: {err}",
-                            xmp_path.display(),
-                        ),
-                    );
-                    continue;
-                }
-            };
-
-            let path = entry.path();
-            if !is_regular_non_symlink(path) || path == xmp_path {
-                continue;
-            }
-
-            let ext = match path.extension() {
-                Some(e) => e.to_string_lossy().to_lowercase(),
-                None => continue,
-            };
-
-            if !is_potential_media(&ext) {
-                continue;
-            }
-
-            let file_stem = match path.file_stem() {
-                Some(stem) => stem.to_string_lossy(),
-                None => continue,
-            };
-            if file_stem.to_lowercase() == stem.to_lowercase() {
-                return Some(path.to_path_buf());
-            }
-        }
-        None
-    }
-
-    fn find_by_xmp_metadata(xmp_path: &Path, xmp_info: &XmpFile) -> Option<PathBuf> {
-        let parent = xmp_path.parent()?;
-
-        if let Some(ref derived) = xmp_info.derived_from
-            && !derived.contains("uuid:")
-        {
-            let candidate = parent.join(derived);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-
-        if let Some(ref source) = xmp_info.source {
-            let candidate = parent.join(source);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-
-        None
-    }
-
-    fn find_by_document_id(&self, xmp_path: &Path, xmp_info: &XmpFile) -> Option<PathBuf> {
-        let parent = xmp_path.parent()?;
-        let xmp_doc_id = xmp_info.document_id.as_ref()?;
-
-        let stem = xmp_path.file_stem()?.to_string_lossy();
-        if !Self::is_uuid_filename(&stem) {
-            return None;
-        }
-
-        if matches!(self.config.log_level, LogLevel::Verbose) {
-            crate::log_detail!(
-                &crate::infra::static_logs::messages::MSG_XMP_DOC_ID_SCAN.replace("{}", xmp_doc_id)
-            );
-        }
-
-        for path in Self::read_parent_paths(parent)? {
-            if !is_regular_non_symlink(&path) {
-                continue;
-            }
-
-            let ext = match path.extension() {
-                Some(ext) => ext.to_string_lossy().to_lowercase(),
-                None => continue,
-            };
-            if !is_potential_media(&ext) {
-                continue;
-            }
-
-            let mut command = crate::ExiftoolBuilder::new()
-                .arg("-s3")
-                .arg("-DocumentID")
-                .arg(exiftool_path_arg(&path).as_ref())
-                .build();
-            let command_line = crate::common_utils::format_command_for_audit(&command);
-            let output = match command.output() {
-                Ok(output) => {
-                    let stdout_summary = format!(
-                        "<candidate DocumentID stdout omitted: {} bytes>",
-                        output.stdout.len()
-                    );
-                    crate::infra::logging::log_captured_process_output(
-                        &command_line,
-                        output.status,
-                        &stdout_summary,
-                        &String::from_utf8_lossy(&output.stderr),
-                    );
-                    if !output.status.success() {
-                        crate::media_conversion_gate::delivery_metadata_path_audit(
-                            "delivery_metadata_xmp",
-                            &path,
-                            format!(
-                                "XMP Audit: Failed to extract DocumentID from {}: status {}",
-                                path.display(),
-                                output.status
-                            ),
-                        );
-                        continue;
-                    }
-                    output
-                }
-                Err(err) => {
-                    crate::media_conversion_gate::delivery_metadata_path_audit(
-                        "delivery_metadata_xmp",
-                        &path,
-                        format!("XMP Audit: DocumentID error for {}: {err}", path.display()),
-                    );
-                    continue;
-                }
-            };
-
-            let media_doc_id = String::from_utf8_lossy(&output.stdout).trim().to_string();
-
-            if !media_doc_id.is_empty() && media_doc_id == *xmp_doc_id {
-                if matches!(self.config.log_level, LogLevel::Verbose) {
-                    crate::log_detail!(
-                        &crate::infra::static_logs::messages::MSG_XMP_MATCH_FOUND
-                            .replace("{}", &path.display().to_string())
-                    );
-                }
-                return Some(path);
-            }
-        }
-
-        None
-    }
-
-    /// Find the media file corresponding to an XMP file.
+    /// Resolve in both directions. Never treat a path in an XMP packet as authorization.
     ///
     /// # Errors
-    /// Returns an error if searching fails.
-    // Rationale: This function handles complex, sequential initialization or
-    // business logic where further fragmentation would hinder readability and
-    // maintainability.
+    /// Incomplete directory reads, aliases and ambiguous matches retain both originals.
     pub fn find_media_file(&self, xmp_path: &Path) -> Result<(Option<PathBuf>, String)> {
-        if matches!(self.config.log_level, LogLevel::Verbose) {
-            crate::log_info!(
-                crate::infra::static_logs::messages::LABEL_XMP,
-                &crate::infra::static_logs::messages::MSG_XMP_FIND_MATCH
-                    .replace("{}", &xmp_path.display().to_string())
+        use crate::metadata::{find_xmp_sidecar, xmp_candidate_key, xmp_source_names};
+        let key = xmp_candidate_key(xmp_path).context("invalid XMP name")?;
+        let mut selected = None;
+        for entry in std::fs::read_dir(crate::media_conversion_gate::path_parent_or_dot(xmp_path))?
+        {
+            let entry = entry?;
+            let path = entry.path();
+            if path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| !is_potential_media(ext))
+            {
+                continue;
+            }
+            let Ok((stem, full)) = xmp_source_names(&path) else {
+                continue;
+            };
+            if key != stem && key != full {
+                continue;
+            }
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                continue;
+            }
+            ensure!(
+                kind.is_file() && selected.is_none(),
+                "ambiguous or unsafe XMP media candidate"
             );
+            selected = Some((
+                path,
+                if key == full {
+                    "direct_match"
+                } else {
+                    "same_name"
+                },
+            ));
         }
-
-        if let Some(media) = Self::find_direct_match(xmp_path) {
-            if matches!(self.config.log_level, LogLevel::Verbose) {
-                crate::log_detail!(
-                    &crate::infra::static_logs::messages::MSG_XMP_STRATEGY_1
-                        .replace("{}", &media.display().to_string())
-                );
-            }
-
-            return Ok((Some(media), "direct_match".to_string()));
-        }
-
-        if let Some(media) = Self::find_same_name_different_ext(xmp_path) {
-            if matches!(self.config.log_level, LogLevel::Verbose) {
-                crate::log_detail!(
-                    &crate::infra::static_logs::messages::MSG_XMP_STRATEGY_2
-                        .replace("{}", &media.display().to_string())
-                );
-            }
-            return Ok((Some(media), "same_name".to_string()));
-        }
-
-        if let Some(media) = Self::find_case_insensitive(xmp_path) {
-            if matches!(self.config.log_level, LogLevel::Verbose) {
-                crate::log_info!(
-                    crate::infra::static_logs::messages::LABEL_XMP,
-                    &crate::infra::static_logs::messages::MSG_XMP_STRATEGY_2_5
-                        .replace("{}", &media.display().to_string())
-                );
-            }
-            return Ok((Some(media), "case_insensitive".to_string()));
-        }
-
-        let xmp_info = Self::extract_xmp_metadata(xmp_path, self.config.log_level)?;
-
-        if let Some(media) = Self::find_by_xmp_metadata(xmp_path, &xmp_info) {
-            if matches!(self.config.log_level, LogLevel::Verbose) {
-                crate::log_info!(
-                    crate::infra::static_logs::messages::LABEL_XMP,
-                    &crate::infra::static_logs::messages::MSG_XMP_STRATEGY_3
-                        .replace("{}", &media.display().to_string())
-                );
-            }
-            return Ok((Some(media), "xmp_metadata".to_string()));
-        }
-
-        if let Some(media) = self.find_by_document_id(xmp_path, &xmp_info) {
-            if matches!(self.config.log_level, LogLevel::Verbose) {
-                crate::log_info!(
-                    crate::infra::static_logs::messages::LABEL_XMP,
-                    &crate::infra::static_logs::messages::MSG_XMP_STRATEGY_4
-                        .replace("{}", &media.display().to_string())
-                );
-            }
-            return Ok((Some(media), "document_id".to_string()));
-        }
-
-        if let Some(media) = Self::find_fuzzy_match(xmp_path) {
-            if matches!(self.config.log_level, LogLevel::Verbose) {
-                crate::log_detail!(
-                    &crate::infra::static_logs::messages::MSG_XMP_STRATEGY_5
-                        .replace("{}", &media.display().to_string())
-                );
-            }
-            return Ok((Some(media), "fuzzy_match".to_string()));
-        }
-
-        if let Some(media) = Self::find_by_xmp_reference_scan(xmp_path) {
-            if matches!(self.config.log_level, LogLevel::Verbose) {
-                crate::log_info!(
-                    crate::infra::static_logs::messages::LABEL_XMP,
-                    &crate::infra::static_logs::messages::MSG_XMP_STRATEGY_6
-                        .replace("{}", &media.display().to_string())
-                );
-            }
-            return Ok((Some(media), "xmp_ref_scan".to_string()));
-        }
-
-        if let Some(media) = Self::find_partial_match(xmp_path) {
-            if matches!(self.config.log_level, LogLevel::Verbose) {
-                crate::log_info!(
-                    crate::infra::static_logs::messages::LABEL_XMP,
-                    &crate::infra::static_logs::messages::MSG_XMP_STRATEGY_7
-                        .replace("{}", &media.display().to_string())
-                );
-            }
-            return Ok((Some(media), "partial_match".to_string()));
-        }
-
-        if let Some(media) = Self::find_in_subdirectories(xmp_path) {
-            if matches!(self.config.log_level, LogLevel::Verbose) {
-                crate::log_info!(
-                    crate::infra::static_logs::messages::LABEL_XMP,
-                    &crate::infra::static_logs::messages::MSG_XMP_STRATEGY_8
-                        .replace("{}", &media.display().to_string())
-                );
-            }
-            return Ok((Some(media), "subdirectory".to_string()));
-        }
-
-        if matches!(self.config.log_level, LogLevel::Verbose) {
-            crate::media_conversion_gate::delivery_metadata_batch_audit(
-                "delivery_metadata_xmp",
-                crate::infra::static_logs::messages::MSG_XMP_NO_MATCH,
-            );
-        }
-        Ok((None, "no_match".to_string()))
+        let Some((media, strategy)) = selected else {
+            return Ok((None, "no_match".into()));
+        };
+        ensure!(
+            find_xmp_sidecar(&media)?
+                .as_deref()
+                .and_then(Path::file_name)
+                == xmp_path.file_name(),
+            "XMP selection changed"
+        );
+        Ok((Some(media), strategy.into()))
     }
 
     /// Capture the semantic state of a modern container before or after a
@@ -1811,6 +1165,7 @@ $mm->{Pantry}{Struct}{History} //= { %{$mm->{History}}, Namespace => 'xmpMM' };
                 media_path.display()
             );
         }
+        crate::metadata::validate_xmp_sidecar(xmp_path)?;
         Self::check_exiftool()?;
         match self.merge_xmp_core(xmp_path, media_path) {
             Ok(()) => Ok(()),
@@ -2299,7 +1654,13 @@ $mm->{Pantry}{Struct}{History} //= { %{$mm->{History}}, Namespace => 'xmpMM' };
         match self.merge_xmp(xmp_path, &media) {
             Ok(()) => {
                 if let Some(proof) = delete_proof.as_ref()
-                    && let Err(error) = delete_unchanged_sidecar(xmp_path, proof)
+                    && let Err(error) = self.find_media_file(xmp_path).and_then(|(selected, _)| {
+                        ensure!(
+                            selected.as_ref() == Some(&media),
+                            "Sidecar ownership changed after merge"
+                        );
+                        delete_unchanged_sidecar(xmp_path, proof)
+                    })
                 {
                     return MergeResult {
                         xmp_path: xmp_path.to_path_buf(),
@@ -3109,19 +2470,6 @@ mod tests {
     }
 
     #[test]
-    fn test_is_uuid_filename() {
-        assert!(XmpMerger::is_uuid_filename(
-            "6cdf1517-be7d-4f85-b519-f4aeaac45fdd"
-        ));
-        assert!(XmpMerger::is_uuid_filename(
-            "A1B2C3D4-E5F6-7890-ABCD-EF1234567890"
-        ));
-        assert!(!XmpMerger::is_uuid_filename("photo"));
-        assert!(!XmpMerger::is_uuid_filename("photo-2024"));
-        assert!(!XmpMerger::is_uuid_filename("123-456-789"));
-    }
-
-    #[test]
     fn test_find_xmp_files() {
         let temp_dir = TempDir::new().unwrap_or_else(|_| panic!("error"));
         let xmp1 = temp_dir.path().join("photo1.xmp");
@@ -3141,103 +2489,29 @@ mod tests {
     }
 
     #[test]
-    fn test_direct_match_strategy() {
-        let temp_dir = TempDir::new().unwrap_or_else(|_| panic!("error"));
-        let jpg = temp_dir.path().join("photo.jpg");
-        let xmp = temp_dir.path().join("photo.jpg.xmp");
-
-        fs::write(&jpg, "fake jpg").unwrap_or_else(|_| panic!("error"));
-        fs::write(&xmp, "fake xmp").unwrap_or_else(|_| panic!("error"));
-
-        let _merger = XmpMerger::new(Config::default());
-        let result = XmpMerger::find_direct_match(&xmp);
-
-        assert!(result.is_some());
-        assert_eq!(result.unwrap_or_else(|| panic!("error")), jpg);
-    }
-
-    #[test]
-    fn test_same_name_different_ext_strategy() {
-        let temp_dir = TempDir::new().unwrap_or_else(|_| panic!("error"));
-        let jpg = temp_dir.path().join("photo.jpg");
-        let xmp = temp_dir.path().join("photo.xmp");
-
-        fs::write(&jpg, "fake jpg").unwrap_or_else(|_| panic!("error"));
-        fs::write(&xmp, "fake xmp").unwrap_or_else(|_| panic!("error"));
-
-        let result = XmpMerger::find_same_name_different_ext(&xmp);
-
-        assert!(result.is_some());
-        assert_eq!(result.unwrap_or_else(|| panic!("error")), jpg);
-    }
-
-    #[test]
-    fn test_case_insensitive_match() {
-        let temp_dir = TempDir::new().unwrap_or_else(|_| panic!("error"));
-        let jpg = temp_dir.path().join("PHOTO.JPG");
-        let xmp = temp_dir.path().join("photo.xmp");
-
-        fs::write(&jpg, "fake jpg").unwrap_or_else(|_| panic!("error"));
-        fs::write(&xmp, "fake xmp").unwrap_or_else(|_| panic!("error"));
-
-        let result = XmpMerger::find_case_insensitive(&xmp);
-
-        assert!(result.is_some());
-    }
-
-    #[test]
-    fn test_fuzzy_match_special_chars() {
-        let temp_dir = TempDir::new().unwrap_or_else(|_| panic!("error"));
-        let jpg = temp_dir.path().join("photo (1).jpg");
-        let xmp = temp_dir.path().join("photo(1).xmp");
-
-        fs::write(&jpg, "fake jpg").unwrap_or_else(|_| panic!("error"));
-        fs::write(&xmp, "fake xmp").unwrap_or_else(|_| panic!("error"));
-
-        let result = XmpMerger::find_fuzzy_match(&xmp);
-
-        assert!(result.is_some());
-    }
-
-    #[test]
-    fn test_normalize_filename() {
-        assert_eq!(XmpMerger::normalize_filename("Photo (1)"), "photo1");
-        assert_eq!(
-            XmpMerger::normalize_filename("IMG_2024-01-01"),
-            "img20240101"
-        );
-        assert_eq!(XmpMerger::normalize_filename("test_file"), "testfile");
-        assert_eq!(XmpMerger::normalize_filename("photo.test"), "phototest");
-    }
-
-    #[test]
-    fn test_unicode_filename() {
-        let temp_dir = TempDir::new().unwrap_or_else(|_| panic!("error"));
-        let jpg = temp_dir.path().join("photo2024.jpg");
-        let xmp = temp_dir.path().join("photo2024.xmp");
-
-        fs::write(&jpg, "fake jpg").unwrap_or_else(|_| panic!("error"));
-        fs::write(&xmp, "fake xmp").unwrap_or_else(|_| panic!("error"));
-
-        let result = XmpMerger::find_same_name_different_ext(&xmp);
-
-        assert!(result.is_some());
-        assert_eq!(result.unwrap_or_else(|| panic!("error")), jpg);
-    }
-
-    #[test]
-    fn test_spaces_in_filename() {
-        let temp_dir = TempDir::new().unwrap_or_else(|_| panic!("error"));
-        let jpg = temp_dir.path().join("my photo 2024.jpg");
-        let xmp = temp_dir.path().join("my photo 2024.xmp");
-
-        fs::write(&jpg, "fake jpg").unwrap_or_else(|_| panic!("error"));
-        fs::write(&xmp, "fake xmp").unwrap_or_else(|_| panic!("error"));
-
-        let result = XmpMerger::find_same_name_different_ext(&xmp);
-
-        assert!(result.is_some());
-        assert_eq!(result.unwrap_or_else(|| panic!("error")), jpg);
+    fn xmp_match_requires_one_adjacent_owner_in_both_directions() -> Result<()> {
+        let dir = TempDir::new()?;
+        let root = dir.path();
+        let media = root.join("Café.01 original.jpg");
+        let stem = root.join("CAFE\u{301}.01 Original.XmP");
+        let compound = root.join("café.01 ORIGINAL.JPG.xmp");
+        let merger = XmpMerger::new(Config::default());
+        fs::write(&media, [])?;
+        for sidecar in [&compound, &stem] {
+            fs::write(sidecar, [])?;
+            assert_eq!(merger.find_media_file(sidecar)?.0.as_ref(), Some(&media));
+            fs::remove_file(sidecar)?;
+        }
+        fs::write(&stem, [])?;
+        fs::write(&compound, [])?;
+        assert!(merger.find_media_file(&stem).is_err());
+        fs::remove_file(compound)?;
+        fs::write(root.join("café.01 original.NEF"), [])?;
+        assert!(merger.find_media_file(&stem).is_err());
+        let unrelated = root.join("Café01original.xmp");
+        fs::write(&unrelated, [])?;
+        assert!(merger.find_media_file(&unrelated)?.0.is_none());
+        Ok(())
     }
 
     #[test]
@@ -3314,7 +2588,7 @@ mod tests {
     }
 
     #[test]
-    fn test_find_by_xmp_metadata_ignores_directory_candidate() {
+    fn xmp_lookup_ignores_directory_candidate() {
         let temp_dir = TempDir::new().unwrap_or_else(|_| panic!("error"));
         let xmp_path = temp_dir.path().join("photo.xmp");
         let dir_candidate = temp_dir.path().join("photo.jpg");
@@ -3322,15 +2596,14 @@ mod tests {
         fs::write(&xmp_path, "fake xmp").unwrap_or_else(|_| panic!("error"));
         fs::create_dir(&dir_candidate).unwrap_or_else(|_| panic!("error"));
 
-        let xmp_info = XmpFile {
-            path: xmp_path.clone(),
-            document_id: None,
-            derived_from: Some("photo.jpg".to_string()),
-            source: None,
-        };
-
-        let _merger = XmpMerger::new(Config::default());
-        assert_eq!(XmpMerger::find_by_xmp_metadata(&xmp_path, &xmp_info), None);
+        let merger = XmpMerger::new(Config::default());
+        assert!(
+            merger
+                .find_media_file(&xmp_path)
+                .expect("safe scan")
+                .0
+                .is_none()
+        );
     }
 
     #[test]
@@ -3458,18 +2731,14 @@ mod tests {
     }
 
     #[test]
-    fn extract_xmp_metadata_malformed_xml_returns_error_not_empty_metadata() {
-        let temp_dir = TempDir::new().unwrap_or_else(|_| panic!("error"));
-        let malformed_xmp = temp_dir.path().join("malformed.xmp");
-        std::fs::write(
-            &malformed_xmp,
-            br#"<x:xmpmeta><rdf:Description DocumentID="doc-1"></x:xmpmeta>"#,
-        )
-        .unwrap_or_else(|_| panic!("test setup error"));
-
-        let err = XmpMerger::extract_xmp_metadata(&malformed_xmp, LogLevel::Quiet)
-            .expect_err("malformed native XMP must fail closed before exiftool fallback");
-        assert!(err.to_string().contains("XMP"), "unexpected error: {err}");
+    fn malformed_or_empty_sidecars_fail_before_external_writes() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let path = temp_dir.path().join("malformed.xmp");
+        for data in ["", "<x:xmpmeta><rdf:Description></x:xmpmeta>"] {
+            fs::write(&path, data)?;
+            assert!(crate::metadata::validate_xmp_sidecar(&path).is_err());
+        }
+        Ok(())
     }
 
     #[test]
@@ -3490,23 +2759,6 @@ mod tests {
             fs::read(&jxl_path).unwrap_or_else(|_| panic!("error")),
             original
         );
-    }
-
-    #[test]
-    fn test_extract_xmp_metadata_reports_exiftool_failure() {
-        if !crate::test_ci_contract::exiftool_available_or_ci_panic() {
-            return;
-        }
-
-        let temp_dir = TempDir::new().unwrap_or_else(|_| panic!("error"));
-        let empty_xmp = temp_dir.path().join("empty.xmp");
-        std::fs::write(&empty_xmp, "").unwrap_or_else(|_| panic!("test setup error"));
-        let _merger = XmpMerger::new(Config::default());
-
-        let err = XmpMerger::extract_xmp_metadata(&empty_xmp, LogLevel::Verbose)
-            .err()
-            .unwrap_or_else(|| anyhow::anyhow!("unknown error"));
-        assert!(err.to_string().contains("Extraction failed"));
     }
 }
 

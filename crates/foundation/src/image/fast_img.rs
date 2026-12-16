@@ -1429,11 +1429,14 @@ fn safe_delete_modern_lossy_static_source_after_reverify_observed(
         .unwrap_or(claimed_blake3);
     if import_proof.mov_stream_copy
         && (!import_proof.has_mov_stream_copy()
-            || crate::ffprobe::hvc1_container(source).map_err(std::io::Error::other)?
-                != Some(crate::format_detect::FormatKind::Mp4))
+            || (crate::ffprobe::hvc1_container(source).map_err(std::io::Error::other)?
+                != Some(crate::format_detect::FormatKind::Mp4)
+                && super::vid_delivery::lossless_mov::source_format(source)
+                    .map_err(std::io::Error::other)?
+                    .is_none()))
     {
         return Err(ImgQualityError::AnalysisError(
-            "MOV delivery source is not the verified hvc1 MP4".into(),
+            "MOV delivery source is not a verified hvc1 MP4 or lossless movie".into(),
         ));
     }
     if library_blake3 != claimed_blake3
@@ -1811,7 +1814,10 @@ fn reverify_tier2_photos_custody_excluding(
                 if source.try_exists()?
                     && (asset.has_mov_stream_copy()
                         || (brand(path)? == Some(crate::format_detect::FormatKind::Mov)
-                            && brand(&source)? == Some(crate::format_detect::FormatKind::Mp4)))
+                            && (brand(&source)? == Some(crate::format_detect::FormatKind::Mp4)
+                                || super::vid_delivery::lossless_mov::source_format(&source)
+                                    .map_err(std::io::Error::other)?
+                                    .is_some())))
                 {
                     super::vid_delivery::reverify_mov(&source, path).map_err(|error| {
                         ImgQualityError::AnalysisError(format!(
@@ -2242,6 +2248,23 @@ fn verify_tier2_rewrite(source: &Path, receipt: &LibraryAssetRecord) -> Result<(
     if delivered == receipt.blake3 || receipt.has_mov_stream_copy() {
         return Ok(());
     }
+    if let Some(hash) = receipt.xmp_sidecar_blake3.as_deref()
+        && crate::format_detect::detect_true_format(source)? == FormatKind::Psd
+    {
+        let sidecar = crate::metadata::standalone_delivery_xmp(source)?.ok_or_else(|| {
+            ImgQualityError::AnalysisError("PSD sidecar missing at cleanup".into())
+        })?;
+        if super::psd::with_sidecar(source, &sidecar, &receipt.blake3, hash, None)?
+            .to_hex()
+            .as_str()
+            != delivered
+        {
+            return Err(ImgQualityError::AnalysisError(
+                "PSD delivery differs from the verified document and XMP".into(),
+            ));
+        }
+        return Ok(());
+    }
     // An appended XMP atom changes the hash, but the entire movie can still be proven intact.
     if let Some(hash) = receipt.xmp_sidecar_blake3.as_deref()
         && matches!(
@@ -2298,7 +2321,11 @@ fn verify_tier2_source_quarantine(source: &Path, receipt: &LibraryAssetRecord) -
 }
 
 fn require_standalone_tier2_source(source: &Path) -> Result<()> {
-    if crate::metadata::find_aae_sidecar(source)?.is_some() {
+    check_tier2_aae(crate::metadata::find_aae_sidecar(source)?.is_some())
+}
+
+fn check_tier2_aae(present: bool) -> Result<()> {
+    if present {
         return Err(ImgQualityError::AnalysisError(
             "Tier-2 Photos delivery cannot verify the adjacent AAE; source and companion retained"
                 .into(),
@@ -4275,7 +4302,25 @@ fn import_modern_lossy_static_tier_with_checkpoint(
         (BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
     };
 
-    for (index, mut candidate) in base_candidates.into_iter().enumerate() {
+    let psd_names = if candidates
+        .iter()
+        .any(|item| item.format == crate::format_detect::FormatKind::Psd)
+    {
+        let sources = admissions.as_ref().map_or_else(
+            || candidates.iter().map(|c| c.rel_path.as_str()).collect(),
+            |plan| plan.keys().map(String::as_str).collect(),
+        );
+        corrected_original_import_names(src_dir, sources, "psd")?
+    } else {
+        BTreeMap::new()
+    };
+    let paths = candidates
+        .iter()
+        .map(|candidate| candidate.path.clone())
+        .collect::<Vec<_>>();
+    let sidecars = crate::metadata::XmpSidecarIndex::capture_xmp_and_aae(&paths)?;
+    for (index, (mut candidate, input)) in base_candidates.into_iter().zip(candidates).enumerate() {
+        let psd = input.format == crate::format_detect::FormatKind::Psd;
         let relative = crate::pipeline::verification::fast_img_relative_key(
             &candidate.path,
             src_dir,
@@ -4296,7 +4341,10 @@ fn import_modern_lossy_static_tier_with_checkpoint(
                 matches!(aae, crate::fast_img_store::FastImgAdmissionSidecar::Absent)
             });
         let aae_check = if aae_admitted_absent {
-            require_standalone_tier2_source(&candidate.path)
+            sidecars
+                .find_aae(&candidate.path)
+                .map_err(ImgQualityError::from)
+                .and_then(|aae| check_tier2_aae(aae.is_some()))
         } else {
             Err(ImgQualityError::AnalysisError(
                 "Tier-2 admitted AAE is present or unresolved; source and companion retained"
@@ -4327,22 +4375,24 @@ fn import_modern_lossy_static_tier_with_checkpoint(
             continue;
         }
         let expected_xmp = admitted.and_then(|entry| entry.xmp.as_ref());
-        let traced_xmp = crate::metadata::find_xmp_sidecar(&candidate.path).and_then(|observed| {
-            use crate::fast_img_store::FastImgAdmissionSidecar::{Absent, Present, Unresolved};
-            let matches = match (expected_xmp, observed.as_ref()) {
-                (None, _) | (Some(Absent), None) => true,
-                (Some(Present { relative_path, .. }), Some(path)) => {
-                    path.as_os_str() == src_dir.join(relative_path).as_os_str()
+        let traced_xmp = sidecars
+            .find_exclusive(&candidate.path)
+            .and_then(|observed| {
+                use crate::fast_img_store::FastImgAdmissionSidecar::{Absent, Present, Unresolved};
+                let matches = match (expected_xmp, observed.as_ref()) {
+                    (None, _) | (Some(Absent), None) => true,
+                    (Some(Present { relative_path, .. }), Some(path)) => {
+                        path.as_os_str() == src_dir.join(relative_path).as_os_str()
+                    }
+                    (Some(Absent | Unresolved | Present { .. }), _) => false,
+                };
+                if !matches {
+                    return Err(std::io::Error::other(
+                        "Tier-2 XMP changed or was unresolved at admission",
+                    ));
                 }
-                (Some(Absent | Unresolved | Present { .. }), _) => false,
-            };
-            if !matches {
-                return Err(std::io::Error::other(
-                    "Tier-2 XMP changed or was unresolved at admission",
-                ));
-            }
-            Ok(observed)
-        });
+                Ok(observed)
+            });
         let gif_originals = match original_format {
             Some(FastVidOriginal::AnimatedGif) => true,
             Some(FastVidOriginal::AppleVid) => {
@@ -4351,7 +4401,20 @@ fn import_modern_lossy_static_tier_with_checkpoint(
             _ => false,
         };
         let mov_originals = original_format.is_some() && !gif_originals;
-        let (mut extension, mut names) = if mov_originals {
+        let contract = checkpoint
+            .as_deref()
+            .and_then(|m| m.processing_contract.as_ref());
+        let lossless = mov_originals
+            && original_format == Some(AppleVid)
+            && contract.is_some_and(
+                crate::pipeline::verification::FastImgProcessingContract::admits_lossless_mov,
+            )
+            && super::vid_delivery::lossless_mov::source_format(&candidate.path)
+                .map_err(std::io::Error::other)?
+                .is_some();
+        let (mut extension, mut names) = if lossless {
+            ("mov", &mov_names)
+        } else if mov_originals {
             match crate::format_detect::movie_brand(&mut crate::io_utils::open_regular_nofollow(
                 &candidate.path,
             )?)? {
@@ -4363,19 +4426,21 @@ fn import_modern_lossy_static_tier_with_checkpoint(
                     ));
                 }
             }
+        } else if psd {
+            ("psd", &psd_names)
         } else {
             ("gif", &gif_names)
         };
         let mut remux = None;
-        if extension == "mp4"
+        if (lossless
+            || (extension == "mp4"
+                && contract.is_some_and(
+                    crate::pipeline::verification::FastImgProcessingContract::prefers_mov,
+                )))
             && let Ok(sidecar) = &traced_xmp
-            && checkpoint
-                .as_deref()
-                .and_then(|m| m.processing_contract.as_ref())
-                .is_some_and(crate::pipeline::verification::FastImgProcessingContract::prefers_mov)
         {
             let prepare = || -> std::io::Result<Option<(PathBuf, String)>> {
-                let name = mov_transport_name(
+                let name = original_transport_name(
                     &candidate,
                     mov_names.get(&candidate.rel_path).map(String::as_str),
                     "mov",
@@ -4383,7 +4448,12 @@ fn import_modern_lossy_static_tier_with_checkpoint(
                 let dir = staging.path().join(format!("mov-{index}"));
                 std::fs::create_dir(&dir)?;
                 let path = dir.join(name);
-                let Some(hash) = super::vid_delivery::prepare_hvc1_mov(
+                let prepare_movie = if lossless {
+                    super::vid_delivery::lossless_mov::prepare
+                } else {
+                    super::vid_delivery::prepare_hvc1_mov
+                };
+                let Some(hash) = prepare_movie(
                     &candidate.path,
                     &candidate.blake3,
                     &path,
@@ -4391,6 +4461,11 @@ fn import_modern_lossy_static_tier_with_checkpoint(
                 )
                 .map_err(std::io::Error::other)?
                 else {
+                    if lossless {
+                        return Err(std::io::Error::other(
+                            "No smaller verified lossless MOV, original retained",
+                        ));
+                    }
                     return Ok(None);
                 };
                 require_hvc1_video(&path)?;
@@ -4442,7 +4517,7 @@ fn import_modern_lossy_static_tier_with_checkpoint(
             }
         }
         let transport_name = names.get(&candidate.rel_path).map(String::as_str);
-        if original_format.is_some() && !matches!(traced_xmp, Ok(Some(_))) {
+        if (original_format.is_some() || psd) && !matches!(traced_xmp, Ok(Some(_))) {
             let transport = traced_xmp.and_then(|_| {
                 original_transport(&candidate, staging.path(), index, transport_name, extension)
             });
@@ -4457,7 +4532,9 @@ fn import_modern_lossy_static_tier_with_checkpoint(
                         "img",
                         &candidate.path,
                         &error.to_string(),
-                        Some(if mov_originals {
+                        Some(if psd {
+                            "psd_original_preparation_failed"
+                        } else if mov_originals {
                             "mov_original_preparation_failed"
                         } else {
                             "gif_original_preparation_failed"
@@ -4512,9 +4589,9 @@ fn import_modern_lossy_static_tier_with_checkpoint(
                 continue;
             }
         };
-        let staged_path = if original_format.is_some() {
-            let name = if mov_originals {
-                mov_transport_name(&candidate, transport_name, extension)?
+        let staged_path = if original_format.is_some() || psd {
+            let name = if mov_originals || psd {
+                original_transport_name(&candidate, transport_name, extension)?
             } else {
                 gif_transport_name(&candidate, transport_name)?
             };
@@ -4578,7 +4655,15 @@ fn import_modern_lossy_static_tier_with_checkpoint(
                     ))
                 })?;
             }
-            let expected_movie = if gif_originals {
+            let expected_delivery = if psd {
+                Some(super::psd::with_sidecar(
+                    &candidate.path,
+                    &xmp_path,
+                    &source_hash_before,
+                    &xmp_hash_before,
+                    Some(&staged_path),
+                )?)
+            } else if gif_originals {
                 crate::XmpMerger::write_gif_delivery(
                     &candidate.path,
                     &xmp_path,
@@ -4640,9 +4725,17 @@ fn import_modern_lossy_static_tier_with_checkpoint(
                         candidate.rel_path
                     ))
                 })?;
-            if expected_movie.is_some_and(|hash| hash.to_hex().as_str() != delivery_hash) {
+            if expected_delivery.is_some_and(|hash| hash.to_hex().as_str() != delivery_hash) {
                 return Err(ImgQualityError::AnalysisError(
-                    "MOV delivery does not preserve the exact original and XMP".into(),
+                    "Delivery does not preserve the exact original and XMP".into(),
+                ));
+            }
+            if lossless
+                && std::fs::metadata(&staged_path)?.len()
+                    >= std::fs::metadata(&candidate.path)?.len()
+            {
+                return Err(ImgQualityError::AnalysisError(
+                    "Lossless MOV with XMP is not smaller, source retained".into(),
                 ));
             }
             #[cfg(target_os = "macos")]
@@ -4736,6 +4829,7 @@ fn import_modern_lossy_static_tier_with_checkpoint(
         }
     }
 
+    sidecars.verify_unchanged()?;
     if let Some(marker) = checkpoint.as_deref_mut() {
         let entries = original_photos_checkpoint_plan(marker, &import_candidates)?
             .pending_entries
@@ -5080,7 +5174,7 @@ fn apply_tier2_enriched_delivery_proofs(
             rel_path = %asset.rel_path,
             source_blake3 = %source_hash,
             xmp_blake3 = ?xmp_hash,
-            mov_stream_copy = asset.mov_stream_copy,
+            staged_mov_without_sidecar = asset.mov_stream_copy,
             photos_delivery_blake3 = %delivery_hash,
             photos_uuid = asset.photos_uuid.as_deref().unwrap_or("<missing>"),
             "tier-2 staged media matched the Photos original"
@@ -7009,13 +7103,15 @@ fn corrected_original_import_names(
             .and_then(|name| name.to_str())
             .ok_or_else(|| std::io::Error::other("Original source has no filename"))?;
         let names = used
-            .entry(photos_import_album_name(root, rel).to_lowercase())
+            .entry(crate::metadata::sidecar_key(&photos_import_album_name(
+                root, rel,
+            )))
             .or_default();
         if path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
         {
-            names.insert(basename.to_lowercase());
+            names.insert(crate::metadata::sidecar_key(basename));
             continue;
         }
         let stem = path
@@ -7030,7 +7126,7 @@ fn corrected_original_import_names(
         } else {
             format!("{stem}.{extension}")
         };
-        if name.len() > 255 || !names.insert(name.to_lowercase()) {
+        if name.len() > 255 || !names.insert(crate::metadata::sidecar_key(&name)) {
             let digest = blake3::hash(rel.as_bytes()).to_hex();
             name = format!("{digest}.{extension}");
             for suffix in 2.. {
@@ -7116,7 +7212,7 @@ fn require_hvc1_video(path: &Path) -> std::io::Result<()> {
     }
 }
 
-fn mov_transport_name(
+fn original_transport_name(
     candidate: &PhotosImportCandidate,
     corrected_name: Option<&str>,
     extension: &str,
@@ -7133,7 +7229,7 @@ fn mov_transport_name(
             .path
             .file_name()
             .map(std::ffi::OsStr::to_owned)
-            .ok_or_else(|| std::io::Error::other("MOV source has no filename"));
+            .ok_or_else(|| std::io::Error::other("Photos original has no filename"));
     }
     Ok(format!("{}.{extension}", candidate.blake3).into())
 }
@@ -7158,7 +7254,7 @@ fn original_transport(
     let staged = parent.join(if extension == "gif" {
         gif_transport_name(candidate, corrected_name)?
     } else {
-        mov_transport_name(candidate, corrected_name, extension)?
+        original_transport_name(candidate, corrected_name, extension)?
     });
     #[cfg(target_os = "macos")]
     observe_file_quarantine(&candidate.path, |_, _, source_mark| {
@@ -7178,7 +7274,7 @@ fn original_transport(
         verify_quarantine_file_identity(&staged, &output, &identity)?;
         if read_quarantine(&output)?.as_deref() != source_mark {
             return Err(
-                std::io::Error::other("GIF transport quarantine changed during copy").into(),
+                std::io::Error::other("Photos original quarantine changed during copy").into(),
             );
         }
         Ok(())
@@ -7188,6 +7284,12 @@ fn original_transport(
     copy_photos_transport(&candidate.path, &staged, &candidate.blake3)?;
     if extension == "gif" {
         require_animated_gif(&staged)?;
+    } else if extension == "psd" {
+        if !super::psd::static_original(&staged)? {
+            return Err(std::io::Error::other(
+                "PSD timeline cannot be archived as a still",
+            ));
+        }
     } else {
         require_hvc1_video(&staged)?;
     }
@@ -7307,7 +7409,7 @@ fn stage_applescript_media_transport(
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("aae"))
                     && let Some(stem) = name.file_stem().and_then(|stem| stem.to_str())
                 {
-                    stems.insert(stem.to_lowercase());
+                    stems.insert(crate::metadata::sidecar_key(stem));
                 }
             }
             directory.insert(stems);
@@ -7317,7 +7419,7 @@ fn stage_applescript_media_transport(
                 "Photos working-copy media has no valid filename stem".into(),
             ));
         };
-        if !aae_by_directory[parent].contains(&stem.to_lowercase()) {
+        if !aae_by_directory[parent].contains(&crate::metadata::sidecar_key(stem)) {
             continue;
         }
         // Photos' AppleScript importer may consume a neighboring adjustment
@@ -10986,7 +11088,7 @@ fn verified_managed_quarantine<T>(
                             == Some(format)
                     } else {
                         matches!(kind, ManagedOriginalKind::Tier2Original)
-                            && super::modern_lossy_static::is_modern_static_image_format(format)
+                            && super::modern_lossy_static::supports_original_delivery(format)
                     }
                 }
             };
@@ -19386,6 +19488,55 @@ end mfbResolveAlbumComponent
         assert!(!xmp.exists());
         assert_eq!(std::fs::read(retained)?, b"synthetic marked source");
         assert_eq!(std::fs::read(retained_xmp)?, xmp_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn psd_original_and_xmp_preserve_layers_and_reject_changed_sources() -> anyhow::Result<()> {
+        use crate::image::{modern_lossy_static::scan_fast_img_static_candidates, psd};
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let path = root.join("layered.jpg");
+        let mut bytes = b"8BPS\0\x01\0\0\0\0\0\0\0\x03\0\0\0\x01\0\0\0\x01\0\x08\0\x03".to_vec();
+        bytes.extend([0; 14]);
+        bytes.extend([11, 22, 33]);
+        std::fs::write(&path, &bytes)?;
+        let scan = scan_fast_img_static_candidates(root, std::slice::from_ref(&path))?;
+        assert_eq!(scan.candidates.len(), 1, "{scan:?}");
+        assert!(scan.lossless_sources.is_empty());
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+        let candidate = PhotosImportCandidate {
+            rel_path: "layered.jpg".into(),
+            path: path.clone(),
+            blake3: hash.clone(),
+            album_name: "test".into(),
+        };
+        let staged = original_transport(&candidate, root, 0, Some("layered.psd"), "psd")?;
+        assert_eq!(std::fs::read(&staged)?, bytes);
+        let xmp = path.with_extension("xmp");
+        let packet = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about=""/></rdf:RDF></x:xmpmeta>"#;
+        std::fs::write(&xmp, packet)?;
+        let xmp_hash = blake3::hash(packet).to_hex().to_string();
+        let delivery = root.join("merged.psd");
+        let receipt = psd::with_sidecar(&path, &xmp, &hash, &xmp_hash, Some(&delivery))?;
+        let result = std::fs::read(&delivery)?;
+        assert_eq!(receipt, blake3::hash(&result));
+        assert_eq!(
+            psd::with_sidecar(&path, &xmp, &hash, &xmp_hash, None)?,
+            receipt
+        );
+        assert!(result.ends_with(&bytes[34..]));
+        assert_eq!(std::fs::read(&path)?, bytes);
+        assert!(psd::static_original(&delivery)?);
+        assert!(psd::with_sidecar(&delivery, &xmp, &receipt.to_string(), &xmp_hash, None).is_err());
+        assert!(psd::with_sidecar(&path, &xmp, "changed", &xmp_hash, None).is_err());
+        bytes[30..34].copy_from_slice(&12u32.to_be_bytes());
+        bytes.splice(34..34, *b"8BIM\x04\x33\0\0\0\0\0\0");
+        std::fs::write(&path, &bytes)?;
+        assert!(!psd::static_original(&path)?);
+        bytes.pop();
+        std::fs::write(&path, &bytes)?;
+        assert!(psd::static_original(&path).is_err());
         Ok(())
     }
 

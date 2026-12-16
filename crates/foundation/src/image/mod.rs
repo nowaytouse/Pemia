@@ -61,9 +61,11 @@ pub mod format_detect;
 pub mod format_identity;
 
 mod avif_lossless;
+pub(crate) mod legacy_raster;
 pub mod modern_lossy_static;
 
 pub mod png_validation;
+mod psd;
 
 pub mod photos_jxl_audit;
 

@@ -814,7 +814,12 @@ fn synthetic_avif_with_av1c(av1c_flags: u8) -> Vec<u8> {
     push_box(&mut iinf, *b"infe", b"\x02\0\0\0\0\x01\0\0av01\0");
     push_box(&mut meta, *b"iinf", &iinf);
     let mut ipco = Vec::new();
-    push_box(&mut ipco, *b"av1C", &[0x81, 0, av1c_flags, 0]);
+    let profile = match av1c_flags {
+        0x08 | 0x60 => 2,
+        0x00 | 0x40 => 1,
+        _ => 0,
+    };
+    push_box(&mut ipco, *b"av1C", &[0x81, profile << 5, av1c_flags, 0]);
     let mut iprp = Vec::new();
     push_box(&mut iprp, *b"ipco", &ipco);
     push_box(
@@ -850,6 +855,8 @@ fn avif_compression_requires_positive_evidence() {
         detect_compression(&DetectedFormat::AVIF, &path).expect("422 avif"),
         CompressionType::Lossy
     );
+    let path = write("avif_bad_depth.avif", &synthetic_avif_with_av1c(0x2c));
+    assert!(detect_compression(&DetectedFormat::AVIF, &path).is_err());
 
     // 4:4:4 8-bit: pixel format proves nothing about AV1 quantization.
     let path = write("avif_444_8.avif", &synthetic_avif_with_av1c(0x00));

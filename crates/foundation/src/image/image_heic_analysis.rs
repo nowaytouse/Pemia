@@ -2,7 +2,7 @@
 //!
 //! Uses libheif-rs to decode and analyze HEIC/HEIF images
 
-use crate::common_utils::{find_all_box_data_recursive, find_box_data_recursive};
+use crate::common_utils::{find_any_box_recursive, find_box_data_recursive};
 use crate::unified_error::{ImgQualityError, Result};
 use image::DynamicImage;
 use libheif_rs::{ColorSpace, HeifContext, LibHeif, RgbChroma};
@@ -55,244 +55,78 @@ pub fn extract_hevc_bit_depths(hvcc_data: &[u8]) -> Result<(u8, u8)> {
     Ok((bit_depth_luma, bit_depth_chroma))
 }
 
-/// Classify HEIC/HEIF compression from positive codec evidence.
+/// Classify the primary HEIC image, including all contributing grid tiles.
 ///
-/// Evidence ladder (positive proof only):
-/// 1. **hvcC `chroma_format_idc` 4:2:0 / 4:2:2** → `Lossy` (subsampling
-///    discards chroma information).
-/// 2. Only an hvcC property associated with the primary item supplies evidence;
-///    an absent or ambiguous association stays `Unknown`.
-/// 3. **RExt/SCC + monochrome/4:4:4 + PPS
-///    `transquant_bypass_enabled_flag == 0`** →
-///    `Lossy` (quantization bypass disabled: every CU is quantized).
-/// 4. **RExt/SCC + monochrome/4:4:4 + PPS bypass == 1** → `Unknown`: the flag only
-///    permits per-CU bypass; it does not prove every coded unit used it.
-/// 5. **RExt/SCC + monochrome/4:4:4 but PPS unparsable** → `Unknown` (insufficient
-///    evidence; previously fabricated as an error or lossy).
-/// 6. **`profile_idc` outside 1-4/9** (reserved profiles) → `Unknown`
-///    (previously silently defaulted to lossy).
-///
-/// Missing/truncated hvcC → `Err` (malformed still HEIC).
+/// Chroma subsampling needs matching sequence parameters. A complete PPS
+/// can rule out bypass, but enabling it does not prove every CU used it.
 ///
 /// # Errors
-/// Returns an error if the hvcC box is missing or truncated, or heif-info
-/// authoritative validation rejects a structurally suspicious file.
-// Rationale: This function handles complex, sequential initialization or
-// business logic where further fragmentation would hinder readability and
-// maintainability.
+/// Returns an error for a malformed configuration record or failed native validation.
 pub fn classify_heic_compression(
     data: &[u8],
     path: &Path,
 ) -> Result<crate::image_detection::CompressionType> {
+    use crate::constants::{
+        HEIC_CHROMA_420, HEIC_CHROMA_422, HEIC_PROFILE_MAIN, HEIC_PROFILE_MAIN_STILL,
+        HEIC_PROFILE_MAIN10, HEIC_PROFILE_REXT, HEIC_PROFILE_SCC,
+    };
     use crate::image_detection::CompressionType;
 
-    let hvcc_boxes = find_all_box_data_recursive(data, *b"hvcC");
-
+    let Some(config) = super::image_formats::heif_items::primary_codec_property(data, *b"hvcC")
+    else {
+        if !find_any_box_recursive(data, *b"hvcC") {
+            return Err(ImgQualityError::analysis_error(
+                "HEIC: no hvcC configuration box found; cannot determine compression",
+            ));
+        }
+        // An unassociated thumbnail or unused property cannot classify the primary.
+        return Ok(CompressionType::Unknown);
+    };
+    if config.len() < 23 {
+        return Err(ImgQualityError::AnalysisError(format!(
+            "HEIC: hvcC box is {} bytes (minimum 23 required)",
+            config.len()
+        )));
+    }
+    if config[0] != 1 {
+        return Err(ImgQualityError::analysis_error(
+            "HEIC: invalid hvcC configuration version",
+        ));
+    }
+    let profile = config[1] & 0x1f;
+    let chroma = config[16] & 3;
+    let Some(evidence) = parameter_evidence(config).filter(|parsed| parsed.has_sps) else {
+        return Ok(CompressionType::Unknown);
+    };
     crate::log_debug!(
         crate::infra::static_logs::messages::LABEL_HEIC_AUDIT,
         &format!(
-            "Checking lossless status for '{}' | Forensic: hvcc_records={}",
-            path.display(),
-            hvcc_boxes.len()
+            "HEIC primary hvcC and SPS agree: profile={profile} chroma={chroma} complete_pps={:?}",
+            evidence.pps
         )
     );
-
-    let hvcc_data = super::image_formats::heif_items::primary_codec_property(data, *b"hvcC");
-    if !hvcc_boxes.is_empty() && hvcc_data.is_none() {
-        // An unassociated thumbnail or unused property cannot establish the primary codec.
-        return Ok(CompressionType::Unknown);
-    }
-
-    if let Some(hvcc_data) = hvcc_data {
-        crate::log_debug!(
-            crate::infra::static_logs::messages::LABEL_HEIC_AUDIT,
-            &format!(
-                "hvcC payload isolated | Size: {} bytes (Forensic Analysis Initiated)",
-                hvcc_data.len()
-            )
-        );
-
-        if hvcc_data.len() >= 20 {
-            let Some(b) = hvcc_data.get(1) else {
-                crate::log_corruption!(
-                    crate::infra::static_logs::messages::LABEL_HEIC_AUDIT,
-                    "hvcC box truncated: missing profile_idc (Forensic Recovery Failed)"
-                );
-                return Err(ImgQualityError::AnalysisError("hvcC truncated".to_string()));
-            };
-            let profile_idc = b & 0x1F;
-
-            let mut compat_bytes = [0u8; 4];
-            for (i, byte) in compat_bytes.iter_mut().enumerate() {
-                let Some(b) = hvcc_data.get(2 + i) else {
-                    crate::log_corruption!(
-                        crate::infra::static_logs::messages::LABEL_HEIC_AUDIT,
-                        &format!(
-                            "hvcC box truncated at compatibility flags byte {i} (Forensic \
-                             Recovery Failed)"
-                        )
-                    );
-                    return Err(ImgQualityError::AnalysisError(
-                        "hvcC flags truncated".to_string(),
-                    ));
-                };
-                *byte = *b;
-            }
-            let _compat_flags = u32::from_be_bytes(compat_bytes);
-
-            // HEVCDecoderConfigurationRecord fixed fields
-            let Some(b_16) = hvcc_data.get(16) else {
-                crate::log_corruption!(
-                    crate::infra::static_logs::messages::LABEL_HEIC_AUDIT,
-                    "hvcC box truncated at chroma_format_idc (Forensic Recovery Failed)"
-                );
-                return Err(ImgQualityError::AnalysisError(
-                    "hvcC chroma truncated".to_string(),
-                ));
-            };
-            let chroma_format_idc = b_16 & 0x03;
-            extract_hevc_bit_depths(hvcc_data)?;
-
-            // Dimension 0: chromaFormatIdc — direct chroma subsampling
-            // 4:2:0 (1) or 4:2:2 (2) → definitively lossy (HEVC lossless requires 4:4:4)
-            if chroma_format_idc == crate::constants::HEIC_CHROMA_420
-                || chroma_format_idc == crate::constants::HEIC_CHROMA_422
-            {
+    match profile {
+        HEIC_PROFILE_MAIN | HEIC_PROFILE_MAIN10 | HEIC_PROFILE_MAIN_STILL
+            if chroma == HEIC_CHROMA_420 =>
+        {
+            Ok(CompressionType::Lossy)
+        }
+        HEIC_PROFILE_REXT | HEIC_PROFILE_SCC => {
+            if matches!(chroma, HEIC_CHROMA_420 | HEIC_CHROMA_422) {
                 return Ok(CompressionType::Lossy);
             }
-
-            // Main/Main10/MainStillPicture with a contradictory non-4:2:0
-            // hvcC record is malformed/ambiguous, not positive lossy evidence.
-            if profile_idc == crate::constants::HEIC_PROFILE_MAIN
-                || profile_idc == crate::constants::HEIC_PROFILE_MAIN10
-                || profile_idc == crate::constants::HEIC_PROFILE_MAIN_STILL
-            {
-                return Ok(CompressionType::Unknown);
-            }
-
-            // Dimension 1: RExt (4) or SCC (9) profiles can be lossless
-            if profile_idc == crate::constants::HEIC_PROFILE_REXT
-                || profile_idc == crate::constants::HEIC_PROFILE_SCC
-            {
-                // Check colr box for Identity matrix (RGB = lossless indicator for RExt)
-                let colr_payload = match find_box_payload_by_magic(data, *b"colr") {
-                    Some(v) => Some(v),
-                    None => find_box_data_recursive(data, *b"colr"),
-                };
-                let has_rgb_identity_matrix = colr_payload
-                    .and_then(|colr_data| {
-                        if colr_data.len() >= 11 && colr_data.get(0..4) == Some(b"nclx") {
-                            let b1 = *colr_data.get(8)?;
-                            let b2 = *colr_data.get(9)?;
-                            Some(u16::from_be_bytes([b1, b2]))
-                        } else {
-                            None
-                        }
-                    })
-                    .is_some_and(|matrix| matrix == 0);
-
-                // 4:2:0/4:2:2 already returned above. Both monochrome and
-                // 4:4:4 can use HEVC lossless coding, so neither is lossy
-                // evidence by itself; inspect PPS instead.
-
-                // LAYER 2: PPS transquant_bypass_enabled_flag Check
-                // If it is 1, it only PERMITS per-CU lossless coding. A PPS flag
-                // cannot prove that every CU/slice used bypass, regardless of
-                // sign-data-hiding or encoder profile.
-                let pps_flags = parse_pps_for_transquant_bypass_flag(hvcc_data);
-                if let Some((transquant_bypass_enabled, sign_data_hiding_enabled)) = pps_flags {
-                    if transquant_bypass_enabled {
-                        crate::log_debug!(
-                            crate::infra::static_logs::messages::LABEL_HEIC_AUDIT,
-                            &format!(
-                                "HEVC PPS analysis | transquant_bypass_enabled_flag=1, \
-                                 sign_data_hiding_enabled_flag={} for '{}'; per-CU usage is unknown",
-                                u8::from(sign_data_hiding_enabled),
-                                path.display()
-                            )
-                        );
-                        // Attempt heif-info validation if available
-                        if let Some(validation_result) = try_heif_info_validation(path) {
-                            crate::log_debug!(
-                                crate::infra::static_logs::messages::LABEL_HEIC_AUDIT,
-                                &format!(
-                                    "heif-info validation result for '{}': {}",
-                                    path.display(),
-                                    if validation_result { "PASS" } else { "FAIL" }
-                                )
-                            );
-                            if !validation_result {
-                                crate::media_conversion_gate::probe_image_format_batch_audit(
-                                    "probe_heic",
-                                    format!(
-                                        "heif-info validation failed for '{}' despite favorable PPS flags; \
-                                         failing closed as malformed",
-                                        path.display()
-                                    ),
-                                );
-                                return Err(ImgQualityError::AnalysisError(format!(
-                                    "HEIC: heif-info rejected file with lossless PPS evidence — {}",
-                                    path.display()
-                                )));
-                            }
-                        }
-                        return Ok(CompressionType::Unknown);
-                    }
-                    // Flag is 0 -> definitely lossy
-                    return Ok(CompressionType::Lossy);
+            match evidence.pps {
+                Some((false, _)) => Ok(CompressionType::Lossy),
+                Some((true, _)) if try_heif_info_validation(path) == Some(false) => {
+                    Err(ImgQualityError::analysis_error(
+                        "HEIC: heif-info rejected file with PPS bypass enabled",
+                    ))
                 }
-
-                let matrix_warning = if has_rgb_identity_matrix {
-                    " (Note: Identity RGB matrix detected, but PPS parsing failed)"
-                } else {
-                    ""
-                };
-                crate::media_conversion_gate::probe_image_format_batch_audit(
-                    "probe_heic",
-                    format!(
-                        "Ambiguous RExt/SCC profile detected | Forensic: profile_idc={} is \
-                                 4:4:4 but PPS transquant_bypass_enabled_flag could not be parsed for '{}'{}; \
-                                 compression evidence is inconclusive",
-                        profile_idc,
-                        path.display(),
-                        matrix_warning
-                    ),
-                );
-                // 4:4:4 RExt/SCC with unparsable PPS: insufficient evidence —
-                // Unknown, never a fabricated lossy/lossless verdict.
-                return Ok(CompressionType::Unknown);
+                _ => Ok(CompressionType::Unknown),
             }
-
-            // Unknown profile but hvcC exists — profiles 5-8, 10+ are reserved
-            // by the HEVC spec: no codec-evidence ladder applies, so the
-            // compression semantics are unproven. Unknown, never a fabricated
-            // "safe default lossy".
-            crate::media_conversion_gate::probe_image_format_batch_audit(
-                "probe_heic",
-                format!(
-                    "Reserved HEVC profile_idc={} for '{}': compression evidence unavailable",
-                    profile_idc,
-                    path.display()
-                ),
-            );
-            return Ok(CompressionType::Unknown);
         }
-
-        // hvcC present but shorter than the fixed HEVCDecoderConfigurationRecord
-        // fields we parse: truncated container, not a "lossy" verdict.
-        return Err(ImgQualityError::AnalysisError(format!(
-            "HEIC: hvcC box is {} bytes (minimum 20 required); cannot determine compression — {}",
-            hvcc_data.len(),
-            path.display()
-        )));
+        _ => Ok(CompressionType::Unknown),
     }
-
-    // No hvcC box: a HEIC without an HEVC configuration record is malformed
-    // (AVIF's equivalent probe errs the same way). Refuse to fabricate "lossy".
-    Err(ImgQualityError::AnalysisError(format!(
-        "HEIC: no hvcC configuration box found; cannot determine compression — {}",
-        path.display()
-    )))
 }
 
 /// Try to validate HEIC file using heif-info tool (authoritative libheif-based validator).
@@ -326,39 +160,87 @@ fn try_heif_info_validation(path: &Path) -> Option<bool> {
     }
 }
 
-fn parse_pps_for_transquant_bypass_flag(hvcc_data: &[u8]) -> Option<(bool, bool)> {
-    let (array_count, mut arrays) = hvcc_data.get(22..)?.split_first()?;
-    let mut agreed_flags = None;
+#[derive(Default)]
+struct ParameterEvidence {
+    has_sps: bool,
+    pps: Option<(bool, bool)>,
+}
+
+fn parameter_evidence(config: &[u8]) -> Option<ParameterEvidence> {
+    use crate::constants::{HEIC_NAL_UNIT_TYPE_PPS, HEIC_NAL_UNIT_TYPE_SPS};
+    let (array_count, mut arrays) = config.get(22..)?.split_first()?;
+    let mut evidence = ParameterEvidence::default();
+    let mut incomplete_pps = false;
     for _ in 0..*array_count {
         let header = arrays.split_off(..3)?;
         let array_type = header[0] & 0x3f;
         let nal_count = u16::from_be_bytes([header[1], header[2]]);
+        if nal_count == 0 {
+            return None;
+        }
         for _ in 0..nal_count {
             let length = u16::from_be_bytes(arrays.split_off(..2)?.try_into().ok()?);
             let payload = arrays.split_off(..usize::from(length))?;
-            if array_type != crate::constants::HEIC_NAL_UNIT_TYPE_PPS {
-                continue;
-            }
             let nal_header = payload.get(..2)?;
-            if header[0] & 0x80 == 0
-                || nal_header[0] >> 1 != crate::constants::HEIC_NAL_UNIT_TYPE_PPS
-                || nal_header[1].trailing_zeros() >= 3
-            {
+            if nal_header[0] >> 1 != array_type || nal_header[1].trailing_zeros() >= 3 {
                 return None;
             }
-            let flags = parse_pps_rbsp_for_transquant_bypass(payload)?;
-            if agreed_flags
-                .replace(flags)
-                .is_some_and(|prior| prior != flags)
-            {
-                return None;
+            match array_type {
+                HEIC_NAL_UNIT_TYPE_SPS => {
+                    if !sps_agrees(payload, config)? {
+                        return None;
+                    }
+                    evidence.has_sps = true;
+                }
+                HEIC_NAL_UNIT_TYPE_PPS if header[0] & 0x80 != 0 => {
+                    let flags = parse_pps_rbsp_for_transquant_bypass(payload)?;
+                    if evidence
+                        .pps
+                        .replace(flags)
+                        .is_some_and(|prior| prior != flags)
+                    {
+                        return None;
+                    }
+                }
+                HEIC_NAL_UNIT_TYPE_PPS => incomplete_pps = true,
+                _ => {}
             }
         }
     }
-    if !arrays.is_empty() {
+    if incomplete_pps {
+        evidence.pps = None;
+    }
+    arrays.is_empty().then_some(evidence)
+}
+
+fn sps_agrees(payload: &[u8], config: &[u8]) -> Option<bool> {
+    let bytes = nal_rbsp(payload)?;
+    let mut reader = BitReader::new(&bytes);
+    reader.skip_bits(4)?;
+    let layers = reader.read_bits(3)?;
+    reader.skip_bits(1)?;
+    reader.skip_profile_tier_level(true, layers)?;
+    if reader.read_ue()? > 15 {
+        // sps_seq_parameter_set_id
         return None;
     }
-    agreed_flags
+    let chroma = reader.read_ue()?;
+    if chroma == 3 {
+        reader.skip_bits(1)?;
+    }
+    if reader.read_ue()? == 0 || reader.read_ue()? == 0 {
+        return None;
+    }
+    if reader.read_bits(1)? != 0 {
+        for _ in 0..4 {
+            reader.read_ue()?; // conformance window offsets
+        }
+    }
+    Some(
+        chroma == u32::from(config[16] & 3)
+            && reader.read_ue()? == u32::from(config[17] & 7)
+            && reader.read_ue()? == u32::from(config[18] & 7),
+    )
 }
 
 pub struct BitReader<'a> {
@@ -372,48 +254,41 @@ impl<'a> BitReader<'a> {
     }
 
     pub fn read_bits(&mut self, n: usize) -> Option<u32> {
-        if self.bit_pos + n > self.data.len() * 8 {
+        if n > 32 || self.bit_pos.checked_add(n)? > self.data.len().checked_mul(8)? {
             return None;
         }
         let mut value = 0u32;
         for i in 0..n {
             let byte_pos = (self.bit_pos + i) / 8;
             let bit_offset = 7 - ((self.bit_pos + i) % 8);
-            if byte_pos < self.data.len() {
-                let bit = (*self.data.get(byte_pos)? >> bit_offset) & 1;
-                value = (value << 1_i32) | u32::from(bit);
-            }
+            let bit = (self.data[byte_pos] >> bit_offset) & 1;
+            value = (value << 1) | u32::from(bit);
         }
         self.bit_pos += n;
         Some(value)
     }
 
     pub const fn skip_bits(&mut self, n: usize) -> Option<()> {
-        if self.bit_pos + n > self.data.len() * 8 {
+        let Some(next) = self.bit_pos.checked_add(n) else {
+            return None;
+        };
+        if next > self.data.len().saturating_mul(8) {
             return None;
         }
-        self.bit_pos += n;
+        self.bit_pos = next;
         Some(())
     }
 
     pub fn read_ue(&mut self) -> Option<u32> {
         let mut leading_zeros = 0u32;
-        while self.bit_pos < self.data.len() * 8 {
-            let bit = self.read_bits(1)?;
-            if bit == 1 {
-                break;
-            }
+        while self.read_bits(1)? == 0 {
             leading_zeros += 1;
+            if leading_zeros >= 32 {
+                return None;
+            }
         }
-        let info = if leading_zeros > 0 {
-            self.read_bits(crate::numeric_cast::u32_to_usize_strict(
-                leading_zeros,
-                "leading_zeros",
-            )?)?
-        } else {
-            0
-        };
-        Some((1u32.checked_shl(leading_zeros)?).saturating_sub(1) + info)
+        let info = self.read_bits(usize::try_from(leading_zeros).ok()?)?;
+        Some((1u32 << leading_zeros) - 1 + info)
     }
 
     pub fn skip_profile_tier_level(
@@ -421,60 +296,32 @@ impl<'a> BitReader<'a> {
         profile_present_flag: bool,
         max_num_sub_layers_minus1: u32,
     ) -> Option<()> {
-        if profile_present_flag {
-            self.skip_bits(2)?; // general_profile_space
-            self.skip_bits(1)?; // general_tier_flag
-            self.skip_bits(5)?; // general_profile_idc
-            self.skip_bits(32)?; // general_profile_compatibility_flag
-            self.skip_bits(48)?; // general_constraint_indicator_flags
+        // HEVC has at most seven temporal sublayers. Every profile record is
+        // 88 bits including compatibility and constraint flags, then level_idc.
+        if max_num_sub_layers_minus1 > 6 {
+            return None;
         }
-        self.skip_bits(8)?; // general_level_idc
-
-        let mut sub_layer_profile_present = [false; 8];
-        let mut sub_layer_level_present = [false; 8];
-
-        let max_sub_layers = crate::numeric_cast::u32_to_usize_strict(
-            max_num_sub_layers_minus1,
-            "max_num_sub_layers_minus1",
-        )?;
-
-        for i in 0..max_sub_layers {
-            if i < 8 {
-                sub_layer_profile_present[i] = self.read_bits(1)? == 1;
-                sub_layer_level_present[i] = self.read_bits(1)? == 1;
-            }
-        }
-
-        if max_num_sub_layers_minus1 > 0 {
-            for _ in max_num_sub_layers_minus1..8 {
-                self.skip_bits(2)?; // reserved_zero_2bits
-            }
-        }
-
-        for i in 0..max_sub_layers {
-            if i < 8 {
-                if sub_layer_profile_present[i] {
-                    self.skip_bits(2)?; // sub_layer_profile_space
-                    self.skip_bits(1)?; // sub_layer_tier_flag
-                    self.skip_bits(5)?; // sub_layer_profile_idc
-                    self.skip_bits(32)?; // sub_layer_profile_compatibility_flag
-                    self.skip_bits(48)?; // sub_layer_constraint_indicator_flags
+        self.skip_bits(if profile_present_flag { 96 } else { 8 })?;
+        let layers = usize::try_from(max_num_sub_layers_minus1).ok()?;
+        if layers > 0 {
+            let mut extra = 0;
+            for _ in 0..layers {
+                if self.read_bits(1)? != 0 {
+                    extra += 88;
                 }
-                if sub_layer_level_present[i] {
-                    self.skip_bits(8)?; // sub_layer_level_idc
+                if self.read_bits(1)? != 0 {
+                    extra += 8;
                 }
             }
+            self.skip_bits((8 - layers) * 2 + extra)?;
         }
         Some(())
     }
 }
 
-fn parse_pps_rbsp_for_transquant_bypass(pps_payload: &[u8]) -> Option<(bool, bool)> {
-    if pps_payload.len() < 3 {
-        return None;
-    }
+fn nal_rbsp(payload: &[u8]) -> Option<Vec<u8>> {
     // Skip NAL unit header (2 bytes) to reach RBSP payload
-    let raw_rbsp = pps_payload.get(2..)?;
+    let raw_rbsp = payload.get(2..)?;
 
     // Remove Emulation Prevention Bytes (0x03)
     let mut rbsp = Vec::with_capacity(raw_rbsp.len());
@@ -485,6 +332,9 @@ fn parse_pps_rbsp_for_transquant_bypass(pps_payload: &[u8]) -> Option<(bool, boo
             && raw_rbsp[i + 1] == 0x00
             && raw_rbsp[i + 2] == 0x03
         {
+            if *raw_rbsp.get(i + 3)? > 3 {
+                return None;
+            }
             rbsp.push(0x00);
             rbsp.push(0x00);
             i += 3;
@@ -494,6 +344,11 @@ fn parse_pps_rbsp_for_transquant_bypass(pps_payload: &[u8]) -> Option<(bool, boo
         }
     }
 
+    Some(rbsp)
+}
+
+fn parse_pps_rbsp_for_transquant_bypass(pps_payload: &[u8]) -> Option<(bool, bool)> {
+    let rbsp = nal_rbsp(pps_payload)?;
     let mut reader = BitReader::new(&rbsp);
 
     // H.265 §7.3.2.3 pic_parameter_set_rbsp() — fields in spec order:

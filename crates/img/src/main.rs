@@ -2954,15 +2954,12 @@ mod conversion_result_adapter_tests {
     #[test]
     fn fast_lossless_pixel_delivery_rechecks_a_disguised_png_before_cleanup() -> anyhow::Result<()>
     {
-        use foundation::fast_img::{FastImgLibraryAssetProbe, library_handle_from_probes};
-        use foundation::pipeline::verification::{Gate2Final, VerificationGate};
         let _lock = super::FAST_IMG_TEST_ENV_LOCK
             .lock()
             .expect("shared CLI environment");
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
         let source = root.join("fixture.jpeg");
-        let working = root.join("output");
         {
             let mut encoder = png::Encoder::new(std::fs::File::create(&source)?, 48, 32);
             encoder.set_color(png::ColorType::Rgb);
@@ -2973,7 +2970,59 @@ mod conversion_result_adapter_tests {
                 .collect();
             encoder.write_header()?.write_image_data(&rgb)?;
         }
-        let plan = super::scan_fast_img_sources(std::slice::from_ref(&source), &root, "jxl")?;
+        check_fast_lossless_pixel_delivery(&root)
+    }
+
+    #[test]
+    #[ignore = "requires cjxl, djxl and ExifTool"]
+    fn fast_legacy_raster_delivery_rechecks_content_and_color() -> anyhow::Result<()> {
+        let _lock = super::FAST_IMG_TEST_ENV_LOCK
+            .lock()
+            .expect("shared CLI environment");
+        for kind in ["bmp", "rgba", "pbm", "pgm", "ppm", "tiff"] {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path().canonicalize()?;
+            let source = root.join("fixture.jpeg");
+            match kind {
+                "bmp" => {
+                    let mut data = std::io::Cursor::new(Vec::new());
+                    image::RgbImage::new(128, 96).write_to(&mut data, image::ImageFormat::Bmp)?;
+                    data.get_mut()[38..42].copy_from_slice(&3780_i32.to_le_bytes());
+                    data.get_mut()[42..46].copy_from_slice(&2835_i32.to_le_bytes());
+                    std::fs::write(&source, data.into_inner())?;
+                }
+                "rgba" => image::RgbaImage::from_fn(128, 96, |x, _| {
+                    image::Rgba([7, 12, 84, u8::from(x % 2 == 0) * 255])
+                })
+                .save_with_format(&source, image::ImageFormat::Bmp)?,
+                "pbm" | "pgm" | "ppm" => {
+                    let (header, size) = match kind {
+                        "pbm" => ("P4\n256 256\n", 256 * 256 / 8),
+                        "pgm" => ("P5\n128 96\n65535\n", 128 * 96 * 2),
+                        _ => ("P6\n128 96\n255\n", 128 * 96 * 3),
+                    };
+                    let mut data = header.as_bytes().to_vec();
+                    data.resize(data.len() + size, 42);
+                    std::fs::write(&source, data)?;
+                }
+                _ => image::ImageBuffer::<image::Rgb<u16>, Vec<u16>>::from_pixel(
+                    128,
+                    96,
+                    image::Rgb([1, 512, 65_534]),
+                )
+                .save_with_format(&source, image::ImageFormat::Tiff)?,
+            }
+            check_fast_lossless_pixel_delivery(&root).map_err(|err| err.context(kind))?;
+        }
+        Ok(())
+    }
+
+    fn check_fast_lossless_pixel_delivery(root: &std::path::Path) -> anyhow::Result<()> {
+        use foundation::fast_img::{FastImgLibraryAssetProbe, library_handle_from_probes};
+        use foundation::pipeline::verification::{Gate2Final, VerificationGate};
+        let source = root.join("fixture.jpeg");
+        let working = root.join("output");
+        let plan = super::scan_fast_img_sources(std::slice::from_ref(&source), root, "jxl")?;
         assert_eq!(plan.source_files.as_slice(), std::slice::from_ref(&source));
         let job = super::FastImgTranscodeJob {
             source: source.clone(),
@@ -2983,7 +3032,7 @@ mod conversion_result_adapter_tests {
             shortest_path: super::ShortestPathFlag(true),
         };
         let super::FastImgTranscodeOutcome::Converted(proof) =
-            super::fast_img_run_encode_job_inner(&job, &root, &working, 1, false, false, "jxl")?
+            super::fast_img_run_encode_job_inner(&job, root, &working, 1, false, false, "jxl")?
         else {
             anyhow::bail!("expected a smaller lossless pixel output");
         };
@@ -2996,7 +3045,7 @@ mod conversion_result_adapter_tests {
         );
         let exact = super::fast_img_verify_jxl_output(&source, &output)?;
 
-        let mut marker = super::WorkingCopyMarker::new(root.clone(), working, 1);
+        let mut marker = super::WorkingCopyMarker::new(root.to_owned(), working, 1);
         marker.encoded_count = 1;
         marker.blake3_log.insert(
             proof.rel_key,
@@ -4758,6 +4807,7 @@ fn fast_img_processing_contract(
         "hevc-mov" => FastImgEncodingParameters::HevcMov,
         "apple-vid" => FastImgEncodingParameters::AppleVid {
             prefer_mov: config.execution.prefer_mov,
+            lossless_mov: true,
         },
         _ => anyhow::bail!("unsupported fast-img strategy for processing contract: {strategy}"),
     };
@@ -6084,7 +6134,7 @@ fn fast_img_check_primary_delivery_admission(
 
 const fn fast_img_tier2_source_format(strategy: &str, format: FormatKind) -> bool {
     match strategy.as_bytes() {
-        b"jxl" => foundation::image::modern_lossy_static::is_modern_static_image_format(format),
+        b"jxl" => foundation::image::modern_lossy_static::supports_original_delivery(format),
         // AVIF Meme Mode is an encoder policy, not a custody tier. Existing
         // AVIF is handled by its dedicated no-reencode container sanitizer;
         // other static formats enter the AVIF quality search.
@@ -7070,7 +7120,7 @@ fn run_fast_img_with_format_resolver(
     let output_format_name = match strategy {
         "gif" => "GIF",
         "hevc-mov" => "HEVC hvc1 (MOV/MP4)",
-        "apple-vid" => "GIF / HEVC hvc1 (MOV/MP4)",
+        "apple-vid" => FastVidOriginal::AppleVid.label(),
         "avif" => "AVIF",
         _ => "JXL",
     };
@@ -7146,7 +7196,7 @@ fn run_fast_img_with_format_resolver(
     {
         anyhow::ensure!(
             marker.has_admission_plan(),
-            "MFB_RESUME_INPUT_CHANGED: saved VID task lacks admission evidence required by the current GIF / HEVC hvc1 (MOV/MP4) policy; retain it for recovery or start a separate new task"
+            "MFB_RESUME_INPUT_CHANGED: saved VID task lacks admission evidence required by the current GIF / HEVC hvc1 (MOV/MP4) / lossless MOV policy; retain it for recovery or start a separate new task"
         );
     }
     if let Some(context) = &failed_retry_context {
@@ -7164,8 +7214,14 @@ fn run_fast_img_with_format_resolver(
     }
     let processing_contract =
         fast_img_active_processing_contract(strategy, archive, allow_expert_options)?;
+    let lossless_mov = existing_marker
+        .as_ref()
+        .map_or(Some(&processing_contract), |marker| {
+            marker.processing_contract.as_ref()
+        })
+        .is_some_and(FastImgProcessingContract::admits_lossless_mov);
     if strategy == "apple-vid" {
-        fast_vid_original::report_mov_policy(processing_contract.prefers_mov());
+        fast_vid_original::report_mov_policy(processing_contract.prefers_mov(), lossless_mov);
     }
     if strategy != "avif" {
         foundation::log_eprintln!(
@@ -7355,18 +7411,23 @@ fn run_fast_img_with_format_resolver(
     } else {
         None
     };
-    let mut inventory =
-        if let (Some(original), Some(saved)) = (original_mode, &saved_original_scope) {
-            fast_vid_original::scan_originals(original, &candidates, &src_dir, Some(saved))?
-        } else {
-            scan_fast_img_sources_with_policy(
-                &candidates,
-                &src_dir,
-                strategy,
-                admitted_pixels,
-                resolve_formats,
-            )?
-        };
+    let mut inventory = if let Some(original) = original_mode {
+        fast_vid_original::scan_for_contract(
+            original,
+            &candidates,
+            &src_dir,
+            saved_original_scope.as_ref(),
+            lossless_mov,
+        )?
+    } else {
+        scan_fast_img_sources_with_policy(
+            &candidates,
+            &src_dir,
+            strategy,
+            admitted_pixels,
+            resolve_formats,
+        )?
+    };
     if let (Some(context), Some(marker), Some(observed)) = (
         &failed_retry_context,
         &existing_marker,
@@ -7423,7 +7484,6 @@ fn run_fast_img_with_format_resolver(
             .saturating_sub(inventory.scan_failures.len());
     }
     inventory.select_delivery(&src_dir, shortest_path)?;
-    // Narrow VID only admits original animated GIF and HEVC hvc1 (MOV/MP4) sources.
     let animation_delivery = fast_vid_original::ArchiveAnimations::default();
     inventory.ignored.append_exclusions(&src_dir, excluded)?;
     inventory.ignored.emit_markers_from_environment()?;
@@ -7634,7 +7694,7 @@ fn run_fast_img_with_format_resolver(
             }
             if !modern_lossy_candidates.is_empty() {
                 println!(
-                    "[DRY-RUN ] would reconcile/import and custody-verify {} byte-preserved Tier 2 source(s) in Photos",
+                    "[DRY-RUN ] would reconcile/import and custody-verify {} Tier 2 item(s) in Photos after applicable preparation and verification",
                     modern_lossy_candidates.len()
                 );
             }
@@ -7971,7 +8031,7 @@ fn fast_img_delete_notice_message(
 ) -> String {
     if strategy == "apple-vid" {
         return format!(
-            "[NOTICE  ] VID will deliver {modern_lossy_count} verified GIF or HEVC hvc1 (MOV/MP4) originals to Apple Photos. Source cleanup requires fresh Photos evidence."
+            "[NOTICE  ] VID has {modern_lossy_count} Photos candidates (animated GIF, hvc1 or verified lossless MOV). Source cleanup requires fresh Photos evidence."
         );
     }
     if strategy == "hevc-mov" {
@@ -7992,12 +8052,12 @@ fn fast_img_delete_notice_message(
     let source_types = if strategy == "avif" {
         "static images"
     } else {
-        "eligible JPEG, JXL and confirmed-lossless static PNG, GIF, WebP or AVIF inputs"
+        "eligible JPEG, JXL and confirmed-lossless static PNG, GIF, WebP or AVIF inputs, plus supported BMP, binary PNM and TIFF"
     };
 
     let tier2_notice = if modern_lossy_count > 0 {
         format!(
-            " It will also import, custody-verify, and delete {modern_lossy_count} modern lossy static source file(s)."
+            " It will also import {modern_lossy_count} original-format files, including any eligible PSD. Each source requires fresh verification before removal."
         )
     } else {
         String::new()
@@ -14821,11 +14881,11 @@ fn fast_img_deliver_modern_lossy_static_tier(
         }
     } else {
         foundation::fast_img::import_modern_lossy_static_tier_checkpointed(marker, candidates)
-            .context("fast-img modern lossy Photos delivery failed")?
+            .context("fast-img original-format Photos delivery failed")?
     };
 
     apply_tier2_library_assets_to_marker(marker, &library_handle)
-        .map_err(|err| anyhow::anyhow!("fast-img modern lossy marker proof failed: {err}"))?;
+        .map_err(|err| anyhow::anyhow!("fast-img original-format marker proof failed: {err}"))?;
     write_marker_atomic(marker)?;
     if marker.tier2_imported_assets.is_empty() && !exact_failures {
         if library_handle.import_error_count == candidates.len() && !candidates.is_empty() {
@@ -14934,7 +14994,7 @@ fn fast_img_deliver_modern_lossy_static_tier(
             mode,
         )
     }
-    .map_err(|err| anyhow::anyhow!("fast-img modern lossy source delete gate failed: {err}"))?;
+    .map_err(|err| anyhow::anyhow!("fast-img original-format source delete gate failed: {err}"))?;
     if quarantine_pending != 0 {
         println!(
             "[WARN] Original-format Photos cleanup pending for {quarantine_pending} marked receipt(s); independently verified sources cleaned={deleted}"
@@ -15146,7 +15206,7 @@ fn fast_img_finish_tier2_cleanup(
             return Err(fast_img_result::FileFailures::originals(failed).into());
         }
         anyhow::bail!(
-            "fast-img modern lossy Photos delivery incomplete: verified={verified} failed={failed} expected={expected}; verified sources cleaned, unverified sources retained"
+            "fast-img original-format Photos delivery incomplete: verified={verified} failed={failed} expected={expected}; verified sources cleaned, unverified sources retained"
         );
     }
     Ok(pruned + fast_img_persist_tier2_completion(marker, prune)?)

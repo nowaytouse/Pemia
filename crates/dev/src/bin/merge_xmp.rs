@@ -1,7 +1,7 @@
 //! Rust XMP sidecar merge utility.
 //!
 //! Scans a file or directory for `.xmp` sidecars, pairs each sidecar with an
-//! adjacent media file using an 8-strategy pipeline. JXL containers receive an
+//! adjacent media file by unique stem or full name. JXL containers receive an
 //! append-only XMP overlay with reconstruction-state verification; other
 //! supported media delegate metadata writing to `exiftool`.
 //!
@@ -80,7 +80,7 @@ fn merge_target(target: &Path, args: &Args) -> Result<MergeSummary> {
     }
 
     println!(
-        "Found {} XMP file(s). Running 8-strategy pipeline...\n",
+        "Found {} XMP file(s). Checking adjacent media names...\n",
         xmps.len()
     );
 
@@ -159,7 +159,7 @@ fn main() -> Result<()> {
     };
 
     println!();
-    println!("Modern Format Boost — XMP Merger Tool (8-Strategy Edition)");
+    println!("Pemia XMP Merger");
     println!("Target: {}", args.target.display());
     println!();
 

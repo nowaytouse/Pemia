@@ -1938,7 +1938,10 @@ fn synthetic_animated_webp() -> Result<Vec<u8>> {
         payload[12] = u8::try_from(duration_ms & 0xff).context("duration low byte")?;
         payload[13] = u8::try_from((duration_ms >> 8) & 0xff).context("duration middle byte")?;
         payload[14] = u8::try_from((duration_ms >> 16) & 0xff).context("duration high byte")?;
-        payload.extend_from_slice(b"VP8L\x00\x00\x00\x00");
+        // Complete 1x1 lossless frame. A VP8L label alone is not compression evidence.
+        payload.extend_from_slice(
+            b"VP8L\x11\0\0\0/\0\0\0\0\x07\xd0\xa8\xc6\x34\xae\xff\x81\x88\xe8\x7f\0\0",
+        );
         let size = u32::try_from(payload.len()).context("synthetic WebP payload fits u32")?;
         let mut chunk = b"ANMF".to_vec();
         chunk.extend_from_slice(&size.to_le_bytes());

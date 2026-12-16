@@ -136,10 +136,9 @@ pub(crate) fn verified_gif_layout(
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "GIF frame has no color table")
                 })?;
-            if colors < 256
-                && (frame.transparent.is_some_and(|i| usize::from(i) >= colors)
-                    || frame.buffer.iter().any(|&i| usize::from(i) >= colors))
-            {
+            // An unused transparent sentinel never selects a color. Every decoded
+            // index, including one equal to the sentinel, must still exist.
+            if colors < 256 && frame.buffer.iter().any(|&i| usize::from(i) >= colors) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "GIF palette index out of bounds",
@@ -302,7 +301,6 @@ pub(crate) fn scan_gif_headers_from_bytes(
     let mut loop_count: Option<u16> = None;
     let mut frame_payload_sizes: Vec<usize> = Vec::new();
     let mut frame_delays_cs: Vec<u16> = Vec::new();
-    let mut frame_count_direct = 0u32; // Direct count of image descriptors
     let mut pos = 13usize;
 
     if has_gct {
@@ -318,55 +316,37 @@ pub(crate) fn scan_gif_headers_from_bytes(
         pos = pos.saturating_add(gct_size);
     }
 
-    while pos + 2 < buf.len() {
-        // All buf.get() calls below are guarded by explicit pos+N < buf.len() checks.
-        // Truncated/malformed GIF data causes a clean break rather than a panic.
-        let Some(&block_id) = buf.get(pos) else { break };
+    loop {
+        let &block_id = buf.get(pos).ok_or(std::io::ErrorKind::UnexpectedEof)?;
         match block_id {
-            crate::constants::GIF_BLOCK_EXTENSION_INTRODUCER if pos + 1 < buf.len() => {
-                let Some(&ext_type) = buf.get(pos + 1) else {
-                    break;
-                };
+            crate::constants::GIF_BLOCK_EXTENSION_INTRODUCER => {
+                let &ext_type = buf.get(pos + 1).ok_or(std::io::ErrorKind::UnexpectedEof)?;
+                let &size = buf.get(pos + 2).ok_or(std::io::ErrorKind::UnexpectedEof)?;
                 match ext_type {
                     crate::constants::GIF_BLOCK_APPLICATION_EXTENSION => {
-                        // Standard loop control does not change a still canvas.
-                        needs_original_container |= !buf[pos + 2..]
-                            .starts_with(b"\x0bNETSCAPE2.0\x03\x01")
-                            || buf.get(pos + 18) != Some(&0);
-                        let Some(&block_size) = buf.get(pos + 2) else {
-                            break;
-                        };
-                        let block_size = usize::from(block_size);
-                        if block_size == 11 && pos + 3 + block_size <= buf.len() {
-                            let Some(vendor_bytes) = buf.get(pos + 3..pos + 3 + block_size) else {
-                                break;
-                            };
+                        let start = pos;
+                        let block_size = usize::from(size);
+                        let payload = pos + 3 + block_size;
+                        pos = skip_sub_blocks(buf, payload)?;
+                        let vendor_bytes = &buf[start + 3..payload];
+                        let loop_control = matches!(vendor_bytes, b"NETSCAPE2.0" | b"ANIMEXTS1.0");
+                        if loop_control && let [3, 1, lo, hi, 0] = buf[payload..pos] {
+                            let repeats = u16::from_le_bytes([lo, hi]);
+                            if loop_count
+                                .replace(repeats)
+                                .is_some_and(|old| old != repeats)
+                            {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "conflicting GIF loop counts",
+                                ));
+                            }
+                        } else {
+                            needs_original_container = true;
+                        }
+                        if block_size == 11 {
                             match std::str::from_utf8(vendor_bytes) {
-                                Ok(vendor) if !vendor.is_empty() => {
-                                    app_extensions.push(vendor.to_owned());
-                                    if vendor == "NETSCAPE2.0" {
-                                        let sub_pos = pos + 3 + block_size;
-                                        if sub_pos + 3 < buf.len() {
-                                            let Some(&sub_size) = buf.get(sub_pos) else {
-                                                break;
-                                            };
-                                            let Some(&sub1) = buf.get(sub_pos + 1) else {
-                                                break;
-                                            };
-                                            if sub_size >= 3 && sub1 == 0x01 {
-                                                let Some(&lo) = buf.get(sub_pos + 2) else {
-                                                    break;
-                                                };
-                                                let Some(&hi) = buf.get(sub_pos + 3) else {
-                                                    break;
-                                                };
-                                                loop_count =
-                                                    Some(u16::from(lo) | (u16::from(hi) << 8_i32));
-                                            }
-                                        }
-                                    }
-                                }
-                                Ok(_) => {}
+                                Ok(vendor) => app_extensions.push(vendor.to_owned()),
                                 Err(e) => {
                                     crate::media_conversion_gate::probe_layer_batch_audit(
                                         "gif_application_extension",
@@ -377,74 +357,44 @@ pub(crate) fn scan_gif_headers_from_bytes(
                                 }
                             }
                         }
-                        let start = pos;
-                        pos =
-                            skip_sub_blocks(buf, pos.saturating_add(3).saturating_add(block_size));
-                        if buf[start..pos].starts_with(b"\x21\xFF\x0BXMP DataXMP") {
+                        if vendor_bytes == b"XMP DataXMP" {
                             on_xmp(start..pos);
                         }
                     }
-                    crate::constants::GIF_BLOCK_GRAPHICS_CONTROL_EXTENSION
-                        if pos + 7 < buf.len() =>
-                    {
-                        let Some(&gce_size) = buf.get(pos + 2) else {
-                            break;
-                        };
-                        if gce_size != 0x04 {
-                            needs_original_container = true;
-                            pos += 1;
-                            continue;
+                    crate::constants::GIF_BLOCK_GRAPHICS_CONTROL_EXTENSION => {
+                        if size != 4 || buf.get(pos + 7) != Some(&0) {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "invalid GIF graphic control extension",
+                            ));
                         }
-                        let Some(&flags) = buf.get(pos + 3) else {
-                            break;
-                        };
+                        let flags = buf[pos + 3];
                         needs_original_container |= flags & 2 != 0;
-                        if flags & 0x01 != 0 {
-                            has_transparency = true;
-                        }
-                        let Some(&delay_lo) = buf.get(pos + 4) else {
-                            break;
-                        };
-                        let Some(&delay_hi) = buf.get(pos + 5) else {
-                            break;
-                        };
-                        let delay = u16::from(delay_lo) | (u16::from(delay_hi) << 8_i32);
-                        frame_delays_cs.push(delay);
+                        has_transparency |= flags & 1 != 0;
+                        frame_delays_cs.push(u16::from_le_bytes([buf[pos + 4], buf[pos + 5]]));
                         pos += 8;
                     }
                     _ => {
                         needs_original_container = true;
-                        pos = skip_sub_blocks(buf, pos + 2);
+                        pos = skip_sub_blocks(buf, pos + 2)?;
                     }
                 }
             }
             crate::constants::GIF_BLOCK_IMAGE_DESCRIPTOR => {
-                // Direct count of image descriptors
-                frame_count_direct += 1;
-
                 if pos + 10 >= buf.len() {
-                    break;
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
                 }
                 let packed = buf[pos + 9]; // bounds: pos+10 < buf.len() checked above
                 pos += 10;
                 if (packed & 0x80) != 0 {
                     let lct_size_pow = usize::from(packed & 0x07);
                     let lct_size = 3usize.saturating_mul(1usize << lct_size_pow.saturating_add(1));
-                    if pos + lct_size > buf.len() {
-                        break;
-                    }
                     pos += lct_size;
-                }
-                if pos >= buf.len() {
-                    break;
                 }
                 pos += 1;
                 let payload_start = pos;
-                // Use original skip_sub_blocks to correctly handle image data blocks
-                pos = skip_sub_blocks(buf, pos);
-                let payload_size = pos.saturating_sub(payload_start);
-                // Always count frames when we encounter an image descriptor
-                frame_payload_sizes.push(payload_size.max(1));
+                pos = skip_sub_blocks(buf, pos)?;
+                frame_payload_sizes.push(pos - payload_start);
             }
             crate::constants::GIF_BLOCK_TRAILER => {
                 needs_original_container |= buf[pos + 1..]
@@ -522,7 +472,7 @@ pub(crate) fn scan_gif_headers_from_bytes(
     // would only fail if the Vec grew beyond u32::MAX entries, which is impossible
     // in practice. If it somehow did, that is anomalous data — return Err
     // rather than silently wrapping or using a sentinel.
-    let _payload_count = u32::try_from(frame_payload_sizes.len()).map_err(|_| {
+    let frame_count = u32::try_from(frame_payload_sizes.len()).map_err(|_| {
         crate::media_conversion_gate::delivery_runtime_batch_audit(
             "delivery_meta_gif",
             crate::infra::static_logs::messages::MSG_GIF_OVERFLOW_FRAME
@@ -550,12 +500,6 @@ pub(crate) fn scan_gif_headers_from_bytes(
             ),
         )
     })?;
-    // Honest reporting: `frame_count_direct` is the count of image descriptors
-    // we actually saw in the GIF stream. If a file has none, we report 0 (the
-    // truth). Callers must decide whether 0 frames is anomalous; we do not
-    // fabricate a frame.
-    let frame_count_calculated = frame_count_direct;
-
     Ok(GifHeaderScan {
         needs_original_container,
         palette_size,
@@ -565,37 +509,18 @@ pub(crate) fn scan_gif_headers_from_bytes(
         frame_delay_variation,
         loop_count,
         duration_secs: total_duration_secs,
-        frame_count: frame_count_calculated,
+        frame_count,
     })
 }
 
-fn skip_sub_blocks(buf: &[u8], mut pos: usize) -> usize {
+fn skip_sub_blocks(buf: &[u8], mut pos: usize) -> std::io::Result<usize> {
     loop {
-        if pos >= buf.len() {
-            return buf.len();
-        }
-
-        let Some(&sub_size) = buf.get(pos) else {
-            return buf.len();
-        };
+        let &sub_size = buf.get(pos).ok_or(std::io::ErrorKind::UnexpectedEof)?;
         pos += 1;
-
         if sub_size == 0 {
-            return pos;
+            return Ok(pos);
         }
-
-        // Ensure we don't skip past the buffer length
-        let next_pos = pos.saturating_add(usize::from(sub_size));
-        if next_pos > buf.len() {
-            return buf.len();
-        }
-
-        pos = next_pos;
-
-        // Add safety check to prevent infinite loop
-        if pos > buf.len() + 1000 {
-            return buf.len();
-        }
+        pos += usize::from(sub_size);
     }
 }
 
@@ -684,6 +609,45 @@ mod tests {
         }
         let bad_index = encode(Keep, 2, None, None)?;
         assert!(gif_motion_reader(Cursor::new(bad_index)).is_err());
+        let referenced = encode(Keep, 2, None, Some(2))?;
+        assert!(gif_motion_reader(Cursor::new(referenced)).is_err());
+        for (dispose, index, expected) in [
+            (Keep, 0, GifMotion::Animated),
+            (Keep, 1, GifMotion::Still),
+            (Background, 1, GifMotion::Animated),
+            (Previous, 1, GifMotion::Animated),
+        ] {
+            let data = encode(
+                dispose,
+                index,
+                Some(vec![0, 0, 0, 255, 255, 255]),
+                Some(255),
+            )?;
+            assert_eq!(gif_motion_reader(Cursor::new(data))?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gif_scan_requires_complete_subblocks_and_unambiguous_loop_control() -> anyhow::Result<()> {
+        let header = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff";
+        let frame = b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00";
+        let control = b"\x21\xff\x0bANIMEXTS1.0\x03\x01\x05\x00\x00";
+        let other = b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00";
+        let valid = [header.as_slice(), control, frame, b";"].concat();
+        let scan = |bytes: &[u8]| scan_gif_headers_from_bytes(bytes, |_| {});
+        assert_eq!(scan(&valid)?.loop_count, Some(5));
+        assert!(scan(&[header.as_slice(), control, other, frame, b";"].concat()).is_err());
+        assert!(scan(&valid[..valid.len() - 2]).is_err());
+        let incomplete = [
+            header.as_slice(),
+            frame,
+            b"\x21\xff\x0bXMP DataXMP\x07<r/>;",
+        ]
+        .concat();
+        let mut spans = Vec::new();
+        assert!(scan_gif_headers_from_bytes(&incomplete, |span| spans.push(span)).is_err());
+        assert_eq!(spans.len(), 0);
         Ok(())
     }
 

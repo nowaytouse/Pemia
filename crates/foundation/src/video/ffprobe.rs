@@ -750,6 +750,22 @@ enum MoviePass {
     StoredVideo,
 }
 
+pub(crate) fn lossless_movie_motion(path: &Path) -> Result<bool, FFprobeError> {
+    let inventory = movie_frame_inventory(path, MoviePass::Audiovisual)?;
+    let video = inventory["streams"]
+        .as_array()
+        .and_then(|streams| streams.iter().find(|s| s["codec_type"] == "video"))
+        .ok_or_else(|| FFprobeError::ParseError("Missing lossless video stream".into()))?;
+    let count = parse_u64_string_field(&video["nb_read_frames"])
+        .ok_or_else(|| FFprobeError::ParseError("Cannot count decoded video frames".into()))?;
+    if parse_u64_string_field(&video["nb_frames"]).is_some_and(|total| total != count) {
+        return Err(FFprobeError::ParseError(
+            "Lossless video has hidden or incomplete frames".into(),
+        ));
+    }
+    Ok(count > 1)
+}
+
 fn movie_frame_inventory(path: &Path, pass: MoviePass) -> Result<serde_json::Value, FFprobeError> {
     let mut command = crate::ffmpeg_builder::FfprobeBuilder::new();
     command
@@ -2273,7 +2289,7 @@ fn unsupported_side_data(label: &str, enhancement: bool) -> Option<&'static str>
     None
 }
 
-fn presentation_reason(json: &serde_json::Value) -> Option<&'static str> {
+pub(crate) fn presentation_reason(json: &serde_json::Value) -> Option<&'static str> {
     let streams = json["streams"].as_array()?;
     if has_motion_identifier(json) {
         return Some("Video contains Live Photo pairing metadata. Original retained");

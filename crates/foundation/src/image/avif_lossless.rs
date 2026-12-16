@@ -240,10 +240,14 @@ fn frame_trace_lossy(frames: usize, fields: &BTreeMap<&str, Option<&str>>) -> bo
 /// quantizer deltas, segment overrides, super-resolution or synthesized grain.
 fn frame_trace_lossless(frames: usize, fields: &BTreeMap<&str, Option<&str>>, alpha: bool) -> bool {
     let is = |name: &str, value: &str| fields.get(name) == Some(&Some(value));
+    let inactive = |enabled: &str, used: &str| {
+        (is(enabled, "0") && !fields.contains_key(used)) || (is(enabled, "1") && is(used, "0"))
+    };
     if frames != 1
         || !is("still_picture", "1")
-        || !is("enable_superres", "0")
-        || !is("film_grain_params_present", "0")
+        || !inactive("enable_superres", "use_superres")
+        || !inactive("film_grain_params_present", "apply_grain")
+        || fields.contains_key("delta_q_present")
         || !is("base_q_idx", "0")
         || !is("segmentation_enabled", "0")
         || !is("delta_q_y_dc.delta_coded", "0")
@@ -251,28 +255,76 @@ fn frame_trace_lossless(frames: usize, fields: &BTreeMap<&str, Option<&str>>, al
         return false;
     }
     if is("mono_chrome", "1") {
-        return is("color_range", "1");
+        return is("color_range", "1")
+            && !is("seq_profile", "1")
+            && !fields.contains_key("delta_q_u_dc.delta_coded");
     }
     // BT.709 primaries + sRGB transfer + identity matrix imply full range
     // and no subsampling; AV1 omits the color_range bit in that branch.
     let implicit_rgb = is("color_primaries", "1")
         && is("transfer_characteristics", "13")
         && is("matrix_coefficients", "0");
+    // Profile 1 omits mono_chrome. A missing or contradictory signalled
+    // field must never be interpreted as an implied zero.
+    let rgb = if is("seq_profile", "1") {
+        !fields.contains_key("mono_chrome")
+    } else {
+        is("mono_chrome", "0")
+    };
+    let separate = is("separate_uv_delta_q", "1");
+    let v_coded = fields.contains_key("delta_q_v_dc.delta_coded")
+        || fields.contains_key("delta_q_v_ac.delta_coded");
     !alpha
+        && rgb
         && is("matrix_coefficients", "0")
         && (implicit_rgb
             || (is("color_range", "1") && (is("seq_profile", "1") || is("subsampling_x", "0"))))
         && is("delta_q_u_dc.delta_coded", "0")
         && is("delta_q_u_ac.delta_coded", "0")
-        && (is("separate_uv_delta_q", "0")
-            || is("diff_uv_delta", "0")
-            || (is("delta_q_v_dc.delta_coded", "0") && is("delta_q_v_ac.delta_coded", "0")))
+        && if separate && is("diff_uv_delta", "1") {
+            is("delta_q_v_dc.delta_coded", "0") && is("delta_q_v_ac.delta_coded", "0")
+        } else {
+            !v_coded
+                && ((separate && is("diff_uv_delta", "0"))
+                    || (is("separate_uv_delta_q", "0") && !fields.contains_key("diff_uv_delta")))
+        }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{frame_trace_lossy, trace_fields};
     use crate::ToolBuilder;
+
+    #[test]
+    fn lossless_requires_consistent_chroma_and_frame_controls() {
+        let mut fields = [
+            "segmentation_enabled",
+            "base_q_idx",
+            "delta_q_y_dc.delta_coded",
+            "delta_q_u_dc.delta_coded",
+            "delta_q_u_ac.delta_coded",
+            "matrix_coefficients",
+            "enable_superres",
+            "film_grain_params_present",
+            "separate_uv_delta_q",
+        ]
+        .into_iter()
+        .map(|key| (key, Some("0")))
+        .collect::<std::collections::BTreeMap<_, _>>();
+        for key in ["seq_profile", "still_picture", "color_range"] {
+            fields.insert(key, Some("1"));
+        }
+        assert!(super::frame_trace_lossless(1, &fields, false));
+        fields.insert("enable_superres", Some("1"));
+        assert!(!super::frame_trace_lossless(1, &fields, false));
+        fields.insert("use_superres", Some("0"));
+        assert!(super::frame_trace_lossless(1, &fields, false));
+        fields.insert("delta_q_v_dc.delta_coded", Some("1"));
+        assert!(!super::frame_trace_lossless(1, &fields, false));
+        fields.remove("delta_q_v_dc.delta_coded");
+        fields.insert("diff_uv_delta", None);
+        assert!(!super::frame_trace_lossless(1, &fields, false));
+    }
 
     #[test]
     fn oriented_avif_accepts_lossy_frame_proof_without_admitting_a_flattened_lossless_copy()

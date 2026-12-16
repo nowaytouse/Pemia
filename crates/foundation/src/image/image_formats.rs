@@ -76,6 +76,29 @@ pub mod webp {
         Lossless,
     }
 
+    impl FrameCodec {
+        // Check the payload independently of the enclosing FourCC. A mislabeled
+        // frame or a nested RIFF cannot prove a lossless animation.
+        fn matches_frame(self, data: &[u8], width: u32, height: u32) -> bool {
+            let Some(features) = ::webp::BitstreamFeatures::new(data) else {
+                return false;
+            };
+            if features.has_animation() || (features.width(), features.height()) != (width, height)
+            {
+                return false;
+            }
+            match (self, features.format()) {
+                (Self::Lossy, Some(::webp::BitstreamFormat::Lossy)) => {
+                    data.len() > 10 && data[3..6] == [0x9d, 1, 0x2a]
+                }
+                (Self::Lossless, Some(::webp::BitstreamFormat::Lossless)) => {
+                    data.len() > 5 && data[0] == 0x2f
+                }
+                _ => false,
+            }
+        }
+    }
+
     fn parse_chunk<'a>(
         data: &'a [u8],
         pos: usize,
@@ -210,30 +233,60 @@ pub mod webp {
         Ok(false)
     }
 
-    fn frame_codec(payload: &[u8]) -> Result<FrameCodec> {
+    const fn le24(bytes: &[u8]) -> u32 {
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0])
+    }
+
+    // Timing can be read from a structural probe. Compression evidence also
+    // requires a matching codec and dimensions for every frame in the canvas.
+    fn frame_codec(payload: &[u8], canvas: Option<(u32, u32)>) -> Result<FrameCodec> {
         if payload.len() < 16 {
             return Err(ImgQualityError::AnalysisError(format!(
                 "WebP ANMF: frame payload is {} bytes; expected at least 16",
                 payload.len()
             )));
         }
-        validate_chunks(payload, 16, payload.len(), "ANMF")?;
-
+        let width = le24(&payload[6..]) + 1;
+        let height = le24(&payload[9..]) + 1;
+        if canvas.is_some_and(|(w, h)| {
+            le24(payload) * 2 + width > w || le24(&payload[3..]) * 2 + height > h
+        }) {
+            return Err(ImgQualityError::analysis_error(
+                "WebP ANMF: frame exceeds canvas",
+            ));
+        }
         let mut pos = 16;
         let mut codec = None;
+        let mut alpha = false;
         while pos < payload.len() {
             let (chunk, next) = parse_chunk(payload, pos, payload.len(), "ANMF")?;
             let candidate = match &chunk.id {
                 b"VP8 " => Some(FrameCodec::Lossy),
                 b"VP8L" => Some(FrameCodec::Lossless),
+                b"ALPH" => {
+                    if alpha || codec.is_some() || chunk.payload.is_empty() {
+                        return Err(ImgQualityError::analysis_error(
+                            "WebP ANMF: invalid alpha chunk",
+                        ));
+                    }
+                    alpha = true;
+                    None
+                }
                 _ => None,
             };
-            if let Some(candidate) = candidate
-                && codec.replace(candidate).is_some()
-            {
-                return Err(ImgQualityError::AnalysisError(
-                    "WebP ANMF: frame contains more than one VP8/VP8L bitstream".to_string(),
-                ));
+            if let Some(candidate) = candidate {
+                if codec.replace(candidate).is_some()
+                    || (alpha && candidate == FrameCodec::Lossless)
+                {
+                    return Err(ImgQualityError::analysis_error(
+                        "WebP ANMF: conflicting frame bitstreams",
+                    ));
+                }
+                if canvas.is_some() && !candidate.matches_frame(chunk.payload, width, height) {
+                    return Err(ImgQualityError::analysis_error(
+                        "WebP ANMF: codec or geometry does not match the compressed frame",
+                    ));
+                }
             }
             pos = next;
         }
@@ -273,7 +326,7 @@ pub mod webp {
             return Err(invalid("invalid WebP RIFF length"));
         }
         let mut position = 12;
-        let mut flag = false;
+        let mut flag = None;
         let mut animation = false;
         let mut frame = false;
         let mut still = false;
@@ -295,17 +348,17 @@ pub mod webp {
                 return Err(invalid("WebP chunk exceeds declared RIFF length"));
             }
             match &chunk[..4] {
-                b"VP8X" if size == 10 => {
+                b"VP8X" if size == 10 && flag.is_none() && !animation && !still => {
                     let mut flags = [0];
                     file.read_exact(&mut flags)?;
-                    flag |= flags[0] & 2 != 0;
+                    flag = Some(flags[0] & 2 != 0);
                 }
-                b"ANIM" if size >= 6 => animation = true,
-                b"ANMF" if size >= 24 => frame = true,
-                b"VP8 " if size >= 10 => still = true,
-                b"VP8L" if size >= 5 => still = true,
+                b"ANIM" if size >= 6 && !animation => animation = true,
+                b"ANMF" if size >= 24 && animation => frame = true,
+                b"VP8 " if size >= 10 && !still => still = true,
+                b"VP8L" if size >= 5 && !still => still = true,
                 b"VP8X" | b"ANIM" | b"ANMF" | b"VP8 " | b"VP8L" => {
-                    return Err(invalid("invalid WebP chunk size"));
+                    return Err(invalid("invalid WebP chunk size or order"));
                 }
                 _ => {}
             }
@@ -314,8 +367,8 @@ pub mod webp {
             return Err(invalid("WebP header scan limit exceeded"));
         }
         match (animation, frame, still) {
-            (true, true, false) => Ok(true),
-            (false, false, true) if !flag => Ok(false),
+            (true, true, false) if flag != Some(false) => Ok(true),
+            (false, false, true) if flag != Some(true) => Ok(false),
             _ => Err(invalid(
                 "incomplete or conflicting WebP animation declarations",
             )),
@@ -341,15 +394,13 @@ pub mod webp {
                     has_anim = true;
                 }
                 b"ANMF" => {
-                    frame_codec(chunk.payload)?;
+                    frame_codec(chunk.payload, None)?;
                     frame_count = frame_count.checked_add(1).ok_or_else(|| {
                         ImgQualityError::NumericError(
                             "WebP animation frame count overflow".to_string(),
                         )
                     })?;
-                    let duration_ms = u32::from(chunk.payload[12])
-                        | (u32::from(chunk.payload[13]) << 8)
-                        | (u32::from(chunk.payload[14]) << 16);
+                    let duration_ms = le24(&chunk.payload[12..]);
                     total_ms = total_ms
                         .checked_add(u64::from(duration_ms))
                         .ok_or_else(|| {
@@ -385,24 +436,24 @@ pub mod webp {
     /// # Errors
     /// Returns an error if the WebP stream is invalid or truncated.
     pub fn detect_webp_animation_is_lossless(data: &[u8]) -> Result<bool> {
+        if !declares_animation(&mut std::io::Cursor::new(data))? {
+            return Err(ImgQualityError::analysis_error(
+                "WebP: no animation declared",
+            ));
+        }
+        let canvas = dimensions_from_bytes(data)
+            .ok_or_else(|| ImgQualityError::analysis_error("WebP: missing animation canvas"))?;
         let end = validated_webp_end(data)?;
         let mut pos = 12;
-        let mut found_any_frame = false;
         let mut all_frames_lossless = true;
         while pos < end {
             let (chunk, next) = parse_chunk(data, pos, end, "RIFF")?;
-            if chunk.id == *b"ANMF" {
-                found_any_frame = true;
-                if frame_codec(chunk.payload)? == FrameCodec::Lossy {
-                    all_frames_lossless = false;
-                }
+            if chunk.id == *b"ANMF"
+                && frame_codec(chunk.payload, Some(canvas))? == FrameCodec::Lossy
+            {
+                all_frames_lossless = false;
             }
             pos = next;
-        }
-        if !found_any_frame {
-            return Err(ImgQualityError::AnalysisError(
-                "Animated WebP: no ANMF frames found".to_string(),
-            ));
         }
         Ok(all_frames_lossless)
     }
@@ -441,13 +492,46 @@ pub mod webp {
     /// carries no decodable VP8/VP8L bitstream.
     pub fn is_lossless_from_bytes(data: &[u8]) -> Result<bool> {
         let end = validated_webp_end(data)?;
+        if end != data.len() {
+            return Err(ImgQualityError::analysis_error(
+                "WebP: unaccounted data after RIFF",
+            ));
+        }
         let mut pos = 12;
         let mut codec = None;
-        let mut animated = false;
+        let mut canvas = None;
+        let mut alpha = false;
         while pos < end {
             let (chunk, next) = parse_chunk(data, pos, end, "RIFF")?;
+            let first = pos == 12;
             pos = next;
             let frame_codec = match &chunk.id {
+                b"VP8X" if first && chunk.payload.len() == 10 => {
+                    if chunk.payload[0] & 2 != 0 {
+                        return detect_webp_animation_is_lossless(data);
+                    }
+                    canvas = Some((le24(&chunk.payload[4..]) + 1, le24(&chunk.payload[7..]) + 1));
+                    continue;
+                }
+                b"ALPH"
+                    if canvas.is_some()
+                        && !alpha
+                        && codec.is_none()
+                        && !chunk.payload.is_empty() =>
+                {
+                    alpha = true;
+                    continue;
+                }
+                b"ALPH" | b"VP8X" => {
+                    return Err(ImgQualityError::analysis_error(
+                        "WebP: conflicting or misplaced image header or alpha chunk",
+                    ));
+                }
+                b"VP8L" if alpha => {
+                    return Err(ImgQualityError::analysis_error(
+                        "WebP: VP8L cannot use a separate alpha plane",
+                    ));
+                }
                 b"VP8L" if chunk.payload.len() > 5 => FrameCodec::Lossless,
                 b"VP8 " if chunk.payload.len() > 10 => FrameCodec::Lossy,
                 b"VP8L" | b"VP8 " => {
@@ -455,12 +539,14 @@ pub mod webp {
                         "WebP: bitstream chunk ends in its codec header".to_string(),
                     ));
                 }
-                b"ANIM" | b"ANMF" => {
-                    animated = true;
-                    continue;
-                }
+                b"ANIM" | b"ANMF" => return detect_webp_animation_is_lossless(data),
                 _ => continue,
             };
+            if canvas.is_some_and(|(w, h)| !frame_codec.matches_frame(chunk.payload, w, h)) {
+                return Err(ImgQualityError::analysis_error(
+                    "WebP: image payload disagrees with canvas",
+                ));
+            }
             if codec.replace(frame_codec).is_some() {
                 return Err(ImgQualityError::AnalysisError(
                     "WebP: multiple top-level VP8/VP8L bitstream chunks".to_string(),
@@ -468,10 +554,9 @@ pub mod webp {
             }
         }
         let features = ::webp::BitstreamFeatures::new(data);
-        if animated
-            || features
-                .as_ref()
-                .is_some_and(::webp::BitstreamFeatures::has_animation)
+        if features
+            .as_ref()
+            .is_some_and(::webp::BitstreamFeatures::has_animation)
         {
             return detect_webp_animation_is_lossless(data);
         }
@@ -651,8 +736,9 @@ pub mod webp {
     /// Returns an error if the file cannot be read or if the WebP header is
     /// corrupted.
     pub fn is_animated(path: &Path) -> Result<bool> {
-        let b = fs::read(path)?;
-        Ok(is_animated_from_bytes(&b))
+        Ok(declares_animation(
+            &mut crate::io_utils::open_regular_nofollow(path)?,
+        )?)
     }
 
     pub(super) fn archival_feature_hash_from_bytes(data: &[u8]) -> Result<String> {
@@ -697,12 +783,23 @@ pub mod webp {
     /// tests only.
     #[cfg(test)]
     pub(crate) fn synthetic_two_frame_animated_webp_for_test() -> Vec<u8> {
-        fn anmf_chunk(duration_ms: u32) -> Vec<u8> {
+        synthetic_animated_webp(false)
+    }
+
+    #[cfg(test)]
+    pub(super) fn synthetic_animated_webp(mixed: bool) -> Vec<u8> {
+        fn anmf_chunk(duration_ms: u32, rgb: [u8; 3], lossy: bool) -> Vec<u8> {
             let mut payload = vec![0u8; 16];
             payload[12] = crate::numeric_cast::u32_shifted_byte_to_u8(duration_ms, 0);
             payload[13] = crate::numeric_cast::u32_shifted_byte_to_u8(duration_ms, 8);
             payload[14] = crate::numeric_cast::u32_shifted_byte_to_u8(duration_ms, 16);
-            payload.extend_from_slice(b"VP8L\x00\x00\x00\x00");
+            let encoder = ::webp::Encoder::from_rgb(&rgb, 1, 1);
+            let frame = if lossy {
+                encoder.encode(70.0)
+            } else {
+                encoder.encode_lossless()
+            };
+            payload.extend_from_slice(&frame[12..]);
             let size = u32::try_from(payload.len()).expect("test anmf payload fits u32");
             let mut chunk = b"ANMF".to_vec();
             chunk.extend_from_slice(&size.to_le_bytes());
@@ -720,8 +817,8 @@ pub mod webp {
         let mut body = Vec::new();
         body.extend_from_slice(&vp8x);
         body.extend_from_slice(&anim);
-        body.extend(anmf_chunk(100));
-        body.extend(anmf_chunk(200));
+        body.extend(anmf_chunk(100, [0, 0, 0], false));
+        body.extend(anmf_chunk(200, [255, 255, 255], mixed));
 
         let riff_size = u32::try_from(body.len() + 4).expect("test webp body fits u32");
         let mut out = vec![b'R', b'I', b'F', b'F'];
@@ -935,19 +1032,17 @@ pub mod gif {
 pub(super) mod heif_items {
     use std::collections::{HashMap, HashSet};
 
-    fn child_boxes(mut data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
-        std::iter::from_fn(move || {
-            let (kind, payload, next) = crate::common_utils::parse_isobmff_box(data, 0)?;
+    fn unique_child(mut data: &[u8], kind: [u8; 4]) -> Option<&[u8]> {
+        let mut found = None;
+        while !data.is_empty() {
+            // A malformed trailing sibling cannot prove a unique association.
+            let (tag, payload, next) = crate::common_utils::parse_isobmff_box(data, 0)?;
             data = &data[next..];
-            Some((kind, payload))
-        })
-    }
-
-    fn unique_child(data: &[u8], kind: [u8; 4]) -> Option<&[u8]> {
-        let mut matching =
-            child_boxes(data).filter_map(|(tag, payload)| (tag == kind).then_some(payload));
-        let payload = matching.next()?;
-        matching.next().is_none().then_some(payload)
+            if tag == kind && found.replace(payload).is_some() {
+                return None;
+            }
+        }
+        found
     }
 
     fn read_item_id(data: &mut &[u8], wide: bool) -> Option<u32> {
@@ -1169,7 +1264,7 @@ pub(super) mod heif_items {
             if records.len() == 0x7fff {
                 return None;
             }
-            records.push((tag == codec).then_some(data));
+            records.push((tag, data));
         }
         let mut ipma = unique_child(properties, *b"ipma")?;
         let [version @ (0 | 1), 0, 0, flags @ (0 | 1)] = *ipma.split_off(..4)? else {
@@ -1180,6 +1275,7 @@ pub(super) mod heif_items {
             return None;
         }
         let mut common = None;
+        let mut checked = HashSet::new();
         let mut seen = HashSet::new();
         for _ in 0..rows {
             let id = read_item_id(&mut ipma, version == 1)?;
@@ -1200,10 +1296,16 @@ pub(super) mod heif_items {
                     [hi, lo] => usize::from(u16::from_be_bytes([hi, lo]) & 0x7fff),
                     _ => return None,
                 };
-                if index != 0
-                    && records.get(index - 1)?.is_some()
-                    && item_codec.replace(index).is_some()
-                {
+                if index == 0 {
+                    continue;
+                }
+                let (kind, bytes) = *records.get(index - 1)?;
+                if kind == codec {
+                    if item_codec.replace((index, bytes)).is_some() {
+                        return None;
+                    }
+                } else if matches!(&kind, b"hvcC" | b"av1C" | b"vvcC" | b"avcC" | b"uncC") {
+                    // Do not choose one of two conflicting codec descriptions.
                     return None;
                 }
             }
@@ -1216,15 +1318,17 @@ pub(super) mod heif_items {
             if grid {
                 tiles.push(id);
             }
-            let index = item_codec?;
-            if common.replace(index).is_some_and(|prior| prior != index) {
+            // Separate property indices can describe identical tiles. Compare
+            // each distinct payload once, even when the same index is reused.
+            let (index, bytes) = item_codec?;
+            if checked.insert(index) && common.replace(bytes).is_some_and(|prior| prior != bytes) {
                 return None;
             }
         }
         if !wanted.is_empty() || !ipma.is_empty() {
             return None;
         }
-        Some((records.get(common? - 1).copied().flatten()?, tiles))
+        Some((common?, tiles))
     }
 
     /// Exclude hidden or derived image items that libheif can omit from its handles.
@@ -1283,7 +1387,13 @@ pub mod avif {
             )));
         }
         for av1c in av1c_boxes {
-            if av1c.len() < 4 || av1c[0] != 0x81 || av1c[3] & 0xe0 != 0 {
+            if av1c.len() < 4
+                || av1c[0] != 0x81
+                || av1c[3] & 0xe0 != 0
+                || (av1c[3] & 0x10 == 0 && av1c[3] != 0)
+                || av1c[1] >> 5 > 2
+                || (av1c[2] & 0x20 != 0 && (av1c[2] & 0x40 == 0 || av1c[1] >> 5 != 2))
+            {
                 return Err(ImgQualityError::AnalysisError(format!(
                     "AVIF: invalid av1C configuration record — {}",
                     path.display()
@@ -1295,8 +1405,8 @@ pub mod avif {
         let Some((primary, tiles)) = super::heif_items::primary_codec(data, *b"av1C") else {
             return Ok((CompressionType::Unknown, Vec::new()));
         };
-        let compression = match primary[2] & 0x1c {
-            0x08 | 0x0c => CompressionType::Lossy,
+        let compression = match (primary[1] >> 5, primary[2] & 0x1c) {
+            (0 | 2, 0x0c) | (2, 0x08) if primary[2] & 3 != 3 => CompressionType::Lossy,
             _ => CompressionType::Unknown,
         };
         Ok((compression, tiles))
@@ -1562,6 +1672,7 @@ pub mod jxl {
 
 pub mod tiff_family {
     mod payload;
+    pub(in crate::image) use payload::plain_lossless_tiff;
     pub use payload::{measure_encoded_bytes, primary_jpeg_strip_digest};
 
     use crate::unified_error::{ImgQualityError, Result};
@@ -1616,6 +1727,12 @@ pub mod tiff_family {
     /// it contains `wanted_tag`.
     pub(crate) fn contains_ifd_tag(path: &Path, wanted_tag: u16) -> Result<bool> {
         contains_any_ifd_tag(path, &[wanted_tag])
+    }
+
+    /// # Errors
+    /// Returns an error if the TIFF directory cannot be traversed safely.
+    pub fn declares_icc(path: &Path) -> Result<bool> {
+        contains_ifd_tag(path, 34675)
     }
 
     pub(super) fn contains_any_ifd_tag(path: &Path, tags: &[u16]) -> Result<bool> {
@@ -2154,6 +2271,18 @@ mod tests {
         let encoder = ::webp::Encoder::from_rgb(&pixels, 16, 16);
         assert!(webp::is_lossless_from_bytes(&encoder.encode_lossless())?);
         assert!(!webp::is_lossless_from_bytes(&encoder.encode(70.0))?);
+        let mut extra = encoder.encode_lossless().to_vec();
+        extra.extend_from_slice(b"opaque suffix");
+        assert!(webp::is_lossless_from_bytes(&extra).is_err());
+        let mut rgba = vec![128u8; 16 * 16 * 4];
+        rgba[3] = 0;
+        let mut extended = ::webp::Encoder::from_rgba(&rgba, 16, 16)
+            .encode(80.0)
+            .to_vec();
+        assert!(!webp::is_lossless_from_bytes(&extended)?);
+        assert_eq!(&extended[12..16], b"VP8X");
+        extended[24] ^= 1;
+        assert!(webp::is_lossless_from_bytes(&extended).is_err());
         for fake in [
             &b"RIFF\x12\x00\x00\x00WEBPVP8L\x05\x00\x00\x00\x2f\x00\x00\x00\x00\x00"[..],
             &b"RIFF\x0c\x00\x00\x00WEBPVP8 \x00\x00\x00\x00"[..],
@@ -2255,30 +2384,36 @@ mod tests {
     }
 
     #[test]
-    fn test_webp_animated_lossy_probe_detects_vp8_frame() {
-        // One VP8 (lossy) frame in an otherwise VP8L animation → lossy.
-        let mut animated = webp::synthetic_two_frame_animated_webp_for_test();
-        // Replace the first VP8L sub-chunk marker inside the first ANMF
-        // payload with VP8 (lossy). Locate "VP8L" after the ANMF header.
-        let Some(idx) = animated.windows(4).position(|window| window == b"VP8L") else {
-            panic!("synthetic animation must contain a VP8L sub-chunk");
-        };
-        animated[idx + 3] = b' ';
-
-        assert!(
-            !webp::detect_webp_animation_is_lossless(&animated)
-                .expect("mixed-codec animation must parse"),
-            "any VP8 frame makes the animation lossy"
-        );
+    fn webp_animation_needs_matching_frame_headers_and_bounds() {
+        let animated = webp::synthetic_two_frame_animated_webp_for_test();
+        let frame = animated.windows(4).rposition(|w| w == b"ANMF").unwrap();
+        let codec = frame + 8 + 16;
+        for (offset, byte) in [
+            (20, 0),
+            (frame + 8, 99),
+            (frame + 14, 1),
+            (codec + 3, b' '),
+            (codec + 8, 0),
+        ] {
+            let mut bad = animated.clone();
+            bad[offset] = byte;
+            assert!(
+                webp::is_lossless_from_bytes(&bad).is_err(),
+                "offset {offset}"
+            );
+        }
+        let mut empty = animated[..codec + 8].to_vec();
+        let size = u32::try_from(empty.len() - 8).unwrap();
+        empty[4..8].copy_from_slice(&size.to_le_bytes());
+        empty[frame + 4..frame + 8].copy_from_slice(&24_u32.to_le_bytes());
+        empty[codec + 4..].fill(0);
+        assert!(webp::detect_webp_animation_is_lossless(&empty).is_err());
     }
 
     #[test]
     fn test_webp_detect_compression_classifies_mixed_animation_as_lossy() {
-        let mut animated = webp::synthetic_two_frame_animated_webp_for_test();
-        let Some(idx) = animated.windows(4).position(|window| window == b"VP8L") else {
-            panic!("synthetic animation must contain a VP8L sub-chunk");
-        };
-        animated[idx + 3] = b' ';
+        let animated = webp::synthetic_animated_webp(true);
+        assert!(!webp::detect_webp_animation_is_lossless(&animated).unwrap());
 
         let mut file = NamedTempFile::new().expect("temporary WebP file");
         file.write_all(&animated).expect("write synthetic WebP");

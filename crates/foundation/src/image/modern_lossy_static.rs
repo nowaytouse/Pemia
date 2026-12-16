@@ -13,8 +13,7 @@ use std::path::{Path, PathBuf};
 
 use super::format_detect::{FormatKind, detect_true_format, validate_format_forensic};
 
-/// A source file confirmed as a static, lossy, modern-format image suitable for
-/// direct Apple Photos import (fast-img tier 2).
+/// A verified original for direct Photos delivery, including layered PSD.
 #[derive(Debug, Clone)]
 pub struct ModernLossyStaticCandidate {
     pub path: PathBuf,
@@ -36,9 +35,17 @@ pub const fn is_modern_static_image_format(format: FormatKind) -> bool {
     )
 }
 
+#[must_use]
+pub const fn supports_original_delivery(format: FormatKind) -> bool {
+    is_modern_static_image_format(format) || matches!(format, FormatKind::Psd)
+}
+
 const fn detected_format_from_kind(format: FormatKind) -> Option<DetectedFormat> {
     match format {
         FormatKind::Png => Some(DetectedFormat::PNG),
+        FormatKind::Bmp => Some(DetectedFormat::BMP),
+        FormatKind::Pnm => Some(DetectedFormat::PNM),
+        FormatKind::Tiff => Some(DetectedFormat::TIFF),
         FormatKind::Gif => Some(DetectedFormat::GIF),
         FormatKind::WebP => Some(DetectedFormat::WebP),
         FormatKind::Jp2 => Some(DetectedFormat::JP2),
@@ -56,14 +63,21 @@ const fn detected_format_from_kind(format: FormatKind) -> Option<DetectedFormat>
 /// lossless, or inconclusive). Returns `Err` on parse/decode failure for
 /// non-standard media.
 pub fn probe_modern_lossy_static(path: &Path) -> Result<Option<ModernLossyStaticCandidate>> {
-    Ok(probe_static(
-        path,
-        detect_true_format(path)?,
-        false,
-        &mut crate::live_photo::LivePhotoScan::default(),
-    )?
-    .admitted()
-    .map(|(_, candidate)| candidate))
+    let format = detect_true_format(path)?;
+    if !is_modern_static_image_format(format) {
+        return Ok(None);
+    }
+    Ok(
+        match probe_static(
+            path,
+            format,
+            false,
+            &mut crate::live_photo::LivePhotoScan::default(),
+        )? {
+            StaticProbe::Admitted(candidate, None) => Some(candidate),
+            _ => None,
+        },
+    )
 }
 
 /// Lossless pixel sources only. GIF and PNG never enter the modern lossy import tier.
@@ -71,7 +85,13 @@ pub fn probe_modern_lossy_static(path: &Path) -> Result<Option<ModernLossyStatic
 pub const fn supports_pixel_encoding(format: FormatKind) -> bool {
     matches!(
         format,
-        FormatKind::Png | FormatKind::Gif | FormatKind::WebP | FormatKind::Avif
+        FormatKind::Png
+            | FormatKind::Gif
+            | FormatKind::WebP
+            | FormatKind::Avif
+            | FormatKind::Bmp
+            | FormatKind::Pnm
+            | FormatKind::Tiff
     )
 }
 
@@ -102,7 +122,7 @@ pub fn prepare_lossless_pixel_input(path: &Path) -> Result<Option<PixelInput>> {
         true,
         &mut crate::live_photo::LivePhotoScan::default(),
     )? {
-        StaticProbe::Admitted(CompressionType::Lossless, _, input) => Ok(Some(input)),
+        StaticProbe::Admitted(_, input) => Ok(input),
         _ => Ok(None),
     }
 }
@@ -119,16 +139,8 @@ pub enum ModernRetention {
 enum StaticProbe {
     OutsideScope,
     Retained(ModernRetention),
-    Admitted(CompressionType, ModernLossyStaticCandidate, PixelInput),
-}
-
-impl StaticProbe {
-    fn admitted(self) -> Option<(CompressionType, ModernLossyStaticCandidate)> {
-        match self {
-            Self::Admitted(codec, source, _) => Some((codec, source)),
-            Self::OutsideScope | Self::Retained(_) => None,
-        }
-    }
+    // Only the pixel route has an encoder input. An original need not be lossy.
+    Admitted(ModernLossyStaticCandidate, Option<PixelInput>),
 }
 
 fn probe_static(
@@ -137,8 +149,7 @@ fn probe_static(
     include_lossless: bool,
     live_photos: &mut crate::live_photo::LivePhotoScan,
 ) -> Result<StaticProbe> {
-    if !(is_modern_static_image_format(format)
-        || include_lossless && supports_pixel_encoding(format))
+    if !(supports_original_delivery(format) || include_lossless && supports_pixel_encoding(format))
     {
         return Ok(StaticProbe::OutsideScope);
     }
@@ -160,6 +171,13 @@ fn probe_static(
         ))
     })?;
 
+    if format == FormatKind::Psd {
+        return if super::psd::static_original(path)? {
+            admit_unchanged(path, format, &before_blake3, None)
+        } else {
+            Ok(StaticProbe::Retained(ModernRetention::StaticNotConfirmed))
+        };
+    }
     let detected = detected_format_from_kind(format).ok_or_else(|| {
         ImgQualityError::AnalysisError(format!(
             "modern lossy static probe missing DetectedFormat mapping for {format:?}: {}",
@@ -182,6 +200,11 @@ fn probe_static(
         if crate::media_meta_utils::scan_gif_headers_from_bytes(&data, |_| {})?
             .needs_original_container
         {
+            return Ok(StaticProbe::Retained(ModernRetention::ProtectedContainer));
+        }
+        CompressionType::Lossless
+    } else if matches!(format, FormatKind::Bmp | FormatKind::Pnm | FormatKind::Tiff) {
+        if !super::legacy_raster::single_lossless_raster(path, format)? {
             return Ok(StaticProbe::Retained(ModernRetention::ProtectedContainer));
         }
         CompressionType::Lossless
@@ -231,6 +254,20 @@ fn probe_static(
         return Ok(StaticProbe::Retained(ModernRetention::ProtectedContainer));
     }
 
+    admit_unchanged(
+        path,
+        format,
+        &before_blake3,
+        (compression == CompressionType::Lossless).then_some(input),
+    )
+}
+
+fn admit_unchanged(
+    path: &Path,
+    format: FormatKind,
+    before_blake3: &str,
+    input: Option<PixelInput>,
+) -> Result<StaticProbe> {
     let after_blake3 = crate::common_utils::calculate_blake3_hash(path).map_err(|err| {
         ImgQualityError::AnalysisError(format!(
             "modern lossy static post-probe BLAKE3 failed for {}: {err}",
@@ -251,7 +288,6 @@ fn probe_static(
         .unwrap_or("")
         .to_string();
     Ok(StaticProbe::Admitted(
-        compression,
         ModernLossyStaticCandidate {
             path: path.to_path_buf(),
             rel_path,
@@ -328,7 +364,7 @@ fn scan_static_sources(
         // Inspection counts every completed probe, including skips and failures.
         progress.set((index + 1) as u64);
         match result {
-            Ok(StaticProbe::Admitted(compression, candidate, _)) => {
+            Ok(StaticProbe::Admitted(candidate, pixel_input)) => {
                 let rel_path = crate::pipeline::verification::fast_img_relative_key(
                     path,
                     src_root,
@@ -340,7 +376,7 @@ fn scan_static_sources(
                         "modern lossy static scan produced duplicate relative path {rel_path}"
                     )));
                 }
-                if compression == CompressionType::Lossless {
+                if pixel_input.is_some() {
                     scan.lossless_sources
                         .insert(candidate.path, candidate.blake3);
                 } else {

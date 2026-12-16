@@ -9,7 +9,7 @@ const XMP_HEADER: &[u8] = b"\x21\xff\x0bXMP DataXMP";
 
 impl std::fmt::Display for DamagedGifXmp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("GIF XMP packet opening is damaged. Merging could discard embedded fields. Original GIF and XMP sidecar retained")
+        f.write_str("GIF XMP packet cannot be verified. Merging could discard embedded fields. Original GIF and XMP sidecar retained")
     }
 }
 
@@ -86,28 +86,18 @@ impl crate::XmpMerger {
                 "conflicting embedded GIF XMP packets; originals retained",
             ));
         }
-        // Repacked GIF sub-block lengths can overwrite XML bytes while ExifTool still reads some fields.
-        if let Some([first, rest @ ..]) = original.strip_prefix(XMP_HEADER)
-            && *first != b'<'
-            && rest.starts_with(b"?xpacket")
-        {
-            return Err(io::Error::other(DamagedGifXmp));
-        }
-        if spans.len() > 1 {
-            // Keep every copy in place only after proving identical framing and valid XML.
+        // Repacked GIF sub-block lengths can overwrite XML anywhere in a packet.
+        if !original.is_empty() {
             let landing_zone = &block[block.len() - 258..];
             let mut packet = original
                 .strip_prefix(XMP_HEADER)
                 .and_then(|payload| payload.strip_suffix(landing_zone))
-                .ok_or_else(|| io::Error::other(
-                    "repeated GIF XMP has an unrecognized packet boundary. Original GIF and XMP sidecar retained",
-                ))?;
+                .ok_or_else(|| io::Error::other(DamagedGifXmp))?;
             if packet.len() as u64 > super::MAX_XMP_PREVIEW_BYTES {
-                return Err(io::Error::other(
-                    "repeated GIF XMP exceeds the XML size limit",
-                ));
+                return Err(io::Error::other("GIF XMP exceeds the XML size limit"));
             }
-            super::xmp_preview::validate(&mut packet, source)?;
+            super::xmp_preview::validate(&mut packet, source)
+                .map_err(|_| io::Error::other(DamagedGifXmp))?;
         }
         let changes = original != block;
         if changes
@@ -331,8 +321,14 @@ mod tests {
         block.extend((0..=255_u8).rev());
         block.push(0);
         let white = b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00";
-        for (first, repeated) in [(255, true), (31, false)] {
+        for (first, repeated) in [(255, true), (31, false), (b'<', false)] {
             block[XMP_HEADER.len()] = first;
+            if first == b'<' {
+                // A real opening and landing zone do not prove the closing tag.
+                block = application_block(&sidecar, None)?;
+                let end = block.windows(3).position(|s| s == b"</x").unwrap();
+                block[end + 2] = b'z';
+            }
             let second = if repeated { block.as_slice() } else { &[] };
             let raw = [HEADER, &block, GCE, FRAME, second, GCE, white, b";"].concat();
             fs::write(&source, &raw)?;

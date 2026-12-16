@@ -181,10 +181,11 @@ fn smoke_find_box_payload_by_magic() {
     assert!(find_box_payload_by_magic(truncated_data, magic).is_none());
 }
 
-/// Build a minimal, structurally valid ISOBMFF stream: `ftyp` box followed by
-/// an `hvcC` box carrying `payload`. The box walker parses from offset 0, so
-/// fixtures with leading garbage silently hide their hvcC box.
 fn synthetic_isobmff_with_hvccs(payloads: &[&[u8]]) -> Vec<u8> {
+    synthetic_heic(payloads, None)
+}
+
+fn synthetic_heic(payloads: &[&[u8]], grid_associations: Option<&[u8]>) -> Vec<u8> {
     fn push_box(out: &mut Vec<u8>, box_type: [u8; 4], payload: &[u8]) {
         let size = u32::try_from(payload.len() + 8).expect("box size fits u32");
         out.extend_from_slice(&size.to_be_bytes());
@@ -196,12 +197,18 @@ fn synthetic_isobmff_with_hvccs(payloads: &[&[u8]]) -> Vec<u8> {
     push_box(&mut data, *b"ftyp", &[0, 0, 0, 0, b'h', b'e', b'i', b'c']);
     let mut meta = vec![0; 4];
     push_box(&mut meta, *b"pitm", &[0, 0, 0, 0, 0, 1]);
-    let mut iinf = vec![0, 0, 0, 0, 0, 1];
-    push_box(
-        &mut iinf,
-        *b"infe",
-        &[2, 0, 0, 0, 0, 1, 0, 0, b'h', b'v', b'c', b'1', 0],
-    );
+    let count = if grid_associations.is_some() { 3 } else { 1 };
+    let mut iinf = vec![0, 0, 0, 0, 0, count];
+    for id in 1..=count {
+        let mut item = vec![2, 0, 0, 0, 0, id, 0, 0];
+        item.extend_from_slice(if count == 3 && id == 1 {
+            b"grid"
+        } else {
+            b"hvc1"
+        });
+        item.push(0);
+        push_box(&mut iinf, *b"infe", &item);
+    }
     push_box(&mut meta, *b"iinf", &iinf);
     let mut ipco = Vec::new();
     for payload in payloads {
@@ -209,8 +216,17 @@ fn synthetic_isobmff_with_hvccs(payloads: &[&[u8]]) -> Vec<u8> {
     }
     let mut iprp = Vec::new();
     push_box(&mut iprp, *b"ipco", &ipco);
-    // The first hvcC belongs to primary item 1; remaining properties are unused.
-    push_box(&mut iprp, *b"ipma", &[0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 1]);
+    if let Some(rows) = grid_associations {
+        let mut refs = vec![0; 4];
+        push_box(&mut refs, *b"dimg", &[0, 1, 0, 2, 0, 2, 0, 3]);
+        push_box(&mut meta, *b"iref", &refs);
+        let mut ipma = vec![0, 0, 0, 0, 0, 0, 0, 2];
+        ipma.extend_from_slice(rows);
+        push_box(&mut iprp, *b"ipma", &ipma);
+    } else {
+        // Only the first property belongs to primary item 1.
+        push_box(&mut iprp, *b"ipma", &[0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 1]);
+    }
     push_box(&mut meta, *b"iprp", &iprp);
     push_box(&mut data, *b"meta", &meta);
     data
@@ -220,26 +236,51 @@ fn synthetic_isobmff_with_hvcc(payload: &[u8]) -> Vec<u8> {
     synthetic_isobmff_with_hvccs(&[payload])
 }
 
-#[test]
-fn smoke_classify_heic_compression_main_420_is_lossy() {
-    // 4:2:0 YUV is always lossy in HEVC
-    let mut hvcc_payload = vec![0u8; 20];
-    hvcc_payload[1] = 1; // profile_idc = Main (lossy)
-    hvcc_payload[16] = 1; // chroma_format_idc = 4:2:0 (lossy)
+fn synthetic_420_hvcc() -> Vec<u8> {
+    // One SPS from a synthetic solid-color 64x64 HEIC tile. No picture payload.
+    let mut record = vec![0; 23];
+    record[0] = 1;
+    record[1] = 3;
+    record[16] = 1;
+    record[22] = 1;
+    record.extend_from_slice(&[
+        0x61, 0, 1, 0, 43, 0x42, 1, 1, 3, 0x70, 0, 0, 3, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 0x1e, 0xa0,
+        0x20, 0x81, 5, 0x96, 0xea, 0x49, 0x29, 0xae, 0x6e, 2, 0x1a, 0x0c, 8, 0, 0, 3, 0, 0xc8, 0,
+        0, 3, 0, 8, 0x40,
+    ]);
+    record
+}
 
+#[test]
+fn heic_subsampling_requires_agreeing_sequence_and_configuration() {
+    let hvcc_payload = synthetic_420_hvcc();
     let data = synthetic_isobmff_with_hvcc(&hvcc_payload);
     let path = std::path::Path::new("test.heic");
     assert_eq!(
         classify_heic_compression(&data, path).unwrap(),
         crate::image_detection::CompressionType::Lossy
     );
+    for offset in [16, 17, 18] {
+        let mut conflicting = hvcc_payload.clone();
+        conflicting[offset] ^= 1;
+        assert_eq!(
+            classify_heic_compression(&synthetic_isobmff_with_hvcc(&conflicting), path).unwrap(),
+            crate::image_detection::CompressionType::Unknown
+        );
+    }
+    assert_eq!(
+        classify_heic_compression(&synthetic_isobmff_with_hvcc(&hvcc_payload[..28]), path).unwrap(),
+        crate::image_detection::CompressionType::Unknown
+    );
+    assert!(BitReader::new(&[]).read_ue().is_none());
 }
 
 #[test]
 fn classify_heic_compression_reserved_profile_is_unknown_not_lossy() {
     // profile_idc 5 is reserved by the HEVC spec: no evidence ladder applies.
     // Must classify Unknown — never a fabricated "safe default lossy".
-    let mut hvcc_payload = vec![0u8; 20];
+    let mut hvcc_payload = vec![0u8; 23];
+    hvcc_payload[0] = 1;
     hvcc_payload[1] = 5; // reserved profile_idc
     hvcc_payload[16] = 3; // chroma_format_idc = 4:4:4
 
@@ -264,15 +305,15 @@ fn heic_pps_evidence_requires_complete_agreeing_records() {
         config.extend_from_slice(&pps);
     }
     assert_eq!(
-        parse_pps_for_transquant_bypass_flag(&config),
+        parameter_evidence(&config).and_then(|ev| ev.pps),
         Some((false, false))
     );
 
     let end = config.len();
     config[end - 5..].copy_from_slice(&BYPASS_ENABLED);
-    assert_eq!(parse_pps_for_transquant_bypass_flag(&config), None);
+    assert!(parameter_evidence(&config).is_none());
     config.pop();
-    assert_eq!(parse_pps_for_transquant_bypass_flag(&config), None);
+    assert!(parameter_evidence(&config).is_none());
 }
 
 #[test]
@@ -280,6 +321,7 @@ fn classify_heic_compression_rext_444_without_pps_is_unknown() {
     // RExt + 4:4:4 but no parsable PPS arrays inside hvcC: insufficient
     // evidence — Unknown, previously an error/lossy fabrication.
     let mut hvcc_payload = vec![0u8; 23];
+    hvcc_payload[0] = 1;
     hvcc_payload[1] = 4; // profile_idc = RExt
     hvcc_payload[16] = 3; // chroma_format_idc = 4:4:4
     hvcc_payload[22] = 0; // num_nalu_arrays = 0 (no PPS evidence)
@@ -293,10 +335,9 @@ fn classify_heic_compression_rext_444_without_pps_is_unknown() {
 
 #[test]
 fn classify_heic_compression_uses_primary_codec_configuration() {
-    let mut lossy_420 = vec![0u8; 20];
-    lossy_420[1] = 1;
-    lossy_420[16] = 1;
+    let lossy_420 = synthetic_420_hvcc();
     let mut ambiguous_444 = vec![0u8; 23];
+    ambiguous_444[0] = 1;
     ambiguous_444[1] = 4;
     ambiguous_444[16] = 3;
 
@@ -341,6 +382,24 @@ fn classify_heic_compression_uses_primary_codec_configuration() {
 }
 
 #[test]
+fn heic_grid_binds_tile_payloads_and_rejects_conflicting_codecs() {
+    use crate::image_detection::CompressionType::{Lossy, Unknown};
+    let config = synthetic_420_hvcc();
+    let inspect = |data: &[u8]| classify_heic_compression(data, Path::new("grid.heic")).unwrap();
+    let rows = Some([0, 2, 1, 1, 0, 3, 1, 2].as_slice());
+    let tiles = synthetic_heic(&[&config, &config], rows);
+    assert_eq!(inspect(&tiles), Lossy);
+    let mut other = config.clone();
+    other[17] ^= 1;
+    assert_eq!(inspect(&synthetic_heic(&[&config, &other], rows)), Unknown);
+
+    let mut mixed = synthetic_heic(&[&config, &config], Some(&[0, 2, 2, 1, 2, 0, 3, 1, 1]));
+    let last = mixed.windows(4).rposition(|w| w == b"hvcC").unwrap();
+    mixed[last..last + 4].copy_from_slice(b"av1C");
+    assert_eq!(inspect(&mixed), Unknown);
+}
+
+#[test]
 fn generated_heic_grid_uses_coded_tile_properties() {
     let Some(encoder) = crate::common_utils::resolve_tool_path("heif-enc") else {
         eprintln!("Skipping HEIC grid test: heif-enc unavailable");
@@ -379,6 +438,7 @@ fn generated_heic_grid_uses_coded_tile_properties() {
 #[test]
 fn classify_heic_monochrome_is_not_subsampling_evidence() {
     let mut hvcc_payload = vec![0u8; 23];
+    hvcc_payload[0] = 1;
     hvcc_payload[1] = 4; // RExt
     hvcc_payload[16] = 0; // monochrome: no chroma samples to discard
     hvcc_payload[22] = 0; // no PPS proof
@@ -404,7 +464,7 @@ fn classify_heic_compression_fails_closed_without_hvcc() {
 #[test]
 fn classify_heic_compression_fails_closed_on_truncated_hvcc() {
     // Structurally valid boxes, but the hvcC payload (12 bytes) is shorter
-    // than the 20 fixed HEVCDecoderConfigurationRecord fields parsed.
+    // than the 23 fixed HEVCDecoderConfigurationRecord bytes.
     let data = synthetic_isobmff_with_hvcc(&[0u8; 12]);
 
     let error = classify_heic_compression(&data, std::path::Path::new("short-hvcc.heic"))

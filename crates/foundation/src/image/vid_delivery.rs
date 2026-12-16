@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+pub mod lossless_mov;
+
 /// A single eligible animation or movie. An existing target format is retained in place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
@@ -590,6 +592,23 @@ fn remux_hvc1(source: &Path, staged: &Path, sidecar: Option<&Path>) -> Result<St
     )?;
     // MOV muxing normally relocates ItemList values into UserData and
     // overwrites the encoder attribution. Restore the original tag groups once.
+    restore_mov_metadata(source, staged)?;
+    ensure!(
+        crate::ffprobe::hvc1_container(staged)? == Some(FormatKind::Mov),
+        "missing hvc1 QuickTime output"
+    );
+    verify_stream_copy(source, staged, &before, hdr)?;
+    let report = crate::metadata::preserve_filesystem_for_delivery(source, staged)?;
+    ensure!(
+        !matches!(report.timestamps, MetadataLayerOutcome::PartialAudit)
+            && !matches!(report.xattr, MetadataLayerOutcome::PartialAudit),
+        "MOV filesystem metadata incomplete"
+    );
+    crate::io_utils::sync_committed_file_and_parent(staged)?;
+    crate::common_utils::calculate_blake3_hash(staged)
+}
+
+fn restore_mov_metadata(source: &Path, staged: &Path) -> Result<()> {
     run(
         tool("exiftool")?
             .args(["-config", "", "-overwrite_original", "-tagsfromfile"])
@@ -613,22 +632,13 @@ fn remux_hvc1(source: &Path, staged: &Path, sidecar: Option<&Path>) -> Result<St
             .arg(staged),
         "MOV archival metadata transfer",
     )?;
-    ensure!(
-        crate::ffprobe::hvc1_container(staged)? == Some(FormatKind::Mov),
-        "missing hvc1 QuickTime output"
-    );
-    verify_stream_copy(source, staged, &before, hdr)?;
-    let report = crate::metadata::preserve_filesystem_for_delivery(source, staged)?;
-    ensure!(
-        !matches!(report.timestamps, MetadataLayerOutcome::PartialAudit)
-            && !matches!(report.xattr, MetadataLayerOutcome::PartialAudit),
-        "MOV filesystem metadata incomplete"
-    );
-    crate::io_utils::sync_committed_file_and_parent(staged)?;
-    crate::common_utils::calculate_blake3_hash(staged)
+    Ok(())
 }
 
 pub(super) fn reverify_mov(source: &Path, output: &Path) -> Result<()> {
+    if lossless_mov::source_format(source)?.is_some() {
+        return lossless_mov::verify(source, output);
+    }
     ensure!(
         crate::ffprobe::hvc1_container(source)? == Some(FormatKind::Mp4)
             && crate::ffprobe::hvc1_container(output)? == Some(FormatKind::Mov),

@@ -203,6 +203,14 @@ pub(super) fn verify_output_embedded_metadata_with_discovery(
                 src_sidecar.as_deref(),
             )?;
             let [mut src_tags, mut dst_tags, mut source_xmp, output_xmp] = observed.files;
+            if source_format == FormatKind::Bmp
+                && output_format == FormatKind::Jxl
+                && let Some([x, y]) = crate::image::legacy_raster::bmp_resolution_cm(src)?
+            {
+                src_tags.insert("IFD0:ResolutionUnit".into(), "3".into());
+                src_tags.insert("IFD0:XResolution".into(), x);
+                src_tags.insert("IFD0:YResolution".into(), y);
+            }
             if source_format == FormatKind::Tiff && output_format == FormatKind::Jxl {
                 exclude_proven_primary_tiff_strip(src, &mut src_tags)?;
             }

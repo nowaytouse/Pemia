@@ -39,9 +39,9 @@
 //! - **AVIF**: check the primary image or all referenced grid tiles for shared
 //!   4:2:0/4:2:2 chroma evidence. For simple stills, inspect the coded AV1 planes
 //!   before deciding on 4:4:4 or monochrome. Never infer losslessness from depth.
-//! - **HEIC**: every hvcC record must prove 4:2:0/4:2:2, or a sole RExt/SCC
-//!   record must prove PPS bypass disabled. Monochrome/4:4:4 with bypass
-//!   permission remains unknown. Err when hvcC is malformed.
+//! - **HEIC**: require matching hvcC and SPS chroma and depth on the primary
+//!   item or its tiles. Subsampling or disabled PPS bypass can prove loss.
+//!   Permission to bypass quantization alone cannot prove losslessness.
 //! - **JXL**: Container jbrd box→JPEG-reconstruction semantics; VarDCT/XYB
 //!   and jxlinfo-confirmed Modular lossy→lossy; hedged "possibly lossless"
 //!   Modular streams remain unknown.
@@ -1507,13 +1507,7 @@ pub fn detect_compression(format: &DetectedFormat, path: &Path) -> Result<Compre
                 crate::constants::MAX_IMAGE_ANALYSIS_FILE_SIZE,
             )
             .map_err(|e| ImgQualityError::AnalysisError(e.to_string()))?;
-            let data = std::fs::read(path)?;
-
-            if crate::image_formats::webp::is_animated_from_bytes(&data) {
-                return detect_webp_animation_compression(&data);
-            }
-
-            let is_lossless = crate::image_formats::webp::is_lossless_from_bytes(&data)?;
+            let is_lossless = crate::image_formats::webp::is_lossless(path)?;
             Ok(if is_lossless {
                 CompressionType::Lossless
             } else {
@@ -3687,14 +3681,7 @@ pub fn detect_image(path: &Path) -> Result<DetectionResult> {
         }
         DetectedFormat::WebP => {
             precision.bit_depth = Some(8);
-            let data = std::fs::read(path)?;
-            if crate::image_formats::webp::is_animated_from_bytes(&data) {
-                let comp = detect_webp_animation_compression(&data)?;
-                precision.is_lossless_deterministic = comp == CompressionType::Lossless;
-            } else {
-                precision.is_lossless_deterministic =
-                    crate::image_formats::webp::is_lossless_from_bytes(&data)?;
-            }
+            precision.is_lossless_deterministic = crate::image_formats::webp::is_lossless(path)?;
         }
         DetectedFormat::JPEG => {
             precision.bit_depth = match crate::conversion::jpeg_precision_from_header(path) {
@@ -4279,16 +4266,6 @@ pub(crate) fn synthetic_two_frame_apng_for_test() -> Vec<u8> {
 // Enhanced Format-Specific Lossless Detection
 // ============================================================================
 
-/// Detect WebP animated compression by traversing all ANMF (animation frame)
-/// chunks.
-fn detect_webp_animation_compression(data: &[u8]) -> Result<CompressionType> {
-    if crate::image_formats::webp::detect_webp_animation_is_lossless(data)? {
-        Ok(CompressionType::Lossless)
-    } else {
-        Ok(CompressionType::Lossy)
-    }
-}
-
 /// Detect TIFF compression type — traverses ALL IFDs. Supports both standard
 /// TIFF and `BigTIFF`.
 fn detect_tiff_compression(path: &Path) -> Result<CompressionType> {
@@ -4344,13 +4321,7 @@ pub(super) fn detect_avif_compression(
 
 /// Detect HEIC/HEIF compression from positive codec evidence.
 fn detect_heic_compression(path: &Path) -> Result<CompressionType> {
-    crate::common_utils::validate_file_size_limit(
-        path,
-        crate::constants::IMAGE_ANALYSIS_FILE_SIZE_LIMIT,
-    )
-    .map_err(|e| ImgQualityError::AnalysisError(e.to_string()))?;
-
-    let data = std::fs::read(path)?;
+    let data = super::modern_lossy_static::read_static_probe_input(path)?;
     crate::image_heic_analysis::classify_heic_compression(&data, path)
 }
 

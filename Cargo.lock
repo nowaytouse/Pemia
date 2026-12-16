@@ -947,6 +947,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "unicode-normalization",
  "walkdir 3.1.1",
  "webp",
  "which",

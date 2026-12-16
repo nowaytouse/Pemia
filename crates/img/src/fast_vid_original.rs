@@ -16,7 +16,9 @@ use foundation::fast_img_store::{FastImgAdmissionPlan, FastImgAdmissionRoute};
 use foundation::media_meta_utils::GifMotion;
 use foundation::metadata::XmpSidecarIndex;
 use foundation::pipeline::verification::fast_img_relative_key;
-use foundation::pipeline::verification::{FastImgStageName, WorkingCopyMarker};
+use foundation::pipeline::verification::{
+    FastImgStageName, FinalInputObservation, WorkingCopyMarker,
+};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -34,17 +36,28 @@ pub(super) fn validate_selection(input: &Path) -> Result<()> {
 
 enum OriginalProbe {
     Eligible(foundation::image::format_detect::FormatKind),
+    Lossless(foundation::image::format_detect::FormatKind),
     Ignored(IgnoredReason),
 }
 
-fn probe_original(original: FastVidOriginal, path: &Path) -> Result<OriginalProbe> {
+fn probe_original(original: FastVidOriginal, path: &Path, lossless: bool) -> Result<OriginalProbe> {
     match original {
-        FastVidOriginal::AppleVid => match probe_original(FastVidOriginal::AnimatedGif, path)? {
-            OriginalProbe::Ignored(IgnoredReason::OutsideCurrentPolicyScope) => {
-                probe_original(FastVidOriginal::HevcMov, path)
+        FastVidOriginal::AppleVid => {
+            match probe_original(FastVidOriginal::AnimatedGif, path, false)? {
+                OriginalProbe::Ignored(IgnoredReason::OutsideCurrentPolicyScope) => {
+                    let movie = probe_original(FastVidOriginal::HevcMov, path, false)?;
+                    if lossless
+                        && matches!(movie, OriginalProbe::Ignored(_))
+                        && let Some(kind) =
+                            foundation::image::vid_delivery::lossless_mov::admit(path)?
+                    {
+                        return Ok(OriginalProbe::Lossless(kind));
+                    }
+                    Ok(movie)
+                }
+                result => Ok(result),
             }
-            result => Ok(result),
-        },
+        }
         FastVidOriginal::AnimatedGif => foundation::media_meta_utils::gif_motion(path)
             .map(|motion| match motion {
                 GifMotion::Animated => {
@@ -97,7 +110,12 @@ impl ArchiveAnimations {
     }
 }
 
-pub(super) fn report_mov_policy(enabled: bool) {
+pub(super) fn report_mov_policy(enabled: bool, lossless: bool) {
+    if lossless {
+        foundation::log_eprintln!(
+            "[POLICY  ] Proven lossless movies: x265 lossless=1, all presets ultrafast through slower, keep a smaller hvc1 MOV only after complete sample and timeline verification."
+        );
+    }
     foundation::log_eprintln!(
         "[SETTINGS] prefer_mov={enabled} special_media={} • {}",
         foundation::runtime_config::active().is_none_or(|config| config.execution.special_media),
@@ -119,7 +137,7 @@ pub(super) fn verify_local(
     let prefer_mov = options.strategy == "apple-vid"
         && foundation::runtime_config::active().is_none_or(|config| config.execution.prefer_mov);
     if options.strategy == "apple-vid" {
-        report_mov_policy(prefer_mov);
+        report_mov_policy(prefer_mov, true);
     }
     let mut live_photos = foundation::live_photo::LivePhotoScan::default();
     let label = original.label();
@@ -146,15 +164,20 @@ pub(super) fn verify_local(
             fast_img_relative_key(path, &root, "Fast VID original").map_err(anyhow::Error::msg)?;
         match foundation::media_conversion_gate::reject_suspected_apate_wrapper(path)
             .map_err(anyhow::Error::from)
-            .and_then(|()| probe_original(original, path))
+            .and_then(|()| probe_original(original, path, true))
         {
-            Ok(OriginalProbe::Eligible(_)) if live_photos.is_live(path)? => {
+            Ok(OriginalProbe::Eligible(_) | OriginalProbe::Lossless(_))
+                if live_photos.is_live(path)? =>
+            {
                 ignored.push((path.to_owned(), IgnoredReason::LivePhotoPairMember));
             }
             Ok(OriginalProbe::Eligible(format)) if destination.is_some() && !options.dry_run.0 => {
-                eligible.push((source, format));
+                eligible.push((source, format, false));
             }
-            Ok(OriginalProbe::Eligible(_)) => {
+            Ok(OriginalProbe::Lossless(format)) if destination.is_some() && !options.dry_run.0 => {
+                eligible.push((source, format, true));
+            }
+            Ok(OriginalProbe::Eligible(_) | OriginalProbe::Lossless(_)) => {
                 skipped += 1;
                 println!(
                     "[SKIP    ]   {}: {label} original retained in place",
@@ -189,11 +212,20 @@ pub(super) fn verify_local(
         };
         println!("[DELIVER ] verified VID originals: {}", output.display());
         let writer = foundation::metadata::ScannedCopyRoot::open(&output)?;
+        let directories = (output != root)
+            .then(|| {
+                foundation::metadata::save_delivery_ancestors(
+                    &root,
+                    eligible.iter().map(|(file, _, _)| file.path()),
+                )
+            })
+            .transpose()?;
+        let mut delivered_dirs = std::collections::BTreeSet::new();
+        let mut pending_deletes = Vec::new();
         // Give existing MOVs their own names before considering same-stem MP4s.
-        if prefer_mov {
-            eligible.sort_by_key(|(_, format)| *format == FormatKind::Mp4);
-        }
-        for (source, format) in eligible {
+        eligible
+            .sort_by_key(|(_, format, encode)| (*encode, prefer_mov && *format == FormatKind::Mp4));
+        for (source, format, encode) in eligible {
             foundation::batch_control::checkpoint()?;
             let rel = source.path().strip_prefix(&root)?;
             match deliver_local_original(
@@ -202,26 +234,45 @@ pub(super) fn verify_local(
                 format,
                 &output,
                 &writer,
-                options.delete_source.0,
-                prefer_mov,
+                options.delete_source.0.then_some(&mut pending_deletes),
+                if encode {
+                    LocalMovie::EncodeLossless
+                } else if prefer_mov && format == FormatKind::Mp4 {
+                    LocalMovie::PreferMov
+                } else {
+                    LocalMovie::Preserve
+                },
             ) {
-                Ok(true) => delivered += 1,
+                Ok(true) => {
+                    delivered += 1;
+                    if directories.is_some() {
+                        delivered_dirs.extend(rel.ancestors().skip(1).map(Path::to_owned));
+                    }
+                }
                 Ok(false) => skipped += 1,
                 Err(error) => {
-                    let reason = error.to_string();
-                    super::log_file_failure_at_phase(
-                        "img",
-                        source.path(),
-                        &reason,
-                        None,
-                        super::FileFailurePhase::LocalVerification,
-                    );
-                    println!(
-                        "{}",
-                        fast_img_file_failure_line(&rel.to_string_lossy(), &reason)
-                    );
+                    local_failure(source.path(), rel, &error);
                     failed += 1;
                 }
+            }
+        }
+        if let Some(saved) = directories {
+            foundation::metadata::apply_scoped_delivery_directory_metadata(
+                &saved,
+                &root,
+                &output,
+                &delivered_dirs,
+                foundation::metadata::ScopedDeliveryDirectoryMetadata::default(),
+            )
+            .context("VID folder metadata could not be preserved. Source files retained")?;
+        }
+        for pending in pending_deletes {
+            foundation::batch_control::checkpoint()?;
+            if let Err(error) = pending.commit() {
+                let path = pending.original.path();
+                local_failure(path, path.strip_prefix(&root)?, &error);
+                delivered -= 1;
+                failed += 1;
             }
         }
     }
@@ -239,24 +290,101 @@ pub(super) fn verify_local(
     Ok(())
 }
 
+fn local_failure(path: &Path, relative: &Path, error: &anyhow::Error) {
+    let reason = error.to_string();
+    super::log_file_failure_at_phase(
+        "img",
+        path,
+        &reason,
+        None,
+        super::FileFailurePhase::LocalVerification,
+    );
+    println!(
+        "{}",
+        fast_img_file_failure_line(&relative.to_string_lossy(), &reason)
+    );
+}
+
+struct LocalCleanup {
+    original: FinalInputObservation,
+    delivery: FinalInputObservation,
+    companions: foundation::metadata::AdjacentSidecars,
+    sidecars: Vec<FinalInputObservation>,
+}
+
+impl LocalCleanup {
+    fn commit(&self) -> Result<()> {
+        let path = self.original.path();
+        anyhow::ensure!(
+            foundation::metadata::find_xmp_and_aae(path)? == self.companions,
+            "VID sidecar selection changed after publication, source retained"
+        );
+        for observed in &self.sidecars {
+            observed.verify_unchanged()?;
+        }
+        // The shared cleanup rechecks companion ownership and removes an exclusive XMP once.
+        foundation::checkpoint::safe_delete_original_observed(
+            path,
+            self.delivery.path(),
+            1,
+            &self.original,
+            &self.delivery,
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalMovie {
+    Preserve,
+    PreferMov,
+    EncodeLossless,
+}
+
 fn deliver_local_original(
     source: &AdmittedImageFile,
     relative: &Path,
     format: foundation::image::format_detect::FormatKind,
     root: &Path,
     writer: &foundation::metadata::ScannedCopyRoot,
-    delete: bool,
-    prefer_mov: bool,
+    pending: Option<&mut Vec<LocalCleanup>>,
+    operation: LocalMovie,
 ) -> Result<bool> {
     use foundation::image::format_detect::FormatKind;
     use foundation::metadata::find_xmp_and_aae;
-    use foundation::pipeline::verification::FinalInputObservation;
     source.verify_regular_file_unchanged()?;
     let original = FinalInputObservation::capture(source.path())?;
     let companions = find_xmp_and_aae(source.path())?;
+    let xmp = companions
+        .xmp
+        .as_deref()
+        .map(FinalInputObservation::capture)
+        .transpose()?;
     let mut temporary = None;
     let mut prepared = None;
-    if prefer_mov && format == FormatKind::Mp4 && companions.aae.is_none() {
+    let encode = operation == LocalMovie::EncodeLossless;
+    if encode {
+        anyhow::ensure!(
+            companions.aae.is_none(),
+            "Lossless MOV cannot carry an AAE adjustment, source retained"
+        );
+        let stage = tempfile::tempdir()?;
+        let path = stage.path().join("delivery.mov");
+        let Some(observed) = foundation::image::vid_delivery::lossless_mov::prepare_local(
+            &original,
+            &path,
+            xmp.as_ref(),
+        )?
+        else {
+            println!("[SKIP    ] No smaller lossless HEVC MOV, source retained");
+            return Ok(false);
+        };
+        prepared = Some(observed);
+        temporary = Some(stage);
+    } else if operation == LocalMovie::PreferMov
+        && format == FormatKind::Mp4
+        && companions.aae.is_none()
+    {
         let destination = root.join(relative.with_extension("mov"));
         // Never replace a real MOV or overwrite an in-place, mislabeled MP4.
         if destination.try_exists()? {
@@ -290,7 +418,14 @@ fn deliver_local_original(
         foundation::image::format_detect::FormatKind::Mp4 => "mp4",
         _ => anyhow::bail!("unrecognized VID original"),
     };
-    let target = if relative
+    let target = if encode
+        && source.path() == root.join(relative)
+        && relative
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("mov"))
+    {
+        relative.with_extension("lossless.mov")
+    } else if relative
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
     {
@@ -306,13 +441,39 @@ fn deliver_local_original(
     original.verify_unchanged()?;
     let deliverable = prepared.as_ref().unwrap_or(&original);
     let published = writer.publish(&target, deliverable)?;
-    for path in companions.xmp.iter().chain(companions.aae.iter()) {
-        let rel = target.with_extension(path.extension().context("invalid companion name")?);
-        if root.join(&rel) != *path {
-            writer.publish(&rel, &FinalInputObservation::capture(path)?)?;
+    let mut sidecars = Vec::new();
+    let aae = companions
+        .aae
+        .as_deref()
+        .map(FinalInputObservation::capture)
+        .transpose()?;
+    for observed in xmp.into_iter().chain(aae) {
+        let path = observed.path();
+        let extension = path.extension().context("invalid companion name")?;
+        let compound = companions.xmp.as_deref() == Some(path)
+            && path
+                .file_stem()
+                .zip(source.path().file_name())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+        let rel = if compound {
+            target.with_added_extension(extension)
+        } else {
+            target.with_extension(extension)
+        };
+        if root.join(&rel) != path {
+            writer.publish(&rel, &observed)?;
+            if pending.is_some() {
+                let copy = FinalInputObservation::capture(&root.join(&rel))?;
+                anyhow::ensure!(
+                    observed.blake3() == copy.blake3(),
+                    "Copied sidecar differs, source retained"
+                );
+                sidecars.push(copy);
+            }
         }
+        sidecars.push(observed);
     }
-    if delete {
+    if let Some(pending) = pending {
         let delivery = FinalInputObservation::capture(&output)?;
         anyhow::ensure!(
             deliverable.blake3() == delivery.blake3(),
@@ -320,16 +481,16 @@ fn deliver_local_original(
         );
         original.verify_unchanged()?;
         source.verify_regular_file_unchanged()?;
-        foundation::checkpoint::safe_delete_original_observed(
-            source.path(),
-            &output,
-            1,
-            &original,
-            &delivery,
-        )?;
+        pending.push(LocalCleanup {
+            original,
+            delivery,
+            companions,
+            sidecars,
+        });
+        return Ok(true);
     }
     drop(temporary);
-    Ok(published || delete)
+    Ok(published)
 }
 
 /// Keep newly decodable files out of cleanup when receipts and recorded failures cover the plan.
@@ -389,6 +550,16 @@ pub(super) fn scan_originals(
     root: &Path,
     saved_scope: Option<&FastImgAdmissionPlan>,
 ) -> Result<FastImgSourceInventory> {
+    scan_for_contract(original, observed, root, saved_scope, true)
+}
+
+pub(super) fn scan_for_contract(
+    original: FastVidOriginal,
+    observed: &[AdmittedImageFile],
+    root: &Path,
+    saved_scope: Option<&FastImgAdmissionPlan>,
+    lossless: bool,
+) -> Result<FastImgSourceInventory> {
     let label = original.label();
     let mut verified = Vec::new();
     let mut ignored = Vec::new();
@@ -416,13 +587,17 @@ pub(super) fn scan_originals(
         }
         match foundation::media_conversion_gate::reject_suspected_apate_wrapper(path)
             .map_err(anyhow::Error::from)
-            .and_then(|()| probe_original(original, path))
+            .and_then(|()| probe_original(original, path, lossless))
         {
             Ok(OriginalProbe::Ignored(reason)) => ignored.push((path.to_owned(), reason)),
-            Ok(OriginalProbe::Eligible(_)) if live_photos.is_live(path)? => {
+            Ok(OriginalProbe::Eligible(_) | OriginalProbe::Lossless(_))
+                if live_photos.is_live(path)? =>
+            {
                 ignored.push((path.to_owned(), IgnoredReason::LivePhotoPairMember));
             }
-            Ok(OriginalProbe::Eligible(format)) => verified.push((source, format)),
+            Ok(OriginalProbe::Eligible(format) | OriginalProbe::Lossless(format)) => {
+                verified.push((source, format));
+            }
             Err(error) => {
                 let rel = fast_img_relative_key(path, root, "Fast VID original")
                     .map_err(anyhow::Error::msg)?;
@@ -597,19 +772,22 @@ mod tests {
         fs::create_dir(&output_root)?;
         let relative = Path::new("animated.mp4");
         let input = source_root.join(relative);
+        let xmp = source_root.join("animated.MP4.XMP");
+        fs::write(&xmp, b"synthetic companion")?;
         let bytes = [HEADER, FRAME, FRAME_2, b";"].concat();
         fs::write(&input, &bytes)?;
         let admitted = AdmittedImageFile::from_metadata(&input, &fs::metadata(&input)?)?;
         let writer = ScannedCopyRoot::open(&output_root)?;
-        let deliver = |delete| {
+        let mut pending = Vec::new();
+        let mut deliver = |delete: bool| {
             deliver_local_original(
                 &admitted,
                 relative,
                 FormatKind::Gif,
                 &output_root,
                 &writer,
-                delete,
-                true,
+                delete.then_some(&mut pending),
+                LocalMovie::Preserve,
             )
         };
         let output = output_root.join("animated.gif");
@@ -621,7 +799,15 @@ mod tests {
         assert!(deliver(false)?);
         assert_eq!(fs::read(&input)?, fs::read(&output)?);
         assert!(deliver(true)?);
+        assert!(input.try_exists()?);
+        assert_eq!(pending.len(), 1);
+        pending[0].commit()?;
         assert!(!input.try_exists()?);
+        assert!(!xmp.try_exists()?);
+        assert_eq!(
+            fs::read(output_root.join("animated.gif.XMP"))?,
+            b"synthetic companion"
+        );
         let retained = AdmittedImageFile::from_metadata(&output, &fs::metadata(&output)?)?;
         assert!(!deliver_local_original(
             &retained,
@@ -629,8 +815,8 @@ mod tests {
             FormatKind::Gif,
             &output_root,
             &writer,
-            true,
-            true
+            Some(&mut pending),
+            LocalMovie::Preserve
         )?);
         assert_eq!(fs::read(output)?, bytes);
         Ok(())
@@ -707,7 +893,7 @@ mod tests {
     }
 
     #[test]
-    fn apple_vid_admits_only_motion_gif_or_hvc1() -> Result<()> {
+    fn apple_vid_ignores_static_images_and_recognizes_mislabeled_gif() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let animated = dir.path().join("animated.png");
         let still = dir.path().join("still.gif");
@@ -719,12 +905,12 @@ mod tests {
         image::RgbaImage::new(1, 1).save(&png)?;
         for excluded in [&still, &repeated, &png] {
             assert!(matches!(
-                probe_original(FastVidOriginal::AppleVid, excluded)?,
+                probe_original(FastVidOriginal::AppleVid, excluded, true)?,
                 OriginalProbe::Ignored(_)
             ));
         }
         assert!(matches!(
-            probe_original(FastVidOriginal::AppleVid, &animated)?,
+            probe_original(FastVidOriginal::AppleVid, &animated, true)?,
             OriginalProbe::Eligible(_)
         ));
         Ok(())

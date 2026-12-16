@@ -2512,10 +2512,20 @@ pub fn find_aae_sidecar(src: &Path) -> io::Result<Option<PathBuf>> {
     scan_adjacent_sidecars(src, false, true)?.aae
 }
 
+pub(crate) fn sidecar_key(value: &str) -> String {
+    use unicode_normalization::UnicodeNormalization as _;
+    let lower = value.to_lowercase();
+    if lower.is_ascii() {
+        lower
+    } else {
+        lower.nfc().collect()
+    }
+}
+
 fn aae_source_stem(src: &Path) -> io::Result<String> {
     src.file_stem()
         .and_then(|value| value.to_str())
-        .map(str::to_lowercase)
+        .map(sidecar_key)
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -2529,7 +2539,7 @@ pub(crate) fn aae_candidate_key(path: &Path) -> Option<String> {
         .filter(|ext| ext.eq_ignore_ascii_case("aae"))
         .and_then(|_| path.file_stem())
         .and_then(|stem| stem.to_str())
-        .map(str::to_lowercase)
+        .map(sidecar_key)
 }
 
 /// Compute where an AAE sidecar belongs after conversion.
@@ -3205,6 +3215,36 @@ pub fn preserve_directory_with_log(base_dir: &Path, output_dir: &Path) -> io::Re
 pub type DirectoryTimestampsMap =
     std::collections::HashMap<std::path::PathBuf, (filetime::FileTime, filetime::FileTime)>;
 
+/// Snapshot only ancestors of selected inputs, including the source root.
+/// # Errors
+/// Rejects paths outside the input tree and linked or missing directories.
+pub fn save_delivery_ancestors<'a>(
+    root: &Path,
+    files: impl IntoIterator<Item = &'a Path>,
+) -> io::Result<DirectoryTimestampsMap> {
+    let mut saved = DirectoryTimestampsMap::new();
+    for file in files {
+        let relative = file.strip_prefix(root).map_err(io::Error::other)?;
+        crate::pipeline::verification::validate_no_symlink_components(root, relative)
+            .map_err(io::Error::other)?;
+        for parent in relative.ancestors().skip(1) {
+            let path = root.join(parent);
+            if saved.contains_key(&path) {
+                break;
+            }
+            let meta = require_existing_directory(&path, "delivery ancestor")?;
+            saved.insert(
+                path,
+                (
+                    filetime::FileTime::from_system_time(meta.accessed()?),
+                    filetime::FileTime::from_system_time(meta.modified()?),
+                ),
+            );
+        }
+    }
+    Ok(saved)
+}
+
 /// Returns an `io::Result` if saving fails.
 pub fn save_directory_timestamps(dir: &Path) -> io::Result<DirectoryTimestampsMap> {
     use std::collections::HashMap;
@@ -3879,73 +3919,63 @@ fn copy_supplemental_xattrs(src: &Path, dst: &Path) -> io::Result<()> {
     })
 }
 
-/// Fallback: try exiv2 to merge XMP into the destination (exiv2 -i expects
-/// sidecar named \\<stem\\>.xmp beside image). Returns true if exiv2 merge
-/// succeeded. No fake success; only when exiv2 actually succeeds do we return
-/// true.
-fn try_merge_xmp_exiv2(xmp_path: &Path, dst: &Path) -> bool {
-    let Some(parent) = dst.parent() else {
-        return false;
-    };
-    let Some(stem_raw) = dst.file_stem() else {
-        return false;
-    };
-    let stem = stem_raw.to_string_lossy();
-    let sidecar_for_exiv2 = parent.join(format!("{stem}.xmp"));
-    if sidecar_for_exiv2 == *xmp_path {
-        return false;
+// Never borrow the destination's .xmp name, even for a temporary file.
+fn try_merge_xmp_exiv2(xmp_path: &Path, dst: &Path) -> io::Result<()> {
+    let mut packet = crate::io_utils::open_regular_nofollow(xmp_path)?;
+    let length = validate_xmp_preview_document(&mut packet, xmp_path)?;
+    let mut expected = Vec::new();
+    (&mut packet).take(length).read_to_end(&mut expected)?;
+    if crate::numeric_cast::usize_to_u64(expected.len()) != length {
+        return Err(io::Error::other("XMP changed during validation"));
     }
-    if let Err(e) = std::fs::copy(xmp_path, &sidecar_for_exiv2) {
-        crate::media_conversion_gate::delivery_metadata_path_audit(
-            "delivery_metadata_xmp",
-            dst,
-            format!(
-                "Failed to prepare temporary XMP sidecar for exiv2 fallback (xmp={}, dst={}): {}",
-                xmp_path.display(),
-                dst.display(),
-                e
-            ),
-        );
-        return false;
-    }
-    let out = crate::tool_builders::Exiv2Builder::new()
-        .arg("-ix")
-        .input(dst)
-        .build()
-        .output();
-    let ok = match &out {
-        Ok(out) if out.status.success() => true,
-        Ok(out) => {
-            crate::media_conversion_gate::delivery_metadata_path_audit(
-                "delivery_metadata_xmp",
-                dst,
-                format!(
-                    "Metadata Audit: exiv2 returned non-zero exit code during XMP harvest for \
-                     {dst_display}: {stderr}",
-                    dst_display = dst.display(),
-                    stderr = String::from_utf8_lossy(&out.stderr).trim(),
-                ),
-            );
-            false
+    let run = |arg: &str, input: Option<std::fs::File>| {
+        let mut command = crate::tool_builders::Exiv2Builder::new()
+            .arg(arg)
+            .input(dst)
+            .build();
+        if let Some(file) = input {
+            command.stdin(file);
         }
-        Err(err) => {
-            crate::media_conversion_gate::delivery_metadata_path_audit(
-                "delivery_metadata_xmp",
-                dst,
-                format!(
-                    "Failed to launch exiv2 for XMP fallback (dst={}): {}",
-                    dst.display(),
-                    err
-                ),
-            );
-            false
-        }
+        // Diagnostic capture normalizes line endings. Compare the actual packet bytes.
+        let (process, stdout) =
+            crate::process_runner::ManagedProcess::spawn_captured_binary_stdout(&mut command)
+                .map_err(io::Error::other)?;
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(move || {
+                let mut bytes = Vec::new();
+                stdout.take(length + 1).read_to_end(&mut bytes)?;
+                Ok(bytes)
+            });
+            let output = process
+                .wait_liveness_timeout(
+                    std::time::Duration::from_secs(15),
+                    std::time::Duration::from_secs(90),
+                    "XMP fallback",
+                )
+                .map_err(io::Error::other)?;
+            if !output.status.success() || !output.stderr.trim().is_empty() {
+                return Err(io::Error::other("Exiv2 XMP command failed"));
+            }
+            reader
+                .join()
+                .map_err(|_| io::Error::other("XMP reader stopped"))?
+        })
     };
-    crate::media_conversion_gate::delivery_remove_file_or_audit(
-        "metadata_exiv2_sidecar",
-        &sidecar_for_exiv2,
-    );
-    ok
+    let existing = run("-pX", None)?;
+    if existing == expected {
+        return Ok(());
+    }
+    if !existing.is_empty() {
+        return Err(io::Error::other(
+            "refusing to replace existing embedded XMP",
+        ));
+    }
+    packet.rewind()?;
+    run("-iX-", Some(packet))?;
+    if run("-pX", None)? != expected {
+        return Err(io::Error::other("embedded XMP differs from the sidecar"));
+    }
+    Ok(())
 }
 
 /// Returns whether Exiv2 may be used after the primary XMP merge failed.
@@ -3963,7 +3993,12 @@ fn exiv2_xmp_fallback_allowed(dst: &Path) -> io::Result<bool> {
             dst.display()
         ))
     })?;
-    Ok(!crate::xmp_merger::xmp_rewrite_requires_immutable_container(format))
+    Ok(
+        !crate::xmp_merger::xmp_rewrite_requires_immutable_container(format)
+            && crate::xmp_merger::protected_container_reason(dst, format)
+                .map_err(io::Error::other)?
+                .is_none(),
+    )
 }
 
 fn merge_xmp_sidecar(src: &Path, dst: &Path) -> io::Result<bool> {
@@ -4029,14 +4064,8 @@ fn merge_xmp_sidecar(src: &Path, dst: &Path) -> io::Result<bool> {
             } else {
                 tracing::warn!(error = %err_str, "ExifTool XMP merge failed; trying Exiv2");
             }
-            let fallback_ok = try_merge_xmp_exiv2(&xmp, dst);
-            if fallback_ok {
-                crate::log_info!(
-                    crate::infra::static_logs::messages::LABEL_METADATA,
-                    crate::infra::static_logs::messages::MSG_METADATA_XMP_FALLBACK_SUCCESS
-                );
-                Ok(())
-            } else {
+            let fallback = try_merge_xmp_exiv2(&xmp, dst);
+            if let Err(error) = fallback {
                 if crate::progress_mode::has_log_file() && !format_unsupported {
                     crate::log_info!(
                         crate::infra::static_logs::messages::LABEL_METADATA,
@@ -4044,10 +4073,16 @@ fn merge_xmp_sidecar(src: &Path, dst: &Path) -> io::Result<bool> {
                     );
                 }
                 Err(io::Error::other(format!(
-                    "Failed to merge XMP sidecar {} into {}: {err_str}; exiv2 fallback failed",
+                    "Failed to merge XMP sidecar {} into {}: {err_str}; exiv2 fallback failed: {error}",
                     xmp.display(),
                     dst.display()
                 )))
+            } else {
+                crate::log_info!(
+                    crate::infra::static_logs::messages::LABEL_METADATA,
+                    crate::infra::static_logs::messages::MSG_METADATA_XMP_FALLBACK_SUCCESS
+                );
+                Ok(())
             }
         });
         result
@@ -4075,31 +4110,21 @@ pub(crate) fn xmp_candidate_key(path: &Path) -> Option<String> {
         // replacing invalid bytes with a visible Unicode character.
         return None;
     };
-    Some(candidate_stem.to_lowercase())
+    Some(sidecar_key(candidate_stem))
 }
 
 pub(crate) fn xmp_source_names(src: &Path) -> io::Result<(String, String)> {
-    let stem = src
-        .file_stem()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "XMP source has no supported file stem",
-            )
-        })?
-        .to_lowercase();
-    let full_name = src
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "XMP source has no supported file name",
-            )
-        })?
-        .to_lowercase();
-    Ok((stem, full_name))
+    let key = |name: Option<&std::ffi::OsStr>| {
+        name.and_then(|value| value.to_str())
+            .map(sidecar_key)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "XMP source has no supported file name",
+                )
+            })
+    };
+    Ok((key(src.file_stem())?, key(src.file_name())?))
 }
 
 /// Find a unique adjacent XMP candidate using supported stem or compound names.

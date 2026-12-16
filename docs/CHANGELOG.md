@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Regular IMG imports eligible layered PSD originals into Photos. Supported BMP, binary Netpbm and single-image TIFF now use the PNG lossless JXL search and verification path.
+- Regular VID searches eight lossless x265 presets for eligible lossless video. The smaller MOV must preserve decoded samples, timing, audio and metadata. Adjacent output restores folder metadata before source cleanup.
+- GIF motion checks follow actual palette use and displayed frames. WebP frame geometry, AVIF quantization and HEIC primary codec checks now reject contradictory evidence.
+- XMP pairing recognizes canonically equivalent Unicode names. Ambiguous original imports stop before submission. The fallback writer no longer borrows a neighboring XMP filename.
+
 - IMG and VID report files retained before import separately from blocked cleanup, including batches with both scan and metadata failures. History explains incomplete JPEG structures, missing EXIF evidence and unverified PNG color information.
 - On macOS, IMG accepts a different ICC creator identifier when matching an otherwise equivalent system color profile. The original profile must still survive both readbacks byte for byte.
 

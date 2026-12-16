@@ -64,7 +64,7 @@ impl Layout {
         } else {
             file.stream_position()?
         };
-        if !matches!(tag, 256 | 257 | 258 | 259 | 273 | 277..=279 | 284 | 322..=325) {
+        if !matches!(tag, 256..=259 | 266 | 273 | 277..=279 | 284 | 322..=325) {
             return Ok(());
         }
         ensure!(
@@ -135,7 +135,8 @@ impl Layout {
             .context("TIFF raw chunk size overflow")
     }
 
-    fn measure(mut self, file: &mut File, file_len: u64) -> Result<u64> {
+    // Return encoded bytes and the end of the last referenced structure or chunk.
+    fn measure(mut self, file: &mut File, file_len: u64) -> Result<(u64, u64)> {
         let width = self.scalar(256, 0);
         let height = self.scalar(257, 0);
         let samples = self.scalar(277, 1);
@@ -216,8 +217,30 @@ impl Layout {
                 bytes
             };
         }
-        Ok(total) // Disjoint in-file ranges bound the sum by file_len.
+        Ok((total, ranges.last().context("empty TIFF raster")?.1))
     }
+}
+
+/// The primary raster must have an exact integer representation in the PNG bridge.
+pub(in crate::image) fn plain_lossless_tiff(path: &Path) -> Result<bool> {
+    // Separate colorimetry, linked IFDs and raw sample ranges need their own proof.
+    if super::contains_any_ifd_tag(path, &[318, 319, 330, 340, 341, 347, 34665, 34853])? {
+        return Ok(false);
+    }
+    let mut file = crate::io_utils::open_regular_nofollow(path)?;
+    let mut layout = Layout::default();
+    if probe_ifds(&mut file, None, Some(&mut layout))?
+        || !matches!(layout.scalar(259, 1), 1 | 5 | 8 | 32_946 | 32_773)
+        || !matches!(layout.scalar(258, 1), 8 | 16)
+        // The raster decoder does not honor least-significant-bit-first FillOrder.
+        || layout.scalar(266, 1) != 1
+        || layout.scalar(284, 1) != 1
+    {
+        return Ok(false);
+    }
+    let length = file.metadata()?.len();
+    let (_, end) = layout.measure(&mut file, length)?;
+    Ok(end == length)
 }
 
 /// Measure one ordinary static TIFF raster with independently bounded strips or tiles.
@@ -231,7 +254,7 @@ pub fn measure_encoded_bytes(path: &Path) -> Result<u64> {
         !probe_ifds(&mut file, None, Some(&mut layout))?,
         "TIFF requires original-container preservation"
     );
-    layout.measure(&mut file, file_len)
+    layout.measure(&mut file, file_len).map(|(bytes, _)| bytes)
 }
 
 /// `ExifTool` can expose the sole primary JPEG strip as `IFD0:PreviewImage`.
@@ -254,7 +277,7 @@ pub fn primary_jpeg_strip_digest(
         return Ok(None);
     }
     let file_len = file.metadata()?.len();
-    let image_bytes = layout.measure(&mut file, file_len)?;
+    let (image_bytes, _) = layout.measure(&mut file, file_len)?;
     if image_bytes != length {
         // Accept only the exact default codec header. A thumbnail, density, custom
         // APP payload or comment has independent meaning and must remain visible.

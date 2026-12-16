@@ -374,10 +374,10 @@ fn read_snapshot_base(conn: &Connection, key: &str) -> Result<Option<WorkingCopy
                 .is_none_or(|h| h.intents.is_empty()),
         "Fast IMG header contains a second collection authority"
     );
-    let prefer_mov = parsed
+    let allows_staged_mov = parsed
         .processing_contract
         .as_ref()
-        .is_some_and(crate::pipeline::verification::FastImgProcessingContract::prefers_mov);
+        .is_some_and(crate::pipeline::verification::FastImgProcessingContract::allows_staged_mov);
     let mut value = serde_json::to_value(parsed)?;
     let mut converted = BTreeMap::new();
     let mut skipped = BTreeMap::new();
@@ -575,7 +575,7 @@ fn read_snapshot_base(conn: &Connection, key: &str) -> Result<Option<WorkingCopy
             let blake3: String = row.get(2)?;
             let library_blake3: Option<String> = row.get(6)?;
             let xmp_sidecar_blake3: Option<String> = row.get(7)?;
-            let mov_stream_copy = prefer_mov
+            let mov_stream_copy = allows_staged_mov
                 && kind == "original"
                 && xmp_sidecar_blake3.is_none()
                 && library_blake3.as_ref().is_some_and(|hash| hash != &blake3);

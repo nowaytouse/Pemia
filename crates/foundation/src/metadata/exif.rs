@@ -419,11 +419,24 @@ fn append_source_metadata_copy_args(
     builder.tags_from_file(src);
     if is_jxl_output {
         use crate::image::format_detect::{FormatKind, detect_true_format};
-        if let Ok(format @ (FormatKind::Png | FormatKind::WebP | FormatKind::Avif)) =
-            detect_true_format(src)
+        if let Ok(
+            format @ (FormatKind::Png
+            | FormatKind::WebP
+            | FormatKind::Avif
+            | FormatKind::Bmp
+            | FormatKind::Tiff),
+        ) = detect_true_format(src)
         {
             // Rebuilding a sparse ExifIFD must not invent version, components or color tags.
             builder.arg("-api").arg("NoMandatory=1");
+            if format == FormatKind::Bmp
+                && let Some([x, y]) = crate::image::legacy_raster::bmp_resolution_cm(src)?
+            {
+                builder
+                    .arg("-IFD0:ResolutionUnit#=3")
+                    .arg(format!("-IFD0:XResolution={x}"))
+                    .arg(format!("-IFD0:YResolution={y}"));
+            }
             if format == FormatKind::Png {
                 // Preserve IPTC artwork structures even when the pixel encoder received
                 // a PAM and the destination has no original XMP packet to fall back on.

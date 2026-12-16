@@ -1109,7 +1109,7 @@ fn run_fast_img_delivery_check_for_scope(
         "avif" => ("FAST-IMG", "AVIF", "FAST_IMG_AVIF_MEME_DELIVERY"),
         "apple-vid" => (
             "VID",
-            "GIF / HEVC hvc1 (MOV/MP4)",
+            FastVidOriginal::AppleVid.label(),
             "APPLE_VID_ORIGINAL_DELIVERY",
         ),
         "gif" => ("FAST-VID", "GIF", "FAST_VID_GIF_ORIGINAL_DELIVERY"),

@@ -166,11 +166,11 @@ impl SourceRaster {
         let format = detect_regular_file_format(source)?;
         let (path, temp) = match format {
             FormatKind::Png => (source.to_owned(), None),
-            FormatKind::Gif => {
+            FormatKind::Gif | FormatKind::Bmp | FormatKind::Pnm | FormatKind::Tiff => {
                 // Never use a decoder's first frame alone as evidence of a still.
                 ensure!(
                     foundation::probe_fast_img_lossless_static(source)?,
-                    "GIF requires a complete still canvas without protected extensions"
+                    "{format:?} requires one complete lossless raster without protected extensions"
                 );
                 let mut png = scratch(".png")?;
                 foundation::image_detection::open_image_with_limits(source)?
@@ -204,6 +204,17 @@ impl SourceRaster {
             let mut decoder =
                 image::codecs::webp::WebPDecoder::new(BufReader::new(File::open(source)?))?;
             color.icc_profile = decoder.icc_profile()?.map(Into::into);
+        } else if format == FormatKind::Tiff
+            && foundation::image_formats::tiff_family::declares_icc(source)?
+        {
+            use image::ImageDecoder;
+            let mut decoder =
+                image::codecs::tiff::TiffDecoder::new(BufReader::new(File::open(source)?))?;
+            let profile = decoder
+                .icc_profile()?
+                .filter(|icc| !icc.is_empty())
+                .context("TIFF ICC profile is unreadable")?;
+            color.icc_profile = Some(profile.into());
         } else if format == FormatKind::Avif {
             let capture = run_image_process(
                 foundation::ExiftoolBuilder::new()

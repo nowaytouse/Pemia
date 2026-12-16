@@ -28,9 +28,9 @@ pub(super) fn xmp_reason(xmp: &[u8]) -> Option<&'static str> {
 pub(super) fn declares_gain_map(xmp: &[u8]) -> bool {
     let text = String::from_utf8_lossy(xmp);
     text.contains("http://ns.adobe.com/hdr-gain-map/")
+        || text.contains("urn:com:apple:photo:2020:aux:hdrgainmap")
         || text.contains("hdrgm:")
-        || text.contains(":Semantic=\"GainMap\"")
-        || text.contains(":Semantic='GainMap'")
+        || xmp_property(&text, ":Semantic", "GainMap")
 }
 
 pub(super) fn xmp_without_gain_map(xmp: &[u8]) -> Option<&'static str> {
@@ -49,6 +49,8 @@ pub(super) fn xmp_without_gain_map(xmp: &[u8]) -> Option<&'static str> {
         return Some(SPATIAL);
     }
     if text.contains("http://ns.google.com/photos/1.0/depthmap/")
+        || text.contains("urn:mpeg:hevc:2015:auxid:2")
+        || text.contains("urn:com:apple:photo:2018:aux:semanticskinmatte")
         || text.contains("GDepth:Data")
         || text.contains("http://ns.google.com/photos/dd/1.0/depthmap/")
         || text.contains("DepthMap:Data")
@@ -57,29 +59,37 @@ pub(super) fn xmp_without_gain_map(xmp: &[u8]) -> Option<&'static str> {
         return Some(AUXILIARY);
     }
     if text.contains("http://ns.google.com/photos/1.0/container/item/")
-        && (text.contains(":Semantic=\"MotionPhoto\"") || text.contains(":Semantic='MotionPhoto'"))
+        && xmp_property(&text, ":Semantic", "MotionPhoto")
     {
         return Some(MOTION);
     }
     // XMP namespace prefixes are not fixed. Do not classify MotionPhoto=0,
     // the presentation timestamp or a title containing the word as motion.
-    if text.contains("http://ns.google.com/photos/1.0/camera/") || text.contains("Camera:") {
-        for tag in [":MotionPhoto", ":MicroVideo"] {
-            if text.split(tag).skip(1).any(|tail| {
-                let tail = tail.trim_start();
-                if let Some(value) = tail.strip_prefix('=').map(str::trim_start) {
-                    value.starts_with("\"1\"") || value.starts_with("'1'")
-                } else {
-                    tail.strip_prefix('>')
-                        .and_then(|body| body.split_once('<'))
-                        .is_some_and(|(value, _)| value.trim() == "1")
-                }
-            }) {
-                return Some(MOTION);
-            }
-        }
+    if (text.contains("http://ns.google.com/photos/1.0/camera/") || text.contains("Camera:"))
+        && [":MotionPhoto", ":MicroVideo"]
+            .iter()
+            .any(|tag| xmp_property(&text, tag, "1") || xmp_property(&text, tag, "true"))
+    {
+        return Some(MOTION);
     }
     None
+}
+
+// Packet fragments in some containers omit the XML envelope.
+fn xmp_property(packet: &str, suffix: &str, expected: &str) -> bool {
+    packet.split(suffix).skip(1).any(|tail| {
+        let tail = tail.trim_start();
+        let value = if let Some(attr) = tail.strip_prefix('=').map(str::trim_start) {
+            attr.strip_prefix('"')
+                .and_then(|v| v.split_once('"'))
+                .or_else(|| attr.strip_prefix('\'').and_then(|v| v.split_once('\'')))
+        } else {
+            tail.strip_prefix('>').and_then(|v| v.split_once('<'))
+        };
+        value.is_some_and(|(raw, _)| {
+            quick_xml::escape::unescape(raw.trim()).is_ok_and(|v| v.eq_ignore_ascii_case(expected))
+        })
+    })
 }
 
 /// Check declarations carried exclusively by a companion file.
@@ -680,6 +690,25 @@ mod tests {
             Some(MOTION)
         );
         Ok(())
+    }
+
+    #[test]
+    fn special_media_xmp_preserves_alternate_field_encodings() {
+        for packet in [
+            r#"<r xmlns:cam="http://ns.google.com/photos/1.0/camera/" cam:MotionPhoto = "&#49;"/>"#,
+            "<GCamera:MicroVideo> True </GCamera:MicroVideo>",
+            r#"<r xmlns:i="http://ns.google.com/photos/1.0/container/item/"><i:Semantic>MotionPhoto</i:Semantic></r>"#,
+        ] {
+            assert_eq!(xmp_reason(packet.as_bytes()), Some(MOTION));
+        }
+        assert_eq!(
+            xmp_reason(b"GCamera:MotionPhoto='0' GCamera:MotionPhotoVersion='1'"),
+            None
+        );
+        assert_eq!(
+            xmp_reason(b"urn:com:apple:photo:2020:aux:hdrgainmap"),
+            Some(GAIN_MAP)
+        );
     }
 
     #[test]
