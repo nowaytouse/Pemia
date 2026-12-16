@@ -4718,7 +4718,9 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
             fallback_policy: foundation::runtime_config::FallbackPolicy::Strict,
             encoding: FastImgEncodingParameters::Gif,
         });
-        marker.photos_library_path = Some(root.join("synthetic.photoslibrary"));
+        let library = root.join("synthetic.photoslibrary");
+        fs::create_dir(&library)?;
+        marker.photos_library_path = Some(library);
         let plan = ["animation.mp4", "retained.gif"]
             .into_iter()
             .map(|path| {
