@@ -160,7 +160,7 @@ pub(super) fn with_sidecar(
                 != packet_hash
         {
             return Err(io::Error::other(
-                "Embedded PSD XMP differs from its sidecar. Both originals retained",
+                crate::metadata::OriginalXmpError::PsdConflict,
             ));
         }
     }

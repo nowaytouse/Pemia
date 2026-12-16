@@ -136,6 +136,9 @@ struct HistoryFileFailure: Codable, Hashable {
         if failure_phase == .metadataPreparation, detected_format == .gif, reason_code == "gif_xmp_damaged" {
             return localized("history.file_failure.retry.gif_xmp_damaged")
         }
+        if failure_phase == .metadataPreparation, detected_format == .psd, reason_code == "psd_xmp_conflict" {
+            return localized("history.file_failure.retry.psd_xmp_conflict")
+        }
         if failure_phase == .admission, detected_format == .png {
             switch reason_code {
             case "png_trailing_data", "png_extra_iend", "png_range_hints": return localized("history.file_failure.retry.png_trailing_data")
@@ -179,6 +182,8 @@ struct HistoryFileFailure: Codable, Hashable {
             localized("history.file_failure.reason.movie_video_decode")
         case "gif_xmp_damaged" where failure_phase == .metadataPreparation && detected_format == .gif:
             localized("history.file_failure.reason.gif_xmp_damaged")
+        case "psd_xmp_conflict" where failure_phase == .metadataPreparation && detected_format == .psd:
+            localized("history.file_failure.reason.psd_xmp_conflict")
         case "png_edit_data" where failure_phase == .admission && detected_format == .png:
             localized("history.file_failure.reason.png_edit_data")
         case "png_crc_mismatch" where failure_phase == .admission && detected_format == .png:
@@ -11336,6 +11341,7 @@ func runProcessingHistorySelfTests() throws {
                                  ("movie_audio_decode", "mp4", "admission"),
                                  ("movie_video_decode", "mov", "admission"),
                                  ("gif_xmp_damaged", "gif", "metadata_preparation"),
+                                 ("psd_xmp_conflict", "psd", "metadata_preparation"),
                                  ("png_edit_data", "png", "admission"), ("png_crc_mismatch", "png", "admission")] {
         var fields = markerValue.merging(["failure_phase": phase, "reason_code": code, "detected_format": format]) { _, new in new }
         let failure = try HistoryFileFailure.decode(payload("MFB_FILE_FAILURE", fields))

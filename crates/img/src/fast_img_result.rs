@@ -822,7 +822,6 @@ pub(super) fn finish(
     originals: &[ModernLossyStaticCandidate],
     probe_failures: &ProbeFailures,
     ignored: usize,
-    animations: super::fast_vid_original::ArchiveAnimations,
     discovery_outcome: Option<DiscoveryOutcome>,
     import_activity: foundation::image::PhotosImportActivity,
     execution: anyhow::Result<()>,
@@ -870,22 +869,6 @@ pub(super) fn finish(
         report.discovery_outcome = discovery_outcome;
     }
     report.ignored = ignored;
-    report.succeeded += animations.delivered;
-    report.encoded += animations.delivered;
-    report.photos_verified += animations.delivered;
-    report.skipped += animations.retained;
-    report.failed += animations.failed;
-    if animations.total() > 0 {
-        report.retained_only_complete = false;
-        report.source_retained = report
-            .source_retained
-            .and_then(|n| n.checked_add(animations.delivered + animations.retained));
-        if animations.failed > 0 {
-            report.source_retained = None;
-            report.failed_sources_verified = None;
-            report.retention_unknown_reason = Some("animation verification did not finish".into());
-        }
-    }
     let execution = execution.and_then(|()| {
         if photos && report.failed == 0 && report.unprocessed == 0 && report.discovery_outcome.is_none() {
             anyhow::ensure!(report.photos_verified > 0 && report.photos_verified == report.succeeded,
@@ -1091,7 +1074,6 @@ mod tests {
                 &[],
                 &ProbeFailures::default(),
                 0,
-                crate::fast_vid_original::ArchiveAnimations::default(),
                 None,
                 foundation::image::PhotosImportActivity::default(),
                 Ok(()),
@@ -1106,7 +1088,6 @@ mod tests {
                 &[],
                 &ProbeFailures::default(),
                 0,
-                crate::fast_vid_original::ArchiveAnimations::default(),
                 None,
                 foundation::image::PhotosImportActivity::default(),
                 Err(anyhow::anyhow!("backend unavailable")),
@@ -1437,7 +1418,6 @@ mod tests {
                 &[],
                 &ProbeFailures::default(),
                 0,
-                crate::fast_vid_original::ArchiveAnimations::default(),
                 None,
                 foundation::image::PhotosImportActivity::default(),
                 failure
@@ -1751,7 +1731,6 @@ mod tests {
             &[],
             &probes,
             0,
-            crate::fast_vid_original::ArchiveAnimations::default(),
             None,
             foundation::image::PhotosImportActivity::default(),
             Err(FileFailures::originals(1).into()),
@@ -1862,7 +1841,6 @@ mod tests {
             &[],
             &probes,
             0,
-            crate::fast_vid_original::ArchiveAnimations::default(),
             None,
             foundation::image::PhotosImportActivity::default(),
             Err(FileFailures::primary(1).into()),

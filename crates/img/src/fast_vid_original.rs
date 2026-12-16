@@ -13,13 +13,15 @@ use foundation::ModernLossyStaticCandidate;
 use foundation::batch::AdmittedImageFile;
 use foundation::delivery_codec_strategy::{FastVidOriginal, OriginalProbe, probe_original};
 use foundation::fast_img_store::{FastImgAdmissionPlan, FastImgAdmissionRoute};
+use foundation::image::format_detect::FormatKind;
+use foundation::live_photo::LivePhotoScan;
 use foundation::metadata::XmpSidecarIndex;
 use foundation::pipeline::verification::fast_img_relative_key;
 use foundation::pipeline::verification::{
     FastImgStageName, FinalInputObservation, WorkingCopyMarker,
 };
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(super) fn validate_selection(input: &Path) -> Result<()> {
     match std::fs::symlink_metadata(input) {
@@ -33,34 +35,68 @@ pub(super) fn validate_selection(input: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Both delivery routes must agree on exclusions and probe errors. A changed
+/// Live Photo index still aborts the entire scan before either route publishes.
 fn inspect_originals<'a>(
     observed: &'a [AdmittedImageFile],
-    mut classify: impl FnMut(&'a AdmittedImageFile) -> Result<()>,
-) -> Result<()> {
+    root: &Path,
+    original: FastVidOriginal,
+    saved_scope: Option<&FastImgAdmissionPlan>,
+    lossless: bool,
+    live_photos: &mut LivePhotoScan,
+    mut classify: impl FnMut(&'a AdmittedImageFile, String, Result<(FormatKind, bool)>),
+) -> Result<Vec<(PathBuf, IgnoredReason)>> {
     let progress = foundation::progress::FileStageProgress::new(
         observed.len() as u64,
         foundation::progress::FileProgressStage::FastImgSourcePreparation,
     );
+    let mut ignored = Vec::new();
+    let mut deferred = 0;
     for (index, source) in observed.iter().enumerate() {
         foundation::batch_control::checkpoint()?;
-        classify(source)?;
+        let path = source.path();
+        let rel =
+            fast_img_relative_key(path, root, "Fast VID original").map_err(anyhow::Error::msg)?;
+        // A resumed cleanup cannot admit or reject files outside the saved plan.
+        if saved_scope.is_some_and(|saved| !saved.contains_key(&rel)) {
+            let reason = match original {
+                FastVidOriginal::AppleVid => IgnoredReason::OutsideSavedVidTask,
+                FastVidOriginal::AnimatedGif => IgnoredReason::OutsideSavedGifTask,
+                FastVidOriginal::HevcMov => IgnoredReason::OutsideSavedMovTask,
+            };
+            ignored.push((path.to_owned(), reason));
+            deferred += 1;
+        } else {
+            match foundation::media_conversion_gate::reject_suspected_apate_wrapper(path)
+                .map_err(anyhow::Error::from)
+                .and_then(|()| probe_original(original, path, lossless))
+            {
+                Ok(OriginalProbe::StaticGif) => {
+                    ignored.push((path.to_owned(), IgnoredReason::StaticGif));
+                }
+                Ok(OriginalProbe::Outside) => {
+                    ignored.push((path.to_owned(), IgnoredReason::OutsideCurrentPolicyScope));
+                }
+                Ok(OriginalProbe::Eligible(_) | OriginalProbe::Lossless(_))
+                    if live_photos.is_live(path)? =>
+                {
+                    ignored.push((path.to_owned(), IgnoredReason::LivePhotoPairMember));
+                }
+                Ok(OriginalProbe::Eligible(format)) => classify(source, rel, Ok((format, false))),
+                Ok(OriginalProbe::Lossless(format)) => classify(source, rel, Ok((format, true))),
+                Err(error) => classify(source, rel, Err(error)),
+            }
+        }
         progress.set((index + 1) as u64);
     }
     progress.finish();
-    Ok(())
-}
-
-#[derive(Clone, Copy, Default)]
-pub(super) struct ArchiveAnimations {
-    pub(super) delivered: usize,
-    pub(super) retained: usize,
-    pub(super) failed: usize,
-}
-
-impl ArchiveAnimations {
-    pub(super) const fn total(&self) -> usize {
-        self.delivered + self.retained + self.failed
+    if deferred > 0 {
+        let label = original.label();
+        println!(
+            "[RESUME  ] {deferred} file(s) outside the saved {label} Photos task were not rechecked. This includes files excluded before admission. Select only unprocessed files for a new task to avoid duplicate imports."
+        );
     }
+    Ok(ignored)
 }
 
 pub(super) fn report_mov_policy(enabled: bool, lossless: bool) {
@@ -91,15 +127,19 @@ pub(super) fn verify_local(
     original: FastVidOriginal,
 ) -> Result<()> {
     use foundation::delivery_codec_strategy::RegularLocalDestination;
-    use foundation::image::format_detect::FormatKind;
     let destination = RegularLocalDestination::requested()?;
-    let prefer_mov = options.strategy == "apple-vid"
+    let apple_archive = options.strategy == "apple-vid";
+    let prefer_mov = apple_archive
         && foundation::runtime_config::active().is_none_or(|config| config.execution.prefer_mov);
-    if options.strategy == "apple-vid" {
+    if apple_archive {
         report_mov_policy(prefer_mov, true);
     }
-    let mut live_photos = foundation::live_photo::LivePhotoScan::default();
-    let label = original.label();
+    let mut live_photos = LivePhotoScan::default();
+    let label = if options.strategy == "distribution-vid" {
+        "GIF / HEVC hvc1 (MOV/MP4)"
+    } else {
+        original.label()
+    };
     validate_selection(options.input)?;
     let scope = FastImgInputScope::observe(options.input, options.recursive.0)?;
     anyhow::ensure!(
@@ -110,54 +150,38 @@ pub(super) fn verify_local(
     );
     let root = scope.src_root.clone();
     let (observed, witness) = scope.into_scan();
-    let mut ignored = Vec::new();
     let mut skipped = 0;
     let mut eligible = Vec::new();
     let mut failed = 0;
     if options.dry_run.0 {
         println!("[DRY RUN ] Verify {label} originals and keep them in place.");
     }
-    inspect_originals(&observed, |source| {
-        let path = source.path();
-        let rel =
-            fast_img_relative_key(path, &root, "Fast VID original").map_err(anyhow::Error::msg)?;
-        match foundation::media_conversion_gate::reject_suspected_apate_wrapper(path)
-            .map_err(anyhow::Error::from)
-            .and_then(|()| probe_original(original, path, true))
-        {
-            Ok(OriginalProbe::Eligible(_) | OriginalProbe::Lossless(_))
-                if live_photos.is_live(path)? =>
-            {
-                ignored.push((path.to_owned(), IgnoredReason::LivePhotoPairMember));
+    let ignored = inspect_originals(
+        &observed,
+        &root,
+        original,
+        None,
+        apple_archive,
+        &mut live_photos,
+        |source, rel, result| match result {
+            Ok((format, encode)) if destination.is_some() && !options.dry_run.0 => {
+                eligible.push((source, format, encode));
             }
-            Ok(OriginalProbe::Eligible(format)) if destination.is_some() && !options.dry_run.0 => {
-                eligible.push((source, format, false));
-            }
-            Ok(OriginalProbe::Lossless(format)) if destination.is_some() && !options.dry_run.0 => {
-                eligible.push((source, format, true));
-            }
-            Ok(OriginalProbe::Eligible(_) | OriginalProbe::Lossless(_)) => {
+            Ok(_) => {
                 skipped += 1;
                 println!(
                     "[SKIP    ]   {}: {label} original retained in place",
                     rel.replace(char::is_control, "�")
                 );
             }
-            Ok(OriginalProbe::StaticGif) => {
-                ignored.push((path.to_owned(), IgnoredReason::StaticGif));
-            }
-            Ok(OriginalProbe::Outside) => {
-                ignored.push((path.to_owned(), IgnoredReason::OutsideCurrentPolicyScope));
-            }
             Err(error) => {
                 failed += 1;
                 let hash =
                     admission_failure_code(&error).and_then(|_| source.content_blake3().ok());
-                report_admission_failure(path, &rel, &error, hash.as_deref());
+                report_admission_failure(source.path(), &rel, &error, hash.as_deref());
             }
-        }
-        Ok(())
-    })?;
+        },
+    )?;
     for source in &observed {
         source.verify_regular_file_unchanged()?;
     }
@@ -174,7 +198,7 @@ pub(super) fn verify_local(
                 path
             }
         };
-        println!("[DELIVER ] verified VID originals: {}", output.display());
+        println!("[DELIVER ] VID output directory: {}", output.display());
         let writer = foundation::metadata::ScannedCopyRoot::open(&output)?;
         let directories = (output != root)
             .then(|| {
@@ -249,7 +273,7 @@ pub(super) fn verify_local(
     super::fast_img_result::print_processor_counts(delivered, skipped, failed, ignored.count(), 0);
     anyhow::ensure!(
         failed == 0,
-        "Local {label} verification failed for {failed} file(s); originals retained."
+        "Local {label} verification failed for {failed} file(s). Review per-file results."
     );
     Ok(())
 }
@@ -308,13 +332,12 @@ enum LocalMovie {
 fn deliver_local_original(
     source: &AdmittedImageFile,
     relative: &Path,
-    format: foundation::image::format_detect::FormatKind,
+    format: FormatKind,
     root: &Path,
     writer: &foundation::metadata::ScannedCopyRoot,
     pending: Option<&mut Vec<LocalCleanup>>,
     operation: LocalMovie,
 ) -> Result<bool> {
-    use foundation::image::format_detect::FormatKind;
     use foundation::metadata::find_xmp_and_aae;
     source.verify_regular_file_unchanged()?;
     let original = FinalInputObservation::capture(source.path())?;
@@ -377,9 +400,9 @@ fn deliver_local_original(
         format
     };
     let extension = match format {
-        foundation::image::format_detect::FormatKind::Gif => "gif",
-        foundation::image::format_detect::FormatKind::Mov => "mov",
-        foundation::image::format_detect::FormatKind::Mp4 => "mp4",
+        FormatKind::Gif => "gif",
+        FormatKind::Mov => "mov",
+        FormatKind::Mp4 => "mp4",
         _ => anyhow::bail!("unrecognized VID original"),
     };
     let target = if encode
@@ -526,66 +549,29 @@ pub(super) fn scan_for_contract(
 ) -> Result<FastImgSourceInventory> {
     let label = original.label();
     let mut verified = Vec::new();
-    let mut ignored = Vec::new();
     let mut failures = ProbeFailures::new(0);
-    let mut live_photos = foundation::live_photo::LivePhotoScan::default();
-    let mut deferred = 0;
-    inspect_originals(observed, |source| {
-        let path = source.path();
-        // Files outside the old admission can neither expand this recovery nor add new failures.
-        if let Some(saved) = saved_scope {
-            let rel = fast_img_relative_key(path, root, "Fast VID original")
-                .map_err(anyhow::Error::msg)?;
-            if !saved.contains_key(&rel) {
-                ignored.push((
-                    path.to_owned(),
-                    match original {
-                        FastVidOriginal::AppleVid => IgnoredReason::OutsideSavedVidTask,
-                        FastVidOriginal::AnimatedGif => IgnoredReason::OutsideSavedGifTask,
-                        FastVidOriginal::HevcMov => IgnoredReason::OutsideSavedMovTask,
-                    },
-                ));
-                deferred += 1;
-                return Ok(());
-            }
-        }
-        match foundation::media_conversion_gate::reject_suspected_apate_wrapper(path)
-            .map_err(anyhow::Error::from)
-            .and_then(|()| probe_original(original, path, lossless))
-        {
-            Ok(OriginalProbe::StaticGif) => {
-                ignored.push((path.to_owned(), IgnoredReason::StaticGif));
-            }
-            Ok(OriginalProbe::Outside) => {
-                ignored.push((path.to_owned(), IgnoredReason::OutsideCurrentPolicyScope));
-            }
-            Ok(OriginalProbe::Eligible(_) | OriginalProbe::Lossless(_))
-                if live_photos.is_live(path)? =>
-            {
-                ignored.push((path.to_owned(), IgnoredReason::LivePhotoPairMember));
-            }
-            Ok(OriginalProbe::Eligible(format) | OriginalProbe::Lossless(format)) => {
-                verified.push((source, format));
-            }
-            Err(error) => {
-                let rel = fast_img_relative_key(path, root, "Fast VID original")
-                    .map_err(anyhow::Error::msg)?;
-                record_failure(&mut failures, source, &rel, &error);
-            }
-        }
-        Ok(())
-    })?;
+    let mut live_photos = LivePhotoScan::default();
+    let ignored = inspect_originals(
+        observed,
+        root,
+        original,
+        saved_scope,
+        lossless,
+        &mut live_photos,
+        |source, rel, result| match result {
+            Ok((format, _)) => verified.push((source, format, rel)),
+            Err(error) => record_failure(&mut failures, source, &rel, &error),
+        },
+    )?;
     let paths: Vec<_> = verified
         .iter()
-        .map(|(source, _)| source.path().to_owned())
+        .map(|(source, _, _)| source.path().to_owned())
         .collect();
     let sidecars = XmpSidecarIndex::capture_xmp_and_aae(&paths)?;
     let mut originals = Vec::with_capacity(verified.len());
-    for (source, format) in verified {
+    for (source, format, rel) in verified {
         foundation::batch_control::checkpoint()?;
         let path = source.path();
-        let rel =
-            fast_img_relative_key(path, root, "Fast VID original").map_err(anyhow::Error::msg)?;
         let admission = (|| -> Result<String> {
             anyhow::ensure!(
                 sidecars.find_aae(path)?.is_none(),
@@ -615,11 +601,6 @@ pub(super) fn scan_for_contract(
         .len()
         .checked_sub(originals.len() + failures.total)
         .context("overlapping Fast VID source classifications")?;
-    if deferred > 0 {
-        println!(
-            "[RESUME  ] {deferred} file(s) outside the saved {label} Photos task were not rechecked. This includes files excluded before admission. Select only unprocessed files for a new task to avoid duplicate imports."
-        );
-    }
     println!(
         "[FASTVID ] selected {} verified {label} original(s) for Apple Photos",
         originals.len()
@@ -731,7 +712,6 @@ mod tests {
 
     #[test]
     fn local_original_custody_uses_verified_content_and_explicit_deletion() -> Result<()> {
-        use foundation::image::format_detect::FormatKind;
         use foundation::metadata::ScannedCopyRoot;
 
         let temp = tempfile::tempdir()?;
@@ -882,6 +862,36 @@ mod tests {
             probe_original(FastVidOriginal::AppleVid, &animated, true)?,
             OriginalProbe::Eligible(_)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn distribution_vid_excludes_archive_only_movies_before_probing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = fs::canonicalize(dir.path())?;
+        // A truncated Matroska header would fail the archive's FFV1 probe.
+        // Distribution only checks GIF and hvc1 originals, even in a mixed folder.
+        let movie = root.join("incomplete.mkv");
+        let header = b"\x1a\x45\xdf\xa3\x00\x00\x00\x00\x00\x00\x00\x00";
+        fs::write(&movie, header)?;
+        fs::write(
+            root.join("animated.gif"),
+            [HEADER, FRAME, FRAME_2, b";"].concat(),
+        )?;
+        let cli = Cli::try_parse_from([
+            "img",
+            "fast-img",
+            root.to_str().context("synthetic directory must be UTF-8")?,
+            "--strategy",
+            "distribution-vid",
+            "--dry-run",
+        ])?;
+        let options = FastImgRunOptions::for_command(&cli.command).context("expected Fast VID")?;
+        crate::run_fast_img_with_format_resolver(options, |_| {
+            anyhow::bail!("unexpected IMG format probe")
+        })?;
+        assert_eq!(fs::read(&movie)?, header);
+        assert_eq!(fs::read_dir(&root)?.count(), 2);
         Ok(())
     }
 

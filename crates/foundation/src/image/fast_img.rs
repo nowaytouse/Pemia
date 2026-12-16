@@ -4790,17 +4790,16 @@ fn import_modern_lossy_static_tier_with_checkpoint(
             Err(error) => {
                 metadata_failures += 1;
                 let (code, reason) = match &error {
-                    ImgQualityError::IoError(e) if matches!(e.get_ref(), Some(cause) if cause.is::<crate::metadata::DamagedGifXmp>()) => {
-                        (
-                            "gif_xmp_damaged",
-                            "GIF embedded XMP is damaged and cannot be safely merged",
-                        )
-                    }
-                    _ => (
+                    ImgQualityError::IoError(e) => crate::metadata::OriginalXmpError::from_io(e),
+                    _ => None,
+                }
+                .map_or(
+                    (
                         "original_xmp_preparation_failed",
                         "Original-media XMP delivery verification failed",
                     ),
-                };
+                    crate::metadata::OriginalXmpError::failure,
+                );
                 log_file_failure_with_source_hash(
                     "img",
                     &candidate.path,
@@ -19544,8 +19543,11 @@ end mfbResolveAlbumComponent
         let other = String::from_utf8(packet.to_vec())?.replace("rdf:about", "rdf:label");
         std::fs::write(&xmp, &other)?;
         let other_hash = blake3::hash(other.as_bytes()).to_hex().to_string();
-        assert!(
-            psd::with_sidecar(&delivery, &xmp, &receipt.to_string(), &other_hash, None).is_err()
+        let conflict = psd::with_sidecar(&delivery, &xmp, &receipt.to_string(), &other_hash, None)
+            .expect_err("conflicting XMP must not overwrite the PSD");
+        assert_eq!(
+            crate::metadata::OriginalXmpError::from_io(&conflict).map(|cause| cause.failure().0),
+            Some("psd_xmp_conflict")
         );
         bytes[30..34].copy_from_slice(&12u32.to_be_bytes());
         bytes.splice(34..34, *b"8BIM\x04\x33\0\0\0\0\0\0");

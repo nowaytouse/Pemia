@@ -441,6 +441,10 @@ impl SourceDirectoryCleanupSnapshot {
         known_removed_files: &[PathBuf],
         before_apply: impl FnOnce(),
     ) -> io::Result<bool> {
+        let retain = |reason: &'static str| {
+            tracing::debug!(target: "ghost_mode", reason, "Retaining observed source directory timestamps");
+            Ok(false)
+        };
         if self.directories.values().any(|directory| {
             !directory.metadata.has_native_identity()
                 || directory
@@ -448,7 +452,7 @@ impl SourceDirectoryCleanupSnapshot {
                     .values()
                     .any(|entry| !entry.has_native_identity())
         }) {
-            return Ok(false);
+            return retain("native_identity_unavailable");
         }
         let known_removed_files = known_removed_files
             .iter()
@@ -464,7 +468,7 @@ impl SourceDirectoryCleanupSnapshot {
                 Ok(metadata) => {
                     let metadata = NativeObservation::capture(path, &metadata)?;
                     if !same_node(&before.metadata, &metadata) {
-                        return Ok(false);
+                        return retain("directory_replaced");
                     }
                     (Some(metadata), directory_entries(path)?)
                 }
@@ -475,7 +479,7 @@ impl SourceDirectoryCleanupSnapshot {
                 .keys()
                 .any(|name| !before.entries.contains_key(name))
             {
-                return Ok(false);
+                return retain("entry_added");
             }
             let mut removed = false;
             for (name, original) in &before.entries {
@@ -486,24 +490,26 @@ impl SourceDirectoryCleanupSnapshot {
                             || (!self.directories.contains_key(&entry_path)
                                 && !same_file_observation(original, current))
                         {
-                            return Ok(false);
+                            return retain("entry_changed");
                         }
                     }
                     None if (original.kind == FileKind::File
                         && known_removed_files.contains(&entry_path))
                         || (self.directories.contains_key(&entry_path)
+                            // Path ordering groups descendants directly after their parent.
                             && known_removed_files
-                                .iter()
-                                .any(|removed| removed.starts_with(&entry_path))) =>
+                                .range::<PathBuf, _>(&entry_path..)
+                                .next()
+                                .is_some_and(|removed| removed.starts_with(&entry_path))) =>
                     {
                         removed = true;
                     }
-                    None => return Ok(false),
+                    None => return retain("removal_without_receipt"),
                 }
             }
             if let Some(metadata) = metadata {
                 if !removed && !same_file_observation(&before.metadata, &metadata) {
-                    return Ok(false);
+                    return retain("directory_changed_without_removal");
                 }
                 if removed {
                     surviving.push((path, before, metadata, entries));
@@ -522,7 +528,7 @@ impl SourceDirectoryCleanupSnapshot {
                 || !same_file_observation(&observed, &opened)
                 || !same_directory_entries(&entries, &directory_entries(path)?)
             {
-                return Ok(false);
+                return retain("changed_before_timestamp_write");
             }
             handle.set_times(
                 std::fs::FileTimes::new()
@@ -1016,7 +1022,7 @@ mod tests {
     #[test]
     fn unrelated_empty_directory_removal_does_not_restore_dates() -> io::Result<()> {
         let root = tempfile::tempdir()?;
-        let source = root.path().join("converted.jpg");
+        let source = root.path().join("empty-copy.jpg");
         let empty = root.path().join("empty");
         fs::write(&source, b"synthetic source")?;
         fs::create_dir(&empty)?;

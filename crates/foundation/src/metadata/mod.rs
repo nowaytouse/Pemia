@@ -38,8 +38,38 @@ mod xmp_preview;
 mod xmp_sidecar_index;
 pub use xmp_preview::compare_xmp_document_ids;
 
-#[derive(Debug)]
-pub(crate) struct DamagedGifXmp;
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum OriginalXmpError {
+    DamagedGif,
+    PsdConflict,
+}
+
+impl OriginalXmpError {
+    pub(crate) fn from_io(error: &std::io::Error) -> Option<Self> {
+        error.get_ref()?.downcast_ref::<Self>().copied()
+    }
+
+    pub(crate) const fn failure(self) -> (&'static str, &'static str) {
+        match self {
+            Self::DamagedGif => (
+                "gif_xmp_damaged",
+                "GIF XMP packet cannot be verified. Merging could discard embedded fields. Original GIF and XMP sidecar retained",
+            ),
+            Self::PsdConflict => (
+                "psd_xmp_conflict",
+                "Embedded PSD XMP differs from its sidecar. Both originals retained",
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for OriginalXmpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.failure().1)
+    }
+}
+
+impl std::error::Error for OriginalXmpError {}
 
 /// Both relationship previews use the remaining inspection budget and disable
 /// executable `ExifTool` configuration before passing any arguments.

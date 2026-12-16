@@ -607,13 +607,8 @@ struct ImgToolRuntimeRequest {
 /// Saved-task admission runs before tool preparation. Its errors do not imply
 /// that any external executable or saved tool copy was inspected or damaged.
 fn select_img_startup_tools(command: &Commands) -> anyhow::Result<Option<ImgToolRuntimeRequest>> {
-    if FastImgRunOptions::for_command(command)
-        .map(fast_img_missing_source_retry_selection)
-        .transpose()?
-        .flatten()
-        .is_some()
-    {
-        return Ok(None);
+    if let Some(options) = FastImgRunOptions::for_command(command) {
+        return select_fast_img_startup_tools(options);
     }
     match command {
         Commands::Run {
@@ -636,139 +631,103 @@ fn select_img_startup_tools(command: &Commands) -> anyhow::Result<Option<ImgTool
                 None
             },
         })),
-        Commands::FastImg {
-            input,
-            output,
-            dry_run,
-            no_resume,
-            retry,
-            retry_failed,
-            retry_failed_parent,
-            shortest_path,
-            delete_source,
-            archive,
-            allow_expert_options,
-            strategy,
-            ..
-        } if !dry_run || *retry || *retry_failed => {
-            if !shortest_path && matches!(strategy.as_str(), "apple-vid" | "distribution-vid") {
-                return Ok(None);
-            }
-            let src = if *retry_failed {
-                fast_img_failed_retry_source_root(
-                    input,
-                    output.as_deref(),
-                    retry_failed_parent.as_deref(),
-                    strategy,
-                    ShortestPathFlag(*shortest_path),
-                )?
-            } else {
-                FastImgInputScope::source_root(input)?
-            };
-            if !dry_run {
-                let migration =
-                    foundation::fast_img_store::migrate_legacy_for_source(&src, output.as_deref())?;
-                if migration.migrated != 0 || migration.retired != 0 {
-                    println!(
-                        "MFB_FAST_IMG_STATE_MIGRATION={{\"schema_version\":1,\"migrated\":{},\"retired\":{}}}",
-                        migration.migrated, migration.retired
-                    );
-                }
-            }
-            let recorded = if *retry_failed {
-                let delivery = fast_img_failed_retry_delivery(ShortestPathFlag(*shortest_path))?;
-                let (parent, child) = fast_img_failed_retry_selection(
-                    &src,
-                    output.as_deref(),
-                    retry_failed_parent.as_deref(),
-                    strategy,
-                    &delivery,
-                )?;
-                fast_img_validate_failed_retry_input(input, parent.marker())?;
-                let in_source_directory =
-                    foundation::delivery_codec_strategy::RegularLocalDestination::requested()?
-                        == Some(
-                            foundation::delivery_codec_strategy::RegularLocalDestination::InPlace,
-                        );
-                anyhow::ensure!(
-                    parent.marker().in_source_directory == in_source_directory,
-                    resume_admission::SettingsError::DestinationChanged
-                );
-                fast_img_check_saved_cleanup(parent.marker(), *delete_source)?;
-                let contract =
-                    fast_img_active_processing_contract(strategy, *archive, *allow_expert_options)?;
-                fast_img_validate_processing_contract(parent.marker(), &contract)?;
-                if let Some(marker) = &child {
-                    fast_img_validate_processing_contract(marker, &contract)?;
-                }
-                if child.as_ref().is_some_and(WorkingCopyMarker::is_terminal) {
-                    return Ok(None);
-                }
-                child
-                    .as_ref()
-                    .map(fast_img_saved_tool_snapshot)
-                    .transpose()?
-                    .flatten()
-                    .map(|(path, identity)| (path.to_owned(), identity.to_owned()))
-            } else {
-                // Selection only: output recovery belongs after tool preflight.
-                let working = if let Some(output) = output {
-                    output.clone()
-                } else if *no_resume {
-                    resolve_fresh_working_copy_dir_for_delivery(&src, *shortest_path)?
-                } else {
-                    resolve_working_copy_dir_for_delivery(&src, strategy, *shortest_path)?
-                };
-                if *no_resume {
-                    None
-                } else {
-                    let saved =
-                        read_existing_fast_img_marker(&working, ShortestPathFlag(*shortest_path))?;
-                    fast_img_require_retry_checkpoint(*retry, saved.as_ref())?;
-                    saved
-                        .map(|marker| {
-                            let in_source_directory = foundation::delivery_codec_strategy::RegularLocalDestination::requested()?
-                                == Some(foundation::delivery_codec_strategy::RegularLocalDestination::InPlace);
-                            anyhow::ensure!(marker.in_source_directory == in_source_directory,
-                                resume_admission::SettingsError::DestinationChanged);
-                            if !fast_img_legacy_cleanup_authorization_requested(&marker, RetryFlag(*retry), DeleteSourceFlag(*delete_source), ShortestPathFlag(*shortest_path), DryRunFlag(*dry_run)) {
-                                fast_img_check_saved_cleanup(&marker, *delete_source)?;
-                            }
-                            let contract = fast_img_active_processing_contract(
-                                strategy,
-                                *archive,
-                                *allow_expert_options,
-                            )?;
-                            fast_img_validate_processing_contract(&marker, &contract)?;
-                            fast_img_saved_tool_snapshot(&marker).map(|saved| {
-                                saved.map(|(path, identity)| (path.to_owned(), identity.to_owned()))
-                            })
-                        })
-                        .transpose()?
-                        .flatten()
-                }
-            };
-            if (*dry_run && recorded.is_none())
-                || FastVidOriginal::from_strategy(strategy).is_some()
-            {
-                // Only the optional XMP delivery needs a metadata tool, resolved when used.
-                return Ok(None);
-            }
-            Ok(Some(ImgToolRuntimeRequest {
-                required: if strategy == "avif" {
-                    &["avifenc", "avifdec", "exiftool"]
-                } else {
-                    &["cjxl", "djxl", "jxlinfo", "exiftool"]
-                },
-                recorded,
-            }))
-        }
         Commands::RestoreJpeg { .. } => Ok(Some(ImgToolRuntimeRequest {
             required: &["djxl", "jxlinfo", "exiftool"],
             recorded: None,
         })),
         _ => Ok(None),
     }
+}
+
+fn select_fast_img_startup_tools(
+    options: FastImgRunOptions<'_>,
+) -> anyhow::Result<Option<ImgToolRuntimeRequest>> {
+    if fast_img_missing_source_retry_selection(options)?.is_some()
+        || (options.dry_run.0 && !options.retry.0 && !options.retry_failed.0)
+        || (!options.shortest_path.0
+            && matches!(options.strategy, "apple-vid" | "distribution-vid"))
+    {
+        return Ok(None);
+    }
+    let src = if options.retry_failed.0 {
+        options.failed_retry_source_root()?
+    } else {
+        FastImgInputScope::source_root(options.input)?
+    };
+    if !options.dry_run.0 {
+        let migration =
+            foundation::fast_img_store::migrate_legacy_for_source(&src, options.output_dir)?;
+        if migration.migrated != 0 || migration.retired != 0 {
+            println!(
+                "MFB_FAST_IMG_STATE_MIGRATION={{\"schema_version\":1,\"migrated\":{},\"retired\":{}}}",
+                migration.migrated, migration.retired
+            );
+        }
+    }
+    let saved = if options.retry_failed.0 {
+        let delivery = fast_img_failed_retry_delivery(options.shortest_path)?;
+        let (parent, child) = fast_img_failed_retry_selection(
+            &src,
+            options.output_dir,
+            options.retry_failed_parent,
+            options.strategy,
+            &delivery,
+        )?;
+        options.validate_failed_retry(parent.marker(), child.as_ref())?;
+        if child.as_ref().is_some_and(WorkingCopyMarker::is_terminal) {
+            return Ok(None);
+        }
+        child
+    } else {
+        // Selection only: output recovery belongs after tool preflight.
+        let working = if let Some(output) = options.output_dir {
+            output.to_owned()
+        } else if options.fresh.0 {
+            resolve_fresh_working_copy_dir_for_delivery(&src, options.shortest_path.0)?
+        } else {
+            resolve_working_copy_dir_for_delivery(&src, options.strategy, options.shortest_path.0)?
+        };
+        if options.fresh.0 {
+            None
+        } else {
+            let saved = read_existing_fast_img_marker(&working, options.shortest_path)?;
+            fast_img_require_retry_checkpoint(options.retry.0, saved.as_ref())?;
+            if let Some(marker) = &saved {
+                fast_img_check_destination(marker)?;
+                if !fast_img_legacy_cleanup_authorization_requested(
+                    marker,
+                    options.retry,
+                    options.delete_source,
+                    options.shortest_path,
+                    options.dry_run,
+                ) {
+                    fast_img_check_saved_cleanup(marker, options.delete_source.0)?;
+                }
+                fast_img_validate_processing_contract(marker, &options.processing_contract()?)?;
+            }
+            saved
+        }
+    };
+    let recorded = saved
+        .as_ref()
+        .map(fast_img_saved_tool_snapshot)
+        .transpose()?
+        .flatten()
+        .map(|(path, identity)| (path.to_owned(), identity.to_owned()));
+    if (options.dry_run.0 && recorded.is_none())
+        || FastVidOriginal::from_strategy(options.strategy).is_some()
+    {
+        // Only the optional XMP delivery needs a metadata tool, resolved when used.
+        return Ok(None);
+    }
+    Ok(Some(ImgToolRuntimeRequest {
+        required: if options.strategy == "avif" {
+            &["avifenc", "avifdec", "exiftool"]
+        } else {
+            &["cjxl", "djxl", "jxlinfo", "exiftool"]
+        },
+        recorded,
+    }))
 }
 
 fn prepare_img_startup_with(
@@ -4101,12 +4060,6 @@ fn process_image_batch(
     });
 }
 
-fn source_cleanup_candidates(
-    sources: impl Iterator<Item = PathBuf>,
-) -> std::collections::BTreeSet<PathBuf> {
-    sources.collect()
-}
-
 fn restore_source_directory_cleanup(
     snapshot: foundation::metadata::SourceDirectoryCleanupSnapshot,
     known_removed_files: &[PathBuf],
@@ -4418,7 +4371,7 @@ fn auto_convert_directory(
         .map(|file| file.path().to_path_buf())
         .collect::<Vec<_>>();
     let source_cleanup_candidates = if config.delete_original() {
-        source_cleanup_candidates(files.iter().cloned())
+        files.iter().cloned().collect()
     } else {
         std::collections::BTreeSet::new()
     };
@@ -4689,9 +4642,56 @@ struct FastImgRunOptions<'a> {
     extreme_precision: bool,
 }
 
+fn fast_img_check_destination(marker: &WorkingCopyMarker) -> anyhow::Result<()> {
+    use foundation::delivery_codec_strategy::RegularLocalDestination;
+    let in_place = RegularLocalDestination::requested()? == Some(RegularLocalDestination::InPlace);
+    anyhow::ensure!(
+        marker.in_source_directory == in_place,
+        resume_admission::SettingsError::DestinationChanged
+    );
+    Ok(())
+}
+
 impl<'a> FastImgRunOptions<'a> {
+    fn failed_retry_source_root(self) -> anyhow::Result<PathBuf> {
+        fast_img_failed_retry_source_root(
+            self.input,
+            self.output_dir,
+            self.retry_failed_parent,
+            self.strategy,
+            self.shortest_path,
+        )
+    }
+
+    fn processing_contract(self) -> anyhow::Result<FastImgProcessingContract> {
+        fast_img_active_processing_contract(self.strategy, self.archive, self.allow_expert_options)
+    }
+
+    // Recheck the freshly loaded markers under the source lock before reserving a retry.
+    fn validate_failed_retry(
+        self,
+        parent: &WorkingCopyMarker,
+        child: Option<&WorkingCopyMarker>,
+    ) -> anyhow::Result<()> {
+        fast_img_validate_failed_retry_input(self.input, parent)?;
+        fast_img_check_destination(parent)?;
+        fast_img_check_saved_cleanup(parent, self.delete_source.0)?;
+        let contract = self.processing_contract()?;
+        fast_img_validate_processing_contract(parent, &contract)?;
+        if let Some(child) = child {
+            fast_img_validate_processing_contract(child, &contract)?;
+        }
+        Ok(())
+    }
+
     fn local_vid_original(self) -> Option<FastVidOriginal> {
-        FastVidOriginal::from_strategy(self.strategy).filter(|_| !self.shortest_path.0)
+        if self.shortest_path.0 {
+            return None;
+        }
+        match self.strategy {
+            "distribution-vid" => Some(FastVidOriginal::AppleVid),
+            strategy => FastVidOriginal::from_strategy(strategy),
+        }
     }
 
     fn for_command(command: &'a Commands) -> Option<Self> {
@@ -4745,13 +4745,7 @@ fn validate_fast_img_startup_photos_location(
         return Ok(());
     }
     if options.retry_failed.0 {
-        let source = fast_img_failed_retry_source_root(
-            options.input,
-            options.output_dir,
-            options.retry_failed_parent,
-            options.strategy,
-            options.shortest_path,
-        )?;
+        let source = options.failed_retry_source_root()?;
         return Ok(validate_photos_state_location(&source)?);
     }
     if options.retry.0 && fast_img_source_root_is_missing(options.input)? {
@@ -5039,30 +5033,19 @@ fn fast_img_failed_retry_selection(
         delivery,
         foundation::fast_img_store::FailedRetryDeliveryIntent::Photos { .. }
     );
-    if let Some(explicit_parent) = explicit_parent {
-        let parent = foundation::fast_img_store::inspect_failed_retry_parent_for_delivery(
-            explicit_parent,
-            photos,
+    // An explicit parent is a locator, not permission to skip the library binding checks.
+    let selected = explicit_parent
+        .or(requested)
+        .map(Path::to_path_buf)
+        .map_or_else(
+            || resolve_working_copy_dir_for_delivery(source_root, strategy, photos),
+            Ok,
         )?;
-        anyhow::ensure!(
-            parent.marker().src_dir == source_root && parent.marker().strategy == strategy,
-            "explicit retry parent belongs to a different source or strategy"
-        );
-        anyhow::ensure!(
-            requested.is_none_or(|requested| requested == parent.child_working_copy()),
-            "--output must name this parent's stable retry child, not the parent itself"
-        );
-        let child = foundation::fast_img_store::find_failed_retry_child(&parent, delivery)?;
-        if let Some(child) = &child {
-            fast_img_validate_failed_retry_target(child, delivery)?;
-        }
-        return Ok((parent, child));
-    }
-    let selected = requested.map(Path::to_path_buf).map_or_else(
-        || resolve_working_copy_dir_for_delivery(source_root, strategy, photos),
-        Ok,
-    )?;
-    let lineage = foundation::fast_img_store::failed_retry_context(&selected)?;
+    let lineage = if explicit_parent.is_none() {
+        foundation::fast_img_store::failed_retry_context(&selected)?
+    } else {
+        None
+    };
     let parent_path = lineage.as_ref().map_or(selected.as_path(), |context| {
         context.parent().working_copy.as_path()
     });
@@ -5072,6 +5055,12 @@ fn fast_img_failed_retry_selection(
         parent.marker().src_dir == source_root && parent.marker().strategy == strategy,
         "failed-only retry selection belongs to a different source or strategy; saved tasks retained"
     );
+    if explicit_parent.is_some() {
+        anyhow::ensure!(
+            requested.is_none_or(|requested| requested == parent.child_working_copy()),
+            "--output must name this parent's stable retry child, not the parent itself"
+        );
+    }
     if let foundation::fast_img_store::FailedRetryDeliveryIntent::Photos { library_path, .. } =
         delivery
         && let Some(bound) = parent.marker().photos_library_path.as_ref()
@@ -5212,22 +5201,7 @@ fn fast_img_missing_source_retry_selection(
     let Some(child) = child else {
         return Ok(None);
     };
-    fast_img_validate_failed_retry_input(options.input, parent.marker())?;
-    let in_source_directory =
-        foundation::delivery_codec_strategy::RegularLocalDestination::requested()?
-            == Some(foundation::delivery_codec_strategy::RegularLocalDestination::InPlace);
-    anyhow::ensure!(
-        parent.marker().in_source_directory == in_source_directory,
-        resume_admission::SettingsError::DestinationChanged
-    );
-    fast_img_check_saved_cleanup(parent.marker(), options.delete_source.0)?;
-    let contract = fast_img_active_processing_contract(
-        options.strategy,
-        options.archive,
-        options.allow_expert_options,
-    )?;
-    fast_img_validate_processing_contract(parent.marker(), &contract)?;
-    fast_img_validate_processing_contract(&child, &contract)?;
+    options.validate_failed_retry(parent.marker(), Some(&child))?;
     anyhow::ensure!(
         child.src_dir == source_root && child.failed_retry_manifest_blake3.is_some(),
         "finish-only selection has no exact immutable failed-only source scope"
@@ -5504,13 +5478,7 @@ fn run_fast_img_failed_retry(options: FastImgRunOptions<'_>) -> anyhow::Result<(
     if let Some((parent, child)) = fast_img_missing_source_retry_selection(options)? {
         return fast_img_complete_missing_source_retry(&parent, &child);
     }
-    let source_root = fast_img_failed_retry_source_root(
-        options.input,
-        options.output_dir,
-        options.retry_failed_parent,
-        options.strategy,
-        options.shortest_path,
-    )?;
+    let source_root = options.failed_retry_source_root()?;
     let delivery = fast_img_failed_retry_delivery(options.shortest_path)?;
     let (parent, child) = fast_img_failed_retry_selection(
         &source_root,
@@ -5519,24 +5487,7 @@ fn run_fast_img_failed_retry(options: FastImgRunOptions<'_>) -> anyhow::Result<(
         options.strategy,
         &delivery,
     )?;
-    fast_img_validate_failed_retry_input(options.input, parent.marker())?;
-    let in_source_directory =
-        foundation::delivery_codec_strategy::RegularLocalDestination::requested()?
-            == Some(foundation::delivery_codec_strategy::RegularLocalDestination::InPlace);
-    anyhow::ensure!(
-        parent.marker().in_source_directory == in_source_directory,
-        resume_admission::SettingsError::DestinationChanged
-    );
-    fast_img_check_saved_cleanup(parent.marker(), options.delete_source.0)?;
-    let contract = fast_img_active_processing_contract(
-        options.strategy,
-        options.archive,
-        options.allow_expert_options,
-    )?;
-    fast_img_validate_processing_contract(parent.marker(), &contract)?;
-    if let Some(child) = &child {
-        fast_img_validate_processing_contract(child, &contract)?;
-    }
+    options.validate_failed_retry(parent.marker(), child.as_ref())?;
     if let Some(child) = child.as_ref().filter(|child| child.is_delivery_complete()) {
         return fast_img_report_completed_failed_retry(&parent, child);
     }
@@ -5558,16 +5509,8 @@ fn run_fast_img_failed_retry(options: FastImgRunOptions<'_>) -> anyhow::Result<(
             options.strategy,
             &delivery,
         )?;
-        fast_img_validate_failed_retry_input(options.input, parent.marker())?;
-        fast_img_check_saved_cleanup(parent.marker(), options.delete_source.0)?;
-        let contract = fast_img_active_processing_contract(
-            options.strategy,
-            options.archive,
-            options.allow_expert_options,
-        )?;
-        fast_img_validate_processing_contract(parent.marker(), &contract)?;
+        options.validate_failed_retry(parent.marker(), child.as_ref())?;
         if let Some(child) = child {
-            fast_img_validate_processing_contract(&child, &contract)?;
             child
         } else {
             if options.dry_run.0 {
@@ -7133,16 +7076,10 @@ fn run_fast_img_with_format_resolver(
     >,
 ) -> anyhow::Result<()> {
     foundation::batch_control::checkpoint()?;
-    if options.strategy == "distribution-vid"
-        || (options.strategy == "apple-vid" && !options.shortest_path.0)
-    {
-        anyhow::ensure!(
-            !options.shortest_path.0,
-            "PEMIA_DELIVERY_MISMATCH: local VID strategy cannot perform a requested Photos import"
-        );
-        foundation::delivery_codec_strategy::check_photos_intent(false)?;
-        return fast_vid_original::verify_local(options, FastVidOriginal::AppleVid);
-    }
+    anyhow::ensure!(
+        options.strategy != "distribution-vid" || !options.shortest_path.0,
+        "PEMIA_DELIVERY_MISMATCH: local VID strategy cannot perform a requested Photos import"
+    );
     foundation::delivery_codec_strategy::check_photos_intent(options.shortest_path.0)?;
     if let Some(original) = options.local_vid_original() {
         return fast_vid_original::verify_local(options, original);
@@ -7539,7 +7476,6 @@ fn run_fast_img_with_format_resolver(
             .saturating_sub(inventory.scan_failures.len());
     }
     inventory.select_delivery(&src_dir, shortest_path)?;
-    let animation_delivery = fast_vid_original::ArchiveAnimations::default();
     inventory.ignored.append_exclusions(&src_dir, excluded)?;
     inventory.ignored.emit_markers_from_environment()?;
     runtime_cli::check_tool_runtime_after_failure()?;
@@ -7587,22 +7523,16 @@ fn run_fast_img_with_format_resolver(
         remove_selected_root,
         strategy,
     };
-    let source_cleanup_candidates = if dry_run.0 {
-        std::collections::BTreeSet::new()
-    } else {
-        source_cleanup_candidates(
-            source_jpegs.iter().cloned().chain(
-                modern_lossy_candidates
-                    .iter()
-                    .map(|candidate| candidate.path.clone()),
-            ),
-        )
-    };
     let source_cleanup_snapshot = if dry_run.0 {
         None
     } else {
-        let candidates = source_cleanup_candidates
+        let candidates = source_jpegs
             .iter()
+            .chain(
+                modern_lossy_candidates
+                    .iter()
+                    .map(|candidate| &candidate.path),
+            )
             .cloned()
             .collect::<Vec<_>>();
         Some(
@@ -7664,9 +7594,6 @@ fn run_fast_img_with_format_resolver(
                     "All sources retained because {} original-format candidate(s) could not be admitted; no Photos import or cleanup was attempted",
                     modern_probe_failures.total
                 );
-                return Ok(());
-            }
-            if animation_delivery.total() > 0 {
                 return Ok(());
             }
             discovery_outcome = Some(fast_img_result::DiscoveryOutcome::NoEligibleSources);
@@ -7986,7 +7913,6 @@ fn run_fast_img_with_format_resolver(
         &modern_lossy_candidates,
         &modern_probe_failures,
         ignored_count,
-        animation_delivery,
         discovery_outcome,
         import_activity.since(),
         execution,
@@ -16451,8 +16377,6 @@ fn fast_img_run_verification_and_delivery_pipeline_inner(
         final_inputs.verify_unchanged()?;
         if gate2.passed {
             foundation::batch_control::checkpoint()?;
-        }
-        if gate2.passed {
             runtime_cli::check_tool_runtime_snapshot()?;
         } else {
             runtime_cli::check_tool_runtime_after_failure()?;
@@ -16519,7 +16443,10 @@ fn fast_img_run_verification_and_delivery_pipeline_inner(
         }
     };
 
-    if let Err(error) = foundation::batch_control::checkpoint() {
+    let checkpoint = |marker: &mut WorkingCopyMarker| -> anyhow::Result<()> {
+        let Err(error) = foundation::batch_control::checkpoint() else {
+            return Ok(());
+        };
         if let Some(choice) = foundation::batch_control::final_verification_choice()
             && foundation::batch_control::is_final_verification_interruption(&error)
             && !foundation::batch_control::is_cancelled()?
@@ -16532,8 +16459,9 @@ fn fast_img_run_verification_and_delivery_pipeline_inner(
                 None,
             );
         }
-        return Err(error.into());
-    }
+        Err(error.into())
+    };
+    checkpoint(marker)?;
     fast_img_apply_photos_directory_metadata(
         marker,
         saved_dir_timestamps,
@@ -16550,21 +16478,7 @@ fn fast_img_run_verification_and_delivery_pipeline_inner(
             working_copy.display()
         )
     })?;
-    if let Err(error) = foundation::batch_control::checkpoint() {
-        if let Some(choice) = foundation::batch_control::final_verification_choice()
-            && foundation::batch_control::is_final_verification_interruption(&error)
-            && !foundation::batch_control::is_cancelled()?
-        {
-            return fast_img_finish_verification_deferral(
-                marker,
-                completed_cleanup.as_ref(),
-                FastImgStageName::ImportComplete,
-                choice,
-                None,
-            );
-        }
-        return Err(error.into());
-    }
+    checkpoint(marker)?;
     if expected_count > 0 {
         foundation::batch_control::acknowledge_final_verification(None)?;
     }
@@ -21166,6 +21080,24 @@ mod fast_img_hardening_tests {
         foundation::pipeline::verification::write_marker_atomic(&parent)?;
         let reference = foundation::fast_img_store::inspect_failed_retry_parent(&working_copy)?;
         let delivery = super::fast_img_failed_retry_delivery(ShortestPathFlag(true))?;
+        let other_library = foundation::fast_img_store::FailedRetryDeliveryIntent::Photos {
+            library_path: Some(temporary.path().join("Other.photoslibrary")),
+            naming_policy: foundation::fast_img::current_photos_import_naming_policy(),
+        };
+        let mismatch = super::fast_img_failed_retry_selection(
+            &source_root,
+            None,
+            Some(&working_copy),
+            &parent.strategy,
+            &other_library,
+        )
+        .err()
+        .context("an explicit parent must not override the saved Photos library")?;
+        assert!(
+            mismatch
+                .to_string()
+                .contains("Photos library binding mismatch")
+        );
         let tools = failed_retry_test_tools(source_root.parent().unwrap(), "new-tool-state")?;
         let child =
             super::fast_img_prepare_failed_retry_child(&reference, &delivery, Some(&tools))?;

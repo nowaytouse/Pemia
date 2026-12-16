@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Regular IMG checks the saved Photos library even when a failed-only retry names a specific task. History distinguishes conflicting PSD sidecars from unreadable XMP and explains how to retry.
+- Regular VID uses one admission check for local and Photos delivery. Local Distribution keeps animated GIF and hvc1 originals in their original containers. Only Apple Archive runs the lossless MOV search.
+
 - Regular IMG imports eligible layered PSD originals into Photos. Supported BMP, binary Netpbm and single-image TIFF now use the PNG lossless JXL search and verification path.
 - Regular VID disables x265 temporal filtering to keep the original samples at slow and slower. The optional veryslow pass defaults off. The preset choice is part of the resume contract.
 - Advanced IMG and VID can exclude inputs covered by regular processing. Preview, scheduling, verification and resume use the same scope. Sources with inconclusive inspection are retained.

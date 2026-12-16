@@ -1,19 +1,11 @@
 //! Merge metadata into a private GIF without rewriting its frames or timing.
-use super::DamagedGifXmp;
+use super::OriginalXmpError::DamagedGif;
 use md5::{Digest, Md5};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
 const XMP_HEADER: &[u8] = b"\x21\xff\x0bXMP DataXMP";
-
-impl std::fmt::Display for DamagedGifXmp {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("GIF XMP packet cannot be verified. Merging could discard embedded fields. Original GIF and XMP sidecar retained")
-    }
-}
-
-impl std::error::Error for DamagedGifXmp {}
 
 // The GIF application extension embeds the UTF-8 XMP packet, followed by
 // Adobe's landing zone for readers that consume the packet as GIF sub-blocks.
@@ -92,12 +84,12 @@ impl crate::XmpMerger {
             let mut packet = original
                 .strip_prefix(XMP_HEADER)
                 .and_then(|payload| payload.strip_suffix(landing_zone))
-                .ok_or_else(|| io::Error::other(DamagedGifXmp))?;
+                .ok_or_else(|| io::Error::other(DamagedGif))?;
             if packet.len() as u64 > super::MAX_XMP_PREVIEW_BYTES {
                 return Err(io::Error::other("GIF XMP exceeds the XML size limit"));
             }
             super::xmp_preview::validate(&mut packet, source)
-                .map_err(|_| io::Error::other(DamagedGifXmp))?;
+                .map_err(|_| io::Error::other(DamagedGif))?;
         }
         let changes = original != block;
         if changes
@@ -340,7 +332,10 @@ mod tests {
                 &blake3::hash(overlay.as_bytes()).to_hex(),
             )
             .unwrap_err();
-            assert!(matches!(error.get_ref(), Some(e) if e.is::<DamagedGifXmp>()));
+            assert!(matches!(
+                crate::metadata::OriginalXmpError::from_io(&error),
+                Some(DamagedGif)
+            ));
             assert!(!staged.exists());
             assert_eq!(fs::read(&source)?, raw);
             assert_eq!(fs::read(&sidecar)?, overlay.as_bytes());
