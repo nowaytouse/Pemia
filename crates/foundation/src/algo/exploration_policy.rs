@@ -15,7 +15,7 @@ pub enum SizePolicy {
     AllowGrowth { max_extra_bytes: u64 },
 }
 
-/// VID selectors and final verification must use the same configured byte ceiling.
+/// Byte ceiling for delivery checks on a settled candidate.
 #[must_use]
 pub fn configured_size_tolerance_bytes() -> u64 {
     crate::runtime_config::active().map_or(crate::constants::DEFAULT_SIZE_TOLERANCE_BYTES, |cfg| {
@@ -24,6 +24,9 @@ pub fn configured_size_tolerance_bytes() -> u64 {
 }
 
 impl SizePolicy {
+    /// Growth is a delivery allowance. Never spend it on a different encode.
+    pub const SEARCH_TARGET: Self = Self::StrictlySmaller;
+
     /// A saved zero-byte budget permits equality; a disabled budget requires a smaller file.
     #[must_use]
     pub const fn from_growth_budget(budget: Option<u64>) -> Self {

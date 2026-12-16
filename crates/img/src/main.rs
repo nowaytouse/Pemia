@@ -483,7 +483,7 @@ fn run_img_command(
     log_stat!(
         foundation::infra::static_logs::messages::LABEL_CONFIG,
         format!(
-            "Pure-media size policy: requested_tolerance={allow_size_tolerance} requested_extra_bytes={size_tolerance_bytes} effective_tolerance={effective_tolerance} max_extra_bytes={} (metadata excluded)",
+            "Image delivery size policy: requested_tolerance={allow_size_tolerance} requested_extra_bytes={size_tolerance_bytes} effective_tolerance={effective_tolerance} max_extra_bytes={} (growth applies at delivery, not during quality search)",
             if effective_tolerance {
                 size_tolerance_bytes
             } else {
@@ -8756,6 +8756,15 @@ struct AvifMemeCandidate {
     invocation: AvifEncoderInvocation,
 }
 
+impl AvifMemeCandidate {
+    fn discard(self) {
+        foundation::media_conversion_gate::delivery_remove_file_or_audit(
+            "fast_img_probe_cleanup",
+            &self.temp_path,
+        );
+    }
+}
+
 #[derive(Debug, Default)]
 struct AvifMemeQualityEvidence {
     highest_fitting_quality: Option<u8>,
@@ -8871,6 +8880,13 @@ impl AvifSourceSizes {
         })
     }
 
+    fn excess(self, candidate: &AvifMemeCandidate) -> u64 {
+        candidate
+            .output_size
+            .saturating_sub(self.complete)
+            .max(candidate.pure_media_size.saturating_sub(self.payload))
+    }
+
     const fn fits(
         self,
         complete: u64,
@@ -8957,14 +8973,10 @@ fn probe_single_avif_quality(
         content_blake3,
         invocation,
     };
-    let active_policy = foundation::exploration_policy::SizePolicy::strict_or_allow_growth(
-        convert_options.effective_allow_size_tolerance(),
-        convert_options.size_tolerance_bytes,
-    );
     if source_sizes.fits(
         candidate.output_size,
         candidate.pure_media_size,
-        active_policy,
+        foundation::exploration_policy::SizePolicy::SEARCH_TARGET,
     ) {
         AvifMemeProbeOutcome::Fits(candidate)
     } else {
@@ -9070,6 +9082,7 @@ fn explore_avif_meme_quality(
     let mut coarse_quality = 100;
     let mut locator_candidate: Option<(AvifMemeCandidate, AvifProbeReuseProof)> = None;
     let mut current_passed_candidate: Option<AvifMemeCandidate> = None;
+    let mut smallest_miss: Option<AvifMemeCandidate> = None;
     let mut last_probe_error = None;
 
     // Phase 1: Coarse step probing from Q100 to the progressive quality floor.
@@ -9162,12 +9175,24 @@ fn explore_avif_meme_quality(
                         locator_candidate = anchor.reusable_candidate;
                     }
                 }
-                foundation::media_conversion_gate::delivery_remove_file_or_audit(
-                    "fast_img_probe_cleanup",
-                    &candidate.temp_path,
-                );
+                // The locator is not final evidence. Only keep a measured final-speed
+                // candidate for delivery if the entire search misses its strict target.
+                let discard = if evidence.failed_qualities.is_empty()
+                    && smallest_miss.as_ref().is_none_or(|old| {
+                        source_sizes.excess(&candidate) < source_sizes.excess(old)
+                    }) {
+                    smallest_miss.replace(candidate)
+                } else {
+                    Some(candidate)
+                };
+                if let Some(old) = discard {
+                    old.discard();
+                }
             }
             AvifMemeProbeOutcome::Failed(reason) | AvifMemeProbeOutcome::Unverifiable(reason) => {
+                if let Some(old) = smallest_miss.take() {
+                    old.discard();
+                }
                 evidence.record_failed(coarse_quality);
                 if let Some(result) = finish_avif_meme_after_terminal_probe_error(
                     &reason,
@@ -9191,6 +9216,20 @@ fn explore_avif_meme_quality(
             .unwrap_or(next_coarse_quality);
     }
 
+    if let Some(candidate) = smallest_miss {
+        if current_passed_candidate.is_none()
+            && source_sizes.fits(
+                candidate.output_size,
+                candidate.pure_media_size,
+                convert_options.effective_size_policy(),
+            )
+        {
+            current_passed_candidate = Some(candidate);
+        } else {
+            candidate.discard();
+        }
+    }
+
     // Phase 2: refine only inside a bracket proven by a fitting probe and a
     // distinct oversized probe. Failed probes are remembered solely to avoid
     // repeating the same point; they never move either size boundary.
@@ -9211,18 +9250,12 @@ fn explore_avif_meme_quality(
             AvifMemeProbeOutcome::Fits(candidate) => {
                 evidence.record_fit(&candidate);
                 if let Some(old) = current_passed_candidate.replace(candidate) {
-                    foundation::media_conversion_gate::delivery_remove_file_or_audit(
-                        "fast_img_probe_cleanup",
-                        &old.temp_path,
-                    );
+                    old.discard();
                 }
             }
             AvifMemeProbeOutcome::Oversize(candidate) => {
                 evidence.record_oversize(&candidate);
-                foundation::media_conversion_gate::delivery_remove_file_or_audit(
-                    "fast_img_probe_cleanup",
-                    &candidate.temp_path,
-                );
+                candidate.discard();
             }
             AvifMemeProbeOutcome::Failed(reason) | AvifMemeProbeOutcome::Unverifiable(reason) => {
                 evidence.record_failed(mid);
@@ -9239,7 +9272,9 @@ fn explore_avif_meme_quality(
     }
 
     if let Some(final_candidate) = current_passed_candidate {
-        let selection = if evidence.failed_qualities.is_empty() {
+        let selection = if evidence.highest_fitting_quality.is_none() {
+            "smallest_verified_growth"
+        } else if evidence.failed_qualities.is_empty() {
             "highest_verified_fitting"
         } else {
             "highest_verified_fitting_with_probe_gaps"
@@ -9314,13 +9349,13 @@ fn try_fast_img_lossless_avif(
             return Err(error);
         }
     };
-    let active_policy = foundation::exploration_policy::SizePolicy::strict_or_allow_growth(
-        options.effective_allow_size_tolerance(),
-        options.size_tolerance_bytes,
-    );
-    if !source_sizes.fits(complete_file_size, candidate_pure_media_size, active_policy) {
+    if !source_sizes.fits(
+        complete_file_size,
+        candidate_pure_media_size,
+        foundation::exploration_policy::SizePolicy::SEARCH_TARGET,
+    ) {
         foundation::log_detail!(&format!(
-            "Meme Mode true-lossless AVIF is outside the active size policy: complete_file={complete_file_size}B pure_media={candidate_pure_media_size}B source_file={}B source_payload={}B; continuing with the configured quality mode",
+            "Meme Mode true-lossless AVIF misses the search target: complete_file={complete_file_size}B pure_media={candidate_pure_media_size}B source_file={}B source_payload={}B; continuing with the configured quality mode",
             source_sizes.complete, source_sizes.payload
         ));
         foundation::media_conversion_gate::delivery_remove_file_or_audit(
@@ -25990,7 +26025,7 @@ esac
         config.img.avif_speed = final_speed;
         config.tools.paths.insert("avifenc".into(), encoder);
         foundation::runtime_config::install(config)?;
-        let options = foundation::ConvertOptions {
+        let mut options = foundation::ConvertOptions {
             output_dir: Some(root.path().join("output")),
             flags: foundation::ConvertFlags::AVIF_PROGRESSIVE,
             ..Default::default()
@@ -26034,12 +26069,43 @@ esac
             domain,
             foundation::exploration_policy::EncoderDomain::avif(final_speed)
         );
-        assert_eq!(std::fs::read_to_string(probes)?, expected_probes);
+        assert_eq!(std::fs::read_to_string(&probes)?, expected_probes);
         assert_eq!(
             foundation::common_utils::calculate_blake3_hash(&temp_path)?,
             content_blake3
         );
-        assert_eq!(std::fs::read(source)?, original);
+        assert_eq!(std::fs::read(&source)?, original);
+        std::fs::remove_file(temp_path)?;
+
+        // Q100 would fit this delivery budget, but it must not change the search.
+        std::fs::write(&probes, "")?;
+        options
+            .flags
+            .insert(foundation::ConvertFlags::ALLOW_SIZE_TOLERANCE);
+        options.size_tolerance_bytes = 16 * 1024;
+        let mut retry = img::lossless_converter::AvifencMetadataRetryState::for_policy(
+            super::fast_img_avif_metadata_policy(),
+        );
+        let tolerant = super::explore_avif_meme_quality(
+            &source,
+            FormatKind::Jpeg,
+            &source,
+            &options,
+            &mut retry,
+        );
+        let super::AvifQualityExploreResult::Found {
+            quality,
+            temp_path,
+            content_blake3: tolerant_hash,
+            search_scratch: _scratch,
+            ..
+        } = tolerant
+        else {
+            anyhow::bail!("adding delivery tolerance lost the verified result");
+        };
+        assert_eq!(quality, expected_quality);
+        assert_eq!(tolerant_hash, content_blake3);
+        assert_eq!(std::fs::read_to_string(&probes)?, expected_probes);
         std::fs::remove_file(temp_path)?;
         Ok(())
     }

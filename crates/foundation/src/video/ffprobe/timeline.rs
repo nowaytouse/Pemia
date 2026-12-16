@@ -215,10 +215,11 @@ impl<'a> Track<'a> {
         }))
     }
 
-    fn finish(&self) -> Result<()> {
+    fn finish(&self, mov_container: bool) -> Result<()> {
         ensure!(self.count > 0, "No decoded frames");
+        let frame_count = super::parse_u64_string_field(&self.info["nb_frames"]);
         if self.info["codec_type"] == "video"
-            && let Some(count) = super::parse_u64_string_field(&self.info["nb_frames"])
+            && let Some(count) = frame_count
         {
             ensure!(
                 count == self.count,
@@ -226,10 +227,23 @@ impl<'a> Track<'a> {
                 self.count
             );
         }
-        if let Some(duration) = self.info["duration_ts"].as_i64() {
+        if let Some(duration) = self.info["duration_ts"].as_i64()
+            && self.end.abs_diff(duration) > 1
+        {
+            // MOV edits can round to milliseconds before conversion back to track ticks.
+            // Only accept that exact round trip. Frame times still match pairwise.
+            let scale = self.clock.num * 1000;
+            let ms = (i128::from(self.end) * scale + self.clock.den / 2) / self.clock.den;
+            let rounded = (ms * self.clock.den + scale / 2) / scale;
             ensure!(
-                self.end.abs_diff(duration) <= 1,
-                "Decoded end time differs from declared track end"
+                mov_container
+                    && self.info["codec_type"] == "video"
+                    && frame_count == Some(self.count)
+                    && duration > 0
+                    && rounded == i128::from(duration)
+                    && (i128::from(self.end) - rounded).abs() * 2 < i128::from(self.min_step),
+                "Decoded end time {} differs from declared track end {duration} ticks",
+                self.end
             );
         }
         Ok(())
@@ -286,6 +300,7 @@ fn side_data(frame: &str) -> Result<(u8, Option<blake3::Hash>)> {
 
 struct Movie<'a> {
     tracks: Vec<Track<'a>>,
+    mov_container: bool,
     video: usize,
     input: BufReader<&'a mut dyn Read>,
     buffer: Vec<u8>,
@@ -308,6 +323,13 @@ impl<'a> Movie<'a> {
         let hdr = super::extract_hdr_side_data(json);
         Ok(Self {
             tracks,
+            mov_container: json["format"]["format_name"]
+                .as_str()
+                .is_some_and(|formats| {
+                    formats
+                        .split(',')
+                        .any(|format| matches!(format, "mov" | "mp4"))
+                }),
             video,
             input: BufReader::with_capacity(65536, input),
             buffer: Vec::new(),
@@ -326,7 +348,7 @@ impl<'a> Movie<'a> {
                         "Oversized or truncated frame record"
                     );
                     for t in &self.tracks {
-                        t.finish()?;
+                        t.finish(self.mov_container)?;
                     }
                     return Ok(None);
                 }
@@ -553,6 +575,27 @@ mod tests {
             &AtomicU64::new(0),
         )
     }
+    #[test]
+    fn mov_edit_rounding_requires_exact_frames_and_millisecond_round_trip() -> Result<()> {
+        let bytes = frames(4, 1024, |_, s| s);
+        let exact = inventory("1/12288");
+        let mut edited = exact.clone();
+        let check = |meta: &Value| verify_records(bytes.as_bytes(), bytes.as_bytes(), meta, &exact);
+        edited["streams"][0]["duration_ts"] = json!(4092);
+        edited["streams"][0]["nb_frames"] = json!("4");
+        assert!(check(&edited).is_err());
+        edited["format"]["format_name"] = json!("mov,mp4,m4a,3gp,3g2,mj2");
+        assert_eq!(check(&edited)?, 4);
+        for duration in [4091, 4093, 3072] {
+            edited["streams"][0]["duration_ts"] = json!(duration);
+            assert!(check(&edited).is_err());
+        }
+        edited["streams"][0]["duration_ts"] = json!(4092);
+        edited["streams"][0]["nb_frames"] = Value::Null;
+        assert!(check(&edited).is_err());
+        Ok(())
+    }
+
     #[test]
     fn full_timeline_checks_late_frames_beyond_packet_budget_and_end_of_stream() -> Result<()> {
         let source = inventory("1/24000");

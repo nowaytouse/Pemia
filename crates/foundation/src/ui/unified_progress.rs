@@ -117,7 +117,7 @@ impl Bar {
         } else {
             0.0_f64
         };
-        let ssim_str = crate::media_conversion_gate::ui_ssim_inline_or_na(ssim);
+        let ssim_str = crate::media_conversion_gate::explore_progress_ssim_token_pending(ssim);
         let ssim_sep = if ssim_str.is_empty() { "" } else { " | " };
         self.set_message(format!(
             "CRF {crf:.1} | {size_pct:+.1}%{ssim_sep}{ssim_str}"

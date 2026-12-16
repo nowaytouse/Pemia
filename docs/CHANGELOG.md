@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Size tolerance only affects delivery. Video CRF, JXL distance and AVIF quality searches use the same target at every allowance. Rejected video outputs no longer seed the next search as successes.
+- Advanced VID checks CAMBI dimensions before lossy encoding, reports missing measurements and keeps the source when it cannot verify quality. Loop prediction alone cannot turn an unidentified movie into GIF.
+- Short MOV and MP4 tracks with a confirmed frame count can pass exact millisecond edit rounding. Each decoded frame still has to match its counterpart.
+
 - Help opens the guide for the selected IMG or VID mode with ⌘?. The guide explains quality, exclusions and which outputs reach Photos.
 - The visible destination controls delivery across mode switches. Switching back to regular processing retains the media type. Advanced Photos tasks exclude folder watching.
 - Advanced IMG uses the regular lossless JXL path without a minimum PNG size and can stage verified originals such as PSD for Photos.

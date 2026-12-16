@@ -56,6 +56,7 @@ pub use foundation::conversion::{
     determine_output_path_with_base, finalize_task, format_size_change, is_already_processed,
     mark_as_processed,
 };
+use foundation::exploration_policy::SizePolicy;
 use foundation::{EXT_AVIF, EXT_JXL, LABEL_AVIF, LABEL_JXL, log_detail, log_stat};
 
 /// Output size as percent of input. Returns `None` when input size is unknown (zero).
@@ -301,8 +302,7 @@ fn commit_with_size_check(
                 }
             }
             let complete_output_size = fs::metadata(candidate)?.len();
-            if options.require_output_delivery()
-                && options.effective_allow_size_tolerance()
+            if options.effective_allow_size_tolerance()
                 && !options
                     .effective_size_policy()
                     .fits(complete_output_size, input_size)
@@ -1093,17 +1093,6 @@ fn validate_jxl_distance_for_source(distance: f32, source: JxlSourceSemantics) -
     Ok(distance)
 }
 
-/// Returns true when JXL d=0 output does NOT satisfy the active size policy.
-/// Callers must use `ConvertOptions::effective_size_policy()` to retain the configured
-/// budget; never hardcode `StrictlySmaller` here.
-const fn jxl_d0_misses_active_size_policy(
-    input_size: u64,
-    output_size: u64,
-    policy: foundation::exploration_policy::SizePolicy,
-) -> bool {
-    !policy.fits(output_size, input_size)
-}
-
 pub fn convert_to_jxl(
     input: &Path,
     options: &ConvertOptions,
@@ -1347,7 +1336,7 @@ pub fn convert_to_jxl(
                 return Err(error);
             }
 
-            let mut d0_missed_active_size_policy = false;
+            let mut d0_missed_search_target = false;
             let explore_result = if is_extreme_explore {
                 let input_payload_size = foundation::image::static_payload::measure(input)
                     .map_err(|error| {
@@ -1363,13 +1352,9 @@ pub fn convert_to_jxl(
                             "Cannot explore JXL without a pure candidate payload measurement: {error}"
                         ))
                     })?;
-                let active_policy = options.effective_size_policy();
-                d0_missed_active_size_policy = jxl_d0_misses_active_size_policy(
-                    input_payload_size,
-                    output_payload_size,
-                    active_policy,
-                );
-                if d0_missed_active_size_policy {
+                d0_missed_search_target =
+                    !SizePolicy::SEARCH_TARGET.fits(output_payload_size, input_payload_size);
+                if d0_missed_search_target {
                     try_explore_ultimate_jxl_distance(
                         input,
                         &actual_input,
@@ -1384,8 +1369,8 @@ pub fn convert_to_jxl(
                     )?
                 } else {
                     log_detail!(&format!(
-                        "JXL d=0 satisfies active size policy ({output_payload_size}B fits \
-                         {input_payload_size}B policy={active_policy:?}); quality exploration is unnecessary"
+                        "JXL d=0 meets the search target ({output_payload_size}B < \
+                         {input_payload_size}B); quality exploration is unnecessary"
                     ));
                     None
                 }
@@ -1393,7 +1378,7 @@ pub fn convert_to_jxl(
                 None
             };
 
-            if is_extreme_explore && d0_missed_active_size_policy && explore_result.is_none() {
+            if is_extreme_explore && d0_missed_search_target && explore_result.is_none() {
                 if let Some(output_size) = try_jxl_pre_avif_fallback(
                     input,
                     &actual_input,
@@ -5198,10 +5183,10 @@ fn try_jxl_to_avif_extreme_handoff(
             ))
         })?;
     let mut last_error = None;
-    let active_policy = options.effective_size_policy();
+    let mut best_probe = None;
     let (quality, probe_count) = search_highest_fitting_avif_quality_with(
         input_payload_size,
-        (!options.require_output_delivery()).then_some(active_policy),
+        (!options.require_output_delivery()).then_some(SizePolicy::SEARCH_TARGET),
         |quality| {
             log_detail!(&format!(
                 "JXL->AVIF quality probe: q={quality}, speed=0 for {}",
@@ -5232,9 +5217,26 @@ fn try_jxl_to_avif_extreme_handoff(
                 Ok((temp_path, output_size)) => {
                     let payload_result =
                         measure_avif_probe_payload(&temp_path, quality, output_size);
+                    // Retain the highest fitting quality or, if none fit, the
+                    // smallest verified excess. Neither uses the delivery budget.
+                    let retain = payload_result.as_ref().is_ok_and(|&payload| {
+                        let missed = !SizePolicy::SEARCH_TARGET.fits(payload, input_payload_size);
+                        let growth = if missed {
+                            payload
+                                .saturating_sub(input_payload_size)
+                                .max(output_size.saturating_sub(input_size))
+                        } else {
+                            0
+                        };
+                        let rank = (missed, growth, std::cmp::Reverse(quality));
+                        if best_probe.is_some_and(|best| rank >= best) {
+                            return false;
+                        }
+                        best_probe = Some(rank);
+                        true
+                    });
                     if let (Ok(payload_size), Some((key, hash))) = (&payload_result, reuse_decision)
-                        && (options.require_output_delivery()
-                            || active_policy.fits(*payload_size, input_payload_size))
+                        && retain
                     {
                         match retained.retain_verified(key, temp_path, *payload_size, &hash) {
                             Ok(true) => {}
@@ -5276,6 +5278,11 @@ fn try_jxl_to_avif_extreme_handoff(
         },
     );
 
+    let missed_target = quality.is_none();
+    let quality = quality.or_else(|| {
+        let (_, _, std::cmp::Reverse(quality)) = best_probe?;
+        last_error.is_none().then_some(quality)
+    });
     let Some(quality) = quality else {
         foundation::media_conversion_gate::delivery_jxl_path_fallback_audit(
             "jxl_to_avif_extreme_exhausted",
@@ -5319,6 +5326,10 @@ fn try_jxl_to_avif_extreme_handoff(
         None
     };
     drop(retained);
+    if missed_target && reused.is_none() {
+        // A miss cannot justify a fresh encode outside the completed search.
+        return jxl_avif_handoff_exhausted_result(input, input_size, options);
+    }
 
     let (avif_temp_output, avif_size) = if let Some(path) = reused {
         let size = fs::metadata(&path)?.len();
@@ -5359,13 +5370,15 @@ fn try_jxl_to_avif_extreme_handoff(
             ))
         })?;
     if !options.require_output_delivery()
-        && !active_policy.fits(avif_payload_size, input_payload_size)
+        && !options
+            .effective_size_policy()
+            .fits(avif_payload_size, input_payload_size)
     {
         foundation::media_conversion_gate::delivery_jxl_path_fallback_audit(
             "jxl_to_avif_extreme_final_size_drift",
             input,
             format!(
-                "final AVIF q={quality} pure payload was not smaller ({avif_payload_size}B vs {input_payload_size}B source)"
+                "final AVIF q={quality} pure payload exceeds the delivery size policy ({avif_payload_size}B vs {input_payload_size}B source)"
             ),
         );
         return jxl_avif_handoff_exhausted_result(input, input_size, options);
@@ -5424,7 +5437,6 @@ fn try_jxl_pre_avif_fallback(
         options.ultimate(),
         options.archive(),
     );
-    let active_policy = options.effective_size_policy();
     let input_payload_size =
         foundation::image::static_payload::measure(input).map_err(|error| {
             ImgQualityError::ConversionError(format!(
@@ -5432,7 +5444,7 @@ fn try_jxl_pre_avif_fallback(
             ))
         })?;
 
-    match probe_jxl_pre_avif_fallback_with(input_payload_size, active_policy, |distance| {
+    match probe_jxl_pre_avif_fallback_with(input_payload_size, |distance| {
         encode_jxl_probe_to_output(JxlProbeContext {
             input,
             actual_input,
@@ -5489,14 +5501,13 @@ fn try_jxl_pre_avif_fallback(
 
 fn probe_jxl_pre_avif_fallback_with<Probe>(
     input_payload_size: u64,
-    size_policy: foundation::exploration_policy::SizePolicy,
     mut probe: Probe,
 ) -> std::result::Result<Option<u64>, String>
 where
     Probe: FnMut(f32) -> std::result::Result<u64, String>,
 {
     let output_payload_size = probe(jxl_pre_avif_distance())?;
-    Ok(size_policy
+    Ok(SizePolicy::SEARCH_TARGET
         .fits(output_payload_size, input_payload_size)
         .then_some(output_payload_size))
 }
@@ -6325,10 +6336,9 @@ fn compare_jxl_finalists(
     left_size: u64,
     right_distance: f32,
     right_size: u64,
-    policy: foundation::exploration_policy::SizePolicy,
 ) -> std::cmp::Ordering {
-    let left_fits = policy.fits(left_size, input_size);
-    let right_fits = policy.fits(right_size, input_size);
+    let left_fits = SizePolicy::SEARCH_TARGET.fits(left_size, input_size);
+    let right_fits = SizePolicy::SEARCH_TARGET.fits(right_size, input_size);
 
     match (left_fits, right_fits) {
         (true, false) => return std::cmp::Ordering::Less,
@@ -6347,7 +6357,7 @@ fn verified_jxl_payload_detail(
     distance: f32,
     payload_bytes: u64,
     source_payload_bytes: u64,
-    policy: foundation::exploration_policy::SizePolicy,
+    policy: SizePolicy,
 ) -> String {
     let fits = policy.fits(payload_bytes, source_payload_bytes);
     tracing::debug!(target: "mfb.algorithm", stage, effort, distance = %distance,
@@ -6463,9 +6473,7 @@ fn try_explore_jxl_distance_in_domain(
         "JXL",
         "Distance search: one effort domain, screening, shortlist verification",
     );
-    // Active policy: must be consistent with d0 check and SizeToleranceCheck.
-    // Resolves the same way as jxl_d0_misses_active_size_policy.
-    let active_policy = options.effective_size_policy();
+    let active_policy = SizePolicy::SEARCH_TARGET;
     let screening = foundation::jxl_explorer::screen_jxl_candidates_with_limit(
         input_size,
         (0.0, initial_output_size),
@@ -6583,7 +6591,6 @@ fn try_explore_jxl_distance_in_domain(
                         size,
                         best_f.distance,
                         *best_size,
-                        active_policy,
                     ) == std::cmp::Ordering::Less
                 });
 
@@ -6742,7 +6749,6 @@ fn try_explore_jxl_distance_in_domain(
                         size,
                         accepted_distance,
                         accepted_size,
-                        active_policy,
                     ) == std::cmp::Ordering::Less
                     {
                         log_detail!(&format!(
@@ -9422,33 +9428,7 @@ exit 1
     }
 
     #[test]
-    fn jxl_distance_exploration_starts_only_after_d0_misses_active_policy() {
-        use foundation::exploration_policy::SizePolicy;
-        let strict = SizePolicy::StrictlySmaller;
-        // strict: only candidate < source passes
-        assert!(!jxl_d0_misses_active_size_policy(1_000, 999, strict));
-        assert!(jxl_d0_misses_active_size_policy(1_000, 1_000, strict));
-        assert!(jxl_d0_misses_active_size_policy(1_000, 1_001, strict));
-
-        // tolerance: candidate up to source+512KiB passes — d=0 accepted without exploration
-        let tolerance = SizePolicy::AllowGrowth {
-            max_extra_bytes: foundation::constants::DEFAULT_SIZE_TOLERANCE_BYTES,
-        };
-        let source: u64 = 10_000_000;
-        // d0 slightly above source but within 512 KiB → no exploration needed
-        assert!(!jxl_d0_misses_active_size_policy(
-            source,
-            source + 200_000,
-            tolerance
-        ));
-        // d0 above source + 512 KiB → exploration triggered
-        assert!(jxl_d0_misses_active_size_policy(
-            source,
-            source + 524_289,
-            tolerance
-        ));
-        // strict equality still rejects under strict policy
-        assert!(jxl_d0_misses_active_size_policy(source, source, strict));
+    fn jxl_distance_exploration_respects_source_semantics() {
         for semantics in [
             JxlSourceSemantics::ConfirmedLossless,
             JxlSourceSemantics::JpegReconstruction,
@@ -10580,53 +10560,15 @@ exec "$PEMIA_TEST_REAL_JXLINFO" "$@"
     }
 
     #[test]
-    fn smoke_jxl_quality_ranking_accepts_larger_output_at_lower_distance_within_gate() {
-        use foundation::exploration_policy::SizePolicy;
-        // strict mode: lower distance wins only when it fits StrictlySmaller
+    fn jxl_ranking_does_not_spend_delivery_tolerance_on_distance() {
+        assert!(SizePolicy::AllowGrowth { max_extra_bytes: 1 }.fits(1_001, 1_000));
         assert_eq!(
-            compare_jxl_finalists(
-                9_000_000,
-                0.01,
-                8_800_000,
-                0.1,
-                7_500_000,
-                SizePolicy::StrictlySmaller,
-            ),
-            std::cmp::Ordering::Less
-        );
-        // B8 tolerance test: A at d=0.10 +400 KiB fits AllowGrowth(512 KiB)
-        // B at d=0.20 strictly smaller → A wins (lower distance)
-        let source: u64 = 10_485_760; // 10 MiB
-        let policy = SizePolicy::AllowGrowth {
-            max_extra_bytes: foundation::constants::DEFAULT_SIZE_TOLERANCE_BYTES,
-        };
-        assert_eq!(
-            compare_jxl_finalists(
-                source,
-                0.10,
-                source + 409_600, // +400 KiB — fits policy
-                0.20,
-                8_388_608, // 8 MiB — strictly smaller
-                policy,
-            ),
-            std::cmp::Ordering::Less, // A (lower distance) must win
-        );
-    }
-
-    #[test]
-    fn smoke_jxl_final_round_requires_fitting_policy_before_quality_preference() {
-        use foundation::exploration_policy::SizePolicy;
-        // strict mode: candidate not fitting strict policy loses
-        assert_eq!(
-            compare_jxl_finalists(
-                9_000_000,
-                0.01,
-                9_200_000,
-                0.1,
-                8_900_000,
-                SizePolicy::StrictlySmaller,
-            ),
+            compare_jxl_finalists(1_000, 0.1, 1_001, 0.2, 980),
             std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            compare_jxl_finalists(1_000, 0.1, 999, 0.2, 980),
+            std::cmp::Ordering::Less
         );
     }
 
@@ -10764,41 +10706,25 @@ exec "$PEMIA_TEST_REAL_JXLINFO" "$@"
     }
 
     #[test]
-    fn jxl_pre_avif_fallback_probes_q75_distance_under_active_policy() {
+    fn jxl_pre_avif_fallback_probes_q75_distance_against_search_target() {
         let mut probes = Vec::new();
-        let accepted = probe_jxl_pre_avif_fallback_with(
-            1_000,
-            foundation::exploration_policy::SizePolicy::StrictlySmaller,
-            |distance| {
-                probes.push(distance);
-                Ok(900)
-            },
-        );
+        let accepted = probe_jxl_pre_avif_fallback_with(1_000, |distance| {
+            probes.push(distance);
+            Ok(900)
+        });
         assert_eq!(accepted, Ok(Some(900)));
         assert_eq!(JXL_AVIF_HANDOFF_QUALITY_FLOOR, 75);
         assert_eq!(probes, vec![2.5]);
-
-        let unchanged = probe_jxl_pre_avif_fallback_with(
-            1_000,
-            foundation::exploration_policy::SizePolicy::StrictlySmaller,
-            |_distance| Ok(1_000),
-        );
-        assert_eq!(unchanged, Ok(None));
-
-        let failed = probe_jxl_pre_avif_fallback_with(
-            1_000,
-            foundation::exploration_policy::SizePolicy::StrictlySmaller,
-            |_distance| Err("quality verification failed".to_string()),
-        );
+        for size in [1_000, 1_001] {
+            assert_eq!(
+                probe_jxl_pre_avif_fallback_with(1_000, |_| Ok(size)),
+                Ok(None)
+            );
+        }
+        let failed = probe_jxl_pre_avif_fallback_with(1_000, |_| {
+            Err("quality verification failed".to_string())
+        });
         assert_eq!(failed, Err("quality verification failed".to_string()));
-
-        let tolerance = foundation::exploration_policy::SizePolicy::AllowGrowth {
-            max_extra_bytes: foundation::constants::DEFAULT_SIZE_TOLERANCE_BYTES,
-        };
-        assert_eq!(
-            probe_jxl_pre_avif_fallback_with(1_000, tolerance, |_distance| Ok(1_001)),
-            Ok(Some(1_001))
-        );
     }
 
     #[test]

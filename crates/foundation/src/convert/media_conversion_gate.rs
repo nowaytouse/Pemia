@@ -1521,8 +1521,7 @@ pub fn ui_explore_ssim_ref_or_none(value: Option<f64>) -> String {
     }
 }
 
-/// GPU coarse-search anchor CRF from warm-start hint (audited baseline when
-/// hint missing).
+/// The first run has no cached hint and starts at the codec baseline.
 #[must_use]
 pub fn explore_search_anchor_crf_or_baseline(
     warm_start_crf: Option<f32>,
@@ -1531,10 +1530,6 @@ pub fn explore_search_anchor_crf_or_baseline(
     if let Some(hint) = warm_start_crf {
         (hint - 2.0).max(crate::constants::ABSOLUTE_MIN_CRF)
     } else {
-        explore_gpu_coarse_fallback_audit(
-            "search_anchor_crf",
-            format!("missing warm_start_crf; using baseline_crf {baseline_crf:.2}"),
-        );
         baseline_crf
     }
 }
@@ -4350,14 +4345,10 @@ pub fn warm_start_crf_or_predicted(
         "x264" | "h264" => crate::constants::CRF_X264_DEFAULT,
         _ => crate::constants::EXPLORE_DEFAULT_INITIAL_CRF,
     };
-    explore_gpu_coarse_fallback_audit(
-        "warm_start_predicted_anchor",
-        format!(
-            "{}: no warm-start CRF for {codec}; using codec default search anchor \
-             {codec_default:.2} (predicted {predicted:.2} ignored)",
-            input.display()
-        ),
-    );
+    crate::log_detail!(&format!(
+        "{}: cold start for {codec}, using default CRF {codec_default:.2} (prediction {predicted:.2} ignored)",
+        input.display()
+    ));
     codec_default
 }
 
@@ -5707,22 +5698,6 @@ pub fn delivery_log_detail_with_optional_path(path: Option<&Path>, reason: &str)
     path.map_or_else(
         || reason.to_string(), // Global operation without path - expected, no warning
         |p| format!("{} — {}", p.display(), reason),
-    )
-}
-
-/// Inline SSIM label for progress bars (`N/A` when unset; audited in strict
-/// delivery).
-#[must_use]
-pub fn ui_ssim_inline_or_na(value: Option<f64>) -> String {
-    value.filter(|v| v.is_finite()).map_or_else(
-        || {
-            delivery_runtime_batch_audit(
-                "ui_ssim_na",
-                "explore progress SSIM unset or non-finite; displaying N/A",
-            );
-            String::from("N/A")
-        },
-        |s| format!("SSIM {s:.4}"),
     )
 }
 
@@ -7972,7 +7947,8 @@ pub fn video_explore_pipeline_acceptable(
     }
 }
 
-fn analysis_format_can_be_animated(format: &str) -> bool {
+#[must_use]
+pub fn analysis_format_can_be_animated(format: &str) -> bool {
     matches!(
         format.to_ascii_uppercase().as_str(),
         "GIF" | "WEBP" | "PNG" | "APNG" | "AVIF" | "JXL" | "HEIC" | "HEIF"

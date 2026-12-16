@@ -361,7 +361,7 @@ pub struct GpuSearchRequest {
 #[derive(Debug, Clone, Default)]
 struct FineTuneFlags {
     pub features: FineTuneFeatures,
-    pub status: FineTuneStatus,
+    pub gpu_executed: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -369,12 +369,6 @@ struct FineTuneFeatures {
     pub ultimate_mode: bool,
     pub apple_compat: bool,
     pub is_gif_magic: bool,
-}
-
-#[derive(Debug, Clone, Default)]
-struct FineTuneStatus {
-    pub allow_size_tolerance: bool,
-    pub gpu_executed: bool,
 }
 
 /// Arguments for CPU fine-tuning phase.
@@ -624,8 +618,10 @@ impl<'a> ExploreSession<'a> {
         Self::log_cpu_fine_tune_start(plan);
 
         let mut tracking = TrackingState::default();
+        let mut session = CpuFineTuneSession::new(self.build_fine_tune_args(plan), &mut tracking)?;
+        let (crf, payload) = session.search()?;
         let mut result =
-            cpu_fine_tune_from_gpu_boundary(self.build_fine_tune_args(plan), &mut tracking)?;
+            session.build_result(crf, payload, self.flags.validation.allow_size_tolerance)?;
         result.log.clear();
 
         let _early_insight = Self::handle_early_insight(&result, &tracking);
@@ -1168,10 +1164,7 @@ impl<'a> ExploreSession<'a> {
                     apple_compat: self.flags.features.apple_compat,
                     is_gif_magic: self.is_gif_magic,
                 },
-                status: FineTuneStatus {
-                    allow_size_tolerance: self.flags.validation.allow_size_tolerance,
-                    gpu_executed: plan.gpu_executed,
-                },
+                gpu_executed: plan.gpu_executed,
             },
             archive_mode: self.flags.features.archive_mode,
             max_threads: self.max_threads,
@@ -1401,6 +1394,9 @@ impl ExploreQualityVerifier<'_> {
             );
             if self.flags.features.ultimate_mode {
                 result.ultimate_quality_passed = CheckResult::Passed;
+                if !result.quality_passed.is_failed() {
+                    result.quality_passed = CheckResult::Passed;
+                }
             } else {
                 result.ms_ssim_passed = CheckResult::Passed;
             }
@@ -1475,13 +1471,19 @@ impl ExploreQualityVerifier<'_> {
             crate::infra::static_logs::messages::LABEL_PHASE_3,
             "Measuring source CAMBI baseline..."
         );
-        let source_cambi = super::ssim_calculator::calculate_cambi(self.input, sample_rate)?;
+        let source_cambi = super::ssim_calculator::calculate_cambi(self.input, sample_rate)
+            .map_err(|err| {
+                anyhow::anyhow!("Source CAMBI measurement failed: {err}. Original retained")
+            })?;
 
         crate::log_info!(
             crate::infra::static_logs::messages::LABEL_PHASE_3,
             "Running final CAMBI banding check..."
         );
-        let cambi = super::ssim_calculator::calculate_cambi(self.output, sample_rate)?;
+        let cambi =
+            super::ssim_calculator::calculate_cambi(self.output, sample_rate).map_err(|err| {
+                anyhow::anyhow!("Encoded video CAMBI measurement failed: {err}. Original retained")
+            })?;
 
         let baselines = UltimateQualityBaselines { source_cambi };
         let metrics = UltimateQualityMetrics {
@@ -1621,7 +1623,9 @@ impl ExploreQualityVerifier<'_> {
                 &format!("{ok} 3D QUALITY GATE: PASSED")
             );
             result.ultimate_quality_passed = CheckResult::Passed;
-            result.quality_passed = CheckResult::Passed;
+            if !result.quality_passed.is_failed() {
+                result.quality_passed = CheckResult::Passed;
+            }
         } else {
             crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
                 "explore_gpu_coarse",
@@ -2070,14 +2074,12 @@ fn requires_final_domain_calibration(
 
 #[must_use]
 fn final_domain_candidate_improves_quality(
-    size_policy: SizePolicy,
     source_size: u64,
     current_crf: f32,
-    _current_size: u64,
     candidate_crf: f32,
     candidate_size: u64,
 ) -> bool {
-    candidate_crf < current_crf && size_policy.fits(candidate_size, source_size)
+    candidate_crf < current_crf && SizePolicy::SEARCH_TARGET.fits(candidate_size, source_size)
 }
 
 #[derive(Clone, Copy)]
@@ -2692,13 +2694,6 @@ fn merge_vf_with_animated_exploration_prefix(vf_args: &[String], prefix: &str) -
     }
 }
 
-fn cpu_fine_tune_from_gpu_boundary(
-    args: FineTuneArgs<'_>,
-    tracking: &mut TrackingState,
-) -> Result<ExploreResult> {
-    CpuFineTuneSession::new(args, tracking)?.run()
-}
-
 // ======================================================================
 //  CPU fine-tune session
 // ----------------------------------------------------------------------
@@ -2739,7 +2734,6 @@ struct CpuFineTuneSession<'a> {
     ultimate_mode: bool,
     archive_mode: bool,
     is_gif_magic: bool,
-    allow_size_tolerance: bool,
     gpu_executed: bool,
 
     // ---- Derived from inputs (immutable) ---------------------------
@@ -2792,11 +2786,7 @@ impl<'a> CpuFineTuneSession<'a> {
                     apple_compat,
                     is_gif_magic,
                 },
-            status:
-                FineTuneStatus {
-                    allow_size_tolerance,
-                    gpu_executed,
-                },
+            gpu_executed,
         } = flags;
 
         let input_size = fs::metadata(input)
@@ -2960,7 +2950,6 @@ impl<'a> CpuFineTuneSession<'a> {
             ultimate_mode,
             archive_mode,
             is_gif_magic,
-            allow_size_tolerance,
             gpu_executed,
             input_pure_media_size,
             input_is_animated_image_like,
@@ -2985,7 +2974,7 @@ impl<'a> CpuFineTuneSession<'a> {
         let output_ext =
             crate::media_conversion_gate::path_extension_lowercase_or_empty_unchecked(output);
         let is_mov_mp4 = output_ext == "mov" || output_ext == "mp4" || output_ext == "m4v";
-        if !is_mov_mp4 {
+        if !is_mov_mp4 || probe_info.is_some_and(|info| !info.audio.present) {
             return AudioTranscodeStrategy::Copy;
         }
 
@@ -3076,15 +3065,8 @@ impl<'a> CpuFineTuneSession<'a> {
         super::calc_change_pct_for_input_size(self.input_pure_media_size, size)
     }
 
-    fn size_policy(&self) -> SizePolicy {
-        SizePolicy::strict_or_allow_growth(
-            self.allow_size_tolerance,
-            crate::exploration_policy::configured_size_tolerance_bytes(),
-        )
-    }
-
-    fn candidate_fits(&self, size: u64) -> bool {
-        self.size_policy().fits(size, self.input_pure_media_size)
+    const fn candidate_fits(&self, size: u64) -> bool {
+        SizePolicy::SEARCH_TARGET.fits(size, self.input_pure_media_size)
     }
 
     fn calculate_ssim_quick(&mut self) -> anyhow::Result<Option<f64>> {
@@ -3154,7 +3136,7 @@ impl<'a> CpuFineTuneSession<'a> {
         Ok(None)
     }
 
-    fn run(mut self) -> Result<ExploreResult> {
+    fn search(&mut self) -> Result<(f32, u64)> {
         let outcome = self.verify_boundary()?;
         match outcome {
             BoundaryOutcome::Compressed { gpu_size, gpu_ssim } => {
@@ -3167,9 +3149,7 @@ impl<'a> CpuFineTuneSession<'a> {
 
         self.run_phase4_refinement()?;
         let (final_crf, final_pure_media_size, run_phase5) = self.prepare_final_settlement()?;
-        let (final_crf, final_pure_media_size) =
-            self.run_phase5(final_crf, final_pure_media_size, run_phase5)?;
-        self.build_result(final_crf, final_pure_media_size)
+        self.run_phase5(final_crf, final_pure_media_size, run_phase5)
     }
 
     fn verify_boundary(&mut self) -> Result<BoundaryOutcome> {
@@ -3495,10 +3475,8 @@ impl<'a> CpuFineTuneSession<'a> {
                         if !vmaf_improved && !psnr_improved {
                             failure_credibility += 1.0_f64;
                             if failure_credibility >= 3.0_f64 {
-                                crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
-                                    "explore_gpu_coarse",
-                                    "QUALITY PLATEAU REACHED (3/3): No integer improvement over 3 \
-                                     insights. Stopping.",
+                                crate::log_detail!(
+                                    "Quality plateau reached after 3 probes. Stopping refinement."
                                 );
                                 self.early_insight_triggered = true;
                                 break;
@@ -4082,10 +4060,8 @@ impl<'a> CpuFineTuneSession<'a> {
                     if !vmaf_improved && !psnr_improved {
                         failure_credibility += 1.0_f64;
                         if failure_credibility >= 3.0_f64 {
-                            crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
-                                "explore_gpu_coarse",
-                                "QUALITY PLATEAU REACHED (3/3): No integer improvement over 3 \
-                                 insights. Stopping.",
+                            crate::log_detail!(
+                                "Quality plateau reached after 3 probes. Stopping refinement."
                             );
                             if self.best_crf.is_none() {
                                 self.best_crf = Some(best_tested_crf);
@@ -4349,10 +4325,8 @@ impl<'a> CpuFineTuneSession<'a> {
                     if !vmaf_improved && !psnr_improved {
                         failure_credibility += 1.0_f64;
                         if failure_credibility >= 3.0_f64 {
-                            crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
-                                "explore_gpu_coarse",
-                                "QUALITY PLATEAU REACHED (3/3): No integer improvement over 3 \
-                                 insights. Stopping.",
+                            crate::log_detail!(
+                                "Quality plateau reached after 3 probes. Stopping refinement."
                             );
                             break;
                         }
@@ -4808,7 +4782,7 @@ impl<'a> CpuFineTuneSession<'a> {
         Ok(size)
     }
 
-    fn classify_final_domain_size(&self, size: u64) -> ProbeOutcome<u64, String> {
+    const fn classify_final_domain_size(&self, size: u64) -> ProbeOutcome<u64, String> {
         if self.candidate_fits(size) {
             ProbeOutcome::Fits(size)
         } else {
@@ -5073,10 +5047,8 @@ impl<'a> CpuFineTuneSession<'a> {
                 match self.probe_final_domain_preserving_best(test_crf, &backup_path)? {
                     ProbeOutcome::Fits(size)
                         if final_domain_candidate_improves_quality(
-                            self.size_policy(),
                             self.input_pure_media_size,
                             final_crf,
-                            final_pure_media_size,
                             test_crf,
                             size,
                         ) =>
@@ -5167,6 +5139,7 @@ impl<'a> CpuFineTuneSession<'a> {
         self,
         final_crf: f32,
         final_pure_media_size: u64,
+        allow_size_tolerance: bool,
     ) -> anyhow::Result<ExploreResult> {
         let CpuFineTuneSession {
             input,
@@ -5175,7 +5148,6 @@ impl<'a> CpuFineTuneSession<'a> {
             input_is_animated_image_like,
             ultimate_mode,
             duration,
-            allow_size_tolerance,
             min_ssim,
             iterations,
             early_insight_triggered,
@@ -5268,7 +5240,7 @@ impl<'a> CpuFineTuneSession<'a> {
         crate::log_info!(
             crate::infra::static_logs::messages::LABEL_DETECTION,
             &format!(
-                "Pure media smaller than input: {}",
+                "Final payload meets delivery policy {size_policy:?}: {}",
                 if pure_media_compressed { "YES" } else { "NO" }
             )
         );
@@ -5338,23 +5310,17 @@ impl<'a> CpuFineTuneSession<'a> {
             );
         }
         let enhanced_ok = enhanced.passed();
-        let mut enhanced_verify_fail_reason = (!enhanced_ok).then_some(enhanced.message);
+        let enhanced_verify_fail_reason = (!enhanced_ok).then_some(enhanced.message);
         let quality_passed = quality_passed && enhanced_ok;
-        let quality_passed_check = if ultimate_mode {
-            if !pure_media_compressed {
-                CheckResult::Failed("Pure media not smaller than input".into())
-            } else if let Some(reason) = enhanced_verify_fail_reason.take() {
-                CheckResult::Failed(reason)
-            } else {
-                // Phase 3 verifier promotes NotChecked → Passed/Failed after 3D metrics.
-                CheckResult::NotChecked
-            }
+        let quality_passed_check = if let Some(reason) = &enhanced_verify_fail_reason {
+            CheckResult::Failed(reason.clone())
+        } else if !pure_media_compressed {
+            CheckResult::Failed("Pure media exceeds the delivery size policy".into())
+        } else if ultimate_mode {
+            // Phase 3 measures the final product after all search stages.
+            CheckResult::NotChecked
         } else if quality_passed {
             CheckResult::Passed
-        } else if !pure_media_compressed {
-            CheckResult::Failed("Pure media not smaller than input".into())
-        } else if let Some(reason) = enhanced_verify_fail_reason.take() {
-            CheckResult::Failed(reason)
         } else if lossless_integrity_ok == Some(false) {
             CheckResult::Failed("Lossless integrity check failed".into())
         } else if lossless_integrity_ok == Some(true) {
@@ -5376,19 +5342,12 @@ impl<'a> CpuFineTuneSession<'a> {
                 / crate::numeric_cast::u64_to_f64(output_measurement.total_file_size)
                 * 100.0
         };
-        if output_overhead_pct > 10.0 {
-            crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
-                "explore_gpu_coarse",
-                format!("Container/metadata overhead: {output_overhead_pct:.1}%"),
-            );
-        }
         if size_change_pct < 0.0_f64 && total_file_pct > 0.0_f64 {
-            crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
-                "explore_gpu_coarse",
-                format!(
-                    "Pure media compressed ({size_change_pct:+.1}%) while total file grew ({total_file_pct:+.1}%)"
-                ),
-            );
+            crate::log_detail!(&format!(
+                "Pure media compressed ({size_change_pct:+.3}%) while total file grew ({total_file_pct:+.1}%)"
+            ));
+        }
+        if output_overhead_pct > 10.0 || (size_change_pct < 0.0 && total_file_pct > 0.0) {
             crate::log_info!(
                 crate::infra::static_logs::messages::LABEL_DETECTION,
                 &format!(
@@ -5421,7 +5380,7 @@ impl<'a> CpuFineTuneSession<'a> {
             size_target_met: if pure_media_compressed {
                 CheckResult::Passed
             } else {
-                CheckResult::Failed("Pure media not smaller than input".into())
+                CheckResult::Failed("Pure media exceeds the delivery size policy".into())
             },
             quality_passed: quality_passed_check,
             enhanced_verify_fail_reason,
@@ -5614,12 +5573,6 @@ impl<'a> CpuFineTuneSession<'a> {
 }
 
 fn search_anchor_crf(baseline_crf: f32, warm_start_crf: Option<f32>, max_crf: f32) -> f32 {
-    if warm_start_crf.is_none() {
-        crate::media_conversion_gate::explore_gpu_coarse_fallback_audit(
-            "search_anchor_crf",
-            format!("missing warm_start_crf; using baseline_crf {baseline_crf:.2}"),
-        );
-    }
     crate::media_conversion_gate::explore_search_anchor_crf_or_baseline(
         warm_start_crf,
         baseline_crf,
@@ -6430,6 +6383,36 @@ mod tests {
     }
 
     #[test]
+    fn passing_metrics_cannot_erase_a_failed_delivery_check() {
+        let mut result = ExploreResult {
+            quality_passed: CheckResult::Failed("frame count changed".into()),
+            ..Default::default()
+        };
+        let evaluation = super::evaluate_ultimate_quality_gate(
+            super::UltimateQualityMetrics {
+                vmaf_y: Some(99.9),
+                psnr_uv: Some((50.0, 50.0)),
+                cambi: Some(0.0),
+            },
+            super::UltimateQualityBaselines {
+                source_cambi: Some(0.0),
+            },
+        );
+        super::ExploreQualityVerifier::apply_ultimate_quality_gate(
+            &mut result,
+            Some(99.9),
+            Some((50.0, 50.0)),
+            Some(0.0),
+            evaluation,
+        );
+        assert!(result.ultimate_quality_passed.is_passed());
+        assert_eq!(
+            result.quality_passed.failure_reason(),
+            Some("frame count changed")
+        );
+    }
+
+    #[test]
     fn missing_quality_evidence_stops_even_a_smaller_candidate() -> anyhow::Result<()> {
         let scratch = tempfile::tempdir()?;
         let input = scratch.path().join("missing.mp4");
@@ -6543,15 +6526,21 @@ mod tests {
 
     #[test]
     fn final_domain_quality_improvement_may_be_larger_than_current_output() {
-        let policy = crate::exploration_policy::SizePolicy::StrictlySmaller;
         assert!(super::final_domain_candidate_improves_quality(
-            policy, 1_000, 20.0, 700, 19.5, 900,
+            1_000, 20.0, 19.5, 900,
         ));
         assert!(!super::final_domain_candidate_improves_quality(
-            policy, 1_000, 20.0, 700, 19.5, 1_000,
+            1_000, 20.0, 19.5, 1_000,
         ));
         assert!(!super::final_domain_candidate_improves_quality(
-            policy, 1_000, 20.0, 700, 20.5, 600,
+            1_000, 20.0, 20.5, 600,
+        ));
+        let delivery = super::SizePolicy::AllowGrowth {
+            max_extra_bytes: 4096,
+        };
+        assert!(delivery.fits(1_100, 1_000));
+        assert!(!super::final_domain_candidate_improves_quality(
+            1_000, 20.0, 19.5, 1_100
         ));
     }
 }

@@ -420,6 +420,21 @@ fn pooled_metric_mean_from_json(stdout: &str, metric: &str) -> anyhow::Result<Op
     else {
         return Ok(None);
     };
+    if metric == "cambi" {
+        // libvmaf can silently omit an extractor on otherwise successful frames.
+        let frames = root["frames"]
+            .as_array()
+            .filter(|frames| !frames.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("CAMBI reported a mean without frame samples"))?;
+        for (index, frame) in frames.iter().enumerate() {
+            anyhow::ensure!(
+                frame["metrics"]["cambi"]
+                    .as_f64()
+                    .is_some_and(crate::video_explorer::precision::is_valid_cambi),
+                "Missing or invalid CAMBI at sampled frame index {index}"
+            );
+        }
+    }
     mean.as_f64()
         .map(Some)
         .ok_or_else(|| anyhow::anyhow!("libvmaf pooled metric {metric}.mean must be a JSON number"))
@@ -571,50 +586,47 @@ pub fn calculate_vmaf_y(
     }
 }
 
-/// Calculate CAMBI (Contrast Aware Multiscale Banding Index) for the output
-/// video.
-///
-/// CAMBI is a single-video metric (no reference needed) — lower is better (0 =
-/// no banding). Returns `Ok(None)` when no metric is present in successful
-/// output.
+/// `libvmaf` 3.2.1 omits CAMBI when both axes are below 216 pixels.
+/// Its filter can also crash at 16 pixels on the short axis. The paired
+/// VMAF check rounds dimensions down to even values, so 17 is unsafe too.
+#[must_use]
+const fn cambi_resolution_supported(width: u32, height: u32) -> bool {
+    (width >= 216 || height >= 216) && width >= 18 && height >= 18
+}
+
+/// Shared diagnostic for the encoder preflight and final product check.
+#[must_use]
+pub fn cambi_resolution_issue(width: u32, height: u32) -> Option<String> {
+    (!cambi_resolution_supported(width, height)).then(|| {
+        format!(
+            "CAMBI unavailable for {width}x{height}. The quality check requires a long side of at least 216 pixels and a short side of at least 18."
+        )
+    })
+}
+
+/// Measure CAMBI (Contrast Aware Multiscale Banding Index) on decoded frames.
+/// A lower score indicates less banding. Zero is a valid measurement.
 ///
 /// # Errors
-/// Returns an error when temp-file creation, command execution, log read, or
-/// parsing fails.
+/// Reject unsupported dimensions, decoder errors and missing or invalid scores.
 pub fn calculate_cambi(output: &Path, sample_rate: usize) -> anyhow::Result<Option<f64>> {
-    let n_threads = num_cpus_capped();
+    let (width, height) = crate::conversion::get_input_dimensions(output)
+        .map_err(|_| anyhow::anyhow!("Cannot determine frame dimensions for CAMBI"))?;
+    if let Some(issue) = cambi_resolution_issue(width, height) {
+        anyhow::bail!(issue);
+    }
 
-    let log_file = match crate::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
-        "explore_cambi_json",
-        None,
-        Some(".json"),
-    ) {
-        Ok(f) => f,
-        Err(e) => {
-            crate::media_conversion_gate::explore_ssim_metric_degraded_audit(
-                "explore_audit",
-                format!("Failed to create temp file for CAMBI calculation: {e}"),
-            );
-            anyhow::bail!("Failed to create temp file for CAMBI calculation: {e}");
-        }
-    };
-    let log_path = log_file.path().to_path_buf();
-
-    // libvmaf filter requires TWO inputs (main + reference).
-    // For CAMBI (no-reference metric), we feed the same video as both inputs.
-    // Use n_subsample for speed (skips frames inside libvmaf, faster than
-    // select filter which still decodes every frame).
+    // CAMBI needs no reference. Split one native decode for libvmaf's two
+    // inputs without resizing or quantizing high-bit-depth video to 8 bits.
     let filter_complex = format!(
-        "[0:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p[ref];[1:v]scale=trunc(iw/2)*2:\
-         trunc(ih/2)*2,format=yuv420p[dist];[dist][ref]libvmaf=feature=name=cambi:n_threads={nt}:\
-         n_subsample={ns}:log_fmt=json:log_path={lp}",
-        nt = n_threads,
+        "[0:V:0]split[ref][dist];[dist][ref]libvmaf=feature=name=cambi:n_threads={nt}:\
+         n_subsample={ns}:log_fmt=json:log_path=/dev/stdout",
+        nt = num_cpus_capped(),
         ns = sample_rate.max(1),
-        lp = log_path.display(),
     );
 
     let result = crate::ffmpeg_builder::FfmpegBuilder::new()
-        .input(output)
+        .arg("-xerror")
         .input(output)
         .arg("-filter_complex")
         .arg(&filter_complex)
@@ -626,53 +638,28 @@ pub fn calculate_cambi(output: &Path, sample_rate: usize) -> anyhow::Result<Opti
 
     match result {
         Ok(out) if out.status.success() => {
-            // Read JSON from the temp log file
-            let json = match std::fs::read_to_string(&log_path) {
-                Ok(s) => s,
-                Err(e) => {
-                    crate::media_conversion_gate::explore_ssim_metric_degraded_audit(
-                        "explore_audit",
-                        format!(
-                            "Failed to read CAMBI log file at {}: {}",
-                            log_path.display(),
-                            e
-                        ),
-                    );
-                    anyhow::bail!(
-                        "Failed to read CAMBI log file at {}: {e}",
-                        log_path.display()
-                    );
-                }
-            };
-            parse_cambi_mean_from_json(&json)
+            let json = std::str::from_utf8(&out.stdout)?;
+            let score = parse_cambi_mean_from_json(json)?.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "libvmaf returned no valid CAMBI score for {width}x{height}. Check FFmpeg CAMBI support."
+                )
+            })?;
+            Ok(Some(score))
         }
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            crate::log_failure!(
-                crate::infra::static_logs::messages::LABEL_CAMBI_AUDIT,
-                "CAMBI calculation failed! (Forensic Analysis Aborted)"
-            );
             if stderr.contains("No such filter: 'libvmaf'") {
-                crate::log_detail!(crate::infra::static_logs::messages::MSG_SSIM_VMAF_OLD);
-                crate::log_detail!(crate::infra::static_logs::messages::MSG_SSIM_VMAF_FIX);
-            } else if stderr.contains("cambi")
+                anyhow::bail!("CAMBI requires FFmpeg with the libvmaf filter");
+            }
+            if stderr.contains("cambi")
                 && (stderr.contains("unknown") || stderr.contains("No such"))
             {
-                crate::log_detail!(
-                    "         Cause: libvmaf in this ffmpeg does not support the 'cambi' feature"
-                );
-                crate::log_detail!("         Fix: upgrade to ffmpeg with libvmaf >= 2.x");
-            } else {
-                let error_lines: Vec<&str> = stderr
-                    .lines()
-                    .filter(|l| l.contains("Error") || l.contains("error") || l.contains("failed"))
-                    .take(2)
-                    .collect();
-                if !error_lines.is_empty() {
-                    crate::log_detail!(&format!("         Error: {}", error_lines.join(" | ")));
-                }
+                anyhow::bail!("The installed FFmpeg libvmaf filter does not support CAMBI");
             }
-            anyhow::bail!("CAMBI calculation failed: {}", stderr.trim());
+            anyhow::bail!(
+                "CAMBI measurement failed for {width}x{height} ({})",
+                out.status
+            );
         }
         Err(e) => {
             crate::log_failure!(
@@ -1005,12 +992,43 @@ mod tests {
         assert!((result.unwrap_or_else(|| panic!("missing value")) - 0.5).abs() < 1e-6_f64);
     }
 
+    #[test]
+    fn cambi_requires_a_supported_long_and_short_axis() {
+        for (width, height, supported) in [
+            (160, 96, false),
+            (215, 215, false),
+            (216, 16, false),
+            (640, 17, false),
+            (216, 18, true),
+            (216, 96, true),
+            (640, 360, true),
+        ] {
+            assert_eq!(cambi_resolution_issue(width, height).is_none(), supported);
+            assert_eq!(cambi_resolution_issue(height, width).is_none(), supported);
+        }
+    }
+
+    #[test]
+    fn cambi_requires_a_valid_score_on_every_reported_sample() {
+        use serde_json::json;
+
+        for frames in [
+            json!([]),
+            json!([{"metrics":{"cambi":0}},{"metrics":{"vmaf":99}}]),
+            json!([{"metrics":{"cambi":-0.1}}]),
+        ] {
+            let log = json!({"frames":frames,"pooled_metrics":{"cambi":{"mean":0}}});
+            assert!(parse_cambi_mean_from_json(&log.to_string()).is_err());
+        }
+    }
+
     // ── parse_cambi_mean_from_json ────────────────────────────────────────────
 
     #[test]
     fn test_parse_cambi_mean_typical() {
         let json = r#"
 {
+  "frames": [{"metrics":{"cambi":7.456}}],
   "pooled_metrics": {
     "cambi": {
       "min": 0.0,
@@ -1028,7 +1046,8 @@ mod tests {
 
     #[test]
     fn test_parse_cambi_mean_zero_banding() {
-        let json = r#"{"pooled_metrics": {"cambi": {"mean": 0.0}}}"#;
+        let json =
+            r#"{"frames":[{"metrics":{"cambi":0}}],"pooled_metrics":{"cambi":{"mean":0.0}}}"#;
         assert!(crate::float_compare::approx_eq_f64(
             metric_value(parse_cambi_mean_from_json(json)),
             0.0
@@ -1043,7 +1062,7 @@ mod tests {
 
     #[test]
     fn test_parse_cambi_mean_high_banding() {
-        let json = r#"{"pooled_metrics": {"cambi": {"mean": 42.789}}}"#;
+        let json = r#"{"frames":[{"metrics":{"cambi":42.789}}],"pooled_metrics":{"cambi":{"mean":42.789}}}"#;
         let result = ok_metric(parse_cambi_mean_from_json(json));
         assert!(result.is_some());
         assert!((result.unwrap_or_else(|| panic!("missing value")) - 42.789).abs() < 1e-6_f64);
@@ -1051,7 +1070,8 @@ mod tests {
 
     #[test]
     fn test_parse_cambi_mean_rejects_negative() {
-        let json = r#"{"pooled_metrics": {"cambi": {"mean": -0.5}}}"#;
+        let json =
+            r#"{"frames":[{"metrics":{"cambi":0}}],"pooled_metrics":{"cambi":{"mean":-0.5}}}"#;
         assert!(ok_metric(parse_cambi_mean_from_json(json)).is_none());
     }
 
@@ -1342,7 +1362,8 @@ mod tests {
 
     #[test]
     fn test_parse_cambi_mean_very_small() {
-        let json = r#"{"pooled_metrics": {"cambi": {"mean": 0.01}}}"#;
+        let json =
+            r#"{"frames":[{"metrics":{"cambi":0.01}}],"pooled_metrics":{"cambi":{"mean":0.01}}}"#;
         let r = ok_metric(parse_cambi_mean_from_json(json));
         assert!(r.is_some());
         assert!((r.unwrap_or_else(|| panic!("missing value")) - 0.01).abs() < 1e-6_f64);
