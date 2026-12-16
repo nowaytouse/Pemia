@@ -162,12 +162,19 @@ fn ci_scheduled_audits_and_formatting_retain_separate_gates() {
     assert!(source.contains(
         "if: ${{ false && !cancelled() && needs.validation.outputs.full_audit == 'true' }}"
     ));
-    assert_eq!(
-        source
-            .matches("if: ${{ !cancelled() && needs.validation.outputs.run_code == 'true' }}")
-            .count(),
-        1
-    );
+    let validation = source.split_once("\n  dispatch2-linux:").unwrap().0;
+    assert_eq!(validation.matches("runs-on: macos-15").count(), 1);
+    for step in ["Install Rust toolchain", "Test dispatch2"] {
+        let body = validation
+            .split_once(&format!("- name: {step}\n"))
+            .unwrap()
+            .1;
+        let body = body.split("\n      - name:").next().unwrap();
+        assert!(body.contains("if: ${{ steps.scope.outputs.run_code == 'true' }}"));
+        assert!(!body.contains("continue-on-error"));
+    }
+    assert!(validation.contains("dispatch2_macos: ${{ steps.dispatch2_macos.outcome }}"));
+    assert!(release.contains("needs.validation.outputs.dispatch2_macos == 'success'"));
     assert_eq!(
         source
             .matches(

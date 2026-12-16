@@ -2,7 +2,7 @@
 
 **Temporary desktop-only policy:** Linux quality, security-audit, and deep-audit jobs are paused, as is the gated automatic nightly release. Workflow validation and the macOS dispatch2 check remain active. Version tags build the native Pemia app and publish its archive with a CycloneDX inventory for each workspace crate. The standalone nightly workflow retains its macOS build and publishing path. GitHub-managed Dependabot and Dependency Graph are unaffected. The execution scopes below describe the retained configuration for when paused jobs are restored; skipped jobs do not pass their gates.
 
-The quality workflow currently runs workflow validation and, when code checks are selected, the macOS dispatch2 check. Linux quality, security-audit and deep-audit jobs are paused. Their skipped results do not pass release gates. GitHub-managed Dependabot and Dependency Graph remain unaffected.
+Validation and the macOS dispatch2 tests share one ARM runner. Code checks start only after validation succeeds. The publication gate requires an explicit successful dispatch2 step outcome, so a validation-only run cannot qualify.
 
 | Trigger | Active checks |
 | --- | --- |

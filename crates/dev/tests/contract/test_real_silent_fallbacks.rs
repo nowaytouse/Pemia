@@ -18343,10 +18343,10 @@ fn ci_quality_workflow_runs_fail_loud_strict_clippy() {
         "rust-toolchain.toml must select the rolling nightly channel"
     );
     assert!(
-        workflow.contains("dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8"),
+        workflow.contains("dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31"),
         "ci-quality workflow must use the audited rust-toolchain commit"
     );
-    for job in ["dispatch2-macos", "dispatch2-linux"] {
+    for job in ["validation", "dispatch2-linux"] {
         let setup = workflow
             .split_once(&format!("\n  {job}:"))
             .expect("dispatch2 job must exist")
@@ -18356,7 +18356,7 @@ fn ci_quality_workflow_runs_fail_loud_strict_clippy() {
             .0;
         assert!(
             setup.contains(concat!(
-                "uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1\n",
+                "uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1\n",
                 "        with:\n",
                 "          toolchain: nightly\n"
             )),
@@ -18510,12 +18510,13 @@ fn nightly_publication_requires_all_production_gates() {
         .and_then(|(_, tail)| tail.split_once("\n    permissions:"))
         .map(|(needs, _)| needs)
         .expect("nightly release dependencies must exist");
+    assert!(workflow.contains("dispatch2_macos: ${{ steps.dispatch2_macos.outcome }}"));
+    assert!(release.contains("needs.validation.outputs.dispatch2_macos == 'success'"));
     for gate in [
         "validation",
         "package-quality",
         "health-check",
         "security-audit",
-        "dispatch2-macos",
         "dispatch2-linux",
         "deep-audit",
     ] {
