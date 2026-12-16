@@ -6889,7 +6889,8 @@ private func conciseProcessLog(_ text: String) -> String? {
 }
 
 private func countStatusValue(in line: String) -> String? {
-    guard line.range(of: "Count status:", options: .caseInsensitive) != nil else { return nil }
+    // The status is anchored. Avoid a case-insensitive scan through arbitrary log payloads.
+    if let first = line.utf8.first, (33...126).contains(first), !"CcEe".utf8.contains(first) { return nil }
     guard let range = line.range(of: #"^\s*(?:ERR:\s*)?Count status:\s*\S+"#, options: [.regularExpression, .caseInsensitive]) else {
         return nil
     }
@@ -8553,7 +8554,10 @@ enum LogTone: Equatable {
     case muted, normal, stage, result, warning, failure
 
     static func message(_ line: String) -> String {
-        let uncolored = line.contains("\u{1B}")
+        if let first = line.utf8.first, let last = line.utf8.last,
+           (33...126).contains(first), (33...126).contains(last),
+           !line.hasPrefix("ERR:"), !line.utf8.contains(0x1B) { return line }
+        let uncolored = line.utf8.contains(0x1B)
             ? line.replacingOccurrences(of: #"\x1B\[[0-?]*[ -/]*[@-~]"#, with: "", options: .regularExpression)
             : line
         var text = uncolored.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -8689,8 +8693,8 @@ struct ConsecutiveDiagnosticLogFolder: Equatable {
     private(set) var previousLine: String? = nil
     private(set) var occurrences = 0
 
-    mutating func ingest(_ line: String) -> Update {
-        let tone = LogTone.classify(line)
+    mutating func ingest(_ line: String, tone: LogTone? = nil) -> Update {
+        let tone = tone ?? LogTone.classify(line)
         guard tone == .warning || tone == .failure,
               line.utf16.count <= Self.maximumFoldableUTF16Length else {
             reset()
@@ -8737,8 +8741,8 @@ private struct LatestDiagnostics {
     private var failureIsSummary = false
     private var failureIsSafety = false
 
-    mutating func ingest(_ line: String) -> Bool {
-        let tone = LogTone.classify(line)
+    mutating func ingest(_ line: String, tone: LogTone? = nil) -> Bool {
+        let tone = tone ?? LogTone.classify(line)
         guard tone == .failure || tone == .warning else { return false }
         let message = LogTone.message(line)
         if tone == .warning, LogTone.isQuarantineGateResult(message) || LogTone.isQuarantineWrapperSummary(message) {
@@ -12193,12 +12197,12 @@ private final class AppController: NSObject, NSWindowDelegate {
                 continue
             }
             if DisplayPrivacy.problemTone(line) != nil { privateLines.append(visibleLine) }
-            if captureDiagnostics && latestDiagnostics.ingest(visibleLine) { latestChanged = true }
-            switch diagnosticLogFolder.ingest(visibleLine) {
+            let tone = LogTone.classify(visibleLine)
+            if captureDiagnostics && latestDiagnostics.ingest(visibleLine, tone: tone) { latestChanged = true }
+            switch diagnosticLogFolder.ingest(visibleLine, tone: tone) {
             case .append(let raw):
                 displayLines.append(raw)
                 let index = displayLines.count - 1
-                let tone = LogTone.classify(raw)
                 if tone == .warning || tone == .failure {
                     lastBufferedDiagnostic = (raw, index)
                 } else {
@@ -15193,6 +15197,9 @@ private final class AppController: NSObject, NSWindowDelegate {
               processDiagnosticColor("Integrity Issues: 1") == .systemRed,
               processDiagnosticColor("[FATAL] disk unavailable") == .systemRed,
               processDiagnosticColor("Error: No space left on device") == .systemRed,
+              countStatusValue(in: "\u{2003}eRr: cOuNt StAtUs: MATCH trailing") == "MATCH",
+              countStatusValue(in: "file/Count status: FAIL") == nil,
+              LogTone.classify("ERR: \u{1B}[33mCount status: FAIL\u{1B}[0m") == .failure,
               !hasMandatoryVerificationFailure("Count status: EXPLAINED (1 fewer; all 1 listed below)"),
               !hasMandatoryVerificationFailure("Integrity: WARNINGS"),
               LogTone.classify("Count status: EXPLAINED (1 fewer; all 1 listed below)") == .warning,
@@ -17585,6 +17592,12 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
 @MainActor
 private func runSelfTest() -> Int32 {
+    var start = ProcessInfo.processInfo.systemUptime
+    func measured(_ group: String) {
+        let now = ProcessInfo.processInfo.systemUptime
+        print("self-test \(group) \(Int((now - start) * 1_000)) ms")
+        start = now
+    }
     do {
         guard let executable = Bundle.main.executableURL else { throw HostError(message: "Native self-test executable is unavailable") }
         try ApplicationSession.selfTest(executable: executable)
@@ -17592,6 +17605,7 @@ private func runSelfTest() -> Int32 {
         try PhotosImportProgress.selfTest()
         try ProcessingGuideController.selfTest()
         try ToolInspectionPanel.selfTest()
+        measured("startup")
         let menuDelegate = AppDelegate()
         menuDelegate.configureMenus()
         guard NSApp.windowsMenu?.items.contains(where: {
@@ -17626,7 +17640,9 @@ private func runSelfTest() -> Int32 {
         } catch {
             guard error.localizedDescription == localized("preflight.too_large") else { throw error }
         }
+        measured("preflight")
         try runProcessingHistorySelfTests()
+        measured("history")
         let sourceDocument: [String: Any] = [
             "config": ["img": ["jpeg_effort": 9, "jxl_distance": 0.0]],
             "sources": ["img.jpeg_effort": "CLI", "img.jxl_distance": "default"],
@@ -18010,6 +18026,7 @@ private func runSelfTest() -> Int32 {
             return 1
         } catch {}
         try ToolSnapshotPresentation.selfTest()
+        measured("commands")
         guard conciseProcessLog("DEBUG codec internals") == nil,
               conciseProcessLog("ERR: DEBUG codec internals") == nil,
               conciseProcessLog("ERR: INFO codec internals") == nil,
@@ -18465,6 +18482,7 @@ private func runSelfTest() -> Int32 {
             fputs("native-host self-test watchdog exactly-once failed\n", stderr)
             return 1
         }
+        measured("processing-events")
         try MainActor.assumeIsolated {
             _ = NSApplication.shared
             let suite = "MFBGuiSelfTest.\(UUID().uuidString)"
@@ -18565,7 +18583,9 @@ private func runSelfTest() -> Int32 {
             try MediaSettings().save(to: preferences)
             let controlHost = NativeHost()
             try controlHost.validateControlForSelfTest()
+            measured("preferences-and-control")
             try controlHost.validateLogDrainForSelfTest()
+            measured("log-drain")
             try AppController(preferences: preferences).validateProductionBusyForSelfTest()
             let readOnlyHost = NativeHost(readOnly: true)
             var rejectedReadOnly = false
@@ -18591,7 +18611,9 @@ private func runSelfTest() -> Int32 {
             try AppController(preferences: preferences).validateLocalGIFInspectionForSelfTest()
             try AppController(preferences: preferences).validateCleanupRecoveryForSelfTest()
             try AppController(preferences: preferences).validateProcessInterruptionForSelfTest()
+            measured("job-recovery")
             try AppController(preferences: preferences).validateInterfaceForSelfTest()
+            measured("interface")
             try ProcessingHistoryPanel(directory: URL(fileURLWithPath: "/synthetic/privacy-history"), preferences: preferences).validatePrivacyForSelfTest()
             let preflightFailures = PreflightInspectorPanel.selfTest()
             guard preflightFailures.isEmpty else {
@@ -18599,11 +18621,14 @@ private func runSelfTest() -> Int32 {
             }
             try ProcessingHistoryPanel(directory: URL(fileURLWithPath: "/tmp/history-self-test")).validateForSelfTest()
             try ToolPathsPanel.selfTest()
+            measured("history-and-tools")
             try MediaSettingsPanel(preferences: preferences, interfaceOnly: true, applied: {}).validateInterfaceSettingsForSelfTest()
+            measured("interface-settings")
             try MediaSettingsPanel(preferences: preferences, applied: {}).validateForSelfTest()
             try MediaSettingsPanel(preferences: preferences, developer: true, applied: {}).validateForSelfTest()
             try MediaSettingsPanel(preferences: preferences, fast: true, applied: {}).validateForSelfTest()
             try MediaSettingsPanel(preferences: preferences, developer: true, fast: true, applied: {}).validateForSelfTest()
+            measured("processing-settings")
             for developer in [false, true] {
                 let avifPanel = MediaSettingsPanel(preferences: preferences, developer: developer, fast: true, avif: true, applied: {})
                 try avifPanel.validateEncodingScopesForSelfTest()
@@ -18613,6 +18638,7 @@ private func runSelfTest() -> Int32 {
                 try videoPanel.validateCachePolicyForSelfTest()
             }
         }
+        measured("encoding-scopes")
         print("native-host self-test passed")
         return 0
     } catch {

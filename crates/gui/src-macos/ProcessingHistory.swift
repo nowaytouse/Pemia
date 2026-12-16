@@ -3547,6 +3547,18 @@ private enum HistoryStore {
         return try load(directory: directory)
     }
 
+    // Repeated rows share only their presentation tone. Decode and count every record.
+    private struct RowTone {
+        private var previous: (line: String, tone: LogTone)?
+
+        mutating func classify(_ line: String) -> LogTone {
+            if let previous, previous.line.utf8.elementsEqual(line.utf8) { return previous.tone }
+            let tone = LogTone.classify(line)
+            previous = (line, tone)
+            return tone
+        }
+    }
+
     static func output(for entry: HistoryEntry, cursor: Int64? = nil,
                        direction: OutputDirection = .older, upperSnapshot: Int64? = nil) throws -> Output {
         guard entry.hasStoredOutput, let start = entry.context?.output_sequence, start >= 0,
@@ -3600,6 +3612,7 @@ private enum HistoryStore {
         defer { sqlite3_finalize(query) }
         try bind(query)
         if let cursor, sqlite3_bind_int64(query, 4, cursor) != SQLITE_OK { throw databaseError(database) }
+        var tones = RowTone()
         var rows: [Output.Row] = []
         var issues: [String] = []
         var bytes = 0
@@ -3618,7 +3631,7 @@ private enum HistoryStore {
                 pipeline = rawPipeline
                 let rawLine = try databaseText(query, 3, database: database)
                 text = "[\(ts)] \(rawPipeline): \(rawLine)"
-                let tone = LogTone.classify(rawLine)
+                let tone = tones.classify(rawLine)
                 diagnostic = tone == .warning || tone == .failure
                 if text.utf8.count + 1 > maximumOutputBytes { throw HistoryParseError.invalid }
                 line = rawLine
@@ -3727,6 +3740,7 @@ private enum HistoryStore {
         let query = try statement(database, "SELECT sequence, \(columns) FROM history_output WHERE session_id=? AND sequence>? AND sequence<=?" + markerFilter + " ORDER BY sequence")
         defer { sqlite3_finalize(query) }
         try bind(query)
+        var tones = RowTone()
         var accumulator = Output.DiagnosticAccumulator()
         var fileFailures: [HistoryFileFailure] = []
         var ignoredSources: [HistoryIgnoredSource] = []
@@ -3774,7 +3788,7 @@ private enum HistoryStore {
             } catch let error as HostError { throw error }
             catch { throw HostError(message: localized("history.batch_issues.invalid")) }
             if !ignoredOnly && !line.hasPrefix(HistoryIgnoredSource.prefix) {
-                let tone = LogTone.classify(line)
+                let tone = tones.classify(line)
                 accumulator.ingest(Output.Row(sequence: sequence, text: "[\(timestamp)] \(pipeline): \(line)",
                     diagnostic: tone == .warning || tone == .failure, pipeline: pipeline, line: line))
             }
@@ -3843,6 +3857,7 @@ private enum HistoryStore {
               sqlite3_bind_int64(query, 2, start) == SQLITE_OK, sqlite3_bind_int64(query, 3, end) == SQLITE_OK else { throw databaseError(database) }
         var retained: [[String: Any]] = []
         var total = 0
+        var tones = RowTone()
         var diagnosticCount = 0
         var phaseCount = 0
         var activityCount = 0
@@ -3902,7 +3917,7 @@ private enum HistoryStore {
                         "phase": phases[pipeline]?.phase?.rawValue as Any? ?? NSNull()])
                     continue
                 }
-                let tone = LogTone.classify(line)
+                let tone = tones.classify(line)
                 guard tone == .warning || tone == .failure else { continue }
                 diagnosticCount += 1
                 retained.append(["sequence": sequence, "timestamp": timestamp, "pipeline": pipeline, "line": line,
