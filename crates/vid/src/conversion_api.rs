@@ -995,9 +995,18 @@ fn has_exact_video_route(strategy: &ConversionStrategy) -> bool {
     strategy.lossless && strategy.target == TargetVideoFormat::HevcLosslessMkv
 }
 
-fn delivery_filename(input: &Path, target: TargetVideoFormat, apple_compat: bool) -> String {
+fn delivery_filename(
+    input: &Path,
+    target: TargetVideoFormat,
+    apple_compat: bool,
+    separate_output: bool,
+) -> String {
     let stem = foundation::media_conversion_gate::output_stem_for_delivery(input);
     let ext = target.extension();
+    // Directory verification matches the relative stem. Reserve codec suffixes for in-place collisions.
+    if separate_output {
+        return format!("{stem}.{ext}");
+    }
     let source = foundation::media_conversion_gate::path_extension_label(input);
     let suffix = if source.eq_ignore_ascii_case(ext)
         || (apple_compat && source.eq_ignore_ascii_case("mov"))
@@ -1576,10 +1585,18 @@ ignored: false,
     // GIF as source has no Apple compatibility issue; use the already-sniffed codec, not its suffix.
     let source_is_gif = content_codec == Some(foundation::quality_matcher::SourceCodec::Gif);
 
+    let separate_output = config.output_dir.is_some()
+        && !config.in_place()
+        && input
+            .parent()
+            .and_then(|p| p.canonicalize().ok())
+            .zip(output_dir.canonicalize().ok())
+            .is_some_and(|(source, dest)| source != dest);
     let output_path = output_dir.join(delivery_filename(
         input,
         strategy.target,
         config.apple_compat(),
+        separate_output,
     ));
     let output_path = foundation::conversion::reserve_output_path(input, &output_path);
     foundation::conversion::validate_output_path(&output_path, config.base_dir.as_deref())
@@ -2805,8 +2822,19 @@ mod tests {
             ("clip.mov", Gif, true, "clip_gif.GIF"),
             ("clip.mov", Av1Mp4, false, "clip.MP4"),
         ] {
-            assert_eq!(delivery_filename(Path::new(input), target, apple), expected);
+            assert_eq!(
+                delivery_filename(Path::new(input), target, apple, false),
+                expected
+            );
+            assert_eq!(
+                delivery_filename(Path::new(input), target, apple, true),
+                format!("clip.{}", target.extension())
+            );
         }
+        assert_eq!(
+            delivery_filename(Path::new("clip_av1.mp4"), Av1Mp4, false, true),
+            "clip_av1.MP4"
+        );
     }
 
     #[test]
