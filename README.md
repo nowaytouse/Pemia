@@ -21,9 +21,11 @@ Open **Pemia.app**, click the source picker or drop files and folders, then choo
 
 **Advanced size and quality search.** Pemia looks for the highest quality among tested candidates that save at least one byte of media. IMG compares encoded image data. VID compares video and audio packets, excluding attached covers and thumbnails. Container overhead and separate metadata do not count. A file can therefore grow on disk while its media shrinks. An optional size allowance applies only at delivery. Pemia checks metadata and integrity separately.
 
+The encoder can produce a smaller stream at a higher quality setting. Pemia checks nearby values after narrowing the range. Advanced IMG refines the local JPEG XL distance down to adjacent floating-point values and checks neighboring integer AVIF settings. Advanced VID uses 0.01 CRF steps for x265 and 0.25 steps for SVT-AV1. The search is bounded and can miss a better result outside the tested range.
+
 **Small videos.** If the native frame is too small for CAMBI, Advanced VID can still search lossy HEVC or AV1 for eligible 8-bit or 10-bit SDR 4:2:0 clips. Both dimensions must be even and at least 32 but below 216 pixels. Keep the original, enable **Allow lossy re-encoding** and leave **Extended search** on.
 
-For measurement only, Pemia mirrors each frame without scaling and runs CAMBI on both source and candidate. It also checks the original dimensions for new continuous brightness steps. The usual quality thresholds still apply. Missing measurements or a failed check block lossy delivery. These checks cannot prove equal viewer ratings. Other eligible small clips can still use sample-exact encoding with the original retained.
+For measurement only, Pemia mirrors each frame without scaling and runs CAMBI on both source and candidate. It also checks the original dimensions for new continuous brightness steps. If banding alone rules out a smaller movie, Pemia tries nearby settings and checks each new fitting candidate against the same thresholds. Missing evidence blocks lossy delivery. These checks cannot prove equal viewer ratings. Other eligible small clips can still use sample-exact encoding with the original retained.
 
 Advanced Photos delivery includes verified originals and conversions. When resuming, Pemia checks the saved scope, processing settings, source, companions and output before reuse. A checkpoint without matching evidence cannot authorize cleanup.
 

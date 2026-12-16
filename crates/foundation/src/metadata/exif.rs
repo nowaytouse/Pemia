@@ -770,6 +770,17 @@ fn preserve_internal_core(src: &Path, dst: &Path) -> io::Result<()> {
     };
     if packets.is_empty() {
         append_source_metadata_copy_args(&mut builder, src, is_jxl_output)?;
+        if matches!(ext.as_str(), "mp4" | "mov") {
+            // ftyp is owned by the destination muxer. Copying it as text also
+            // creates three synthetic Keys tags unrelated to the real brand.
+            builder
+                .arg("--1QuickTime:MajorBrand")
+                .arg("--1QuickTime:MinorVersion")
+                .arg("--1QuickTime:CompatibleBrands");
+            for arg in super::QUICKTIME_TEXT_COPY {
+                builder.arg(*arg);
+            }
+        }
     } else {
         builder
             .tags_from_file(src)

@@ -636,6 +636,25 @@ pub const fn small_movie_guard_supported(width: u32, height: u32) -> bool {
         && height.is_multiple_of(2)
 }
 
+/// Early rejection only. A surviving retry still needs fresh full-frame checks.
+pub(super) fn retry_contour(
+    input: &Path,
+    output: &Path,
+    probe: &crate::ffprobe::FFprobeResult,
+) -> anyhow::Result<Option<usize>> {
+    let Some(frames) = probe
+        .frame_count
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n > 0)
+    else {
+        return Ok(None);
+    };
+    if !small_movie_guard_supported(probe.width, probe.height) {
+        return Ok(None);
+    }
+    small::check_contours(input, output, probe.width, probe.height, frames)
+}
+
 pub(super) fn small_movie_banding(
     input: &Path,
     output: &Path,

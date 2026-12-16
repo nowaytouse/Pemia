@@ -1753,10 +1753,11 @@ pub fn convert_to_mp4_matched(
             output_size,
             codec_name: options.codec.as_str(),
             crf: explore_result.optimal_crf,
-            is_lossless: explore_result.optimal_crf
-                < foundation::numeric_cast::f64_to_f32_lossy(
-                    foundation::constants::NEGLIGIBLE_DURATION_SECS,
-                ),
+            is_lossless: options.codec == foundation::conversion_types::SelectedCodec::Hevc
+                && explore_result.optimal_crf
+                    < foundation::numeric_cast::f64_to_f32_lossy(
+                        foundation::constants::NEGLIGIBLE_DURATION_SECS,
+                    ),
             iterations: explore_result.iterations,
             ssim: explore_result.ssim,
             explored_from_crf: Some(actual_initial_crf),

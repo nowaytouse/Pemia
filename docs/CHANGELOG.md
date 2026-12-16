@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Avoid new QuickTime text aliases during MOV and MP4 delivery. Preserve the original tag groups, including distinct comments. Reuse byte-identical compressed JPEG XL XMP when merging a sidecar.
+- Refine quality boundaries on the encoder's parameter grid and check nearby points for size reversals. Advanced VID checks the active SVT-AV1 CRF and retries smaller movie candidates rejected solely for measured banding.
+
 - Advanced IMG and VID target at least one byte of media savings during quality search. Image data or audio and video packets determine the size comparison. Separate metadata, attached covers and container overhead no longer affect it. Size tolerance affects delivery only, leaving CRF, JXL distance and AVIF quality search targets unchanged. Rejected outputs do not seed the next video search.
 - Eligible small SDR clips can use lossy HEVC or AV1 with Extended search, explicit consent and retained originals. Advanced VID measures CAMBI on mirrored frames without scaling and checks for new contours at native resolution. Missing evidence blocks lossy delivery. The sample-exact route remains available for other eligible small clips.
 - Loop prediction is disabled. Short silent movies stay on the video route. Animated GIFs and other confirmed animations keep their existing routes.

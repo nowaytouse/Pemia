@@ -44,6 +44,56 @@ pub fn embedded_metadata_is_clear(path: &Path) -> io::Result<bool> {
     Ok(clear_mismatches(path, payload_bytes)?.is_empty())
 }
 
+/// Prevent `FFmpeg` from mirroring movie tags that delivery restores in their
+/// original group. Leave chapters, streams and unrecognized metadata alone.
+#[must_use]
+pub fn quicktime_mux_args(source: &Path, output: &Path) -> Vec<String> {
+    let ext = crate::media_conversion_gate::path_extension_lowercase_or_empty_unchecked(output);
+    if !matches!(ext.as_str(), "mp4" | "mov")
+        || !matches!(
+            std::fs::File::open(source).and_then(|mut f| crate::format_detect::movie_brand(&mut f)),
+            Ok(Some(FormatKind::Mov | FormatKind::Mp4))
+        )
+    {
+        return Vec::new();
+    }
+    let fields = [
+        ("-Comment", "comment="),
+        ("-Title", "title="),
+        ("-Artist", "artist="),
+        ("-Genre", "genre="),
+        ("-Album", "album="),
+        ("-Composer", "composer="),
+        ("-Copyright", "copyright="),
+        ("-ContentCreateDate", "date="),
+    ];
+    let mut query = fields.map(|(tag, _)| tag).to_vec();
+    query.push("-UserData:UserData_des");
+    let Ok([tags]) = metadata_tag_maps([source], &query, "QuickTime mux mapping") else {
+        tracing::debug!("QuickTime tag inventory unavailable, retaining default mux mapping");
+        return Vec::new();
+    };
+    let keys: BTreeSet<_> = tags
+        .keys()
+        .map(|key| metadata_comparison_key(key))
+        .collect();
+    let mut args = Vec::new();
+    for (tag, clear) in fields {
+        // MOV emits both ©cmt and ©des for one comment. ExifTool cannot
+        // recreate a source ©des, so preserve FFmpeg's mapping in that case.
+        if tag == "-Comment" && keys.contains("UserData:UserData_des") {
+            continue;
+        }
+        let tag = tag.trim_start_matches('-');
+        if (ext == "mov" && keys.contains(&format!("ItemList:{tag}")))
+            || ((ext == "mp4" || tag == "Comment") && keys.contains(&format!("UserData:{tag}")))
+        {
+            args.extend(["-metadata:g".to_owned(), clear.to_owned()]);
+        }
+    }
+    args
+}
+
 /// Detect an embedded ICC profile without reading its binary payload into the audit.
 ///
 /// # Errors
@@ -3499,6 +3549,38 @@ mod tests {
         assert!(
             verify_output_embedded_metadata(&src, &dst, MetadataOutputPolicy::Preserve).is_err()
         );
+    }
+
+    #[test]
+    fn compressed_last_xml_reuses_exact_sidecar_and_retains_distinct_packets() -> io::Result<()> {
+        let temp = TempDir::new()?;
+        let dst = temp.path().join("fixture.jxl");
+        let sidecar = temp.path().join("fixture.xmp");
+        let mut bytes = crate::constants::JXL_CONTAINER_MAGIC.to_vec();
+        bytes.extend_from_slice(b"\0\0\0\x0exml <old/>");
+        // A complete brob box with the Brotli stream for "<xmp/>".
+        bytes.extend_from_slice(b"\0\0\0\x16brobxml \x8f\x02\x80<xmp/>\x03");
+        std::fs::write(&dst, &bytes)?;
+        std::fs::write(&sidecar, b"<xmp/>")?;
+        let hash = blake3::hash(b"<xmp/>").to_hex();
+        assert!(!super::super::append_effort_xmp_overlay(
+            &sidecar, &dst, &hash
+        )?);
+        super::super::verify_jxl_xmp_sidecar_custody(&sidecar, &dst)?;
+        super::super::verify_jxl_xmp_digest_custody(&dst, &blake3::hash(&bytes).to_hex(), &hash)?;
+        assert_eq!(std::fs::read(&dst)?, bytes);
+        let mut corrupt = bytes.clone();
+        corrupt.pop();
+        let len = corrupt.len();
+        corrupt[len - 18] = 21;
+        std::fs::write(&dst, corrupt)?;
+        assert!(super::super::append_xmp_overlay_to_jxl(&sidecar, &dst).is_err());
+        std::fs::write(&dst, &bytes)?;
+        std::fs::write(&sidecar, b"<old/>")?;
+        assert!(super::super::append_xmp_overlay_to_jxl(&sidecar, &dst)?);
+        assert!(!super::super::append_xmp_overlay_to_jxl(&sidecar, &dst)?);
+        assert!(std::fs::read(&dst)?.starts_with(&bytes));
+        Ok(())
     }
 
     #[test]

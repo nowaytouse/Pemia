@@ -108,6 +108,16 @@ pub use delivery_policy::{
 };
 pub use exif::preserve_internal;
 
+// Preserve atom IDs that FFmpeg recognizes and short dates such as a year alone.
+pub(crate) const QUICKTIME_TEXT_COPY: &[&str] = &[
+    "--ItemList:Description",
+    "-ItemList:ID-desc:Description<ItemList:ID-desc:Description",
+    "-ItemList:ID-a9des:Description<ItemList:ID-a9des:Description",
+    "-ItemList:ID-dscp:Description<ItemList:ID-dscp:Description",
+    "-ItemList:ContentCreateDate#<ItemList:ContentCreateDate#",
+    "-UserData:ContentCreateDate#<UserData:ContentCreateDate#",
+];
+
 const MAX_ADDITIONAL_PNG_FIELDS: usize = 128;
 
 // ExifTool distinguishes this PNG keyword from its own diagnostic field.
@@ -367,7 +377,7 @@ pub(crate) fn verify_remux_metadata(src: &Path, dst: &Path) -> io::Result<()> {
 
 pub use output_audit::{
     MetadataOutputPolicy, OutputMetadataAudit, embedded_metadata_is_clear,
-    has_embedded_icc_profile, verify_output_embedded_metadata,
+    has_embedded_icc_profile, quicktime_mux_args, verify_output_embedded_metadata,
 };
 
 /// Measure the file emitted by `ExifTool` after removing all embedded metadata.
@@ -1682,6 +1692,7 @@ struct JxlBoxSpan {
     box_size: u64,
     payload_offset: u64,
     payload_size: u64,
+    compressed: bool,
 }
 
 struct AppendableJxlContainer {
@@ -1893,13 +1904,23 @@ fn validate_appendable_jxl_container(path: &Path) -> io::Result<AppendableJxlCon
                 format!("invalid JXL box boundary in {}", path.display()),
             ));
         }
+        let compressed = header[4..8] == *b"brob";
+        let mut kind = [header[4], header[5], header[6], header[7]];
+        if compressed {
+            if box_size - header_size < 4 {
+                return Err(io::Error::other("Truncated JXL compressed box type"));
+            }
+            file.read_exact(&mut kind)?;
+        }
+        let prefix = header_size + if compressed { 4 } else { 0 };
         let span = JxlBoxSpan {
             box_offset: offset,
             box_size,
-            payload_offset: offset + header_size,
-            payload_size: box_size - header_size,
+            payload_offset: offset + prefix,
+            payload_size: box_size - prefix,
+            compressed,
         };
-        if header[4..8] == *b"xml " {
+        if kind == *b"xml " {
             xml_box_count = xml_box_count
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("JXL XML box counter overflow"))?;
@@ -1996,6 +2017,56 @@ pub(crate) fn append_gain_map_to_jxl(dst: &Path, bundle: &[u8]) -> io::Result<()
     crate::io_utils::sync_committed_file_and_parent(dst)
 }
 
+// A brob-wrapped XML packet is the same carrier as plain XML. Never rewrite its JBRD-owned bytes.
+fn jxl_xml_hash(path: &Path, packet: JxlBoxSpan) -> io::Result<String> {
+    use brotli_decompressor::{BrotliDecompressStream, BrotliResult, BrotliState, StandardAlloc};
+    if !packet.compressed {
+        return blake3_file_span(path, packet.payload_offset, packet.payload_size);
+    }
+    let mut file = std::fs::File::open(path)?;
+    file.seek(SeekFrom::Start(packet.payload_offset))?;
+    let mut input = file.take(packet.payload_size);
+    let mut state = BrotliState::new_strict(StandardAlloc {}, StandardAlloc {}, StandardAlloc {});
+    let mut hasher = blake3::Hasher::new();
+    let (mut buffer, mut decoded) = ([0u8; 16384], [0u8; 16384]);
+    let (mut available, mut offset, mut total) = (0, 0, 0);
+    loop {
+        if available == 0 && input.limit() > 0 {
+            available = input.read(&mut buffer)?;
+            if available == 0 {
+                return Err(io::Error::other("Truncated JXL compressed XMP payload"));
+            }
+            offset = 0;
+        }
+        let mut capacity = decoded.len();
+        let mut written = 0;
+        let result = BrotliDecompressStream(
+            &mut available,
+            &mut offset,
+            &buffer,
+            &mut capacity,
+            &mut written,
+            &mut decoded,
+            &mut total,
+            &mut state,
+        );
+        if total as u64 > XMP_OVERLAY_MAX_BYTES {
+            return Err(io::Error::other(
+                "Decoded JXL XMP exceeds the archive safety limit",
+            ));
+        }
+        hasher.update(&decoded[..written]);
+        match result {
+            BrotliResult::ResultSuccess if available == 0 && input.limit() == 0 => {
+                return Ok(hasher.finalize().to_hex().to_string());
+            }
+            BrotliResult::NeedsMoreInput if input.limit() > 0 => {}
+            BrotliResult::NeedsMoreOutput if written > 0 => {}
+            _ => return Err(io::Error::other("Invalid or incomplete compressed JXL XMP")),
+        }
+    }
+}
+
 fn jxl_last_xml_payload_matches(
     path: &Path,
     container: &AppendableJxlContainer,
@@ -2005,6 +2076,9 @@ fn jxl_last_xml_payload_matches(
     let Some(last_xml) = container.last_xml else {
         return Ok(false);
     };
+    if last_xml.compressed {
+        return Ok(jxl_xml_hash(path, last_xml)? == blake3_open_file_hash(xmp)?);
+    }
     if last_xml.payload_size != payload_size {
         return Ok(false);
     }
@@ -2222,7 +2296,7 @@ pub(crate) fn verify_jxl_xmp_digest_custody(
     let packet = container.last_xml.ok_or_else(|| {
         io::Error::other("recorded JXL has no final XMP overlay; sidecar custody is unknown")
     })?;
-    if blake3_file_span(dst, packet.payload_offset, packet.payload_size)? != expected_packet
+    if jxl_xml_hash(dst, packet)? != expected_packet
         || blake3_file_hash(dst)? != expected_output
         || jxl_file_identity(dst)? != before
     {
@@ -2262,7 +2336,7 @@ fn append_xmp_overlay(xmp_path: &Path, dst: &Path, effort_hash: Option<&str>) ->
             let packet = container
                 .last_xml
                 .ok_or_else(|| io::Error::other("Missing XMP overlay"))?;
-            if blake3_file_span(dst, packet.payload_offset, packet.payload_size)? != expected {
+            if jxl_xml_hash(dst, packet)? != expected {
                 return Err(io::Error::other(
                     "Existing XMP overlay differs from the search packet",
                 ));
@@ -2284,7 +2358,7 @@ fn append_xmp_overlay(xmp_path: &Path, dst: &Path, effort_hash: Option<&str>) ->
     let original_jbrd_hash = jxl_box_hash(dst, container.jbrd)?;
     let original_xmp_hash = container
         .last_xml
-        .map(|span| blake3_file_span(dst, span.payload_offset, span.payload_size))
+        .map(|span| jxl_xml_hash(dst, span))
         .transpose()?;
     // Hash the already-open descriptor rather than reopening the path. If a
     // sidecar is concurrently replaced, the audit hash still describes the

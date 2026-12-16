@@ -6494,6 +6494,44 @@ fn try_explore_ultimate_jxl_distance(
     }
 }
 
+const JXL_LOCAL_STEPS: u8 = 4;
+const JXL_REFINEMENT_BUDGET: u32 = JXL_LOCAL_STEPS as u32
+    + (foundation::constants::JXL_EXPLORE_CEILING.to_bits()
+        - foundation::constants::JXL_EXPLORE_FLOOR.to_bits())
+    .ilog2()
+    + 1;
+
+fn next_jxl_refinement_distance(
+    anchor: f32,
+    best: f32,
+    input_size: u64,
+    measurements: &[(f32, u64)],
+) -> Option<f32> {
+    use foundation::constants::{JXL_EXPLORE_BINARY_SEARCH_PRECISION, JXL_EXPLORE_FLOOR};
+
+    // Sizes can oscillate. Search just beyond the screened boundary, highest quality first.
+    for step in (1..=JXL_LOCAL_STEPS).rev() {
+        let d = (-f32::from(step)).mul_add(JXL_EXPLORE_BINARY_SEARCH_PRECISION, anchor);
+        if d > JXL_EXPLORE_FLOOR
+            && d < best
+            && !measurements
+                .iter()
+                .any(|(seen, _)| seen.to_bits() == d.to_bits())
+        {
+            return Some(d);
+        }
+    }
+
+    let lower = measurements
+        .iter()
+        .filter(|(d, size)| *d < best && !SizePolicy::SEARCH_TARGET.fits(*size, input_size))
+        .map(|(d, _)| *d)
+        .max_by(f32::total_cmp)
+        .unwrap_or(JXL_EXPLORE_FLOOR);
+    // Positive f32 bit order matches distance order. cjxl receives round-trippable decimals.
+    (lower.next_up() < best).then(|| f32::from_bits(lower.to_bits().midpoint(best.to_bits())))
+}
+
 fn try_explore_jxl_distance_in_domain(
     context: JxlProbeContext<'_>,
     input_size: u64,
@@ -6501,7 +6539,6 @@ fn try_explore_jxl_distance_in_domain(
     options: &ConvertOptions,
     probes: &mut JxlProbeRunner,
 ) -> Result<Option<foundation::jxl_explorer::JxlExploreResult>> {
-    const MAX_REFINEMENT_ITERATIONS: u32 = 20;
     let JxlProbeContext {
         input,
         actual_input,
@@ -6580,7 +6617,11 @@ fn try_explore_jxl_distance_in_domain(
         std::path::PathBuf,
     )> = None;
     let mut promoted_distances = Vec::with_capacity(screening.finalists.len());
-    let mut finalized_sizes = Vec::with_capacity(screening.finalists.len());
+    let mut measurements: Vec<_> = screening
+        .screened_candidates
+        .iter()
+        .map(|candidate| (candidate.distance, candidate.output_size))
+        .collect();
     let mut total_iterations = screening.iterations;
     let mut finalist_failures = 0u32;
     let mut finalist_log = Vec::new();
@@ -6623,7 +6664,7 @@ fn try_explore_jxl_distance_in_domain(
 
         match finalist_result {
             Ok(size) => {
-                finalized_sizes.push((finalist.distance, size));
+                measurements.push((finalist.distance, size));
                 log_detail!(&verified_jxl_payload_detail(
                     "finalist",
                     exploration_effort,
@@ -6714,42 +6755,17 @@ fn try_explore_jxl_distance_in_domain(
     let mut accepted_distance = best_candidate.distance;
     let mut accepted_size = best_size;
     let mut refinement_iterations = 0u32;
-    let mut refinement_stop = "local-bracket-precision";
+    let mut refinement_stop = "adjacent-f32-or-floor";
     let mut refinement_log = Vec::new();
     {
-        let floor = foundation::constants::JXL_EXPLORE_FLOOR;
-        let precision = foundation::constants::JXL_EXPLORE_BINARY_SEARCH_PRECISION;
-        let mut lower_bound = finalized_sizes
-            .iter()
-            .filter(|(distance, size)| {
-                *distance < accepted_distance && !active_policy.fits(*size, input_size)
-            })
-            .map(|(distance, _)| *distance)
-            .max_by(f32::total_cmp)
-            .unwrap_or(floor);
-
-        if accepted_distance - lower_bound >= precision {
-            log_detail!(&format!(
-                "{} e{} quality refinement: binary bracket d={}..{} (precision={})",
-                foundation::modern_ui::symbols::pick("🔬", "[AUDIT]"),
-                exploration_effort,
-                foundation::jxl_explorer::format_distance_for_log(lower_bound),
-                foundation::jxl_explorer::format_distance_for_log(accepted_distance),
-                foundation::jxl_explorer::format_distance_for_log(precision),
-            ));
-        }
-
-        while accepted_distance - lower_bound >= precision
-            && refinement_iterations < MAX_REFINEMENT_ITERATIONS
-        {
-            let midpoint = f64::midpoint(f64::from(lower_bound), f64::from(accepted_distance));
-            let candidate_distance = foundation::jxl_explorer::clamp_explore_distance(
-                foundation::numeric_cast::f64_to_f32_lossy(midpoint),
-            );
-            if candidate_distance <= lower_bound + f32::EPSILON
-                || candidate_distance >= accepted_distance - f32::EPSILON
-            {
-                refinement_stop = "no-new-coordinate";
+        while let Some(candidate_distance) = next_jxl_refinement_distance(
+            best_candidate.distance,
+            accepted_distance,
+            input_size,
+            &measurements,
+        ) {
+            if refinement_iterations == JXL_REFINEMENT_BUDGET {
+                refinement_stop = "probe-budget-exhausted";
                 break;
             }
 
@@ -6777,6 +6793,7 @@ fn try_explore_jxl_distance_in_domain(
 
             match refinement_result {
                 Ok(size) => {
+                    measurements.push((candidate_distance, size));
                     let detail = verified_jxl_payload_detail(
                         "refinement",
                         exploration_effort,
@@ -6808,9 +6825,8 @@ fn try_explore_jxl_distance_in_domain(
                         foundation::io_utils::robust_move(&candidate_output, temp_output)
                             .map_err(|e| ImgQualityError::ConversionError(e.to_string()))?;
                     } else {
-                        lower_bound = candidate_distance;
                         log_detail!(&format!(
-                            "{} {detail} (outside size gate; tightening bracket)",
+                            "{} {detail} (outside size gate)",
                             foundation::modern_ui::symbols::pick("✗", "[x]"),
                         ));
                         foundation::media_conversion_gate::delivery_remove_file_or_audit(
@@ -6834,12 +6850,6 @@ fn try_explore_jxl_distance_in_domain(
                     break;
                 }
             }
-        }
-        if refinement_iterations == MAX_REFINEMENT_ITERATIONS
-            && accepted_distance - lower_bound >= precision
-            && refinement_stop == "local-bracket-precision"
-        {
-            refinement_stop = "probe-budget-exhausted";
         }
 
         if refinement_iterations > 0 && accepted_distance < best_candidate.distance {
@@ -6868,7 +6878,7 @@ fn try_explore_jxl_distance_in_domain(
         promoted_distances.len(),
         screening.finalists.len() - promoted_distances.len(),
         refinement_iterations,
-        MAX_REFINEMENT_ITERATIONS,
+        JXL_REFINEMENT_BUDGET,
     );
     foundation::log_info!(
         foundation::infra::static_logs::messages::LABEL_JXL,
@@ -10647,6 +10657,41 @@ exec "$PEMIA_TEST_REAL_JXLINFO" "$@"
             ),
             "Effort domains must isolate final-encoder policy parameters"
         );
+    }
+
+    #[test]
+    fn jxl_refinement_recovers_a_missed_island_and_resolves_adjacent_f32_values() {
+        use foundation::constants::{JXL_EXPLORE_CEILING, JXL_EXPLORE_FLOOR};
+
+        for (threshold, anchor, island) in [
+            (JXL_EXPLORE_FLOOR.next_up(), JXL_EXPLORE_CEILING, false),
+            (0.399_793_48, 0.4, true),
+            (JXL_EXPLORE_CEILING.next_down(), JXL_EXPLORE_CEILING, false),
+        ] {
+            let fits = |d: f32| d >= anchor || d >= threshold && (!island || d < 0.399_9);
+            let mut measurements = vec![(JXL_EXPLORE_FLOOR, 100), (anchor, 99)];
+            if island {
+                measurements.push((0.399_99, 100));
+            }
+            let mut best = anchor;
+            let mut probes = 0;
+            while let Some(d) = next_jxl_refinement_distance(anchor, best, 100, &measurements) {
+                probes += 1;
+                assert!(probes <= JXL_REFINEMENT_BUDGET);
+                assert!(
+                    !measurements
+                        .iter()
+                        .any(|(seen, _)| seen.to_bits() == d.to_bits())
+                );
+                assert_eq!(d.to_string().parse::<f32>(), Ok(d));
+                if fits(d) {
+                    best = d;
+                }
+                measurements.push((d, if fits(d) { 99 } else { 100 }));
+            }
+            assert_eq!(best.to_bits(), threshold.to_bits());
+            assert!(measurements.contains(&(best.next_down(), 100)));
+        }
     }
 
     #[test]

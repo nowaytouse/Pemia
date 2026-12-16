@@ -717,15 +717,9 @@ fn restore_mov_metadata(source: &Path, staged: &Path) -> Result<()> {
         tool("exiftool")?
             .args(["-config", "", "-overwrite_original", "-tagsfromfile"])
             .arg(crate::path_safety::exiftool_source_path(source).as_ref())
+            .args(["-ItemList:all", "-Keys:all", "-UserData:all"])
+            .args(crate::metadata::QUICKTIME_TEXT_COPY)
             .args([
-                "-ItemList:all",
-                // ExifTool otherwise rewrites desc to ©des, hiding it from FFmpeg.
-                "--ItemList:Description",
-                "-ItemList:ID-desc:Description<ItemList:ID-desc:Description",
-                "-ItemList:ID-a9des:Description<ItemList:ID-a9des:Description",
-                "-ItemList:ID-dscp:Description<ItemList:ID-dscp:Description",
-                "-Keys:all",
-                "-UserData:all",
                 "-QuickTime:CreateDate",
                 "-QuickTime:ModifyDate",
                 "-TrackCreateDate",
@@ -1017,6 +1011,7 @@ fn deliver_verified(source: &Path, output: &Path, target: Target) -> Result<bool
                     "-movflags",
                     "+faststart",
                 ])
+                .args(crate::metadata::quicktime_mux_args(source, &candidate))
                 .arg(&candidate),
             "lossless AV1 video encoding",
         )?;
@@ -1159,6 +1154,81 @@ mod tests {
             let diagnostic = mov_packet_difference(dir.path())?;
             assert!(diagnostic.0.contains(reason));
             assert!(!diagnostic.0.contains("synthetic"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quicktime_mux_preserves_one_copy_per_source_tag_group() -> Result<()> {
+        if !crate::ExiftoolBuilder::check_available() || tool("ffmpeg").is_err() {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("movie.bin");
+        run(
+            tool("ffmpeg")?
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=s=64x64:r=2:d=1",
+                ])
+                .args(["-c:v", "mpeg4", "-metadata", "comment=original"])
+                .args(["-metadata", "date=2000", "-metadata", "description=summary"])
+                .args(["-metadata", "title=title", "-f", "mp4"])
+                .arg(&source),
+            "synthetic movie tags",
+        )?;
+        for copies in [1, 3] {
+            if copies == 3 {
+                run(
+                    tool("exiftool")?
+                        .args(["-config", "", "-overwrite_original"])
+                        .args(["-UserData:Comment=other", "-Keys:Comment=original"])
+                        .arg(&source),
+                    "multiple original comment groups",
+                )?;
+            }
+            let output = dir.path().join(format!("result{copies}.MOV"));
+            run(
+                tool("ffmpeg")?
+                    .args(["-v", "error", "-i"])
+                    .arg(&source)
+                    .args(["-map", "0", "-c", "copy"])
+                    .args(crate::metadata::quicktime_mux_args(&source, &output))
+                    .arg(&output),
+                "QuickTime mux",
+            )?;
+            crate::metadata::preserve_internal(&source, &output)?;
+            crate::metadata::verify_output_embedded_metadata(
+                &source,
+                &output,
+                crate::metadata::MetadataOutputPolicy::Preserve,
+            )?;
+            let tags = simple_movie(&output)?;
+            assert_eq!(tags["format"]["tags"]["description"], "summary");
+            assert_eq!(tags["format"]["tags"]["date"], "2000");
+            let text = run(
+                tool("exiftool")?
+                    .args([
+                        "-config",
+                        "",
+                        "-s3",
+                        "-a",
+                        "-Comment",
+                        "-UserData:UserData_des",
+                    ])
+                    .args([
+                        "-Keys:MajorBrand",
+                        "-Keys:MinorVersion",
+                        "-Keys:CompatibleBrands",
+                    ])
+                    .arg(&output),
+                "count physical metadata tags",
+            )?;
+            assert_eq!(text.lines().count(), copies);
         }
         Ok(())
     }

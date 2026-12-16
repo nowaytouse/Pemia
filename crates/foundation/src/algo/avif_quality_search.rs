@@ -6,11 +6,10 @@ use std::collections::BTreeSet;
 const COARSE_QUALITY_STEP: u8 = 10;
 const MIN_QUALITY: u8 = 0;
 pub const AVIF_QUALITY_BINARY_PROBE_BUDGET: usize = 7;
-const AVIF_NEIGHBOR_PROBE_BUDGET: usize = 2;
 pub const AVIF_HANDOFF_QUALITY_FLOOR: u8 = 75;
 
-/// Find the highest fitting quality in the measured bracket with bounded refinement.
-/// The callback measures one fixed encoder domain; failures supply no size-order evidence.
+/// Find the highest fitting measured quality in a fixed encoder domain.
+/// Failed probes are not size evidence. No integer quality is requested twice.
 pub fn search_highest_fitting_avif_quality_with<Probe>(
     input_size: u64,
     size_policy: Option<SizePolicy>,
@@ -19,146 +18,76 @@ pub fn search_highest_fitting_avif_quality_with<Probe>(
 where
     Probe: FnMut(u8) -> std::result::Result<u64, String>,
 {
-    let mut probe = |quality| match probe(quality) {
-        Ok(0) => Err("empty AVIF payload".to_owned()),
-        other => other,
+    let Some(policy) = size_policy else {
+        return (probe(100).is_ok_and(|size| size > 0).then_some(100), 1);
     };
-    if size_policy.is_none() {
-        return match probe(100) {
-            Ok(_) => (Some(100), 1),
-            Err(_) => (None, 1),
-        };
+    let mut tested = BTreeSet::new();
+    let mut measure = |quality: u8, tested: &mut BTreeSet<u8>| {
+        if !tested.insert(quality) {
+            return None;
+        }
+        probe(quality).ok().filter(|&size| size > 0)
+    };
+
+    let mut quality = AVIF_HANDOFF_QUALITY_FLOOR;
+    let mut upper = 101; // Exclusive sentinel, never passed to avifenc.
+    let mut closest_miss = None;
+    let mut best = loop {
+        match measure(quality, &mut tested) {
+            Some(size) if policy.fits(size, input_size) => break Some(quality),
+            Some(size) => {
+                upper = quality;
+                if closest_miss.is_none_or(|miss| (size, quality) < miss) {
+                    closest_miss = Some((size, quality));
+                }
+            }
+            None if quality == AVIF_HANDOFF_QUALITY_FLOOR => {
+                quality = 100;
+                continue;
+            }
+            None => {}
+        }
+        if quality == MIN_QUALITY {
+            break None;
+        }
+        quality = quality.saturating_sub(COARSE_QUALITY_STEP);
+    };
+
+    if let Some(mut lower) = best {
+        for _ in 0..AVIF_QUALITY_BINARY_PROBE_BUDGET {
+            let midpoint = lower.midpoint(upper);
+            let Some(candidate) = (lower + 1..upper)
+                .filter(|q| !tested.contains(q))
+                .min_by_key(|q| (q.abs_diff(midpoint), std::cmp::Reverse(*q)))
+            else {
+                break;
+            };
+            match measure(candidate, &mut tested) {
+                Some(size) if policy.fits(size, input_size) => lower = candidate,
+                Some(_) => upper = candidate,
+                None => {}
+            }
+        }
+        best = Some(lower);
     }
 
-    let mut probe_count = 0;
-    let mut first_fitting = None;
-    let mut lowest_oversize = None;
-    let mut failed_qualities = BTreeSet::new();
-    let mut probe_quality = |quality: u8| {
-        probe_count += 1;
-        match probe(quality) {
-            Ok(size) if size_policy.is_none_or(|policy| policy.fits(size, input_size)) => {
-                first_fitting = Some(quality);
-                true
-            }
-            Ok(_) => {
-                lowest_oversize = Some(quality);
-                false
-            }
-            Err(_) => {
-                failed_qualities.insert(quality);
-                false
-            }
-        }
-    };
-
-    // Q75 belongs to AVIF's own quality domain, not to a converted JXL distance.
-    let pivot_fits = probe_quality(AVIF_HANDOFF_QUALITY_FLOOR);
-    drop(probe_quality);
-    if pivot_fits {
-        // 101 is an exclusive sentinel, never passed to the encoder.
-        lowest_oversize = Some(101);
-    } else if failed_qualities.contains(&AVIF_HANDOFF_QUALITY_FLOOR) {
-        // A failed pivot cannot narrow the search interval.
-        lowest_oversize = None;
-        let mut quality = 100;
-        loop {
-            probe_count += 1;
-            match probe(quality) {
-                Ok(size) if size_policy.is_none_or(|policy| policy.fits(size, input_size)) => {
-                    first_fitting = Some(quality);
-                    break;
-                }
-                Ok(_) => lowest_oversize = Some(quality),
-                Err(_) => {
-                    failed_qualities.insert(quality);
-                }
-            }
-
-            if quality < MIN_QUALITY + COARSE_QUALITY_STEP {
-                break;
-            }
-            quality = quality.saturating_sub(COARSE_QUALITY_STEP);
-        }
+    // An oversize quantizer can be followed by a smaller stream. Check one
+    // full coarse step above the fit, or around the closest miss if none fit.
+    let (first, last) = if let Some(q) = best {
+        (q + 1, q + COARSE_QUALITY_STEP)
+    } else if let Some((_, q)) = closest_miss {
+        let first = q.saturating_sub(COARSE_QUALITY_STEP / 2);
+        (first, first + COARSE_QUALITY_STEP)
     } else {
-        let mut quality = AVIF_HANDOFF_QUALITY_FLOOR.saturating_sub(COARSE_QUALITY_STEP);
-        loop {
-            probe_count += 1;
-            match probe(quality) {
-                Ok(size) if size_policy.is_none_or(|policy| policy.fits(size, input_size)) => {
-                    first_fitting = Some(quality);
-                    break;
-                }
-                Ok(_) => lowest_oversize = Some(quality),
-                Err(_) => {
-                    failed_qualities.insert(quality);
-                }
-            }
-
-            if quality == MIN_QUALITY {
-                break;
-            }
-            quality = quality.saturating_sub(COARSE_QUALITY_STEP);
-        }
-    }
-
-    let Some(mut best_quality) = first_fitting else {
-        return (None, probe_count);
+        return (None, tested.len());
     };
-    if best_quality == 100 {
-        return (Some(best_quality), probe_count);
-    }
-
-    let bracket_end = lowest_oversize.unwrap_or(101);
-    let mut misses = BTreeSet::new();
-    for _ in 0..AVIF_QUALITY_BINARY_PROBE_BUDGET {
-        let Some(oversize_quality) = lowest_oversize else {
-            break;
-        };
-        if u16::from(best_quality) + 1 >= u16::from(oversize_quality) {
-            break;
-        }
-        let midpoint = best_quality + (oversize_quality - best_quality) / 2;
-        let Some(candidate) = (best_quality.saturating_add(1)..oversize_quality)
-            .filter(|quality| !failed_qualities.contains(quality))
-            .min_by_key(|quality| (quality.abs_diff(midpoint), std::cmp::Reverse(*quality)))
-        else {
-            break;
-        };
-        probe_count += 1;
-        match probe(candidate) {
-            Ok(size) if size_policy.is_none_or(|policy| policy.fits(size, input_size)) => {
-                best_quality = candidate;
-            }
-            Ok(_) => {
-                misses.insert(candidate);
-                lowest_oversize = Some(candidate);
-            }
-            Err(_) => {
-                failed_qualities.insert(candidate);
-            }
-        }
-    }
-
-    // Adjacent quantizers need not produce monotonically larger streams.
-    // Probe the high side of observed jumps first, without repeating work
-    // or treating an encoder failure as an oversize measurement.
-    for candidate in misses
-        .iter()
-        .rev()
-        .map(|q| q + 1)
-        .filter(|q| *q < bracket_end && !misses.contains(q) && !failed_qualities.contains(q))
-        .take(AVIF_NEIGHBOR_PROBE_BUDGET)
-    {
-        probe_count += 1;
-        if let Ok(size) = probe(candidate)
-            && size_policy.is_none_or(|policy| policy.fits(size, input_size))
-        {
-            best_quality = candidate;
+    for candidate in (first..=last.min(100)).rev() {
+        if measure(candidate, &mut tested).is_some_and(|size| policy.fits(size, input_size)) {
+            best = Some(candidate);
             break;
         }
     }
-    (Some(best_quality), probe_count)
+    (best, tested.len())
 }
 
 #[cfg(test)]
@@ -177,8 +106,9 @@ mod tests {
             },
         );
         assert_eq!(quality, Some(89));
-        assert_eq!(probe_count, 8);
-        assert_eq!(probes, vec![75, 88, 94, 91, 89, 90, 95, 92]);
+        assert_eq!(probe_count, probes.len());
+        assert_eq!(probes.len(), probes.iter().collect::<BTreeSet<_>>().len());
+        assert!((89..=99).all(|q| probes.contains(&q)));
     }
 
     #[test]
@@ -198,6 +128,49 @@ mod tests {
         );
         assert_eq!(quality, Some(95));
         assert_eq!(probes.last(), Some(&95));
+    }
+
+    #[test]
+    fn agrees_with_exhaustive_search_for_local_inversions_and_failed_probes() {
+        for boundary in 0u8..=100 {
+            for gain in 0..=COARSE_QUALITY_STEP {
+                let spike = boundary.saturating_add(gain).min(100);
+                let size = |q| match q {
+                    q if q == spike || q <= boundary => Ok(999),
+                    q if q == boundary + 1 => Err("no measurement".to_string()),
+                    _ => Ok(1_000),
+                };
+                let expected = (0..=100).rev().find(|&q| size(q).is_ok_and(|s| s < 1_000));
+                let mut tested = BTreeSet::new();
+                let (quality, count) = search_highest_fitting_avif_quality_with(
+                    1_000,
+                    Some(SizePolicy::SEARCH_TARGET),
+                    |q| {
+                        assert!(tested.insert(q));
+                        size(q)
+                    },
+                );
+                assert_eq!(quality, expected, "boundary={boundary}, spike={spike}");
+                assert_eq!(count, tested.len());
+                assert!(
+                    count
+                        <= 12 + AVIF_QUALITY_BINARY_PROBE_BUDGET + usize::from(COARSE_QUALITY_STEP)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_coarse_fit_still_checks_the_neighborhood_of_the_closest_miss() {
+        let (quality, _) =
+            search_highest_fitting_avif_quality_with(1_000, Some(SizePolicy::SEARCH_TARGET), |q| {
+                Ok(match q {
+                    75 => 1_000,
+                    78 => 999,
+                    _ => 1_100,
+                })
+            });
+        assert_eq!(quality, Some(78));
     }
 
     #[test]
@@ -244,7 +217,7 @@ mod tests {
             |_quality| Ok(1_000),
         );
         assert_eq!(quality, None);
-        assert_eq!(probe_count, 9);
+        assert_eq!(probe_count, 18);
     }
 
     #[test]
@@ -259,8 +232,8 @@ mod tests {
             },
         );
         assert_eq!(quality, Some(0));
-        assert_eq!(probe_count, 12);
-        assert_eq!(probes, vec![75, 65, 55, 45, 35, 25, 15, 5, 0, 2, 1, 3]);
+        assert_eq!(probe_count, probes.len());
+        assert!((0..=10).all(|q| probes.contains(&q)));
     }
 
     #[test]

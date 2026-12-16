@@ -911,6 +911,7 @@ dependencies = [
  "base64",
  "bitflags",
  "blake3",
+ "brotli-decompressor",
  "chrono",
  "clap",
  "console",
