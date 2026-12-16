@@ -690,7 +690,7 @@ struct FastImgCleanupRecoveryResult: Decodable, Equatable {
 }
 
 private struct ProcessorRequest {
-    let targetPath: String
+    var targetPath: String
     let processingMode: ProcessingMode
     let operationMode: OperationMode
     var backupPath: String? = nil
@@ -723,6 +723,11 @@ private struct ProcessorRequest {
     var saveBesideSource = false
     var regularLocalDestination: String?
     var localOutputParent: String?
+    var deliveryTitleKey: String {
+        if shortestPath || advancedPhotos { return "home.delivery.photos" }
+        return inPlace || regularLocalDestination == "in-place" ? "home.delivery.in_place" : "home.delivery.adjacent"
+    }
+
     var outputEnvironment: [String: String] {
         var result = ["PEMIA_OUTPUT_NEXT_TO_SOURCE": saveBesideSource ? "1" : "0"]
         result["PEMIA_RESUME_SELECTION"] = fresh || retryFailed || recoverPhotosCleanup ? "" : checkpointSelection ?? ""
@@ -6920,6 +6925,7 @@ private func countStatusValue(in line: String) -> String? {
 
 // Keep the path-free worker evidence separate from editable settings and delivery receipts.
 private struct RunSettings {
+    static let scopePrefix = "PEMIA_ADVANCED_SCOPE="
     static let featuresPrefix = "PEMIA_RUNTIME_FEATURES="
     static let attemptPrefix = "PEMIA_MEDIA_REPAIR="
     static let summaryPrefix = "PEMIA_MEDIA_REPAIR_SUMMARY="
@@ -6978,14 +6984,25 @@ private struct RunSettings {
         }
     }
 
+    struct Scope: Decodable {
+        let selected, excluded, failed: UInt64
+    }
     var profile: DeliveryProfile?
+    var scope: Scope?
     var features: [Features] = []
     var attempts: [String: Int] = [:]
     var summarized = false
     var incomplete = false
 
     mutating func ingest(_ line: String) -> Bool {
-        if line.hasPrefix(Self.featuresPrefix) {
+        if line.hasPrefix(Self.scopePrefix) {
+            let payload = Data(line.dropFirst(Self.scopePrefix.count).utf8)
+            guard let counts = try? JSONDecoder().decode(Scope.self, from: payload) else {
+                incomplete = true
+                return true
+            }
+            scope = counts
+        } else if line.hasPrefix(Self.featuresPrefix) {
             let payload = Data(line.dropFirst(Self.featuresPrefix.count).utf8)
             guard let item = try? JSONDecoder().decode(Features.self, from: payload),
                   (item.operation == .advanced_img) == (item.repair != .not_applicable) else {
@@ -7020,11 +7037,16 @@ private struct RunSettings {
         var sections: [String] = []
         let photos = request?.shortestPath == true || request?.advancedPhotos == true
         if let request, request.operationMode.checkpointedMedia || request.operationMode == .adjacent {
-            let beside = request.inPlace || request.regularLocalDestination == "in-place"
-            let destination = photos ? "home.delivery.photos" : beside ? "home.delivery.in_place" : "home.delivery.adjacent"
-            let initial = [profile?.title, localized(destination), localized("home.delivery.delete_source")
-                + " " + localized(request.deleteSource ? "checkpoint.on" : "checkpoint.off")]
+            let initial = [profile?.title, localized(request.deliveryTitleKey), localized("home.delivery.delete_source")
+                + " " + localized(request.deleteSource ? "checkpoint.on" : "checkpoint.off"),
+                request.force ? localized("option.force") : nil]
             sections.append(localized("runSettings.request", initial.compactMap { $0 }.joined(separator: " · ")))
+        }
+        if let scope {
+            sections.append(localized("runSettings.scope", String(scope.excluded), String(scope.selected), String(scope.failed)))
+            if scope.selected == 0 && features.isEmpty {
+                sections.append(localized("runSettings.noSelection"))
+            }
         }
         for feature in features {
             sections.append(feature.lines(photos: photos, profile: profile).joined(separator: "\n"))
@@ -7038,7 +7060,7 @@ private struct RunSettings {
         } else if summarized && !incomplete && features.contains(where: { $0.operation == .advanced_img }) {
             sections.append(localized("runSettings.none"))
         }
-        if incomplete || features.isEmpty { sections.append(localized("runSettings.incomplete")) }
+        if incomplete || (features.isEmpty && scope?.selected != 0) { sections.append(localized("runSettings.incomplete")) }
         return sections.joined(separator: "\n\n")
     }
 }
@@ -9069,7 +9091,7 @@ private final class ProcessLogBackpressure: @unchecked Sendable {
             guard let failure = try? HistoryFileFailure.decode(raw) else { return .control }
             return hasSeriousProcessingDiagnostic(failure.message) ? .control : .diagnostic
         }
-        if raw.hasPrefix(RunSettings.featuresPrefix) || raw.hasPrefix(RunSettings.summaryPrefix) {
+        if raw.hasPrefix(RunSettings.featuresPrefix) || raw.hasPrefix(RunSettings.summaryPrefix) || raw.hasPrefix(RunSettings.scopePrefix) {
             return .control
         }
         if raw.hasPrefix("MFB_") || raw.hasPrefix(AdvancedPhotosReceipt.prefix) || raw.hasPrefix("[PHOTOS PROFILE]")
@@ -11699,6 +11721,25 @@ private final class AppController: NSObject, NSWindowDelegate {
         return choices
     }
 
+    private func advancedWriteAlert(_ request: ProcessorRequest, selectionCount: Int) -> NSAlert? {
+        guard request.operationMode == .adjacent, !request.dryRun, request.deleteSource || request.force else { return nil }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = localized("advanced.write.title")
+        var lines = [localized("advanced.write.scope", String(selectionCount), localized(request.deliveryTitleKey))]
+        if request.deleteSource { lines.append(localized("advanced.write.delete")) }
+        if request.force { lines.append(localized("advanced.write.force")) }
+        if request.watch { lines.append(localized("advanced.write.watch")) }
+        lines.append(localized("advanced.write.cancel"))
+        alert.informativeText = lines.joined(separator: "\n\n")
+        alert.addButton(withTitle: localized("alert.cancel")).keyEquivalent = "\r"
+        let action = request.deleteSource && request.force ? "advanced.write.confirmBoth"
+            : request.deleteSource ? "advanced.write.confirmDelete" : "advanced.write.confirmForce"
+        let proceed = alert.addButton(withTitle: localized(action))
+        proceed.hasDestructiveAction = true
+        return alert
+    }
+
     @objc private func runHere() {
         if host.isRunning { stopProcessing(); return }
         if isDebugWindow {
@@ -11712,6 +11753,12 @@ private final class AppController: NSObject, NSWindowDelegate {
         pendingTargets = selectedTargets.first == targetField.stringValue ? Array(selectedTargets.dropFirst()) : []
         do {
             let request = try request()
+            if let warning = advancedWriteAlert(request, selectionCount: pendingTargets.count + 1),
+               warning.runModal() != .alertSecondButtonReturn {
+                pendingTargets = []
+                setLocalizedStatus("status.resume_choice_cancelled")
+                return
+            }
             if request.usesCheckpoint, !request.dryRun {
                 previewFastImg(request) { [weak self] in self?.startHere($0) }
             } else { startHere(request) }
@@ -11738,6 +11785,12 @@ private final class AppController: NSObject, NSWindowDelegate {
         }
         let path = pendingTargets.removeFirst()
         targetField.stringValue = path
+        // The confirmation covers the same advanced settings for every selected input.
+        if var next = lastRequest, next.operationMode == .adjacent {
+            next.targetPath = path
+            startHere(next)
+            return
+        }
         do {
             let next = try request()
             if next.usesCheckpoint && !next.dryRun {
@@ -12057,7 +12110,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             fresh: isFastImgPhotosSelection ? hasExplicitPhotosFreshSelection : developerMode && freshCheck.state == .on,
             archive: false,
             retry: developerMode && retryCheck.state == .on,
-            force: forceCheck.state == .on,
+            force: developerMode && !forceCheck.isHidden && forceCheck.isEnabled && forceCheck.state == .on,
             dryRun: dryRunCheck.state == .on,
             plain: plainCheck.state == .on,
             inPlace: selectedOperation == .adjacent && deliveryChoice.selectedSegment == 2,
@@ -12594,7 +12647,7 @@ private final class AppController: NSObject, NSWindowDelegate {
     }
 
     private func refreshRunSettings() {
-        runSettingsButton.isHidden = runSettings.features.isEmpty && !runSettings.incomplete && runSettings.attemptCount == 0
+        runSettingsButton.isHidden = runSettings.scope == nil && runSettings.features.isEmpty && !runSettings.incomplete && runSettings.attemptCount == 0
         guard !runSettingsButton.isHidden else { return }
         var title = localized("runSettings.title")
         if runSettings.attemptCount > 0 {
@@ -16893,6 +16946,14 @@ private final class AppController: NSObject, NSWindowDelegate {
         guard runSettingsButton.isHidden, runSettings.attemptCount == 0 else {
             throw HostError(message: "Previous repair settings survived a new batch")
         }
+        appendLog(#"PEMIA_ADVANCED_SCOPE={"selected":0,"excluded":7,"failed":1}"#)
+        guard !runSettingsButton.isHidden, let scope = runSettingsButton.toolTip,
+              scope.contains(localized("runSettings.scope", "7", "0", "1")),
+              scope.contains(localized("runSettings.noSelection")),
+              !scope.contains(localized("runSettings.incomplete")) else {
+            throw HostError(message: "Empty advanced selection obscured scope failures or claimed a missing worker")
+        }
+        clearBatchLog()
         appendLog(#"PEMIA_RUNTIME_FEATURES={"operation":"regular_vid","exclude_regular":false,"repair":"not_applicable","extra_tools":false,"merge_xmp":true,"special_media":true,"allow_lossy":false,"extended_search":false,"size_tolerance_bytes":0}"#)
         appendLog("PEMIA_MEDIA_REPAIR_SUMMARY={}")
         guard let regular = runSettingsButton.toolTip, regular.contains(localized("runSettings.noRepair")),
@@ -17521,6 +17582,27 @@ private final class AppController: NSObject, NSWindowDelegate {
         let savedDelete = deleteSourceCheck.state
         deleteSourceCheck.state = .off
         configurationChanged()
+        forceCheck.state = .on
+        let hiddenOverwrite = try request()
+        forceCheck.state = .off
+        guard forceCheck.isHidden, !hiddenOverwrite.force,
+              !(try ProcessorCommand.arguments(from: hiddenOverwrite)).contains("--force"),
+              advancedWriteAlert(hiddenOverwrite, selectionCount: 1) == nil else {
+            throw HostError(message: "Hidden developer option authorized an overwrite")
+        }
+        var replacing = hiddenOverwrite
+        replacing.force = true
+        guard let replacement = advancedWriteAlert(replacing, selectionCount: 2),
+              replacement.informativeText.contains(localized("advanced.write.force")),
+              !replacement.informativeText.contains(replacing.targetPath),
+              replacement.buttons.first?.keyEquivalent == "\r",
+              replacement.buttons.last?.hasDestructiveAction == true else {
+            throw HostError(message: "Advanced overwrite confirmation was missing or unsafe")
+        }
+        replacing.dryRun = true
+        guard advancedWriteAlert(replacing, selectionCount: 2) == nil else {
+            throw HostError(message: "A preview requested permission to replace files")
+        }
         allowLossyCheck.state = .on
         optionChanged(allowLossyCheck)
         guard allowLossyCheck.isEnabled, try request().outputEnvironment[lossyKey] == "1",
@@ -17530,6 +17612,8 @@ private final class AppController: NSObject, NSWindowDelegate {
         deleteSourceCheck.state = .on
         configurationChanged()
         guard !allowLossyCheck.isEnabled, allowLossyCheck.state == .off,
+              let deletionNotice = advancedWriteAlert(try request(), selectionCount: 1),
+              deletionNotice.informativeText.contains(localized("advanced.write.delete")),
               try request().outputEnvironment[lossyKey] == "0" else {
             throw HostError(message: "Source deletion cannot authorize lossy encoding")
         }

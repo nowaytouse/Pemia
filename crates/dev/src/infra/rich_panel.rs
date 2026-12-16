@@ -37,30 +37,9 @@ pub fn clear_screen() {
     }
 }
 
-/// Brand banner panel (mirrors Python `draw_header`).
+/// Show the version without promising a particular repair or quality policy.
 pub fn draw_banner(version: &str) {
-    let title = format!("MODERN FORMAT BOOST v{version}");
-    let width = 70usize;
-    if colors_enabled() {
-        println!();
-        println!("{BORDER}╭{}╮{RESET}", "─".repeat(width.saturating_sub(2)));
-        let pad = width.saturating_sub(title.len() + 2) / 2;
-        println!(
-            "{BORDER}│{RESET}{} {BOLD}{WHITE}{title}{RESET}{BORDER} │{RESET}",
-            " ".repeat(pad)
-        );
-        println!("{BORDER}│{RESET}  {DIM}PREMIUM MEDIA OPTIMIZER{RESET}{BORDER}│{RESET}");
-        println!(
-            "{BORDER}│{RESET}  {GREEN}-{RESET} {DIM}No Data Loss{RESET}   {GREEN}-{RESET} \
-             {DIM}Smart Conversion{RESET}   {GREEN}-{RESET} \
-             {DIM}Auto-Repair{RESET}{BORDER}│{RESET}"
-        );
-        println!("{BORDER}╰{}╯{RESET}", "─".repeat(width.saturating_sub(2)));
-    } else {
-        println!("\n=== {title} ===");
-        println!("PREMIUM MEDIA OPTIMIZER");
-        println!("- No Data Loss | Smart Conversion | Auto-Repair");
-    }
+    println!("\n=== Pemia v{version} ===");
     println!(
         "   {} Always keep a backup of your original media before optimization.\n",
         styled("WARNING:", RED)

@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- Show worker-confirmed run settings and separate optional repair attempts from permission to repair. The built-in guide explains the Advanced scope filter and how to test it on copies.
+- Show worker-confirmed run settings, scope counts and actual repair attempts. The built-in guide explains how to use Advanced processing on a previously processed folder.
+- Confirm source deletion and output replacement before an Advanced batch. Hidden developer controls cannot authorize replacement. Resuming a Photos import checks pending files against the current selection.
 - Read packet sizes and stream roles together. Advanced VID shares decoded frames for VMAF and chroma PSNR. Retries with a new native luma step can be rejected before measuring packet size. Surviving candidates still need full verification.
 - Avoid new QuickTime text aliases during MOV and MP4 delivery. Preserve the original tag groups, including distinct comments. Reuse byte-identical compressed JPEG XL XMP when merging a sidecar.
 - Refine quality boundaries on the encoder's parameter grid and check nearby points for size reversals. Advanced VID checks the active SVT-AV1 CRF and retries smaller movie candidates rejected solely for measured banding.

@@ -2,6 +2,8 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -419,12 +421,16 @@ fn record(
     Ok(())
 }
 
-fn verify_sources(marker: &WorkingCopyMarker, run_id: &str) -> Result<()> {
+fn verify_sources(
+    marker: &WorkingCopyMarker,
+    run_id: &str,
+    resume_sources: Option<&BTreeSet<&OsStr>>,
+) -> Result<()> {
     ensure!(
         marker.advanced_source_inputs.len() == marker.blake3_log.len(),
         "advanced source observations are incomplete"
     );
-    let assets: std::collections::HashMap<_, _> = marker
+    let mut assets: std::collections::HashMap<_, _> = marker
         .photos_imported_assets
         .iter()
         .map(|asset| (asset.rel_path.as_str(), asset))
@@ -439,13 +445,13 @@ fn verify_sources(marker: &WorkingCopyMarker, run_id: &str) -> Result<()> {
             .advanced_source_inputs
             .get(relative)
             .context("advanced source observation missing")?;
-        if recorded_run != run_id && entry.library_asset.is_some() {
+        if entry.library_asset.is_some() {
             let out_rel = entry
                 .out_rel
                 .as_deref()
                 .context("advanced output path missing")?;
             let asset = assets
-                .get(out_rel)
+                .remove(out_rel)
                 .context("previous Photos receipt missing")?;
             ensure!(
                 entry.library_asset.as_deref() == Some(entry.out.as_str())
@@ -456,10 +462,19 @@ fn verify_sources(marker: &WorkingCopyMarker, run_id: &str) -> Result<()> {
                         .is_some_and(|id| !id.is_empty()),
                 "previous Photos receipt is incomplete"
             );
-        } else {
-            pending.push(relative);
+            if recorded_run != run_id {
+                continue;
+            }
         }
+        // The importer enumerates the whole checkpoint. Unsubmitted outputs
+        // need fresh admission, even when their source bytes are unchanged.
+        ensure!(
+            resume_sources.is_none_or(|selected| selected.contains(OsStr::new(relative))),
+            "A saved Photos output is outside this run's selection. No new import or source cleanup was started. Check the input and regular-scope exclusions before resuming."
+        );
+        pending.push(relative);
     }
+    ensure!(assets.is_empty(), "unmatched previous Photos receipt");
     let paths: Vec<_> = pending
         .iter()
         .map(|relative| marker.src_dir.join(relative))
@@ -521,7 +536,7 @@ pub fn finish(
     output: &Path,
     delete_source: bool,
     converted_this_run: usize,
-    resume: bool,
+    resume_sources: Option<&BTreeSet<&OsStr>>,
     run_id: &str,
     extra: &impl Fn(&Path, &Path) -> Result<()>,
 ) -> Result<Receipt> {
@@ -533,7 +548,7 @@ pub fn finish(
         "advanced Photos cleanup intent changed"
     );
     ensure!(
-        if resume {
+        if resume_sources.is_some() {
             marker.blake3_log.len() >= converted_this_run
         } else {
             marker.blake3_log.len() == converted_this_run
@@ -546,10 +561,11 @@ pub fn finish(
             source_deleted: 0,
         });
     }
-    verify_sources(&marker, run_id)?;
+    verify_sources(&marker, run_id, resume_sources)?;
     let cleanup_requested = delete_source
         && (converted_this_run > 0
-            || (resume && super::advanced_local_delete::has_run_entries(&marker, run_id)));
+            || (resume_sources.is_some()
+                && super::advanced_local_delete::has_run_entries(&marker, run_id)));
     if cleanup_requested {
         // Discard local proofs before import. Only a fresh check with Photos custody can delete.
         super::advanced_local_delete::prepare_locked(&marker, run_id, extra)
@@ -575,7 +591,7 @@ pub fn finish(
                 .all(|asset| accepts_custody(asset, false)),
         "advanced Photos re-verification is incomplete"
     );
-    verify_sources(&marker, run_id)?;
+    verify_sources(&marker, run_id, resume_sources)?;
     let source_deleted = if cleanup_requested {
         let candidates_by_path: std::collections::HashMap<_, _> = candidates
             .iter()
@@ -651,17 +667,25 @@ mod tests {
                 library_asset: None,
             },
         );
-        assert!(verify_sources(&marker, "synthetic-run").is_err());
+        assert!(verify_sources(&marker, "synthetic-run", None).is_err());
         marker
             .advanced_source_inputs
             .insert("image.jpg".into(), ("synthetic-run".into(), inputs));
         // An unidentified source needs the actual output before choosing
         // the video or still-image presentation check.
-        assert!(verify_sources(&marker, "synthetic-run").is_err());
+        assert!(verify_sources(&marker, "synthetic-run", None).is_err());
         std::fs::write(&delivered, bytes)?;
-        verify_sources(&marker, "synthetic-run")?;
+        verify_sources(&marker, "synthetic-run", None)?;
+        let excluded = BTreeSet::new();
+        let sibling = BTreeSet::from([OsStr::new("other/image.jpg")]);
+        let selected = BTreeSet::from([OsStr::new("image.jpg")]);
+        for outside in [&excluded, &sibling] {
+            let error = verify_sources(&marker, "later-run", Some(outside)).unwrap_err();
+            assert!(error.to_string().contains("outside this run's selection"));
+        }
+        verify_sources(&marker, "later-run", Some(&selected))?;
         std::fs::write(&xmp, b"changed xmp")?;
-        assert!(verify_sources(&marker, "synthetic-run").is_err());
+        assert!(verify_sources(&marker, "later-run", Some(&selected)).is_err());
         std::fs::remove_file(&media)?;
         marker
             .blake3_log
@@ -676,10 +700,12 @@ mod tests {
                 photos_uuid: Some("synthetic-uuid".into()),
                 ..Default::default()
             });
-        verify_sources(&marker, "later-run")?;
-        assert!(verify_sources(&marker, "synthetic-run").is_err());
+        // A complete prior receipt may be reverified even if the source is
+        // gone, but an unpaired receipt cannot turn back into a pending import.
+        verify_sources(&marker, "later-run", Some(&excluded))?;
+        assert!(verify_sources(&marker, "synthetic-run", Some(&selected)).is_err());
         marker.photos_imported_assets.clear();
-        assert!(verify_sources(&marker, "later-run").is_err());
+        assert!(verify_sources(&marker, "later-run", Some(&excluded)).is_err());
         Ok(())
     }
 

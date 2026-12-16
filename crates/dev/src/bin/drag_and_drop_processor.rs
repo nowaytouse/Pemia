@@ -42,6 +42,7 @@ use foundation::batch::history_source_set::HISTORY_SOURCE_SET_EVENT;
 use foundation::infra::runtime_config::{FallbackPolicy, ToolPolicy, VidCodec};
 use foundation::process_lock::DirLock;
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -2033,6 +2034,26 @@ fn excluded_entire_input(plan: &Args, scan: &ContentScan) -> bool {
         && scan.vid_count == 0
 }
 
+// An empty resumed selection must not fall back to the previous task's inventory.
+fn resumed_photos_selection<'a>(plan: &Args, scan: &'a ContentScan) -> Option<BTreeSet<&'a OsStr>> {
+    (plan.resume || plan.retry).then(|| {
+        let filter = processing_filter(plan);
+        scan.entries
+            .iter()
+            .filter(|entry| {
+                entry.selected
+                    && !entry.regular_probe_failed
+                    && match entry.route {
+                        ScanRoute::Image => filter.accepts_image(),
+                        ScanRoute::Video => filter.accepts_video(),
+                        ScanRoute::Sidecar | ScanRoute::CopyOnly => false,
+                    }
+            })
+            .map(|entry| entry.relative_path.as_os_str())
+            .collect()
+    })
+}
+
 fn finish_standard_workers(
     project_root: &Path,
     session: Option<&AppSession>,
@@ -2080,7 +2101,7 @@ fn finish_standard_workers(
                     output,
                     plan.delete_source,
                     summary.total_succeeded(),
-                    plan.resume || plan.retry,
+                    resumed_photos_selection(plan, scan).as_ref(),
                     run_id,
                     &img::lossless_converter::verify_advanced_lossless_output,
                 );
@@ -3933,6 +3954,14 @@ fn run_drag_drop_inner(
 
     let mut first_error: Option<anyhow::Error> = None;
     let mut summary = PipelineSummary::default();
+    if foundation::delivery_codec_strategy::exclude_regular() {
+        let scope = serde_json::json!({
+            "excluded": scans.iter().map(|s| s.excluded_regular_count).sum::<usize>(),
+            "failed": scans.iter().map(|s| s.regular_probe_failures).sum::<usize>(),
+            "selected": scans.iter().map(|s| s.img_count + s.vid_count).sum::<usize>(),
+        });
+        println!("PEMIA_ADVANCED_SCOPE={scope}");
+    }
     for (plan, scan) in plans.iter().zip(&scans) {
         if scan.excluded_regular_count > 0 || scan.regular_probe_failures > 0 {
             let stats = ProcessorStats {
@@ -7292,6 +7321,13 @@ mod tests {
             assert!(
                 plan_routed_pipeline_commands(&args, Path::new("/repo"), &scan, false)?.is_empty()
             );
+            assert!(resumed_photos_selection(&args, &scan).is_none());
+            args.resume = true;
+            assert_eq!(
+                resumed_photos_selection(&args, &scan),
+                Some(BTreeSet::new())
+            );
+            args.resume = false;
         }
         let destination = tempfile::tempdir()?;
         foundation::advanced_local_delete::open(temp.path(), destination.path(), &image, true)?;
