@@ -67,6 +67,8 @@ The macOS build uses Homebrew codec libraries, including x264, vvenc, vvdec and 
 
 Use `"$SB" --stage` to inspect a signed candidate without installing it. With Smart Build 0.7 or newer, `"$SB" --stage --from-installed` can rebuild the candidate from the verified installed app after clearing `target` if the revision and all declared inputs still match.
 
-After a normal build with 0.8 or newer, `"$SB" --stage --from-installed=rust` can also preview Swift or resource edits when Rust inputs, recorded dependencies, toolchain and revision still match. Run a normal build to install changes. If installation was deferred after self-test, rerun the same build within an hour to retry with the verified candidate. Use `"$SB" --cache` to inspect local build state.
+From 0.8, `"$SB" --stage --from-installed=rust` can preview Swift and resource changes. With 0.9, run a normal build once after updating this workspace. Later builds can reuse verified independent workers from the signed app if Cargo outputs have been removed. An edit to a worker’s private Rust files can rebuild just that worker. Shared changes or missing evidence return the decision to Cargo. A revision-only change updates both bundle stamps. Repackaging still runs the full self-test and signature checks.
+
+Use `"$SB" --versions` to compare installations and `"$SB" --cache` to inspect local build state. If installation was deferred after self-test, rerun the same build within an hour to retry with the verified candidate.
 
 If this checkout already contains your trusted legacy Pemia.app, use `"$SB" --adopt` once in place of the first build. It checks the identity and signature, keeps the previous app under `.smart-build/` and prints its path. Keep that directory for the build receipt. See the [documentation map](docs/README.md), [training commands](docs/PYTHON_RUST_MIGRATION.md) and [license](LICENSE).
