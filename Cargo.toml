@@ -9,6 +9,11 @@ members = [
 exclude = ["crates/dev/dispatch2", "vendor/jxl-jbr"]
 resolver = "2"
 
+[workspace.metadata.smart-build]
+reuse-after-clean = true
+# Only the app and helper plists consume the Git revision.
+bundle-only-revision = true
+
 [workspace.lints.rust]
 internal_features = "allow"
 incomplete_features = "allow"

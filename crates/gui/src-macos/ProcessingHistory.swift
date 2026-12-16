@@ -4960,6 +4960,7 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
     private var newerButton = NSButton()
     private var outputPage: HistoryStore.Output?
     private var outputLoading = false
+    private var selfTestReaders: DispatchGroup?
     private var batchIssueResult: HistoryStore.BatchIssues?
     private var comparisonIssues: [HistoryStore.BatchIssues]?
     private var issueScanControl: HistoryStore.IssueScanControl?
@@ -6868,9 +6869,9 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
         outputLoading = true
         status.stringValue = localized("history.output.loading")
         updateActions()
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        DispatchQueue.global(qos: .utility).async(group: selfTestReaders) { [weak self, selfTestReaders] in
             let result = Swift.Result { try HistoryStore.output(for: entry, cursor: cursor, direction: direction, upperSnapshot: upper) }
-            DispatchQueue.main.async {
+            DispatchQueue.main.async(group: selfTestReaders) {
                 guard let self, self.outputGeneration == token, self.selected?.id == entry.id else { return }
                 self.outputLoading = false
                 switch result {
@@ -7087,9 +7088,9 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
         if detailMode.selectedSegment == 2 { failedStatusBase = localized("history.file_failure.loading") }
         status.stringValue = detail.string
         updateActions()
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        DispatchQueue.global(qos: .utility).async(group: selfTestReaders) { [weak self, selfTestReaders] in
             let result = Swift.Result { try HistoryStore.batchIssues(for: entry, control: control, ignoredOnly: ignoredOnly) }
-            DispatchQueue.main.async {
+            DispatchQueue.main.async(group: selfTestReaders) {
                 guard let self, self.issueGeneration == token, self.selected?.id == entry.id,
                       (ignoredOnly ? self.detailMode.selectedSegment == 4 : [2, 3].contains(self.detailMode.selectedSegment)), !control.isCancelled else { return }
                 self.issueScanControl = nil
@@ -8252,6 +8253,19 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
     }
 
     func validateOutputForSelfTest() throws {
+        let readers = DispatchGroup()
+        selfTestReaders = readers
+        defer { selfTestReaders = nil }
+        // A cancelled read can still enqueue a stale main-thread callback.
+        func drainReaders() throws {
+            let deadline = ProcessInfo.processInfo.systemUptime + 5
+            while readers.wait(timeout: .now()) == .timedOut {
+                guard ProcessInfo.processInfo.systemUptime < deadline else {
+                    throw HostError(message: "History readers did not finish after cancellation")
+                }
+                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+            }
+        }
         entries = try HistoryStore.load(directory: directory).entries.filter { $0.stamp == "output" }
             .sorted { ($0.context?.output_sequence ?? -1) < ($1.context?.output_sequence ?? -1) }
         applyFilter()
@@ -8276,7 +8290,7 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
         openLog()
         table.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
         showSelected()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        try drainReaders()
         guard !detail.string.contains("synthetic first failure") else { throw HostError(message: "Stale output replaced a new selection") }
         openLog()
         let nextDeadline = Date().addingTimeInterval(5)
@@ -8352,7 +8366,7 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
         olderOutput()
         table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
         showSelected()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        try drainReaders()
         guard outputFilter.selectedSegment == 0, detailMode.selectedSegment == 0, outputPage == nil,
               status.stringValue == localized("history.shown", displayed.count, entries.count),
               !detail.string.contains("synthetic next run") else {
@@ -8360,7 +8374,7 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
         }
         openLog()
         applyFilter()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        try drainReaders()
         guard outputPage == nil, detailMode.selectedSegment == 0 else {
             throw HostError(message: "History filtering accepted stale output")
         }
@@ -8398,7 +8412,7 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
         let selectionControl = issueScanControl!
         table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
         showSelected()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        try drainReaders()
         guard selectionControl.isCancelled, issueScanControl == nil, batchIssueResult == nil,
               detailMode.selectedSegment == 0, !detail.string.contains(localized("history.batch_issues.title")) else {
             throw HostError(message: "Changing selection did not cancel the issue reader or reject stale publication")
@@ -8407,7 +8421,7 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
         loadBatchIssues(entry: selected!)
         let closedControl = issueScanControl!
         windowWillClose(Notification(name: NSWindow.willCloseNotification, object: window))
-        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        try drainReaders()
         guard closedControl.isCancelled, issueScanControl == nil, batchIssueResult == nil else {
             throw HostError(message: "Closing History left an issue reader or published cancelled counts")
         }
@@ -10579,6 +10593,7 @@ func runProcessingHistorySelfTests() throws {
               let database else { throw HostError(message: "Unable to create synthetic history database") }
         defer { sqlite3_close(database) }
         let setup = """
+        BEGIN;
         DROP TABLE IF EXISTS history_removed_sessions_v1;
         DROP TABLE IF EXISTS history_output;
         DROP TABLE IF EXISTS history_events;
@@ -10589,7 +10604,6 @@ func runProcessingHistorySelfTests() throws {
         CREATE INDEX history_sessions_updated_at ON history_sessions(updated_at);
         \((2...3).contains(schema) ? "CREATE TABLE history_output(sequence INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES history_sessions(session_id), ts TEXT NOT NULL, pipeline TEXT NOT NULL, line TEXT NOT NULL); CREATE INDEX history_output_session_sequence ON history_output(session_id, sequence);" : "")
         PRAGMA user_version = \(schema);
-        BEGIN;
         """
         guard sqlite3_exec(database, setup, nil, nil, nil) == SQLITE_OK else {
             throw HostError(message: "Synthetic history schema failed")

@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- The native self-test prints timings for each group. Live diagnostics and history scans reuse the classification of repeated log text while still counting and validating each record.
+- Smart Build 0.9 can reuse independently verified workers after clearing Cargo outputs. The app and Photos helper receive the new revision even on a documentation-only commit.
+- The native self-test runs six read-only configuration checks alongside history tests and waits for cancelled readers to finish before checking the UI. It prints timings for each group. Live diagnostics and history scans reuse the classification of repeated log text while still counting and validating each record.
 
 - Packaging stamps the app and Photos helper with the Git revision. Documentation commits no longer trigger a full Rust rebuild. IMG and VID report their own binary fingerprints on explicit version queries.
 - Regular IMG checks the saved Photos library even when a failed-only retry names a specific task. History distinguishes conflicting PSD sidecars from unreadable XMP and explains how to retry.

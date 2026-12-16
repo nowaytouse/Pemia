@@ -3,6 +3,7 @@ import CoreServices
 import Darwin
 import Foundation
 import UserNotifications
+import os
 
 let isBackgroundSelfTest = CommandLine.arguments.contains("--self-test")
 
@@ -4638,12 +4639,12 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
                 height + max(24, row.cell(at: 1).contentView?.fittingSize.height ?? 24)
             } + CGFloat(max(0, visibleRows.count - 1)) * grid.rowSpacing
         }
-        tabHeight.constant = rowsHeight + 64
-        panel.contentView?.layoutSubtreeIfNeeded()
+        if tabHeight.constant != rowsHeight + 64 { tabHeight.constant = rowsHeight + 64 }
         let searchExtras: CGFloat = 36 + (searchResults.isHidden ? 0 : (searchHeight?.constant ?? 0) + 12)
             + (searchEmpty.isHidden ? 0 : 30)
         let extras: CGFloat = developerCheck.fittingSize.height + root.spacing + (status.isHidden ? 0 : 52) + searchExtras
-        panel.setContentSize(NSSize(width: 660, height: tabHeight.constant + 76 + extras))
+        let size = NSSize(width: 660, height: tabHeight.constant + 76 + extras)
+        if panel.contentView?.bounds.size != size { panel.setContentSize(size) }
         panel.contentView?.layoutSubtreeIfNeeded()
     }
 
@@ -7718,11 +7719,37 @@ func hasPartialProcessingSuccess(succeeded: [Int?], failed: [Int?], countsComple
     return successes > 0 && failures > 0
 }
 
+// Keep the same Foundation patterns for live output, history scans and privacy filtering.
+private struct DiagnosticPattern {
+    private let expression: NSRegularExpression?
+    private let pattern: String
+
+    private init(_ pattern: String) {
+        self.pattern = pattern
+        expression = try? NSRegularExpression(pattern: pattern)
+    }
+
+    func matches(_ text: String) -> Bool {
+        guard let expression else { return text.range(of: pattern, options: .regularExpression) != nil }
+        return expression.firstMatch(in: text, range: NSRange(location: 0, length: text.utf16.count)) != nil
+    }
+
+    static let verification = DiagnosticPattern(#"(?i)^(?:Integrity Issues:\s*[1-9]\d*|Integrity:(?!\s*(?:CLEAN|WARNINGS)\b)|\[GATE\s*\d+\s*\].*\bFAIL\b)"#)
+    static let fatal = DiagnosticPattern(#"(?i)^(?:\[FATAL\]|fatal(?: error)?:|thread .*panicked|panic:|No space left on device|Permission denied|database is (?:locked|corrupt)|SQLite.*(?:corrupt|malformed))"#)
+    static let failure = DiagnosticPattern(#"(?i)^\s*(?:\[(?:ERROR|FATAL|FAIL(?:ED)?)\s*\]|(?:Error|Failed|Fatal|错误|失败|エラー|失敗):|(?:Permission denied|No space left on device|exiting with failures)\b|\[Summary\]\s*.*\bfailed=[1-9]\d*(?:\s|$)|Integrity Issues:\s*[1-9]\d*|Integrity:(?!\s*(?:CLEAN|WARNINGS)\b)|\[GATE\s*\d+\s*\].*\bFAIL\b)"#)
+    static let warning = DiagnosticPattern(#"(?i)^\s*(?:\[WARN(?:ING)?\s*\]|(?:warning|警告):|Integrity:\s*WARNINGS\b)"#)
+    static let failureSymbol = DiagnosticPattern(#"^\s*(?:\[[^\]\r\n]{1,40}\]\s*)?(?:✗|❌)(?:\s|$)"#)
+    static let warningSymbol = DiagnosticPattern(#"^\s*(?:\[[^\]\r\n]{1,40}\]\s*)?(?:⚠️|⚠)(?:\s|$)"#)
+    static let exitSummary = DiagnosticPattern(#"(?i)^Error: fast-img exited with (?:code|status) \d+$"#)
+    static let result = DiagnosticPattern(#"(?i)(?:\[(?:DONE|SUMMARY|SUCCESS|OK)\]|^\s*(?:Success rate:|Integrity:|Integrity Issues:|Total time:)|^\s*✓)"#)
+    static let stage = DiagnosticPattern(#"(?i)^\s*(?:ERR:\s*)?(?:#|\[(?:SCAN|COPY|ENCODE|VERIFY|CHECK|IMPORT|SKIP|RETAIN|RESTORE|RESUME|FINAL|STATS|ARCHIVE|PROGRESS|PHASE)\s*\])"#)
+    static let diagnosticLevel = DiagnosticPattern(#"(?i)^\s*(?:INF|INFO|DBG|DEBUG|TRACE)\b"#)
+}
+
 private func hasMandatoryVerificationFailure(_ line: String) -> Bool {
     let raw = LogTone.message(line)
     if let count = countStatusValue(in: raw), !["MATCH", "EXPLAINED"].contains(count.uppercased()) { return true }
-    return raw.range(of: #"(?i)^(?:Integrity Issues:\s*[1-9]\d*|Integrity:(?!\s*(?:CLEAN|WARNINGS)\b)|\[GATE\s*\d+\s*\].*\bFAIL\b)"#,
-                     options: .regularExpression) != nil
+    return DiagnosticPattern.verification.matches(raw)
 }
 
 func isReceiptStorageFailure(_ message: String) -> Bool {
@@ -7754,8 +7781,7 @@ private func hasSeriousProcessingDiagnostic(_ line: String) -> Bool {
         with: "", options: [.regularExpression, .caseInsensitive])
     return isReceiptStorageFailure(raw) || hasMandatoryVerificationFailure(raw)
         || raw.hasPrefix("PEMIA_DELIVERY_MISMATCH:")
-        || raw.range(of: #"(?i)^(?:\[FATAL\]|fatal(?: error)?:|thread .*panicked|panic:|No space left on device|Permission denied|database is (?:locked|corrupt)|SQLite.*(?:corrupt|malformed))"#,
-                     options: .regularExpression) != nil
+        || DiagnosticPattern.fatal.matches(raw)
         || raw.hasPrefix("[LOG] final processing summary write failed:")
         || raw.hasPrefix("write final processing summary")
 }
@@ -8538,14 +8564,14 @@ enum DisplayPrivacy {
         if let count = countStatusValue(in: raw) {
             return count.uppercased() == "MATCH" ? nil : count.uppercased() == "EXPLAINED" ? .warning : .failure
         }
-        if raw.range(of: #"(?i)^\s*(?:\[(?:ERROR|FATAL|FAIL(?:ED)?)\s*\]|(?:Error|Failed|Fatal|错误|失败|エラー|失敗):|(?:Permission denied|No space left on device|exiting with failures)\b|\[Summary\]\s*.*\bfailed=[1-9]\d*(?:\s|$)|Integrity Issues:\s*[1-9]\d*|Integrity:(?!\s*(?:CLEAN|WARNINGS)\b)|\[GATE\s*\d+\s*\].*\bFAIL\b)"#, options: .regularExpression) != nil
+        if DiagnosticPattern.failure.matches(raw)
             || hasSeriousProcessingDiagnostic(raw) { return .failure }
         if let diagnostic = LogTone.workerDiagnostic(raw) { return diagnostic.tone }
-        if raw.range(of: #"(?i)^\s*(?:\[WARN(?:ING)?\s*\]|(?:warning|警告):|Integrity:\s*WARNINGS\b)"#, options: .regularExpression) != nil { return .warning }
+        if DiagnosticPattern.warning.matches(raw) { return .warning }
         if LogTone.isQuarantineGateResult(raw) { return .warning }
-        if raw.range(of: #"^\s*(?:\[[^\]\r\n]{1,40}\]\s*)?(?:✗|❌)(?:\s|$)"#, options: .regularExpression) != nil { return .failure }
+        if DiagnosticPattern.failureSymbol.matches(raw) { return .failure }
         // String regex uses graphemes: both literal forms must require a warning symbol.
-        if raw.range(of: #"^\s*(?:\[[^\]\r\n]{1,40}\]\s*)?(?:⚠️|⚠)(?:\s|$)"#, options: .regularExpression) != nil { return .warning }
+        if DiagnosticPattern.warningSymbol.matches(raw) { return .warning }
         return nil
     }
 }
@@ -8620,7 +8646,7 @@ enum LogTone: Equatable {
         if line.hasPrefix(HistoryFileFailure.prefix) { return .muted }
         if line == "WARNING: Always keep a backup of your original media before optimization." { return .muted }
         if line.hasPrefix("Error:"), isQuarantineWrapperSummary(line) { return .muted }
-        if line.range(of: #"(?i)^Error: fast-img exited with (?:code|status) \d+$"#, options: .regularExpression) != nil {
+        if DiagnosticPattern.exitSummary.matches(line) {
             return .muted
         }
         // The stderr transport prefix is not evidence of an error.
@@ -8628,9 +8654,9 @@ enum LogTone: Equatable {
             return count.uppercased() == "MATCH" ? .result : count.uppercased() == "EXPLAINED" ? .warning : .failure
         }
         if let diagnostic = DisplayPrivacy.problemTone(line) { return diagnostic }
-        if line.range(of: #"(?i)(?:\[(?:DONE|SUMMARY|SUCCESS|OK)\]|^\s*(?:Success rate:|Integrity:|Integrity Issues:|Total time:)|^\s*✓)"#, options: .regularExpression) != nil { return .result }
-        if line.range(of: #"(?i)^\s*(?:ERR:\s*)?(?:#|\[(?:SCAN|COPY|ENCODE|VERIFY|CHECK|IMPORT|SKIP|RETAIN|RESTORE|RESUME|FINAL|STATS|ARCHIVE|PROGRESS|PHASE)\s*\])"#, options: .regularExpression) != nil { return .stage }
-        if line.range(of: #"(?i)^\s*(?:INF|INFO|DBG|DEBUG|TRACE)\b"#, options: .regularExpression) != nil { return .muted }
+        if DiagnosticPattern.result.matches(line) { return .result }
+        if DiagnosticPattern.stage.matches(line) { return .stage }
+        if DiagnosticPattern.diagnosticLevel.matches(line) { return .muted }
         return .normal
     }
 
@@ -12276,6 +12302,8 @@ private final class AppController: NSObject, NSWindowDelegate {
 
     private func appendPresentation(_ text: String, to storage: NSMutableAttributedString, replace: Bool) {
         let visible = storage === (privacyEnabled ? privateLogPresentation : fullLogPresentation) ? logView.textStorage : nil
+        visible?.beginEditing()
+        defer { visible?.endEditing() }
         if replace {
             storage.setAttributedString(NSAttributedString(string: ""))
             visible?.setAttributedString(NSAttributedString(string: ""))
@@ -12415,7 +12443,8 @@ private final class AppController: NSObject, NSWindowDelegate {
         let minimumHeight = max(360, ceil(mainLayout.fittingSize.height) + 48)
         let height = logDetailsExpanded ? max(current.height, mainWindowContentSize.height, minimumHeight) : minimumHeight
         let size = NSSize(width: width, height: height)
-        window.contentMinSize = NSSize(width: minimumWidth, height: minimumHeight)
+        let minimum = NSSize(width: minimumWidth, height: minimumHeight)
+        if window.contentMinSize != minimum { window.contentMinSize = minimum }
         if current != size { window.setContentSize(size) }
     }
 
@@ -17590,6 +17619,37 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+// Keep AppKit on the main thread while one worker checks the six read-only CLI requests.
+@MainActor
+private func checkHistoryAndSettings(_ settings: MediaSettings, cache: MediaSettings) throws
+    -> (configured: [EffectiveRuntimeSettings], cache: [EffectiveRuntimeSettings]) {
+    let requests = [settings, cache].map { value in
+        [
+            ("img", value.runtimeArguments(fast: true, inheritedOnly: false)),
+            ("vid", value.videoRuntimeArguments(inheritedOnly: false)),
+            ("img", value.runtimeArguments(fast: false, inheritedOnly: false)),
+        ]
+    }
+    let result = OSAllocatedUnfairLock(initialState: Result<[[EffectiveRuntimeSettings]], Error>?.none)
+    let group = DispatchGroup()
+    DispatchQueue.global(qos: .userInitiated).async(group: group) {
+        let values = Result {
+            try requests.map { probes in
+                try probes.map { tool, arguments in
+                    try queryRuntimeSettings(arguments: ["--no-config"] + arguments, tool: tool)
+                }
+            }
+        }
+        result.withLock { $0 = values }
+    }
+    let history = Result { try runProcessingHistorySelfTests() }
+    group.wait()
+    try history.get()
+    guard let values = result.withLock({ $0 }) else { throw HostError(message: "Missing settings results") }
+    let checked = try values.get()
+    return (checked[0], checked[1])
+}
+
 @MainActor
 private func runSelfTest() -> Int32 {
     var start = ProcessInfo.processInfo.systemUptime
@@ -17641,8 +17701,6 @@ private func runSelfTest() -> Int32 {
             guard error.localizedDescription == localized("preflight.too_large") else { throw error }
         }
         measured("preflight")
-        try runProcessingHistorySelfTests()
-        measured("history")
         let sourceDocument: [String: Any] = [
             "config": ["img": ["jpeg_effort": 9, "jxl_distance": 0.0]],
             "sources": ["img.jpeg_effort": "CLI", "img.jxl_distance": "default"],
@@ -17778,8 +17836,13 @@ private func runSelfTest() -> Int32 {
                 == ["--photos-backend", "native", "--photos-native-batch-size", "200", "--preserve-folder-structure=false"],
               try configured.mediaSettings.arguments(operation: .restoreJpeg, processing: .imagesOnly).isEmpty
         else { throw HostError(message: "Media settings leaked across processing modes") }
-        let effective = try queryRuntimeSettings(arguments: ["--no-config"]
-            + configured.mediaSettings.runtimeArguments(fast: true, inheritedOnly: false))
+        var cacheSettings = MediaSettings()
+        cacheSettings.values = [.cacheMaxBytes: "123456789", .cacheTtlSeconds: "654321"]
+        measured("arguments")
+        let checks = try checkHistoryAndSettings(configured.mediaSettings, cache: cacheSettings)
+        measured("history-and-settings-probes")
+        let probes = checks.configured
+        let effective = probes[0]
         guard effective["img.jpeg_effort"] == "9", effective["img.jxl_effort"] == "7",
               effective.sourceChain["img.jxl_effort"]?.last == "CLI", effective["img.allow_database"] == "false",
               effective["img.fallback_policy"] == "strict", effective["tools.policy"] == "single",
@@ -17794,8 +17857,7 @@ private func runSelfTest() -> Int32 {
               effective.sourceChain["photos.native_batch_size"]?.last == "CLI" else {
             throw HostError(message: "GUI settings do not match the effective backend configuration")
         }
-        let videoEffective = try queryRuntimeSettings(arguments: ["--no-config"]
-            + configured.mediaSettings.videoRuntimeArguments(inheritedOnly: false), tool: "vid")
+        let videoEffective = probes[1]
         guard videoEffective["vid.codec"] == "av1", videoEffective.sources["vid.codec"] == "CLI",
               videoEffective["vid.force_ms_ssim_long"] == "false",
               videoEffective.sourceChain["vid.force_ms_ssim_long"] == ["default", "CLI"],
@@ -17805,8 +17867,7 @@ private func runSelfTest() -> Int32 {
               (try videoEffective.originDescription(key: "execution.error_mode", guiOverride: true)).contains("CLI (GUI)") else {
             throw HostError(message: "Video settings do not match the effective backend configuration")
         }
-        let imageEffective = try queryRuntimeSettings(arguments: ["--no-config"]
-            + configured.mediaSettings.runtimeArguments(fast: false, inheritedOnly: false))
+        let imageEffective = probes[2]
         guard imageEffective["execution.error_mode"] == "log-and-continue",
                imageEffective["img.fallback_policy"] == "repair", imageEffective["tools.policy"] == "fallback",
                imageEffective["img.jxl_distance"] == "0.25", imageEffective["img.jxl_effort"] == "8",
@@ -17824,8 +17885,6 @@ private func runSelfTest() -> Int32 {
               !configured.mediaSettings.runtimeArguments(fast: true, inheritedOnly: true).contains("--error-mode") else {
             throw HostError(message: "Failure query arguments lost per-mode overrides or invented inherited policies")
         }
-        var cacheSettings = MediaSettings()
-        cacheSettings.values = [.cacheMaxBytes: "123456789", .cacheTtlSeconds: "654321"]
         let cacheArguments = ["--cache-max-bytes", "123456789", "--cache-ttl-seconds", "654321"]
         for mode in [OperationMode.adjacent, .fastImgJxl, .fastImgAvif, .fastVid] {
             guard try cacheSettings.arguments(operation: mode, processing: .videosOnly) == cacheArguments else {
@@ -17838,12 +17897,7 @@ private func runSelfTest() -> Int32 {
               cacheSettings.videoRuntimeArguments(inheritedOnly: true).isEmpty else {
             throw HostError(message: "Cache overrides leaked into inherited config or restoration")
         }
-        for (tool, arguments) in [
-            ("img", cacheSettings.runtimeArguments(fast: false, inheritedOnly: false)),
-            ("img", cacheSettings.runtimeArguments(fast: true, inheritedOnly: false)),
-            ("vid", cacheSettings.videoRuntimeArguments(inheritedOnly: false)),
-        ] {
-            let resolved = try queryRuntimeSettings(arguments: ["--no-config"] + arguments, tool: tool)
+        for resolved in checks.cache {
             guard resolved["cache.path_tree_max_bytes"] == "123456789",
                   resolved["cache.path_tree_ttl_seconds"] == "654321",
                   resolved.sources["cache.path_tree_max_bytes"] == "CLI",
