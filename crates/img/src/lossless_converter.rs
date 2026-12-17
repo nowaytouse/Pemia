@@ -113,14 +113,33 @@ impl std::fmt::Display for JxlDirectEncodeError {
 
 impl std::error::Error for JxlDirectEncodeError {}
 
-fn copy_original_on_skip(input: &Path, options: &ConvertOptions) -> Result<Option<PathBuf>> {
+fn retain_rejected_image(
+    input: &Path,
+    input_size: u64,
+    options: &ConvertOptions,
+    reason: &str,
+    reason_id: &str,
+) -> Result<TaskResult> {
+    let original = fs::symlink_metadata(input)?;
+    if !original.is_file() || original.len() != input_size || input_size == 0 {
+        return Err(ImgQualityError::ConversionError(
+            "Cannot confirm retained input after candidate rejection".into(),
+        ));
+    }
+    // Search has ended. Every selected file needs a counterpart in a separate
+    // output tree even when Apple compatibility excluded it from early fallback.
     foundation::copy_on_skip_or_fail(
         input,
         options.output_dir.as_deref(),
         options.base_dir.as_deref(),
         options.verbose(),
     )
-    .map_err(|e| ImgQualityError::ConversionError(e.to_string()))
+    .map_err(|e| ImgQualityError::ConversionError(e.to_string()))?;
+    trace::no_candidate();
+    mark_as_processed(input);
+    Ok(TaskResult::skipped_custom(
+        input, input_size, reason, reason_id,
+    ))
 }
 
 fn cleanup_temp_output(temp_output: &Path, _input: &Path) {
@@ -398,10 +417,14 @@ fn commit_with_size_check(
     ).inspect_err(|_| trace::selected().reason("verification_failed"))?;
     if let Some(reason) = sample_rejection {
         trace::selected().reason("sample_limit");
-        let retained =
-            TaskResult::skipped_with_fallback(input, options, &reason, "no_qualifying_candidate")?;
-        trace::no_candidate();
-        return Ok(CommitOutcome::Skipped(retained));
+        return retain_rejected_image(
+            input,
+            input_size,
+            options,
+            &reason,
+            "no_qualifying_candidate",
+        )
+        .map(CommitOutcome::Skipped);
     }
     if let Some(skipped) = rejected {
         trace::selected().size_if_missing(output_size, "file");
@@ -5685,16 +5708,14 @@ fn jxl_avif_handoff_exhausted_result(
             JXL_AVIF_HANDOFF_EXHAUSTED_REASON,
         ))
     } else {
-        copy_original_on_skip(input, options)?;
         trace::selected().reason("no_saving");
-        trace::no_candidate();
-        mark_as_processed(input);
-        Ok(TaskResult::skipped_custom(
+        retain_rejected_image(
             input,
             input_size,
+            options,
             "Skipped: JXL fallback and AVIF handoff did not produce an acceptable output; source preserved",
             JXL_AVIF_HANDOFF_EXHAUSTED_REASON,
-        ))
+        )
     }
 }
 
@@ -11394,7 +11415,9 @@ exec "$0.real" "$@"
 
     #[test]
     fn final_avif_handoff_exhaustion_never_delivers_the_baseline_jxl() {
-        let input = Path::new("/tmp/source.jpg");
+        let dir = tempdir().unwrap();
+        let input = &dir.path().join("source.jpg");
+        fs::write(input, [0; 1_000]).unwrap();
         let normal = ConvertOptions::default();
         let skipped = jxl_avif_handoff_exhausted_result(input, 1_000, &normal)
             .expect("normal exhaustion should preserve source");
@@ -11419,6 +11442,36 @@ exec "$0.real" "$@"
             failed.skip_reason.as_deref(),
             Some(JXL_AVIF_HANDOFF_EXHAUSTED_REASON)
         );
+    }
+
+    #[test]
+    fn apple_compat_retains_rejected_tiff_for_local_integrity() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("src");
+        let input = source.join("album/test.tiff");
+        fs::create_dir_all(input.parent().unwrap()).unwrap();
+        fs::write(&input, b"fixture").unwrap();
+        let out = dir.path().join("out");
+        let mut options = ConvertOptions {
+            base_dir: Some(source),
+            output_dir: Some(out.clone()),
+            ..Default::default()
+        };
+        options.flags.insert(ConvertFlags::APPLE_COMPAT);
+        let reject = |size| {
+            retain_rejected_image(
+                &input,
+                size,
+                &options,
+                "sample limit",
+                "no_qualifying_candidate",
+            )
+        };
+        assert!(reject(6).is_err());
+        let result = reject(7).unwrap();
+        assert!(result.skipped && result.output_path.is_none());
+        assert_eq!(fs::read(out.join("album/test.tiff")).unwrap(), b"fixture");
+        assert_eq!(fs::read(&input).unwrap(), b"fixture");
     }
 
     #[test]

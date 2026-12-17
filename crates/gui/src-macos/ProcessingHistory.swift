@@ -5319,8 +5319,15 @@ private final class HistoryCandidatePanel: NSWindowController, NSTableViewDataSo
             table.deselectAll(nil)
             table.reloadData()
             if !rows.isEmpty {
-                let row = loaded.trace.rows.lastIndex { $0.w == true }
-                    ?? (loaded.trace.route == "no_candidate" ? rows.count - 1 : 0)
+                let row: Int
+                if loaded.trace.route == "no_candidate" {
+                    // A later size probe can follow a fully scored rejection.
+                    row = loaded.trace.rows.lastIndex {
+                        $0.r == "sample_limit" || $0.vmaf != nil || $0.similarity != nil
+                    } ?? (rows.count - 1)
+                } else {
+                    row = loaded.trace.rows.lastIndex { $0.w == true } ?? 0
+                }
                 table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
                 table.scrollRowToVisible(row)
             }
@@ -5370,7 +5377,8 @@ private final class HistoryCandidatePanel: NSWindowController, NSTableViewDataSo
              '{"v":1,"route":"encoded","source":105,"omitted":0,"rows":[{"n":1,"c":"jxl","p":"pixel","ms":4,"b":103,"u":"payload","e":1,"d":0,"r":"larger"},
               {"n":2,"c":"jxl","p":"pixel","ms":5,"b":101,"u":"payload","e":2,"d":0,"r":"smallest","proof":"pixels","w":true}]}'),
             ('planned-xmp', 'run-planned-img', 5, 'call-6', 'vid',
-             '{"v":1,"route":"no_candidate","omitted":2,"rows":[{"n":3,"c":"av1","p":"final","ms":2,"preset":"4","crf":12.25,"u":"file","ssim":0.98,"vmaf":81,"vmaf_min":86,"r":"vmaf_low"}]}'),
+             '{"v":1,"route":"no_candidate","omitted":2,"rows":[{"n":3,"c":"av1","p":"final","ms":2,"preset":"4","crf":12.25,"u":"file","ssim":0.98,"vmaf":81,"vmaf_min":86,"r":"vmaf_low"},
+              {"n":4,"c":"av1","p":"final","ms":2,"b":148,"r":"oversize"}]}'),
             ('planned-xmp', 'run-planned-img', 6, 'call-7', 'vid',
              '{"v":1,"route":"failed","omitted":0,"rows":[{"n":1,"c":"private","p":"private","ms":2,"preset":"private","u":"private","b":1,"r":"private"}]}');
         """
@@ -5395,7 +5403,7 @@ private final class HistoryCandidatePanel: NSWindowController, NSTableViewDataSo
               panel.heading.stringValue.contains("105"), panel.rows[0].contains(localized("history.candidates.no_score")),
               !panel.heading.stringValue.contains("a.png") else { throw HostError(message: "Candidate selection was not preserved") }
         panel.render(.success(vid))
-        guard panel.table.numberOfRows == 1, panel.detail.string.contains("CRF 12.25"),
+        guard panel.table.numberOfRows == 2, panel.table.selectedRow == 0, panel.detail.string.contains("CRF 12.25"),
               panel.detail.string.contains("VMAF 81.0 (≥ 86.0)"), !panel.detail.string.contains("CAMBI"),
               panel.detail.string.contains(localized("history.candidates.reason.vmaf_low")),
               panel.heading.stringValue.contains(localized("history.candidates.route.no_candidate")),
