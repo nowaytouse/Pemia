@@ -15,6 +15,7 @@ struct Trace {
     count: u64,
     rows: Vec<Value>,
     source_bytes: Option<u64>,
+    no_candidate: bool,
 }
 
 #[derive(Default, Copy, Clone, Debug, PartialEq, Eq)]
@@ -42,6 +43,7 @@ impl Trace {
         if !self.rows.iter().any(|r| r["n"] == id.0) {
             return;
         }
+        self.no_candidate = false;
         for row in &mut self.rows {
             if row["n"] == id.0 {
                 row["w"] = true.into();
@@ -54,7 +56,24 @@ impl Trace {
     }
 
     fn payload(&self) -> Value {
-        json!({"v": 1, "rows": self.rows, "omitted": self.count - self.rows.len() as u64, "source": self.source_bytes})
+        let mut value = json!({"v": 1, "rows": self.rows, "omitted": self.count - self.rows.len() as u64, "source": self.source_bytes});
+        if self.no_candidate {
+            value["no_candidate"] = true.into();
+        }
+        value
+    }
+}
+
+/// Only the worker's confirmed skip can turn this observation into a history outcome.
+pub fn no_candidate() {
+    if let Some(mut trace) = ACTIVE.get().and_then(|m| m.lock().ok()) {
+        trace.no_candidate = true;
+        for row in &mut trace.rows {
+            if row["w"] == true {
+                row["w"] = false.into();
+                row["r"] = "quality_failed".into();
+            }
+        }
     }
 }
 
@@ -108,10 +127,28 @@ pub struct Scores {
     pub max_delta: Option<f64>,
     pub vmaf_harmonic: Option<f64>,
     pub peer: Option<f64>,
+    pub bias_r: Option<f64>,
+    pub bias_g: Option<f64>,
+    pub bias_b: Option<f64>,
+    pub delta_p95: Option<f64>,
+    pub local_change: Option<f64>,
+    pub delta_e76: Option<f64>,
+    pub color_samples: Option<f64>,
+    pub edge_loss: Option<f64>,
+    pub ramp_breaks: Option<f64>,
+    pub checked_frames: Option<f64>,
+    pub worst_frame: Option<f64>,
+    pub frame_p95: Option<f64>,
+    pub frame_peak: Option<f64>,
+    pub bias_y: Option<f64>,
+    pub bias_u: Option<f64>,
+    pub bias_v: Option<f64>,
+    pub vid_edge_loss: Option<f64>,
+    pub full_scan: Option<f64>,
 }
 
 impl Scores {
-    const fn fields(self) -> [(&'static str, Option<f64>); 20] {
+    const fn fields(self) -> [(&'static str, Option<f64>); 38] {
         [
             ("ssim", self.ssim),
             ("ms_ssim", self.ms_ssim),
@@ -133,6 +170,24 @@ impl Scores {
             ("max_delta", self.max_delta),
             ("vmaf_harmonic", self.vmaf_harmonic),
             ("peer", self.peer),
+            ("bias_r", self.bias_r),
+            ("bias_g", self.bias_g),
+            ("bias_b", self.bias_b),
+            ("delta_p95", self.delta_p95),
+            ("local_change", self.local_change),
+            ("delta_e76", self.delta_e76),
+            ("color_samples", self.color_samples),
+            ("edge_loss", self.edge_loss),
+            ("ramp_breaks", self.ramp_breaks),
+            ("checked_frames", self.checked_frames),
+            ("worst_frame", self.worst_frame),
+            ("frame_p95", self.frame_p95),
+            ("frame_peak", self.frame_peak),
+            ("bias_y", self.bias_y),
+            ("bias_u", self.bias_u),
+            ("bias_v", self.bias_v),
+            ("vid_edge_loss", self.vid_edge_loss),
+            ("full_scan", self.full_scan),
         ]
     }
 
@@ -334,6 +389,7 @@ fn valid_row(row: &Value) -> bool {
                         | "oversize"
                         | "encode_failed"
                         | "quality_failed"
+                        | "sample_limit"
                         | "banding"
                         | "verification_failed"
                         | "superseded"
@@ -414,6 +470,11 @@ pub fn for_history(payload: &str, route: &str) -> Option<String> {
         return None;
     }
     let mut value: Value = serde_json::from_str(payload).ok()?;
+    let rejected = match value.as_object_mut()?.remove("no_candidate") {
+        None => false,
+        Some(Value::Bool(true)) => true,
+        _ => return None,
+    };
     let rows = value["rows"].as_array()?;
     let total = value["omitted"].as_u64()?.checked_add(rows.len() as u64)?;
     let source = value.get("source")?;
@@ -446,7 +507,12 @@ pub fn for_history(payload: &str, route: &str) -> Option<String> {
             }
         }
     }
-    value["route"] = route.into();
+    value["route"] = if rejected && !selected && route == "skipped" {
+        "no_candidate"
+    } else {
+        route
+    }
+    .into();
     let result = value.to_string();
     (result.len() <= MAX_BYTES).then_some(result)
 }
@@ -492,6 +558,25 @@ mod tests {
         assert_eq!(selected["vmaf"], 95.0);
         assert!(selected.get("cambi").is_none());
         assert_eq!(selected["w"], true);
+    }
+
+    #[test]
+    fn measured_rejection_never_overrides_worker_failure_or_missing_receipt() {
+        let mut t = Trace {
+            no_candidate: true,
+            ..Default::default()
+        };
+        t.record(json!({"c":"jxl","p":"distance","ms":4,"u":"payload","r":"sample_limit","max_delta":2,"bias_b":-0.9}));
+        let route = |t: &Trace, outcome| {
+            let record = for_history(&t.payload().to_string(), outcome).unwrap();
+            serde_json::from_str::<Value>(&record).unwrap()["route"].clone()
+        };
+        assert_eq!(route(&t, "skipped"), "no_candidate");
+        for status in ["failed", "unconfirmed", "ignored", "original", "encoded"] {
+            assert_eq!(route(&t, status), status);
+        }
+        t.select(Id(1), "highest_quality");
+        assert_eq!(route(&t, "skipped"), "skipped");
     }
 
     #[test]

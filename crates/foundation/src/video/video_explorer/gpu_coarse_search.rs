@@ -1384,20 +1384,22 @@ struct ExploreQualityVerifier<'a> {
     flags: GpuSearchFlags,
 }
 
-fn measured_quality_pair(
-    input: &Path,
-    output: &Path,
-    sample_rate: usize,
-    trial: trace::Id,
-) -> Result<super::ssim_calculator::VideoMeasurements> {
-    let measured = super::ssim_calculator::quality_pair(input, output, sample_rate)?;
+fn record_quality_pair(trial: trace::Id, measured: &super::ssim_calculator::VideoMeasurements) {
     trial.score(Scores {
         vmaf: measured.mean,
         psnr_u: measured.chroma.map(|(u, _)| u),
         psnr_v: measured.chroma.map(|(_, v)| v),
+        checked_frames: measured.checked_frames,
+        worst_frame: measured.worst_frame,
+        frame_p95: measured.frame_p95,
+        frame_peak: measured.frame_peak,
+        bias_y: measured.bias_y,
+        bias_u: measured.bias_u,
+        bias_v: measured.bias_v,
+        vid_edge_loss: measured.vid_edge_loss,
+        full_scan: measured.full_scan,
         ..Scores::default()
     });
-    Ok(measured)
 }
 
 impl ExploreQualityVerifier<'_> {
@@ -1588,7 +1590,9 @@ impl ExploreQualityVerifier<'_> {
             crate::infra::static_logs::messages::LABEL_PHASE_3,
             "Measuring final-product VMAF-Y and PSNR-UV (search metrics are telemetry only)..."
         );
-        let measured = measured_quality_pair(self.input, self.output, sample_rate, trial)?;
+        let measured =
+            super::ssim_calculator::final_quality_pair(self.input, self.output, sample_rate)?;
+        record_quality_pair(trial, &measured);
         let vmaf_y = measured
             .mean
             .zip(measured.harmonic)
@@ -3642,7 +3646,8 @@ impl<'a> CpuFineTuneSession<'a> {
     }
 
     fn probe_quality_pair(&self) -> Result<super::ssim_calculator::QualityPair> {
-        let probe = measured_quality_pair(self.input, self.output, 6, self.current_trial())?;
+        let probe = super::ssim_calculator::quality_pair(self.input, self.output, 6)?;
+        record_quality_pair(self.current_trial(), &probe);
         Ok((probe.mean, probe.chroma))
     }
 
@@ -5717,6 +5722,12 @@ impl<'a> CpuFineTuneSession<'a> {
                 return Ok((primary, parameter_reason));
             }
         };
+        if !verified_finalist(&primary) && !verified_finalist(&other) {
+            anyhow::ensure!(
+                other.measured_quality_rejection() || other.measured_size_rejection(),
+                "Alternative candidate verification was incomplete"
+            );
+        }
         let decision = compare_finalist_limits(
             &mut primary,
             self.current_trial(),
@@ -5742,6 +5753,10 @@ impl<'a> CpuFineTuneSession<'a> {
                 self.output,
             ) {
                 neighbor.product.trial.reason("verification_failed");
+                anyhow::ensure!(
+                    verified_finalist(&primary),
+                    "Failed to promote verified video candidate"
+                );
                 return Ok((primary, parameter_reason));
             }
             let previous = self.current_trial();
@@ -5886,11 +5901,11 @@ impl<'a> CpuFineTuneSession<'a> {
                 self.final_output_preset,
             )
         }) {
-            let (result, banding) = self.verify_finalist(&candidate, source, verifier)?;
+            let (result, _) = self.verify_finalist(&candidate, source, verifier)?;
             if !verified_finalist(&result) {
                 anyhow::ensure!(
-                    banding && result.enhanced_verify_fail_reason.is_none(),
-                    "Stored candidate at CRF {crf:.2} failed non-banding verification"
+                    result.measured_quality_rejection() || result.measured_size_rejection(),
+                    "Stored candidate at CRF {crf:.2} lacks complete verification"
                 );
                 return Ok(None);
             }
@@ -5922,12 +5937,13 @@ impl<'a> CpuFineTuneSession<'a> {
                 let id = self.current_trial();
                 id.reason("verification_failed");
                 let mut result = self.build_result(crf, size, source, self.output, false)?;
-                let banding = verifier.verify(&mut result, self.encoder, id)?;
-                if result.quality_passed.is_passed() {
+                verifier.verify(&mut result, self.encoder, id)?;
+                let result = seal_finalist(result, id);
+                if verified_finalist(&result) {
                     return Ok(Some(result));
                 }
                 anyhow::ensure!(
-                    banding && result.enhanced_verify_fail_reason.is_none(),
+                    result.measured_quality_rejection() || result.measured_size_rejection(),
                     "CRF {crf:.2} verification stopped: {}",
                     result
                         .quality_passed

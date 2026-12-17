@@ -4934,6 +4934,8 @@ private struct CandidateTrace: Decodable {
         let ssim, ms_ssim, vmaf, psnr_u, psnr_v, cambi, cambi_source, cambi_added, similarity: Double?
         let vmaf_min, psnr_u_min, psnr_v_min, cambi_max, similarity_min: Double?
         let luma_min, pixel_changes, pixel_count, max_delta, vmaf_harmonic, peer: Double?
+        let bias_r, bias_g, bias_b, delta_p95, local_change, delta_e76, color_samples, edge_loss, ramp_breaks: Double?
+        let checked_frames, worst_frame, frame_p95, frame_peak, bias_y, bias_u, bias_v, vid_edge_loss, full_scan: Double?
 
         private func number(_ value: Double) -> String {
             let rounded = (value * 1_000_000).rounded() / 1_000_000
@@ -4991,6 +4993,36 @@ private struct CandidateTrace: Decodable {
             return values.isEmpty ? localized("history.candidates.no_score") : values.joined(separator: " · ")
         }
 
+        var observations: [String] {
+            var lines: [String] = []
+            if let r = bias_r, let g = bias_g, let b = bias_b {
+                lines.append(localized("history.candidates.rgb_bias", number(r), number(g), number(b)))
+            }
+            if let delta_p95, let local_change {
+                lines.append(localized("history.candidates.local_change", number(delta_p95), number(100 * local_change)))
+            }
+            if let delta_e76, let count = color_samples.flatMap(UInt64.init(exactly:)) {
+                lines.append(localized("history.candidates.color_estimate", number(delta_e76), String(count)))
+            }
+            if let edge_loss {
+                lines.append(localized("history.candidates.edge_loss", number(100 * edge_loss)))
+            }
+            if let jumps = ramp_breaks.flatMap(UInt64.init(exactly:)) {
+                lines.append(localized("history.candidates.ramp_breaks", String(jumps)))
+            }
+            if let count = checked_frames.flatMap(UInt64.init(exactly:)),
+               let index = worst_frame.flatMap(UInt64.init(exactly:)), index > 0, index <= count,
+               let frame_p95, let frame_peak {
+                lines.append(localized("history.candidates.frame_scan", String(count), number(frame_p95),
+                                       number(frame_peak), String(index)))
+                if let y = bias_y, let u = bias_u, let v = bias_v, let vid_edge_loss {
+                    lines.append(localized("history.candidates.video_bias", number(y), number(u), number(v), number(vid_edge_loss)))
+                }
+                if full_scan == 1 { lines.append(localized("history.candidates.full_scan")) }
+            }
+            return lines
+        }
+
         var explanation: String? {
             if let index = peer.flatMap(Int.init(exactly:)), index > 0, index != n {
                 return localized("history.candidates.peer_detail", String(index))
@@ -5009,7 +5041,7 @@ private struct CandidateTrace: Decodable {
                            "no_saving", "larger", "tie_higher_effort", "screened", "lower_quality", "contour",
                            "vmaf_low", "chroma_low", "ssim_low", "metrics_missing", "added_banding",
                            "measured_better", "measured_tie", "measured_fallback", "measured_lower",
-                           "vmaf_dips", "peer_pass", "peer_low", "tradeoff", "tradeoff_lower"]
+                           "vmaf_dips", "peer_pass", "peer_low", "tradeoff", "tradeoff_lower", "sample_limit"]
             let probe = r == "tested" && ["probe", "gpu", "sample"].contains(p)
             let reason = probe ? localized("history.candidates.locator") :
                 (reasons.contains(r) ? localized("history.candidates.reason.\(r)") : localized("history.candidates.no_reason"))
@@ -5021,7 +5053,7 @@ private struct CandidateTrace: Decodable {
     }
 
     var outcome: String {
-        let key = ["encoded", "failed", "skipped", "ignored", "original"].contains(route) ? route : "unconfirmed"
+        let key = ["encoded", "failed", "skipped", "ignored", "original", "no_candidate"].contains(route) ? route : "unconfirmed"
         return localized("history.candidates.route.\(key)")
     }
 }
@@ -5123,7 +5155,7 @@ private final class HistoryCandidatePanel: NSWindowController, NSTableViewDataSo
     private let jump = NSTextField()
     private let heading = NSTextField(labelWithString: "")
     private let note = NSTextField(wrappingLabelWithString: "")
-    private let detail = NSTextField(wrappingLabelWithString: "")
+    private let detail = NSTextView()
     private var page: CandidatePage?
     private var rows: [[String]] = []
     private var request: UUID?
@@ -5191,9 +5223,22 @@ private final class HistoryCandidatePanel: NSWindowController, NSTableViewDataSo
         scroll.borderType = .bezelBorder
         scroll.documentView = table
 
+        let evidenceScroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 960, height: 144))
+        evidenceScroll.hasVerticalScroller = true
+        evidenceScroll.autohidesScrollers = true
+        detail.isEditable = false
         detail.isSelectable = true
+        detail.isRichText = false
+        detail.drawsBackground = false
         detail.font = HistoryLayout.bodyFont
-        detail.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        detail.textContainerInset = NSSize(width: 6, height: 5)
+        detail.autoresizingMask = [.width]
+        detail.isHorizontallyResizable = false
+        detail.isVerticallyResizable = true
+        detail.textContainer?.widthTracksTextView = true
+        detail.setAccessibilityLabel(localized("history.candidates.scores"))
+        detail.frame = evidenceScroll.contentView.bounds
+        evidenceScroll.documentView = detail
         note.font = HistoryLayout.smallFont
         note.textColor = .secondaryLabelColor
         note.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -5203,7 +5248,7 @@ private final class HistoryCandidatePanel: NSWindowController, NSTableViewDataSo
         let footer = NSStackView(views: [note, close])
         footer.orientation = .horizontal
         footer.distribution = .fill
-        let root = NSStackView(views: [navigation, scroll, detail, footer])
+        let root = NSStackView(views: [navigation, scroll, evidenceScroll, footer])
         root.orientation = .vertical
         root.alignment = .leading
         root.spacing = 12
@@ -5213,7 +5258,10 @@ private final class HistoryCandidatePanel: NSWindowController, NSTableViewDataSo
             view.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -32).isActive = true
         }
         scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 120).isActive = true
-        detail.heightAnchor.constraint(greaterThanOrEqualToConstant: 38).isActive = true
+        evidenceScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 76).isActive = true
+        let height = evidenceScroll.heightAnchor.constraint(equalToConstant: 144)
+        height.priority = .defaultHigh
+        height.isActive = true
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -5271,7 +5319,8 @@ private final class HistoryCandidatePanel: NSWindowController, NSTableViewDataSo
             table.deselectAll(nil)
             table.reloadData()
             if !rows.isEmpty {
-                let row = loaded.trace.rows.lastIndex { $0.w == true } ?? 0
+                let row = loaded.trace.rows.lastIndex { $0.w == true }
+                    ?? (loaded.trace.route == "no_candidate" ? rows.count - 1 : 0)
                 table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
                 table.scrollRowToVisible(row)
             }
@@ -5297,12 +5346,16 @@ private final class HistoryCandidatePanel: NSWindowController, NSTableViewDataSo
         }
         let evidence = try JSONDecoder().decode([CandidateTrace.Trial].self, from: Data(#"""
         [
-            {"n":1,"c":"jxl","p":"reuse","ms":3,"r":"highest_quality","proof":"bounded","pixel_changes":7,"pixel_count":128,"max_delta":1,"ssim":0.9998,"luma_min":0.957},
-            {"n":2,"c":"hevc","p":"final","ms":4,"r":"peer_pass","vmaf":96,"vmaf_harmonic":95.1,"vmaf_min":94,"peer":3}
+            {"n":1,"c":"jxl","p":"reuse","ms":3,"r":"highest_quality","proof":"bounded","pixel_changes":7,"pixel_count":128,"max_delta":1,"ssim":0.9998,"luma_min":0.957,"bias_r":-0.5,"bias_g":0,"bias_b":0.5,"delta_e76":0.01234,"color_samples":128},
+            {"n":2,"c":"hevc","p":"final","ms":4,"r":"peer_pass","vmaf":96,"vmaf_harmonic":95.1,"vmaf_min":94,"peer":3,"checked_frames":65,"worst_frame":32,"frame_peak":9,"frame_p95":0.25,"full_scan":1}
         ]
         """#.utf8))
         guard evidence[0].scores.contains(localized("history.candidates.pixels_changed", "7", "128", "1")),
               evidence[0].scores.contains("0.957"),
+              evidence[0].observations.first?.contains("-0.5") == true,
+              evidence[0].observations.last?.contains("0.01234") == true,
+              evidence[1].observations.first?.contains("32") == true,
+              evidence[1].observations.last == localized("history.candidates.full_scan"),
               evidence[1].scores.contains("95.1"), evidence[1].explanation == localized("history.candidates.peer_detail", "3"),
               evidence[1].cells.contains(localized("history.candidates.reason.peer_pass")) else {
             throw HostError(message: "Per-file quality evidence missing from candidate history")
@@ -5317,7 +5370,7 @@ private final class HistoryCandidatePanel: NSWindowController, NSTableViewDataSo
              '{"v":1,"route":"encoded","source":105,"omitted":0,"rows":[{"n":1,"c":"jxl","p":"pixel","ms":4,"b":103,"u":"payload","e":1,"d":0,"r":"larger"},
               {"n":2,"c":"jxl","p":"pixel","ms":5,"b":101,"u":"payload","e":2,"d":0,"r":"smallest","proof":"pixels","w":true}]}'),
             ('planned-xmp', 'run-planned-img', 5, 'call-6', 'vid',
-             '{"v":1,"route":"failed","omitted":2,"rows":[{"n":3,"c":"av1","p":"final","ms":2,"preset":"4","crf":12.25,"u":"file","ssim":0.98,"vmaf":81,"vmaf_min":86,"r":"vmaf_low"}]}'),
+             '{"v":1,"route":"no_candidate","omitted":2,"rows":[{"n":3,"c":"av1","p":"final","ms":2,"preset":"4","crf":12.25,"u":"file","ssim":0.98,"vmaf":81,"vmaf_min":86,"r":"vmaf_low"}]}'),
             ('planned-xmp', 'run-planned-img', 6, 'call-7', 'vid',
              '{"v":1,"route":"failed","omitted":0,"rows":[{"n":1,"c":"private","p":"private","ms":2,"preset":"private","u":"private","b":1,"r":"private"}]}');
         """
@@ -5337,14 +5390,15 @@ private final class HistoryCandidatePanel: NSWindowController, NSTableViewDataSo
         let panel = HistoryCandidatePanel(entry: entry, privacy: true)
         panel.render(.success(img))
         guard panel.table.numberOfRows == 2, panel.table.selectedRow == 1,
-              panel.detail.stringValue.contains("E2"), panel.detail.stringValue.contains("101 B"),
-              panel.detail.stringValue.contains("5 ms"), panel.detail.stringValue.contains(localized("history.candidates.proof.pixels")),
+              panel.detail.string.contains("E2"), panel.detail.string.contains("101 B"),
+              panel.detail.string.contains("5 ms"), panel.detail.string.contains(localized("history.candidates.proof.pixels")),
               panel.heading.stringValue.contains("105"), panel.rows[0].contains(localized("history.candidates.no_score")),
               !panel.heading.stringValue.contains("a.png") else { throw HostError(message: "Candidate selection was not preserved") }
         panel.render(.success(vid))
-        guard panel.table.numberOfRows == 1, panel.detail.stringValue.contains("CRF 12.25"),
-              panel.detail.stringValue.contains("VMAF 81.0 (≥ 86.0)"), !panel.detail.stringValue.contains("CAMBI"),
-              panel.detail.stringValue.contains(localized("history.candidates.reason.vmaf_low")),
+        guard panel.table.numberOfRows == 1, panel.detail.string.contains("CRF 12.25"),
+              panel.detail.string.contains("VMAF 81.0 (≥ 86.0)"), !panel.detail.string.contains("CAMBI"),
+              panel.detail.string.contains(localized("history.candidates.reason.vmaf_low")),
+              panel.heading.stringValue.contains(localized("history.candidates.route.no_candidate")),
               panel.note.stringValue.contains(localized("history.candidates.omitted", "2")) else {
             throw HostError(message: "Candidate history lost scores or confused rejection and selection")
         }
@@ -5353,14 +5407,14 @@ private final class HistoryCandidatePanel: NSWindowController, NSTableViewDataSo
     private func updateDetail() {
         let row = table.selectedRow
         guard rows.indices.contains(row), let page else {
-            detail.stringValue = ""
-            detail.setAccessibilityLabel("")
+            detail.string = ""
             return
         }
         let summary = rows[row].dropLast().joined(separator: "   ·   ")
         let explanation = page.trace.rows[row].explanation
-        detail.stringValue = [summary, rows[row].last, explanation].compactMap { $0 }.joined(separator: "\n")
-        detail.setAccessibilityLabel(detail.stringValue)
+        let lines = [summary, rows[row].last, explanation].compactMap { $0 } + page.trace.rows[row].observations
+        detail.string = lines.joined(separator: "\n")
+        detail.scrollRangeToVisible(NSRange(location: 0, length: 0))
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }

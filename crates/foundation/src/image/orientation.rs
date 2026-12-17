@@ -1037,12 +1037,22 @@ fn diff_bounded_jxl_samples(
     let mut changed_pixels = 0usize;
     let mut max_delta = 0u8;
     let mut mismatch = None;
-    for (source, decoded) in reference
+    let pixels = reference.as_bytes().len() / channels;
+    let mut evidence = if trial == crate::candidate_trace::Id::default() {
+        None
+    } else {
+        super::image_metrics::bounded::ColorEvidence::new(reference.width(), pixels)
+    };
+    for (i, (source, decoded)) in reference
         .as_bytes()
         .chunks_exact(channels)
         .zip(output.as_bytes().chunks_exact(channels))
+        .enumerate()
     {
         let hidden = alpha.is_some_and(|a| source[a] == 0);
+        if let Some(audit) = &mut evidence {
+            audit.observe(i, source, decoded, hidden);
+        }
         let mut changed = false;
         for (channel, (&expected, &actual)) in source.iter().zip(decoded).enumerate() {
             let delta = expected.abs_diff(actual);
@@ -1059,24 +1069,27 @@ fn diff_bounded_jxl_samples(
         }
         changed_pixels += usize::from(changed);
     }
-    if trial != crate::candidate_trace::Id::default() {
-        let ssim = super::image_metrics::candidate_luma_ssim(reference, output);
-        trial.score(crate::candidate_trace::Scores {
-            ssim: ssim.map(|s| s.0),
-            luma_min: ssim.map(|s| s.1),
+    if let Some(audit) = evidence {
+        let mut scores = crate::candidate_trace::Scores {
             pixel_changes: Some(crate::numeric_cast::usize_to_f64(changed_pixels)),
-            pixel_count: Some(crate::numeric_cast::usize_to_f64(
-                reference.as_bytes().len() / channels,
-            )),
+            pixel_count: Some(crate::numeric_cast::usize_to_f64(pixels)),
             max_delta: Some(f64::from(max_delta)),
             ..Default::default()
-        });
+        };
+        audit.finish(&mut scores);
+        if let Some((mean, minimum)) =
+            super::image_metrics::candidate_luma_ssim(reference, output, &mut scores)
+        {
+            scores.ssim = Some(mean);
+            scores.luma_min = Some(minimum);
+        }
+        trial.score(scores);
     }
     if let Some(mismatch) = mismatch {
         return Ok(mismatch);
     }
     tracing::info!(target: "orientation_pixel_diff", samples = reference.as_bytes().len(), changed_samples,
-        max_delta = u8::from(changed_samples != 0), "Final bounded JXL sample comparison passed");
+        max_delta, "Final bounded JXL sample comparison passed");
     Ok(PixelDiffResult::Match)
 }
 

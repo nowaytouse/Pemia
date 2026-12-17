@@ -51,65 +51,6 @@ fn required_tool_available(name: &str) -> bool {
     foundation::common_utils::resolve_tool_path(name).is_some()
 }
 
-struct AnimatedFinalGateFailureDecision {
-    label: &'static str,
-    message: String,
-    reason_code: &'static str,
-}
-
-impl AnimatedFinalGateFailureDecision {
-    fn inspect_and_log(input: &Path, explore_result: &foundation::ExploreResult) -> Self {
-        let ultimate_contract = explore_result.uses_ultimate_quality_contract();
-        let quality_summary = if ultimate_contract {
-            foundation::media_conversion_gate::explore_ultimate_summary_display(
-                explore_result.ultimate_quality_summary(),
-                &format!("animated final gate {}", input.display()),
-            )
-        } else {
-            foundation::media_conversion_gate::explore_ms_ssim_score_display(
-                explore_result.ms_ssim_score,
-                &format!("animated final gate {}", input.display()),
-            )
-        };
-
-        foundation::media_conversion_gate::explore_quality_gate_audit(
-            "explore_quality_final_gate",
-            input,
-            format!(
-                "{} summary: {quality_summary}",
-                foundation::infra::static_logs::messages::QUALITY_GATE_FAILED
-            ),
-        );
-
-        let label = if ultimate_contract {
-            foundation::infra::static_logs::messages::LABEL_3D_QUALITY_GATE_FAILED
-        } else {
-            foundation::infra::static_logs::messages::LABEL_QUALITY_TARGET_FAILED
-        };
-
-        Self {
-            label,
-            message: if ultimate_contract {
-                format!("Failed: 3D quality gate failed ({quality_summary})")
-            } else {
-                format!(
-                    "Failed: MS-SSIM {quality_summary} below target {:.2}",
-                    foundation::constants::VIDEO_QUALITY_GATE_THRESHOLD
-                )
-            },
-            reason_code: "quality_gate_failed",
-        }
-    }
-
-    fn emit_summary(&self) {
-        foundation::media_conversion_gate::explore_quality_skip_summary_audit(
-            self.label,
-            foundation::infra::static_logs::messages::PROTECTING_ORIGINAL,
-            foundation::infra::static_logs::messages::DISCARDING_OUTPUT,
-        );
-    }
-}
-
 fn probe_video_streams(input: &Path) -> Result<Vec<VideoStreamInfo>> {
     let command = foundation::FfprobeBuilder::new()
         .input(input)
@@ -1675,44 +1616,37 @@ pub fn convert_to_mp4_matched(
     // including candidates admitted by the Apple compatibility policy.
     let pipeline_ok =
         explore_result.pipeline_acceptable(options.match_quality(), options.explore());
-    let quality_or_compat_ok = pipeline_ok
-        || (options.apple_compat()
-            && !explore_result.uses_ultimate_quality_contract()
-            && explore_result
-                .ssim
-                .is_some_and(|s| s >= foundation::constants::ACCEPTABLE_MIN_SSIM));
-
-    if !quality_or_compat_ok || explore_result.enhanced_verify_fail_reason.is_some() {
+    let size_only = explore_result.measured_size_rejection();
+    let size_fallback = options.apple_compat()
+        && size_only
+        && !explore_result.uses_ultimate_quality_contract()
+        && explore_result
+            .ssim
+            .is_some_and(|s| s >= foundation::constants::ACCEPTABLE_MIN_SSIM);
+    if !(pipeline_ok || size_fallback)
+        || explore_result.enhanced_verify_fail_reason.is_some()
+        || !explore_result.perceptual_quality_met()
+        || explore_result.measured_quality_rejection()
+    {
         let decision = ExploreGateRejectionDecision::inspect_and_log(input, &explore_result);
         decision.emit_summary();
-
-        return if decision.failed {
-            failed_with_fallback_owned(
+        if decision.failed {
+            return failed_with_fallback_owned(
                 input,
                 options,
                 decision.message,
                 "quality_failed".to_string(),
-            )
+            );
+        }
+        let reason = if size_only {
+            "size_gate"
         } else {
-            skipped_with_fallback_owned(input, options, decision.message, "size_gate".to_string())
+            "quality_gate"
         };
-    }
-
-    let final_gate_block = if options.match_quality() {
-        !explore_result.perceptual_quality_met()
-    } else {
-        explore_result.perceptual_quality_failed()
-    };
-    if final_gate_block {
-        let decision = AnimatedFinalGateFailureDecision::inspect_and_log(input, &explore_result);
-        decision.emit_summary();
-
-        return failed_with_fallback_owned(
-            input,
-            options,
-            decision.message,
-            decision.reason_code.to_string(),
-        );
+        let retained =
+            skipped_with_fallback_owned(input, options, decision.message, reason.to_owned())?;
+        crate::conversion_api::record_no_candidate(input, input_size, size_only)?;
+        return Ok(retained);
     }
 
     if let Some(skip) = publish_animation(input, &temp_output, &output, options)? {
@@ -2494,7 +2428,13 @@ mod tests {
             quality_passed: foundation::types::CheckResult::Failed(
                 "Pure media not smaller than input".to_string(),
             ),
+            size_target_met: foundation::types::CheckResult::Failed(
+                "Pure media not smaller than input".into(),
+            ),
             ssim: Some(0.99_f64),
+            ssim_all: Some(0.99),
+            ms_ssim_score: Some(0.99),
+            ms_ssim_passed: foundation::types::CheckResult::Passed,
             actual_min_ssim: 0.95,
             input_pure_media_size: 1_000_000,
             output_pure_media_size: 1_100_000,
@@ -2507,12 +2447,9 @@ mod tests {
 
         assert_eq!(
             decision.message,
-            "Skipped: Pure media not smaller than input"
+            "Skipped: No qualifying candidate. Pure media not smaller than input. Original retained"
         );
-        assert_eq!(
-            decision.label,
-            foundation::infra::static_logs::messages::LABEL_QUALITY_FAIL
-        );
+        assert_eq!(decision.label, "No qualifying candidate");
         assert!(!decision.failed);
         assert!(!decision.message.contains("total file"));
     }

@@ -849,6 +849,61 @@ impl ExploreResult {
         }
     }
 
+    // Only final measurements can turn a rejected encode into a normal retention.
+    fn measured_final_product(&self) -> bool {
+        if self.used_fallback
+            || self.enhanced_verify_fail_reason.is_some()
+            || self.input_pure_media_size == 0
+            || self.output_pure_media_size == 0
+            || !(self.size_target_met.is_passed() || self.size_target_met.is_failed())
+        {
+            return false;
+        }
+        if self.uses_ultimate_quality_contract() {
+            return self
+                .vmaf_y_score
+                .zip(self.vmaf_mean)
+                .is_some_and(|(score, mean)| {
+                    precision::is_valid_vmaf_y(score)
+                        && precision::is_valid_vmaf_y(mean)
+                        && score <= mean
+                })
+                && self
+                    .psnr_uv_score
+                    .is_some_and(|(u, v)| u.is_finite() && v.is_finite() && u >= 0.0 && v >= 0.0)
+                && [self.cambi_score, self.cambi_source, self.cambi_added]
+                    .into_iter()
+                    .all(|s| s.is_some_and(precision::is_valid_cambi));
+        }
+        self.ssim.is_some_and(precision::is_valid_ssim)
+            && self.ssim_all.is_some_and(precision::is_valid_ssim)
+            && self.ms_ssim_score.is_some_and(precision::is_valid_ssim)
+            && precision::is_valid_ssim(self.actual_min_ssim)
+    }
+
+    /// Includes relative finalist rejection and excludes missing or invalid evidence.
+    #[must_use]
+    pub fn measured_quality_rejection(&self) -> bool {
+        self.measured_final_product()
+            && (self.perceptual_quality_failed()
+                || (!self.uses_ultimate_quality_contract()
+                    && self.ms_ssim_passed.is_passed()
+                    && self.ssim.is_some_and(|s| s < self.actual_min_ssim)))
+    }
+
+    /// Only a completed quality check may classify an oversized output as a size-only miss.
+    #[must_use]
+    pub fn measured_size_rejection(&self) -> bool {
+        self.size_target_met.is_failed()
+            && self.measured_final_product()
+            && if self.uses_ultimate_quality_contract() {
+                self.ultimate_quality_passed.is_passed() && self.passes_ultimate_limits()
+            } else {
+                self.ms_ssim_passed.is_passed()
+                    && self.ssim.is_some_and(|s| s >= self.actual_min_ssim)
+            }
+    }
+
     /// Whether the explore output has a smaller pure-media payload than the input.
     #[must_use]
     pub fn size_compression_met(&self) -> bool {
@@ -6556,6 +6611,38 @@ mod prop_tests_v69 {
             result.quality_passed.is_passed(),
             "lossless integrity path must not be rejected by SSIM presence or confidence gates"
         );
+    }
+
+    #[test]
+    fn only_conclusive_final_scores_allow_candidate_rejection() {
+        let mut result = ExploreResult {
+            input_pure_media_size: 100,
+            output_pure_media_size: 90,
+            size_target_met: CheckResult::Passed,
+            quality_passed: CheckResult::Failed("quality".into()),
+            ultimate_mode: true,
+            ultimate_quality_passed: CheckResult::Failed("banding".into()),
+            vmaf_mean: Some(98.0),
+            vmaf_y_score: Some(97.0),
+            psnr_uv_score: Some((42.0, 43.0)),
+            cambi_source: Some(0.1),
+            cambi_score: Some(2.6),
+            cambi_added: Some(2.5),
+            ..Default::default()
+        };
+        assert!(result.measured_quality_rejection());
+        assert!(!result.measured_size_rejection());
+        result.enhanced_verify_fail_reason = Some("timeline".into());
+        assert!(!result.measured_quality_rejection());
+        result.enhanced_verify_fail_reason = None;
+        result.vmaf_mean = None;
+        assert!(!result.measured_quality_rejection());
+        result.vmaf_mean = Some(98.0);
+        result.cambi_added = Some(f64::NAN);
+        assert!(!result.measured_quality_rejection());
+        result.cambi_added = Some(2.5);
+        result.psnr_uv_score = None;
+        assert!(!result.measured_quality_rejection());
     }
 
     #[test]

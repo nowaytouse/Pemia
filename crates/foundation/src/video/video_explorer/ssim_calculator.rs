@@ -8,6 +8,9 @@ use crate::builder_base::ToolBuilder;
 use std::path::Path;
 
 mod small;
+mod temporal;
+
+pub(super) use temporal::final_quality_pair;
 
 fn common_even_metric_dimensions(
     input_width: u32,
@@ -540,10 +543,20 @@ pub fn calculate_vmaf_y(
 
 pub(super) type QualityPair = (Option<f64>, Option<(f64, f64)>);
 
+#[derive(Default)]
 pub(super) struct VideoMeasurements {
     pub mean: Option<f64>,
     pub harmonic: Option<f64>,
     pub chroma: Option<(f64, f64)>,
+    pub checked_frames: Option<f64>,
+    pub worst_frame: Option<f64>,
+    pub frame_p95: Option<f64>,
+    pub frame_peak: Option<f64>,
+    pub bias_y: Option<f64>,
+    pub bias_u: Option<f64>,
+    pub bias_v: Option<f64>,
+    pub vid_edge_loss: Option<f64>,
+    pub full_scan: Option<f64>,
 }
 
 pub(super) fn quality_pair(
@@ -554,12 +567,13 @@ pub(super) fn quality_pair(
     measure_vmaf(input, output, sample_rate, true)
 }
 
-fn measure_vmaf(
-    input: &Path,
-    output: &Path,
+fn metric_graph(
+    target_width: u32,
+    target_height: u32,
     sample_rate: usize,
     chroma: bool,
-) -> anyhow::Result<VideoMeasurements> {
+    temporal: bool,
+) -> String {
     let sample_filter = if sample_rate > 1 {
         format!("select='not(mod(n\\,{sample_rate}))',setpts=N/FRAME_RATE/TB,")
     } else {
@@ -567,9 +581,12 @@ fn measure_vmaf(
     };
 
     let n_threads = num_cpus_capped();
-    let (target_width, target_height) = resolve_common_metric_dimensions(input, output)?;
-
-    // Preserve the input order for each metric while sharing the same decoded frames.
+    // The final check forks before sampling. Locator probes only run the original graph.
+    let (a, b, log, terminal) = if temporal {
+        ("split[proxy0],", "split[proxy1],", "vmaf.json", ",nullsink")
+    } else {
+        ("", "", "/dev/stdout", "")
+    };
     let normalize =
         format!("{sample_filter}scale={target_width}:{target_height}:flags=bicubic,format=yuv420p");
     let (dis, reference, psnr) = if chroma {
@@ -577,12 +594,21 @@ fn measure_vmaf(
     } else {
         ("", "", "")
     };
-    let filter = format!(
-        "[0:v]{normalize}{dis}[dis];[1:v]{normalize}{reference}[ref];\
+    format!(
+        "[0:v]{a}{normalize}{dis}[dis];[1:v]{b}{normalize}{reference}[ref];\
          [dis][ref]libvmaf=shortest=true:ts_sync_mode=nearest:\
-         n_threads={n_threads}:log_fmt=json:log_path=/dev/stdout{psnr}",
-    );
+         n_threads={n_threads}:log_fmt=json:log_path={log}{terminal}{psnr}{terminal}"
+    )
+}
 
+fn measure_vmaf(
+    input: &Path,
+    output: &Path,
+    sample_rate: usize,
+    chroma: bool,
+) -> anyhow::Result<VideoMeasurements> {
+    let (target_width, target_height) = resolve_common_metric_dimensions(input, output)?;
+    let filter = metric_graph(target_width, target_height, sample_rate, chroma, false);
     let result = crate::ffmpeg_builder::FfmpegBuilder::new()
         .arg("-xerror")
         .arg("-nostats")
@@ -615,6 +641,7 @@ fn measure_vmaf(
                     mean,
                     harmonic,
                     chroma: uv,
+                    ..Default::default()
                 });
             }
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -929,33 +956,67 @@ fn parse_psnr_uv(
     Ok(channel(" u:")?.zip(channel(" v:")?))
 }
 
-// libvmaf pools the harmonic mean with a +1 offset so a zero frame is representable.
 fn vmaf_sample_means(stdout: &str) -> anyhow::Result<(f64, f64)> {
-    let root: serde_json::Value = serde_json::from_str(stdout)?;
-    let frames = root["frames"]
-        .as_array()
-        .filter(|a| !a.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("No VMAF frame evidence"))?;
-    let mut sum = 0.0;
-    let mut inverse = 0.0;
-    for (i, frame) in frames.iter().enumerate() {
-        // The select filter runs before libvmaf, so frameNum is the sampled stream's index.
-        anyhow::ensure!(
-            frame["frameNum"].as_u64() == Some(u64::try_from(i)?),
-            "Missing VMAF frame at index {i}"
-        );
-        let value = frame["metrics"]["vmaf"]
-            .as_f64()
-            .and_then(super::precision::seal_vmaf_y)
-            .ok_or_else(|| anyhow::anyhow!("Invalid VMAF at frame index {i}"))?;
-        sum += value;
-        inverse += (1.0 + value).recip();
+    vmaf_scores(stdout.as_bytes()).map(|(mean, harmonic, _)| (mean, harmonic))
+}
+
+// Decode one frame at a time, even on a full rescore of a long clip.
+fn vmaf_scores(reader: impl std::io::Read) -> anyhow::Result<(f64, f64, usize)> {
+    use serde::{
+        Deserialize,
+        de::{self, Error as _},
+    };
+    #[derive(Deserialize)]
+    struct Frame {
+        #[serde(rename = "frameNum")]
+        index: usize,
+        metrics: Metric<f64>,
     }
-    let n = crate::numeric_cast::usize_to_f64(frames.len());
-    let pooled = &root["pooled_metrics"]["vmaf"];
-    let mean = pooled["mean"]
-        .as_f64()
-        .and_then(super::precision::seal_vmaf_y)
+    #[derive(Deserialize)]
+    struct Metric<T> {
+        vmaf: T,
+    }
+    #[derive(Deserialize)]
+    struct Pooled {
+        mean: f64,
+    }
+    #[derive(Deserialize)]
+    struct Report {
+        #[serde(deserialize_with = "read_frames")]
+        frames: (usize, f64, f64),
+        pooled_metrics: Metric<Pooled>,
+    }
+    fn read_frames<'de, D: de::Deserializer<'de>>(d: D) -> Result<(usize, f64, f64), D::Error> {
+        struct Frames;
+        impl<'de> de::Visitor<'de> for Frames {
+            type Value = (usize, f64, f64);
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("ordered VMAF frames")
+            }
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let (mut count, mut sum, mut inverse) = (0, 0., 0.);
+                while let Some(frame) = seq.next_element::<Frame>()? {
+                    // Selection happens before libvmaf, so this is the sampled stream's index.
+                    if frame.index != count {
+                        return Err(A::Error::custom("Missing VMAF frame"));
+                    }
+                    let value = super::precision::seal_vmaf_y(frame.metrics.vmaf)
+                        .ok_or_else(|| A::Error::custom("Invalid frame VMAF"))?;
+                    count += 1;
+                    sum += value;
+                    // libvmaf uses a +1 offset to include zero-score frames.
+                    inverse += (1. + value).recip();
+                }
+                Ok((count, sum, inverse))
+            }
+        }
+        d.deserialize_seq(Frames)
+    }
+    let report: Report = serde_json::from_reader(reader)?;
+    let (count, sum, inverse) = report.frames;
+    anyhow::ensure!(count > 0, "No VMAF frame evidence");
+    let n = crate::numeric_cast::usize_to_f64(count);
+    let mean = super::precision::seal_vmaf_y(report.pooled_metrics.vmaf.mean)
         .ok_or_else(|| anyhow::anyhow!("Invalid pooled VMAF"))?;
     // JSON rounds both per-frame and pooled values to six decimal places.
     anyhow::ensure!(
@@ -963,7 +1024,7 @@ fn vmaf_sample_means(stdout: &str) -> anyhow::Result<(f64, f64)> {
         "Inconsistent VMAF sample mean"
     );
     let harmonic = ((n / inverse - 1.0) * 1e6).round() / 1e6;
-    Ok((mean, harmonic.clamp(0.0, mean)))
+    Ok((mean, harmonic.clamp(0.0, mean), count))
 }
 
 fn parse_vmaf_mean_from_json(stdout: &str) -> anyhow::Result<Option<f64>> {

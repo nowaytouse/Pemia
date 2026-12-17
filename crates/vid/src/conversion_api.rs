@@ -125,6 +125,11 @@ fn task_result_to_conversion_output(
     }
 
     if result.skipped {
+        // A carried-over original can have a nonempty output path and size.
+        let strategy = ConversionStrategy {
+            target: TargetVideoFormat::Skip,
+            ..strategy
+        };
         let output_path = result.output_path.unwrap_or_else(|| {
             foundation::media_conversion_gate::delivery_pipeline_batch_audit(
                 "animated_task_skip_missing_output_path",
@@ -215,153 +220,87 @@ fn task_result_to_conversion_output(
     })
 }
 
+pub(crate) fn record_no_candidate(input: &Path, expected_size: u64, size_only: bool) -> Result<()> {
+    let retained = std::fs::symlink_metadata(input)?;
+    if !retained.is_file() || retained.len() != expected_size || expected_size == 0 {
+        return Err(VidQualityError::ConversionError(
+            "Cannot confirm retained input after candidate rejection".into(),
+        ));
+    }
+    if size_only {
+        foundation::candidate_trace::selected().reason("no_saving");
+    }
+    foundation::candidate_trace::no_candidate();
+    Ok(())
+}
+
 pub(crate) struct ExploreGateRejectionDecision {
     pub(crate) failed: bool,
     reason: String,
     pub(crate) message: String,
-    protect_msg: String,
-    delete_msg: String,
     pub(crate) label: &'static str,
 }
 
 impl ExploreGateRejectionDecision {
-    pub(crate) fn inspect_and_log(
-        input: &Path,
-        explore_result: &foundation::ExploreResult,
-    ) -> Self {
-        let ultimate_contract = explore_result.uses_ultimate_quality_contract();
-        let actual_ssim = explore_result.ssim;
-        let threshold = explore_result.actual_min_ssim;
-        if ultimate_contract {
-            if explore_result.size_target_met.is_failed()
-                && explore_result.enhanced_verify_fail_reason.is_none()
-                && explore_result.ultimate_quality_passed.is_passed()
-                && explore_result.has_complete_ultimate_quality_metrics()
-            {
-                return Self {
-                    failed: false,
-                    reason: "Pure media exceeds the delivery size policy".into(),
-                    message:
-                        "Skipped: pure media exceeds the delivery size policy. Original retained"
-                            .into(),
-                    protect_msg: foundation::infra::static_logs::messages::PROTECT_QUALITY_SIZE
-                        .to_string(),
-                    delete_msg: foundation::infra::static_logs::messages::DISCARD_QUALITY_SIZE
-                        .to_string(),
-                    label: foundation::infra::static_logs::messages::LABEL_QUALITY_FAIL,
-                };
-            }
-            let reason = foundation::media_conversion_gate::explore_quality_fail_reason(
-                explore_result.quality_passed.failure_reason(),
-                explore_result.enhanced_verify_fail_reason.as_deref(),
-                input,
-            );
-            let detail = explore_result
+    pub(crate) fn inspect_and_log(input: &Path, result: &foundation::ExploreResult) -> Self {
+        let size = result.measured_size_rejection();
+        let failed = !size && !result.measured_quality_rejection();
+        let reason = if size {
+            result
+                .size_target_met
+                .failure_reason()
+                .unwrap_or("Media payload exceeds size limit")
+        } else {
+            result
+                .enhanced_verify_fail_reason
+                .as_deref()
+                .or_else(|| result.ultimate_quality_passed.failure_reason())
+                .or_else(|| result.ms_ssim_passed.failure_reason())
+                .or_else(|| result.quality_passed.failure_reason())
+                .unwrap_or("Incomplete final quality evidence")
+        };
+        let mut reason = reason.to_owned();
+        if !size && result.uses_ultimate_quality_contract() {
+            let detail = result
                 .ultimate_quality_summary()
                 .unwrap_or_else(|| "VMAF-Y, CAMBI and PSNR-UV unavailable".to_owned());
-            let reason = format!("{reason} ({detail}). Original retained");
+            reason = format!("{reason} ({detail})");
+        }
+        if failed {
             foundation::media_conversion_gate::explore_quality_gate_audit(
-                "explore_quality_ultimate",
+                "explore_verification_failed",
                 input,
                 &reason,
             );
-            return Self {
-                failed: true,
-                reason: format!("Quality validation failed: {reason}"),
-                message: format!("Failed: {reason}"),
-                protect_msg: foundation::infra::static_logs::messages::PROTECT_QUALITY_SIZE
-                    .to_string(),
-                delete_msg: foundation::infra::static_logs::messages::DISCARD_QUALITY_SIZE
-                    .to_string(),
-                label: foundation::infra::static_logs::messages::LABEL_QUALITY_FAIL,
-            };
         }
-
-        if let Some(reason) = explore_result
-            .enhanced_verify_fail_reason
-            .as_deref()
-            .or_else(|| explore_result.ms_ssim_passed.failure_reason())
-        {
-            return Self {
-                failed: true,
-                reason: format!("Quality validation failed: {reason}"),
-                message: format!("Failed: {reason}. Original retained"),
-                protect_msg: foundation::infra::static_logs::messages::PROTECT_QUALITY_LOW
-                    .to_string(),
-                delete_msg: foundation::infra::static_logs::messages::DISCARD_QUALITY_LOW
-                    .to_string(),
-                label: foundation::infra::static_logs::messages::LABEL_QUALITY_FAIL,
-            };
-        }
-        if !actual_ssim.is_some_and(f64::is_finite) {
-            foundation::media_conversion_gate::explore_quality_gate_audit(
-                "explore_quality_ssim_missing",
-                input,
-                foundation::infra::static_logs::messages::MSG_SSIM_NA_DETAIL,
-            );
-            return Self {
-                failed: true,
-                reason: "SSIM calculation failed".to_string(),
-                message: "Failed: SSIM calculation failed".to_string(),
-                protect_msg: foundation::infra::static_logs::messages::PROTECT_SSIM_NA.to_string(),
-                delete_msg: foundation::infra::static_logs::messages::DISCARD_SSIM_FAIL.to_string(),
-                label: foundation::infra::static_logs::messages::LABEL_SSIM_CALC_FAILED,
-            };
-        }
-
-        if let Some(actual_ssim) = actual_ssim.filter(|ssim| *ssim < threshold) {
-            foundation::media_conversion_gate::explore_quality_gate_audit(
-                "explore_quality_ssim_low",
-                input,
-                format!("SSIM {actual_ssim:.4} < {threshold:.4}"),
-            );
-            return Self {
-                failed: true,
-                reason: format!(
-                    "Quality validation failed: SSIM {actual_ssim:.4} < {threshold:.4}"
-                ),
-                message: format!("Failed: SSIM {actual_ssim:.4} below threshold {threshold:.4}"),
-                protect_msg: foundation::infra::static_logs::messages::PROTECT_QUALITY_LOW
-                    .to_string(),
-                delete_msg: foundation::infra::static_logs::messages::DISCARD_QUALITY_LOW
-                    .to_string(),
-                label: foundation::infra::static_logs::messages::LABEL_QUALITY_FAIL,
-            };
-        }
-
-        let reason = foundation::media_conversion_gate::explore_quality_fail_reason(
-            explore_result.quality_passed.failure_reason(),
-            explore_result.enhanced_verify_fail_reason.as_deref(),
-            input,
-        );
-        foundation::media_conversion_gate::explore_quality_gate_audit(
-            "explore_quality_size",
-            input,
-            &reason,
-        );
+        let label = if failed {
+            foundation::infra::static_logs::messages::LABEL_QUALITY_FAIL
+        } else {
+            "No qualifying candidate"
+        };
+        let message = if failed {
+            format!("Failed: {reason}. Original retained")
+        } else {
+            format!("Skipped: {label}. {reason}. Original retained")
+        };
         Self {
-            failed: false,
-            reason: format!("Optimization target not met: {reason}"),
-            message: format!("Skipped: {reason}"),
-            protect_msg: foundation::infra::static_logs::messages::PROTECT_QUALITY_SIZE.to_string(),
-            delete_msg: foundation::infra::static_logs::messages::DISCARD_QUALITY_SIZE.to_string(),
-            label: foundation::infra::static_logs::messages::LABEL_QUALITY_FAIL,
+            failed,
+            reason,
+            message,
+            label,
         }
-    }
-
-    fn emit(&self, input: &Path) {
-        if !self.failed {
-            foundation::progress_mode::video_skipped(input, &self.message);
-        }
-        self.emit_summary();
     }
 
     pub(crate) fn emit_summary(&self) {
-        foundation::media_conversion_gate::explore_quality_skip_summary_audit(
-            self.label,
-            &self.protect_msg,
-            &self.delete_msg,
-        );
+        if self.failed {
+            foundation::media_conversion_gate::explore_quality_skip_summary_audit(
+                self.label,
+                foundation::infra::static_logs::messages::PROTECTING_ORIGINAL,
+                foundation::infra::static_logs::messages::DISCARDING_OUTPUT,
+            );
+        } else {
+            foundation::log_info!(self.label, &self.reason);
+        }
     }
 
     fn into_output(
@@ -549,10 +488,13 @@ pub(crate) fn commit_sized_video(
                 "VID delivery size check uses video and audio payload only"
             );
             if !video_payload_fits(original, delivered, policy)? {
-                rejection = Some(format!(
-                    "Video and audio payload fails size policy {policy:?} ({} to {} bytes). Original retained",
-                    original.pure_media_size(),
-                    delivered.pure_media_size()
+                rejection = Some((
+                    original.total_file_size,
+                    format!(
+                        "No qualifying candidate. Video and audio payload exceeds size policy {policy:?} ({} to {} bytes). Original retained",
+                        original.pure_media_size(),
+                        delivered.pure_media_size()
+                    ),
                 ));
                 return Ok(false);
             }
@@ -566,7 +508,8 @@ pub(crate) fn commit_sized_video(
             output_size
                 .ok_or_else(|| std::io::Error::other("Missing VID delivery size receipt"))?,
         )
-    } else if let Some(reason) = rejection {
+    } else if let Some((source_size, reason)) = rejection {
+        record_no_candidate(source, source_size, true).map_err(std::io::Error::other)?;
         VideoCommit::SizeRejected(reason)
     } else {
         VideoCommit::Existing
@@ -2064,6 +2007,7 @@ ignored: false,
             let quality_required =
                 config.match_quality() || explore_result.uses_ultimate_quality_contract();
             let quality_block = explore_result.perceptual_quality_failed()
+                || explore_result.measured_quality_rejection()
                 || (quality_required && !explore_result.perceptual_quality_met())
                 || explore_result.enhanced_verify_fail_reason.is_some();
             if quality_block
@@ -2073,11 +2017,10 @@ ignored: false,
             {
                 let decision =
                     ExploreGateRejectionDecision::inspect_and_log(input, &explore_result);
-                decision.emit(input);
 
                 // Compatibility fallback still requires measured quality and a final payload size check.
                 if !quality_block
-                    && !decision.failed
+                    && explore_result.measured_size_rejection()
                     && foundation::should_keep_apple_fallback_hevc_output(
                         foundation::AppleFallbackKeepRequest {
                             codec_str: detection.codec.as_str(),
@@ -2178,6 +2121,15 @@ ignored: false,
                 )
                 .map_err(|e| VidQualityError::GeneralError(e.to_string()))?;
 
+                if !decision.failed {
+                    record_no_candidate(
+                        input,
+                        detection.file_size,
+                        explore_result.measured_size_rejection(),
+                    )?;
+                    foundation::progress_mode::video_skipped(input, &decision.message);
+                }
+                decision.emit_summary();
                 return decision.into_output(input, &detection, &explore_result);
             }
 
@@ -3810,7 +3762,13 @@ mod tests {
             quality_passed: foundation::types::CheckResult::Failed(
                 "Pure media not smaller than input".to_string(),
             ),
+            size_target_met: foundation::types::CheckResult::Failed(
+                "Pure media not smaller than input".into(),
+            ),
             ssim: Some(0.99_f64),
+            ssim_all: Some(0.99),
+            ms_ssim_score: Some(0.99),
+            ms_ssim_passed: foundation::types::CheckResult::Passed,
             actual_min_ssim: 0.95,
             input_pure_media_size: 1_000_000,
             output_pure_media_size: 1_100_000,
@@ -3823,7 +3781,7 @@ mod tests {
 
         assert_eq!(
             decision.message,
-            "Skipped: Pure media not smaller than input"
+            "Skipped: No qualifying candidate. Pure media not smaller than input. Original retained"
         );
         assert!(
             decision
@@ -3852,7 +3810,10 @@ mod tests {
             ultimate_mode: true,
             size_target_met: CheckResult::Failed("Size".into()),
             ultimate_quality_passed: CheckResult::Passed,
+            input_pure_media_size: 100,
+            output_pure_media_size: 120,
             vmaf_y_score: Some(99.0),
+            vmaf_mean: Some(99.0),
             psnr_uv_score: Some((45.0, 46.0)),
             cambi_score: Some(0.0),
             cambi_source: Some(0.0),
@@ -3901,7 +3862,7 @@ mod tests {
     }
 
     #[test]
-    fn quality_verification_rejection_is_failed_not_skipped() {
+    fn incomplete_ssim_rejection_is_failed_not_skipped() {
         let explore_result = foundation::ExploreResult {
             quality_passed: foundation::types::CheckResult::Failed(
                 "SSIM below threshold".to_string(),
@@ -3928,6 +3889,77 @@ mod tests {
             )
             .expect("quality failure output");
         assert_eq!(output.outcome(), foundation::conversion::Outcome::Failed);
+    }
+
+    #[test]
+    fn measured_ssim_rejection_retains_without_reporting_a_crash() {
+        let mut result = foundation::ExploreResult {
+            input_pure_media_size: 100,
+            output_pure_media_size: 95,
+            size_target_met: foundation::types::CheckResult::Passed,
+            ms_ssim_passed: foundation::types::CheckResult::Failed("low similarity".into()),
+            ssim: Some(0.96),
+            ssim_all: Some(0.93),
+            ms_ssim_score: Some(0.93),
+            actual_min_ssim: 0.95,
+            ..Default::default()
+        };
+        let inspect = |r: &foundation::ExploreResult| {
+            ExploreGateRejectionDecision::inspect_and_log(Path::new("synthetic.mov"), r)
+        };
+        let decision = inspect(&result);
+        assert!(!decision.failed);
+        assert!(decision.message.contains("No qualifying candidate"));
+        result.used_fallback = true;
+        assert!(inspect(&result).failed);
+        result.used_fallback = false;
+        result.ssim_all = None;
+        assert!(inspect(&result).failed);
+    }
+
+    #[test]
+    fn no_candidate_requires_retained_nonempty_source() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("synthetic.mov");
+        assert!(record_no_candidate(&input, 5, false).is_err());
+        std::fs::write(&input, b"")?;
+        assert!(record_no_candidate(&input, 0, false).is_err());
+        std::fs::write(&input, b"frame")?;
+        assert!(record_no_candidate(&input, 6, true).is_err());
+        record_no_candidate(&input, 5, true)?;
+        assert_eq!(std::fs::read(&input)?, b"frame");
+        Ok(())
+    }
+
+    #[test]
+    fn copied_animation_skip_is_not_an_encoded_delivery() {
+        let input = Path::new("synthetic.gif");
+        let mut task =
+            foundation::TaskResult::skipped_custom(input, 100, "quality", "quality_gate");
+        task.output_path = Some("copy.gif".into());
+        task.output_size = Some(100);
+        let output = task_result_to_conversion_output(
+            input,
+            &Detection {
+                file_size: 100,
+                ..Default::default()
+            },
+            ConversionStrategy {
+                target: TargetVideoFormat::HevcMov,
+                reason: "animated conversion".into(),
+                command: String::new(),
+                preserve_audio: false,
+                crf: 12.0,
+                lossless: false,
+            },
+            task,
+            0.0,
+            0,
+            None,
+        )
+        .expect("retained original");
+        assert_eq!(output.outcome(), foundation::conversion::Outcome::Skipped);
+        assert_eq!(output.strategy.target, TargetVideoFormat::Skip);
     }
 
     #[test]

@@ -11,6 +11,10 @@ use crate::types::ssim::Ssim;
 use image::{DynamicImage, GenericImageView, GrayImage};
 use rayon::prelude::*;
 
+pub(super) mod bounded;
+
+const SCALE_WEIGHTS: [f64; 5] = [0.044_8, 0.285_6, 0.300_1, 0.236_3, 0.133_3];
+
 const K1: f64 = crate::constants::SSIM_K1;
 const K2: f64 = crate::constants::SSIM_K2;
 const L: f64 = crate::constants::MAX_8BIT_VALUE_F64;
@@ -149,7 +153,7 @@ pub fn calculate_ssim(original: &DynamicImage, converted: &DynamicImage) -> Opti
 
     let ssim_sum: f64 = positions
         .par_iter()
-        .map(|&(x, y)| calculate_window_ssim(&orig_gray, &conv_gray, x, y, &window))
+        .map(|&(x, y)| calculate_window_ssim(&orig_gray, &conv_gray, x, y, &window).0)
         .sum();
 
     if positions.is_empty() {
@@ -173,7 +177,7 @@ fn calculate_window_ssim(
     x: usize,
     y: usize,
     window: &[[f64; WINDOW_SIZE]; WINDOW_SIZE],
-) -> f64 {
+) -> (f64, f64) {
     // Single read of the window to avoid repeated get_pixel (cache-friendly).
     let mut buf_x = [[0.0f64; WINDOW_SIZE]; WINDOW_SIZE];
     let mut buf_y = [[0.0f64; WINDOW_SIZE]; WINDOW_SIZE];
@@ -237,7 +241,10 @@ fn calculate_window_ssim(
     let numerator = (2.0 * mean_x).mul_add(mean_y, C1) * 2.0f64.mul_add(cov_xy, C2);
     let denominator = (mean_x.mul_add(mean_x, mean_y * mean_y) + C1) * (var_x + var_y + C2);
 
-    numerator / denominator
+    (
+        numerator / denominator,
+        2.0f64.mul_add(cov_xy, C2) / (var_x + var_y + C2),
+    )
 }
 
 /// Diagnostic for the two already decoded 8-bit rasters in the bounded JXL audit.
@@ -246,6 +253,7 @@ fn calculate_window_ssim(
 pub(super) fn candidate_luma_ssim(
     original: &DynamicImage,
     converted: &DynamicImage,
+    scores: &mut crate::candidate_trace::Scores,
 ) -> Option<(f64, f64)> {
     if original.dimensions() != converted.dimensions()
         || original.color() != converted.color()
@@ -268,10 +276,14 @@ pub(super) fn candidate_luma_ssim(
         }
         gray
     };
-    let a = visible(original);
-    let b = visible(converted);
-    let width = usize::try_from(a.width()).ok()?;
-    let height = usize::try_from(a.height()).ok()?;
+    let mut a = visible(original);
+    let mut b = visible(converted);
+    let mut width = usize::try_from(a.width()).ok()?;
+    let mut height = usize::try_from(a.height()).ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    bounded::luma_gradients(&a, &b, width, scores);
     if width < WINDOW_SIZE || height < WINDOW_SIZE {
         return calculate_ssim_simple(&a, &b).map(|s| (s, s));
     }
@@ -281,17 +293,43 @@ pub(super) fn candidate_luma_ssim(
             .step_by(WINDOW_SIZE)
             .map(move |i| i.min(length - WINDOW_SIZE))
     };
-    let mut sum = 0.0;
-    let mut min = f64::INFINITY;
-    for y in starts(height) {
-        for x in starts(width) {
-            let score = calculate_window_ssim(&a, &b, x, y, &window);
-            sum += score;
-            min = min.min(score);
+    let mut full_resolution = None;
+    let mut product = 1.0_f64;
+    let mut weight_sum = 0.0_f64;
+    for (scale, weight) in SCALE_WEIGHTS.into_iter().enumerate() {
+        let (mut sum, mut structure, mut min) = (0.0, 0.0, f64::INFINITY);
+        for y in starts(height) {
+            for x in starts(width) {
+                let (score, cs) = calculate_window_ssim(&a, &b, x, y, &window);
+                sum += score;
+                structure += cs;
+                min = min.min(score);
+            }
         }
+        let count = crate::numeric_cast::usize_to_f64(
+            width.div_ceil(WINDOW_SIZE) * height.div_ceil(WINDOW_SIZE),
+        );
+        if scale == 0 {
+            full_resolution = Some((sum / count, min));
+        }
+        // Pool contrast and structure at every scale, luminance only at the coarsest.
+        let last = scale + 1 == SCALE_WEIGHTS.len() || width.min(height) / 2 < WINDOW_SIZE;
+        let score = if last { sum } else { structure };
+        product *= (score / count).clamp(0.0, 1.0).powf(weight);
+        weight_sum += weight;
+        if last {
+            if scale != 0 {
+                scores.ms_ssim = Some(product.powf(1.0 / weight_sum));
+            }
+            break;
+        }
+        let half = |g: &GrayImage| image::imageops::thumbnail(g, g.width() / 2, g.height() / 2);
+        a = half(&a);
+        b = half(&b);
+        width /= 2;
+        height /= 2;
     }
-    let count = width.div_ceil(WINDOW_SIZE) * height.div_ceil(WINDOW_SIZE);
-    Some((sum / crate::numeric_cast::usize_to_f64(count), min))
+    full_resolution
 }
 
 fn calculate_ssim_simple(orig_gray: &GrayImage, conv_gray: &GrayImage) -> Option<f64> {
@@ -394,14 +432,8 @@ fn calculate_ssim_simple(orig_gray: &GrayImage, conv_gray: &GrayImage) -> Option
 /// Panics if internal image resizing fails or if the SSIM calculation
 /// encounters an invalid numeric state.
 pub fn calculate_ms_ssim(original: &DynamicImage, converted: &DynamicImage) -> Option<f64> {
-    let scales = 5;
-    let weights = [
-        0.044_8_f64,
-        0.285_6_f64,
-        0.300_1_f64,
-        0.236_3_f64,
-        0.133_3_f64,
-    ];
+    let weights = SCALE_WEIGHTS;
+    let scales = weights.len();
 
     let mut orig = original.clone();
     let mut conv = converted.clone();
@@ -487,6 +519,9 @@ mod tests {
 
     #[test]
     fn candidate_ssim_covers_partial_windows_and_respects_visibility() {
+        let candidate_luma_ssim = |a: &DynamicImage, b: &DynamicImage| {
+            super::candidate_luma_ssim(a, b, &mut crate::candidate_trace::Scores::default())
+        };
         let image = |alpha: u8, last: u8| {
             DynamicImage::ImageRgba8(image::RgbaImage::from_fn(23, 15, |x, y| {
                 let v = if x >= 20 && y >= 12 { last } else { 80 };

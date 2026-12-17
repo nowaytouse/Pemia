@@ -172,13 +172,13 @@ impl PixelAudit {
         source: &Path,
         candidate: &Path,
         destination: &Path,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<Option<String>> {
         use foundation::image::format_detect::{FormatKind, detect_true_format};
         use foundation::image::orientation::{
             DiffTolerance, PixelDiffResult, verify_orientation_pixel_diff,
         };
         if self != Self::BoundedLossyJxl {
-            return Ok(());
+            return Ok(None);
         }
         if foundation::smart_file_copier::paths_alias(source, destination)
             .map_err(std::io::Error::other)?
@@ -204,14 +204,11 @@ impl PixelAudit {
                     contract = "bounded_lossy_jxl",
                     "Final JXL display samples verified; original retained"
                 );
-                Ok(())
+                Ok(None)
             }
-            PixelDiffResult::Mismatch { delta, channel } => Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                foundation::UnifiedError::conversion_error(format!(
-                    "Final bounded JXL sample proof failed at channel {channel} (delta {delta}); original retained"
-                )),
-            )),
+            PixelDiffResult::Mismatch { delta, channel } => Ok(Some(format!(
+                "No qualifying candidate. JXL channel {channel} exceeds the allowed difference (first mismatch {delta})"
+            ))),
             PixelDiffResult::SkippedToolAbsent { tool } => Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 format!("Final bounded JXL sample proof requires {tool}; original retained"),
@@ -371,6 +368,7 @@ fn commit_with_size_check(
             None
         };
     let mut rejected = None;
+    let mut sample_rejection = None;
     let committed = foundation::conversion::commit_temp_to_output_with_metadata_checked(
         temp_output,
         output,
@@ -379,9 +377,12 @@ fn commit_with_size_check(
         pixel_audit.caller_supplies_proof(),
         preserve_codec_embedded_metadata,
         |candidate| {
-            pixel_audit.verify_final_candidate(input, candidate, output)?;
+            sample_rejection = pixel_audit.verify_final_candidate(input, candidate, output)?;
             foundation::common_utils::verify_tool_runtime_snapshot()
                 .map_err(std::io::Error::other)?;
+            if sample_rejection.is_some() {
+                return Ok(false);
+            }
             if let Some(expected) = &prepared_jpeg_hash {
                 let actual = foundation::common_utils::calculate_blake3_hash(candidate)
                     .map_err(|error| std::io::Error::other(error.to_string()))?;
@@ -395,9 +396,17 @@ fn commit_with_size_check(
             Ok(rejected.is_none())
         },
     ).inspect_err(|_| trace::selected().reason("verification_failed"))?;
+    if let Some(reason) = sample_rejection {
+        trace::selected().reason("sample_limit");
+        let retained =
+            TaskResult::skipped_with_fallback(input, options, &reason, "no_qualifying_candidate")?;
+        trace::no_candidate();
+        return Ok(CommitOutcome::Skipped(retained));
+    }
     if let Some(skipped) = rejected {
         trace::selected().size_if_missing(output_size, "file");
         trace::selected().reason("no_saving");
+        trace::no_candidate();
         return Ok(CommitOutcome::Skipped(skipped));
     }
     if !committed {
@@ -2440,6 +2449,7 @@ pub fn prepare_existing_jxl(
     );
     if keep {
         trace::selected().reason("no_saving");
+        trace::no_candidate();
         Ok(ExistingJxlCandidate::Keep(format!(
             "existing JXL verified; full E1–E11 winner is not smaller ({candidate_size} B)"
         )))
@@ -5413,7 +5423,10 @@ fn try_jxl_to_avif_extreme_handoff(
                     .map_or_else(String::new, |reason| format!("; last error: {reason}"))
             ),
         );
-        return jxl_avif_handoff_exhausted_result(input, input_size, options);
+        return Err(ImgQualityError::ConversionError(format!(
+            "AVIF search produced no measurable candidate: {}",
+            last_error.as_deref().unwrap_or("missing probe result")
+        )));
     };
 
     foundation::batch_control::checkpoint()?;
@@ -5479,7 +5492,7 @@ fn try_jxl_to_avif_extreme_handoff(
                     input,
                     format!("final AVIF q={quality} encode failed: {err}"),
                 );
-                return jxl_avif_handoff_exhausted_result(input, input_size, options);
+                return Err(err);
             }
         }
     };
@@ -5551,7 +5564,7 @@ fn try_jxl_to_avif_extreme_handoff(
                     "final AVIF {selection} q={quality} finalization failed; preserving source: {error}"
                 ),
             );
-            jxl_avif_handoff_exhausted_result(input, input_size, options)
+            Err(error)
         }
     }
 }
@@ -5673,6 +5686,8 @@ fn jxl_avif_handoff_exhausted_result(
         ))
     } else {
         copy_original_on_skip(input, options)?;
+        trace::selected().reason("no_saving");
+        trace::no_candidate();
         mark_as_processed(input);
         Ok(TaskResult::skipped_custom(
             input,

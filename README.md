@@ -31,6 +31,10 @@ When available, one additional full-length trial with the same preset is verifie
 
 For eligible 8-bit lossy JXL results, history shows changed pixels, the largest channel difference, and mean and lowest local luma SSIM from already decoded pixels. Equal luma can hide changes in color. Each visible color channel may differ by at most 1 level out of 255. Alpha and colors under full transparency must match exactly. Supported single-raster 8-bit JPEG-compressed TIFFs use the same decoder for independent source reads before encoding and during verification. D=0 still requires exact samples.
 
+Select a trial to see RGB bias, the 95th percentile of per-pixel peak errors, the most affected 16×16 tile, edge attenuation, gradient steps and multiscale luma SSIM where available. Mean ΔE76 estimates color differences on up to 4,096 samples assuming sRGB and D65. It does not apply embedded profiles. These diagnostics cannot override exact or bounded pixel checks.
+
+Extended video search also inspects every frame at reduced resolution during final scoring. An extreme error peak outside the sample triggers full-frame VMAF and chroma PSNR scoring at the original measurement resolution. The lower result for each metric applies. Small local defects can escape the reduced view. A measured size or quality rejection with confirmed retention is a skip. A missing required measurement, decoding error or failed retention is an error.
+
 New runs store one compact record per searched file in local history, up to 512 rows and 256 KiB. The panel reports omitted trials. No extra media pass is run for the table. The records contain no media paths, command lines or thumbnails, and are removed with their run. Older histories cannot reconstruct missing trials.
 
 For eligible previously lossy stills, JXL distance search starts at D=0. If that already saves media bytes, the search stops. Below 1 MiB of image data only D=0.001 may be added. Padding cannot unlock the wider search or AVIF fallback. Setting the distance limit to zero keeps this route lossless.

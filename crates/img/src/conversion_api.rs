@@ -453,7 +453,7 @@ fn finalize_conversion_output(
     temp_path: &Path,
     audit: PixelAudit,
 ) -> Result<ConversionOutput> {
-    let mut size_rejection = None;
+    let mut rejection = None;
     let mut jpeg_integrity = None;
     let committed = foundation::conversion::commit_temp_to_output_with_metadata_checked(
         temp_path,
@@ -463,9 +463,15 @@ fn finalize_conversion_output(
         audit.caller_supplies_proof(),
         detection.format == DetectedFormat::JPEG,
         |candidate| {
-            audit.verify_final_candidate(input_path, candidate, output_path)?;
-            if std::fs::metadata(candidate)?.len() >= std::fs::metadata(input_path)?.len() {
-                size_rejection = Some("final image does not save at least one byte");
+            if let Some(reason) =
+                audit.verify_final_candidate(input_path, candidate, output_path)?
+            {
+                rejection = Some(("sample_limit", reason));
+            } else if std::fs::metadata(candidate)?.len() >= std::fs::metadata(input_path)?.len() {
+                rejection = Some((
+                    "no_saving",
+                    "final image does not save at least one byte".into(),
+                ));
             } else if config.compress() {
                 let input_payload = foundation::image::static_payload::measure(input_path)
                     .map_err(|error| std::io::Error::other(error.to_string()))?;
@@ -474,12 +480,14 @@ fn finalize_conversion_output(
                 foundation::candidate_trace::source_payload(input_payload);
                 foundation::candidate_trace::selected().size_if_missing(output_payload, "payload");
                 if !config.size_policy().fits(output_payload, input_payload) {
-                    size_rejection =
-                        Some("encoded image payload is outside the active size policy");
+                    rejection = Some((
+                        "no_saving",
+                        "encoded image payload is outside the active size policy".into(),
+                    ));
                 }
             }
-            if size_rejection.is_some() {
-                foundation::candidate_trace::selected().reason("no_saving");
+            if let Some((reason, _)) = &rejection {
+                foundation::candidate_trace::selected().reason(reason);
                 foundation::copy_on_skip_or_fail(
                     input_path,
                     config.output_dir.as_deref(),
@@ -507,7 +515,8 @@ fn finalize_conversion_output(
         },
     )
     .map_err(|e| ImgQualityError::ConversionError(e.to_string()))?;
-    if let Some(reason) = size_rejection {
+    if let Some((_, reason)) = rejection {
+        foundation::candidate_trace::no_candidate();
         return Ok(ConversionOutput {
             original_path: detection.file_path.clone(),
             output_path: input_path.display().to_string(),
