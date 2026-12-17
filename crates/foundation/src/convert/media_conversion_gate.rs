@@ -8681,12 +8681,20 @@ mod tests {
             ultimate_mode: true,
             vmaf_y_score: Some(97.0),
             cambi_score: Some(5.0),
+            cambi_source: Some(5.0),
+            cambi_added: Some(0.0),
             psnr_uv_score: Some((50.0, 49.0)),
             confidence: Some(crate::constants::MIN_EXPLORATION_CONFIDENCE + 0.1),
             ssim: None,
             ..ExploreResult::default()
         };
         assert!(video_explore_pipeline_acceptable(&result, true, false));
+        let mut incomplete = result;
+        incomplete.cambi_added = None;
+        assert!(!video_explore_pipeline_acceptable(&incomplete, true, false));
+        incomplete.cambi_added = Some(0.0);
+        incomplete.cambi_source = None;
+        assert!(!video_explore_pipeline_acceptable(&incomplete, true, false));
     }
 
     #[test]
@@ -8702,6 +8710,8 @@ mod tests {
             ultimate_mode: true,
             vmaf_y_score: Some(97.0),
             cambi_score: Some(5.0),
+            cambi_source: Some(5.0),
+            cambi_added: Some(0.0),
             psnr_uv_score: Some((50.0, 49.0)),
             confidence: Some(0.05),
             ssim: None,
@@ -8723,6 +8733,8 @@ mod tests {
             ultimate_mode: true,
             vmaf_y_score: Some(97.0),
             cambi_score: Some(10.0),
+            cambi_source: Some(10.0),
+            cambi_added: Some(0.0),
             psnr_uv_score: Some((50.0, 49.0)),
             ..ExploreResult::default()
         }
@@ -8744,6 +8756,8 @@ mod tests {
             ultimate_mode: true,
             vmaf_y_score: Some(80.0),
             cambi_score: Some(5.0),
+            cambi_source: Some(5.0),
+            cambi_added: Some(0.0),
             psnr_uv_score: Some((40.0, 40.0)),
             confidence: Some(crate::constants::MIN_EXPLORATION_CONFIDENCE + 0.1),
             ..ExploreResult::default()
@@ -8786,6 +8800,8 @@ mod tests {
             ultimate_mode: false,
             vmaf_y_score: Some(97.0),
             cambi_score: Some(5.0),
+            cambi_source: Some(5.0),
+            cambi_added: Some(0.0),
             psnr_uv_score: Some((50.0, 49.0)),
             ms_ssim_passed: CheckResult::Failed("SSIM below target".into()),
             confidence: Some(0.05),

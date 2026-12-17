@@ -721,6 +721,18 @@ fn positive_change(src: &[f64], dst: &[f64]) -> anyhow::Result<f64> {
     Ok(sum / crate::numeric_cast::usize_to_f64(src.len()))
 }
 
+impl Banding {
+    // Keep the failing measurement visible. A second pass cannot erase a sampled failure.
+    fn with_full_scan(self, full: Self, limits: super::VideoQualityLimits) -> Self {
+        if self.output > limits.ceiling(self.source, false)
+            || self.added > crate::constants::EXPLORATION_CAMBI_CLEAN_ALLOWED_RISE
+        {
+            return self;
+        }
+        full
+    }
+}
+
 pub(super) fn movie_banding(
     input: &Path,
     output: &Path,
@@ -745,33 +757,38 @@ pub(super) fn movie_banding(
     let (encoded, dst) = measure_cambi(output, rate, size, &filter)?;
     // Paired positive differences use the same native samples as the absolute check.
     // Improvements in one scene cannot cancel new banding in another.
-    let added = positive_change(&src, &dst)?;
+    let mut scores = Banding {
+        source,
+        output: encoded,
+        added: positive_change(&src, &dst)?,
+        contour: None,
+    };
     // Coarse quantization can drive CAMBI to zero even on a visibly stepped ramp.
     let collapsed = (encoded == 0.0 && source > 0.0)
         || source - encoded >= crate::constants::EXPLORATION_CAMBI_CLEAN_ALLOWED_RISE;
-    let contour = if small || collapsed {
+    if small || collapsed {
         let frames = if rate == 1 {
             src.len()
         } else {
             // Expand only a suspect sampled pair to native full coverage.
-            let (_, a) = measure_cambi(input, 1, size, &filter)?;
-            let (_, b) = measure_cambi(output, 1, size, &filter)?;
+            let (source, a) = measure_cambi(input, 1, size, &filter)?;
+            let (output, b) = measure_cambi(output, 1, size, &filter)?;
             anyhow::ensure!(
                 a.len() == b.len() && a.len().div_ceil(rate) == src.len(),
                 "Inconsistent native CAMBI coverage"
             );
+            let full = Banding {
+                source,
+                output,
+                added: positive_change(&a, &b)?,
+                contour: None,
+            };
+            scores = scores.with_full_scan(full, super::VideoQualityLimits::current()?);
             a.len()
         };
-        small::check_contours(input, output, width, height, frames)?
-    } else {
-        None
-    };
-    Ok(Banding {
-        source,
-        output: encoded,
-        added,
-        contour,
-    })
+        scores.contour = small::check_contours(input, output, width, height, frames)?;
+    }
+    Ok(scores)
 }
 
 fn measure_cambi(
@@ -1100,6 +1117,21 @@ mod tests {
     }
 
     // ── parse_cambi_mean_from_json ────────────────────────────────────────────
+
+    #[test]
+    fn a_failed_cambi_pass_cannot_be_averaged_away() {
+        let scores = |output, added| Banding {
+            source: 4.0,
+            output,
+            added,
+            contour: None,
+        };
+        let limits = super::super::VideoQualityLimits::DEFAULT;
+        let full = scores(0.0, 0.0).with_full_scan(scores(10.0, 22.0 / 3.0), limits);
+        assert!(full.output > 6.0 && full.added > 1.0);
+        let sampled = scores(4.0, 1.2).with_full_scan(scores(2.5, 0.4), limits);
+        assert!(sampled.added > 1.0);
+    }
 
     #[test]
     fn paired_cambi_does_not_cancel_or_truncate_changes() -> anyhow::Result<()> {

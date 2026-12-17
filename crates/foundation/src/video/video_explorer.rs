@@ -894,16 +894,18 @@ impl ExploreResult {
         let Ok(limits) = VideoQualityLimits::current() else {
             return false;
         };
-        self.cambi_added.is_none_or(|delta| {
-            precision::is_valid_cambi(delta)
-                && delta <= crate::constants::EXPLORATION_CAMBI_CLEAN_ALLOWED_RISE
-        }) && limits.accepts(
-            self.vmaf_y_score,
-            self.psnr_uv_score,
-            self.cambi_score,
-            self.cambi_source,
-            self.exact_samples.is_some(),
-        )
+        self.cambi_source.is_some()
+            && self.cambi_added.is_some_and(|delta| {
+                precision::is_valid_cambi(delta)
+                    && delta <= crate::constants::EXPLORATION_CAMBI_CLEAN_ALLOWED_RISE
+            })
+            && limits.accepts(
+                self.vmaf_y_score,
+                self.psnr_uv_score,
+                self.cambi_score,
+                self.cambi_source,
+                self.exact_samples.is_some(),
+            )
     }
 
     /// Reject incoherent ultimate passes that slip through without sane metric
@@ -6415,6 +6417,8 @@ mod tests {
             ultimate_mode: true,
             vmaf_y_score: Some(96.0),
             cambi_score: Some(5.0),
+            cambi_source: Some(5.0),
+            cambi_added: Some(0.0),
             psnr_uv_score: Some((48.0, 47.0)),
             ultimate_quality_passed: CheckResult::Passed,
             quality_passed: CheckResult::Passed,
@@ -6561,6 +6565,8 @@ mod prop_tests_v69 {
             ultimate_quality_passed: CheckResult::Passed,
             vmaf_y_score: Some(95.0),
             cambi_score: Some(5.0),
+            cambi_source: Some(5.0),
+            cambi_added: Some(0.0),
             psnr_uv_score: Some((44.0, 43.0)),
             iterations: 12,
             size_target_met: CheckResult::Passed,
@@ -6604,6 +6610,8 @@ mod prop_tests_v69 {
             ultimate_quality_passed: CheckResult::Passed,
             vmaf_y_score: Some(80.0),
             cambi_score: Some(5.0),
+            cambi_source: Some(5.0),
+            cambi_added: Some(0.0),
             psnr_uv_score: Some((40.0, 40.0)),
             confidence: Some(crate::constants::MIN_EXPLORATION_CONFIDENCE + 0.4),
             size_target_met: CheckResult::Passed,
@@ -6645,6 +6653,8 @@ mod prop_tests_v69 {
             ms_ssim_passed: CheckResult::NotChecked,
             vmaf_y_score: Some(96.5),
             cambi_score: Some(5.0),
+            cambi_source: Some(5.0),
+            cambi_added: Some(0.0),
             psnr_uv_score: Some((48.0, 47.0)),
             size_target_met: CheckResult::Passed,
             ..Default::default()

@@ -15,6 +15,13 @@ pub const LOSSLESS: &str = "Sample-exact lossless HEVC MOV";
 /// # Errors
 /// Any difference or incomplete read rejects this candidate.
 pub fn verify_lossless_samples(input: &Path, output: &Path) -> Result<()> {
+    verify_candidate_samples(input, output)?;
+    crate::metadata::verify_remux_metadata(input, output)?;
+    Ok(())
+}
+
+// The search file has not received its final embedded metadata yet.
+pub(crate) fn verify_candidate_samples(input: &Path, output: &Path) -> Result<()> {
     let before = super::simple_movie(input)?;
     let after = super::simple_movie(output)?;
     let tracks = before["streams"]

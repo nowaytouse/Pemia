@@ -419,6 +419,10 @@ pub fn ultimate_metrics_meet_exploration_sanity(
 }
 
 impl VideoQualityLimits {
+    pub(super) const fn ssim_floor(self, adaptive: f64) -> f64 {
+        adaptive.max(self.ssim)
+    }
+
     pub(super) fn ceiling(self, source: f64, exact: bool) -> f64 {
         // A source defect is not a new artifact if every decoded sample is identical.
         // An explicitly tighter absolute user ceiling still wins.
@@ -578,6 +582,8 @@ mod seal_tests {
         let request = r#"{"vmaf":96,"psnr":35,"cambi":3,"ssim":0.99}"#;
         let limits = VideoQualityLimits::parse(request)?;
         assert!(VideoQualityLimits::DEFAULT.binding().is_none());
+        assert_eq!(limits.ssim_floor(0.92), 0.99);
+        assert_eq!(limits.ssim_floor(0.995), 0.995);
         assert_ne!(
             limits.binding(),
             VideoQualityLimits::parse(&request.replace("35", "40"))?.binding()

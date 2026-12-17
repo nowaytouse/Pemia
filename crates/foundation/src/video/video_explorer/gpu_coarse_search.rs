@@ -1427,9 +1427,10 @@ impl ExploreQualityVerifier<'_> {
         } else if self.flags.features.ultimate_mode {
             self.run_ultimate_quality_gate(result, duration_opt, trial)?
         } else if is_animated_image {
-            self.verify_animated_ssim_all(result)?;
+            let minimum = self.verify_animated_ssim_all(result)?;
             trial.score(Scores {
-                ssim: result.ms_ssim_score,
+                similarity: result.ssim_all,
+                similarity_min: Some(minimum),
                 ..Scores::default()
             });
             false
@@ -1616,11 +1617,17 @@ impl ExploreQualityVerifier<'_> {
             && banding.added == 0.0
             && contour.is_none()
             && limits.cambi.to_bits() == crate::constants::EXPLORATION_CAMBI_MAX.to_bits()
-            && crate::vid_delivery::advanced::verify_lossless_samples(self.input, self.output)
-                .is_ok()
         {
-            result.exact_samples = Some(super::ExactSamples(()));
-            trial.proof("frames");
+            match crate::vid_delivery::advanced::verify_candidate_samples(self.input, self.output) {
+                Ok(()) => {
+                    result.exact_samples = Some(super::ExactSamples(()));
+                    trial.proof("frames");
+                }
+                Err(_) => crate::log_info!(
+                    crate::infra::static_logs::messages::LABEL_PHASE_3,
+                    "Existing banding above the cap requires matching samples, timing and stream properties. Proof unavailable"
+                ),
+            }
         }
         let evaluation = evaluate_ultimate_quality_gate_with_limits(
             metrics,
@@ -1933,22 +1940,22 @@ impl ExploreQualityVerifier<'_> {
         Ok(all)
     }
 
-    fn verify_animated_ssim_all(&self, result: &mut ExploreResult) -> Result<()> {
+    fn verify_animated_ssim_all(&self, result: &mut ExploreResult) -> Result<f64> {
         crate::log_info!(
             crate::infra::static_logs::messages::LABEL_PHASE_3,
             "Animated input: using SSIM-All verification (ffmpeg ssim filter, GIF-compatible)"
         );
 
         let all = self.required_ssim_all()?;
-        let gif_threshold = result
-            .actual_min_ssim
+        let gif_threshold = super::VideoQualityLimits::current()?
+            .ssim_floor(result.actual_min_ssim)
             .max(crate::constants::ANIMATED_SSIM_TARGET_MIN);
         if all < gif_threshold {
             crate::media_conversion_gate::explore_gpu_coarse_audit(
                 "explore_gpu_quality",
                 self.input,
                 format!(
-                    "{}  SSIM ALL BELOW TARGET! {all:.4} < {gif_threshold:.2}",
+                    "{}  SSIM ALL BELOW TARGET! {all:.4} < {gif_threshold:.4}",
                     crf_fail_tag()
                 ),
             );
@@ -1957,14 +1964,15 @@ impl ExploreQualityVerifier<'_> {
             crate::log_info!(
                 crate::infra::static_logs::messages::LABEL_PHASE_3,
                 &format!(
-                    "{}  SSIM ALL TARGET MET: {all:.4} ≥ {gif_threshold:.2}",
+                    "{}  SSIM ALL TARGET MET: {all:.4} ≥ {gif_threshold:.4}",
                     crf_pass_tag()
                 )
             );
             result.ms_ssim_passed = CheckResult::Passed;
         }
+        result.ssim_all = Some(all);
         result.ms_ssim_score = Some(all);
-        Ok(())
+        Ok(gif_threshold)
     }
 
     fn verify_standard_video(
@@ -1994,9 +2002,8 @@ impl ExploreQualityVerifier<'_> {
         };
         let baseline = NormalQualityBaseline {
             explore_ssim: result.ssim,
-            min_ssim_config: result
-                .actual_min_ssim
-                .max(super::VideoQualityLimits::current()?.ssim),
+            min_ssim_config: super::VideoQualityLimits::current()?
+                .ssim_floor(result.actual_min_ssim),
         };
         let evaluation = build_normal_quality_evaluation(baseline, measurement);
         result.ms_ssim = measurement.ms_ssim_avg;
@@ -7205,6 +7212,64 @@ mod tests {
             result.quality_passed.failure_reason(),
             Some("frame count changed")
         );
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libx264, libx265 and libvmaf CAMBI"]
+    fn high_source_cambi_requires_independent_sample_proof() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("bands.mp4");
+        let output = dir.path().join("exact.mov");
+        let create = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "nullsrc=s=640x360:r=10:d=1,geq=lum=16+floor(X/12):cb=128:cr=128,format=yuv420p",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "1",
+                "-g",
+                "1",
+            ])
+            .arg(&input)
+            .status()?;
+        anyhow::ensure!(create.success());
+        let encode = std::process::Command::new("ffmpeg")
+            .args(["-nostdin", "-loglevel", "error", "-i"])
+            .arg(&input)
+            .args([
+                "-c:v",
+                "libx265",
+                "-x265-params",
+                "lossless=1:log-level=error:pools=2",
+                "-tag:v",
+                "hvc1",
+            ])
+            .arg(&output)
+            .status()?;
+        anyhow::ensure!(encode.success());
+        let verifier = super::ExploreQualityVerifier {
+            input: &input,
+            output: &output,
+            probe_result: None,
+            flags: super::GpuSearchFlags::default(),
+        };
+        let mut result = ExploreResult::default();
+        verifier.run_ultimate_quality_gate(&mut result, Some(1.0), super::trace::Id::default())?;
+        assert!(result.cambi_source.is_some_and(|v| v > 6.0));
+        assert!(result.exact_samples.is_some(), "{result:?}");
+        assert!(result.passes_ultimate_limits(), "{result:?}");
+        assert!(result.ultimate_quality_passed.is_passed());
+        result.exact_samples = None;
+        assert!(!result.passes_ultimate_limits());
+        Ok(())
     }
 
     #[test]

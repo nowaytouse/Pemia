@@ -3855,6 +3855,8 @@ mod tests {
             vmaf_y_score: Some(99.0),
             psnr_uv_score: Some((45.0, 46.0)),
             cambi_score: Some(0.0),
+            cambi_source: Some(0.0),
+            cambi_added: Some(0.0),
             ..Default::default()
         };
         let inspect = |r: &foundation::ExploreResult| {

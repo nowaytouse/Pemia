@@ -489,7 +489,9 @@ pub(super) fn verify(source: &Path, output: &Path) -> Result<()> {
         supported(&before) && crate::ffprobe::validate_hvc1_video(output)? == Some(FormatKind::Mov),
         "Not an eligible lossless video / hvc1 MOV pair"
     );
-    verify_samples(source, output, &before, &after)
+    verify_samples(source, output, &before, &after)?;
+    crate::metadata::verify_remux_metadata(source, output)?;
+    Ok(())
 }
 
 pub(super) fn verify_samples(
@@ -555,7 +557,6 @@ pub(super) fn verify_samples(
             == movie_frame_hash(output, work.path(), "encoded.hash", false)?,
         "Decoded samples or frame timing changed"
     );
-    crate::metadata::verify_remux_metadata(source, output)?;
     Ok(())
 }
 
