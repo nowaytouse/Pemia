@@ -145,10 +145,16 @@ pub struct Scores {
     pub bias_v: Option<f64>,
     pub vid_edge_loss: Option<f64>,
     pub full_scan: Option<f64>,
+    pub tile_bias: Option<f64>,
+    pub tile_loss: Option<f64>,
+    pub tile_steps: Option<f64>,
+    pub plane_bias: Option<f64>,
+    pub detail_drop: Option<f64>,
+    pub defect_frame: Option<f64>,
 }
 
 impl Scores {
-    const fn fields(self) -> [(&'static str, Option<f64>); 38] {
+    const fn fields(self) -> [(&'static str, Option<f64>); 44] {
         [
             ("ssim", self.ssim),
             ("ms_ssim", self.ms_ssim),
@@ -188,6 +194,12 @@ impl Scores {
             ("bias_v", self.bias_v),
             ("vid_edge_loss", self.vid_edge_loss),
             ("full_scan", self.full_scan),
+            ("tile_bias", self.tile_bias),
+            ("tile_loss", self.tile_loss),
+            ("tile_steps", self.tile_steps),
+            ("plane_bias", self.plane_bias),
+            ("detail_drop", self.detail_drop),
+            ("defect_frame", self.defect_frame),
         ]
     }
 
@@ -390,6 +402,9 @@ fn valid_row(row: &Value) -> bool {
                         | "encode_failed"
                         | "quality_failed"
                         | "sample_limit"
+                        | "color_shift"
+                        | "detail_loss"
+                        | "ramp_steps"
                         | "banding"
                         | "verification_failed"
                         | "superseded"

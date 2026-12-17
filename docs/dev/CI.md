@@ -39,3 +39,11 @@ Validate changes with `actionlint` and the `smoke::structural` tests. Compare
 summed job durations, not only elapsed workflow time, when measuring consumption.
 Local checks cannot prove hosted runtime savings or establish that unrun weekly
 checks passed.
+
+## Build identity and history
+
+Development lands on `nightly`. The `main` branch records reviewed versions. Tags identify source snapshots. [GitHub Releases](https://github.com/nowaytouse/Pemia/releases) hosts the corresponding artifacts. The separate static2jxl snapshot was imported on 2026-12-04 in `ba6708bd`. Its placement alongside Pixly in Git history does not establish its creation date.
+
+The app and Photos helper record the packaged revision in `PemiaBuildRevision`. IMG and VID identify their executable bytes with a BLAKE3 digest. Signing can change those bytes. Compare raw products with raw products and bundled files with bundled files.
+
+Use `smart-build --plan` to inspect planned reuse, `--versions` to check the selected CLI and `--status` to check timings. When Cargo outputs are gone, `smart-build --stage --from-installed` can stage a new bundle from the verified app if the revision and inputs match. Use `--from-installed=rust` with `--stage` for partial Rust reuse. Both the app and Photos helper must pass self-tests before deployment. See the [local build instructions](../../README.md#build-on-macos).

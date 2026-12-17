@@ -2610,6 +2610,12 @@ fn audit_orientation_pixel_verification_for_delivery(
                 "delivery orientation pixel verification matched"
             );
         }
+        Ok(crate::image::orientation::PixelDiffResult::QualityRejected(reason)) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Delivery pixel proof rejected: {reason}"),
+            ));
+        }
         Ok(crate::image::orientation::PixelDiffResult::SkippedToolAbsent { tool }) => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,

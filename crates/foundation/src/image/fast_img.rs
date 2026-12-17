@@ -275,6 +275,11 @@ pub fn verify_pixel_equivalence_integrity(
     })?;
     match verify_orientation_pixel_diff(source_jpeg, output, format, tolerance)? {
         PixelDiffResult::Match => {}
+        PixelDiffResult::QualityRejected(reason) => {
+            return Err(ImgQualityError::AnalysisError(format!(
+                "Pixel proof rejected: {reason}"
+            )));
+        }
         PixelDiffResult::SkippedToolAbsent { tool } => {
             return Err(ImgQualityError::AnalysisError(format!(
                 "pixel-equivalence: proof unavailable for {}: missing {tool}",
@@ -605,6 +610,11 @@ fn verify_final_delivery_integrity_profiled(
     let started = Instant::now();
     match verify_orientation_pixel_diff(source_jpeg, output, format, tolerance)? {
         PixelDiffResult::Match => {}
+        PixelDiffResult::QualityRejected(reason) => {
+            return Err(ImgQualityError::AnalysisError(format!(
+                "Pixel proof rejected: {reason}"
+            )));
+        }
         PixelDiffResult::SkippedToolAbsent { tool } => {
             return Err(ImgQualityError::AnalysisError(format!(
                 "final-integrity: orientation proof unavailable for {}: missing {tool}",
@@ -9548,6 +9558,11 @@ fn library_handle_from_media_output_probes_with_pixel_verifier(
                             "Photos imported bytes diverged but pixel-equivalence proof passed; recording library_blake3"
                         );
                         final_library_blake3 = Some(library_blake3);
+                    }
+                    Ok(crate::image::orientation::PixelDiffResult::QualityRejected(reason)) => {
+                        return Err(ImgQualityError::AnalysisError(format!(
+                            "Photos pixel proof rejected: {reason}"
+                        )));
                     }
                     Ok(crate::image::orientation::PixelDiffResult::SkippedToolAbsent { tool }) => {
                         return Err(ImgQualityError::AnalysisError(format!(

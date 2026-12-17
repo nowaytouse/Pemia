@@ -353,12 +353,13 @@ impl SourceRaster {
             cicp,
         )?;
         let proof = verify_lossless_png_rasters(source, &self.path, decoded.path())?;
-        if let PixelDiffResult::Mismatch { channel, .. } = proof {
-            anyhow::bail!(
+        match proof {
+            PixelDiffResult::Match => Ok(()),
+            PixelDiffResult::Mismatch { channel, .. } => anyhow::bail!(
                 "lossless source/JXL samples differ in RGBA channel {channel} (zero-based). Original retained."
-            );
+            ),
+            other => anyhow::bail!("Missing lossless JXL sample proof: {other:?}"),
         }
-        Ok(())
     }
 }
 

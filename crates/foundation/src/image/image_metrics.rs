@@ -12,6 +12,87 @@ use image::{DynamicImage, GenericImageView, GrayImage};
 use rayon::prelude::*;
 
 pub(super) mod bounded;
+const TILE: usize = 16;
+
+// Count each position once, including overlapping runs of four adjacent scanlines.
+const fn aligned_steps(mask: u16) -> u32 {
+    let runs = mask & (mask >> 1) & (mask >> 2) & (mask >> 3);
+    (runs | (runs << 1) | (runs << 2) | (runs << 3)).count_ones()
+}
+
+/// Compare paired 8-bit planes. Return total attenuation for the temporal summary.
+pub(crate) fn luma_gradients(
+    a: &[u8],
+    b: &[u8],
+    width: usize,
+    min_energy: u32,
+    scores: &mut crate::candidate_trace::Scores,
+) -> u64 {
+    let height = a.len() / width;
+    let mut source = 0_u64;
+    let mut lost = 0_u64;
+    let mut breaks = 0_usize;
+    let mut peak_steps = 0;
+    for top in (0..height).step_by(TILE) {
+        for left in (0..width).step_by(TILE) {
+            let (mut original, mut candidate, mut edges) = (0u32, 0u32, 0u32);
+            let mut masks = [0u16; 4 * TILE];
+            let previous = breaks;
+            let mut pair = |i: usize, stride: usize, shoulders: bool, slot: usize, line: usize| {
+                let j = i + stride;
+                let before = a[i].abs_diff(a[j]);
+                let after = b[i].abs_diff(b[j]);
+                original += u32::from(before);
+                candidate += u32::from(after);
+                edges += u32::from(before > 0);
+                lost += u64::from(before.saturating_sub(after));
+                // A two-level jump between plateaus in a source varying by at most one level.
+                if after >= 2
+                    && before <= 1
+                    && shoulders
+                    && b[i - stride] == b[i]
+                    && b[j] == b[j + stride]
+                    && a[i - stride].abs_diff(a[i]) <= 1
+                    && a[j].abs_diff(a[j + stride]) <= 1
+                {
+                    breaks += 1;
+                    // Keep both axes and both polarities separate.
+                    masks[slot + usize::from(b[i] > b[j]) * 2 * TILE] |= 1 << line;
+                }
+            };
+            for y in top..(top + TILE).min(height) {
+                for x in left..(left + TILE).min(width) {
+                    let i = y * width + x;
+                    if x + 1 < width {
+                        pair(i, 1, x > 0 && x + 2 < width, x - left, y - top);
+                    }
+                    if y + 1 < height {
+                        pair(i, width, y > 0 && y + 2 < height, TILE + y - top, x - left);
+                    }
+                }
+            }
+            source += u64::from(original);
+            // The tile veto measures net flattening. Random gradient changes can
+            // have high gross loss while retaining the same local contrast.
+            if edges >= 32 && original >= min_energy {
+                let drop = f64::from(original.saturating_sub(candidate)) / f64::from(original);
+                scores.tile_loss = Some(drop.max(scores.tile_loss.unwrap_or_default()));
+            }
+            if breaks - previous >= 4 {
+                peak_steps = peak_steps.max(masks.into_iter().map(aligned_steps).sum::<u32>());
+            }
+        }
+    }
+    if source > 0 {
+        scores.edge_loss =
+            Some(crate::numeric_cast::u64_to_f64(lost) / crate::numeric_cast::u64_to_f64(source));
+    }
+    if width.max(height) >= 4 {
+        scores.ramp_breaks = Some(crate::numeric_cast::usize_to_f64(breaks));
+        scores.tile_steps = Some(f64::from(peak_steps));
+    }
+    lost
+}
 
 const SCALE_WEIGHTS: [f64; 5] = [0.044_8, 0.285_6, 0.300_1, 0.236_3, 0.133_3];
 
@@ -283,7 +364,7 @@ pub(super) fn candidate_luma_ssim(
     if width == 0 || height == 0 {
         return None;
     }
-    bounded::luma_gradients(&a, &b, width, scores);
+    luma_gradients(&a, &b, width, 0, scores);
     if width < WINDOW_SIZE || height < WINDOW_SIZE {
         return calculate_ssim_simple(&a, &b).map(|s| (s, s));
     }

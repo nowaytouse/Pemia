@@ -191,7 +191,7 @@ impl PixelAudit {
         source: &Path,
         candidate: &Path,
         destination: &Path,
-    ) -> std::io::Result<Option<String>> {
+    ) -> std::io::Result<Option<(&'static str, String)>> {
         use foundation::image::format_detect::{FormatKind, detect_true_format};
         use foundation::image::orientation::{
             DiffTolerance, PixelDiffResult, verify_orientation_pixel_diff,
@@ -225,8 +225,17 @@ impl PixelAudit {
                 );
                 Ok(None)
             }
-            PixelDiffResult::Mismatch { delta, channel } => Ok(Some(format!(
-                "No qualifying candidate. JXL channel {channel} exceeds the allowed difference (first mismatch {delta})"
+            PixelDiffResult::Mismatch { delta, channel } => Ok(Some((
+                "sample_limit",
+                format!(
+                    "No qualifying candidate. JXL channel {channel} exceeds the allowed difference (first mismatch {delta})"
+                ),
+            ))),
+            PixelDiffResult::QualityRejected(reason) => Ok(Some((
+                reason,
+                format!(
+                    "No qualifying candidate. JXL local quality check rejected the output ({reason})"
+                ),
             ))),
             PixelDiffResult::SkippedToolAbsent { tool } => Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -415,8 +424,8 @@ fn commit_with_size_check(
             Ok(rejected.is_none())
         },
     ).inspect_err(|_| trace::selected().reason("verification_failed"))?;
-    if let Some(reason) = sample_rejection {
-        trace::selected().reason("sample_limit");
+    if let Some((code, reason)) = sample_rejection {
+        trace::selected().reason(code);
         return retain_rejected_image(
             input,
             input_size,

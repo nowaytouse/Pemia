@@ -13,6 +13,8 @@ pub enum PixelDiffResult {
     Match,
     /// Diff exceeds the selected tolerance.
     Mismatch { delta: SampleDelta, channel: u8 },
+    /// Bounded samples still have a coherent visual defect.
+    QualityRejected(&'static str),
     /// Proof unavailable because its decoder is absent; callers must not accept it.
     SkippedToolAbsent { tool: &'static str },
 }
@@ -1038,11 +1040,9 @@ fn diff_bounded_jxl_samples(
     let mut max_delta = 0u8;
     let mut mismatch = None;
     let pixels = reference.as_bytes().len() / channels;
-    let mut evidence = if trial == crate::candidate_trace::Id::default() {
-        None
-    } else {
-        super::image_metrics::bounded::ColorEvidence::new(reference.width(), pixels)
-    };
+    // Candidate history can be disabled. It must never control the quality decision.
+    let mut audit = super::image_metrics::bounded::ColorEvidence::new(reference.width(), pixels)
+        .ok_or_else(|| ImgQualityError::AnalysisError("Missing bounded image samples".into()))?;
     for (i, (source, decoded)) in reference
         .as_bytes()
         .chunks_exact(channels)
@@ -1050,9 +1050,7 @@ fn diff_bounded_jxl_samples(
         .enumerate()
     {
         let hidden = alpha.is_some_and(|a| source[a] == 0);
-        if let Some(audit) = &mut evidence {
-            audit.observe(i, source, decoded, hidden);
-        }
+        audit.observe(i, source, decoded, hidden);
         let mut changed = false;
         for (channel, (&expected, &actual)) in source.iter().zip(decoded).enumerate() {
             let delta = expected.abs_diff(actual);
@@ -1069,7 +1067,7 @@ fn diff_bounded_jxl_samples(
         }
         changed_pixels += usize::from(changed);
     }
-    if let Some(audit) = evidence {
+    if changed_pixels > 0 || trial != crate::candidate_trace::Id::default() {
         let mut scores = crate::candidate_trace::Scores {
             pixel_changes: Some(crate::numeric_cast::usize_to_f64(changed_pixels)),
             pixel_count: Some(crate::numeric_cast::usize_to_f64(pixels)),
@@ -1083,7 +1081,13 @@ fn diff_bounded_jxl_samples(
             scores.ssim = Some(mean);
             scores.luma_min = Some(minimum);
         }
+        let rejection = super::image_metrics::bounded::rejection(&scores);
         trial.score(scores);
+        if mismatch.is_none()
+            && let Some(reason) = rejection
+        {
+            return Ok(PixelDiffResult::QualityRejected(reason));
+        }
     }
     if let Some(mismatch) = mismatch {
         return Ok(mismatch);
@@ -1535,9 +1539,9 @@ fn apply_orientation_transform(img: image::DynamicImage, orient: u8) -> image::D
 mod tests {
     use super::{
         DiffTolerance, PixelDiffResult, SampleDelta, decode_temp_extension_for_format,
-        diff_dynamic_images, diff_orientation_images, official_source_decoder,
-        orientation_diff_tolerance_for_format, parse_exif_orientation_stdout,
-        read_exif_orientation, read_expected_raster_dimensions,
+        diff_bounded_jxl_samples, diff_dynamic_images, diff_orientation_images,
+        official_source_decoder, orientation_diff_tolerance_for_format,
+        parse_exif_orientation_stdout, read_exif_orientation, read_expected_raster_dimensions,
         verify_pixel_diff_against_decoded_image,
     };
     use crate::image::format_detect::FormatKind;
@@ -1547,6 +1551,21 @@ mod tests {
 
     fn rgb_image(pixel: [u8; 3]) -> DynamicImage {
         DynamicImage::ImageRgb8(ImageBuffer::from_pixel(1, 1, Rgb(pixel)))
+    }
+
+    #[test]
+    fn bounded_quality_is_enforced_without_candidate_history() -> anyhow::Result<()> {
+        let source = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(32, 32, Rgb([40, 60, 80])));
+        let shifted = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(32, 32, Rgb([41, 60, 79])));
+        assert_eq!(
+            diff_bounded_jxl_samples(&source, &shifted)?,
+            PixelDiffResult::QualityRejected("color_shift")
+        );
+        assert_eq!(
+            diff_bounded_jxl_samples(&source, &source)?,
+            PixelDiffResult::Match
+        );
+        Ok(())
     }
 
     #[test]

@@ -466,7 +466,7 @@ fn finalize_conversion_output(
             if let Some(reason) =
                 audit.verify_final_candidate(input_path, candidate, output_path)?
             {
-                rejection = Some(("sample_limit", reason));
+                rejection = Some(reason);
             } else if std::fs::metadata(candidate)?.len() >= std::fs::metadata(input_path)?.len() {
                 rejection = Some((
                     "no_saving",

@@ -10,7 +10,7 @@ use std::path::Path;
 mod small;
 mod temporal;
 
-pub(super) use temporal::final_quality_pair;
+pub(super) use temporal::{final_quality_pair, spatial_check};
 
 fn common_even_metric_dimensions(
     input_width: u32,
@@ -557,6 +557,11 @@ pub(super) struct VideoMeasurements {
     pub bias_v: Option<f64>,
     pub vid_edge_loss: Option<f64>,
     pub full_scan: Option<f64>,
+    pub native_checked: bool,
+    pub plane_bias: f64,
+    pub detail_drop: f64,
+    pub tile_steps: f64,
+    pub defect: Option<(&'static str, usize)>,
 }
 
 pub(super) fn quality_pair(

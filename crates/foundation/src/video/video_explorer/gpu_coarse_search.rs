@@ -1398,12 +1398,18 @@ fn record_quality_pair(trial: trace::Id, measured: &super::ssim_calculator::Vide
         bias_v: measured.bias_v,
         vid_edge_loss: measured.vid_edge_loss,
         full_scan: measured.full_scan,
+        plane_bias: measured.native_checked.then_some(measured.plane_bias),
+        detail_drop: measured.native_checked.then_some(measured.detail_drop),
+        tile_steps: measured.native_checked.then_some(measured.tile_steps),
+        defect_frame: measured
+            .defect
+            .map(|(_, n)| crate::numeric_cast::usize_to_f64(n)),
         ..Scores::default()
     });
 }
 
 impl ExploreQualityVerifier<'_> {
-    /// Only a measured banding rejection can reopen the final CRF search.
+    /// Measured visual defects can reopen the final CRF search.
     fn verify(
         &self,
         result: &mut ExploreResult,
@@ -1454,10 +1460,44 @@ impl ExploreQualityVerifier<'_> {
             } else if result.quality_passed.is_failed() {
                 "quality_failed"
             } else {
+                if !animated_lossless
+                    && result.size_target_met.is_passed()
+                    && result.ms_ssim_passed.is_passed()
+                {
+                    trial.reason("verification_failed");
+                    let spatial = super::ssim_calculator::spatial_check(self.input, self.output)?;
+                    record_quality_pair(trial, &spatial);
+                    if Self::apply_spatial_veto(result, &spatial, trial) {
+                        return Ok(true);
+                    }
+                }
                 "superseded"
             });
         }
         Ok(retry_banding)
+    }
+
+    fn apply_spatial_veto(
+        result: &mut ExploreResult,
+        measured: &super::ssim_calculator::VideoMeasurements,
+        trial: trace::Id,
+    ) -> bool {
+        let Some((reason, frame)) = measured.defect else {
+            return false;
+        };
+        let message = format!(
+            "Visual quality rejected at frame {frame}: {reason} (paired scoring resolution)"
+        );
+        crate::log_info!(crate::infra::static_logs::messages::LABEL_PHASE_3, &message);
+        let rejection = CheckResult::Failed(message);
+        trial.reason(reason);
+        if result.ultimate_mode {
+            result.ultimate_quality_passed = rejection.clone();
+        } else {
+            result.ms_ssim_passed = rejection.clone();
+        }
+        result.quality_passed = rejection;
+        true
     }
 
     fn log_duration(duration_opt: Option<f64>) {
@@ -1703,7 +1743,9 @@ impl ExploreQualityVerifier<'_> {
             return Ok(retry_banding);
         }
         Self::apply_ultimate_quality_gate(result, vmaf_y, psnr_uv, cambi, evaluation);
-        Ok(retry_banding)
+        Ok(retry_banding
+            || (result.ultimate_quality_passed.is_passed()
+                && Self::apply_spatial_veto(result, &measured, trial)))
     }
 
     fn log_ultimate_quality_metrics(
@@ -1828,7 +1870,7 @@ impl ExploreQualityVerifier<'_> {
         if evaluation.all_passed() {
             crate::log_info!(
                 crate::infra::static_logs::messages::LABEL_PHASE_3,
-                &format!("{ok} 3D QUALITY GATE: PASSED")
+                &format!("{ok} VMAF, chroma PSNR and CAMBI checks passed")
             );
             result.ultimate_quality_passed = CheckResult::Passed;
             if !result.quality_passed.is_failed() {
@@ -5845,13 +5887,13 @@ impl<'a> CpuFineTuneSession<'a> {
             }
             attempts += 1;
             if let Some(mut winner) =
-                self.try_banding_alternative(next, &backup, source, verifier)?
+                self.try_quality_alternative(next, &backup, source, verifier)?
             {
                 if small && offset > dense {
                     refine_crf(self.encoder, lower, next, 8, |test| {
                         if test > lower
                             && let Some(better) =
-                                self.try_banding_alternative(test, &backup, source, verifier)?
+                                self.try_quality_alternative(test, &backup, source, verifier)?
                         {
                             winner = better;
                             return Ok(true);
@@ -5862,7 +5904,7 @@ impl<'a> CpuFineTuneSession<'a> {
                 crate::log_info!(
                     crate::infra::static_logs::messages::LABEL_PHASE_5,
                     &format!(
-                        "Banding rejected CRF {crf:.2}. Verified replacement CRF {:.2}, {} media bytes",
+                        "Visual quality rejected CRF {crf:.2}. Verified replacement CRF {:.2}, {} media bytes",
                         winner.optimal_crf, winner.output_pure_media_size
                     )
                 );
@@ -5874,7 +5916,7 @@ impl<'a> CpuFineTuneSession<'a> {
         let reason = result
             .quality_passed
             .failure_reason()
-            .unwrap_or("Banding check failed");
+            .unwrap_or("Visual quality check failed");
         result.quality_passed = CheckResult::Failed(format!(
             "{reason}. No smaller verified replacement in {attempts} additional CRF probes"
         ));
@@ -5882,7 +5924,7 @@ impl<'a> CpuFineTuneSession<'a> {
         Ok(result)
     }
 
-    fn try_banding_alternative(
+    fn try_quality_alternative(
         &mut self,
         crf: f32,
         backup: &Path,
@@ -5892,7 +5934,7 @@ impl<'a> CpuFineTuneSession<'a> {
         crate::batch_control::checkpoint()?;
         crate::log_info!(
             crate::infra::static_logs::messages::LABEL_PHASE_5,
-            &format!("Banding retry at CRF {crf:.2} with unchanged quality gates")
+            &format!("Visual quality retry at CRF {crf:.2} with unchanged quality gates")
         );
         if let Some(candidate) = self.finalist.take_if(|f| {
             f.product.matches(
@@ -7477,6 +7519,24 @@ mod tests {
                 super::super::VideoQualityLimits::DEFAULT,
             )
         };
+        let mut shifted = primary.clone();
+        let proof = super::super::ssim_calculator::VideoMeasurements {
+            native_checked: true,
+            defect: Some(("color_shift", 1)),
+            ..Default::default()
+        };
+        assert!(super::ExploreQualityVerifier::apply_spatial_veto(
+            &mut shifted,
+            &proof,
+            super::trace::Id::default(),
+        ));
+        assert!(shifted.measured_quality_rejection());
+        assert!(!super::verified_finalist(&shifted));
+        assert_eq!(
+            super::finalist_preference(&shifted, &other),
+            Some((true, "measured_fallback"))
+        );
+
         let mut lower = primary.clone();
         lower.vmaf_y_score = Some(96.99);
         assert_eq!(

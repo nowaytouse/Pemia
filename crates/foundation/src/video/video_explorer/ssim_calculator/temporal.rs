@@ -7,7 +7,9 @@ use std::{
     path::Path,
 };
 
-const MAX_SIDE: usize = 128;
+const PREVIEW_SIDE: usize = 128;
+// At small sizes, downscaling can erase exactly the fine detail we need to check.
+const DIRECT_SIDE: u32 = 512;
 
 fn scan(
     mut reader: impl BufRead,
@@ -15,8 +17,12 @@ fn scan(
     h: usize,
     step: usize,
 ) -> Result<(VideoMeasurements, usize, bool)> {
+    let stride = w
+        .checked_mul(h.checked_add(2).context("Invalid frame height")?)
+        .filter(|&v| v <= 256 * 1024 * 1024 / 3 && w >= 2 && h >= 2)
+        .context("Invalid or excessive frame pair dimensions")?;
     let area = w * h;
-    let stride = w * (h + 2);
+    let mut spatial = VideoMeasurements::default();
     let mut pair = vec![0u8; stride * 3];
     let mut histogram = vec![0usize; 255 * 16 + 1];
     let mut bias = [0.0; 3];
@@ -41,28 +47,45 @@ fn scan(
             "Unpaired frame at index {count}"
         );
         let mut error = 0usize;
+        let mut shift = 0.0_f64;
         for (sum, (offset, n)) in bias.iter_mut().zip(planes) {
-            let mut signed = 0i32;
+            let mut signed = 0i64;
             for (&src, &dst) in a[offset..offset + n].iter().zip(&b[offset..offset + n]) {
-                signed += i32::from(dst) - i32::from(src);
+                signed += i64::from(dst) - i64::from(src);
                 error += usize::from(src.abs_diff(dst));
             }
-            *sum += f64::from(signed);
+            let signed = crate::numeric_cast::i64_to_f64(signed);
+            *sum += signed;
+            shift = shift.max(signed.abs() / usize_to_f64(n));
         }
         if error > 0 {
-            let loss = |i: usize, j: usize| {
-                usize::from(a[i].abs_diff(a[j]).saturating_sub(b[i].abs_diff(b[j])))
-            };
-            let mut attenuated = 0usize;
-            for i in 1..area {
-                if !i.is_multiple_of(w) {
-                    attenuated += loss(i, i - 1);
-                }
-                if i >= w {
-                    attenuated += loss(i, i - w);
-                }
+            let mut local = crate::candidate_trace::Scores::default();
+            // Ignore weak texture in video. One 16x16 tile must have at least
+            // 512 levels of total gradient before flattening can veto a frame.
+            let attenuation = crate::image::image_metrics::luma_gradients(
+                &a[..area],
+                &b[..area],
+                w,
+                512,
+                &mut local,
+            );
+            edge_loss += crate::numeric_cast::u64_to_f64(attenuation);
+            let drop = local.tile_loss.unwrap_or_default();
+            let steps = local.tile_steps.unwrap_or_default();
+            spatial.plane_bias = spatial.plane_bias.max(shift);
+            spatial.detail_drop = spatial.detail_drop.max(drop);
+            spatial.tile_steps = spatial.tile_steps.max(steps);
+            if spatial.defect.is_none() {
+                spatial.defect = if shift >= 2.0 {
+                    Some(("color_shift", count + 1))
+                } else if steps >= 32.0 {
+                    Some(("ramp_steps", count + 1))
+                } else if drop >= 0.5 {
+                    Some(("detail_loss", count + 1))
+                } else {
+                    None
+                };
             }
-            edge_loss += usize_to_f64(attenuated);
         }
         if count.is_multiple_of(step) {
             sampled = sampled.max(error);
@@ -106,7 +129,7 @@ fn scan(
             bias_v: Some(4. * bias[2] / pixels),
             vid_edge_loss: Some(edge_loss / (frames * usize_to_f64(2 * area - w - h))),
             full_scan: Some(f64::from(u8::from(expand))),
-            ..Default::default()
+            ..spatial
         },
         count,
         expand,
@@ -117,13 +140,25 @@ fn measure(
     input: &Path,
     output: &Path,
     size: (u32, u32),
-    step: usize,
+    scoring_step: Option<usize>,
+    native: bool,
 ) -> Result<(VideoMeasurements, bool)> {
     let (width, height) = size;
-    let longest = (width.max(height) as usize).max(MAX_SIDE);
-    let axis = |side: u32| ((side as usize * MAX_SIDE / longest) & !1).max(2);
+    let step = scoring_step.unwrap_or(1);
+    let longest = width.max(height);
+    let axis = |side: u32| {
+        if native || longest <= DIRECT_SIDE {
+            side as usize
+        } else {
+            ((side as usize * PREVIEW_SIDE / longest as usize) & !1).max(2)
+        }
+    };
     let (w, h) = (axis(width), axis(height));
-    let graph = super::metric_graph(width, height, step, true, true);
+    let graph = if scoring_step.is_some() {
+        super::metric_graph(width, height, step, true, true)
+    } else {
+        "[0:v:0]null[proxy0];[1:v:0]null[proxy1]".into()
+    };
     let proxy = format!("scale={w}:{h}:flags=area,format=yuv420p,pad=iw:ih+2:0:0");
     let filter = format!(
         "{graph};\
@@ -162,18 +197,59 @@ fn measure(
         let (scores, count, expand) = reader
             .join()
             .map_err(|_| anyhow::anyhow!("Video sample reader failed"))??;
-        let chroma =
-            super::parse_psnr_uv(out.status, &out.stderr)?.context("Missing final PSNR U/V")?;
+        ensure!(out.status.success(), "Incomplete paired frame measurement");
+        let chroma = if scoring_step.is_some() {
+            Some(super::parse_psnr_uv(out.status, &out.stderr)?.context("Missing final PSNR U/V")?)
+        } else {
+            None
+        };
         Ok((scores, count, expand, chroma))
     })?;
+    if scoring_step.is_none() {
+        result.full_scan = None;
+        return Ok((result, false));
+    }
     let report =
         std::fs::File::open(dir.path().join("vmaf.json")).context("Missing final VMAF report")?;
     let (mean, harmonic, n) = super::vmaf_scores(BufReader::new(report))?;
     ensure!(count.div_ceil(step) == n, "Incomplete VMAF frame coverage");
     result.mean = Some(mean);
     result.harmonic = Some(harmonic);
-    result.chroma = Some(chroma);
+    result.chroma = chroma;
     Ok((result, expand))
+}
+
+// A scaled alert only requests verification. Native results replace all
+// spatial observations together, including a false alarm's frame number.
+fn confirm_spatial(
+    input: &Path,
+    output: &Path,
+    size: (u32, u32),
+    pair: &mut VideoMeasurements,
+) -> Result<()> {
+    if size.0.max(size.1) > DIRECT_SIDE {
+        if pair.defect.is_none() {
+            return Ok(());
+        }
+        let (proof, _) = measure(input, output, size, None, true)?;
+        ensure!(
+            pair.checked_frames == proof.checked_frames,
+            "Spatial verification frame count changed"
+        );
+        pair.plane_bias = proof.plane_bias;
+        pair.detail_drop = proof.detail_drop;
+        pair.tile_steps = proof.tile_steps;
+        pair.defect = proof.defect;
+    }
+    pair.native_checked = true;
+    Ok(())
+}
+
+pub(in super::super) fn spatial_check(input: &Path, output: &Path) -> Result<VideoMeasurements> {
+    let size = super::resolve_common_metric_dimensions(input, output)?;
+    let (mut pair, _) = measure(input, output, size, None, false)?;
+    confirm_spatial(input, output, size, &mut pair)?;
+    Ok(pair)
 }
 
 pub(in super::super) fn final_quality_pair(
@@ -182,13 +258,13 @@ pub(in super::super) fn final_quality_pair(
     sample_rate: usize,
 ) -> Result<VideoMeasurements> {
     let size = super::resolve_common_metric_dimensions(input, output)?;
-    let (mut pair, expand) = measure(input, output, size, sample_rate.max(1))?;
+    let (mut pair, expand) = measure(input, output, size, Some(sample_rate.max(1)), false)?;
     if expand {
         crate::batch_control::checkpoint()?;
         tracing::info!(
             "Unsampled video error outlier. Rechecking every frame at full measurement resolution"
         );
-        let (full, _) = measure(input, output, size, 1)?;
+        let (full, _) = measure(input, output, size, Some(1), false)?;
         ensure!(
             pair.checked_frames == full.checked_frames,
             "Changed frame coverage during rescore"
@@ -200,6 +276,7 @@ pub(in super::super) fn final_quality_pair(
             .zip(full.chroma)
             .map(|((u, v), (x, y))| (u.min(x), v.min(y)));
     }
+    confirm_spatial(input, output, size, &mut pair)?;
     Ok(pair)
 }
 
@@ -222,6 +299,55 @@ mod tests {
         assert!(scan(&bytes[..23], 2, 2, 3).is_err());
         assert!(scan(&[a, a].concat()[..], 2, 2, 3).is_err());
         assert!(scan(&[][..], 2, 2, 3).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libvmaf"]
+    fn paired_visual_defects_and_clean_controls() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let encode = |name: &str, luma: &str, chroma: u8| -> Result<_> {
+            let path = dir.path().join(name);
+            let filter = format!(
+                "nullsrc=s=256x224:r=2:d=1,format=yuv420p,geq=lum='{luma}':cb={chroma}:cr=128"
+            );
+            let status = std::process::Command::new("ffmpeg")
+                .args([
+                    "-nostdin", "-v", "error", "-f", "lavfi", "-i", &filter, "-c:v", "ffv1",
+                    "-threads", "1",
+                ])
+                .arg(&path)
+                .status()?;
+            ensure!(status.success(), "Synthetic movie generation failed");
+            Ok(path)
+        };
+        let ramp = encode("ramp.mkv", "32+floor(X/2)", 128)?;
+        let shifted = encode("shift.mkv", "32+floor(X/2)", 131)?;
+        let steps = encode("steps.mkv", "32+4*floor(X/8)", 128)?;
+        let texture = encode("texture.mkv", "32+16*mod(floor(X/4),2)", 128)?;
+        let fine = encode("fine.mkv", "if(lt(X,16)*lt(Y,16),32+16*mod(X,2),40)", 128)?;
+        let flat = encode("flat.mkv", "40", 128)?;
+        let control = encode("control.mkv", "32+floor(X/2)", 129)?;
+        for (a, b, reason) in [
+            (&ramp, &steps, Some("ramp_steps")),
+            (&texture, &flat, Some("detail_loss")),
+            (&fine, &flat, Some("detail_loss")),
+            (&ramp, &shifted, Some("color_shift")),
+            (&ramp, &control, None),
+            (&ramp, &ramp, None),
+        ] {
+            let proof = spatial_check(a, b)?;
+            assert_eq!(proof.defect.map(|d| d.0), reason);
+            assert!(proof.native_checked);
+        }
+        let high_score = final_quality_pair(&ramp, &shifted, 1)?;
+        assert!(high_score.mean.is_some_and(|v| v > 86.0));
+        assert!(high_score.chroma.is_some_and(|(u, v)| u > 30.0 && v > 30.0));
+        assert_eq!(high_score.defect, Some(("color_shift", 1)));
+        // A proxy alert must disappear when the native pair is identical.
+        let mut false_alarm = high_score;
+        confirm_spatial(&ramp, &ramp, (768, 672), &mut false_alarm)?;
+        assert_eq!(false_alarm.defect, None);
         Ok(())
     }
 

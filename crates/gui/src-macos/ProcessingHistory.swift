@@ -4936,6 +4936,7 @@ private struct CandidateTrace: Decodable {
         let luma_min, pixel_changes, pixel_count, max_delta, vmaf_harmonic, peer: Double?
         let bias_r, bias_g, bias_b, delta_p95, local_change, delta_e76, color_samples, edge_loss, ramp_breaks: Double?
         let checked_frames, worst_frame, frame_p95, frame_peak, bias_y, bias_u, bias_v, vid_edge_loss, full_scan: Double?
+        let tile_bias, tile_loss, tile_steps, plane_bias, detail_drop, defect_frame: Double?
 
         private func number(_ value: Double) -> String {
             let rounded = (value * 1_000_000).rounded() / 1_000_000
@@ -4995,6 +4996,19 @@ private struct CandidateTrace: Decodable {
 
         var observations: [String] {
             var lines: [String] = []
+            if let bias = tile_bias ?? plane_bias {
+                let label = tile_bias == nil ? "history.candidates.plane_bias" : "history.candidates.tile_bias"
+                lines.append(localized(label, number(bias)))
+            }
+            if let drop = tile_loss ?? detail_drop {
+                lines.append(localized("history.candidates.detail_drop", number(100 * drop)))
+            }
+            if let steps = tile_steps.flatMap(UInt64.init(exactly:)) {
+                lines.append(localized("history.candidates.tile_steps", String(steps), checked_frames == nil ? "16" : "32"))
+            }
+            if let frame = defect_frame.flatMap(UInt64.init(exactly:)), frame > 0 {
+                lines.append(localized("history.candidates.defect_frame", String(frame)))
+            }
             if let r = bias_r, let g = bias_g, let b = bias_b {
                 lines.append(localized("history.candidates.rgb_bias", number(r), number(g), number(b)))
             }
@@ -5041,7 +5055,8 @@ private struct CandidateTrace: Decodable {
                            "no_saving", "larger", "tie_higher_effort", "screened", "lower_quality", "contour",
                            "vmaf_low", "chroma_low", "ssim_low", "metrics_missing", "added_banding",
                            "measured_better", "measured_tie", "measured_fallback", "measured_lower",
-                           "vmaf_dips", "peer_pass", "peer_low", "tradeoff", "tradeoff_lower", "sample_limit"]
+                           "vmaf_dips", "peer_pass", "peer_low", "tradeoff", "tradeoff_lower", "sample_limit",
+                           "color_shift", "detail_loss", "ramp_steps"]
             let probe = r == "tested" && ["probe", "gpu", "sample"].contains(p)
             let reason = probe ? localized("history.candidates.locator") :
                 (reasons.contains(r) ? localized("history.candidates.reason.\(r)") : localized("history.candidates.no_reason"))
@@ -5323,7 +5338,7 @@ private final class HistoryCandidatePanel: NSWindowController, NSTableViewDataSo
                 if loaded.trace.route == "no_candidate" {
                     // A later size probe can follow a fully scored rejection.
                     row = loaded.trace.rows.lastIndex {
-                        $0.r == "sample_limit" || $0.vmaf != nil || $0.similarity != nil
+                        $0.pixel_count != nil || $0.vmaf_min != nil || $0.similarity_min != nil
                     } ?? (rows.count - 1)
                 } else {
                     row = loaded.trace.rows.lastIndex { $0.w == true } ?? 0
@@ -5354,7 +5369,9 @@ private final class HistoryCandidatePanel: NSWindowController, NSTableViewDataSo
         let evidence = try JSONDecoder().decode([CandidateTrace.Trial].self, from: Data(#"""
         [
             {"n":1,"c":"jxl","p":"reuse","ms":3,"r":"highest_quality","proof":"bounded","pixel_changes":7,"pixel_count":128,"max_delta":1,"ssim":0.9998,"luma_min":0.957,"bias_r":-0.5,"bias_g":0,"bias_b":0.5,"delta_e76":0.01234,"color_samples":128},
-            {"n":2,"c":"hevc","p":"final","ms":4,"r":"peer_pass","vmaf":96,"vmaf_harmonic":95.1,"vmaf_min":94,"peer":3,"checked_frames":65,"worst_frame":32,"frame_peak":9,"frame_p95":0.25,"full_scan":1}
+            {"n":2,"c":"hevc","p":"final","ms":4,"r":"peer_pass","vmaf":96,"vmaf_harmonic":95.1,"vmaf_min":94,"peer":3,"checked_frames":65,"worst_frame":32,"frame_peak":9,"frame_p95":0.25,"full_scan":1},
+            {"n":3,"c":"av1","p":"final","ms":4,"r":"color_shift","plane_bias":3,"defect_frame":7,"checked_frames":20},
+            {"n":4,"c":"jxl","p":"reuse","ms":4,"r":"detail_loss","tile_loss":0.75,"tile_steps":0}
         ]
         """#.utf8))
         guard evidence[0].scores.contains(localized("history.candidates.pixels_changed", "7", "128", "1")),
@@ -5363,6 +5380,9 @@ private final class HistoryCandidatePanel: NSWindowController, NSTableViewDataSo
               evidence[0].observations.last?.contains("0.01234") == true,
               evidence[1].observations.first?.contains("32") == true,
               evidence[1].observations.last == localized("history.candidates.full_scan"),
+              evidence[2].cells.contains(localized("history.candidates.reason.color_shift")),
+              evidence[2].observations.contains(localized("history.candidates.defect_frame", "7")),
+              evidence[3].observations.contains(localized("history.candidates.detail_drop", "75.0")),
               evidence[1].scores.contains("95.1"), evidence[1].explanation == localized("history.candidates.peer_detail", "3"),
               evidence[1].cells.contains(localized("history.candidates.reason.peer_pass")) else {
             throw HostError(message: "Per-file quality evidence missing from candidate history")

@@ -1,15 +1,36 @@
-//! Diagnostics from the existing 8-bit JXL comparison. None authorizes delivery.
+//! Local vetoes supplement the per-channel 8-bit JXL limit.
 
 use crate::candidate_trace::Scores;
-use crate::numeric_cast::{i64_to_f64, u64_to_f64, usize_to_f64};
-use image::GrayImage;
+use crate::numeric_cast::{i64_to_f64, usize_to_f64};
 
-const TILE: usize = 16;
+use super::TILE;
 const MAX_COLOR_SAMPLES: usize = 4096;
+
+// These patterns can occur even with errors of only one code value.
+// Do not infer a veto from a single pixel, a sampled color estimate or SSIM.
+pub(in crate::image) fn rejection(scores: &Scores) -> Option<&'static str> {
+    if scores.tile_steps.is_some_and(|n| n >= 16.0) {
+        Some("ramp_steps")
+    } else if scores.tile_bias.is_some_and(|v| v >= 0.75) {
+        Some("color_shift")
+    } else if scores.tile_loss.is_some_and(|v| v >= 0.5) {
+        Some("detail_loss")
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Default)]
+struct ColorTile {
+    changed: u16,
+    visible: u16,
+    shift: [i32; 3],
+}
 
 pub(in crate::image) struct ColorEvidence {
     width: usize,
-    tiles: Vec<[u16; 2]>,
+    tiles: Vec<ColorTile>,
+    peak_bias: Option<f64>,
     peak_fraction: f64,
     delta: [usize; 256],
     bias: [i64; 3],
@@ -27,7 +48,8 @@ impl ColorEvidence {
         }
         Some(Self {
             width,
-            tiles: vec![[0; 2]; width.div_ceil(TILE)],
+            tiles: vec![ColorTile::default(); width.div_ceil(TILE)],
+            peak_bias: None,
             peak_fraction: 0.0,
             delta: [0; 256],
             bias: [0; 3],
@@ -39,13 +61,26 @@ impl ColorEvidence {
     }
 
     fn finish_tiles(&mut self) {
-        for [changed, visible] in &mut self.tiles {
-            if *visible > 0 {
+        for tile in &mut self.tiles {
+            let ColorTile {
+                changed,
+                visible,
+                shift,
+            } = std::mem::take(tile);
+            if visible > 0 {
                 self.peak_fraction = self
                     .peak_fraction
-                    .max(f64::from(*changed) / f64::from(*visible));
-                *visible = 0;
-                *changed = 0;
+                    .max(f64::from(changed) / f64::from(visible));
+            }
+            // Require a quarter tile of visible pixels. Translucent changes count proportionally.
+            if visible >= 64 {
+                let peak = shift
+                    .into_iter()
+                    .map(i32::unsigned_abs)
+                    .max()
+                    .unwrap_or_default();
+                let mean = f64::from(peak) / (255.0 * f64::from(visible));
+                self.peak_bias = Some(mean.max(self.peak_bias.unwrap_or_default()));
             }
         }
     }
@@ -74,14 +109,20 @@ impl ColorEvidence {
         let before = rgb(src);
         let after = rgb(dst);
         let mut peak = 0;
-        for ((a, b), sum) in before.into_iter().zip(after).zip(&mut self.bias) {
-            peak = peak.max(a.abs_diff(b));
-            *sum += i64::from(b) - i64::from(a);
+        let tile = &mut self.tiles[x / TILE];
+        let opacity = match src {
+            [_, a] | [_, _, _, a] => *a,
+            _ => 255,
+        };
+        for c in 0..3 {
+            peak = peak.max(before[c].abs_diff(after[c]));
+            let change = i32::from(after[c]) - i32::from(before[c]);
+            self.bias[c] += i64::from(change);
+            tile.shift[c] += change * i32::from(opacity);
         }
         self.delta[usize::from(peak)] += 1;
-        let [changed, visible] = &mut self.tiles[x / TILE];
-        *changed += u16::from(peak > 0);
-        *visible += 1;
+        tile.changed += u16::from(peak > 0);
+        tile.visible += 1;
         if sample {
             self.samples += 1;
             if peak > 0 {
@@ -94,6 +135,7 @@ impl ColorEvidence {
 
     pub(in crate::image) fn finish(mut self, scores: &mut Scores) {
         self.finish_tiles();
+        scores.tile_bias = self.peak_bias;
         let total = self.delta.iter().sum::<usize>();
         if total > 0 {
             [scores.bias_r, scores.bias_g, scores.bias_b] = self
@@ -144,54 +186,11 @@ fn lab(rgb: [u8; 3]) -> [f64; 3] {
     ]
 }
 
-// Report loss independently of new detail. Extra contrast elsewhere cannot cancel a lost edge.
-pub(super) fn luma_gradients(a: &GrayImage, b: &GrayImage, width: usize, scores: &mut Scores) {
-    let (a, b) = (a.as_raw(), b.as_raw());
-    let mut source = 0_u64;
-    let mut lost = 0_u64;
-    let mut breaks = 0_usize;
-    let mut pair = |i: usize, stride: usize, shoulders: bool| {
-        let j = i + stride;
-        let before = a[i].abs_diff(a[j]);
-        let after = b[i].abs_diff(b[j]);
-        source += u64::from(before);
-        lost += u64::from(before.saturating_sub(after));
-        // A two-level (or larger) jump between plateaus in a source varying by at most one level.
-        if after >= 2
-            && before <= 1
-            && shoulders
-            && b[i - stride] == b[i]
-            && b[j] == b[j + stride]
-            && a[i - stride].abs_diff(a[i]) <= 1
-            && a[j].abs_diff(a[j + stride]) <= 1
-        {
-            breaks += 1;
-        }
-    };
-    let height = a.len() / width;
-    for y in 0..height {
-        for x in 0..width {
-            let i = y * width + x;
-            if x + 1 < width {
-                pair(i, 1, x > 0 && x + 2 < width);
-            }
-            if y + 1 < height {
-                pair(i, width, y > 0 && y + 2 < height);
-            }
-        }
-    }
-    if source > 0 {
-        scores.edge_loss = Some(u64_to_f64(lost) / u64_to_f64(source));
-    }
-    if width.max(height) >= 4 {
-        scores.ramp_breaks = Some(usize_to_f64(breaks));
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::luma_gradients;
     use super::*;
-    use image::{DynamicImage, Luma};
+    use image::{DynamicImage, GrayImage, Luma};
 
     #[test]
     fn local_color_cast_does_not_disappear_into_the_global_average() {
@@ -212,8 +211,58 @@ mod tests {
         assert_eq!(scores.bias_g, Some(0.0));
         assert_eq!(scores.delta_p95, Some(0.0));
         assert_eq!(scores.local_change, Some(1.0));
+        assert_eq!(scores.tile_bias, Some(1.0));
+        assert_eq!(rejection(&scores), Some("color_shift"));
         assert_eq!(scores.color_samples, Some(4096.0));
         assert!(scores.delta_e76.is_some_and(|v| v > 0.0));
+    }
+
+    #[test]
+    fn a_sustained_visible_cast_is_required() {
+        for (changed, opacity, expected) in [
+            (192, 255, Some("color_shift")),
+            (191, 255, None),
+            (256, 12, None),
+            (1, 255, None),
+        ] {
+            let mut audit = ColorEvidence::new(16, 256).unwrap();
+            for i in 0..256 {
+                let src = [51, 52, 53, opacity];
+                let dst = [51 + u8::from(i < changed), 52, 53, opacity];
+                audit.observe(i, &src, &dst, false);
+            }
+            let mut scores = Scores::default();
+            audit.finish(&mut scores);
+            assert_eq!(rejection(&scores), expected);
+        }
+    }
+
+    #[test]
+    fn visible_texture_can_disappear_in_one_tile_within_the_one_level_budget() {
+        let a = GrayImage::from_fn(128, 128, |x, y| {
+            Luma([80 + u8::from(x < 16 && y < 16 && x % 2 == 1)])
+        });
+        let flat = GrayImage::from_pixel(128, 128, Luma([80]));
+        let mut scores = Scores::default();
+        luma_gradients(&a, &flat, 128, 0, &mut scores);
+        assert_eq!(rejection(&scores), Some("detail_loss"));
+        let noise = GrayImage::from_fn(128, 128, |x, y| Luma([80 + u8::from((x + y) % 2 == 1)]));
+        let mut control = Scores::default();
+        luma_gradients(&a, &noise, 128, 0, &mut control);
+        assert_eq!(rejection(&control), None);
+    }
+
+    #[test]
+    fn scattered_and_opposing_jumps_do_not_form_a_contour() {
+        let a = GrayImage::from_pixel(16, 16, Luma([100]));
+        let b = GrayImage::from_fn(16, 16, |x, y| {
+            Luma([if (x / 2 + y) % 2 == 0 { 99 } else { 101 }])
+        });
+        let mut scores = Scores::default();
+        luma_gradients(&a, &b, 16, 0, &mut scores);
+        assert!(scores.ramp_breaks.is_some_and(|n| n > 16.0));
+        assert_eq!(scores.tile_steps, Some(0.0));
+        assert_eq!(rejection(&scores), None);
     }
 
     #[test]
@@ -224,6 +273,7 @@ mod tests {
         let mut scores = Scores::default();
         audit.finish(&mut scores);
         assert_eq!(scores.color_samples, Some(1.0));
+        assert_eq!(rejection(&scores), None);
         assert!((scores.delta_e76.unwrap() - 100.0).abs() < 1e-5);
         assert_eq!(scores.bias_b, Some(255.0));
         assert_eq!(scores.delta_p95, Some(255.0));
@@ -244,10 +294,12 @@ mod tests {
         };
         let added = measure(&reference, &steps);
         assert_eq!(added.ramp_breaks, Some(31.0 * 64.0));
+        assert_eq!(rejection(&added), Some("ramp_steps"));
         assert!(added.edge_loss.is_some_and(|v| v > 0.5));
         assert!(added.ms_ssim.is_some_and(|v| v > 0.9 && v < 1.0));
         let retained = measure(&steps, &steps);
         assert_eq!(retained.ramp_breaks, Some(0.0));
+        assert_eq!(rejection(&retained), None);
         assert_eq!(retained.edge_loss, Some(0.0));
         assert!((retained.ms_ssim.unwrap() - 1.0).abs() < 1e-12);
         let flat = DynamicImage::new_luma8(64, 64);

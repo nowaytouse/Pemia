@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Advanced IMG and VID can reject eligible lossy candidates with color shifts, weakened edges or new banding. Compare Candidates shows measured rejections separately from processing errors. A skipped image in a separate output folder keeps a copy of the original.
 - Show worker-confirmed run settings, scope counts and actual repair attempts. The built-in guide explains how to use Advanced processing on a previously processed folder.
 - Confirm source deletion and output replacement before an Advanced batch. Hidden developer controls cannot authorize replacement. Resuming a Photos import checks pending files against the current selection.
 - Read packet sizes and stream roles together. Advanced VID shares decoded frames for VMAF and chroma PSNR. Retries with a new native luma step can be rejected before measuring packet size. Surviving candidates still need full verification.
