@@ -4933,6 +4933,12 @@ private struct CandidateTrace: Decodable {
         let d, crf: Float?
         let ssim, ms_ssim, vmaf, psnr_u, psnr_v, cambi, cambi_source, cambi_added, similarity: Double?
         let vmaf_min, psnr_u_min, psnr_v_min, cambi_max, similarity_min: Double?
+        let luma_min, pixel_changes, pixel_count, max_delta, vmaf_harmonic, peer: Double?
+
+        private func number(_ value: Double) -> String {
+            let rounded = (value * 1_000_000).rounded() / 1_000_000
+            return String(rounded.isFinite ? rounded : value)
+        }
 
         // Only display numeric fields and known tokens. Never surface arbitrary worker text.
         var parameters: String {
@@ -4955,21 +4961,43 @@ private struct CandidateTrace: Decodable {
 
         var scores: String {
             let metrics: [(String, Double?, Double?, String)] = [
-                ("VMAF", vmaf, vmaf_min, "≥"), ("PSNR U (dB)", psnr_u, psnr_u_min, "≥"),
+                ("VMAF", vmaf, vmaf_min, "≥"),
+                (localized("history.candidates.harmonic"), vmaf_harmonic, vmaf_min, "≥"),
+                ("PSNR U (dB)", psnr_u, psnr_u_min, "≥"),
                 ("PSNR V (dB)", psnr_v, psnr_v_min, "≥"), ("CAMBI", cambi, cambi_max, "≤"),
                 (localized("history.candidates.cambi_source"), cambi_source, nil, ""),
                 (localized("history.candidates.cambi_added"), cambi_added, 1, "≤"),
                 (proof == "bounded" || c == "jxl" ? localized("history.candidates.luma_ssim") : "SSIM", ssim, nil, ""), ("MS-SSIM", ms_ssim, nil, ""),
+                (localized("history.candidates.luma_min"), luma_min, nil, ""),
                 (localized("history.candidates.similarity"), similarity, similarity_min, "≥")
             ]
             var values = metrics.compactMap { name, number, limit, direction -> String? in
-                guard let number else { return nil }
-                return "\(name) \(number)" + (limit.map { " (\(direction) \($0))" } ?? "")
+                guard let value = number else { return nil }
+                guard let limit else { return "\(name) \(self.number(value))" }
+                // Don't round a near miss into a displayed tie.
+                let close = value != limit && self.number(value) == self.number(limit)
+                let score = close ? String(value) : self.number(value)
+                let floor = close ? String(limit) : self.number(limit)
+                return "\(name) \(score) (\(direction) \(floor))"
+            }
+            if let changed = pixel_changes.flatMap(UInt64.init(exactly:)),
+               let total = pixel_count.flatMap(UInt64.init(exactly:)), total > 0, changed <= total,
+               let delta = max_delta.flatMap(UInt8.init(exactly:)) {
+                values.insert(localized("history.candidates.pixels_changed", String(changed), String(total), String(delta)), at: 0)
             }
             if let proof, ["jpeg", "pixels", "frames", "bounded"].contains(proof) {
                 values.append(localized("history.candidates.proof.\(proof)"))
             }
             return values.isEmpty ? localized("history.candidates.no_score") : values.joined(separator: " · ")
+        }
+
+        var explanation: String? {
+            if let index = peer.flatMap(Int.init(exactly:)), index > 0, index != n {
+                return localized("history.candidates.peer_detail", String(index))
+            }
+            if c == "jxl", pixel_count != nil { return localized("history.candidates.pixel_detail") }
+            if vmaf_harmonic != nil { return localized("history.candidates.video_detail") }
+            return nil
         }
 
         var cells: [String] {
@@ -4980,7 +5008,8 @@ private struct CandidateTrace: Decodable {
                            "verification_failed", "superseded", "highest_quality", "smallest", "lossless",
                            "no_saving", "larger", "tie_higher_effort", "screened", "lower_quality", "contour",
                            "vmaf_low", "chroma_low", "ssim_low", "metrics_missing", "added_banding",
-                           "measured_better", "measured_tie", "measured_fallback", "measured_lower"]
+                           "measured_better", "measured_tie", "measured_fallback", "measured_lower",
+                           "vmaf_dips", "peer_pass", "peer_low", "tradeoff", "tradeoff_lower"]
             let probe = r == "tested" && ["probe", "gpu", "sample"].contains(p)
             let reason = probe ? localized("history.candidates.locator") :
                 (reasons.contains(r) ? localized("history.candidates.reason.\(r)") : localized("history.candidates.no_reason"))
@@ -5266,6 +5295,18 @@ private final class HistoryCandidatePanel: NSWindowController, NSTableViewDataSo
         func page(_ bound: Int, backwards: Bool = false) throws -> CandidatePage? {
             try HistoryStore.candidatePage(audit: audit, session: entry.stamp, run: run, bound: bound, backwards: backwards)
         }
+        let evidence = try JSONDecoder().decode([CandidateTrace.Trial].self, from: Data(#"""
+        [
+            {"n":1,"c":"jxl","p":"reuse","ms":3,"r":"highest_quality","proof":"bounded","pixel_changes":7,"pixel_count":128,"max_delta":1,"ssim":0.9998,"luma_min":0.957},
+            {"n":2,"c":"hevc","p":"final","ms":4,"r":"peer_pass","vmaf":96,"vmaf_harmonic":95.1,"vmaf_min":94,"peer":3}
+        ]
+        """#.utf8))
+        guard evidence[0].scores.contains(localized("history.candidates.pixels_changed", "7", "128", "1")),
+              evidence[0].scores.contains("0.957"),
+              evidence[1].scores.contains("95.1"), evidence[1].explanation == localized("history.candidates.peer_detail", "3"),
+              evidence[1].cells.contains(localized("history.candidates.reason.peer_pass")) else {
+            throw HostError(message: "Per-file quality evidence missing from candidate history")
+        }
         guard try page(0) == nil else { throw HostError(message: "Legacy history fabricated comparison data") }
         let sql = """
         CREATE TABLE history_candidates(session_id TEXT, run_id TEXT, queue_index INTEGER, invocation_id TEXT,
@@ -5311,7 +5352,15 @@ private final class HistoryCandidatePanel: NSWindowController, NSTableViewDataSo
 
     private func updateDetail() {
         let row = table.selectedRow
-        detail.stringValue = rows.indices.contains(row) ? rows[row].joined(separator: "   ·   ") : ""
+        guard rows.indices.contains(row), let page else {
+            detail.stringValue = ""
+            detail.setAccessibilityLabel("")
+            return
+        }
+        let summary = rows[row].dropLast().joined(separator: "   ·   ")
+        let explanation = page.trace.rows[row].explanation
+        detail.stringValue = [summary, rows[row].last, explanation].compactMap { $0 }.joined(separator: "\n")
+        detail.setAccessibilityLabel(detail.stringValue)
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }

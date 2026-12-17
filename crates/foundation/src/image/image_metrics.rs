@@ -246,7 +246,7 @@ fn calculate_window_ssim(
 pub(super) fn candidate_luma_ssim(
     original: &DynamicImage,
     converted: &DynamicImage,
-) -> Option<f64> {
+) -> Option<(f64, f64)> {
     if original.dimensions() != converted.dimensions()
         || original.color() != converted.color()
         || original.color().bytes_per_pixel() != original.color().channel_count()
@@ -273,7 +273,7 @@ pub(super) fn candidate_luma_ssim(
     let width = usize::try_from(a.width()).ok()?;
     let height = usize::try_from(a.height()).ok()?;
     if width < WINDOW_SIZE || height < WINDOW_SIZE {
-        return calculate_ssim_simple(&a, &b);
+        return calculate_ssim_simple(&a, &b).map(|s| (s, s));
     }
     let window = get_gaussian_window();
     let starts = |length: usize| {
@@ -282,13 +282,16 @@ pub(super) fn candidate_luma_ssim(
             .map(move |i| i.min(length - WINDOW_SIZE))
     };
     let mut sum = 0.0;
+    let mut min = f64::INFINITY;
     for y in starts(height) {
         for x in starts(width) {
-            sum += calculate_window_ssim(&a, &b, x, y, &window);
+            let score = calculate_window_ssim(&a, &b, x, y, &window);
+            sum += score;
+            min = min.min(score);
         }
     }
     let count = width.div_ceil(WINDOW_SIZE) * height.div_ceil(WINDOW_SIZE);
-    Some(sum / crate::numeric_cast::usize_to_f64(count))
+    Some((sum / crate::numeric_cast::usize_to_f64(count), min))
 }
 
 fn calculate_ssim_simple(orig_gray: &GrayImage, conv_gray: &GrayImage) -> Option<f64> {
@@ -491,22 +494,31 @@ mod tests {
             }))
         };
         let visible = candidate_luma_ssim(&image(255, 80), &image(255, 81));
-        assert!(visible.is_some_and(|s| s > 0.9 && s < 1.0));
+        assert!(visible.is_some_and(|(s, min)| s > 0.9 && s < 1.0 && min < s));
         let hidden = candidate_luma_ssim(&image(0, 80), &image(0, 81));
-        assert!(hidden.is_some_and(|s| (s - 1.0).abs() < 1e-12));
+        assert!(
+            hidden.is_some_and(|(s, min)| (s - 1.0).abs() < 1e-12 && (min - 1.0).abs() < 1e-12)
+        );
         let small = DynamicImage::new_luma8(2, 1);
         assert_eq!(
             candidate_luma_ssim(&small, &small),
-            calculate_ssim(&small, &small)
+            calculate_ssim(&small, &small).map(|s| (s, s))
         );
         assert!(candidate_luma_ssim(&small, &image(255, 80)).is_none());
         let high = DynamicImage::new_rgba16(2, 1);
         assert!(candidate_luma_ssim(&high, &high).is_none());
         let black = DynamicImage::new_rgb8(11, 11);
+        let faint_blue =
+            DynamicImage::ImageRgb8(RgbImage::from_pixel(11, 11, image::Rgb([0, 0, 1])));
+        assert_ne!(black.as_bytes(), faint_blue.as_bytes());
+        assert_eq!(
+            candidate_luma_ssim(&black, &faint_blue),
+            candidate_luma_ssim(&black, &black)
+        );
         let white = DynamicImage::ImageRgb8(RgbImage::from_pixel(11, 11, image::Rgb([255; 3])));
         assert_eq!(
             candidate_luma_ssim(&black, &white),
-            calculate_ssim(&black, &white)
+            calculate_ssim(&black, &white).map(|s| (s, s))
         );
     }
 

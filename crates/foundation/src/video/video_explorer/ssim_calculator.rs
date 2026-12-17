@@ -535,16 +535,22 @@ pub fn calculate_vmaf_y(
     output: &Path,
     sample_rate: usize,
 ) -> anyhow::Result<Option<f64>> {
-    Ok(measure_vmaf(input, output, sample_rate, false)?.0)
+    Ok(measure_vmaf(input, output, sample_rate, false)?.mean)
 }
 
 pub(super) type QualityPair = (Option<f64>, Option<(f64, f64)>);
+
+pub(super) struct VideoMeasurements {
+    pub mean: Option<f64>,
+    pub harmonic: Option<f64>,
+    pub chroma: Option<(f64, f64)>,
+}
 
 pub(super) fn quality_pair(
     input: &Path,
     output: &Path,
     sample_rate: usize,
-) -> anyhow::Result<QualityPair> {
+) -> anyhow::Result<VideoMeasurements> {
     measure_vmaf(input, output, sample_rate, true)
 }
 
@@ -553,7 +559,7 @@ fn measure_vmaf(
     output: &Path,
     sample_rate: usize,
     chroma: bool,
-) -> anyhow::Result<QualityPair> {
+) -> anyhow::Result<VideoMeasurements> {
     let sample_filter = if sample_rate > 1 {
         format!("select='not(mod(n\\,{sample_rate}))',setpts=N/FRAME_RATE/TB,")
     } else {
@@ -593,13 +599,23 @@ fn measure_vmaf(
     match result {
         Ok(out) => {
             if out.status.success() {
-                let vmaf = parse_vmaf_mean_from_json(&String::from_utf8_lossy(&out.stdout))?;
+                let json = std::str::from_utf8(&out.stdout)?;
+                let (mean, harmonic) = if chroma {
+                    let (mean, harmonic) = vmaf_sample_means(json)?;
+                    (Some(mean), Some(harmonic))
+                } else {
+                    (parse_vmaf_mean_from_json(json)?, None)
+                };
                 let uv = if chroma {
                     parse_psnr_uv(out.status, &String::from_utf8_lossy(&out.stderr))?
                 } else {
                     None
                 };
-                return Ok((vmaf, uv));
+                return Ok(VideoMeasurements {
+                    mean,
+                    harmonic,
+                    chroma: uv,
+                });
             }
             let stderr = String::from_utf8_lossy(&out.stderr);
             crate::log_failure!(
@@ -913,6 +929,43 @@ fn parse_psnr_uv(
     Ok(channel(" u:")?.zip(channel(" v:")?))
 }
 
+// libvmaf pools the harmonic mean with a +1 offset so a zero frame is representable.
+fn vmaf_sample_means(stdout: &str) -> anyhow::Result<(f64, f64)> {
+    let root: serde_json::Value = serde_json::from_str(stdout)?;
+    let frames = root["frames"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("No VMAF frame evidence"))?;
+    let mut sum = 0.0;
+    let mut inverse = 0.0;
+    for (i, frame) in frames.iter().enumerate() {
+        // The select filter runs before libvmaf, so frameNum is the sampled stream's index.
+        anyhow::ensure!(
+            frame["frameNum"].as_u64() == Some(u64::try_from(i)?),
+            "Missing VMAF frame at index {i}"
+        );
+        let value = frame["metrics"]["vmaf"]
+            .as_f64()
+            .and_then(super::precision::seal_vmaf_y)
+            .ok_or_else(|| anyhow::anyhow!("Invalid VMAF at frame index {i}"))?;
+        sum += value;
+        inverse += (1.0 + value).recip();
+    }
+    let n = crate::numeric_cast::usize_to_f64(frames.len());
+    let pooled = &root["pooled_metrics"]["vmaf"];
+    let mean = pooled["mean"]
+        .as_f64()
+        .and_then(super::precision::seal_vmaf_y)
+        .ok_or_else(|| anyhow::anyhow!("Invalid pooled VMAF"))?;
+    // JSON rounds both per-frame and pooled values to six decimal places.
+    anyhow::ensure!(
+        (mean - sum / n).abs() <= 1.1e-6,
+        "Inconsistent VMAF sample mean"
+    );
+    let harmonic = ((n / inverse - 1.0) * 1e6).round() / 1e6;
+    Ok((mean, harmonic.clamp(0.0, mean)))
+}
+
 fn parse_vmaf_mean_from_json(stdout: &str) -> anyhow::Result<Option<f64>> {
     let Some(value) = pooled_metric_mean_from_json(stdout, "vmaf")? else {
         return Ok(None);
@@ -1030,6 +1083,26 @@ mod tests {
     }
 
     // ── parse_vmaf_mean_from_json ─────────────────────────────────────────────
+
+    #[test]
+    fn vmaf_dips_are_visible_and_samples_cannot_be_omitted() -> anyhow::Result<()> {
+        let mut frames: Vec<_> = (0..10)
+            .map(|i| serde_json::json!({"frameNum":i,"metrics":{"vmaf":100}}))
+            .collect();
+        let log = |frames: &[serde_json::Value]| {
+            serde_json::json!({
+                "frames":frames,"pooled_metrics":{"vmaf":{"mean":90}}
+            })
+            .to_string()
+        };
+        assert!(vmaf_sample_means(&log(&frames)).is_err());
+        frames[4]["metrics"]["vmaf"] = serde_json::json!(0);
+        let (mean, harmonic) = vmaf_sample_means(&log(&frames))?;
+        assert!(mean >= 86.0 && harmonic < 10.0);
+        frames.remove(4);
+        assert!(vmaf_sample_means(&log(&frames)).is_err());
+        Ok(())
+    }
 
     #[test]
     fn test_parse_vmaf_mean_typical() {

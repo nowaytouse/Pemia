@@ -616,8 +616,10 @@ pub struct ExploreResult {
     pub output_pure_media_size: u64,
     /// Container overhead in bytes (metadata, headers, etc.).
     pub container_overhead: u64,
-    /// Ultimate mode 3D quality gate: VMAF Y-channel score (0–100).
+    /// Lower of the arithmetic and harmonic VMAF scores at final verification.
     pub vmaf_y_score: Option<f64>,
+    /// Preserve the arithmetic mean so ranking cannot hide a regression behind a better harmonic score.
+    pub vmaf_mean: Option<f64>,
     /// Ultimate mode 3D quality gate: CAMBI banding score (lower = better).
     pub cambi_score: Option<f64>,
     /// Original CAMBI measured on the same frame indices as the candidate.
@@ -662,6 +664,7 @@ impl Default for ExploreResult {
             output_pure_media_size: 0,
             container_overhead: 0,
             vmaf_y_score: None,
+            vmaf_mean: None,
             cambi_score: None,
             cambi_source: None,
             cambi_added: None,
@@ -1105,9 +1108,8 @@ impl ExploreResult {
         self.ms_ssim = crate::algorithm_seal::seal_optional_unit_metric(self.ms_ssim);
         self.ssim_all = crate::algorithm_seal::seal_optional_unit_metric(self.ssim_all);
         self.ms_ssim_score = crate::algorithm_seal::seal_optional_unit_metric(self.ms_ssim_score);
-        self.vmaf_y_score = self
-            .vmaf_y_score
-            .and_then(|v| (v.is_finite() && (0.0..=100.0).contains(&v)).then_some(v));
+        self.vmaf_y_score = self.vmaf_y_score.and_then(precision::seal_vmaf_y);
+        self.vmaf_mean = self.vmaf_mean.and_then(precision::seal_vmaf_y);
         self.cambi_score = self
             .cambi_score
             .and_then(|v| (v.is_finite() && v >= 0.0).then_some(v));

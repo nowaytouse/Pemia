@@ -1031,32 +1031,49 @@ fn diff_bounded_jxl_samples(
         return diff_exact_samples(reference, output);
     }
     let trial = crate::candidate_trace::selected();
-    if trial != crate::candidate_trace::Id::default() {
-        trial.score(crate::candidate_trace::Scores {
-            ssim: super::image_metrics::candidate_luma_ssim(reference, output),
-            ..Default::default()
-        });
-    }
     let channels = usize::from(color.channel_count());
     let alpha = color.has_alpha().then_some(channels - 1);
     let mut changed_samples = 0usize;
+    let mut changed_pixels = 0usize;
+    let mut max_delta = 0u8;
+    let mut mismatch = None;
     for (source, decoded) in reference
         .as_bytes()
         .chunks_exact(channels)
         .zip(output.as_bytes().chunks_exact(channels))
     {
         let hidden = alpha.is_some_and(|a| source[a] == 0);
+        let mut changed = false;
         for (channel, (&expected, &actual)) in source.iter().zip(decoded).enumerate() {
             let delta = expected.abs_diff(actual);
             let exact = alpha == Some(channel) || hidden;
-            if delta > u8::from(!exact) {
-                return Ok(PixelDiffResult::Mismatch {
+            if delta > u8::from(!exact) && mismatch.is_none() {
+                mismatch = Some(PixelDiffResult::Mismatch {
                     delta: SampleDelta::U8(delta),
                     channel: crate::numeric_cast::usize_to_u8_sat(channel),
                 });
             }
+            changed |= delta != 0;
             changed_samples += usize::from(delta != 0);
+            max_delta = max_delta.max(delta);
         }
+        changed_pixels += usize::from(changed);
+    }
+    if trial != crate::candidate_trace::Id::default() {
+        let ssim = super::image_metrics::candidate_luma_ssim(reference, output);
+        trial.score(crate::candidate_trace::Scores {
+            ssim: ssim.map(|s| s.0),
+            luma_min: ssim.map(|s| s.1),
+            pixel_changes: Some(crate::numeric_cast::usize_to_f64(changed_pixels)),
+            pixel_count: Some(crate::numeric_cast::usize_to_f64(
+                reference.as_bytes().len() / channels,
+            )),
+            max_delta: Some(f64::from(max_delta)),
+            ..Default::default()
+        });
+    }
+    if let Some(mismatch) = mismatch {
+        return Ok(mismatch);
     }
     tracing::info!(target: "orientation_pixel_diff", samples = reference.as_bytes().len(), changed_samples,
         max_delta = u8::from(changed_samples != 0), "Final bounded JXL sample comparison passed");

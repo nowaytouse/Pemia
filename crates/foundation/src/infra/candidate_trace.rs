@@ -102,10 +102,16 @@ pub struct Scores {
     pub psnr_v_min: Option<f64>,
     pub cambi_max: Option<f64>,
     pub similarity_min: Option<f64>,
+    pub luma_min: Option<f64>,
+    pub pixel_changes: Option<f64>,
+    pub pixel_count: Option<f64>,
+    pub max_delta: Option<f64>,
+    pub vmaf_harmonic: Option<f64>,
+    pub peer: Option<f64>,
 }
 
 impl Scores {
-    const fn fields(self) -> [(&'static str, Option<f64>); 14] {
+    const fn fields(self) -> [(&'static str, Option<f64>); 20] {
         [
             ("ssim", self.ssim),
             ("ms_ssim", self.ms_ssim),
@@ -121,6 +127,12 @@ impl Scores {
             ("psnr_v_min", self.psnr_v_min),
             ("cambi_max", self.cambi_max),
             ("similarity_min", self.similarity_min),
+            ("luma_min", self.luma_min),
+            ("pixel_changes", self.pixel_changes),
+            ("pixel_count", self.pixel_count),
+            ("max_delta", self.max_delta),
+            ("vmaf_harmonic", self.vmaf_harmonic),
+            ("peer", self.peer),
         ]
     }
 
@@ -151,6 +163,10 @@ pub fn selected() -> Id {
 }
 
 impl Id {
+    pub(crate) fn ordinal(self) -> Option<f64> {
+        (self.0 != 0).then(|| crate::numeric_cast::u64_to_f64(self.0))
+    }
+
     pub fn proof(self, proof: &str) {
         if let Some(mut trace) = ACTIVE.get().and_then(|m| m.lock().ok()) {
             trace.patch(self, |row| row["proof"] = proof.into());
@@ -339,6 +355,11 @@ fn valid_row(row: &Value) -> bool {
                         | "measured_fallback"
                         | "measured_lower"
                         | "added_banding"
+                        | "vmaf_dips"
+                        | "peer_low"
+                        | "peer_pass"
+                        | "tradeoff"
+                        | "tradeoff_lower"
                 )
             ),
             "preset" => matches!(

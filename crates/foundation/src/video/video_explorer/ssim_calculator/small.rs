@@ -189,8 +189,9 @@ mod tests {
                 let pair = super::super::quality_pair(&src, &dst, rate)?;
                 let vmaf = super::super::calculate_vmaf_y(&src, &dst, rate)?;
                 let uv = super::super::calculate_psnr_uv(&src, &dst, rate)?;
-                assert!(pair.0.is_some() && pair.1.is_some());
-                assert_eq!(pair, (vmaf, uv));
+                assert!(pair.mean.is_some() && pair.chroma.is_some());
+                assert!(pair.harmonic.is_some_and(|h| Some(h) <= pair.mean));
+                assert_eq!((pair.mean, pair.chroma), (vmaf, uv));
             }
             assert_eq!(
                 (same.source.to_bits(), same.contour),

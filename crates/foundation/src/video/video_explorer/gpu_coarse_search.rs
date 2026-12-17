@@ -1389,15 +1389,15 @@ fn measured_quality_pair(
     output: &Path,
     sample_rate: usize,
     trial: trace::Id,
-) -> Result<super::ssim_calculator::QualityPair> {
-    let (vmaf, chroma) = super::ssim_calculator::quality_pair(input, output, sample_rate)?;
+) -> Result<super::ssim_calculator::VideoMeasurements> {
+    let measured = super::ssim_calculator::quality_pair(input, output, sample_rate)?;
     trial.score(Scores {
-        vmaf,
-        psnr_u: chroma.map(|(u, _)| u),
-        psnr_v: chroma.map(|(_, v)| v),
+        vmaf: measured.mean,
+        psnr_u: measured.chroma.map(|(u, _)| u),
+        psnr_v: measured.chroma.map(|(_, v)| v),
         ..Scores::default()
     });
-    Ok((vmaf, chroma))
+    Ok(measured)
 }
 
 impl ExploreQualityVerifier<'_> {
@@ -1588,7 +1588,13 @@ impl ExploreQualityVerifier<'_> {
             crate::infra::static_logs::messages::LABEL_PHASE_3,
             "Measuring final-product VMAF-Y and PSNR-UV (search metrics are telemetry only)..."
         );
-        let (vmaf_y, psnr_uv) = measured_quality_pair(self.input, self.output, sample_rate, trial)?;
+        let measured = measured_quality_pair(self.input, self.output, sample_rate, trial)?;
+        let vmaf_y = measured
+            .mean
+            .zip(measured.harmonic)
+            .map(|(mean, harmonic)| mean.min(harmonic));
+        result.vmaf_mean = measured.mean;
+        let psnr_uv = measured.chroma;
 
         let banding = super::ssim_calculator::movie_banding(
             self.input,
@@ -1649,6 +1655,7 @@ impl ExploreQualityVerifier<'_> {
             cambi,
             cambi_source: source_cambi,
             cambi_added: result.cambi_added,
+            vmaf_harmonic: measured.harmonic,
             vmaf_min: evaluation.vmaf_floor,
             psnr_u_min: evaluation.psnr_uv_floor.map(|(u, _)| u),
             psnr_v_min: evaluation.psnr_uv_floor.map(|(_, v)| v),
@@ -1663,7 +1670,13 @@ impl ExploreQualityVerifier<'_> {
             && source_cambi.is_some_and(|v| v.is_finite() && v >= 0.0)
             && cambi.is_some_and(|v| v.is_finite() && v >= 0.0);
 
-        trial.reason(evaluation.trace_reason(metrics, contour.is_some()));
+        trial.reason(
+            if !evaluation.vmaf_ok && measured.mean.is_some_and(|v| v >= limits.vmaf) {
+                "vmaf_dips"
+            } else {
+                evaluation.trace_reason(metrics, contour.is_some())
+            },
+        );
         Self::log_ultimate_quality_metrics(vmaf_y, psnr_uv, cambi, baselines, evaluation);
         if contour.is_some() || excess {
             let reason = if let Some(frame) = contour {
@@ -1701,7 +1714,7 @@ impl ExploreQualityVerifier<'_> {
                 crate::log_info!(
                     crate::infra::static_logs::messages::LABEL_PHASE_3,
                     &format!(
-                        "VMAF-Y: {v:6.2} ≥ {floor:.1} {} (fresh final-product metric)",
+                        "VMAF-Y (lower of mean and harmonic): {v:6.2}, minimum {floor:.1} {}",
                         crate::modern_ui::symbols::ok_fail_icon(evaluation.vmaf_ok),
                     )
                 );
@@ -2351,6 +2364,77 @@ const fn verified_finalist(result: &ExploreResult) -> bool {
             .fits(result.output_pure_media_size, result.input_pure_media_size)
 }
 
+/// Only two independently passing, comparable final products can set a reference.
+/// Short locator probes and rejected products never set a delivery floor.
+fn compare_finalist_limits(
+    primary: &mut ExploreResult,
+    primary_trial: trace::Id,
+    other: &mut ExploreResult,
+    other_trial: trace::Id,
+    limits: super::VideoQualityLimits,
+) -> Option<(bool, &'static str)> {
+    if !primary.ultimate_mode
+        || !other.ultimate_mode
+        || !verified_finalist(primary)
+        || !verified_finalist(other)
+        || primary.exact_samples.is_some()
+        || other.exact_samples.is_some()
+        || primary.input_pure_media_size != other.input_pure_media_size
+        || primary.cambi_source != other.cambi_source
+        || primary.cambi_source.is_none()
+    {
+        return None;
+    }
+
+    let (u1, v1) = primary.psnr_uv_score?;
+    let (u2, v2) = other.psnr_uv_score?;
+    let y = crate::media_conversion_gate::explore_adaptive_vmaf_y_floor_optional(Some(
+        primary.vmaf_y_score?.max(other.vmaf_y_score?),
+    ))?
+    .max(limits.vmaf);
+    let (u, v) = crate::media_conversion_gate::explore_adaptive_psnr_uv_floor_optional(Some((
+        u1.max(u2),
+        v1.max(v2),
+    )))?;
+    let (u, v) = (u.max(limits.psnr), v.max(limits.psnr));
+    crate::log_info!(
+        crate::infra::static_logs::messages::LABEL_PHASE_5,
+        &format!(
+            "Comparable verified finalists: VMAF minimum {y:.6}, chroma minima U={u:.6} V={v:.6} dB"
+        )
+    );
+    let check = |r: &mut ExploreResult, id: trace::Id, peer: trace::Id| {
+        id.score(Scores {
+            vmaf_min: Some(y),
+            psnr_u_min: Some(u),
+            psnr_v_min: Some(v),
+            peer: peer.ordinal(),
+            ..Scores::default()
+        });
+        if r.vmaf_y_score.is_some_and(|value| value >= y)
+            && r.psnr_uv_score.is_some_and(|(a, b)| a >= u && b >= v)
+        {
+            return true;
+        }
+        let failed = CheckResult::Failed(format!(
+            "Below verified finalist quality limits (VMAF {y:.6}, PSNR U {u:.6}, V {v:.6} dB)"
+        ));
+        r.ultimate_quality_passed = failed.clone();
+        r.quality_passed = failed;
+        id.reason("peer_low");
+        false
+    };
+    match (
+        check(primary, primary_trial, other_trial),
+        check(other, other_trial, primary_trial),
+    ) {
+        (false, true) => Some((true, "peer_pass")),
+        (true, false) => Some((false, "peer_pass")),
+        (false, false) => Some((false, "peer_low")),
+        (true, true) => finalist_preference(primary, other).or(Some((false, "tradeoff"))),
+    }
+}
+
 /// Compare only like-for-like, independently verified measurements. Never
 /// buy one better metric with a regression on a different axis.
 fn finalist_preference(
@@ -2376,6 +2460,7 @@ fn finalist_preference(
             let (u, v) = r.psnr_uv_score?;
             Some([
                 Some(r.vmaf_y_score?),
+                r.vmaf_mean,
                 Some(u),
                 Some(v),
                 Some(-r.cambi_score?),
@@ -2387,6 +2472,7 @@ fn finalist_preference(
                 Some(r.ms_ssim_score?),
                 Some(r.ssim_all?),
                 r.ms_ssim,
+                None,
                 None,
             ])
         }
@@ -3556,7 +3642,8 @@ impl<'a> CpuFineTuneSession<'a> {
     }
 
     fn probe_quality_pair(&self) -> Result<super::ssim_calculator::QualityPair> {
-        measured_quality_pair(self.input, self.output, 6, self.current_trial())
+        let probe = measured_quality_pair(self.input, self.output, 6, self.current_trial())?;
+        Ok((probe.mean, probe.chroma))
     }
 
     fn calculate_ssim_quick(&mut self) -> anyhow::Result<Option<f64>> {
@@ -5598,7 +5685,7 @@ impl<'a> CpuFineTuneSession<'a> {
         verifier: &ExploreQualityVerifier<'_>,
     ) -> Result<(ExploreResult, &'static str)> {
         let primary = self.verify_primary(crf, payload, source, verifier)?;
-        let primary = seal_finalist(primary, self.current_trial());
+        let mut primary = seal_finalist(primary, self.current_trial());
         let parameter_reason = if primary.optimal_crf > crf {
             "measured_fallback"
         } else {
@@ -5618,7 +5705,7 @@ impl<'a> CpuFineTuneSession<'a> {
         crate::batch_control::checkpoint()?;
         let assessment = self.verify_finalist(&neighbor, source, verifier);
         crate::batch_control::checkpoint()?;
-        let other = match assessment {
+        let mut other = match assessment {
             Ok((result, _)) => result,
             Err(err) => {
                 if !verified_finalist(&primary) {
@@ -5630,9 +5717,24 @@ impl<'a> CpuFineTuneSession<'a> {
                 return Ok((primary, parameter_reason));
             }
         };
-        let Some((replace, reason)) = finalist_preference(&primary, &other) else {
+        let decision = compare_finalist_limits(
+            &mut primary,
+            self.current_trial(),
+            &mut other,
+            neighbor.product.trial,
+            super::VideoQualityLimits::current()?,
+        );
+        let Some((replace, reason)) = decision.or_else(|| finalist_preference(&primary, &other))
+        else {
             return Ok((primary, parameter_reason));
         };
+        if reason == "peer_low" {
+            crate::log_info!(
+                crate::infra::static_logs::messages::LABEL_PHASE_5,
+                "Neither finalist met all relative quality limits"
+            );
+            return Ok((primary, reason));
+        }
         let (selected, rejected) = if replace {
             if !crate::media_conversion_gate::delivery_rename_or_audit(
                 "video_finalist_promote",
@@ -5648,12 +5750,11 @@ impl<'a> CpuFineTuneSession<'a> {
         } else {
             (primary, neighbor.product.trial)
         };
-        if reason != "measured_fallback" {
-            rejected.reason(if reason == "measured_tie" {
-                "larger"
-            } else {
-                "measured_lower"
-            });
+        match reason {
+            "measured_tie" => rejected.reason("larger"),
+            "tradeoff" => rejected.reason("tradeoff_lower"),
+            "measured_better" => rejected.reason("measured_lower"),
+            _ => {} // Keep the specific failed check.
         }
         crate::log_info!(
             crate::infra::static_logs::messages::LABEL_PHASE_5,
@@ -6074,6 +6175,7 @@ impl<'a> CpuFineTuneSession<'a> {
             // Search metrics belong to locator candidates.  The verifier fills
             // these fields from the materialized final product.
             vmaf_y_score: None,
+            vmaf_mean: None,
             cambi_score: None,
             cambi_source: None,
             cambi_added: None,
@@ -7338,6 +7440,7 @@ mod tests {
             ultimate_mode: true,
             ultimate_quality_passed: CheckResult::Passed,
             vmaf_y_score: Some(99.0),
+            vmaf_mean: Some(99.4),
             psnr_uv_score: Some((51.0, 50.0)),
             cambi_source: Some(0.7),
             cambi_added: Some(0.3),
@@ -7349,9 +7452,46 @@ mod tests {
             output_pure_media_size: 980,
             ..primary.clone()
         };
+        let peer_check = |a: &mut ExploreResult, b: &mut ExploreResult| {
+            super::compare_finalist_limits(
+                a,
+                super::trace::Id::default(),
+                b,
+                super::trace::Id::default(),
+                super::super::VideoQualityLimits::DEFAULT,
+            )
+        };
+        let mut lower = primary.clone();
+        lower.vmaf_y_score = Some(96.99);
+        assert_eq!(
+            peer_check(&mut lower, &mut other),
+            Some((true, "peer_pass"))
+        );
+        assert!(lower.quality_passed.is_failed());
+        let mut chroma = primary.clone();
+        chroma.psnr_uv_score = Some((49.49, 50.0));
+        let mut luma = other.clone();
+        luma.vmaf_y_score = Some(96.9);
+        assert_eq!(
+            peer_check(&mut chroma, &mut luma),
+            Some((false, "peer_low"))
+        );
+        assert!(chroma.quality_passed.is_failed() && luma.quality_passed.is_failed());
+        assert_eq!(peer_check(&mut lower, &mut other), None);
+        let mut at_limit = primary.clone();
+        at_limit.vmaf_y_score = Some(97.0);
+        at_limit.psnr_uv_score = Some((49.5, 48.5));
+        assert_eq!(
+            peer_check(&mut at_limit, &mut other),
+            Some((true, "measured_better"))
+        );
+        assert!(at_limit.quality_passed.is_passed());
         let compare = super::finalist_preference;
         assert_eq!(compare(&primary, &other), Some((true, "measured_tie")));
         other.vmaf_y_score = Some(99.2);
+        other.vmaf_mean = Some(99.3);
+        assert_eq!(compare(&primary, &other), None);
+        other.vmaf_mean = primary.vmaf_mean;
         assert_eq!(compare(&primary, &other), Some((true, "measured_better")));
         assert_eq!(compare(&other, &primary), Some((false, "measured_better")));
         other.cambi_added = Some(0.5);
