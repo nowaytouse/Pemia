@@ -1574,6 +1574,23 @@ private struct HistoryConfigSnapshot: Hashable {
     let packageVersion: String
     let values: String
     let sources: String
+    var features: [String: Bool] = [:]
+    static let featureOptions = [("allow_lossy", "option.allow_lossy"), ("extended_search", "option.ultimate"),
+                                 ("exclude_regular", "option.exclude_regular")]
+
+    var featureLines: [String] {
+        Self.featureOptions.compactMap { key, title in
+            features[key].map { localized(title) + ": " + localized($0 ? "settings.value.true" : "settings.value.false") }
+        }
+    }
+
+    func exported() throws -> [String: Any] {
+        var object: [String: Any] = ["pipeline": pipeline, "package_version": packageVersion,
+            "config": try JSONSerialization.jsonObject(with: Data(values.utf8)),
+            "sources": try JSONSerialization.jsonObject(with: Data(sources.utf8))]
+        if !features.isEmpty { object["features"] = features }
+        return object
+    }
 
     func comparisonFields() throws -> (values: [String: String], sources: [String: String]) {
         guard let object = try JSONSerialization.jsonObject(with: Data(values.utf8)) as? [String: Any],
@@ -1593,6 +1610,7 @@ private struct HistoryConfigSnapshot: Hashable {
             }
         }
         try flatten(object)
+        try flatten(features, prefix: "features")
         let sourceFields = try origins.mapValues { value in
             String(decoding: try JSONSerialization.data(withJSONObject: value, options: .fragmentsAllowed), as: UTF8.self)
         }
@@ -3056,8 +3074,22 @@ private enum HistoryStore {
             let sourcesData = try JSONSerialization.data(withJSONObject: metadata.sources, options: [.prettyPrinted, .sortedKeys])
             guard let valuesJSON = String(data: valuesData, encoding: .utf8),
                   let sourcesJSON = String(data: sourcesData, encoding: .utf8) else { throw HistoryParseError.invalid }
-            return HistoryConfigSnapshot(pipeline: metadata.pipeline, packageVersion: metadata.package_version,
-                                         values: valuesJSON, sources: sourcesJSON)
+            var snapshot = HistoryConfigSnapshot(pipeline: metadata.pipeline, packageVersion: metadata.package_version,
+                                                 values: valuesJSON, sources: sourcesJSON)
+            if let raw = object["features"], !(raw is NSNull) {
+                guard let features = raw as? [String: Any], let operation = features["operation"] as? String
+                else { throw HistoryParseError.invalid }
+                if operation == "advanced_img" || operation == "advanced_vid" {
+                    guard operation == "advanced_" + metadata.pipeline else { throw HistoryParseError.invalid }
+                    for (key, _) in HistoryConfigSnapshot.featureOptions {
+                        guard let recorded = features[key] else { continue }
+                        guard let value = recorded as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID()
+                        else { throw HistoryParseError.invalid }
+                        snapshot.features[key] = value.boolValue
+                    }
+                }
+            }
+            return snapshot
         }
         for (index, record) in records.enumerated() {
             guard index < maximumRecordsPerSession else {
@@ -4005,11 +4037,7 @@ private enum HistoryStore {
              "photos_quarantine_blocked": nullable($0.photos_quarantine_blocked),
              "verification_unavailable": nullable($0.verification_unavailable?.rawValue)]
         }
-        let configurations: [[String: Any]] = try entry.configSnapshots.map {
-            ["pipeline": $0.pipeline, "package_version": $0.packageVersion,
-             "config": try JSONSerialization.jsonObject(with: Data($0.values.utf8)),
-             "sources": try JSONSerialization.jsonObject(with: Data($0.sources.utf8))]
-        }
+        let configurations = try entry.configSnapshots.map { try $0.exported() }
         let launches: [[String: Any]] = try entry.invocations.map { invocation in
             guard var object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(invocation)) as? [String: Any] else {
                 throw HostError(message: localized("history.export.invalid"))
@@ -4018,9 +4046,7 @@ private enum HistoryStore {
             object["binary"] = ["scope": invocation.binary.scope, "bytes": nullable(invocation.binary.bytes),
                 "blake3": nullable(invocation.binary.blake3), "diagnostic": nullable(invocation.binary.diagnostic)]
             if let config = entry.invocationConfigs[invocation.invocation_id] {
-                object["configuration"] = ["pipeline": config.pipeline, "package_version": config.packageVersion,
-                    "config": try JSONSerialization.jsonObject(with: Data(config.values.utf8)),
-                    "sources": try JSONSerialization.jsonObject(with: Data(config.sources.utf8))]
+                object["configuration"] = try config.exported()
             } else { object["configuration"] = NSNull() }
             object["process_observations"] = try entry.workerExecutions[invocation.invocation_id].map {
                 try JSONSerialization.jsonObject(with: JSONEncoder().encode($0))
@@ -5816,6 +5842,7 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
         }
         for snapshot in entry.configSnapshots {
             lines += ["", localized("history.effective_config"), row("config_pipeline", snapshot.pipeline)]
+            lines += snapshot.featureLines
             if let object = try? JSONSerialization.jsonObject(with: Data(snapshot.values.utf8)) as? [String: Any] {
                 lines += numericFields(object)
             } else { lines.append(localized("history.config.invalid")) }
@@ -5920,6 +5947,7 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
                           row("config_package_version", snapshot.packageVersion),
                           row("config_values", snapshot.values),
                           row("config_sources", snapshot.sources)]
+                lines += snapshot.featureLines
             }
         }
         lines += ["", localized("history.worker.title"), localized("history.worker.note")]
@@ -10537,6 +10565,40 @@ func runProcessingHistorySelfTests() throws {
                 && !sameConfigComparison.contains(localized("history.compare.config.unavailable"))
                 && repeatedConfig.configInvocationCount == 2 && repeatedConfig.succeededLabel == "2",
                 "Repeated identical snapshots became ambiguous or changed processor counts")
+    for marker in [imgConfigValue, vidConfigValue] {
+        let operation = marker["pipeline"] as? String == "img" ? "advanced_img" : "advanced_vid"
+        var advanced = marker
+        var flags: [String: Any] = ["operation": operation, "allow_lossy": true, "extended_search": false,
+                                    "exclude_regular": true, "path": "/synthetic/private-feature"]
+        advanced["features"] = flags
+        let first = try configured(advanced)
+        let legacy = try configured(marker)
+        let privateDetails = ProcessingHistoryPanel.render(first, privacy: true)
+        try require(privateDetails.contains(localized("option.ultimate")) && !privateDetails.contains("private-feature")
+                    && ProcessingHistoryPanel.renderComparison([legacy, first]).contains(localized("history.compare.config.field",
+                        "features.extended_search", localized("history.compare.config.missing"), "false")),
+                    "History exposed private feature data or inferred a setting for an older run")
+        flags["allow_lossy"] = false
+        flags["extended_search"] = true
+        flags["exclude_regular"] = false
+        advanced["features"] = flags
+        let second = try configured(advanced)
+        let changes = ProcessingHistoryPanel.renderComparison([first, second])
+        try require(first.configSet != second.configSet
+                    && changes.contains(localized("history.compare.config.field", "features.allow_lossy", "true", "false"))
+                    && changes.contains(localized("history.compare.config.field", "features.extended_search", "false", "true"))
+                    && changes.contains(localized("history.compare.config.field", "features.exclude_regular", "true", "false"))
+                    && changes.contains(localized("history.compare.config.sources.same")),
+                    "Advanced processing controls disappeared from history comparison or changed configuration sources")
+        flags.removeValue(forKey: "allow_lossy")
+        advanced["features"] = flags
+        let partial = try configured(advanced)
+        try require(partial.configSnapshots.first?.features == ["extended_search": true, "exclude_regular": false],
+                    "An absent historical permission was inferred or invalidated other recorded flags")
+        flags["allow_lossy"] = 1
+        advanced["features"] = flags
+        try require(try configured(advanced).configEvidenceInvalid, "Numeric feature value accepted as a Boolean")
+    }
     var changedConfigValue = vidConfigValue
     changedConfigValue["pipeline"] = "img"
     let changedConfig = try configured(changedConfigValue)
@@ -11153,6 +11215,8 @@ func runProcessingHistorySelfTests() throws {
     try require(try Data(contentsOf: databaseURL) == limitBytes, "Refused issue scans mutated their source")
     let exportConfig = try payload("MFB_HISTORY_CONFIG", ["schema_version": 1, "pipeline": "img", "package_version": "0.12.0", "invocation_id": "synthetic-call-1",
         "config": ["config_version": 1, "execution": ["error_mode": "log-and-continue"]],
+        "features": ["operation": "advanced_img", "allow_lossy": false, "extended_search": true,
+                     "exclude_regular": true, "path": "/synthetic/must not leak"],
         "sources": ["config_version": "default", "execution.error_mode": "CLI"]])
     var exportContextValue = outputContext
     exportContextValue["output_sequence"] = 2
@@ -11219,6 +11283,11 @@ func runProcessingHistorySelfTests() throws {
           let snapshots = exportedConfig["snapshots"] as? [[String: Any]],
           let workerLaunches = document["worker_launches"] as? [[String: Any]],
           let exportedRows = document["records"] as? [[String: Any]] else { throw HostError(message: "Diagnostic artifact schema is invalid") }
+    let exportedFeatures = ["allow_lossy": false, "extended_search": true, "exclude_regular": true]
+    let workerConfig = workerLaunches.first?["configuration"] as? [String: Any]
+    try require(snapshots.first?["features"] as? [String: Bool] == exportedFeatures
+                && workerConfig?["features"] as? [String: Bool] == exportedFeatures,
+                "Diagnostic export lost advanced controls or retained unknown feature data")
     try require(document["schema_version"] as? Int == 2 && document["authoritative_state"] as? Bool == false
                 && document["run_id"] is NSNull && document["history_entry_id"] as? String == exportEntries[0].id
                 && document["full_run_manifest"] as? Bool == false && scope["total_output_rows"] as? Int == 4

@@ -799,6 +799,26 @@ impl RunFeatures {
             Avif => json!("avif"),
             _ => Value::Null,
         };
+        // These are bounds for eligible files, never evidence of a winning encode.
+        if self.operation == AdvancedImg {
+            value["jpeg_effort_search"] = json!(config.img.jpeg_effort_search);
+            value["jpeg_effort_limit"] =
+                json!(if config.img.jpeg_effort_search == JpegEffortSearch::Full {
+                    crate::constants::JXL_EXPERIMENTAL_LOSSLESS_EFFORT
+                } else {
+                    config.img.jpeg_effort
+                });
+            value["pixel_effort_limit"] = json!(crate::jxl_effort_policy::pixel_effort_ceiling(
+                config.img.jxl_effort
+            ));
+            value["distance_limit"] = if self.allow_lossy {
+                json!(config.img.jxl_distance)
+            } else {
+                json!(0.0)
+            };
+        } else if self.operation == AdvancedVid && !self.extended_search {
+            value["force_ms_ssim_long"] = json!(config.vid.force_ms_ssim_long);
+        }
         value["size_tolerance_bytes"] = json!(if config.img.allow_size_tolerance
             && !matches!(self.operation, RegularVid | RestoreJpeg)
         {
@@ -1929,6 +1949,29 @@ mod tests {
         assert_eq!(receipt["performance"]["mode"], "tight");
         assert_eq!(receipt["tools"]["overrides_configured"], true);
         assert_eq!(receipt["photos"]["album_name_configured"], true);
+    }
+
+    #[test]
+    fn search_receipt_separates_permission_from_configured_limits() {
+        let mut config = RuntimeConfig::default();
+        config.img.jpeg_effort = 6;
+        config.img.jxl_distance = Some(0.001);
+        let mut img = RunFeatures::advanced(MediaOperation::AdvancedImg, true);
+        img.allow_lossy = false;
+        let exact = img.log_receipt(&config);
+        assert_eq!(exact["distance_limit"], 0.0);
+        assert_eq!(exact["jpeg_effort_limit"], 11);
+        assert_eq!(exact["pixel_effort_limit"], 10);
+        config.img.jpeg_effort_search = JpegEffortSearch::Adaptive;
+        config.img.jxl_effort = Some(4);
+        img.allow_lossy = true;
+        let limited = img.log_receipt(&config);
+        assert_eq!(limited["jpeg_effort_limit"], 6);
+        assert_eq!(limited["pixel_effort_limit"], 4);
+        assert_eq!(limited["distance_limit"], json!(0.001_f32));
+        let vid = RunFeatures::advanced(MediaOperation::AdvancedVid, true);
+        assert!(vid.log_receipt(&config).get("pixel_effort_limit").is_none());
+        assert!(vid.log_receipt(&config).get("force_ms_ssim_long").is_none());
     }
 
     #[test]

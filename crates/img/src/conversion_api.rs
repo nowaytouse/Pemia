@@ -656,7 +656,8 @@ fn convert_to_jxl(
     let input_abs = canonicalize_input(input);
     let output_abs = resolve_output_absolute(output);
     let semantics = classify_jxl_source_semantics(format, Some(compression));
-    let distance = if semantics == JxlSourceSemantics::ConfirmedLossy {
+    let retain_original = !(config.delete_original() || config.in_place() || config.archive_mode());
+    let distance = if retain_original && semantics == JxlSourceSemantics::ConfirmedLossy {
         foundation::constants::JXL_ULTIMATE_DISTANCE
             .min(crate::lossless_converter::jxl_lossy_distance_limit())
     } else {
@@ -792,11 +793,7 @@ fn convert_to_jxl(
     Ok(if *format == DetectedFormat::JPEG {
         PixelAudit::VerifiedByCaller
     } else {
-        PixelAudit::for_jxl(
-            semantics,
-            distance,
-            !(config.delete_original() || config.in_place() || config.archive_mode()),
-        )
+        PixelAudit::for_jxl(semantics, distance, retain_original)
     })
 }
 

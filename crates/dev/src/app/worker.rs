@@ -825,6 +825,19 @@ pub struct ChildConfigMarker {
 }
 
 impl ChildConfigMarker {
+    fn feature_receipt(&self) -> Option<serde_json::Value> {
+        let mut receipt = self.features?.log_receipt(&self.config);
+        if self.pipeline == "vid"
+            && let Some(mode) = self
+                .environment
+                .as_ref()
+                .and_then(|env| env.pointer("/video_coarse_search/value"))
+        {
+            receipt["cpu_only_search"] = serde_json::json!(mode == "cpu");
+        }
+        Some(receipt)
+    }
+
     pub fn parse(payload: &str, expected_pipeline: &str) -> Result<Self> {
         anyhow::ensure!(
             matches!(expected_pipeline, "img" | "vid"),
@@ -1496,7 +1509,7 @@ impl LaunchCommand {
                                             )?;
                                         }
                                         let receipt = serde_json::json!({
-                                            "features": marker.features.map(|features| features.log_receipt(&marker.config)),
+                                            "features": marker.feature_receipt(),
                                             "config": marker.config.log_receipt(),
                                             "version": &marker.package_version,
                                             "batch_errors": {
@@ -2672,6 +2685,24 @@ mod tests {
             .unwrap()
             .remove("video_coarse_search");
         assert!(ChildConfigMarker::parse(&legacy.to_string(), "img").is_ok());
+        let mut video = legacy.clone();
+        video["pipeline"] = serde_json::json!("vid");
+        video["features"] = serde_json::json!(foundation::runtime_config::RunFeatures::advanced(
+            foundation::runtime_config::MediaOperation::AdvancedVid,
+            true
+        ));
+        let receipt = |marker: &serde_json::Value| {
+            ChildConfigMarker::parse(&marker.to_string(), "vid")
+                .unwrap()
+                .feature_receipt()
+                .unwrap()
+        };
+        assert!(receipt(&video).get("cpu_only_search").is_none());
+        video["environment"]["video_coarse_search"] =
+            serde_json::json!({"value":"cpu","source":"environment"});
+        assert_eq!(receipt(&video)["cpu_only_search"], true);
+        video["environment"] = serde_json::Value::Null;
+        assert!(receipt(&video).get("cpu_only_search").is_none());
         let mut invalid_search = with_environment.clone();
         invalid_search["environment"]["video_coarse_search"]["value"] =
             serde_json::json!("unknown");

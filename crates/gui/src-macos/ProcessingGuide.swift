@@ -4,7 +4,7 @@ import AppKit
 final class ProcessingGuideController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate {
     private static let sections: [(String, Int)] = [
         ("policy", 4), ("routes", 4), ("video", 4), ("firstRun", 4), ("advancedImg", 4), ("advancedVid", 4),
-        ("metadata", 5), ("search", 5), ("safety", 4), ("results", 5), ("tools", 5), ("history", 4),
+        ("search", 8), ("metadata", 5), ("safety", 4), ("results", 5), ("tools", 5), ("history", 4),
     ]
     private let text: (String) -> String
     private let navigation = NSTableView()
@@ -283,6 +283,12 @@ final class ProcessingGuideController: NSWindowController, NSTableViewDataSource
                         "option.allow_lossy", "runSettings.title"] {
                 try require(controller.textView.string.contains(translate(key)),
                     "First run guide is missing the current control name: \(language)/\(key)")
+            }
+            controller.show(relativeTo: nil, topic: "search")
+            for key in ["option.allow_lossy", "option.ultimate", "option.developer", "runSettings.title",
+                        "settings.imgSizeTolerance", "settings.imgJxlDistance", "settings.cpu_search"] {
+                try require(controller.textView.string.contains(translate(key)),
+                    "Search guide is missing the current control name: \(language)/\(key)")
             }
             controller.show(relativeTo: nil, topic: "tools")
             try require(controller.textView.string.hasPrefix(translate("helpguide.tools.title")),

@@ -77,10 +77,15 @@ fn format_output_size_ratio_pct_plain(input_size: u64, output_size: u64) -> Stri
         .map_or_else(|| "N/A".to_string(), |pct| format!("{pct:.1}"))
 }
 
-const JXL_DISTANCE_EXPLORATION_MIN_INPUT_BYTES: u64 = 1_048_576;
+// Padding and metadata must not unlock more aggressive distances or an AVIF handoff.
+const JXL_EXTENDED_DISTANCE_MIN_PAYLOAD: u64 = 1_048_576;
 
-const fn input_size_allows_jxl_distance_exploration(file_size: u64) -> bool {
-    file_size >= JXL_DISTANCE_EXPLORATION_MIN_INPUT_BYTES
+const fn jxl_probe_limit(payload_bytes: u64, allowed: f32) -> f32 {
+    if payload_bytes < JXL_EXTENDED_DISTANCE_MIN_PAYLOAD {
+        allowed.min(foundation::constants::JXL_EXPLORE_FLOOR)
+    } else {
+        allowed
+    }
 }
 
 fn format_jxl_effort_plan(plan: &[u8]) -> String {
@@ -154,15 +159,7 @@ impl PixelAudit {
     }
 
     fn ordinary_jxl(source: JxlSourceSemantics, distance: f32, options: &ConvertOptions) -> Self {
-        Self::for_jxl(
-            source,
-            distance,
-            !(options.should_delete_original()
-                || options.in_place()
-                || options.archive()
-                || options.require_jpeg_reconstruction()
-                || options.require_output_delivery()),
-        )
+        Self::for_jxl(source, distance, allows_bounded_lossy_jxl(options))
     }
 
     pub(crate) const fn caller_supplies_proof(self) -> bool {
@@ -1103,18 +1100,27 @@ const fn jxl_distance_exploration_allowed(source: JxlSourceSemantics) -> bool {
     matches!(source, JxlSourceSemantics::ConfirmedLossy)
 }
 
+// Never search or encode at a distance that the final pixel audit cannot accept.
+const fn allows_bounded_lossy_jxl(options: &ConvertOptions) -> bool {
+    !(options.should_delete_original()
+        || options.in_place()
+        || options.archive()
+        || options.require_jpeg_reconstruction()
+        || options.require_output_delivery())
+}
+
 fn resolved_jxl_distance_for_source(
     requested_distance: f32,
-    ultimate: bool,
+    options: &ConvertOptions,
     source: JxlSourceSemantics,
 ) -> Result<f32> {
-    if !jxl_distance_exploration_allowed(source) {
+    if !allows_bounded_lossy_jxl(options) || !jxl_distance_exploration_allowed(source) {
         return Ok(0.0);
     }
     let distance = if requested_distance <= 0.0 {
         0.0
     } else {
-        foundation::constants::jxl_distance_for_mode(requested_distance, ultimate)
+        foundation::constants::jxl_distance_for_mode(requested_distance, options.ultimate())
     };
     validate_jxl_distance_for_source(distance, source)
         .map(|distance| distance.min(jxl_lossy_distance_limit()))
@@ -1218,8 +1224,7 @@ pub fn convert_to_jxl(
     );
 
     let exploration_requested = !is_genuine_png
-        && input_size_allows_jxl_distance_exploration(input_size)
-        && !options.archive()
+        && allows_bounded_lossy_jxl(options)
         && jxl_lossy_distance_limit() > 0.0
         && foundation::jxl_effort_policy::quality_search_enabled(
             options.ultimate() && options.explore(),
@@ -1231,13 +1236,12 @@ pub fn convert_to_jxl(
         && !is_extreme_explore
     {
         log_detail!(&format!(
-            "Distance search inactive: source={source_semantics:?}, genuine_png={is_genuine_png}, input_bytes={input_size}, minimum_bytes={JXL_DISTANCE_EXPLORATION_MIN_INPUT_BYTES}, archive={}, distance_limit={}; requires a confirmed lossy non-JPEG source and positive distance allowance",
-            options.archive(),
+            "Distance search inactive: source={source_semantics:?}, genuine_png={is_genuine_png}, input_bytes={input_size}, exact_delivery={}, distance_limit={}; requires a confirmed lossy non-JPEG source and positive distance allowance",
+            !allows_bounded_lossy_jxl(options),
             jxl_lossy_distance_limit()
         ));
     }
-    let requested_dist =
-        resolved_jxl_distance_for_source(distance, options.ultimate(), source_semantics)?;
+    let requested_dist = resolved_jxl_distance_for_source(distance, options, source_semantics)?;
     let actual_dist = if is_extreme_explore {
         0.0
     } else {
@@ -1278,9 +1282,8 @@ pub fn convert_to_jxl(
 
     if options.verbose() {
         log_detail!(&format!(
-            "{} Orchestrating cjxl (D:{:.2}, E-plan:[{}], T:{}) -> {} to {}",
+            "{} Orchestrating cjxl (D:{actual_dist}, E-plan:[{}], T:{}) -> {} to {}",
             foundation::infra::static_logs::messages::LABEL_PHASE_1,
-            actual_dist,
             format_jxl_effort_plan(&efforts),
             max_threads,
             actual_input.display(),
@@ -1385,7 +1388,7 @@ pub fn convert_to_jxl(
                 return Err(error);
             }
 
-            let mut d0_missed_search_target = false;
+            let mut allow_handoff = false;
             let explore_result = if is_extreme_explore {
                 let input_payload_size = foundation::image::static_payload::measure(input)
                     .map_err(|error| {
@@ -1401,9 +1404,14 @@ pub fn convert_to_jxl(
                             "Cannot explore JXL without a pure candidate payload measurement: {error}"
                         ))
                     })?;
-                d0_missed_search_target =
-                    !SizePolicy::SEARCH_TARGET.fits(output_payload_size, input_payload_size);
-                if d0_missed_search_target {
+                if SizePolicy::SEARCH_TARGET.fits(output_payload_size, input_payload_size) {
+                    log_detail!(&format!(
+                        "JXL d=0 meets the search target ({output_payload_size}B < \
+                         {input_payload_size}B); quality exploration is unnecessary"
+                    ));
+                    None
+                } else {
+                    allow_handoff = input_payload_size >= JXL_EXTENDED_DISTANCE_MIN_PAYLOAD;
                     try_explore_ultimate_jxl_distance(
                         input,
                         &actual_input,
@@ -1416,18 +1424,12 @@ pub fn convert_to_jxl(
                         icc_path,
                         color_info,
                     )?
-                } else {
-                    log_detail!(&format!(
-                        "JXL d=0 meets the search target ({output_payload_size}B < \
-                         {input_payload_size}B); quality exploration is unnecessary"
-                    ));
-                    None
                 }
             } else {
                 None
             };
 
-            if is_extreme_explore && d0_missed_search_target && explore_result.is_none() {
+            if allow_handoff && explore_result.is_none() {
                 if let Some(output_size) = try_jxl_pre_avif_fallback(
                     input,
                     &actual_input,
@@ -1576,8 +1578,7 @@ pub fn convert_to_jxl_probe(
         foundation::thread_manager::get_optimal_threads()
     };
 
-    let actual_dist =
-        resolved_jxl_distance_for_source(distance, options.ultimate(), source_semantics)?;
+    let actual_dist = resolved_jxl_distance_for_source(distance, options, source_semantics)?;
 
     let effort_plan = if is_genuine_png {
         vec![foundation::jxl_effort_policy::JxlEffortPlan::Single(
@@ -3319,11 +3320,7 @@ fn convert_jpeg_to_jxl_inner(
     invocation: Option<&mut Option<JpegEncoderInvocation>>,
     repair_orientation: bool,
 ) -> Result<TaskResult> {
-    resolved_jxl_distance_for_source(
-        0.0,
-        options.ultimate(),
-        JxlSourceSemantics::JpegReconstruction,
-    )?;
+    resolved_jxl_distance_for_source(0.0, options, JxlSourceSemantics::JpegReconstruction)?;
     // Validate input file
     if let Err(e) = foundation::conversion::validate_input_file(input) {
         return Err(ImgQualityError::ConversionError(e));
@@ -5790,17 +5787,19 @@ pub fn convert_to_jxl_matched(
         .map_err(|e| ImgQualityError::ConversionError(e.to_string()))?;
 
     let source_semantics = detect_jxl_source_semantics(input)?;
-    let requested_distance =
-        if jxl_lossy_distance_limit() > 0.0 && jxl_distance_exploration_allowed(source_semantics) {
-            calculate_matched_distance_for_static(analysis, input_size)?
-        } else {
-            0.0
-        };
+    let requested_distance = if allows_bounded_lossy_jxl(options)
+        && jxl_lossy_distance_limit() > 0.0
+        && jxl_distance_exploration_allowed(source_semantics)
+    {
+        calculate_matched_distance_for_static(analysis, input_size)?
+    } else {
+        0.0
+    };
     let actual_dist =
-        resolved_jxl_distance_for_source(requested_distance, options.ultimate(), source_semantics)?;
+        resolved_jxl_distance_for_source(requested_distance, options, source_semantics)?;
     log_stat!(
         foundation::infra::static_logs::messages::LABEL_JXL,
-        format!("Forensic: Effective JXL distance finalized at {actual_dist:.2}")
+        format!("Forensic: Effective JXL distance finalized at {actual_dist}")
     );
 
     let max_threads = if options.child_threads > 0 {
@@ -5855,7 +5854,7 @@ pub fn convert_to_jxl_matched(
                 return Err(e);
             }
 
-            let extra = format!("d={actual_dist:.2}");
+            let extra = format!("d={actual_dist}");
             finalize_with_size_check(
                 input,
                 &temp_output,
@@ -6582,11 +6581,15 @@ fn try_explore_jxl_distance_in_domain(
         "Distance search: one effort domain, screening, shortlist verification",
     );
     let active_policy = SizePolicy::SEARCH_TARGET;
+    let limit = jxl_probe_limit(input_size, jxl_lossy_distance_limit());
+    log_detail!(&format!(
+        "Distance search: source_payload={input_size}B, maximum_d={limit}, extended_range_minimum={JXL_EXTENDED_DISTANCE_MIN_PAYLOAD}B"
+    ));
     let screening = foundation::jxl_explorer::screen_jxl_candidates_with_limit(
         input_size,
         (0.0, initial_output_size),
         active_policy,
-        jxl_lossy_distance_limit(),
+        limit,
         |distance| {
             let candidate_output =
                 foundation::path_safety::isolated_temp_path_for_search(temp_output)
@@ -8044,6 +8047,7 @@ mod tests {
                 flags,
                 ..Default::default()
             };
+            assert!(!allows_bounded_lossy_jxl(&safe));
             assert_eq!(
                 select(JxlSourceSemantics::ConfirmedLossy, 0.01, &safe),
                 PixelAudit::RequiredAtCommit
@@ -9425,13 +9429,28 @@ exit 1
     }
 
     #[test]
-    fn jxl_distance_exploration_size_gate_is_not_an_effort_policy() {
-        assert!(!input_size_allows_jxl_distance_exploration(
-            JXL_DISTANCE_EXPLORATION_MIN_INPUT_BYTES - 1
-        ));
-        assert!(input_size_allows_jxl_distance_exploration(
-            JXL_DISTANCE_EXPLORATION_MIN_INPUT_BYTES
-        ));
+    fn small_payload_keeps_the_lossless_baseline_and_only_the_first_positive_distance() {
+        let small = JXL_EXTENDED_DISTANCE_MIN_PAYLOAD - 1;
+        assert_eq!(jxl_probe_limit(small, 0.0), 0.0);
+        assert_eq!(jxl_probe_limit(small + 1, 0.25), 0.25);
+        for (baseline, calls) in [(small - 1, 0), (small, 1)] {
+            let mut probes = Vec::new();
+            foundation::jxl_explorer::screen_jxl_candidates_with_limit(
+                small,
+                (0.0, baseline),
+                SizePolicy::SEARCH_TARGET,
+                jxl_probe_limit(small, 0.25),
+                |d| {
+                    probes.push(d);
+                    Ok(small + 1)
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                probes,
+                vec![foundation::constants::JXL_EXPLORE_FLOOR; calls]
+            );
+        }
     }
 
     #[test]
@@ -9503,6 +9522,8 @@ exit 1
             };
             runtime_config::install(config)?;
             for ultimate in [false, true] {
+                let mut options = ConvertOptions::default();
+                options.flags.set(ConvertFlags::ULTIMATE, ultimate);
                 let ceiling = if matches!(mode.as_str(), "exact_only" | "forbid_lossy") {
                     0.0
                 } else {
@@ -9513,7 +9534,7 @@ exit 1
                 assert_eq!(
                     resolved_jxl_distance_for_source(
                         1.0,
-                        ultimate,
+                        &options,
                         JxlSourceSemantics::ConfirmedLossy
                     )?,
                     expected
@@ -9525,10 +9546,19 @@ exit 1
                     JxlSourceSemantics::Unknown,
                 ] {
                     assert_eq!(
-                        resolved_jxl_distance_for_source(1.0, ultimate, protected)?,
+                        resolved_jxl_distance_for_source(1.0, &options, protected)?,
                         0.0
                     );
                 }
+                options.flags.insert(ConvertFlags::ARCHIVE);
+                assert_eq!(
+                    resolved_jxl_distance_for_source(
+                        1.0,
+                        &options,
+                        JxlSourceSemantics::ConfirmedLossy
+                    )?,
+                    0.0
+                );
             }
             assert_eq!(
                 runtime_config::active().unwrap().img.quality_search,
@@ -10842,8 +10872,12 @@ exec "$PEMIA_TEST_REAL_JXLINFO" "$@"
 
     #[test]
     fn explicit_lossless_jxl_distance_survives_ultimate_mode() {
+        let options = ConvertOptions {
+            flags: ConvertFlags::ULTIMATE,
+            ..Default::default()
+        };
         assert_eq!(
-            resolved_jxl_distance_for_source(0.0, true, JxlSourceSemantics::ConfirmedLossy)
+            resolved_jxl_distance_for_source(0.0, &options, JxlSourceSemantics::ConfirmedLossy)
                 .unwrap(),
             0.0
         );
@@ -10852,7 +10886,7 @@ exec "$PEMIA_TEST_REAL_JXLINFO" "$@"
             0.0
         );
         assert_eq!(
-            resolved_jxl_distance_for_source(0.4, true, JxlSourceSemantics::ConfirmedLossy)
+            resolved_jxl_distance_for_source(0.4, &options, JxlSourceSemantics::ConfirmedLossy)
                 .unwrap(),
             foundation::constants::JXL_ULTIMATE_DISTANCE.min(jxl_lossy_distance_limit())
         );

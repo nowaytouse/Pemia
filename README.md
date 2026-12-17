@@ -19,6 +19,10 @@ Open **Pemia.app**, click the source picker or drop files and folders, then choo
 
 **Allow lossy re-encoding** is off by default in advanced processing. Selecting it permits eligible additional routes to change pixels. It resets on media or mode changes. Selecting source deletion turns it off. JPEG reconstruction and mandatory lossless checks still apply.
 
+Press **⌘? → How the Searches Work** for controls, quality checks and examples. **Run settings** reports the limits received by the worker. An encoder launch may be a rejected trial. Check delivery records for the result. **Extended search** changes video checks and presets. Turning it off still compares candidates.
+
+For eligible previously lossy stills, JXL distance search starts at D=0. If that already saves media bytes, the search stops. Below 1 MiB of image data only D=0.001 may be added. Padding cannot unlock the wider search or AVIF fallback. Setting the distance limit to zero keeps this route lossless.
+
 **Advanced size and quality search.** Pemia looks for the highest quality among tested candidates that save at least one byte of media. IMG compares encoded image data. VID compares video and audio packets, excluding attached covers and thumbnails. Container overhead and separate metadata do not count. A file can therefore grow on disk while its media shrinks. An optional size allowance applies only at delivery. Pemia checks metadata and integrity separately.
 
 The encoder can produce a smaller stream at a higher quality setting. Pemia checks nearby values after narrowing the range. Advanced IMG refines the local JPEG XL distance down to adjacent floating-point values and checks neighboring integer AVIF settings. Advanced VID uses 0.01 CRF steps for x265 and 0.25 steps for SVT-AV1. The search is bounded and can miss a better result outside the tested range.

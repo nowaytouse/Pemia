@@ -366,6 +366,21 @@ pub struct GpuSearchRequest {
     pub preset: EncoderPreset,
 }
 
+impl GpuSearchRequest {
+    fn thresholds(&self, encoder: VideoEncoder) -> Result<(f32, f64)> {
+        let (max_crf, adaptive) = calculate_smart_thresholds(self.baseline_crf, encoder);
+        if self.flags.features.ultimate_mode {
+            return Ok((max_crf, adaptive));
+        }
+        anyhow::ensure!(
+            (0.0..=1.0).contains(&self.min_ssim),
+            "Invalid minimum SSIM: {}",
+            self.min_ssim
+        );
+        Ok((max_crf, adaptive.max(self.min_ssim)))
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct FineTuneFlags {
     pub features: FineTuneFeatures,
@@ -5921,7 +5936,7 @@ fn run_hevc_gpu_search_to_output(
     initial_crf: f32,
     output_path: &Path,
 ) -> Result<ExploreResult> {
-    let (max_crf, min_ssim) = calculate_smart_thresholds(req.baseline_crf, VideoEncoder::Hevc);
+    let (max_crf, min_ssim) = req.thresholds(VideoEncoder::Hevc)?;
     explore(GpuSearchArgs {
         input: req.prepared_input.as_deref().unwrap_or(&req.input),
         payload_source: &req.input,
@@ -5981,7 +5996,7 @@ pub fn explore_hevc_with_gpu(req: &GpuSearchRequest) -> Result<ExploreResult> {
 /// # Errors
 /// Returns an error if exploration fails.
 pub fn explore_av1_with_gpu(req: &GpuSearchRequest) -> Result<ExploreResult> {
-    let (max_crf, min_ssim) = calculate_smart_thresholds(req.baseline_crf, VideoEncoder::Av1);
+    let (max_crf, min_ssim) = req.thresholds(VideoEncoder::Av1)?;
     let search_anchor_crf = search_anchor_crf(req.baseline_crf, req.warm_start_crf, max_crf);
     let plan = av1_preset_plan(
         req.preset,
@@ -6120,6 +6135,60 @@ mod tests {
             assert!(super::verify_svt_crf(&config, 35.0).is_err());
             assert!(super::verify_svt_crf("comment: CRF / 7.25", crf).is_err());
         }
+    }
+
+    #[test]
+    fn requested_ssim_floor_survives_adaptive_search_and_delivery() -> anyhow::Result<()> {
+        for (encoder, baseline_crf) in [
+            (VideoEncoder::Hevc, crate::constants::CRF_HEVC_DEFAULT),
+            (VideoEncoder::Av1, crate::constants::CRF_AV1_DEFAULT),
+        ] {
+            let mut req = super::GpuSearchRequest {
+                input: "input.mp4".into(),
+                source: crate::StrictPureMediaMeasurement {
+                    video_packet_bytes: 100,
+                    audio_packet_bytes: 0,
+                    total_file_size: 120,
+                },
+                prepared_input: None,
+                output: "output.mp4".into(),
+                vf_args: Vec::new(),
+                baseline_crf,
+                warm_start_crf: None,
+                flags: super::GpuSearchFlags::default(),
+                min_ssim: crate::constants::MIN_SSIM_DEFAULT,
+                max_threads: 1,
+                hdr_x265_params: None,
+                preset: EncoderPreset::Medium,
+            };
+            let adaptive = super::calculate_smart_thresholds(baseline_crf, encoder);
+            let (max_crf, actual_min_ssim) = req.thresholds(encoder)?;
+            assert_eq!(max_crf.to_bits(), adaptive.0.to_bits());
+            let accepted = |ssim| {
+                ExploreResult {
+                    optimal_crf: baseline_crf,
+                    quality_passed: CheckResult::Passed,
+                    size_target_met: CheckResult::Passed,
+                    ms_ssim_passed: CheckResult::Passed,
+                    confidence: Some(0.99),
+                    ssim: Some(ssim),
+                    actual_min_ssim,
+                    ..Default::default()
+                }
+                .sealed()
+                .pipeline_acceptable(true, true)
+            };
+            assert!(!accepted(0.945));
+            assert!(accepted(req.min_ssim));
+
+            req.min_ssim = 0.0;
+            assert_eq!(req.thresholds(encoder)?, adaptive);
+            req.min_ssim = f64::NAN;
+            assert!(req.thresholds(encoder).is_err());
+            req.flags.features.ultimate_mode = true;
+            assert_eq!(req.thresholds(encoder)?, adaptive);
+        }
+        Ok(())
     }
 
     #[test]

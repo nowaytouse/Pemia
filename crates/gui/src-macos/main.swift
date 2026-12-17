@@ -3299,16 +3299,20 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
                         : [NSTextField(labelWithString: localized("settings.avif_metadata.title")), avifMetadataSummary])
                     avifMetadataRow?.yPlacement = .top
                 }
-                let guide = NSButton(title: localized("settings.recovery.guide"), target: self, action: #selector(showRecoveryGuide))
-                guide.image = NSImage(systemSymbolName: "questionmark.circle", accessibilityDescription: nil)
-                guide.imagePosition = .imageLeading
-                guide.isBordered = false
-                guide.alignment = .left
-                guide.contentTintColor = .linkColor
-                guide.setAccessibilityLabel(guide.title)
-                grid.addRow(with: developer ? [NSView(), guide, NSView()] : [NSView(), guide]).yPlacement = .center
             }
             if section == "img" || section == "vid" {
+                func guideLink(_ key: String, action: Selector) {
+                    let guide = NSButton(title: localized(key), target: self, action: action)
+                    guide.image = NSImage(systemSymbolName: "questionmark.circle", accessibilityDescription: nil)
+                    guide.imagePosition = .imageLeading
+                    guide.isBordered = false
+                    guide.alignment = .left
+                    guide.contentTintColor = .linkColor
+                    guide.setAccessibilityLabel(guide.title)
+                    grid.addRow(with: developer ? [NSView(), guide, NSView()] : [NSView(), guide]).yPlacement = .center
+                }
+                if !fast { guideLink("helpguide.search.title", action: #selector(showSearchGuide)) }
+                if section == "img" { guideLink("settings.recovery.guide", action: #selector(showRecoveryGuide)) }
                 let sizePolicy = NSTextField(wrappingLabelWithString: localized("settings.delivery.smaller"))
                 sizePolicy.setAccessibilityLabel(sizePolicy.stringValue)
                 grid.addRow(with: developer ? [NSView(), sizePolicy, NSView()] : [NSView(), sizePolicy])
@@ -4628,6 +4632,10 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
 
     @objc private func showRecoveryGuide() {
         showGuide?("tools")
+    }
+
+    @objc private func showSearchGuide() {
+        showGuide?("search")
     }
 
     private func updatePanelSize() {
@@ -6950,6 +6958,10 @@ private struct RunSettings {
         let exclude_regular, extra_tools, merge_xmp, special_media, allow_lossy, extended_search: Bool
         let size_tolerance_bytes: UInt64
         let codec: String?
+        let jpeg_effort_search: String?
+        let jpeg_effort_limit, pixel_effort_limit: UInt8?
+        let distance_limit: Float?
+        let force_ms_ssim_long, cpu_only_search: Bool?
 
         func lines(photos: Bool, profile: DeliveryProfile?) -> [String] {
             func flag(_ key: String, _ on: Bool) -> String {
@@ -6965,10 +6977,23 @@ private struct RunSettings {
                 lines.append(flag("option.allow_lossy", allow_lossy) + " · " + flag("option.ultimate", extended_search))
             }
             if operation == .advanced_img {
+                if let jpeg_effort_limit, let pixel_effort_limit,
+                   let mode = jpeg_effort_search, ["adaptive", "full"].contains(mode) {
+                    let jpeg = mode == "full" ? localized("settings.jpeg_search.full") : "E1…E\(jpeg_effort_limit)"
+                    let distance = distance_limit.map { $0 == 0 ? "0" : String($0) } ?? localized("runSettings.autoDistance")
+                    lines.append(localized("runSettings.imgSearch", jpeg, String(pixel_effort_limit), distance))
+                }
                 lines.append(localized("settings.value." + repair.rawValue) + " · "
                     + localized(extra_tools ? "settings.value.fallback" : "settings.value.single"))
             } else {
                 lines.append(localized("runSettings.noRepair"))
+            }
+            if operation == .advanced_vid, allow_lossy {
+                lines.append(localized(extended_search ? "runSettings.extendedVideo" : "runSettings.standardVideo"))
+                if let cpu_only_search { lines.append(flag("settings.cpu_search", cpu_only_search)) }
+                if !extended_search, let force_ms_ssim_long {
+                    lines.append(flag("settings.vidForceMsSsimLong", force_ms_ssim_long))
+                }
             }
             if operation != .avif && operation != .restore_jpeg && !(operation == .regular_vid && profile == .distribution) {
                 if operation != .regular_vid || photos {
@@ -12031,7 +12056,19 @@ private final class AppController: NSObject, NSWindowDelegate {
     }
 
     func showProcessingGuide(topic: String? = nil) {
-        processingGuide.show(relativeTo: window, topic: topic ?? guideTopic)
+        var context = ""
+        if selectedOperation == .adjacent {
+            let option = { (key: String, button: NSButton) in
+                localized(key) + " " + localized(button.state == .on ? "checkpoint.on" : "checkpoint.off")
+            }
+            context = localized("helpguide.homeSelection", [
+                localized("helpguide.\(guideTopic).title"),
+                option("option.allow_lossy", allowLossyCheck),
+                option("option.ultimate", ultimateCheck),
+                option("home.delivery.delete_source", deleteSourceCheck)
+            ].joined(separator: " · "))
+        }
+        processingGuide.show(relativeTo: window, context: context, topic: topic ?? guideTopic)
     }
 
     private func updateMetadataSafetyNotice() {
@@ -12684,10 +12721,12 @@ private final class AppController: NSObject, NSWindowDelegate {
 
     @objc private func showRunSettings() {
         if runSettingsPopover.isShown { runSettingsPopover.close(); return }
-        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 430, height: 250))
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 460, height: 320))
         scroll.hasVerticalScroller = true
         scroll.drawsBackground = false
         let view = NSTextView(frame: scroll.bounds)
+        view.isVerticallyResizable = true
+        view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         view.textContainer?.widthTracksTextView = true
         view.textContainerInset = NSSize(width: 12, height: 12)
         view.isEditable = false
@@ -16940,11 +16979,12 @@ private final class AppController: NSObject, NSWindowDelegate {
         guard !privacyEnabled, logView.string.contains(ordinary), !targetField.isHidden else {
             throw HostError(message: "Turning display privacy off lost the retained original presentation")
         }
-        let settings = #"PEMIA_RUNTIME_FEATURES={"operation":"advanced_img","exclude_regular":true,"repair":"repair","extra_tools":true,"merge_xmp":true,"special_media":true,"allow_lossy":false,"extended_search":true,"size_tolerance_bytes":0,"path":"private-filename"}"#
+        let settings = #"PEMIA_RUNTIME_FEATURES={"operation":"advanced_img","exclude_regular":true,"repair":"repair","extra_tools":true,"merge_xmp":true,"special_media":true,"allow_lossy":true,"extended_search":true,"size_tolerance_bytes":0,"jpeg_effort_search":"adaptive","jpeg_effort_limit":7,"pixel_effort_limit":4,"distance_limit":0.001,"path":"private-filename"}"#
         appendLog(settings)
         toggleDisplayPrivacy()
         guard !runSettingsButton.isHidden, runSettingsButton.title.contains(localized("runSettings.allowed")),
               let detail = runSettingsButton.toolTip,
+              detail.contains(localized("runSettings.imgSearch", "E1…E7", "4", "0.001")),
               detail.contains(localized("option.exclude_regular") + " " + localized("checkpoint.on")),
               !detail.contains("private-filename"), !detail.contains(localized("runSettings.none")),
               !logView.string.contains(RunSettings.featuresPrefix) else {
@@ -16961,6 +17001,13 @@ private final class AppController: NSObject, NSWindowDelegate {
         guard runSettingsButton.isHidden, runSettings.attemptCount == 0 else {
             throw HostError(message: "Previous repair settings survived a new batch")
         }
+        appendLog(#"PEMIA_RUNTIME_FEATURES={"operation":"advanced_vid","exclude_regular":true,"repair":"not_applicable","extra_tools":false,"merge_xmp":true,"special_media":true,"allow_lossy":true,"extended_search":false,"size_tolerance_bytes":0,"cpu_only_search":true,"force_ms_ssim_long":false}"#)
+        guard let video = runSettingsButton.toolTip, video.contains(localized("runSettings.standardVideo")),
+              video.contains(localized("settings.cpu_search") + " " + localized("checkpoint.on")),
+              !video.contains("E1…E7") else {
+            throw HostError(message: "Video search controls do not match the worker receipt")
+        }
+        clearBatchLog()
         appendLog(#"PEMIA_ADVANCED_SCOPE={"selected":0,"excluded":7,"failed":1}"#)
         guard !runSettingsButton.isHidden, let scope = runSettingsButton.toolTip,
               scope.contains(localized("runSettings.scope", "7", "0", "1")),
