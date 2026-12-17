@@ -1398,9 +1398,14 @@ fn record_quality_pair(trial: trace::Id, measured: &super::ssim_calculator::Vide
         bias_v: measured.bias_v,
         vid_edge_loss: measured.vid_edge_loss,
         full_scan: measured.full_scan,
-        plane_bias: measured.native_checked.then_some(measured.plane_bias),
-        detail_drop: measured.native_checked.then_some(measured.detail_drop),
-        tile_steps: measured.native_checked.then_some(measured.tile_steps),
+        plane_bias: measured.checked_frames.map(|_| measured.plane_bias),
+        detail_drop: measured.checked_frames.map(|_| measured.detail_drop),
+        tile_steps: measured.checked_frames.map(|_| measured.tile_steps),
+        patch_bias: measured.patch_bias,
+        patch_limit: measured.patch_limit,
+        bias_limit: measured.bias_limit,
+        loss_limit: measured.loss_limit,
+        steps_limit: measured.steps_limit,
         defect_frame: measured
             .defect
             .map(|(_, n)| crate::numeric_cast::usize_to_f64(n)),
@@ -7521,7 +7526,6 @@ mod tests {
         };
         let mut shifted = primary.clone();
         let proof = super::super::ssim_calculator::VideoMeasurements {
-            native_checked: true,
             defect: Some(("color_shift", 1)),
             ..Default::default()
         };

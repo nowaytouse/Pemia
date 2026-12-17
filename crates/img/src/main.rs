@@ -2015,6 +2015,23 @@ fn archival_original_only_reason(input: &Path) -> anyhow::Result<Option<&'static
     if let Some(reason) = foundation::image::special_media::advanced_jxl_retention(input)? {
         return Ok(Some(reason));
     }
+    let detected = foundation::image::format_detect::detect_true_format(input)?;
+    if detected == foundation::image::format_detect::FormatKind::Gif {
+        let scan = foundation::media_meta_utils::scan_gif_headers(input)?;
+        if scan.needs_original_container {
+            foundation::media_meta_utils::gif_has_displayed_motion(input)?;
+            return Ok(Some(
+                "GIF contains container information that cannot be preserved in JXL; source retained",
+            ));
+        }
+        if scan.frame_count == 1
+            && foundation::image_detection::open_lossless_gif_frame(input)?.is_none()
+        {
+            return Ok(Some(
+                "GIF canvas cannot be preserved in JXL; source retained",
+            ));
+        }
+    }
     let extension =
         foundation::media_conversion_gate::path_extension_lowercase_or_empty_unchecked(input);
     let reason = if matches!(extension.as_str(), "svg" | "svgz") {
@@ -2022,7 +2039,6 @@ fn archival_original_only_reason(input: &Path) -> anyhow::Result<Option<&'static
     } else if ARCHIVAL_RAW_EXTENSIONS.contains(&extension.as_str()) {
         RAW_ARCHIVE_REASON
     } else {
-        let detected = foundation::image::format_detect::detect_true_format(input)?;
         return if matches!(detected, foundation::image::format_detect::FormatKind::Tiff)
             && foundation::image_formats::tiff_family::is_dng_container(input)?
         {
@@ -2035,7 +2051,6 @@ fn archival_original_only_reason(input: &Path) -> anyhow::Result<Option<&'static
     // An archival-looking extension must not hide an ordinary raster or video
     // payload. Only unknown/TIFF-based content receives the original-only RAW
     // or vector policy; positively identified other media follows its real type.
-    let detected = foundation::image::format_detect::detect_true_format(input)?;
     if detected.is_known_media()
         && !matches!(detected, foundation::image::format_detect::FormatKind::Tiff)
     {
@@ -2484,6 +2499,26 @@ mod conversion_result_adapter_tests {
     }
 
     #[test]
+    fn gif_comment_requires_original_container_and_damage_is_an_error() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("still.gif");
+        let mut data = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xf0\x0d\xb1\x01\x02\x03\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b".to_vec();
+        std::fs::write(&input, &data)?;
+        assert!(archival_original_only_reason(&input)?.is_none());
+        let mut partial = data.clone();
+        partial[6] = 2;
+        std::fs::write(&input, &partial)?;
+        assert!(archival_original_only_reason(&input)?.is_some());
+        data.splice(19..19, b"\x21\xfe\x04test\x00".iter().copied());
+        std::fs::write(&input, &data)?;
+        assert!(archival_original_only_reason(&input)?.is_some());
+        data.pop();
+        std::fs::write(&input, &data)?;
+        assert!(archival_original_only_reason(&input).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn raw_and_vector_inputs_are_preserved_without_hiding_real_rasters() -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         for extension in [
@@ -2507,6 +2542,9 @@ mod conversion_result_adapter_tests {
             &raster_with_vector_suffix,
             [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
         )?;
+        assert!(archival_original_only_reason(&raster_with_vector_suffix).is_err());
+        image::RgbImage::new(2, 2)
+            .save_with_format(&raster_with_vector_suffix, image::ImageFormat::Png)?;
         assert!(archival_original_only_reason(&raster_with_vector_suffix)?.is_none());
 
         let raw_with_raster_suffix = temp.path().join("camera-original.jpg");
@@ -2617,7 +2655,8 @@ mod conversion_result_adapter_tests {
     }
 
     #[test]
-    fn archive_live_jpeg_transcodes_reversibly_with_unchanged_companions() -> anyhow::Result<()> {
+    fn archive_transcodes_standalone_jpeg_and_keeps_live_assets_with_companions()
+    -> anyhow::Result<()> {
         // Other CLI tests temporarily replace and remove the shared scratch root.
         let _env_lock = super::FAST_IMG_TEST_ENV_LOCK
             .lock()
@@ -2628,9 +2667,6 @@ mod conversion_result_adapter_tests {
         let edits = temp.path().join("IMG_0084.AAE");
         // Give the reversible transcode enough image data to clear the delivery size gate.
         image::RgbImage::from_pixel(384, 256, image::Rgb([18, 52, 86])).save(&input)?;
-        // This is a custody test, not a native Live Photo playback fixture.
-        std::fs::write(&companion, b"unchanged Live Photo motion payload")?;
-        std::fs::write(&edits, b"unchanged Apple adjustment recipe")?;
         let output = temp.path().join("output");
         let mut config = AutoConvertConfig {
             output_dir: Some(output.clone()),
@@ -2653,28 +2689,24 @@ mod conversion_result_adapter_tests {
         foundation::jxl_utils::run_exact_jpeg_reconstruction(&jxl, &restored, "Live Photo archive")
             .map_err(anyhow::Error::msg)?;
         assert_eq!(std::fs::read(&restored)?, std::fs::read(&input)?);
-        assert_eq!(
-            std::fs::read(output.join("IMG_0084.MOV"))?,
-            std::fs::read(&companion)?
-        );
-        assert_eq!(
-            std::fs::read(output.join("IMG_0084.AAE"))?,
-            std::fs::read(&edits)?
-        );
-
-        // A second archive of the JXL still must carry the same motion resource.
-        config.output_dir = Some(temp.path().join("second"));
-        config.base_dir = Some(output);
-        let repeated = super::auto_convert_single_file(&jxl, &config)?;
-        assert!(repeated.skipped);
-        assert_eq!(
-            std::fs::read(temp.path().join("second/IMG_0084.JXL"))?,
-            std::fs::read(&jxl)?
-        );
-        assert_eq!(
-            std::fs::read(temp.path().join("second/IMG_0084.MOV"))?,
-            std::fs::read(&companion)?
-        );
+        // A Live Photo edit recipe binds the original asset. It cannot authorize a new still.
+        std::fs::write(&companion, b"unchanged Live Photo motion payload")?;
+        std::fs::write(&edits, b"unchanged Apple adjustment recipe")?;
+        std::fs::copy(&companion, output.join("IMG_0084.MOV"))?;
+        std::fs::copy(&edits, output.join("IMG_0084.AAE"))?;
+        for (original, folder) in [(&input, "live"), (&jxl, "second")] {
+            let destination = temp.path().join(folder);
+            config.output_dir = Some(destination.clone());
+            config.base_dir = original.parent().map(std::path::Path::to_owned);
+            let repeated = super::auto_convert_single_file(original, &config)?;
+            assert!(repeated.skipped && !repeated.ignored);
+            for file in [original, &companion, &edits] {
+                assert_eq!(
+                    std::fs::read(destination.join(file.file_name().unwrap()))?,
+                    std::fs::read(file)?
+                );
+            }
+        }
 
         // A motion collision must reject delivery before publishing the still.
         let collision = temp.path().join("collision");
@@ -2685,6 +2717,7 @@ mod conversion_result_adapter_tests {
         config.flags.insert(ConfigFlags::FORCE);
         assert!(super::auto_convert_single_file(&input, &config).is_err());
         assert!(!collision.join("IMG_0084.JXL").exists());
+        assert!(!collision.join("IMG_0084.jpg").exists());
         assert_eq!(std::fs::read(&restored)?, std::fs::read(&input)?);
         assert_eq!(
             std::fs::read(collision.join("IMG_0084.MOV"))?,

@@ -7361,7 +7361,7 @@ private struct FileStageProgress {
 
         var valid: Bool {
             schema_version == 1 && !stage_id.isEmpty && stage_id.utf8.count <= 64
-                && (isSourcePreparation || ["image_processing", "video_processing", "fast_img_encode"].contains(stage))
+                && (isSourcePreparation || ["image_processing", "video_processing", "fast_img_encode", "worker_processing"].contains(stage))
                 && ["running", "finished"].contains(state)
                 && processed <= total && total <= UInt64(Int64.max)
                 && (inspected_files.map { stage == "standard_input_inventory" && $0 <= UInt64(Int64.max) } ?? true)
@@ -7376,6 +7376,8 @@ private struct FileStageProgress {
 
     private(set) var event: Event?
     private(set) var invalid = false
+    private var workerStarted: TimeInterval?
+    private var workerElapsed: TimeInterval?
 
     static func payload(_ line: String) -> Substring? {
         let raw = line.hasPrefix("ERR: ") ? line.dropFirst(5) : line[...]
@@ -7391,6 +7393,12 @@ private struct FileStageProgress {
             invalid = true
             return true
         }
+        if let previous = event, previous.stage == "worker_processing", previous.state == "running",
+           next.stage_id != previous.stage_id { return true }
+        if next.stage == "worker_processing", event?.stage_id != next.stage_id {
+            workerStarted = ProcessInfo.processInfo.systemUptime
+            workerElapsed = nil
+        }
         if let previous = event, previous.stage_id == next.stage_id {
             guard previous.stage == next.stage, previous.total == next.total,
                   next.processed >= previous.processed,
@@ -7400,6 +7408,9 @@ private struct FileStageProgress {
                 invalid = true
                 return true
             }
+        }
+        if next.stage == "worker_processing", next.state == "finished", let start = workerStarted {
+            workerElapsed = max(0, ProcessInfo.processInfo.systemUptime - start)
         }
         event = next
         invalid = false
@@ -7423,6 +7434,21 @@ private struct FileStageProgress {
                 return localized(key, processed, total)
             }
             return localized("progress.candidates", processed, total)
+        }
+        if event.stage == "worker_processing" {
+            func clock(_ seconds: TimeInterval) -> String {
+                let value = Int(seconds.rounded(.up))
+                return String(format: "%d:%02d:%02d", value / 3600, value / 60 % 60, value % 60)
+            }
+            let elapsed = workerElapsed ?? max(0, ProcessInfo.processInfo.systemUptime - (workerStarted ?? ProcessInfo.processInfo.systemUptime))
+            let base = localized(event.state == "finished" ? "progress.worker.finished" : "progress.worker.running", processed, total, clock(elapsed))
+            if event.state == "running", event.processed >= 5, event.processed < event.total, elapsed >= 5 {
+                let remaining = elapsed * Double(event.total - event.processed) / Double(event.processed)
+                if remaining.isFinite && remaining < Double(Int32.max) {
+                    return base + " · " + localized("progress.worker.estimate", clock(remaining))
+                }
+            }
+            return base
         }
         let stage = event.stageLabel
         if event.state == "finished" {
@@ -8815,6 +8841,15 @@ enum DisplayPrivacy {
         return hidden && !problem ? localized("privacy.display.hidden") : value
     }
 
+    // Older DEBUG sessions can contain reversible binary parameters, including paths.
+    static func isDriverDump(_ line: String) -> Bool {
+        let prefix = line.prefix(144)
+        guard let start = prefix.range(of: "executing statement ") else { return false }
+        let header = prefix[..<start.lowerBound]
+        return (header.isEmpty || header.contains("DBG ") || header.contains("DEBUG ") || header.contains("log: "))
+            && !header.contains("[FAIL]") && prefix[start.upperBound...].contains(" with parameters: [")
+    }
+
     // Only explicit diagnostic prefixes or validated records can reveal a path.
     static func problemTone(_ line: String) -> LogTone? {
         let raw = LogTone.message(line)
@@ -8831,6 +8866,7 @@ enum DisplayPrivacy {
         if let count = countStatusValue(in: raw) {
             return count.uppercased() == "MATCH" ? nil : count.uppercased() == "EXPLAINED" ? .warning : .failure
         }
+        if isDriverDump(raw) { return nil }
         if DiagnosticPattern.failure.matches(raw)
             || hasSeriousProcessingDiagnostic(raw) { return .failure }
         if let diagnostic = LogTone.workerDiagnostic(raw) { return diagnostic.tone }
@@ -9212,9 +9248,16 @@ private final class ProcessLogBackpressure: @unchecked Sendable {
         // Diagnostic bursts must not consume the reserve for result and safety evidence.
         for line in entry.split(separator: "\n", omittingEmptySubsequences: false) {
             let text = String(line)
+            if DisplayPrivacy.isDriverDump(text) { continue }
             // Progress is a replaceable snapshot, not a result or diagnostic.
             if let payload = FileStageProgress.payload(text) {
-                pendingProgress = payload.utf8.count <= 1_024 ? text : "MFB_PROGRESS={}"
+                let pendingWorker = pendingProgress.flatMap(FileStageProgress.payload).flatMap {
+                    try? JSONDecoder().decode(FileStageProgress.Event.self, from: Data($0.utf8))
+                }
+                let next = try? JSONDecoder().decode(FileStageProgress.Event.self, from: Data(payload.utf8))
+                if pendingWorker?.stage != "worker_processing" || next?.stage == "worker_processing" {
+                    pendingProgress = payload.utf8.count <= 1_024 ? text : "MFB_PROGRESS={}"
+                }
                 continue
             }
             let kind = Self.recordKind(text)
@@ -11823,21 +11866,26 @@ private final class AppController: NSObject, NSWindowDelegate {
     }
 
     private func advancedWriteAlert(_ request: ProcessorRequest, selectionCount: Int) -> NSAlert? {
-        guard request.operationMode == .adjacent, !request.dryRun, request.deleteSource || request.force else { return nil }
+        guard request.operationMode == .adjacent, !request.dryRun else { return nil }
+        let restrictedVideo = request.processingMode == .videosOnly && request.excludeRegular
+            && (!request.allowLossy || request.deleteSource)
+        guard request.deleteSource || request.force || restrictedVideo else { return nil }
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = localized("advanced.write.title")
+        alert.messageText = localized(restrictedVideo ? "advanced.video.lossless.title" : "advanced.write.title")
         var lines = [localized("advanced.write.scope", String(selectionCount), localized(request.deliveryTitleKey))]
+        if restrictedVideo { lines.append(localized("metadata.vid_exact_scope")) }
         if request.deleteSource { lines.append(localized("advanced.write.delete")) }
         if request.force { lines.append(localized("advanced.write.force")) }
         if request.watch { lines.append(localized("advanced.write.watch")) }
-        lines.append(localized("advanced.write.cancel"))
+        if request.deleteSource || request.force { lines.append(localized("advanced.write.cancel")) }
         alert.informativeText = lines.joined(separator: "\n\n")
         alert.addButton(withTitle: localized("alert.cancel")).keyEquivalent = "\r"
         let action = request.deleteSource && request.force ? "advanced.write.confirmBoth"
-            : request.deleteSource ? "advanced.write.confirmDelete" : "advanced.write.confirmForce"
+            : request.deleteSource ? "advanced.write.confirmDelete"
+            : request.force ? "advanced.write.confirmForce" : "advanced.video.lossless.continue"
         let proceed = alert.addButton(withTitle: localized(action))
-        proceed.hasDestructiveAction = true
+        proceed.hasDestructiveAction = request.deleteSource || request.force
         return alert
     }
 
@@ -12172,7 +12220,8 @@ private final class AppController: NSObject, NSWindowDelegate {
             hints.append(localized("metadata.exclude_regular"))
         }
         if selectedOperation == .adjacent {
-            hints.append(localized(allowLossyCheck.state == .on ? "metadata.lossy_enabled" : "metadata.lossy_disabled"))
+            hints.append(localized(allowLossyCheck.state == .on ? "metadata.lossy_enabled"
+                : advancedVideoSelected && excludeRegularCheck.state == .on ? "metadata.vid_exact_scope" : "metadata.lossy_disabled"))
         }
         if !verySlowCheck.isHidden && verySlowCheck.state == .on {
             hints.append(localized("metadata.vid_veryslow"))
@@ -17712,6 +17761,17 @@ private final class AppController: NSObject, NSWindowDelegate {
               advancedWriteAlert(hiddenOverwrite, selectionCount: 1) == nil else {
             throw HostError(message: "Hidden developer option authorized an overwrite")
         }
+        var narrow = ProcessorRequest(targetPath: "/synthetic", processingMode: .videosOnly, operationMode: .adjacent)
+        narrow.excludeRegular = true
+        guard let scope = advancedWriteAlert(narrow, selectionCount: 1),
+              scope.informativeText.contains(localized("metadata.vid_exact_scope")),
+              scope.buttons.last?.hasDestructiveAction == false else {
+            throw HostError(message: "Restricted video search did not explain skipped inputs")
+        }
+        narrow.allowLossy = true
+        guard advancedWriteAlert(narrow, selectionCount: 1) == nil else {
+            throw HostError(message: "Video search warned about a restriction after consent")
+        }
         var replacing = hiddenOverwrite
         replacing.force = true
         guard let replacement = advancedWriteAlert(replacing, selectionCount: 2),
@@ -18946,6 +19006,25 @@ private func runSelfTest() -> Int32 {
             guard fileProgress.ingest(invalid), fileProgress.invalid, fileProgress.event == nil else {
                 throw HostError(message: "Invalid progress invented a percentage")
             }
+        }
+        var workers = FileStageProgress()
+        let workerStart = #"MFB_PROGRESS={"schema_version":1,"stage_id":"worker-1","stage":"worker_processing","processed":0,"total":3,"state":"running"}"#
+        let workerDone = workerStart.replacingOccurrences(of: "\"processed\":0", with: "\"processed\":2")
+        guard workers.ingest(workerStart), workers.ingest(stageStart), workers.event?.stage_id == "worker-1",
+              workers.ingest(workerDone), workers.event?.processed == 2,
+              workers.ingest(workerDone.replacingOccurrences(of: "running", with: "finished")),
+              workers.event?.processed == 2, workers.event?.state == "finished" else {
+            throw HostError(message: "Worker progress lost its aggregate or invented completion")
+        }
+        let dump = "DBG executing statement s8 with parameters: [[222, 0], \"[WARN] sensitive\"]"
+        guard DisplayPrivacy.problemTone(dump) == nil,
+              !DisplayPrivacy.isDriverDump("[FAIL] " + dump) else {
+            throw HostError(message: "Database parameters escaped private display filtering")
+        }
+        let workerQueue = ProcessLogBackpressure(maxBytes: 0, maxEntries: 0)
+        _ = workerQueue.enqueue(workerStart + "\n" + stageStart)
+        guard workerQueue.takeDelivery()?.contains(workerStart) == true else {
+            throw HostError(message: "Child progress displaced aggregate worker progress")
         }
         let emptyStage = stageStart.replacingOccurrences(of: "20000", with: "0")
         guard fileProgress.ingest(emptyStage), fileProgress.event?.percentage == nil,

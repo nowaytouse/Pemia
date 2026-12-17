@@ -20,15 +20,38 @@ const fn aligned_steps(mask: u16) -> u32 {
     (runs | (runs << 1) | (runs << 2) | (runs << 3)).count_ones()
 }
 
+/// Only the reference sets these limits. Flat areas get stricter color and
+/// contour checks, while detailed pictures get stricter texture protection.
+/// Bound the adjustment to one eighth of the existing rejection limit.
+pub(crate) fn spatial_limits(
+    scores: &mut crate::candidate_trace::Scores,
+    energy: u64,
+    pairs: usize,
+    video: bool,
+) {
+    if pairs == 0 {
+        return;
+    }
+    let mean = crate::numeric_cast::u64_to_f64(energy) / crate::numeric_cast::usize_to_f64(pairs);
+    // One level is the largest adjacent change considered smooth by the contour test.
+    let smooth = 1.0 / (1.0 + mean);
+    let bias = if video { 2.0 } else { 0.75 };
+    let steps = if video { 32.0 } else { 16.0 };
+    scores.bias_limit = Some(bias * (1.0 - smooth / 8.0));
+    scores.steps_limit = Some((steps * (1.0 - smooth / 8.0)).round());
+    scores.loss_limit = Some(0.5 * (1.0 - (1.0 - smooth) / 8.0));
+}
+
 /// Compare paired 8-bit planes. Return total attenuation for the temporal summary.
 pub(crate) fn luma_gradients(
     a: &[u8],
     b: &[u8],
     width: usize,
-    min_energy: u32,
+    video: bool,
     scores: &mut crate::candidate_trace::Scores,
 ) -> u64 {
     let height = a.len() / width;
+    let min_energy = if video { 512 } else { 0 };
     let mut source = 0_u64;
     let mut lost = 0_u64;
     let mut breaks = 0_usize;
@@ -37,6 +60,7 @@ pub(crate) fn luma_gradients(
         for left in (0..width).step_by(TILE) {
             let (mut original, mut candidate, mut edges) = (0u32, 0u32, 0u32);
             let mut masks = [0u16; 4 * TILE];
+            let mut diagonal = [[0u16; 2 * (2 * TILE - 1)]; 2];
             let previous = breaks;
             let mut pair = |i: usize, stride: usize, shoulders: bool, slot: usize, line: usize| {
                 let j = i + stride;
@@ -58,6 +82,11 @@ pub(crate) fn luma_gradients(
                     breaks += 1;
                     // Keep both axes and both polarities separate.
                     masks[slot + usize::from(b[i] > b[j]) * 2 * TILE] |= 1 << line;
+                    if stride == 1 && slot < TILE {
+                        let polarity = usize::from(b[i] > b[j]) * (2 * TILE - 1);
+                        diagonal[0][polarity + slot + line] |= 1 << line;
+                        diagonal[1][polarity + slot + TILE - 1 - line] |= 1 << line;
+                    }
                 }
             };
             for y in top..(top + TILE).min(height) {
@@ -80,9 +109,13 @@ pub(crate) fn luma_gradients(
             }
             if breaks - previous >= 4 {
                 peak_steps = peak_steps.max(masks.into_iter().map(aligned_steps).sum::<u32>());
+                for direction in diagonal {
+                    peak_steps = peak_steps.max(direction.into_iter().map(aligned_steps).sum());
+                }
             }
         }
     }
+    spatial_limits(scores, source, 2 * a.len() - width - height, video);
     if source > 0 {
         scores.edge_loss =
             Some(crate::numeric_cast::u64_to_f64(lost) / crate::numeric_cast::u64_to_f64(source));
@@ -92,6 +125,56 @@ pub(crate) fn luma_gradients(
         scores.tile_steps = Some(f64::from(peak_steps));
     }
     lost
+}
+
+#[cfg(test)]
+mod diagonal_tests {
+    use super::luma_gradients;
+    use crate::candidate_trace::Scores;
+
+    #[test]
+    fn source_texture_tightens_without_weakening_either_profile() {
+        for video in [false, true] {
+            let mut flat = Scores::default();
+            let mut rich = Scores::default();
+            super::spatial_limits(&mut flat, 0, 100, video);
+            super::spatial_limits(&mut rich, 1800, 100, video);
+            assert!(flat.steps_limit < rich.steps_limit && flat.bias_limit < rich.bias_limit);
+            assert!(rich.loss_limit < flat.loss_limit);
+            for s in [flat, rich] {
+                assert!(s.loss_limit.unwrap() <= 0.5);
+                assert!(s.bias_limit.unwrap() <= if video { 2.0 } else { 0.75 });
+                assert!(s.steps_limit.unwrap() <= if video { 32.0 } else { 16.0 });
+            }
+        }
+    }
+
+    #[test]
+    fn diagonal_contours_require_new_sustained_steps() {
+        for reverse in [false, true] {
+            let source: Vec<u8> = (0..64)
+                .flat_map(|y| {
+                    (0..64).map(move |x| ((if reverse { 63 - x } else { x } + y) / 2) as u8)
+                })
+                .collect();
+            let quantized: Vec<u8> = source.iter().map(|v| v / 4 * 4).collect();
+            let mut scores = Scores::default();
+            luma_gradients(&source, &quantized, 64, false, &mut scores);
+            assert!(scores.tile_steps.is_some_and(|steps| steps >= 16.0));
+            let mut unchanged = Scores::default();
+            luma_gradients(&quantized, &quantized, 64, false, &mut unchanged);
+            assert_eq!(unchanged.tile_steps, Some(0.0));
+            let mut sparse = source.clone();
+            for y in 0..64 {
+                if y % 16 < 3 {
+                    sparse[y * 64..(y + 1) * 64].copy_from_slice(&quantized[y * 64..(y + 1) * 64]);
+                }
+            }
+            let mut noise = Scores::default();
+            luma_gradients(&source, &sparse, 64, false, &mut noise);
+            assert_eq!(noise.tile_steps, Some(0.0));
+        }
+    }
 }
 
 const SCALE_WEIGHTS: [f64; 5] = [0.044_8, 0.285_6, 0.300_1, 0.236_3, 0.133_3];
@@ -364,7 +447,7 @@ pub(super) fn candidate_luma_ssim(
     if width == 0 || height == 0 {
         return None;
     }
-    luma_gradients(&a, &b, width, 0, scores);
+    luma_gradients(&a, &b, width, false, scores);
     if width < WINDOW_SIZE || height < WINDOW_SIZE {
         return calculate_ssim_simple(&a, &b).map(|s| (s, s));
     }

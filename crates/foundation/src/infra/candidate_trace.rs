@@ -148,13 +148,18 @@ pub struct Scores {
     pub tile_bias: Option<f64>,
     pub tile_loss: Option<f64>,
     pub tile_steps: Option<f64>,
+    pub bias_limit: Option<f64>,
+    pub loss_limit: Option<f64>,
+    pub steps_limit: Option<f64>,
+    pub patch_bias: Option<f64>,
+    pub patch_limit: Option<f64>,
     pub plane_bias: Option<f64>,
     pub detail_drop: Option<f64>,
     pub defect_frame: Option<f64>,
 }
 
 impl Scores {
-    const fn fields(self) -> [(&'static str, Option<f64>); 44] {
+    const fn fields(self) -> [(&'static str, Option<f64>); 49] {
         [
             ("ssim", self.ssim),
             ("ms_ssim", self.ms_ssim),
@@ -197,6 +202,11 @@ impl Scores {
             ("tile_bias", self.tile_bias),
             ("tile_loss", self.tile_loss),
             ("tile_steps", self.tile_steps),
+            ("bias_limit", self.bias_limit),
+            ("loss_limit", self.loss_limit),
+            ("steps_limit", self.steps_limit),
+            ("patch_bias", self.patch_bias),
+            ("patch_limit", self.patch_limit),
             ("plane_bias", self.plane_bias),
             ("detail_drop", self.detail_drop),
             ("defect_frame", self.defect_frame),

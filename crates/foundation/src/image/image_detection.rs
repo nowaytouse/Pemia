@@ -138,6 +138,35 @@ pub fn open_image_with_limits(path: &Path) -> Result<DynamicImage> {
     Ok(img)
 }
 
+/// Decode one complete GIF frame without discarding the transparent palette RGB.
+/// Unsupported canvas and container semantics return `None`.
+pub fn open_lossless_gif_frame(path: &Path) -> Result<Option<DynamicImage>> {
+    let scan = crate::media_meta_utils::scan_gif_headers(path)?;
+    crate::media_meta_utils::gif_has_displayed_motion(path)?;
+    if scan.frame_count != 1 || scan.needs_original_container {
+        return Ok(None);
+    }
+    let mut options = gif::DecodeOptions::new();
+    options.set_color_output(gif::ColorOutput::RGBA);
+    options.check_frame_consistency(true);
+    options.check_lzw_end_code(true);
+    let mut decoder = options
+        .read_info(std::io::BufReader::new(std::fs::File::open(path)?))
+        .map_err(|e| ImgQualityError::AnalysisError(format!("GIF decode failed: {e}")))?;
+    let (width, height) = (decoder.width(), decoder.height());
+    let frame = decoder
+        .read_next_frame()
+        .map_err(|e| ImgQualityError::AnalysisError(format!("GIF decode failed: {e}")))?
+        .ok_or_else(|| ImgQualityError::AnalysisError("GIF has no frame".into()))?;
+    if frame.left != 0 || frame.top != 0 || frame.width != width || frame.height != height {
+        return Ok(None);
+    }
+    let image =
+        image::RgbaImage::from_raw(u32::from(width), u32::from(height), frame.buffer.to_vec())
+            .ok_or_else(|| ImgQualityError::AnalysisError("Invalid GIF raster".into()))?;
+    Ok(Some(DynamicImage::ImageRgba8(image)))
+}
+
 pub(super) fn open_image_with_limits_without_png_heuristic(path: &Path) -> Result<DynamicImage> {
     decode_image_with_limits(path).map(|(img, _)| img)
 }

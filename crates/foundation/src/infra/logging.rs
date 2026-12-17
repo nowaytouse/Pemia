@@ -488,6 +488,18 @@ pub fn log_file_includes_progress() -> bool {
     })
 }
 
+// Driver debug and trace events can contain bound SQL parameter values.
+pub(crate) fn sql_driver_log_is_safe(metadata: &tracing::Metadata<'_>) -> bool {
+    let target = metadata.target();
+    let driver = ["tokio_postgres", "postgres"].iter().any(|name| {
+        target == *name
+            || target
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with("::"))
+    });
+    !driver || *metadata.level() <= Level::INFO
+}
+
 fn log_layer_accepts_metadata(metadata: &tracing::Metadata<'_>) -> bool {
     log_file_includes_progress() || metadata.target() != "mfb::progress"
 }
@@ -1118,6 +1130,9 @@ pub fn init(program_name: &str, config: &LogConfig) -> Result<()> {
 
     tracing_subscriber::registry()
         .with(registry_filter)
+        .with(tracing_subscriber::filter::filter_fn(
+            sql_driver_log_is_safe,
+        ))
         .with(run_log_layer)
         .with(stderr_layer)
         .with(json_layer)
@@ -1643,6 +1658,27 @@ mod tests {
                 },
             }
         }
+    }
+
+    #[test]
+    fn sql_driver_debug_parameters_never_reach_output() {
+        let output = CaptureWriter::default();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_subscriber::filter::filter_fn(
+                sql_driver_log_is_safe,
+            ))
+            .with(fmt::layer().with_writer(output.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!(target: "tokio_postgres::query", "synthetic-secret-path");
+            tracing::trace!(target: "postgres::client", "synthetic-secret-path");
+            tracing::error!(target: "tokio_postgres::query", "connection failed");
+            tracing::debug!(target: "postgres_helpers", "ordinary debug");
+        });
+        let bytes = output.0.lock().unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains("synthetic-secret-path"));
+        assert!(text.contains("connection failed"));
+        assert!(text.contains("ordinary debug"));
     }
 
     #[test]

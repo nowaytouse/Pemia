@@ -1076,10 +1076,12 @@ fn run_scheduled_workers(
     error_mode: BatchErrorMode,
     (image_error_mode, video_error_mode): (BatchErrorMode, BatchErrorMode),
     summary: &mut PipelineSummary,
+    progress: Option<(&foundation::progress::FileStageProgress, &mut u64)>,
 ) -> Result<(Option<anyhow::Error>, bool)> {
     let dry_run = args.dry_run;
     let mut reported_conversion = false;
     let mut first_error = None;
+    let mut progress = progress;
     for command in commands {
         update_terminal_title(started.elapsed());
         let media = ResultMedia::for_command(&args.mode, &command);
@@ -1094,7 +1096,13 @@ fn run_scheduled_workers(
             "VID" => video_error_mode,
             _ => error_mode,
         };
-        match command.run_collecting(dry_run, session.map(|s| s as &dyn WorkerSession), false) {
+        let result =
+            command.run_collecting(dry_run, session.map(|s| s as &dyn WorkerSession), false);
+        if let Some((reporter, completed)) = progress.as_mut() {
+            **completed += 1;
+            reporter.set(**completed);
+        }
+        match result {
             Ok(mut stats) => {
                 let inventory = if dry_run {
                     Ok(())
@@ -4332,6 +4340,12 @@ fn run_drag_drop_inner(
         }
     } else {
         let mut completed_workers = Vec::with_capacity(command_groups.len());
+        let total_commands = command_groups.iter().map(Vec::len).sum::<usize>();
+        let progress = foundation::progress::FileStageProgress::new(
+            u64::try_from(total_commands).context("worker count overflow")?,
+            foundation::progress::FileProgressStage::WorkerProcessing,
+        );
+        let mut completed_commands = 0u64;
         let scheduled = (|| {
             let mut groups = command_groups.into_iter().enumerate();
             while let Some((index, commands)) = groups.next() {
@@ -4345,6 +4359,7 @@ fn run_drag_drop_inner(
                     error_mode,
                     (image_error_mode, video_error_mode),
                     &mut summary,
+                    Some((&progress, &mut completed_commands)),
                 );
                 let (recoverable, reported_conversion) = match outcome {
                     Ok(group) => group,
@@ -4376,6 +4391,7 @@ fn run_drag_drop_inner(
             Ok::<_, anyhow::Error>(())
         })();
 
+        progress.finish();
         if let Err(error) = scheduled {
             first_error = Some(error);
         } else if mode_uses_standard_pipeline(&args.mode)
@@ -7922,6 +7938,7 @@ mod tests {
             mode,
             (mode, mode),
             &mut failed_summary,
+            None,
         );
         assert!(result.is_err());
         assert_eq!(
@@ -8008,6 +8025,7 @@ mod tests {
             mode,
             (mode, mode),
             &mut denied_summary,
+            None,
         )
         .unwrap_err();
         let counts = processor_history_counts(&denied_summary.img, true);
@@ -8079,6 +8097,7 @@ mod tests {
             mode,
             (mode, mode),
             &mut summary,
+            None,
         )
         .unwrap_err();
         assert!(stop.is::<WorkerAdmissionStopped>());
@@ -8163,6 +8182,7 @@ mod tests {
                 mode,
                 (mode, mode),
                 &mut summary,
+                None,
             );
             if !history_writable {
                 let error = result.unwrap_err();
@@ -11995,6 +12015,7 @@ mod tests {
             mode,
             (mode, mode),
             &mut summary,
+            None,
         )
         .unwrap_err();
         assert!(
@@ -12079,6 +12100,7 @@ mod tests {
                 modes.0,
                 modes,
                 &mut summary,
+                None,
             )
             .unwrap_err();
             let collected = stopped
@@ -12104,6 +12126,7 @@ mod tests {
                 modes.0,
                 modes,
                 &mut summary,
+                None,
             )
             .unwrap_err();
             assert!(rejected.is::<WorkerAdmissionStopped>());

@@ -213,6 +213,13 @@ pub fn verify_orientation_pixel_diff(
             ));
         }
         DiffTolerance::Exact
+    } else if diff_tolerance == DiffTolerance::BoundedLossyJxl
+        && crate::image_formats::tiff_family::declares_icc(source_image)?
+    {
+        // A byte-identical ICC profile doesn't bound perceptual error for arbitrary LUTs.
+        // Without a profile-aware comparison only exact decoded samples are eligible.
+        tracing::info!("Embedded ICC profile requires exact displayed samples");
+        DiffTolerance::Exact
     } else {
         diff_tolerance
     };
@@ -353,7 +360,12 @@ pub fn verify_orientation_pixel_diff(
         &decode_output.stderr,
     );
 
-    verify_pixel_diff_against_decoded_image(source_image, tmp_decoded.path(), diff_tolerance)
+    verify_pixel_diff_against_decoded_image(
+        source_image,
+        tmp_decoded.path(),
+        diff_tolerance,
+        fmt == FormatKind::Jxl,
+    )
 }
 
 /// The rendered raster proves display geometry. PNG would impose an additional,
@@ -770,6 +782,7 @@ fn verify_pixel_diff_against_decoded_image(
     source_image: &Path,
     decoded_output: &Path,
     tol: DiffTolerance,
+    preserve_gif_palette: bool,
 ) -> Result<PixelDiffResult> {
     let out_img = if decoded_output
         .extension()
@@ -784,7 +797,11 @@ fn verify_pixel_diff_against_decoded_image(
     })?;
 
     let source_format = crate::image::format_detect::detect_true_format(source_image)?;
-    let src_img_raw = if source_format == FormatKind::Avif {
+    let src_img_raw = if source_format == FormatKind::Gif && preserve_gif_palette {
+        crate::image_detection::open_lossless_gif_frame(source_image)?.ok_or_else(|| {
+            ImgQualityError::AnalysisError("GIF canvas or extensions cannot be preserved".into())
+        })?
+    } else if source_format == FormatKind::Avif {
         // Native AV1 decoders may expose only the primary sample-transform layer.
         decode_source_with_official_tool(source_image, source_format)?
     } else {
@@ -1488,6 +1505,7 @@ fn unrelated_orientation_warning(warning: &str) -> bool {
             | "[minor] Unrecognized MakerNotes"
             | crate::metadata::MICROSOFT_PHOTO_URI_WARNING
             | crate::metadata::PNG_AFTER_IDAT_WARNING
+            | crate::metadata::APNG_AFTER_IDAT_WARNING
             | crate::metadata::DOCUMENT_ANCESTORS_LIMIT_WARNING
     ) || crate::metadata::maker_note_offset_warning(warning)
         || warning
@@ -2540,7 +2558,7 @@ mod tests {
         let image = ImageBuffer::<Rgb<u8>, _>::from_raw(2, 1, pixels.to_vec()).unwrap();
         image.save(&output).unwrap();
         assert_eq!(
-            verify_pixel_diff_against_decoded_image(&source, &output, DiffTolerance::Exact)
+            verify_pixel_diff_against_decoded_image(&source, &output, DiffTolerance::Exact, false)
                 .unwrap(),
             PixelDiffResult::Match
         );
@@ -2548,13 +2566,13 @@ mod tests {
         changed.get_pixel_mut(1, 0).0[0] = 1;
         changed.save(&output).unwrap();
         assert!(matches!(
-            verify_pixel_diff_against_decoded_image(&source, &output, DiffTolerance::Exact)
+            verify_pixel_diff_against_decoded_image(&source, &output, DiffTolerance::Exact, false)
                 .unwrap(),
             PixelDiffResult::Mismatch { .. }
         ));
         std::fs::write(&source, header).unwrap();
         assert!(
-            verify_pixel_diff_against_decoded_image(&source, &output, DiffTolerance::Exact)
+            verify_pixel_diff_against_decoded_image(&source, &output, DiffTolerance::Exact, false)
                 .is_err()
         );
     }
@@ -2889,8 +2907,12 @@ mod tests {
         img2.save_with_format(f2.path(), image::ImageFormat::Png)
             .unwrap();
 
-        let result =
-            verify_pixel_diff_against_decoded_image(f1.path(), f2.path(), DiffTolerance::Exact);
+        let result = verify_pixel_diff_against_decoded_image(
+            f1.path(),
+            f2.path(),
+            DiffTolerance::Exact,
+            false,
+        );
 
         match result {
             Err(ImgQualityError::AnalysisError(msg)) => {

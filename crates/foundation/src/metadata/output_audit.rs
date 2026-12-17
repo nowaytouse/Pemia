@@ -1795,8 +1795,10 @@ fn audit_metadata_records(
             // In read mode ExifTool continues past IDAT and reads these chunks.
             // Preserve/clear still compare the extracted text and other metadata.
             if file_warning
-                && diagnostic.as_str().map(super::exiftool_warning_text)
-                    == Some(super::PNG_AFTER_IDAT_WARNING)
+                && matches!(
+                    diagnostic.as_str().map(super::exiftool_warning_text),
+                    Some(super::PNG_AFTER_IDAT_WARNING | super::APNG_AFTER_IDAT_WARNING)
+                )
             {
                 tracing::info!(target: "mfb.metadata", source = path, "{diagnostic}");
                 continue;
@@ -3064,6 +3066,21 @@ mod tests {
         assert!(parse_metadata_records(
             br#"[{"SourceFile":"a","ExifTool:Warning":"IPTCDigest is not current. XMP may be out of sync [x2]; read failed"}]"#,
         ).is_err());
+    }
+
+    #[test]
+    fn apng_late_text_warning_keeps_extracted_fields_and_refuses_other_errors() {
+        let warning = crate::metadata::APNG_AFTER_IDAT_WARNING;
+        let parse = |suffix: &str| {
+            parse_metadata_records(format!(r#"[{{"SourceFile":"a","ExifTool:Warning":"{warning}{suffix}","PNG:Title":"fixture"}}]"#).as_bytes())
+        };
+        for suffix in ["", " [x2]"] {
+            assert_eq!(
+                parse(suffix).unwrap()[Path::new("a")]["PNG:Title"],
+                "fixture"
+            );
+        }
+        assert!(parse(" [x2]; truncated").is_err());
     }
 
     #[test]

@@ -1509,16 +1509,6 @@ fn extract_subtitle_stream_fields(streams: &[serde_json::Value]) -> FFprobeSubti
 /// Panics if no video streams are found.
 pub fn probe_video(path: &Path) -> Result<FFprobeResult, FFprobeError> {
     let (mut result, _) = probe_presentation(path)?;
-    // ── Penetrating Content Verification ──
-    // Verify critical metadata by decoding actual content
-    if result.audio.present
-        && let crate::media_penetration::PenetrationResult::Verified(is_silent) =
-            crate::media_penetration::detect_audio_silence(path)
-        && is_silent
-    {
-        result.audio.present = false;
-    }
-
     if let Some(fc_val) = result.frame_count
         && (fc_val <= crate::constants::FRAME_COUNT_TRUST_LOWER_LIMIT
             || fc_val > crate::constants::FRAME_COUNT_TRUST_UPPER_LIMIT)
@@ -2248,6 +2238,11 @@ fn protected_tracks(
 }
 
 fn unsupported_side_data(label: &str, enhancement: bool) -> Option<&'static str> {
+    if label.contains("icc profile") || label.contains("icc_profile") {
+        return Some(
+            "Embedded video ICC profile requires profile-preserving delivery. Original retained",
+        );
+    }
     if label.contains("a53 closed captions")
         || label.contains("film grain")
         || label.contains("lcevc")
@@ -2429,6 +2424,7 @@ pub(crate) fn presentation_reason(json: &serde_json::Value) -> Option<&'static s
             "color_range",
             "color_primaries",
             "color_space",
+            "chroma_location",
         ] {
             if let Some(frame) = item[key].as_str()
                 && frame != "unknown"
@@ -3974,6 +3970,7 @@ mod tests {
             ("color_transfer", "iec61966-2-1", "bt709"),
             ("color_space", "bt709", "bt470bg"),
             ("color_range", "pc", "tv"),
+            ("chroma_location", "left", "center"),
         ] {
             let mut source = base.clone();
             source["streams"][1][field] = json!(value);

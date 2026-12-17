@@ -4937,6 +4937,7 @@ private struct CandidateTrace: Decodable {
         let bias_r, bias_g, bias_b, delta_p95, local_change, delta_e76, color_samples, edge_loss, ramp_breaks: Double?
         let checked_frames, worst_frame, frame_p95, frame_peak, bias_y, bias_u, bias_v, vid_edge_loss, full_scan: Double?
         let tile_bias, tile_loss, tile_steps, plane_bias, detail_drop, defect_frame: Double?
+        let bias_limit, loss_limit, steps_limit, patch_bias, patch_limit: Double?
 
         private func number(_ value: Double) -> String {
             let rounded = (value * 1_000_000).rounded() / 1_000_000
@@ -4998,13 +4999,16 @@ private struct CandidateTrace: Decodable {
             var lines: [String] = []
             if let bias = tile_bias ?? plane_bias {
                 let label = tile_bias == nil ? "history.candidates.plane_bias" : "history.candidates.tile_bias"
-                lines.append(localized(label, number(bias)))
+                lines.append(localized(label, number(bias), number(bias_limit ?? (tile_bias == nil ? 2 : 0.75))))
+            }
+            if let patch_bias, let patch_limit {
+                lines.append(localized("history.candidates.patch_bias", number(patch_bias), number(patch_limit)))
             }
             if let drop = tile_loss ?? detail_drop {
-                lines.append(localized("history.candidates.detail_drop", number(100 * drop)))
+                lines.append(localized("history.candidates.detail_drop", number(100 * drop), number(100 * (loss_limit ?? 0.5))))
             }
             if let steps = tile_steps.flatMap(UInt64.init(exactly:)) {
-                lines.append(localized("history.candidates.tile_steps", String(steps), checked_frames == nil ? "16" : "32"))
+                lines.append(localized("history.candidates.tile_steps", String(steps), String(steps_limit.flatMap(UInt64.init(exactly:)) ?? (checked_frames == nil ? 16 : 32))))
             }
             if let frame = defect_frame.flatMap(UInt64.init(exactly:)), frame > 0 {
                 lines.append(localized("history.candidates.defect_frame", String(frame)))
@@ -5370,8 +5374,8 @@ private final class HistoryCandidatePanel: NSWindowController, NSTableViewDataSo
         [
             {"n":1,"c":"jxl","p":"reuse","ms":3,"r":"highest_quality","proof":"bounded","pixel_changes":7,"pixel_count":128,"max_delta":1,"ssim":0.9998,"luma_min":0.957,"bias_r":-0.5,"bias_g":0,"bias_b":0.5,"delta_e76":0.01234,"color_samples":128},
             {"n":2,"c":"hevc","p":"final","ms":4,"r":"peer_pass","vmaf":96,"vmaf_harmonic":95.1,"vmaf_min":94,"peer":3,"checked_frames":65,"worst_frame":32,"frame_peak":9,"frame_p95":0.25,"full_scan":1},
-            {"n":3,"c":"av1","p":"final","ms":4,"r":"color_shift","plane_bias":3,"defect_frame":7,"checked_frames":20},
-            {"n":4,"c":"jxl","p":"reuse","ms":4,"r":"detail_loss","tile_loss":0.75,"tile_steps":0}
+            {"n":3,"c":"av1","p":"final","ms":4,"r":"color_shift","plane_bias":3,"patch_bias":10,"patch_limit":7.5,"defect_frame":7,"checked_frames":20},
+            {"n":4,"c":"jxl","p":"reuse","ms":4,"r":"detail_loss","tile_loss":0.75,"tile_steps":0,"loss_limit":0.45,"steps_limit":14}
         ]
         """#.utf8))
         guard evidence[0].scores.contains(localized("history.candidates.pixels_changed", "7", "128", "1")),
@@ -5382,7 +5386,9 @@ private final class HistoryCandidatePanel: NSWindowController, NSTableViewDataSo
               evidence[1].observations.last == localized("history.candidates.full_scan"),
               evidence[2].cells.contains(localized("history.candidates.reason.color_shift")),
               evidence[2].observations.contains(localized("history.candidates.defect_frame", "7")),
-              evidence[3].observations.contains(localized("history.candidates.detail_drop", "75.0")),
+              evidence[2].observations.contains(localized("history.candidates.patch_bias", "10.0", "7.5")),
+              evidence[3].observations.contains(localized("history.candidates.detail_drop", "75.0", "45.0")),
+              evidence[3].observations.contains(localized("history.candidates.tile_steps", "0", "14")),
               evidence[1].scores.contains("95.1"), evidence[1].explanation == localized("history.candidates.peer_detail", "3"),
               evidence[1].cells.contains(localized("history.candidates.reason.peer_pass")) else {
             throw HostError(message: "Per-file quality evidence missing from candidate history")

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Advanced batches show attempted tasks, elapsed time and an estimate for the worker stage. An exclusive, lossless-only video run warns before starting.
+- Compare every video frame at scoring resolution. Source texture can tighten color, detail and contour limits. History shows the measured limits, including local chroma drift. Keep unsupported ICC presentations and preserve silent audio tracks.
+- Preserve transparent GIF palette colors on supported single-frame JXL paths. Keep protected GIF containers and continue to verify APNG metadata after benign chunk-order warnings.
+- Suppress PostgreSQL driver debug parameters for every log level. Previously saved logs can still contain sensitive data.
+
 - Advanced IMG and VID can reject eligible lossy candidates with color shifts, weakened edges or new banding. Compare Candidates shows measured rejections separately from processing errors. A skipped image in a separate output folder keeps a copy of the original.
 - Show worker-confirmed run settings, scope counts and actual repair attempts. The built-in guide explains how to use Advanced processing on a previously processed folder.
 - Confirm source deletion and output replacement before an Advanced batch. Hidden developer controls cannot authorize replacement. Resuming a Photos import checks pending files against the current selection.

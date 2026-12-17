@@ -435,6 +435,7 @@ impl Drop for PhotosImportProgress {
 pub enum FileProgressStage {
     ImageProcessing,
     VideoProcessing,
+    WorkerProcessing,
     FastImgEncode,
     ModernSourceInspection,
     StandardInputInventory,

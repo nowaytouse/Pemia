@@ -182,8 +182,13 @@ impl SourceRaster {
                     });
                 }
                 let mut png = scratch(".png")?;
-                foundation::image_detection::open_image_with_limits(source)?
-                    .write_to(&mut png, image::ImageFormat::Png)?;
+                let pixels = if format == FormatKind::Gif {
+                    foundation::image_detection::open_lossless_gif_frame(source)?
+                        .context("GIF canvas cannot be preserved")?
+                } else {
+                    foundation::image_detection::open_image_with_limits(source)?
+                };
+                pixels.write_to(&mut png, image::ImageFormat::Png)?;
                 (png.path().to_owned(), Some(png))
             }
             FormatKind::WebP => {

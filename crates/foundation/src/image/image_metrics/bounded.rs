@@ -9,11 +9,20 @@ const MAX_COLOR_SAMPLES: usize = 4096;
 // These patterns can occur even with errors of only one code value.
 // Do not infer a veto from a single pixel, a sampled color estimate or SSIM.
 pub(in crate::image) fn rejection(scores: &Scores) -> Option<&'static str> {
-    if scores.tile_steps.is_some_and(|n| n >= 16.0) {
+    if scores
+        .tile_steps
+        .is_some_and(|n| n >= scores.steps_limit.unwrap_or(16.0))
+    {
         Some("ramp_steps")
-    } else if scores.tile_bias.is_some_and(|v| v >= 0.75) {
+    } else if scores
+        .tile_bias
+        .is_some_and(|v| v >= scores.bias_limit.unwrap_or(0.75))
+    {
         Some("color_shift")
-    } else if scores.tile_loss.is_some_and(|v| v >= 0.5) {
+    } else if scores
+        .tile_loss
+        .is_some_and(|v| v >= scores.loss_limit.unwrap_or(0.5))
+    {
         Some("detail_loss")
     } else {
         None
@@ -244,11 +253,11 @@ mod tests {
         });
         let flat = GrayImage::from_pixel(128, 128, Luma([80]));
         let mut scores = Scores::default();
-        luma_gradients(&a, &flat, 128, 0, &mut scores);
+        luma_gradients(&a, &flat, 128, false, &mut scores);
         assert_eq!(rejection(&scores), Some("detail_loss"));
         let noise = GrayImage::from_fn(128, 128, |x, y| Luma([80 + u8::from((x + y) % 2 == 1)]));
         let mut control = Scores::default();
-        luma_gradients(&a, &noise, 128, 0, &mut control);
+        luma_gradients(&a, &noise, 128, false, &mut control);
         assert_eq!(rejection(&control), None);
     }
 
@@ -259,7 +268,7 @@ mod tests {
             Luma([if (x / 2 + y) % 2 == 0 { 99 } else { 101 }])
         });
         let mut scores = Scores::default();
-        luma_gradients(&a, &b, 16, 0, &mut scores);
+        luma_gradients(&a, &b, 16, false, &mut scores);
         assert!(scores.ramp_breaks.is_some_and(|n| n > 16.0));
         assert_eq!(scores.tile_steps, Some(0.0));
         assert_eq!(rejection(&scores), None);

@@ -1392,11 +1392,6 @@ pub fn auto_convert_with_cache(
         return ignored_static_output(input, reason, ignore_class);
     }
 
-    if let Some(reason) = foundation::image::special_media::video_retention(input, &detection)
-        .map_err(|e| VidQualityError::ConversionError(e.to_string()))?
-    {
-        return keep_original(reason);
-    }
     let playback = flat_animation_playback(input)
         .map_err(|e| VidQualityError::ConversionError(e.to_string()))?;
     if let Some(reason) = playback.retention() {
@@ -1536,6 +1531,12 @@ pub fn auto_convert_with_cache(
                 "Animated preprocessing cannot prove exact samples and timing. Original retained",
             );
         }
+    }
+    // Avoid another presentation probe (up to 300 packets) for policy-only retention.
+    if let Some(reason) = foundation::image::special_media::video_retention(input, &detection)
+        .map_err(|e| VidQualityError::ConversionError(e.to_string()))?
+    {
+        return keep_original(reason);
     }
     if strategy.target == TargetVideoFormat::Skip {
         foundation::progress_mode::video_skipped(input, &strategy.reason);

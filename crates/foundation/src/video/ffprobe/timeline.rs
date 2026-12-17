@@ -614,6 +614,11 @@ mod tests {
             ("width=32", "width=64"),
             ("color_transfer=bt709", "color_transfer=smpte2084"),
             ("color_range=tv", "color_range=unknown"),
+            ("chroma_location=left", "chroma_location=center"),
+            (
+                "[/FRAME]",
+                "[SIDE_DATA]\nside_data_type=ICC profile\n[/SIDE_DATA]\n[/FRAME]",
+            ),
             ("pix_fmt=yuv420p", "pix_fmt=yuv420p10le"),
             ("sample_aspect_ratio=1:1", "sample_aspect_ratio=4:3"),
             ("repeat_pict=0", "repeat_pict=1"),

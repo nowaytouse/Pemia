@@ -6060,6 +6060,10 @@ fn build_direct_jxl_encode_command(
         .apple_compat(flags.contains(ConvertFlags::APPLE_COMPAT))
         .fixed_features(flags.contains(ConvertFlags::JXL_FIXED_FEATURES));
 
+    if distance == 0.0 {
+        builder.arg("--keep_invisible=1");
+    }
+
     apply_jxl_color_info(&mut builder, color_info);
 
     if let Some(icc) = icc_path {
@@ -7619,45 +7623,20 @@ fn preprocess_heic_for_cjxl(
 fn preprocess_gif_for_cjxl(
     input: &Path,
 ) -> Result<(std::path::PathBuf, Option<tempfile::NamedTempFile>)> {
-    use console::style;
-    log_detail!(&format!(
-        "{} {}",
-        style("🔧 PRE-PROCESSING:").cyan().bold(),
-        style("GIF detected, using FFmpeg for static frame extraction").dim()
-    ));
-
-    let temp_png_file =
+    let pixels = foundation::image_detection::open_lossless_gif_frame(input)?.ok_or_else(|| {
+        ImgQualityError::ConversionError(
+            "GIF canvas or extensions cannot be preserved; source retained".into(),
+        )
+    })?;
+    let mut temp_png_file =
         foundation::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
             "img_lossless_webp_png",
             None,
             Some(".png"),
         )?;
-    let temp_png = temp_png_file.path().to_path_buf();
-
-    let mut builder = foundation::FfmpegBuilder::new();
-    builder
-        .overwrite()
-        .input(input)
-        .frames_v(1)
-        .output(&temp_png);
-
-    let result = run_image_process(builder.build());
-
-    match result {
-        Ok(out) if out.status.success() && temp_png.exists() => {
-            foundation::progress_mode::preprocessing_success();
-            Ok((temp_png, Some(temp_png_file)))
-        }
-        _ => {
-            log_detail!(&format!(
-                "{} {} {}",
-                style("🔧 PRE-PROCESSING:").cyan().bold(),
-                style("GIF").dim(),
-                style("→ failed, trying direct cjxl").yellow()
-            ));
-            Ok((input.to_path_buf(), None))
-        }
-    }
+    pixels.write_to(&mut temp_png_file, image::ImageFormat::Png)?;
+    foundation::progress_mode::preprocessing_success();
+    Ok((temp_png_file.path().to_path_buf(), Some(temp_png_file)))
 }
 
 fn preprocess_single_frame_video_for_cjxl(
@@ -10208,6 +10187,68 @@ exit 1
             );
         }
         assert_eq!(fs::read(input)?, tiff);
+        Ok(())
+    }
+
+    #[test]
+    fn gif_preprocessing_preserves_transparent_palette_rgb() -> anyhow::Result<()> {
+        use foundation::image::orientation::{
+            DiffTolerance, PixelDiffResult, verify_orientation_pixel_diff,
+        };
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("still.gif");
+        std::fs::write(&input, b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xf0\x0d\xb1\x01\x02\x03\x21\xf9\x04\x01\x00\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b")?;
+        let (prepared, _guard) = preprocess_gif_for_cjxl(&input)?;
+        let decoded = foundation::image_detection::open_image_with_limits(&prepared)?.to_rgba8();
+        assert_eq!(decoded.get_pixel(0, 0).0, [240, 13, 177, 0]);
+        if test_tool_available("cjxl") && test_tool_available("djxl") {
+            let output = dir.path().join("still.jxl");
+            let encoded = run_direct_jxl_encode_with_effort(
+                &prepared,
+                &output,
+                0.0,
+                1,
+                1,
+                ConvertFlags::empty(),
+                None,
+                None,
+            )?;
+            assert!(encoded.status.success());
+            assert_eq!(
+                verify_orientation_pixel_diff(
+                    &input,
+                    &output,
+                    foundation::format_detect::FormatKind::Jxl,
+                    DiffTolerance::Exact
+                )?,
+                PixelDiffResult::Match
+            );
+            image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 0]))
+                .save(dir.path().join("changed.png"))?;
+            let changed = run_direct_jxl_encode_with_effort(
+                &dir.path().join("changed.png"),
+                &dir.path().join("changed.jxl"),
+                0.0,
+                1,
+                1,
+                ConvertFlags::empty(),
+                None,
+                None,
+            )?;
+            assert!(changed.status.success());
+            assert!(matches!(
+                verify_orientation_pixel_diff(
+                    &input,
+                    &dir.path().join("changed.jxl"),
+                    foundation::format_detect::FormatKind::Jxl,
+                    DiffTolerance::Exact
+                )?,
+                PixelDiffResult::Mismatch { .. }
+            ));
+            let lossless = dir.path().join("lossless.jxl");
+            encode_fast_lossless_jxl(&input, &lossless, &ConvertOptions::default())?;
+            verify_fast_lossless_jxl_pixels(&input, &lossless)?;
+        }
         Ok(())
     }
 
