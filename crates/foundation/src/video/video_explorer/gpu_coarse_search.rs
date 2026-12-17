@@ -23,6 +23,7 @@
 //! preset/timeline establishes fresh anchors and a bracket in the final domain.
 
 use crate::builder_base::ToolBuilder;
+use crate::candidate_trace::{self as trace, Scores, Trial};
 use anyhow::{Context, Result};
 use std::fs;
 use std::io::{BufRead, BufReader, Write as _};
@@ -157,6 +158,28 @@ struct UltimateQualityEvaluation {
 impl UltimateQualityEvaluation {
     const fn all_passed(self) -> bool {
         self.vmaf_ok && self.chroma_ok && self.cambi_ok
+    }
+
+    fn trace_reason(self, metrics: UltimateQualityMetrics, contour: bool) -> &'static str {
+        if !metrics.vmaf_y.is_some_and(f64::is_finite)
+            || !metrics
+                .psnr_uv
+                .is_some_and(|(u, v)| u.is_finite() && v.is_finite())
+            || !metrics.cambi.is_some_and(f64::is_finite)
+            || self.cambi_ceiling.is_none()
+        {
+            "metrics_missing"
+        } else if !self.vmaf_ok {
+            "vmaf_low"
+        } else if !self.chroma_ok {
+            "chroma_low"
+        } else if contour {
+            "contour"
+        } else if !self.cambi_ok {
+            "banding"
+        } else {
+            "superseded"
+        }
     }
 }
 
@@ -651,6 +674,7 @@ impl<'a> ExploreSession<'a> {
     }
 
     fn run(self) -> Result<ExploreResult> {
+        trace::source_payload(self.input_pure_media_size);
         self.log_start();
         let plan = self.cpu_search_plan()?;
         Self::log_cpu_fine_tune_start(plan);
@@ -677,7 +701,20 @@ impl<'a> ExploreSession<'a> {
         let _early_insight = Self::handle_early_insight(&result, session.tracking);
         self.append_result_log_lines(&mut result)?;
         self.log_gpu_mapping(&result);
-        Ok(result.sealed())
+        let passed_before_seal =
+            result.quality_passed.is_passed() && result.perceptual_quality_met();
+        let result = result.sealed();
+        let id = session.current_trial();
+        if result.quality_passed.is_passed()
+            && result.perceptual_quality_met()
+            && result.size_target_met.is_passed()
+            && result.enhanced_verify_fail_reason.is_none()
+        {
+            id.select("highest_quality");
+        } else if passed_before_seal {
+            id.reason("quality_failed");
+        }
+        Ok(result)
     }
 
     fn log_start(&self) {
@@ -1351,9 +1388,30 @@ struct ExploreQualityVerifier<'a> {
     flags: GpuSearchFlags,
 }
 
+fn measured_quality_pair(
+    input: &Path,
+    output: &Path,
+    sample_rate: usize,
+    trial: trace::Id,
+) -> Result<super::ssim_calculator::QualityPair> {
+    let (vmaf, chroma) = super::ssim_calculator::quality_pair(input, output, sample_rate)?;
+    trial.score(Scores {
+        vmaf,
+        psnr_u: chroma.map(|(u, _)| u),
+        psnr_v: chroma.map(|(_, v)| v),
+        ..Scores::default()
+    });
+    Ok((vmaf, chroma))
+}
+
 impl ExploreQualityVerifier<'_> {
     /// Only a measured banding rejection can reopen the final CRF search.
-    fn verify(&self, result: &mut ExploreResult, encoder: VideoEncoder) -> anyhow::Result<bool> {
+    fn verify(
+        &self,
+        result: &mut ExploreResult,
+        encoder: VideoEncoder,
+        trial: trace::Id,
+    ) -> anyhow::Result<bool> {
         crate::log_info!(
             crate::infra::static_logs::messages::LABEL_PHASE_3,
             "Quality Verification"
@@ -1367,16 +1425,40 @@ impl ExploreQualityVerifier<'_> {
             && encoder == VideoEncoder::Hevc
             && crate::float_compare::approx_eq_crf(result.optimal_crf, 0.0);
 
-        if animated_lossless {
+        let retry_banding = if animated_lossless {
             self.verify_animated_lossless(result);
+            false
         } else if self.flags.features.ultimate_mode {
-            return self.run_ultimate_quality_gate(result, duration_opt);
+            self.run_ultimate_quality_gate(result, duration_opt, trial)?
         } else if is_animated_image {
             self.verify_animated_ssim_all(result)?;
+            trial.score(Scores {
+                ssim: result.ms_ssim_score,
+                ..Scores::default()
+            });
+            false
         } else {
-            self.verify_standard_video(result, duration_opt)?;
+            self.verify_standard_video(result, duration_opt, trial)?;
+            false
+        };
+        if result.enhanced_verify_fail_reason.is_some() {
+            trial.reason("verification_failed");
+        } else if result.size_target_met.is_failed() {
+            trial.reason("oversize");
+        } else if animated_lossless || !self.flags.features.ultimate_mode {
+            trial.reason(if animated_lossless && result.perceptual_quality_failed() {
+                "verification_failed"
+            } else if result.ms_ssim_passed.is_failed()
+                || result.ssim.is_some_and(|s| s < result.actual_min_ssim)
+            {
+                "ssim_low"
+            } else if result.quality_passed.is_failed() {
+                "quality_failed"
+            } else {
+                "superseded"
+            });
         }
-        Ok(false)
+        Ok(retry_banding)
     }
 
     fn log_duration(duration_opt: Option<f64>) {
@@ -1457,6 +1539,7 @@ impl ExploreQualityVerifier<'_> {
         &self,
         result: &mut ExploreResult,
         duration_hint: Option<f64>,
+        trial: trace::Id,
     ) -> anyhow::Result<bool> {
         result.ultimate_mode = true;
         crate::log_info!(
@@ -1478,6 +1561,7 @@ impl ExploreQualityVerifier<'_> {
                 CheckResult::Failed("ultimate gate: missing duration hint".into());
             result.quality_passed =
                 CheckResult::Failed("ultimate gate: missing duration hint".into());
+            trial.reason("metrics_missing");
             return Ok(false);
         };
         let (width, height) = match self.probe_result {
@@ -1507,8 +1591,7 @@ impl ExploreQualityVerifier<'_> {
             crate::infra::static_logs::messages::LABEL_PHASE_3,
             "Measuring final-product VMAF-Y and PSNR-UV (search metrics are telemetry only)..."
         );
-        let (vmaf_y, psnr_uv) =
-            super::ssim_calculator::quality_pair(self.input, self.output, sample_rate)?;
+        let (vmaf_y, psnr_uv) = measured_quality_pair(self.input, self.output, sample_rate, trial)?;
 
         let (source_cambi, cambi, contour) = if small {
             crate::log_info!(
@@ -1560,6 +1643,14 @@ impl ExploreQualityVerifier<'_> {
             *limit = limit.min(crate::constants::EXPLORATION_CAMBI_MAX);
             evaluation.cambi_ok = cambi.is_some_and(|c| c >= 0.0 && c <= *limit);
         }
+        trial.score(Scores {
+            cambi,
+            vmaf_min: evaluation.vmaf_floor,
+            psnr_u_min: evaluation.psnr_uv_floor.map(|(u, _)| u),
+            psnr_v_min: evaluation.psnr_uv_floor.map(|(_, v)| v),
+            cambi_max: evaluation.cambi_ceiling,
+            ..Scores::default()
+        });
         let retry_banding = (contour.is_some() || !evaluation.cambi_ok)
             && evaluation.vmaf_ok
             && vmaf_y.is_some_and(f64::is_finite)
@@ -1568,6 +1659,7 @@ impl ExploreQualityVerifier<'_> {
             && source_cambi.is_some_and(|v| v.is_finite() && v >= 0.0)
             && cambi.is_some_and(|v| v.is_finite() && v >= 0.0);
 
+        trial.reason(evaluation.trace_reason(metrics, contour.is_some()));
         Self::log_ultimate_quality_metrics(vmaf_y, psnr_uv, cambi, baselines, evaluation);
         if let Some(frame) = contour {
             let reason =
@@ -1873,6 +1965,7 @@ impl ExploreQualityVerifier<'_> {
         &self,
         result: &mut ExploreResult,
         duration: Option<f64>,
+        trial: trace::Id,
     ) -> Result<()> {
         let threshold_secs = f64::from(VMAF_SKIP_THRESHOLD_SECS);
         let ms_ssim_avg = match duration {
@@ -1898,6 +1991,13 @@ impl ExploreQualityVerifier<'_> {
             min_ssim_config: result.actual_min_ssim,
         };
         let evaluation = build_normal_quality_evaluation(baseline, measurement);
+        trial.score(Scores {
+            ssim: measurement.ssim_all,
+            ms_ssim: measurement.ms_ssim_avg,
+            similarity: evaluation.fusion_score,
+            similarity_min: Some(evaluation.fusion_floor),
+            ..Scores::default()
+        });
         Self::log_fusion_score_details(measurement, evaluation);
         Self::apply_fusion_evaluation(result, baseline, evaluation);
         Ok(())
@@ -2168,6 +2268,8 @@ struct RenderedCandidate {
     crf: f32,
     mode: AnimatedExplorationEncodeMode,
     preset: EncoderPreset,
+    // A later probe can fail and restore an earlier product. Keep its evidence with it.
+    trial: trace::Id,
 }
 
 impl RenderedCandidate {
@@ -2347,14 +2449,19 @@ struct FineTuneEncoder<'a> {
 }
 
 impl FineTuneEncoder<'_> {
-    fn encode_full(
-        &self,
-        crf: f32,
-        mode: AnimatedExplorationEncodeMode,
-        encode_preset: EncoderPreset,
-    ) -> Result<u64> {
-        self.render(crf, mode, encode_preset)?;
-        self.wait_for_output_size()
+    fn start_trial(&self, crf: f32, preset: EncoderPreset, phase: &'static str) -> Trial {
+        match self.encoder {
+            VideoEncoder::Hevc => {
+                Trial::new("hevc", phase).preset(preset.hevc_name_for_archive(self.archive_mode))
+            }
+            VideoEncoder::Av1 => Trial::new("av1", phase).preset(
+                &preset
+                    .svtav1_preset_for_archive(self.archive_mode)
+                    .to_string(),
+            ),
+            VideoEncoder::H264 => Trial::new("h264", phase).preset(preset.x26x_name()),
+        }
+        .crf(crf)
     }
 
     fn render(
@@ -2362,7 +2469,8 @@ impl FineTuneEncoder<'_> {
         crf: f32,
         mode: AnimatedExplorationEncodeMode,
         encode_preset: EncoderPreset,
-    ) -> Result<()> {
+        phase: &'static str,
+    ) -> Result<Trial> {
         anyhow::ensure!(crf.is_finite() && crf >= 0.0, "Invalid encoder CRF {crf}");
         let crf = encoder_crf(self.encoder, crf);
         let apply_segment_vf = self.should_apply_segment_sampling(mode);
@@ -2384,6 +2492,8 @@ impl FineTuneEncoder<'_> {
         Self::attach_stderr_capture(&mut cmd, &stderr_temp)?;
         self.ensure_output_parent_exists();
 
+        let phase = if apply_segment_vf { "sample" } else { phase };
+        let trial = self.start_trial(crf, encode_preset, phase);
         let mut child = cmd.spawn().context("Failed to spawn ffmpeg")?;
         self.stream_progress(&mut child, crf, apply_segment_vf);
 
@@ -2404,7 +2514,7 @@ impl FineTuneEncoder<'_> {
             verify_svt_crf(&diagnostic, crf)?;
         }
         Self::cleanup_stderr_log(&stderr_path, "after success");
-        Ok(())
+        Ok(trial)
     }
 
     fn should_apply_segment_sampling(&self, mode: AnimatedExplorationEncodeMode) -> bool {
@@ -3228,14 +3338,7 @@ impl<'a> CpuFineTuneSession<'a> {
         {
             return Ok(size);
         }
-        let size = self
-            .fine_tune_encoder
-            .encode_full(crf, self.exploration_mode, self.preset)?;
-        self.rendered_candidate = Some(RenderedCandidate {
-            crf,
-            mode: self.exploration_mode,
-            preset: self.preset,
-        });
+        let size = self.encode_full(crf, self.exploration_mode, self.preset, "probe")?;
         self.size_cache.insert(crf, size);
         self.iterations += 1;
         self.cpu_progress.inc_iteration(crf, size, None);
@@ -3250,7 +3353,72 @@ impl<'a> CpuFineTuneSession<'a> {
         SizePolicy::SEARCH_TARGET.fits(size, self.input_pure_media_size)
     }
 
+    fn encode_full(
+        &mut self,
+        crf: f32,
+        mode: AnimatedExplorationEncodeMode,
+        preset: EncoderPreset,
+        phase: &'static str,
+    ) -> Result<u64> {
+        let trial = self.fine_tune_encoder.render(crf, mode, preset, phase)?;
+        self.measure_candidate(trial, crf, mode, preset)
+    }
+
+    fn measure_candidate(
+        &mut self,
+        trial: Trial,
+        crf: f32,
+        mode: AnimatedExplorationEncodeMode,
+        preset: EncoderPreset,
+    ) -> Result<u64> {
+        let size = match self.fine_tune_encoder.wait_for_output_size() {
+            Ok(size) => size,
+            Err(error) => {
+                let _ = trial.finish(None, "payload", "verification_failed");
+                return Err(error);
+            }
+        };
+        let reason = if requires_final_domain_calibration(
+            self.encoder,
+            preset,
+            mode,
+            self.final_output_preset,
+            AnimatedExplorationEncodeMode::FullTimeline,
+        ) {
+            "tested"
+        } else if self.candidate_fits(size) {
+            "fits"
+        } else {
+            "oversize"
+        };
+        self.rendered_candidate = Some(RenderedCandidate {
+            crf,
+            mode,
+            preset,
+            trial: trial.finish(Some(size), "payload", reason),
+        });
+        Ok(size)
+    }
+
+    fn current_trial(&self) -> trace::Id {
+        self.rendered_candidate
+            .map_or_else(trace::Id::default, |product| product.trial)
+    }
+
+    fn probe_quality_pair(&self) -> Result<super::ssim_calculator::QualityPair> {
+        measured_quality_pair(self.input, self.output, 6, self.current_trial())
+    }
+
     fn calculate_ssim_quick(&mut self) -> anyhow::Result<Option<f64>> {
+        let ssim = self.measure_ssim_quick()?;
+        self.current_trial().score(Scores {
+            ssim,
+            ..Scores::default()
+        });
+        Ok(ssim)
+    }
+
+    fn measure_ssim_quick(&mut self) -> anyhow::Result<Option<f64>> {
         // For GIF/WebP/AVIF/HEIC-like sources, once quick SSIM fails once,
         // switch to robust SSIM-All path for stable baseline/iteration metrics.
         if self.prefer_compat_ssim_mode {
@@ -3398,7 +3566,7 @@ impl<'a> CpuFineTuneSession<'a> {
 
         let mut gpu_ultimate_metrics_str = String::new();
         if self.ultimate_mode {
-            let (vmaf, psnr_uv) = super::ssim_calculator::quality_pair(self.input, self.output, 6)?;
+            let (vmaf, psnr_uv) = self.probe_quality_pair()?;
             if let (Some(v), Some((u, v_score))) = (vmaf, psnr_uv) {
                 let chroma_avg = f64::midpoint(u, v_score);
                 gpu_ultimate_metrics_str = format!("VMAF:{v:.2} UV:{chroma_avg:.2}");
@@ -3616,8 +3784,7 @@ impl<'a> CpuFineTuneSession<'a> {
                     let mut quality_plateau = false;
                     let mut metrics_measured = false;
 
-                    let (vmaf, psnr_uv) =
-                        super::ssim_calculator::quality_pair(self.input, self.output, 6)?;
+                    let (vmaf, psnr_uv) = self.probe_quality_pair()?;
 
                     if let (Some(v), Some((u, v_score))) = (vmaf, psnr_uv) {
                         metrics_measured = true;
@@ -4171,8 +4338,7 @@ impl<'a> CpuFineTuneSession<'a> {
                 && !is_effectively_compressed
                 && (pure_media_size_pct < 120.0_f64 || self.iterations < 2)
             {
-                let (vmaf, psnr_uv) =
-                    super::ssim_calculator::quality_pair(self.input, self.output, 6)?;
+                let (vmaf, psnr_uv) = self.probe_quality_pair()?;
 
                 if let (Some(v), Some((u, v_score))) = (vmaf, psnr_uv) {
                     let chroma_avg = f64::midpoint(u, v_score);
@@ -4382,8 +4548,7 @@ impl<'a> CpuFineTuneSession<'a> {
             let mut current_psnr_val = None;
 
             if self.ultimate_mode {
-                let (vmaf, psnr_uv) =
-                    super::ssim_calculator::quality_pair(self.input, self.output, 6)?;
+                let (vmaf, psnr_uv) = self.probe_quality_pair()?;
 
                 if let (Some(v), Some((u, v_score))) = (vmaf, psnr_uv) {
                     let chroma_avg = f64::midpoint(u, v_score);
@@ -4712,8 +4877,7 @@ impl<'a> CpuFineTuneSession<'a> {
                 consecutive_successes += 1_i32;
 
                 let mut metrics_info = String::new();
-                let (vmaf, psnr_uv) =
-                    super::ssim_calculator::quality_pair(self.input, self.output, 6)?;
+                let (vmaf, psnr_uv) = self.probe_quality_pair()?;
                 if let (Some(v), Some((u, v_score))) = (vmaf, psnr_uv) {
                     let chroma_avg = f64::midpoint(u, v_score);
                     metrics_info = format!(" │ VMAF:{v:.2} UV:{chroma_avg:.2}");
@@ -4898,23 +5062,28 @@ impl<'a> CpuFineTuneSession<'a> {
     }
 
     fn encode_final_domain(&mut self, crf: f32) -> Result<u64> {
-        self.render_final_domain(crf)?;
-        self.fine_tune_encoder.wait_for_output_size()
+        let trial = self.render_final_domain(crf, "final")?;
+        self.measure_final_domain(trial, crf)
     }
 
-    fn render_final_domain(&mut self, crf: f32) -> Result<()> {
-        self.fine_tune_encoder.render(
+    fn measure_final_domain(&mut self, trial: Trial, crf: f32) -> Result<u64> {
+        self.measure_candidate(
+            trial,
             crf,
             AnimatedExplorationEncodeMode::FullTimeline,
             self.final_output_preset,
-        )?;
-        self.rendered_candidate = Some(RenderedCandidate {
+        )
+    }
+
+    fn render_final_domain(&mut self, crf: f32, phase: &'static str) -> Result<Trial> {
+        let trial = self.fine_tune_encoder.render(
             crf,
-            mode: AnimatedExplorationEncodeMode::FullTimeline,
-            preset: self.final_output_preset,
-        });
+            AnimatedExplorationEncodeMode::FullTimeline,
+            self.final_output_preset,
+            phase,
+        )?;
         self.iterations = self.iterations.saturating_add(1);
-        Ok(())
+        Ok(trial)
     }
 
     const fn classify_final_domain_size(&self, size: u64) -> ProbeOutcome<u64, String> {
@@ -5093,17 +5262,11 @@ impl<'a> CpuFineTuneSession<'a> {
             final_pure_media_size = if run_phase5 {
                 self.encode_final_domain(final_crf)?
             } else {
-                self.fine_tune_encoder
-                    .encode_full(final_crf, settlement_mode, settlement_preset)?
-            };
-            self.rendered_candidate = Some(RenderedCandidate {
-                crf: final_crf,
-                mode: settlement_mode,
-                preset: settlement_preset,
-            });
-            if !run_phase5 {
+                let size =
+                    self.encode_full(final_crf, settlement_mode, settlement_preset, "final")?;
                 self.iterations = self.iterations.saturating_add(1);
-            }
+                size
+            };
         }
 
         Ok((final_crf, final_pure_media_size, run_phase5))
@@ -5276,8 +5439,13 @@ impl<'a> CpuFineTuneSession<'a> {
         verifier: &ExploreQualityVerifier<'_>,
     ) -> Result<ExploreResult> {
         let allow_growth = verifier.flags.validation.allow_size_tolerance;
+        let trial = self.current_trial();
+        // A materialized search probe can be reused. Its sampled scores cannot
+        // fill a missing independent final measurement.
+        trial.clear_scores();
+        trial.reason("verification_failed");
         let mut result = self.build_result(crf, payload, source, allow_growth)?;
-        if !verifier.verify(&mut result, self.encoder)?
+        if !verifier.verify(&mut result, self.encoder, trial)?
             || self.input_is_animated_image_like
             || !self.candidate_fits(payload)
             || result.enhanced_verify_fail_reason.is_some()
@@ -5358,21 +5526,28 @@ impl<'a> CpuFineTuneSession<'a> {
         let saved = self.rendered_candidate;
         fs::rename(self.output, backup)?;
         let _guard = crate::conversion::TempOutputGuard::new(backup.to_owned());
-        self.render_final_domain(crf)?;
+        let trial = self.render_final_domain(crf, "retry")?;
         // A new contour alone disqualifies this retry. Never use this shortcut
         // as acceptance evidence or as a size estimate for a future probe.
         if let Some(probe) = verifier.probe_result
             && let Some(frame) =
                 super::ssim_calculator::retry_contour(self.input, self.output, probe)?
         {
+            // Keep the container size distinct from a measured packet payload.
+            let bytes = fs::metadata(self.output)
+                .ok()
+                .map(|metadata| metadata.len());
+            let _ = trial.finish(bytes, "file", "contour");
             crate::log_detail!(&format!(
                 "Rejected CRF {crf:.2}: new contour at frame {frame}. Packet scan unnecessary"
             ));
         } else {
-            let size = self.fine_tune_encoder.wait_for_output_size()?;
+            let size = self.measure_final_domain(trial, crf)?;
             if self.candidate_fits(size) {
+                let id = self.current_trial();
+                id.reason("verification_failed");
                 let mut result = self.build_result(crf, size, source, false)?;
-                let banding = verifier.verify(&mut result, self.encoder)?;
+                let banding = verifier.verify(&mut result, self.encoder, id)?;
                 if result.quality_passed.is_passed() {
                     return Ok(Some(result));
                 }
@@ -6414,6 +6589,26 @@ mod tests {
     }
 
     #[test]
+    fn trace_identifies_missing_evidence_and_the_failed_video_gate() {
+        let reason = |luma, chroma_v, cambi, contour| {
+            let metrics = UltimateQualityMetrics {
+                vmaf_y: Some(luma),
+                psnr_uv: Some((40.0, chroma_v)),
+                cambi,
+            };
+            let source = UltimateQualityBaselines {
+                source_cambi: Some(1.0),
+            };
+            evaluate_ultimate_quality_gate(metrics, source).trace_reason(metrics, contour)
+        };
+        assert_eq!(reason(95.0, 40.0, Some(0.3), true), "contour");
+        assert_eq!(reason(95.0, 40.0, None, false), "metrics_missing");
+        assert_eq!(reason(95.0, 40.0, Some(20.0), false), "banding");
+        assert_eq!(reason(60.0, 40.0, Some(0.3), false), "vmaf_low");
+        assert_eq!(reason(95.0, 20.0, Some(0.3), false), "chroma_low");
+    }
+
+    #[test]
     fn test_baseline_aware_gate_passes_when_output_stays_close_to_source_profile() {
         let evaluation = evaluate_ultimate_quality_gate(
             UltimateQualityMetrics {
@@ -6775,7 +6970,7 @@ mod tests {
         for duration in [Some(1.0), Some(7200.0), None] {
             assert!(
                 verifier
-                    .verify_standard_video(&mut result, duration)
+                    .verify_standard_video(&mut result, duration, super::trace::Id::default())
                     .is_err()
             );
         }
@@ -6818,6 +7013,7 @@ mod tests {
             crf: 20.8,
             mode: super::AnimatedExplorationEncodeMode::FullTimeline,
             preset: EncoderPreset::Slow,
+            trial: super::trace::Id::default(),
         };
 
         assert!(super::candidate_is_materialized(

@@ -1,5 +1,6 @@
 //! Ordinary VID accepts only intrinsics that prove losslessness, never a codec tag or bitrate hint.
 use super::{FormatKind, movie_frame_hash, run, simple_movie, tool};
+use crate::candidate_trace::Trial;
 use crate::common_utils::{UncachedVerificationScope, calculate_blake3_hash};
 use crate::conversion_types::TargetVideoFormat;
 use crate::pipeline::verification::FinalInputObservation;
@@ -220,10 +221,20 @@ fn search(
     } else {
         presets(veryslow_enabled())
     };
+    let codec = if target == TargetVideoFormat::Av1Mp4 {
+        "av1"
+    } else {
+        "hevc"
+    };
+    let size_basis = match basis {
+        PresetSize::CompleteFile => "file",
+        PresetSize::MediaPayload => "payload",
+    };
     for &preset in choices {
         crate::batch_control::checkpoint()?;
         let candidate = work.join(format!("{preset}.{}", target.extension()));
         let start = Instant::now();
+        let trial = Trial::new_at(codec, "lossless", start).preset(preset);
         encode(source, &candidate, preset, target, restore_quicktime)?;
         let bytes = match basis {
             PresetSize::CompleteFile => fs::metadata(&candidate)?.len(),
@@ -232,9 +243,15 @@ fn search(
             }
         };
         ensure!(bytes > 0, "empty video candidate");
+        let id = trial.finish(
+            Some(bytes),
+            size_basis,
+            if bytes > best { "larger" } else { "superseded" },
+        );
         tracing::info!(?target, preset, ?basis, bytes, elapsed_ms = %start.elapsed().as_millis(),"VID lossless video preset completed");
         if bytes < best {
             // A preset name and encoder flags never prove sample identity.
+            id.reason("verification_failed");
             let hash_file = format!("{preset}.hash");
             let samples = movie_frame_hash(&candidate, work, &hash_file, false)?;
             fs::remove_file(work.join(hash_file))?;
@@ -246,19 +263,23 @@ fn search(
                 fs::remove_file(candidate)?;
                 continue;
             }
-            if let Some((_, path)) = winner.take() {
+            if let Some((_, path, _)) = winner.take() {
                 fs::remove_file(path)?;
             }
-            winner = Some((preset, candidate));
+            id.proof("frames");
+            id.reason("superseded");
+            winner = Some((preset, candidate, id));
             best = bytes;
         } else {
             fs::remove_file(candidate)?;
         }
     }
-    let (preset, path) = winner.context("No sample-exact video candidate, original retained")?;
+    let (preset, path, id) =
+        winner.context("No sample-exact video candidate, original retained")?;
     if restore_quicktime {
         super::restore_mov_metadata(source, &path)?;
     }
+    id.select("smallest");
     Ok((preset, path))
 }
 

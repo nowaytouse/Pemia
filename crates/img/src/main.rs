@@ -541,6 +541,7 @@ fn run_img_command(
     config.child_threads = thread_config.child_threads;
 
     if input.is_file() {
+        let _candidates = foundation::candidate_trace::capture();
         runtime_cli::check_tool_runtime()?;
         let conversion = foundation::progress_mode::with_deferred_skip_reporting(|| {
             if exclude_regular() && covered_by_regular(&input)? {
@@ -9996,6 +9997,8 @@ fn publish_lossless_pixels(
             } else {
                 (source_bytes, size)
             };
+            let selected = foundation::candidate_trace::selected();
+            selected.size_if_missing(after, if payload_only { "payload" } else { "file" });
             let policy = options.effective_size_policy();
             let fits = if payload_only {
                 policy.fits(after, before)
@@ -10003,6 +10006,7 @@ fn publish_lossless_pixels(
                 fast_img_complete_size_fits(before, after, policy)
             };
             if !fits {
+                selected.reason("no_saving");
                 let mut skip = if before == after {
                     foundation::TaskResult::skipped_size_unchanged(source, before, "JXL")
                 } else {
@@ -10027,7 +10031,8 @@ fn publish_lossless_pixels(
             }
             Ok(true)
         },
-    )?;
+    )
+    .inspect_err(|_| foundation::candidate_trace::selected().reason("verification_failed"))?;
     match final_bytes {
         Some(bytes) if committed => Ok(foundation::TaskResult::success(
             source,

@@ -20,6 +20,8 @@ pub mod app_error;
 
 pub mod logging;
 
+pub mod candidate_trace;
+
 pub mod common_utils;
 
 pub mod tool_snapshot;

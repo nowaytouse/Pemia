@@ -4915,6 +4915,432 @@ private func historyRemovalFixtureOutput(_ request: HistoryRemovalRequest, direc
         can_execute: true, external_log_scope: "registered_session_logs_only"))
 }
 
+private struct CandidateTrace: Decodable {
+    let source: UInt64?
+    let v: Int
+    let route: String
+    let omitted: Int
+    let rows: [Trial]
+
+    struct Trial: Decodable {
+        let n: Int
+        let c, p, r: String
+        let ms: UInt64
+        let b: UInt64?
+        let u, preset, proof: String?
+        let w: Bool?
+        let e, q, s, g: UInt32?
+        let d, crf: Float?
+        let ssim, ms_ssim, vmaf, psnr_u, psnr_v, cambi, similarity: Double?
+        let vmaf_min, psnr_u_min, psnr_v_min, cambi_max, similarity_min: Double?
+
+        // Only display numeric fields and known tokens. Never surface arbitrary worker text.
+        var parameters: String {
+            var values: [String] = []
+            if let e { values.append("E\(e)") }
+            if let d { values.append("D=\(d)") }
+            if let q { values.append("Q=\(q)") }
+            if let s { values.append("S=\(s)") }
+            if let g { values.append("GPU Q=\(g)") }
+            if let crf { values.append("CRF \(crf)") }
+            if let preset, ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium",
+                            "slow", "slower", "veryslow", "0", "2", "4", "6", "hevc_videotoolbox", "av1_videotoolbox",
+                            "hevc_nvenc", "av1_nvenc", "hevc_qsv", "av1_qsv", "hevc_amf", "av1_amf",
+                            "hevc_vaapi", "av1_vaapi", "h264_videotoolbox", "h264_nvenc", "h264_qsv",
+                            "h264_amf", "h264_vaapi"].contains(preset) {
+                values.append(preset)
+            }
+            return values.isEmpty ? "—" : values.joined(separator: " · ")
+        }
+
+        var scores: String {
+            let metrics: [(String, Double?, Double?, String)] = [
+                ("VMAF", vmaf, vmaf_min, "≥"), ("PSNR U (dB)", psnr_u, psnr_u_min, "≥"),
+                ("PSNR V (dB)", psnr_v, psnr_v_min, "≥"), ("CAMBI", cambi, cambi_max, "≤"),
+                ("SSIM", ssim, nil, ""), ("MS-SSIM", ms_ssim, nil, ""),
+                (localized("history.candidates.similarity"), similarity, similarity_min, "≥")
+            ]
+            let values = metrics.compactMap { name, number, limit, direction -> String? in
+                guard let number else { return nil }
+                return "\(name) \(number)" + (limit.map { " (\(direction) \($0))" } ?? "")
+            }
+            if values.isEmpty, let proof, ["jpeg", "pixels", "frames", "bounded"].contains(proof) {
+                return localized("history.candidates.proof.\(proof)")
+            }
+            return values.isEmpty ? localized("history.candidates.no_score") : values.joined(separator: " · ")
+        }
+
+        var cells: [String] {
+            let codec = ["jxl", "avif", "hevc", "av1", "h264"].contains(c) ? c.uppercased() : "—"
+            let phase = ["jpeg", "pixel", "distance", "avif", "gpu", "probe", "final", "retry", "lossless", "sample", "reuse"].contains(p)
+                ? localized("history.candidates.phase.\(p)") : "—"
+            let reasons = ["tested", "fits", "oversize", "encode_failed", "quality_failed", "banding",
+                           "verification_failed", "superseded", "highest_quality", "smallest", "lossless",
+                           "no_saving", "larger", "tie_higher_effort", "screened", "lower_quality", "contour",
+                           "vmaf_low", "chroma_low", "ssim_low", "metrics_missing"]
+            let probe = r == "tested" && ["probe", "gpu", "sample"].contains(p)
+            let reason = probe ? localized("history.candidates.locator") :
+                (reasons.contains(r) ? localized("history.candidates.reason.\(r)") : localized("history.candidates.no_reason"))
+            let decision = w == true ? localized("history.candidates.selected", reason) : reason
+            var size = b.map { "\($0) B" } ?? "—"
+            if b != nil, let u, ["payload", "file"].contains(u) { size += " · " + localized("history.candidates.\(u)") }
+            return [String(n), "\(codec) · \(phase)", parameters, size, "\(ms) ms", decision, scores]
+        }
+    }
+
+    var outcome: String {
+        let key = ["encoded", "failed", "skipped", "ignored", "original"].contains(route) ? route : "unconfirmed"
+        return localized("history.candidates.route.\(key)")
+    }
+}
+
+private struct CandidatePage {
+    let index: Int
+    let invocation: String
+    let pipeline: String
+    let hasPrevious: Bool
+    let hasNext: Bool
+    let trace: CandidateTrace
+
+    func title(entry: HistoryEntry, privacy: Bool) -> String {
+        var fields = [localized("history.candidates.item", String(index + 1)), pipeline.uppercased()]
+        if !privacy, let plan = entry.filePlans[invocation],
+           plan.run_id == entry.context?.run_id, plan.queue_index == index, plan.pipeline == pipeline {
+            fields.append(URL(fileURLWithPath: plan.source.source).lastPathComponent)
+        }
+        fields.append(trace.outcome)
+        if let bytes = trace.source {
+            fields.append(localized("history.candidates.source", String(bytes)))
+        }
+        return fields.joined(separator: " · ")
+    }
+}
+
+private extension HistoryStore {
+    // Keep history refresh independent of search volume. A sheet reads one indexed trace
+    // at a time, including when queue indices have gaps (e.g. pass-through originals).
+    static func candidatePage(audit: URL, session: String, run: String, bound: Int, backwards: Bool = false) throws -> CandidatePage? {
+        guard regularFile(audit), validHistoryIdentity(run), bound >= 0 else { throw HistoryParseError.invalid }
+        let path = try databasePath(audit)
+        var handle: OpaquePointer?
+        guard sqlite3_open_v2(path, &handle, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW, nil) == SQLITE_OK,
+              let db = handle else {
+            if let handle { sqlite3_close(handle) }
+            throw HistoryParseError.invalid
+        }
+        defer { sqlite3_close(db) }
+        sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 300 * 1024)
+        guard sqlite3_busy_timeout(db, 1_000) == SQLITE_OK,
+              sqlite3_exec(db, "PRAGMA query_only=ON; BEGIN", nil, nil, nil) == SQLITE_OK else { throw databaseError(db) }
+        let available = try statement(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_candidates'")
+        defer { sqlite3_finalize(available) }
+        switch sqlite3_step(available) {
+        case SQLITE_DONE: return nil
+        case SQLITE_ROW: break
+        default: throw databaseError(db)
+        }
+        let sql = """
+        SELECT a.queue_index, a.invocation_id, a.pipeline, a.trace,
+               EXISTS(SELECT 1 FROM history_candidates WHERE session_id=?1 AND run_id=?2 AND queue_index<a.queue_index),
+               EXISTS(SELECT 1 FROM history_candidates WHERE session_id=?1 AND run_id=?2 AND queue_index>a.queue_index)
+        FROM history_candidates AS a WHERE a.session_id=?1 AND a.run_id=?2 AND a.queue_index \(backwards ? "<=" : ">=") ?3
+        ORDER BY a.queue_index \(backwards ? "DESC" : "ASC") LIMIT 1
+        """
+        let query = try statement(db, sql)
+        defer { sqlite3_finalize(query) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        guard session.withCString({ sqlite3_bind_text(query, 1, $0, -1, transient) }) == SQLITE_OK,
+              run.withCString({ sqlite3_bind_text(query, 2, $0, -1, transient) }) == SQLITE_OK,
+              sqlite3_bind_int64(query, 3, Int64(bound)) == SQLITE_OK else { throw databaseError(db) }
+        switch sqlite3_step(query) {
+        case SQLITE_DONE: return nil
+        case SQLITE_ROW: break
+        default: throw databaseError(db)
+        }
+        let index = Int(sqlite3_column_int64(query, 0))
+        let invocation = try databaseText(query, 1, database: db)
+        let pipeline = try databaseText(query, 2, database: db)
+        guard sqlite3_column_type(query, 0) == SQLITE_INTEGER, (0..<Int.max).contains(index),
+              validHistoryIdentity(invocation), ["img", "vid"].contains(pipeline),
+              sqlite3_column_type(query, 3) == SQLITE_TEXT, sqlite3_column_bytes(query, 3) <= 256 * 1024,
+              let bytes = sqlite3_column_text(query, 3) else { throw HistoryParseError.invalid }
+        let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(query, 3)))
+        let trace = try JSONDecoder().decode(CandidateTrace.self, from: data)
+        guard trace.v == 1, (1...512).contains(trace.rows.count),
+              (0...(Int.max - trace.rows.count)).contains(trace.omitted) else { throw HistoryParseError.invalid }
+        var previous = 0
+        var picked = false
+        for trial in trace.rows {
+            guard trial.n > previous, trial.n <= trace.omitted + trace.rows.count,
+                  trial.w != true || !picked else { throw HistoryParseError.invalid }
+            if trial.w == true { picked = true }
+            previous = trial.n
+        }
+        return CandidatePage(index: index, invocation: invocation, pipeline: pipeline,
+                             hasPrevious: sqlite3_column_int(query, 4) != 0,
+                             hasNext: sqlite3_column_int(query, 5) != 0, trace: trace)
+    }
+}
+
+private final class HistoryCandidatePanel: NSWindowController, NSTableViewDataSource, NSTableViewDelegate {
+    private let entry: HistoryEntry
+    private let privacy: Bool
+    private let table = NSTableView()
+    private let previous = NSButton()
+    private let next = NSButton()
+    private let jump = NSTextField()
+    private let heading = NSTextField(labelWithString: "")
+    private let note = NSTextField(wrappingLabelWithString: "")
+    private let detail = NSTextField(wrappingLabelWithString: "")
+    private var page: CandidatePage?
+    private var rows: [[String]] = []
+    private var request: UUID?
+
+    init(entry: HistoryEntry, privacy: Bool) {
+        self.entry = entry
+        self.privacy = privacy
+        let sheet = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1110, height: 520),
+                             styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        super.init(window: sheet)
+        sheet.title = localized("history.candidates.title")
+        sheet.contentMinSize = NSSize(width: 680, height: 370)
+        sheet.isReleasedWhenClosed = false
+        sheet.initialFirstResponder = table
+
+        previous.title = localized("history.candidates.previous")
+        previous.action = #selector(previousFile)
+        next.title = localized("history.candidates.next")
+        next.action = #selector(nextFile)
+        for button in [previous, next] {
+            button.target = self
+            button.bezelStyle = .rounded
+            button.isEnabled = false
+        }
+        jump.placeholderString = localized("history.candidates.jump")
+        jump.toolTip = localized("history.candidates.jump_hint")
+        jump.setAccessibilityLabel(jump.placeholderString)
+        jump.setAccessibilityHelp(jump.toolTip)
+        jump.widthAnchor.constraint(equalToConstant: 100).isActive = true
+        jump.target = self
+        jump.action = #selector(jumpToFile)
+        jump.isEnabled = false
+        heading.font = .boldSystemFont(ofSize: NSFont.systemFontSize)
+        heading.lineBreakMode = .byTruncatingMiddle
+        heading.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        heading.setContentHuggingPriority(.fittingSizeCompression, for: .horizontal)
+        let navigation = NSStackView(views: [heading, previous, jump, next])
+        navigation.orientation = .horizontal
+        navigation.distribution = .fill
+        navigation.spacing = 8
+
+        let columns: [(String, CGFloat)] = [
+            ("ordinal", 46), ("stage", 134), ("parameters", 152), ("size", 149),
+            ("duration", 82), ("decision", 223), ("scores", 234)
+        ]
+        for (name, width) in columns {
+            let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(name))
+            column.title = localized("history.candidates.\(name)")
+            column.width = width
+            column.minWidth = min(width, 70)
+            table.addTableColumn(column)
+        }
+        table.dataSource = self
+        table.delegate = self
+        table.allowsColumnReordering = false
+        table.allowsMultipleSelection = false
+        table.usesAlternatingRowBackgroundColors = true
+        table.rowHeight = 26
+        table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
+        table.setAccessibilityLabel(sheet.title)
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.borderType = .bezelBorder
+        scroll.documentView = table
+
+        detail.isSelectable = true
+        detail.font = HistoryLayout.bodyFont
+        detail.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        note.font = HistoryLayout.smallFont
+        note.textColor = .secondaryLabelColor
+        note.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        note.setContentHuggingPriority(.fittingSizeCompression, for: .horizontal)
+        let close = NSButton(title: localized("history.file_failure.detail.close"), target: self, action: #selector(dismissSheet))
+        close.keyEquivalent = "\u{1b}"
+        let footer = NSStackView(views: [note, close])
+        footer.orientation = .horizontal
+        footer.distribution = .fill
+        let root = NSStackView(views: [navigation, scroll, detail, footer])
+        root.orientation = .vertical
+        root.alignment = .leading
+        root.spacing = 12
+        root.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
+        sheet.contentView = root
+        for view in root.arrangedSubviews {
+            view.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -32).isActive = true
+        }
+        scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 120).isActive = true
+        detail.heightAnchor.constraint(greaterThanOrEqualToConstant: 38).isActive = true
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    @objc func dismissSheet() {
+        request = nil
+        if let window { window.sheetParent?.endSheet(window) }
+    }
+
+    @objc private func previousFile() {
+        if let page, page.hasPrevious { load(bound: page.index - 1, backwards: true) }
+    }
+
+    @objc private func nextFile() {
+        if let page, page.hasNext { load(bound: page.index + 1) }
+    }
+
+    @objc private func jumpToFile() {
+        guard let number = Int(jump.stringValue), number > 0 else {
+            note.stringValue = localized("history.candidates.jump_hint")
+            return
+        }
+        load(bound: number - 1)
+    }
+
+    func load(bound: Int = 0, backwards: Bool = false) {
+        guard request == nil, let run = entry.context?.run_id else { return }
+        let (audit, session, token) = (entry.audit, entry.stamp, UUID())
+        request = token
+        previous.isEnabled = false
+        next.isEnabled = false
+        jump.isEnabled = false
+        note.stringValue = localized("history.loading")
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let result = Result { try HistoryStore.candidatePage(audit: audit, session: session, run: run, bound: bound, backwards: backwards) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.request == token else { return }
+                self.request = nil
+                self.render(result)
+            }
+        }
+    }
+
+    private func render(_ result: Result<CandidatePage?, Error>) {
+        switch result {
+        case .failure:
+            note.stringValue = localized("history.candidates.invalid")
+        case .success(nil):
+            note.stringValue = localized(page == nil ? "history.candidates.empty" : "history.candidates.not_found")
+        case .success(let loaded?):
+            page = loaded
+            heading.stringValue = loaded.title(entry: entry, privacy: privacy)
+            heading.toolTip = heading.stringValue
+            rows = loaded.trace.rows.map(\.cells)
+            table.deselectAll(nil)
+            table.reloadData()
+            if !rows.isEmpty {
+                let row = loaded.trace.rows.lastIndex { $0.w == true } ?? 0
+                table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                table.scrollRowToVisible(row)
+            }
+            updateDetail()
+            note.stringValue = localized("history.candidates.note")
+            let omitted = loaded.trace.omitted
+            if omitted > 0 {
+                note.stringValue += " " + localized("history.candidates.omitted", String(omitted))
+            }
+        }
+        previous.isEnabled = page?.hasPrevious == true
+        next.isEnabled = page?.hasNext == true
+        jump.isEnabled = page != nil
+        jump.stringValue = page.map { String($0.index + 1) } ?? ""
+        note.setAccessibilityLabel(note.stringValue)
+    }
+
+    static func validateForSelfTest(entry: HistoryEntry) throws {
+        let audit = entry.audit
+        let run = "run-planned-img"
+        func page(_ bound: Int, backwards: Bool = false) throws -> CandidatePage? {
+            try HistoryStore.candidatePage(audit: audit, session: entry.stamp, run: run, bound: bound, backwards: backwards)
+        }
+        guard try page(0) == nil else { throw HostError(message: "Legacy history fabricated comparison data") }
+        let sql = """
+        CREATE TABLE history_candidates(session_id TEXT, run_id TEXT, queue_index INTEGER, invocation_id TEXT,
+            pipeline TEXT, trace TEXT, UNIQUE(session_id, run_id, queue_index));
+        INSERT INTO history_candidates VALUES
+            ('planned-xmp', 'other-run', 0, 'other', 'img', '{}'),
+            ('planned-xmp', 'run-planned-img', 0, 'call-1', 'img',
+             '{"v":1,"route":"encoded","source":105,"omitted":0,"rows":[{"n":1,"c":"jxl","p":"pixel","ms":4,"b":103,"u":"payload","e":1,"d":0,"r":"larger"},
+              {"n":2,"c":"jxl","p":"pixel","ms":5,"b":101,"u":"payload","e":2,"d":0,"r":"smallest","proof":"pixels","w":true}]}'),
+            ('planned-xmp', 'run-planned-img', 5, 'call-6', 'vid',
+             '{"v":1,"route":"failed","omitted":2,"rows":[{"n":3,"c":"av1","p":"final","ms":2,"preset":"4","crf":12.25,"u":"file","ssim":0.98,"vmaf":81,"vmaf_min":86,"r":"vmaf_low"}]}'),
+            ('planned-xmp', 'run-planned-img', 6, 'call-7', 'vid',
+             '{"v":1,"route":"failed","omitted":0,"rows":[{"n":1,"c":"private","p":"private","ms":2,"preset":"private","u":"private","b":1,"r":"private"}]}');
+        """
+        var db: OpaquePointer?
+        defer { if let db { sqlite3_close(db) } }
+        guard sqlite3_open_v2(audit.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
+              sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK,
+              let img = try page(0), img.index == 0, !img.hasPrevious, img.hasNext,
+              img.title(entry: entry, privacy: false).contains("a.png"),
+              !img.title(entry: entry, privacy: true).contains("a.png"),
+              let vid = try page(1), vid.index == 5, vid.hasPrevious,
+              try page(4, backwards: true)?.index == 0,
+              let last = try page(6), !last.hasNext,
+              !last.trace.rows[0].cells.joined().contains("private") else {
+            throw HostError(message: "Candidate history lost run isolation, indexed navigation or privacy")
+        }
+        let panel = HistoryCandidatePanel(entry: entry, privacy: true)
+        panel.render(.success(img))
+        guard panel.table.numberOfRows == 2, panel.table.selectedRow == 1,
+              panel.detail.stringValue.contains("E2"), panel.detail.stringValue.contains("101 B"),
+              panel.detail.stringValue.contains("5 ms"), panel.detail.stringValue.contains(localized("history.candidates.proof.pixels")),
+              panel.heading.stringValue.contains("105"), panel.rows[0].contains(localized("history.candidates.no_score")),
+              !panel.heading.stringValue.contains("a.png") else { throw HostError(message: "Candidate selection was not preserved") }
+        panel.render(.success(vid))
+        guard panel.table.numberOfRows == 1, panel.detail.stringValue.contains("CRF 12.25"),
+              panel.detail.stringValue.contains("VMAF 81.0 (≥ 86.0)"), !panel.detail.stringValue.contains("CAMBI"),
+              panel.detail.stringValue.contains(localized("history.candidates.reason.vmaf_low")),
+              panel.note.stringValue.contains(localized("history.candidates.omitted", "2")) else {
+            throw HostError(message: "Candidate history lost scores or confused rejection and selection")
+        }
+    }
+
+    private func updateDetail() {
+        let row = table.selectedRow
+        detail.stringValue = rows.indices.contains(row) ? rows[row].joined(separator: "   ·   ") : ""
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
+    func tableViewSelectionDidChange(_ notification: Notification) { updateDetail() }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard let column = tableColumn, rows.indices.contains(row),
+              let index = tableView.tableColumns.firstIndex(of: column) else { return nil }
+        let cell = tableView.makeView(withIdentifier: column.identifier, owner: self) as? HistoryResultCell ?? HistoryResultCell()
+        if cell.textField == nil {
+            let label = NSTextField(labelWithString: "")
+            label.lineBreakMode = .byTruncatingTail
+            label.translatesAutoresizingMaskIntoConstraints = false
+            cell.identifier = column.identifier
+            cell.textField = label
+            cell.addSubview(label)
+            NSLayoutConstraint.activate([
+                label.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 3),
+                label.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -3),
+                label.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
+            ])
+        }
+        let text = rows[row][index]
+        cell.textField?.stringValue = text
+        cell.textField?.toolTip = text
+        cell.textField?.setAccessibilityLabel("\(column.title) \(text)")
+        cell.textField?.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize,
+                                                         weight: page?.trace.rows[row].w == true ? .semibold : .regular)
+        return cell
+    }
+}
+
 final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSWindowDelegate {
     private let table = NSTableView()
     private let emptyState = NSStackView()
@@ -5051,6 +5477,8 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
     private var copyButton = NSButton()
     private var exportButton = NSButton()
     private var cleanupButton = NSButton()
+    private var candidateButton = NSButton()
+    private var candidatePanel: HistoryCandidatePanel?
     private var retryFailedButton = NSButton()
     var onRetryFailed: ((FastImgFailedRetrySelection) -> Void)?
     var onRecoverCleanup: ((FastImgCleanupRecoverySelection) -> Void)?
@@ -5107,6 +5535,7 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
     }
 
     @objc private func displayPrivacyChanged() {
+        candidatePanel?.dismissSheet()
         clearCleanupDetails()
         let selection = Set(selectedRows.map(\.id))
         if let sheet = removalAlert?.window, sheet.sheetParent != nil { sheet.sheetParent?.endSheet(sheet, returnCode: .alertSecondButtonReturn) }
@@ -5366,6 +5795,8 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
         copyButton = iconButton("doc.on.doc", key: "history.copy_sources", action: #selector(copySources), showsTitle: true)
         exportButton = iconButton("arrow.up.doc", key: "history.export.title", action: #selector(exportSelectedRun), showsTitle: true)
         cleanupButton = iconButton("tray.full", key: "cleanup.inspect", action: #selector(openCleanupDetails), showsTitle: true)
+        candidateButton = iconButton("tablecells", key: "history.candidates.title", action: #selector(openCandidates), showsTitle: true)
+        candidateButton.isHidden = true
         retryFailedButton = iconButton("arrow.clockwise", key: "retry.history.action", action: #selector(retrySelectedFailures), showsTitle: true)
         removeButton = iconButton("trash", key: "history.remove.title", action: #selector(removeSelectedHistory), showsTitle: true)
         removeButton.hasDestructiveAction = true
@@ -5385,7 +5816,7 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
             spacer.setContentHuggingPriority(.fittingSizeCompression, for: .horizontal)
         }
         for views: [NSView] in [[logButton, revealButton, copyButton, exportButton, utilitySpacer],
-                               [cleanupButton, retryFailedButton, removalSpacer, removeButton]] {
+                               [cleanupButton, candidateButton, retryFailedButton, removalSpacer, removeButton]] {
             let actions = NSStackView(views: views)
             actions.orientation = .horizontal
             actions.distribution = .fill
@@ -5502,6 +5933,7 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
                               (revealButton, "history.reveal"), (copyButton, "history.copy_sources"),
                               (exportButton, "history.export.title"),
                                (cleanupButton, "cleanup.inspect"),
+                               (candidateButton, "history.candidates.title"),
                                (retryFailedButton, "retry.history.action"),
                                (removeButton, "history.remove.title"),
                                (failedDetailsButton, "history.file_failure.detail"),
@@ -6119,6 +6551,10 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
         copyButton.setAccessibilityLabel(copyButton.toolTip)
         exportButton.isEnabled = single && !privacyEnabled && !outputLoading && issueScanControl == nil && selected?.hasStoredOutput == true
         exportButton.toolTip = privacyEnabled ? localized("privacy.display.raw_disabled") : localized("history.export.scope")
+        let advanced = selected?.context.map { ["images", "videos", "auto"].contains($0.mode) && !$0.dry_run } == true
+        candidateButton.isHidden = !advanced
+        candidateButton.isEnabled = single && advanced && selected?.context?.run_id != nil && selected?.hasStoredOutput == true
+        cleanupButton.isHidden = advanced
         cleanupButton.isEnabled = single && selected?.context?.checkpointedMedia == true && (!privacyEnabled || selected?.hasCleanupAttention == true)
         retryFailedButton.isEnabled = single && canRetryFailed() && onRetryFailed != nil && selected?.failedRetrySelection != nil
         retryFailedButton.isHidden = ApplicationSession.current?.isDebug == true || onRetryFailed == nil
@@ -6165,6 +6601,7 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
     }
 
     func windowWillClose(_ notification: Notification) {
+        candidatePanel?.dismissSheet()
         pendingRefreshDirectory = nil
         clearCleanupDetails()
         clearFailureDetails()
@@ -6612,6 +7049,15 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
             + [entry.recoveryCleanupReceipt?.statusText].compactMap { $0 } + [details]
             + [historicalDetails].compactMap { $0 }
             + [localized("history.file_failure.detail.json"), String(decoding: data, as: UTF8.self)]).joined(separator: "\n\n")
+    }
+
+    @objc private func openCandidates() {
+        guard candidateButton.isEnabled, let entry = selected, let window, window.attachedSheet == nil else { return }
+        let panel = HistoryCandidatePanel(entry: entry, privacy: privacyEnabled)
+        guard let sheet = panel.window else { return }
+        candidatePanel = panel
+        window.beginSheet(sheet) { [weak self] _ in self?.candidatePanel = nil }
+        panel.load()
     }
 
     @objc private func openCleanupDetails() { presentCleanupDetails() }
@@ -8154,7 +8600,7 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
               split.frame.maxX <= content.bounds.maxX else {
             throw HostError(message: "History controls clipped at minimum size")
         }
-        for button in [logButton, cleanupButton, exportButton, retryFailedButton, revealButton, copyButton, removeButton] where !button.isHidden {
+        for button in [logButton, cleanupButton, candidateButton, exportButton, retryFailedButton, revealButton, copyButton, removeButton] where !button.isHidden {
             let rect = button.convert(button.bounds, to: content)
             guard button.imagePosition == .imageLeading, !button.title.isEmpty,
                   button.frame.width + 1 >= button.intrinsicContentSize.width,
@@ -10750,6 +11196,7 @@ func runProcessingHistorySelfTests() throws {
         defer { sqlite3_close(database) }
         let setup = """
         BEGIN;
+        DROP TABLE IF EXISTS history_candidates;
         DROP TABLE IF EXISTS history_removed_sessions_v1;
         DROP TABLE IF EXISTS history_output;
         DROP TABLE IF EXISTS history_events;
@@ -11962,6 +12409,7 @@ func runProcessingHistorySelfTests() throws {
                 && unstartedXMP?["source"] as? String == "/synthetic/input/A.PNG.XmP"
                 && unstartedXMP?["content_blake3"] as? String == String(repeating: "b", count: 64),
                 "Reopened diagnosis lost the planned sidecar or invented a worker launch")
+    try MainActor.assumeIsolated { try HistoryCandidatePanel.validateForSelfTest(entry: unstartedEntry) }
     try writeDatabase([("test", [context, summary, completed])], schema: 99)
     let futureDatabase = try Data(contentsOf: databaseURL)
     try requireReadFailure("Unsupported database schema appeared successful")

@@ -21,6 +21,12 @@ Open **Pemia.app**, click the source picker or drop files and folders, then choo
 
 Press **⌘? → How the Searches Work** for controls, quality checks and examples. **Run settings** reports the limits received by the worker. An encoder launch may be a rejected trial. Check delivery records for the result. **Extended search** changes video checks and presets. Turning it off still compares candidates.
 
+Select an advanced run in **Processing History → Compare Candidates**. Enter a queue number or step between files with trials. Compare sizes on the same basis and within the same stage. A larger stream can spend extra bytes on more keyframes without improving fidelity. The selected row shows the search decision. Check the task summary separately for delivery and cleanup.
+
+The table reuses existing measurements. A sizing probe may have no score. A JPEG reconstruction check compares bytes, and a lossless pixel check compares decoded data. Neither needs an invented similarity score. For eligible lossy movies, the extended final check uses luma VMAF, chroma PSNR and CAMBI to catch different defects. The table shows measured scores with the limits applied at that step. Passing these checks cannot guarantee perceptual equivalence.
+
+New runs store one compact record per searched file in local history, up to 512 rows and 256 KiB. The panel reports omitted trials. No extra media pass is run for the table. The records contain no media paths, command lines or thumbnails, and are removed with their run. Older histories cannot reconstruct missing trials.
+
 For eligible previously lossy stills, JXL distance search starts at D=0. If that already saves media bytes, the search stops. Below 1 MiB of image data only D=0.001 may be added. Padding cannot unlock the wider search or AVIF fallback. Setting the distance limit to zero keeps this route lossless.
 
 **Advanced size and quality search.** Pemia looks for the highest quality among tested candidates that save at least one byte of media. IMG compares encoded image data. VID compares video and audio packets, excluding attached covers and thumbnails. Container overhead and separate metadata do not count. A file can therefore grow on disk while its media shrinks. An optional size allowance applies only at delivery. Pemia checks metadata and integrity separately.

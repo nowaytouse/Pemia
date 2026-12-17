@@ -472,11 +472,16 @@ pub fn encode_fast_lossless_jxl(
         (None, PixelInput::Original | PixelInput::BmpSrgb(_)) => raster.path.as_path(),
     };
     let efforts = foundation::jxl_effort_policy::pixel_effort_candidates();
-    let ((), effort) = foundation::jxl_effort_policy::run_effort_search(
+    let basis = foundation::jxl_effort_policy::JxlSizeBasis::for_conversion(options);
+    let ((), effort) = foundation::jxl_effort_policy::run_effort_search_observed(
         source,
         staged_output,
         &efforts,
+        basis,
         |effort, output| {
+            let trial = foundation::candidate_trace::Trial::new("jxl", "pixel")
+                .effort(effort)
+                .distance(0.0);
             let mut encoder = foundation::CjxlBuilder::new();
             encoder
                 .input(input)
@@ -498,15 +503,15 @@ pub fn encode_fast_lossless_jxl(
                 "cjxl d=0 effort {effort} failed: {}",
                 String::from_utf8_lossy(&process.stderr).trim()
             );
-            Ok(())
+            Ok(((), trial))
         },
         |()| true,
-        |candidate| {
-            foundation::jxl_effort_policy::JxlSizeBasis::for_conversion(options).measure(candidate)
-        },
+        |candidate| basis.measure(candidate),
     )?;
     let candidate_hash = foundation::common_utils::calculate_blake3_hash(staged_output)?;
-    raster.verify(source, staged_output)?;
+    raster.verify(source, staged_output).inspect_err(|_| {
+        foundation::candidate_trace::selected().reason("verification_failed");
+    })?;
     ensure!(
         foundation::common_utils::calculate_blake3_hash(source)? == before,
         "lossless source changed during encoding"
@@ -519,6 +524,7 @@ pub fn encode_fast_lossless_jxl(
         "JXL d=0 candidate passed pixel and color verification: effort={effort}, bytes={}, metadata and final size checks pending",
         fs::metadata(staged_output)?.len()
     ));
+    foundation::candidate_trace::selected().proof("pixels");
     Ok((before, candidate_hash))
 }
 

@@ -523,7 +523,7 @@ pub fn calculate_vmaf_y(
     Ok(measure_vmaf(input, output, sample_rate, false)?.0)
 }
 
-type QualityPair = (Option<f64>, Option<(f64, f64)>);
+pub(super) type QualityPair = (Option<f64>, Option<(f64, f64)>);
 
 pub(super) fn quality_pair(
     input: &Path,

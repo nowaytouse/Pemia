@@ -37,11 +37,35 @@ fn lock_target(directory: &Path, session: &str) -> Result<PathBuf> {
 }
 
 fn owner_table_exists(connection: &Connection) -> Result<bool> {
+    table_exists(connection, OWNER_TABLE)
+}
+
+fn table_exists(connection: &Connection, name: &str) -> Result<bool> {
     Ok(connection.query_row(
         "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name=?1",
-        [OWNER_TABLE],
+        [name],
         |row| row.get::<_, i64>(0),
     )? == 1)
+}
+
+fn hash_candidates(db: &Connection, session: &str, hash: &mut blake3::Hasher) -> Result<()> {
+    if table_exists(db, "history_candidates")? {
+        let mut statement = db.prepare(
+            "SELECT sequence,queue_index,run_id,invocation_id,pipeline,trace FROM history_candidates
+             WHERE session_id=?1 ORDER BY run_id,queue_index"
+        )?;
+        let mut rows = statement.query([session])?;
+        while let Some(row) = rows.next()? {
+            hash_snapshot_field(hash, b"candidates")?;
+            for i in 0..=1 {
+                hash_snapshot_field(hash, &row.get::<_, i64>(i)?.to_le_bytes())?;
+            }
+            for i in 2..=5 {
+                hash_snapshot_field(hash, row.get_ref(i)?.as_str()?.as_bytes())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_owner_table(connection: &Connection) -> Result<()> {
@@ -652,6 +676,7 @@ fn validate_cleanup_objects(snapshot: &Transaction<'_>, version: i64) -> Result<
                 "history_sessions",
                 "history_events",
                 "history_output",
+                "history_candidates",
                 OWNER_TABLE,
                 REMOVED_TABLE
             ]
@@ -1020,6 +1045,7 @@ fn build_plan(
                 .checked_add(bytes)
                 .context("History event byte count overflow")?;
         }
+        hash_candidates(snapshot, session, &mut hasher)?;
         let mut output_count = 0_u64;
         let mut selected_outputs = 0_u64;
         let mut query = snapshot.prepare("SELECT sequence,ts,pipeline,line FROM history_output WHERE session_id=?1 ORDER BY sequence")?;
@@ -1386,7 +1412,14 @@ pub fn execute_history_cleanup(
     let deletion = (|| -> Result<()> {
         let mut events = 0_u64;
         let mut outputs = 0_u64;
+        let candidates = table_exists(&transaction, "history_candidates")?;
         for range in &plan.ranges {
+            if candidates {
+                transaction.execute(
+                    "DELETE FROM history_candidates WHERE session_id=?1 AND run_id=?2",
+                    params![range.selection.session_id, range.selection.run_id],
+                )?;
+            }
             checked_add(&mut events,transaction.execute(
                 "DELETE FROM history_events WHERE session_id=?1 AND sequence>=?2 AND sequence<=?3",
                 params![range.selection.session_id,range.event_start,range.event_end],
@@ -1730,6 +1763,7 @@ fn build_force_plan(
                 exists = true;
                 hash_snapshot_field(&mut digest, b"database row")?;
                 hash_snapshot_field(&mut digest, &updated)?;
+                hash_candidates(db, session, &mut digest)?;
                 if owner_table_exists(db)? {
                     owner = db.query_row(
                         "SELECT owner_pid,artifacts_json FROM history_session_ownership_v1 WHERE session_id=?1",
@@ -2596,6 +2630,17 @@ mod tests {
         run(&logs, "session", "run-one", "one")?;
         run(&logs, "session", "run-two", "two")?;
         run(&logs, "other", "run-other", "unselected")?;
+        let mut output = HistoryOutputWriter::open(&logs, "session")?;
+        for run in ["run-one", "run-two"] {
+            output.flush_with_candidates(Some(CandidateRecord {
+                run,
+                invocation: "test",
+                pipeline: "img",
+                queue_index: 0,
+                trace: "{}",
+            }))?;
+        }
+        drop(output);
         let paths = owned_logs(&logs, "session")?;
         let mut selected = request("session", "run-one");
         let preview = preview_history_cleanup(&logs, &selected)?;
@@ -2633,6 +2678,14 @@ mod tests {
             2
         );
         assert_eq!(read_session_output_since(&logs, "session", 0)?, "two\n");
+        assert_eq!(
+            connection.query_row(
+                "SELECT group_concat(run_id) FROM history_candidates",
+                [],
+                |row| row.get::<_, String>(0)
+            )?,
+            "run-two"
+        );
         assert_eq!(
             read_session_output_since(&logs, "other", 0)?,
             "unselected\n"

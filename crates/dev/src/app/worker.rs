@@ -1,7 +1,7 @@
 //! Shared worker invocation, execution, and launch/configuration observation.
 
 use crate::infra::hardening::delegated_exit_code;
-use crate::infra::history_store::HistoryOutputWriter;
+use crate::infra::history_store::{CandidateRecord, HistoryOutputWriter};
 use crate::infra::log_paths::append_jsonl_audit_record;
 use crate::infra::process_stream::{
     ChildProcessObservation, ProcessorStats, stream_process_with_pty_observed,
@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail};
 use foundation::batch::history_source_set::{
     HISTORY_SOURCE_SET_EVENT, HISTORY_SOURCE_SET_PREFIX, HistorySourceSet,
 };
+use foundation::candidate_trace;
 use foundation::infra::runtime_config::RuntimeConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1392,6 +1393,10 @@ impl LaunchCommand {
                     .and_then(|value| value.run_id.as_deref()),
             ));
             env_overrides.push(("MFB_INVOCATION_ID", invocation_id));
+            env_overrides.push((
+                "PEMIA_CANDIDATE_TRACE",
+                self.planned_invocation.as_ref().map(|_| "1"),
+            ));
             if let Err(error) = self.verify_sources_unchanged(invocation_error.as_ref()) {
                 let reason = if error.is::<SourceLeafSymlink>() {
                     Some("source_leaf_symlink")
@@ -1427,11 +1432,23 @@ impl LaunchCommand {
             let mut seen_config_marker = false;
             let mut source_set = None;
             let mut source_set_rejected = false;
+            let mut trials = None;
             let result = stream_process_with_pty_observed(
                 &argv,
                 None,
                 &env_overrides,
                 |line| {
+                    if let Some(payload) = line.strip_prefix(candidate_trace::PREFIX) {
+                        // Treat duplicates as ambiguous. Never echo the private transport to log files.
+                        trials = Some(
+                            if trials.is_none() && payload.len() <= candidate_trace::MAX_BYTES {
+                                payload.to_owned()
+                            } else {
+                                String::new()
+                            },
+                        );
+                        return;
+                    }
                     if let Some(payload) = line.strip_prefix("PEMIA_FILE_ROUTE=") {
                         if self.planned_invocation.is_some() {
                             if file_route.is_some() || file_route_rejected {
@@ -1610,6 +1627,32 @@ impl LaunchCommand {
                 },
             );
             set_child_active(false);
+            if let (Some(plan), Some(raw)) = (&self.planned_invocation, trials) {
+                let route = file_route
+                    .as_ref()
+                    .and_then(|v| v["route"].as_str())
+                    .filter(|r| {
+                        *r == "failed"
+                            || (result.is_ok() && child_status.is_some_and(|s| s.success()))
+                    })
+                    .unwrap_or("unconfirmed");
+                if let Some(trace) = candidate_trace::for_history(&raw, route) {
+                    let record = CandidateRecord {
+                        run: &plan.run_id,
+                        invocation: &plan.invocation_id,
+                        pipeline: expected_pipeline,
+                        queue_index: plan.queue_index,
+                        trace: &trace,
+                    };
+                    if output.flush_with_candidates(Some(record)).is_err() {
+                        eprintln!(
+                            "[WARN] Candidate comparison unavailable. Retrying history without optional diagnostics."
+                        );
+                    }
+                } else {
+                    eprintln!("[WARN] Rejected invalid or ambiguous candidate comparison.");
+                }
+            }
             if let Err(error) = output.flush()
                 && session_log_error.is_none()
             {

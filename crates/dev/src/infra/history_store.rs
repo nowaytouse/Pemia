@@ -512,7 +512,14 @@ impl HistoryOutputWriter {
 
     /// Commit all buffered lines. Errors leave the buffer available for a retry.
     pub fn flush(&mut self) -> Result<()> {
-        if self.pending.is_empty() {
+        self.flush_with_candidates(None)
+    }
+
+    pub(crate) fn flush_with_candidates(
+        &mut self,
+        candidates: Option<CandidateRecord<'_>>,
+    ) -> Result<()> {
+        if self.pending.is_empty() && candidates.is_none() {
             return Ok(());
         }
         let committed_records = self
@@ -530,6 +537,22 @@ impl HistoryOutputWriter {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(record) = candidates {
+            transaction.execute_batch(
+                "CREATE TABLE IF NOT EXISTS history_candidates (
+                    sequence INTEGER PRIMARY KEY,
+                    session_id TEXT NOT NULL REFERENCES history_sessions(session_id) ON DELETE CASCADE,
+                    run_id TEXT NOT NULL, invocation_id TEXT NOT NULL, pipeline TEXT NOT NULL,
+                    queue_index INTEGER NOT NULL, trace TEXT NOT NULL,
+                    UNIQUE(session_id, run_id, queue_index)
+                );"
+            )?;
+            transaction.execute(
+                "INSERT INTO history_candidates(session_id,run_id,invocation_id,pipeline,queue_index,trace)
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                params![self.session_id, record.run, record.invocation, record.pipeline, record.queue_index, record.trace],
+            )?;
+        }
         {
             let mut insert = transaction.prepare_cached(
                 "INSERT INTO history_output(session_id, ts, pipeline, line) VALUES (?1, ?2, ?3, ?4)",
@@ -557,6 +580,14 @@ impl HistoryOutputWriter {
         self.pending_bytes = 0;
         Ok(())
     }
+}
+
+pub(crate) struct CandidateRecord<'a> {
+    pub run: &'a str,
+    pub invocation: &'a str,
+    pub pipeline: &'a str,
+    pub queue_index: usize,
+    pub trace: &'a str,
 }
 
 /// Commit one structured history event. Never fall back to a second history store.

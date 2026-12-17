@@ -21,6 +21,7 @@
 //! encoder_effort_for_mode(ultimate, archive)
 //! ```
 
+use crate::candidate_trace::{self as trace, Trial};
 use crate::constants;
 
 mod scratch;
@@ -87,7 +88,59 @@ pub fn run_effort_search<T>(
     input: &std::path::Path,
     output: &std::path::Path,
     efforts: &[u8],
+    run: impl FnMut(u8, &std::path::Path) -> anyhow::Result<T>,
+    successful: impl Fn(&T) -> bool,
+    verify_payload: impl FnMut(&std::path::Path) -> anyhow::Result<u64>,
+) -> anyhow::Result<(T, u8)> {
+    run_effort_search_at_distance(
+        input,
+        output,
+        efforts,
+        Some(0.0),
+        run,
+        successful,
+        verify_payload,
+    )
+}
+
+/// Compare efforts at the actual encoder distance. JPEG reconstruction has no pixel distance.
+/// # Errors
+/// Rejects an incomplete plan or unverifiable candidate before selecting an effort.
+pub fn run_effort_search_at_distance<T>(
+    input: &std::path::Path,
+    output: &std::path::Path,
+    efforts: &[u8],
+    distance: Option<f32>,
     mut run: impl FnMut(u8, &std::path::Path) -> anyhow::Result<T>,
+    successful: impl Fn(&T) -> bool,
+    verify_payload: impl FnMut(&std::path::Path) -> anyhow::Result<u64>,
+) -> anyhow::Result<(T, u8)> {
+    run_effort_search_observed(
+        input,
+        output,
+        efforts,
+        JxlSizeBasis::Codestream,
+        |effort, path| {
+            let trial = match distance {
+                Some(d) => Trial::new("jxl", "pixel").effort(effort).distance(d),
+                None => Trial::new("jxl", "jpeg").effort(effort),
+            };
+            Ok((run(effort, path)?, trial))
+        },
+        successful,
+        verify_payload,
+    )
+}
+
+/// Let the encoder report the actual trial when it can retry at a different effort.
+/// # Errors
+/// Propagates encoding, verification, input stability or publication errors.
+pub fn run_effort_search_observed<T>(
+    input: &std::path::Path,
+    output: &std::path::Path,
+    efforts: &[u8],
+    basis: JxlSizeBasis,
+    mut run: impl FnMut(u8, &std::path::Path) -> anyhow::Result<(T, Trial)>,
     successful: impl Fn(&T) -> bool,
     mut verify_payload: impl FnMut(&std::path::Path) -> anyhow::Result<u64>,
 ) -> anyhow::Result<(T, u8)> {
@@ -99,7 +152,12 @@ pub fn run_effort_search<T>(
         "invalid effort search plan"
     );
     if let [effort] = efforts {
-        return Ok((run(*effort, output)?, *effort));
+        let (result, trial) = run(*effort, output)?;
+        if successful(&result) {
+            // This fast path has no measured payload until the caller's delivery check.
+            trial.finish(None, basis.unit(), "tested").select("tested");
+        }
+        return Ok((result, *effort));
     }
     crate::log_detail!(&format!(
         "Effort search plan: requested efforts {efforts:?}"
@@ -110,11 +168,12 @@ pub fn run_effort_search<T>(
         .prefix("mfb-effort-")
         .tempdir_in(parent)?;
     let mut best = None;
+    let mut best_id = trace::Id::default();
     for effort in efforts {
         let candidate = scratch.path().join(format!("e{effort}.jxl"));
         crate::log_detail!(&format!("Effort search starting requested e{effort}"));
         let started = std::time::Instant::now();
-        let observation = run(*effort, &candidate)
+        let (observation, trial) = run(*effort, &candidate)
             .with_context(|| format!("effort search incomplete at requested e{effort}"))?;
         if !successful(&observation) {
             anyhow::ensure!(
@@ -130,7 +189,13 @@ pub fn run_effort_search<T>(
             std::fs::symlink_metadata(&candidate)?.file_type().is_file(),
             "effort search candidate is not a regular file"
         );
-        let size = verify_payload(&candidate)
+        let verified = verify_payload(&candidate);
+        let id = trial.finish(
+            verified.as_ref().ok().copied(),
+            basis.unit(),
+            "verification_failed",
+        );
+        let size = verified
             .with_context(|| format!("effort search candidate e{effort} verification failed"))?;
         anyhow::ensure!(size > 0, "effort search candidate has no media payload");
         anyhow::ensure!(
@@ -146,10 +211,18 @@ pub fn run_effort_search<T>(
             .is_none_or(|(_, _, previous_size, _)| size < *previous_size)
         {
             if let Some((_, _, _, previous)) = best.take() {
+                best_id.reason("larger");
                 std::fs::remove_file(previous).context("remove superseded effort candidate")?;
             }
+            id.reason("tested");
+            best_id = id;
             best = Some((observation, *effort, size, candidate));
         } else {
+            id.reason(if best.as_ref().is_some_and(|(_, _, n, _)| *n == size) {
+                "tie_higher_effort"
+            } else {
+                "larger"
+            });
             std::fs::remove_file(candidate).context("remove larger effort candidate")?;
         }
     }
@@ -161,6 +234,7 @@ pub fn run_effort_search<T>(
     );
     std::fs::rename(candidate, output)
         .context("publish selected effort candidate to caller staging")?;
+    best_id.select("smallest");
     crate::log_detail!(&format!(
         "Effort search selected requested e{effort}: payload={size}B, tried={} (permitted compatibility retries are logged separately; final delivery verification remains required)",
         efforts.len()
@@ -238,6 +312,13 @@ pub enum JxlSizeBasis {
 }
 
 impl JxlSizeBasis {
+    const fn unit(self) -> &'static str {
+        match self {
+            Self::CompleteFile => "file",
+            Self::Codestream => "payload",
+        }
+    }
+
     #[must_use]
     pub const fn for_conversion(options: &crate::conversion::ConvertOptions) -> Self {
         if options
@@ -302,6 +383,7 @@ pub fn run_jpeg_full_effort_search_for_worker_observed<T>(
             "JPEG full effort execution order: {JPEG_FULL_EFFORT_ORDER:?}; every effort remains required; ties prefer lower effort"
         ));
         let mut best: Option<(T, u8, u64, std::path::PathBuf, String)> = None;
+        let mut best_id = trace::Id::default();
         for effort in JPEG_FULL_EFFORT_ORDER {
             // Pausing here would retain the file guard needed by the outer pause acknowledgment.
             anyhow::ensure!(
@@ -310,6 +392,7 @@ pub fn run_jpeg_full_effort_search_for_worker_observed<T>(
             );
             let candidate = scratch.prepare(effort)?;
             let started = std::time::Instant::now();
+            let trial = Trial::new_at("jxl", "jpeg", started).effort(effort);
             let observation = run(effort, &candidate, &identity)
                 .with_context(|| format!("JPEG full effort search incomplete at e{effort}"))?;
             anyhow::ensure!(
@@ -340,9 +423,12 @@ pub fn run_jpeg_full_effort_search_for_worker_observed<T>(
                 });
             if contender {
                 let candidate_hash = crate::common_utils::calculate_blake3_hash(&candidate)?;
-                verify_reconstruction(&candidate).with_context(|| {
+                let verified = verify_reconstruction(&candidate).with_context(|| {
                     format!("JPEG full effort search incomplete: e{effort} reconstruction")
-                })?;
+                });
+                let id = trial.finish(Some(size), basis.unit(), "verification_failed");
+                verified?;
+                id.proof("jpeg");
                 anyhow::ensure!(
                     std::fs::symlink_metadata(&candidate)?.file_type().is_file()
                         && crate::common_utils::calculate_blake3_hash(&candidate)?
@@ -353,13 +439,26 @@ pub fn run_jpeg_full_effort_search_for_worker_observed<T>(
                     crate::common_utils::calculate_blake3_hash(input)? == identity,
                     "JPEG full effort search incomplete: input changed during e{effort} verification"
                 );
-                if let Some((_, _, _, previous, _)) = best.take() {
+                if let Some((_, _, previous_size, previous, _)) = best.take() {
+                    best_id.reason(if previous_size == size {
+                        "tie_higher_effort"
+                    } else {
+                        "larger"
+                    });
                     scratch
                         .remove(&previous)
                         .context("remove superseded JPEG effort candidate")?;
                 }
+                id.reason("tested");
+                best_id = id;
                 best = Some((observation, effort, size, candidate, candidate_hash));
             } else {
+                let reason = if best.as_ref().is_some_and(|(_, _, n, _, _)| *n == size) {
+                    "tie_higher_effort"
+                } else {
+                    "larger"
+                };
+                let _ = trial.finish(Some(size), basis.unit(), reason);
                 scratch
                     .remove(&candidate)
                     .context("remove larger JPEG effort candidate")?;
@@ -390,6 +489,7 @@ pub fn run_jpeg_full_effort_search_for_worker_observed<T>(
         scratch
             .publish(&candidate)
             .context("publish complete JPEG effort search winner")?;
+        best_id.select("smallest");
         crate::log_detail!(&format!(
             "JPEG full effort selected e{effort}: file={}B, covered=11/11, equivalent_efforts_skipped=0, winning_file_reused=true, basis={basis:?}, measured={size}B; final delivery verification remains required",
             metadata.len()
@@ -502,6 +602,88 @@ fn jpeg_transcode_effort(configured: Option<u8>) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effort_trace_tracks_actual_winner_tie_and_failed_verification() -> anyhow::Result<()> {
+        use anyhow::Context;
+        const CHILD: &str = "PEMIA_TEST_TRACE_EFFORT";
+        if let Ok(mode) = std::env::var(CHILD) {
+            let _capture = trace::capture().context("missing synthetic capture")?;
+            let root = tempfile::tempdir()?;
+            let source = root.path().join("private-fixture");
+            std::fs::write(&source, b"synthetic input")?;
+            let result = run_effort_search_at_distance(
+                &source,
+                &root.path().join("winner"),
+                &[1, 2, 3, 4],
+                Some(0.125),
+                |effort, candidate| {
+                    std::fs::write(candidate, [effort])?;
+                    Ok(())
+                },
+                |()| true,
+                |candidate| {
+                    let e = std::fs::read(candidate)?[0];
+                    anyhow::ensure!(mode != "reject" || e != 3, "private-fixture");
+                    Ok(if e == 2 || e == 3 { 100 } else { 120 })
+                },
+            );
+            if mode == "reject" {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result?.1, 2);
+            }
+            return Ok(());
+        }
+
+        let name = format!(
+            "{}::effort_trace_tracks_actual_winner_tie_and_failed_verification",
+            module_path!()
+        );
+        let (_, name) = name.split_once("::").context("test module path")?;
+        for mode in ["accept", "reject"] {
+            let root = tempfile::tempdir()?;
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", name])
+                .env(CHILD, mode)
+                .env("MFB_HOME_ROOT", root.path())
+                .env("MFB_LOG_DIR", root.path().join("logs"))
+                .env("MFB_INVOCATION_ID", "synthetic")
+                .env("PEMIA_CANDIDATE_TRACE", "1")
+                .output()?;
+            assert!(result.status.success());
+            let stdout = String::from_utf8(result.stdout)?;
+            let payload = stdout
+                .lines()
+                .find_map(|line| line.split_once(trace::PREFIX))
+                .context("worker did not emit a candidate trace")?
+                .1;
+            assert!(!payload.contains("private-fixture"));
+            let route = if mode == "accept" {
+                "encoded"
+            } else {
+                "failed"
+            };
+            let record = trace::for_history(payload, route).context("invalid worker trace")?;
+            let record: serde_json::Value = serde_json::from_str(&record)?;
+            let rows = record["rows"].as_array().context("no candidates")?;
+            assert_eq!(rows[0]["r"], "larger");
+            assert_eq!(rows[1]["d"], 0.125);
+            assert_eq!(rows[1]["b"], 100);
+            if mode == "accept" {
+                assert_eq!(rows.len(), 4);
+                assert_eq!(rows[1]["w"], true);
+                assert_eq!(rows[1]["r"], "smallest");
+                assert_eq!(rows[2]["r"], "tie_higher_effort");
+                assert_eq!(rows[3]["r"], "larger");
+            } else {
+                assert_eq!(rows.len(), 3);
+                assert_eq!(rows[2]["r"], "verification_failed");
+                assert!(rows.iter().all(|row| row["w"] != true));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn jpeg_effort_winner_uses_the_selected_byte_basis() -> anyhow::Result<()> {

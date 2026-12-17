@@ -471,12 +471,15 @@ fn finalize_conversion_output(
                     .map_err(|error| std::io::Error::other(error.to_string()))?;
                 let output_payload = foundation::image::static_payload::measure(candidate)
                     .map_err(|error| std::io::Error::other(error.to_string()))?;
+                foundation::candidate_trace::source_payload(input_payload);
+                foundation::candidate_trace::selected().size_if_missing(output_payload, "payload");
                 if !config.size_policy().fits(output_payload, input_payload) {
                     size_rejection =
                         Some("encoded image payload is outside the active size policy");
                 }
             }
             if size_rejection.is_some() {
+                foundation::candidate_trace::selected().reason("no_saving");
                 foundation::copy_on_skip_or_fail(
                     input_path,
                     config.output_dir.as_deref(),
@@ -498,6 +501,7 @@ fn finalize_conversion_output(
                         ))
                     })?,
                 );
+                foundation::candidate_trace::selected().proof("jpeg");
             }
             Ok(true)
         },
@@ -699,30 +703,28 @@ fn convert_to_jxl(
             .threads(max_threads)
             .fixed_features(config.jxl_fixed_features());
 
-        match compression {
-            CompressionType::Lossless => {
-                builder.distance(0.0);
-            }
-            CompressionType::Lossy => {
-                builder.distance(distance);
-            }
+        let actual_distance = match compression {
+            CompressionType::Lossless => 0.0,
+            CompressionType::Lossy => distance,
             CompressionType::Unknown | CompressionType::JpegReconstruction => {
                 return Err(ImgQualityError::ConversionError(format!(
                     "JXL conversion requires proven source compression semantics: {}",
                     input.display()
                 )));
             }
-        }
+        };
+        builder.distance(actual_distance);
 
         if config.apple_compat() {
             builder.apple_compat(true);
         }
 
         let efforts = foundation::jxl_effort_policy::pixel_effort_candidates();
-        let (status, _) = foundation::jxl_effort_policy::run_effort_search(
+        let (status, _) = foundation::jxl_effort_policy::run_effort_search_at_distance(
             &input_abs,
             &output_abs,
             &efforts,
+            Some(actual_distance),
             |selected, candidate| {
                 let mut command = builder.output(candidate).effort(selected).build();
                 foundation::process_runner::run_command_with_liveness_timeout(

@@ -491,6 +491,10 @@ fn strip_ansi_escapes(input: &str) -> String {
 }
 
 fn push_line<F: FnMut(&str)>(line: &str, stats: &mut ProcessorStats, line_handler: &mut F) {
+    if line.starts_with(foundation::candidate_trace::PREFIX) {
+        line_handler(line.trim_end_matches('\r'));
+        return;
+    }
     let mut line = line.trim_end_matches('\r').to_string();
     if let Some(pos) = line.rfind('\r') {
         line = line[pos + 1..].to_string();

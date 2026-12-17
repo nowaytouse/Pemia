@@ -708,6 +708,7 @@ fn main() -> anyhow::Result<()> {
                     )?,
                 },
                 |file| {
+                    let _candidates = foundation::candidate_trace::capture();
                     let snapshot = foundation::advanced_photos::SourceSnapshot::for_worker(
                         file,
                         Some(("VID", delivery_settings_id(&config, recursive, foundation::runtime_config::active())?)),

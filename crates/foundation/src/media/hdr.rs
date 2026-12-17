@@ -280,10 +280,11 @@ pub fn convert_heic_with_gainmap_to_jxl(
     }
 
     let efforts = crate::jxl_effort_policy::pixel_effort_candidates();
-    let (status, _) = crate::jxl_effort_policy::run_effort_search(
+    let (status, _) = crate::jxl_effort_policy::run_effort_search_at_distance(
         &tmp_file,
         output,
         &efforts,
+        Some(actual_distance),
         |effort, candidate| {
             builder
                 .output(candidate)
@@ -466,10 +467,11 @@ pub fn convert_ultrahdr_jpeg_to_jxl(
     }
 
     let efforts = crate::jxl_effort_policy::pixel_effort_candidates();
-    let (status, _) = crate::jxl_effort_policy::run_effort_search(
+    let (status, _) = crate::jxl_effort_policy::run_effort_search_at_distance(
         &tmp_file,
         output,
         &efforts,
+        Some(actual_distance),
         |effort, candidate| {
             builder
                 .output(candidate)
@@ -566,10 +568,11 @@ pub fn convert_ultrahdr_jpeg_to_jxl_migration(
         crate::jxl_effort_policy::JxlEffortContext::JpegLosslessTranscode,
         selected,
     );
-    let (encode_status, _) = crate::jxl_effort_policy::run_effort_search(
+    let (encode_status, _) = crate::jxl_effort_policy::run_effort_search_at_distance(
         input,
         output,
         &efforts,
+        None,
         |effort, candidate| {
             CjxlBuilder::new()
                 .input(input)

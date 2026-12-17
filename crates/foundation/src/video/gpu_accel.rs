@@ -22,6 +22,7 @@
 //! ```
 
 use crate::builder_base::ToolBuilder;
+use crate::candidate_trace::Trial;
 use crate::{FfmpegBuilder, FfprobeBuilder};
 use chrono::{DateTime, FixedOffset, Utc};
 use std::any::Any;
@@ -2893,6 +2894,16 @@ fn calculate_gpu_warmup_input_size(
     .ok_or_else(|| anyhow::anyhow!("Failed to calculate GPU warmup input size"))
 }
 
+// Report the actual device setting as well as the software CRF coordinate. The GPU
+// probe's measured payload belongs to its sampled timeline only.
+fn gpu_trial(codec: &'static str, encoder: &'static str, crf: f32, args: &[String]) -> Trial {
+    let trial = Trial::new(codec, "gpu").preset(encoder).crf(crf);
+    match args.get(1).and_then(|value| value.parse::<u32>().ok()) {
+        Some(quality) => trial.gpu_q(quality),
+        None => trial,
+    }
+}
+
 fn encode_gpu_warmup(
     input: &std::path::Path,
     output: &std::path::Path,
@@ -2924,6 +2935,7 @@ fn encode_gpu_warmup(
     builder.codec_audio("none").output(&warmup_output);
 
     let mut cmd = builder.build();
+    let trial = gpu_trial(gpu_encoder.codec, gpu_encoder.name, crf, &crf_args);
     let result = cmd.output().context("Failed to run warmup encode")?;
     let size = if result.status.success() {
         crate::stream_size::measure_strict_pure_media(&warmup_output)
@@ -2935,6 +2947,9 @@ fn encode_gpu_warmup(
             String::from_utf8_lossy(&result.stderr)
         ))
     };
+    if let Ok(bytes) = &size {
+        let _ = trial.finish(Some(*bytes), "payload", "tested");
+    }
     crate::media_conversion_gate::delivery_remove_file_or_audit(
         "gpu_warmup_output",
         &warmup_output,
@@ -2997,6 +3012,7 @@ fn encode_gpu_sample(
     let mut cmd = builder.build();
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
+    let trial = gpu_trial(gpu_encoder.codec, gpu_encoder.name, crf, &crf_args);
     let mut child = cmd.spawn().context("Failed to spawn ffmpeg")?;
     let start_time = Instant::now();
 
@@ -3168,7 +3184,9 @@ fn encode_gpu_sample(
     crate::log_detail!(
         &crate::infra::static_logs::messages::MSG_GPU_DONE_TIME.replace("{}", &beijing_time_now())
     );
-    Ok(crate::stream_size::measure_strict_pure_media(output)?.pure_media_size())
+    let size = crate::stream_size::measure_strict_pure_media(output)?.pure_media_size();
+    let _ = trial.finish(Some(size), "payload", "tested");
+    Ok(size)
 }
 
 fn encode_gpu_parallel_probe(
@@ -3188,7 +3206,8 @@ fn encode_gpu_parallel_probe(
             let extra_args = gpu_encoder.extra_args();
             let input_path = input.to_path_buf();
             let output_path = output.with_extension(format!("tmp{i}.mp4"));
-            let encoder_name = gpu_encoder.name.to_string();
+            let encoder_name = gpu_encoder.name;
+            let codec = gpu_encoder.codec;
             let sample_dur = actual_sample_duration;
 
             Ok(thread::spawn(move || {
@@ -3200,7 +3219,7 @@ fn encode_gpu_parallel_probe(
                     .arg("-t")
                     .arg(format!("{sample_dur}"))
                     .input(&input_path)
-                    .vcodec_str(&encoder_name);
+                    .vcodec_str(encoder_name);
 
                 for arg in &crf_args {
                     builder.arg(arg);
@@ -3212,6 +3231,7 @@ fn encode_gpu_parallel_probe(
                 builder.codec_audio("none").output(&output_path);
 
                 let mut cmd = builder.build();
+                let trial = gpu_trial(codec, encoder_name, crf, &crf_args);
                 let result = cmd.output();
 
                 let size = match result {
@@ -3229,6 +3249,9 @@ fn encode_gpu_parallel_probe(
                     Err(e) => Err(anyhow::anyhow!("{e}")),
                 };
 
+                if let Ok(bytes) = &size {
+                    let _ = trial.finish(Some(*bytes), "payload", "tested");
+                }
                 crate::media_conversion_gate::delivery_remove_file_or_audit(
                     "gpu_probe_output",
                     &output_path,

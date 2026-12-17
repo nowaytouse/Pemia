@@ -27,6 +27,7 @@ use foundation::avif_quality_search::{
     AVIF_HANDOFF_QUALITY_FLOOR as JXL_AVIF_HANDOFF_QUALITY_FLOOR,
     search_highest_fitting_avif_quality_with,
 };
+use foundation::candidate_trace::{self as trace, Trial};
 use foundation::fast_img_store::{
     AvifEncoderInvocation, JpegEncoderInvocation, ReconstructedJpegExecution,
 };
@@ -198,6 +199,7 @@ impl PixelAudit {
         .map_err(std::io::Error::other)?
         {
             PixelDiffResult::Match => {
+                trace::selected().proof("bounded");
                 tracing::info!(
                     contract = "bounded_lossy_jxl",
                     "Final JXL display samples verified; original retained"
@@ -254,6 +256,7 @@ pub fn image_payload_sizes(source: &Path, staged: &Path) -> std::io::Result<(u64
         )))
     };
     let input = measure(source)?;
+    trace::source_payload(input);
     let output = measure(staged)?;
     if input == 0 || output == 0 {
         return Err(std::io::Error::other(
@@ -317,6 +320,7 @@ fn check_staged_image_size(
         options
     };
     let (input_payload, output_payload) = image_payload_sizes(source.payload, candidate)?;
+    trace::selected().size_if_missing(output_payload, "payload");
     let mut result = check_size_tolerance(
         input,
         candidate,
@@ -390,8 +394,10 @@ fn commit_with_size_check(
             rejected = check_staged_image_size(source, candidate, options, format_label)?;
             Ok(rejected.is_none())
         },
-    )?;
+    ).inspect_err(|_| trace::selected().reason("verification_failed"))?;
     if let Some(skipped) = rejected {
+        trace::selected().size_if_missing(output_size, "file");
+        trace::selected().reason("no_saving");
         return Ok(CommitOutcome::Skipped(skipped));
     }
     if !committed {
@@ -541,12 +547,15 @@ fn finalize_fallback_jxl(
     input_size: u64,
     options: &ConvertOptions,
     label: &str,
+    trial: Trial,
 ) -> Result<TaskResult> {
     let output_size = fs::metadata(temp_output)?.len();
+    let id = trial.finish(Some(output_size), "file", "verification_failed");
     if let Err(e) = verify_jxl_health(temp_output) {
         cleanup_temp_output(temp_output, input);
         return Err(e);
     }
+    id.select("tested");
     finalize_with_size_check(
         input,
         temp_output,
@@ -646,6 +655,11 @@ fn perform_icc_d50_retry(
     };
     let patched_icc_path = patched_icc.as_ref().map(tempfile::NamedTempFile::path);
 
+    let trial = effort_plan.first().map(|plan| {
+        Trial::new("jxl", "retry")
+            .effort(plan.effort())
+            .distance(actual_dist)
+    });
     let retry_out = run_direct_jxl_encode_with_policy(
         actual_input,
         temp_output,
@@ -658,6 +672,9 @@ fn perform_icc_d50_retry(
     );
     match &retry_out {
         Ok(o) if o.status.success() => {
+            if let Some(trial) = trial {
+                trial.finish(None, "file", "tested").select("tested");
+            }
             log_detail!(foundation::infra::static_logs::messages::ICC_PATCH_SUCCESS);
         }
         Ok(o) => {
@@ -735,6 +752,9 @@ fn try_pipeline_recovery_fallbacks(context: JxlRecoveryFallbackContext<'_>) -> F
         );
 
         record_media_repair("imagemagick");
+        let trial = Trial::new("jxl", "retry")
+            .effort(actual_eff)
+            .distance(actual_dist);
         if foundation::jxl_utils::try_imagemagick_fallback_with_effort(
             input,
             temp_output,
@@ -752,6 +772,7 @@ fn try_pipeline_recovery_fallbacks(context: JxlRecoveryFallbackContext<'_>) -> F
                 input_size,
                 options,
                 "(grayscale ICC fix)",
+                trial,
             ));
         }
     }
@@ -761,6 +782,9 @@ fn try_pipeline_recovery_fallbacks(context: JxlRecoveryFallbackContext<'_>) -> F
     // the health and size checks.
     let try_imagemagick_fallback = || {
         record_media_repair("imagemagick");
+        let trial = Trial::new("jxl", "retry")
+            .effort(actual_eff)
+            .distance(actual_dist);
         if foundation::jxl_utils::try_imagemagick_fallback_with_effort(
             input,
             temp_output,
@@ -778,6 +802,7 @@ fn try_pipeline_recovery_fallbacks(context: JxlRecoveryFallbackContext<'_>) -> F
                 input_size,
                 options,
                 "(imagemagick fallback)",
+                trial,
             )))
         } else {
             None
@@ -835,6 +860,9 @@ fn try_pipeline_recovery_fallbacks(context: JxlRecoveryFallbackContext<'_>) -> F
                     .apple_compat(options.apple_compat());
                 apply_jxl_color_info(&mut cjxl_builder, Some(color_for_precision));
 
+                let trial = Trial::new("jxl", "retry")
+                    .effort(actual_eff)
+                    .distance(actual_dist);
                 let cjxl_result = cjxl_builder
                     .build()
                     .stdin(ffmpeg_stdout)
@@ -928,10 +956,12 @@ fn try_pipeline_recovery_fallbacks(context: JxlRecoveryFallbackContext<'_>) -> F
                                     .into()));
                                 }
                             };
+                            let id = trial.finish(Some(output_size), "file", "verification_failed");
                             if let Err(e) = verify_jxl_health(temp_output) {
                                 cleanup_temp_output(temp_output, input);
                                 return FallbackResult::Finalized(Err(e));
                             }
+                            id.select("tested");
                             return FallbackResult::Finalized(finalize_with_size_check(
                                 input,
                                 temp_output,
@@ -945,6 +975,7 @@ fn try_pipeline_recovery_fallbacks(context: JxlRecoveryFallbackContext<'_>) -> F
                             ));
                         }
 
+                        drop(trial);
                         let line = format!(
                             "FFmpeg pipeline failed for file: {} (ffmpeg: {}, cjxl: {})",
                             input.display(),
@@ -965,6 +996,7 @@ fn try_pipeline_recovery_fallbacks(context: JxlRecoveryFallbackContext<'_>) -> F
                         FallbackResult::Exhausted(original_result)
                     }
                     Err(e) => {
+                        drop(trial);
                         let line = format!(" Failed to start cjxl process: {e}");
                         log_detail!(&line);
                         log_detail!(
@@ -1291,10 +1323,11 @@ pub fn convert_to_jxl(
         ));
     }
 
-    let result = foundation::jxl_effort_policy::run_effort_search(
+    let result = foundation::jxl_effort_policy::run_effort_search_at_distance(
         &actual_input,
         &temp_output,
         &efforts,
+        Some(actual_dist),
         |effort, output| {
             run_direct_jxl_encode_with_effort(
                 &actual_input,
@@ -1404,6 +1437,8 @@ pub fn convert_to_jxl(
                             "Cannot explore JXL without a pure candidate payload measurement: {error}"
                         ))
                     })?;
+                trace::source_payload(input_payload_size);
+                trace::selected().size_if_missing(output_payload_size, "payload");
                 if SizePolicy::SEARCH_TARGET.fits(output_payload_size, input_payload_size) {
                     log_detail!(&format!(
                         "JXL d=0 meets the search target ({output_payload_size}B < \
@@ -1430,6 +1465,7 @@ pub fn convert_to_jxl(
             };
 
             if allow_handoff && explore_result.is_none() {
+                trace::selected().reason("oversize");
                 if let Some(output_size) = try_jxl_pre_avif_fallback(
                     input,
                     &actual_input,
@@ -1867,12 +1903,20 @@ fn run_cjxl_jpeg_encode_with_effort(
     allow_jpeg_reconstruction: Option<u8>,
     effort: u8,
     observation: JpegInvocationObservation<'_>,
+    mut trial: Option<&mut Trial>,
 ) -> anyhow::Result<JpegEncodeOutput> {
+    let mut first_attempt = true;
     let run = |selected_effort: u8,
                _allow_expert: bool,
                apple_compat: bool|
      -> anyhow::Result<JpegEncodeOutput> {
         use anyhow::Context;
+        if !first_attempt && let Some(active) = trial.as_deref_mut() {
+            // The previous invocation failed. Attribute the retry to its
+            // effective effort, even when compatibility required E11 -> E10.
+            *active = Trial::new("jxl", "retry").effort(selected_effort);
+        }
+        first_attempt = false;
         let mut builder = foundation::CjxlBuilder::new();
         builder
             .input(input)
@@ -2042,6 +2086,7 @@ impl JpegSearch {
             None,
             effort,
             JpegInvocationObservation::Disabled,
+            None,
         )?;
         anyhow::ensure!(
             result.process.status.success(),
@@ -2135,6 +2180,7 @@ fn run_cjxl_jpeg_full_effort_search(
                         None,
                         effort,
                         invocation_observation,
+                        None,
                     )?;
                     if !observation.process.status.success() {
                         return Err(jpeg_candidate_failure(&observation.process));
@@ -2382,7 +2428,8 @@ pub fn prepare_existing_jxl(
         digests.input_blake3 == reconstructed_jpeg_blake3,
         "reconstructed JPEG changed before searching JPEG efforts"
     );
-    verify_existing_jxl_candidate(input, jpeg.path(), &output)?;
+    verify_existing_jxl_candidate(input, jpeg.path(), &output)
+        .inspect_err(|_| trace::selected().reason("verification_failed"))?;
     let basis = foundation::jxl_effort_policy::JxlSizeBasis::for_conversion(options);
     let candidate_size = basis.measure(&output)?;
     let keep = candidate_size >= basis.measure(input)?
@@ -2392,6 +2439,7 @@ pub fn prepare_existing_jxl(
         "existing JXL changed during normalization"
     );
     if keep {
+        trace::selected().reason("no_saving");
         Ok(ExistingJxlCandidate::Keep(format!(
             "existing JXL verified; full E1–E11 winner is not smaller ({candidate_size} B)"
         )))
@@ -2634,10 +2682,11 @@ fn run_cjxl_jpeg_encode_with_plan_observed(
             } else {
                 vec![*effort]
             };
-            foundation::jxl_effort_policy::run_effort_search(
+            foundation::jxl_effort_policy::run_effort_search_observed(
                 input,
                 temp_output,
                 &efforts,
+                foundation::jxl_effort_policy::JxlSizeBasis::Codestream,
                 |selected, candidate| {
                     let reserved = search
                         .orientation_reference
@@ -2650,6 +2699,7 @@ fn run_cjxl_jpeg_encode_with_plan_observed(
                                 .open(candidate)
                         })
                         .transpose()?;
+                    let mut trial = Trial::new("jxl", "jpeg").effort(selected);
                     let observation = run_cjxl_jpeg_encode_with_effort(
                         input,
                         candidate,
@@ -2662,13 +2712,14 @@ fn run_cjxl_jpeg_encode_with_plan_observed(
                         } else {
                             JpegInvocationObservation::Disabled
                         },
+                        Some(&mut trial),
                     )?;
                     if observation.process.status.success()
                         && let Some(mut file) = reserved
                     {
                         search.apply_orientation(&mut file, options, max_threads, selected)?;
                     }
-                    Ok(observation)
+                    Ok((observation, trial))
                 },
                 |observation| observation.process.status.success(),
                 |candidate| {
@@ -3079,11 +3130,13 @@ fn commit_jpeg_to_jxl_success(
         JpegTranscodeProof::BitstreamReconstruction => {
             if let Err(e) = foundation::fast_img::verify_jxl_roundtrip_integrity(input, temp_output)
             {
+                trace::selected().reason("verification_failed");
                 cleanup_temp_output(temp_output, input);
                 return Err(ImgQualityError::ConversionError(format!(
                     "JPEG reconstruction proof failed before metadata commit: {e}"
                 )));
             }
+            trace::selected().proof("jpeg");
         }
         JpegTranscodeProof::PixelEquivalence => unreachable!("rejected above"),
     }
@@ -5243,6 +5296,7 @@ fn try_jxl_to_avif_extreme_handoff(
         })?;
     let mut last_error = None;
     let mut best_probe = None;
+    let mut best_probe_id = trace::Id::default();
     let (quality, probe_count) = search_highest_fitting_avif_quality_with(
         input_payload_size,
         (options.flags.contains(ConvertFlags::IMAGE_PAYLOAD_ONLY)
@@ -5257,6 +5311,9 @@ fn try_jxl_to_avif_extreme_handoff(
             let probe_path = reuse_context
                 .as_ref()
                 .map(|(scratch, _)| scratch.path().join(format!("probe-{quality}.avif")));
+            let trial = Trial::new("avif", "avif")
+                .quality(quality)
+                .speed(AVIFENC_PRODUCTION_SPEED);
             match avif_quality_probe(
                 input,
                 encoder_input,
@@ -5278,16 +5335,23 @@ fn try_jxl_to_avif_extreme_handoff(
                 Ok((temp_path, output_size)) => {
                     let payload_result =
                         measure_avif_probe_payload(&temp_path, quality, output_size);
+                    let id = trial.finish(
+                        payload_result.as_ref().ok().copied(),
+                        "payload",
+                        "verification_failed",
+                    );
                     // Retain the highest fitting quality or, if none fit, the
                     // smallest verified excess. Neither uses the delivery budget.
                     let retain = payload_result.as_ref().is_ok_and(|&payload| {
                         let missed = !SizePolicy::SEARCH_TARGET.fits(payload, input_payload_size);
+                        id.reason(if missed { "oversize" } else { "lower_quality" });
                         let growth = payload.saturating_sub(input_payload_size);
                         let rank = (missed, growth, std::cmp::Reverse(quality));
                         if best_probe.is_some_and(|best| rank >= best) {
                             return false;
                         }
                         best_probe = Some(rank);
+                        best_probe_id = id;
                         true
                     });
                     if let (Ok(payload_size), Some((key, hash))) = (&payload_result, reuse_decision)
@@ -5386,6 +5450,7 @@ fn try_jxl_to_avif_extreme_handoff(
         return jxl_avif_handoff_exhausted_result(input, input_size, options);
     }
 
+    let mut reencode = None;
     let (avif_temp_output, avif_size) = if let Some(path) = reused {
         let size = fs::metadata(&path)?.len();
         log_detail!(&format!(
@@ -5393,6 +5458,12 @@ fn try_jxl_to_avif_extreme_handoff(
         ));
         (path, size)
     } else {
+        best_probe_id.reason("superseded");
+        reencode = Some(
+            Trial::new("avif", "final")
+                .quality(quality)
+                .speed(AVIFENC_PRODUCTION_SPEED),
+        );
         match convert_to_avif_probe_from_encoder_input_with_speed_and_state(
             input,
             encoder_input,
@@ -5418,18 +5489,27 @@ fn try_jxl_to_avif_extreme_handoff(
         identity.validate_inputs()?;
         identity.validate_sidecar_association()?;
     }
-    let avif_payload_size =
-        foundation::image::static_payload::heif(&avif_temp_output).map_err(|error| {
-            ImgQualityError::ConversionError(format!(
-                "Final AVIF payload measurement failed without complete-file fallback: {error}"
-            ))
-        })?;
+    let payload = foundation::image::static_payload::heif(&avif_temp_output);
+    let finalist = reencode.map_or(best_probe_id, |trial| {
+        trial.finish(
+            payload.as_ref().ok().copied(),
+            "payload",
+            "verification_failed",
+        )
+    });
+    let avif_payload_size = payload.map_err(|error| {
+        finalist.reason("verification_failed");
+        ImgQualityError::ConversionError(format!(
+            "Final AVIF payload measurement failed without complete-file fallback: {error}"
+        ))
+    })?;
     if (options.flags.contains(ConvertFlags::IMAGE_PAYLOAD_ONLY)
         || !options.require_output_delivery())
         && !options
             .effective_size_policy()
             .fits(avif_payload_size, input_payload_size)
     {
+        finalist.reason("oversize");
         foundation::media_conversion_gate::delivery_jxl_path_fallback_audit(
             "jxl_to_avif_extreme_final_size_drift",
             input,
@@ -5442,6 +5522,11 @@ fn try_jxl_to_avif_extreme_handoff(
 
     let output = get_output_path(input, EXT_AVIF, options)?;
     drop(jxl_guard);
+    finalist.select(if missed_target {
+        "smallest"
+    } else {
+        "highest_quality"
+    });
     let selection = avif_handoff_selection_label(quality);
     let extra_info =
         format!("(JXL exhausted; AVIF {selection} q={quality}, speed=0, probes={probe_count})");
@@ -5457,6 +5542,7 @@ fn try_jxl_to_avif_extreme_handoff(
     ) {
         Ok(result) => Ok(result),
         Err(error) => {
+            finalist.reason("verification_failed");
             drop(avif_guard);
             foundation::media_conversion_gate::delivery_jxl_path_fallback_audit(
                 "jxl_to_avif_extreme_finalization_failed",
@@ -5500,8 +5586,10 @@ fn try_jxl_pre_avif_fallback(
             ))
         })?;
 
+    let mut probe_id = trace::Id::default();
     match probe_jxl_pre_avif_fallback_with(input_payload_size, |distance| {
-        encode_jxl_probe_to_output(JxlProbeContext {
+        let trial = Trial::new("jxl", "retry").effort(effort).distance(distance);
+        let payload = encode_jxl_probe_to_output(JxlProbeContext {
             input,
             actual_input,
             output: &candidate_output,
@@ -5512,7 +5600,9 @@ fn try_jxl_pre_avif_fallback(
             icc_path,
             color_info,
             stage_label: "Pre-AVIF fallback probe",
-        })
+        })?;
+        probe_id = trial.finish(Some(payload), "payload", "oversize");
+        Ok(payload)
     }) {
         Ok(output_size) => {
             let Some(output_size) = output_size else {
@@ -5534,6 +5624,7 @@ fn try_jxl_pre_avif_fallback(
             );
             foundation::io_utils::robust_move(&candidate_output, jxl_temp_output)
                 .map_err(|e| ImgQualityError::ConversionError(e.to_string()))?;
+            probe_id.select("fits");
             Ok(Some(fs::metadata(jxl_temp_output)?.len()))
         }
         Err(error) => {
@@ -5819,10 +5910,11 @@ pub fn convert_to_jxl_matched(
         max_threads
     ));
 
-    let result = foundation::jxl_effort_policy::run_effort_search(
+    let result = foundation::jxl_effort_policy::run_effort_search_at_distance(
         input,
         &temp_output,
         &efforts,
+        Some(actual_dist),
         |effort, candidate| {
             run_direct_jxl_encode_with_effort(
                 input,
@@ -6221,6 +6313,43 @@ impl JxlProbeRunner {
         Ok(())
     }
 
+    // Keep the timer outside both branches so a cache hit reports its actual
+    // revalidation cost, never a second encoder launch or copied duration.
+    fn run_traced(
+        &mut self,
+        context: JxlProbeContext<'_>,
+        retain: bool,
+        input_size: u64,
+    ) -> std::result::Result<(u64, trace::Id), String> {
+        let before = self.reuse_hits;
+        let started = std::time::Instant::now();
+        let result = self.run(context, retain);
+        let phase = if self.reuse_hits > before {
+            "reuse"
+        } else {
+            "distance"
+        };
+        let trial = Trial::new_at("jxl", phase, started)
+            .effort(context.effort)
+            .distance(context.distance);
+        match result {
+            Ok(size) => {
+                let reason = match (SizePolicy::SEARCH_TARGET.fits(size, input_size), retain) {
+                    (false, _) => "oversize",
+                    (true, true) => "screened",
+                    (true, false) => "lower_quality",
+                };
+                Ok((size, trial.finish(Some(size), "payload", reason)))
+            }
+            Err(error) => {
+                if self.fatal_error.is_some() {
+                    let _ = trial.finish(None, "payload", "verification_failed");
+                }
+                Err(error)
+            }
+        }
+    }
+
     fn run(
         &mut self,
         context: JxlProbeContext<'_>,
@@ -6594,21 +6723,24 @@ fn try_explore_jxl_distance_in_domain(
             let candidate_output =
                 foundation::path_safety::isolated_temp_path_for_search(temp_output)
                     .map_err(|e| e.to_string())?;
-            let result = probes.run(
-                JxlProbeContext {
-                    input,
-                    actual_input,
-                    output: &candidate_output,
-                    distance,
-                    effort: exploration_effort,
-                    max_threads,
-                    flags: options.flags,
-                    icc_path,
-                    color_info,
-                    stage_label: "Screening probe",
-                },
-                true,
-            );
+            let result = probes
+                .run_traced(
+                    JxlProbeContext {
+                        input,
+                        actual_input,
+                        output: &candidate_output,
+                        distance,
+                        effort: exploration_effort,
+                        max_threads,
+                        flags: options.flags,
+                        icc_path,
+                        color_info,
+                        stage_label: "Screening probe",
+                    },
+                    true,
+                    input_size,
+                )
+                .map(|(size, _)| size);
             if result.is_err() {
                 foundation::media_conversion_gate::delivery_remove_file_or_audit(
                     "jxl failed screening probe candidate cleanup",
@@ -6645,6 +6777,7 @@ fn try_explore_jxl_distance_in_domain(
         u64,
         std::path::PathBuf,
     )> = None;
+    let mut best_id = trace::Id::default();
     let mut promoted_distances = Vec::with_capacity(screening.finalists.len());
     let mut measurements: Vec<_> = screening
         .screened_candidates
@@ -6674,7 +6807,7 @@ fn try_explore_jxl_distance_in_domain(
         let candidate_output = foundation::path_safety::isolated_temp_path_for_search(temp_output)
             .map_err(|e| ImgQualityError::ConversionError(e.to_string()))?;
 
-        let finalist_result = probes.run(
+        let finalist_result = probes.run_traced(
             JxlProbeContext {
                 input,
                 actual_input,
@@ -6688,11 +6821,12 @@ fn try_explore_jxl_distance_in_domain(
                 stage_label: "Finalist encode",
             },
             false,
+            input_size,
         );
         total_iterations = total_iterations.saturating_add(1);
 
         match finalist_result {
-            Ok(size) => {
+            Ok((size, id)) => {
                 measurements.push((finalist.distance, size));
                 log_detail!(&verified_jxl_payload_detail(
                     "finalist",
@@ -6713,6 +6847,7 @@ fn try_explore_jxl_distance_in_domain(
                 });
 
                 if replace_best {
+                    best_id = id;
                     if let Some((_, _, old_path)) =
                         best_final.replace((finalist, size, candidate_output.clone()))
                     {
@@ -6802,7 +6937,7 @@ fn try_explore_jxl_distance_in_domain(
                 foundation::path_safety::isolated_temp_path_for_search(temp_output)
                     .map_err(|e| ImgQualityError::ConversionError(e.to_string()))?;
 
-            let refinement_result = probes.run(
+            let refinement_result = probes.run_traced(
                 JxlProbeContext {
                     input,
                     actual_input,
@@ -6816,12 +6951,13 @@ fn try_explore_jxl_distance_in_domain(
                     stage_label: "Quality-boundary refinement",
                 },
                 false,
+                input_size,
             );
             refinement_iterations += 1;
             total_iterations = total_iterations.saturating_add(1);
 
             match refinement_result {
-                Ok(size) => {
+                Ok((size, id)) => {
                     measurements.push((candidate_distance, size));
                     let detail = verified_jxl_payload_detail(
                         "refinement",
@@ -6846,6 +6982,7 @@ fn try_explore_jxl_distance_in_domain(
                         ));
                         accepted_distance = candidate_distance;
                         accepted_size = size;
+                        best_id = id;
                         // Move the new best to temp_output
                         foundation::media_conversion_gate::delivery_remove_file_or_audit(
                             "jxl continued best candidate commit pre-clean",
@@ -6923,6 +7060,8 @@ fn try_explore_jxl_distance_in_domain(
         foundation::log_detail!(&accepted);
     }
     log.push(accepted);
+    trace::selected().reason("oversize");
+    best_id.select("highest_quality");
     let result = foundation::jxl_explorer::JxlExploreResult {
         encoder_domain: foundation::exploration_policy::EncoderDomain::jxl(exploration_effort),
         outcome: foundation::exploration_policy::ExplorationOutcome::ExploredOptimized,
@@ -8932,6 +9071,7 @@ exit 1
                 None,
                 effort,
                 JpegInvocationObservation::Disabled,
+                None,
             )?
             .process;
             anyhow::ensure!(
@@ -9068,6 +9208,7 @@ exit 1
                 None,
                 effort,
                 JpegInvocationObservation::Disabled,
+                None,
             )?
             .process;
             anyhow::ensure!(
