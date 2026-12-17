@@ -637,6 +637,8 @@
   "history.file_failure.retry.unknown": "这条记录不足以判断重试是否有效。",
   "history.file_failure.reason.gif_missing_end_code": "GIF 有一帧缺少 LZW 结束码，无法确认图像数据完整。已保留原件。",
   "history.file_failure.reason.gif_trailing_data": "GIF 结束标记后还有额外数据。为避免丢失这部分内容，已保留原件。",
+  "history.file_failure.reason.gif_invalid": "无法判断 GIF 是否包含动画，已保留原件。",
+  "history.file_failure.reason.regular_scope_probe_failed": "无法判断常规模式能否处理该文件，已保留原件。",
   "history.file_failure.reason.gif_palette_index": "GIF 有一帧引用了调色板中不存在的颜色。已保留原件。",
   "history.file_failure.retry.gif_invalid_frame": "请重新获取完整文件，或另存一份 GIF，确认动效和透明度后再处理副本。",
   "history.file_failure.retry.gif_trailing_data": "请保留原件，确认尾部数据的用途。仅需要动图时，可另存一份 GIF 后处理副本。",
@@ -787,6 +789,7 @@
   "history.status.cancelled": "已取消",
   "history.status.completed": "处理完成",
   "history.status.failed": "因错误停止",
+  "history.status.inventory_gif_trailing_data": "扫描中止 · GIF 结束标记后有额外数据",
   "history.status.file_failures": "存在文件失败",
   "history.status.incomplete": "记录不完整",
   "history.status.legacy": "旧版记录",
@@ -1529,5 +1532,5 @@
   "helpguide.firstRun.3.title": "3　什么时候需要新任务？",
   "helpguide.firstRun.3.body": "首次从常规切到高级，或更改范围后，请新建任务。只在继续同一次中断的高级任务时复用匹配的进度。\n\n互斥按文件内容判断。即使选择本地分发，常规 IMG 或 Apple 归档 VID 能处理的文件也会被排除，包括从未处理、上次失败或仅能原格式导入照片的文件。要重试常规失败项，请单独选择这些文件，取消互斥并新建任务。",
   "helpguide.firstRun.4.title": "4　核对实际操作与结果",
-  "helpguide.firstRun.4.body": "运行后点「本次设置」，核对处理范围、编码工具和修复权限。高级 IMG 的重试或修复次数按操作统计，不代表成功修复的文件数。\n\n「忽略」可能是互斥生效。「跳过」请看保留原因。「失败」或核验未完成时，保留原件和输出，查看处理记录。确认交付前不要手动清理来源。"
+  "helpguide.firstRun.4.body": "运行后点「本次设置」，核对处理范围、编码工具和修复权限。高级 IMG 的重试或修复次数按操作统计，不代表成功修复的文件数。\n\n「忽略」可能是互斥生效。「跳过」请看保留原因。若 GIF 结束标记后有无法识别的数据，默认保留原件，将该文件记为失败，继续扫描其他文件。选择「遇到首个失败后停止后续处理」时，扫描会在这里中止。「失败」或核验未完成时，保留原件和输出，查看处理记录。确认交付前不要手动清理来源。"
 }

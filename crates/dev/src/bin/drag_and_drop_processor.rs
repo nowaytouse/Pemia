@@ -1229,10 +1229,10 @@ fn child_result_needs_error(
 }
 
 fn routing_fail_fast(args: &Args, image: BatchErrorMode, video: BatchErrorMode) -> bool {
-    match args.mode {
-        LaunchMode::Videos => video.is_fail_fast(),
-        LaunchMode::Auto => image.is_fail_fast() && video.is_fail_fast(),
-        _ => image.is_fail_fast(),
+    match processing_filter(args) {
+        ProcessingFilter::VideosOnly => video.is_fail_fast(),
+        ProcessingFilter::ImagesOnly => image.is_fail_fast(),
+        ProcessingFilter::Both => image.is_fail_fast() && video.is_fail_fast(),
     }
 }
 
@@ -1245,7 +1245,11 @@ fn batch_result_line(media: &str, stats: &ProcessorStats) -> String {
     if stats.only_prelaunch_rejections {
         payload.insert(
             "admission".to_owned(),
-            serde_json::json!("rejected_before_spawn"),
+            serde_json::json!(if stats.failed == 1 && stats.ignored == 0 {
+                "rejected_before_spawn"
+            } else {
+                "inventory"
+            }),
         );
     }
     payload.insert("schema_version".to_owned(), serde_json::json!(1));
@@ -1629,7 +1633,11 @@ fn resolve_planned_output(output: &Path) -> Result<PathBuf> {
     Ok(fs::canonicalize(&existing)?.join(suffix))
 }
 
-fn scan_standard_inputs(plans: &[Args], session: Option<&AppSession>) -> Result<Vec<ContentScan>> {
+fn scan_standard_inputs(
+    plans: &[Args],
+    session: Option<&AppSession>,
+    fail_fast: bool,
+) -> Result<Vec<ContentScan>> {
     if plans.is_empty() {
         return Ok(Vec::new());
     }
@@ -1654,6 +1662,7 @@ fn scan_standard_inputs(plans: &[Args], session: Option<&AppSession>) -> Result<
                 args.inputs.first().context("input required")?,
                 processing_filter(args),
                 scoped.as_ref().map(|s| s.session_audit()),
+                fail_fast,
                 || progress.inspected_file(),
             )?;
             completed += 1;
@@ -1815,7 +1824,7 @@ fn bind_scanned_sources(
         let sources = match entry.route {
             ScanRoute::Image => &mut image_sources,
             ScanRoute::Video => &mut video_sources,
-            ScanRoute::Sidecar | ScanRoute::CopyOnly => continue,
+            ScanRoute::Unclassified | ScanRoute::Sidecar | ScanRoute::CopyOnly => continue,
         };
         let path = entry.source.path();
         anyhow::ensure!(
@@ -1836,7 +1845,7 @@ fn bind_scanned_sources(
         xmp_sources.keys().copied(),
         scan.entries
             .iter()
-            .filter(|entry| matches!(entry.route, ScanRoute::Image | ScanRoute::Video))
+            .filter(|entry| entry.route.is_media())
             .map(|entry| entry.source.path()),
     );
     let aae_index = PlannedSidecarIndex::new(
@@ -1844,7 +1853,7 @@ fn bind_scanned_sources(
         aae_sources.keys().copied(),
         scan.entries
             .iter()
-            .filter(|entry| matches!(entry.route, ScanRoute::Image | ScanRoute::Video))
+            .filter(|entry| entry.route.is_media())
             .map(|entry| entry.source.path()),
     );
     commands
@@ -1894,6 +1903,9 @@ fn plan_routed_pipeline_commands_unbound(
     _fail_fast: bool,
 ) -> Result<Vec<LaunchCommand>> {
     let target = args.inputs.first().context("input required")?;
+    if scan.img_count == 0 && scan.vid_count == 0 && scan.probe_failures > 0 {
+        return Ok(Vec::new());
+    }
     if fs::metadata(target)?.is_file() {
         return plan_cli_invocations(args, project_root, None);
     }
@@ -2029,7 +2041,7 @@ fn run_post_adjacent_steps(
 fn excluded_entire_input(plan: &Args, scan: &ContentScan) -> bool {
     !plan.resume
         && !plan.retry
-        && (scan.excluded_regular_count > 0 || scan.regular_probe_failures > 0)
+        && (scan.excluded_regular_count > 0 || scan.probe_failures > 0)
         && scan.img_count == 0
         && scan.vid_count == 0
 }
@@ -2042,11 +2054,11 @@ fn resumed_photos_selection<'a>(plan: &Args, scan: &'a ContentScan) -> Option<BT
             .iter()
             .filter(|entry| {
                 entry.selected
-                    && !entry.regular_probe_failed
+                    && entry.probe_failure.is_none()
                     && match entry.route {
                         ScanRoute::Image => filter.accepts_image(),
                         ScanRoute::Video => filter.accepts_video(),
-                        ScanRoute::Sidecar | ScanRoute::CopyOnly => false,
+                        ScanRoute::Unclassified | ScanRoute::Sidecar | ScanRoute::CopyOnly => false,
                     }
             })
             .map(|entry| entry.relative_path.as_os_str())
@@ -3772,6 +3784,7 @@ fn run_drag_drop_inner(
     draw_banner(env!("CARGO_PKG_VERSION"));
 
     let (image_error_mode, video_error_mode) = standard_error_modes(args)?;
+    let fail_fast = routing_fail_fast(args, image_error_mode, video_error_mode);
 
     if let Some(marker) = fast_img_cleanup_recovery_for_run(args)? {
         // Explicit cleanup recovery is already scoped to the saved delivery;
@@ -3821,7 +3834,7 @@ fn run_drag_drop_inner(
     let _input_locks = acquire_standard_input_locks(args, dir_lock)?;
     let scans =
         if !args.dry_run && !args.inputs.is_empty() && mode_uses_standard_pipeline(&args.mode) {
-            scan_standard_inputs(plans, session)?
+            scan_standard_inputs(plans, session, fail_fast)?
         } else {
             Vec::new()
         };
@@ -3917,7 +3930,6 @@ fn run_drag_drop_inner(
     }
 
     let error_mode = BatchErrorMode::current();
-    let fail_fast = routing_fail_fast(args, image_error_mode, video_error_mode);
     let mut command_groups = if !scans.is_empty() {
         plans
             .iter()
@@ -3957,28 +3969,38 @@ fn run_drag_drop_inner(
     if foundation::delivery_codec_strategy::exclude_regular() {
         let scope = serde_json::json!({
             "excluded": scans.iter().map(|s| s.excluded_regular_count).sum::<usize>(),
-            "failed": scans.iter().map(|s| s.regular_probe_failures).sum::<usize>(),
+            "failed": scans.iter().map(|s| s.probe_failures).sum::<usize>(),
             "selected": scans.iter().map(|s| s.img_count + s.vid_count).sum::<usize>(),
         });
         println!("PEMIA_ADVANCED_SCOPE={scope}");
     }
     for (plan, scan) in plans.iter().zip(&scans) {
-        if scan.excluded_regular_count > 0 || scan.regular_probe_failures > 0 {
+        if scan.excluded_regular_count > 0 || scan.probe_failures > 0 {
             let stats = ProcessorStats {
                 ignored: scan.excluded_regular_count,
-                failed: scan.regular_probe_failures,
-                reported: [true; 4],
-                unprocessed: Some(0),
-                ..ProcessorStats::default()
+                failed: scan.probe_failures,
+                ..ProcessorStats::prelaunch_rejection()
             };
             let media = if processing_filter(plan) == ProcessingFilter::VideosOnly {
                 ResultMedia::Vid
             } else {
                 ResultMedia::Img
             };
+            println!("{}", batch_result_line(media.key(), &stats));
             media.record(&mut summary, &stats);
+            for entry in &scan.entries {
+                let Some(code) = entry.probe_failure else {
+                    continue;
+                };
+                let path = entry.source.path().display().to_string();
+                summary.failed_file_names.push(path.clone());
+                summary.inventory_failures.insert(path, code);
+                eprintln!(
+                    "[FAIL] Inventory rejected one source before encoding, retained ({code})"
+                );
+            }
             println!(
-                "[POLICY] Advanced processing excluded {} inputs covered by regular processing, scope inspection failures={}",
+                "[POLICY] Inputs covered by regular processing and excluded={}, inventory failures={}",
                 stats.ignored, stats.failed
             );
         }
@@ -11269,7 +11291,7 @@ mod tests {
         args.inputs = vec![source.clone()];
         args.output = Some(temp.path().join("unused"));
         let session = AppSession::start_in(temp.path())?.for_run()?;
-        let scans = scan_standard_inputs(std::slice::from_ref(&args), None)?;
+        let scans = scan_standard_inputs(std::slice::from_ref(&args), None, false)?;
         let finish = |summary: &mut PipelineSummary, completed: bool| {
             finish_standard_workers(
                 temp.path(),
@@ -11486,7 +11508,7 @@ mod tests {
         args.inputs = vec![first.clone(), second.clone(), file.clone()];
         let plans = standard_input_plans(&args).unwrap();
         let session = AppSession::start_in(temp.path()).unwrap();
-        let scans = scan_standard_inputs(&plans, Some(&session)).unwrap();
+        let scans = scan_standard_inputs(&plans, Some(&session), false).unwrap();
         assert_eq!(aggregate_content_scans(&scans).unwrap().img_count, 3);
         for fail_fast in [false, true] {
             let commands = plans
@@ -11666,13 +11688,13 @@ mod tests {
         let mut args = Args::try_parse_from(["mfb", "--mode", "images"])?;
         args.inputs = vec![source];
         let session = AppSession::start_in(&temp.path().join("logs"))?;
-        scan_standard_inputs(std::slice::from_ref(&args), Some(&session))?;
+        scan_standard_inputs(std::slice::from_ref(&args), Some(&session), false)?;
         let mut second_args = args.clone();
         second_args.inputs = vec![second];
-        scan_standard_inputs(&[args.clone(), second_args], Some(&session))?;
+        scan_standard_inputs(&[args.clone(), second_args], Some(&session), false)?;
         let mut missing = args.clone();
         missing.inputs = vec![temp.path().join("missing")];
-        assert!(scan_standard_inputs(&[args, missing], Some(&session)).is_err());
+        assert!(scan_standard_inputs(&[args, missing], Some(&session), false).is_err());
         let bundle = session.archive()?.context("session archive missing")?;
         let log = fs::read_to_string(bundle.join(format!("MFB_Session_{}.log", session.stamp())))?;
         assert!(log.contains("STANDARD_INPUT_INVENTORY end completed=1/1 complete=true"));
@@ -11691,7 +11713,7 @@ mod tests {
         args.inputs = vec![first.clone(), second.clone()];
         let plans = standard_input_plans(&args).unwrap();
         fs::remove_dir(&second).unwrap();
-        assert!(scan_standard_inputs(&plans, None).is_err());
+        assert!(scan_standard_inputs(&plans, None, false).is_err());
         assert!(!plans[0].output.as_ref().unwrap().exists());
         fs::create_dir(&second).unwrap();
         args.inputs = vec![first.clone(), first.clone()];
@@ -12173,7 +12195,7 @@ mod tests {
             args.output = Some(output);
             args.delete_source = true;
             let plans = std::slice::from_ref(&args);
-            let scans = scan_standard_inputs(plans, None)?;
+            let scans = scan_standard_inputs(plans, None, false)?;
             let finish = |worker| -> Result<()> {
                 let session = AppSession::start_in(&root.join("logs"))?.for_run()?;
                 let mut summary = PipelineSummary::default();
@@ -12283,7 +12305,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
             fs::create_dir(plan.output.as_ref().context("missing fixture output")?)?;
         }
         let session = AppSession::start_in(temp.path())?.for_run()?;
-        let scans = scan_standard_inputs(&plans, Some(&session))?;
+        let scans = scan_standard_inputs(&plans, Some(&session), false)?;
         let control = temp.path().join("control");
         fs::write(&control, "running\nsynthetic-running")?;
         let _control = foundation::common_utils::EnvGuard::set(

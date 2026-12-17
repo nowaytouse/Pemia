@@ -9,8 +9,9 @@ use dev::infra::drag_drop::{
 };
 use dev::infra::ui_tokens::pick_symbol;
 use dev::media::scope::{
-    SKIP_EXTS, classify_missing_entry, detect_regular_media_format, detect_true_format,
-    integrity_stem_key, load_rust_outcomes_from_logs, load_session_routing,
+    InventoryRejection, SKIP_EXTS, classify_missing_entry, content_probe_failure_code,
+    detect_regular_media_format, detect_true_format, integrity_stem_key,
+    load_rust_outcomes_from_logs, load_session_routing_evidence,
     true_format_matches_processing_mode,
 };
 use foundation::common_utils::calculate_blake3_hash;
@@ -257,6 +258,7 @@ fn record_media_candidate(
 fn collect_source_media_files(
     directory: &Path,
     processing_mode: &str,
+    mut rejected: HashMap<String, InventoryRejection>,
 ) -> Result<(MediaFilesByStem, Vec<ScannedDirectory>)> {
     let mut result = BTreeMap::new();
     let mut live = foundation::live_photo::LivePhotoScan::default();
@@ -286,15 +288,33 @@ fn collect_source_media_files(
                         fs::canonicalize(&read_path)? == target,
                         "source link changed during verification"
                     );
-                } else {
-                    record_media_candidate(
-                        directory,
-                        path,
-                        &read_path,
-                        InventoryOrigin::Source(&mut live),
-                        processing_mode,
-                        &mut result,
-                    )?;
+                } else if let Err(error) = record_media_candidate(
+                    directory,
+                    path,
+                    &read_path,
+                    InventoryOrigin::Source(&mut live),
+                    processing_mode,
+                    &mut result,
+                ) {
+                    let Some(record) = path
+                        .strip_prefix(directory)?
+                        .to_str()
+                        .and_then(|relative| rejected.remove(relative))
+                    else {
+                        return Err(error);
+                    };
+                    if content_probe_failure_code(&error) != Some(record.reason.as_str()) {
+                        return Err(error);
+                    }
+                    let observed =
+                        foundation::batch::AdmittedMediaFile::from_metadata(&read_path, metadata)?;
+                    observed.verify_regular_file_unchanged()?;
+                    anyhow::ensure!(
+                        observed.content_blake3()? == record.blake3,
+                        "rejected source content changed: {}",
+                        path.display()
+                    );
+                    observed.verify_regular_file_unchanged()?;
                 }
             }
             Ok(())
@@ -303,6 +323,10 @@ fn collect_source_media_files(
     anyhow::ensure!(
         !directories.is_empty(),
         IntegrityUnavailableReason::DirectoryPair
+    );
+    anyhow::ensure!(
+        rejected.is_empty(),
+        "a rejected source is missing or no longer fails its recorded probe"
     );
     live.verify_unchanged()?;
     Ok((result, directories))
@@ -2834,8 +2858,16 @@ fn run_integrity_check(
 
     let _uncached = foundation::common_utils::UncachedVerificationScope::new()
         .context(IntegrityUnavailableReason::UncachedVerification)?;
+    let evidence = load_session_routing_evidence(session_audit_paths)
+        .context("read selected session routing evidence")?;
+    let rejected_count = evidence.rejected.len();
     let (source_files, source_directories) =
-        collect_source_media_files(source_dir, processing_mode)?;
+        collect_source_media_files(source_dir, processing_mode, evidence.rejected)?;
+    if rejected_count != 0 {
+        report.push_str(&format!(
+            "Rejected inputs retained and excluded from verification totals: {rejected_count}\n"
+        ));
+    }
     let (optimized_files, output_directories) =
         collect_media_files(optimized_dir, processing_mode)?;
     let output_root = output_directories
@@ -2882,8 +2914,6 @@ fn run_integrity_check(
         Vec::new()
     };
 
-    let routing = load_session_routing(session_audit_paths)
-        .context("read selected session routing evidence")?;
     foundation::batch_control::checkpoint()?;
     let rust_outcomes = match load_rust_outcomes_from_logs(&log_paths, Some(source_dir)) {
         Ok(o) => o,
@@ -2936,7 +2966,7 @@ fn run_integrity_check(
                 let (category, note) = classify_missing_entry(
                     p,
                     processing_mode,
-                    Some(&routing),
+                    Some(&evidence.routes),
                     Some(&rust_outcomes),
                     Some(source_dir),
                 )?;
@@ -5125,6 +5155,75 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
     }
 
     #[test]
+    fn standard_verification_only_excludes_the_same_rejected_source() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let source = temporary.path().join("source");
+        let output = temporary.path().join("output");
+        let audit = temporary.path().join("session.jsonl");
+        fs::create_dir_all(source.join("nested"))?;
+        fs::create_dir_all(output.join("nested"))?;
+        for root in [&source, &output] {
+            fs::write(root.join("keep.jpg"), b"\xff\xd8\xff\xe0synthetic")?;
+        }
+        let relative = Path::new("nested").join("broken.jpg");
+        let bad = source.join(&relative);
+        let gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00;";
+        let bytes = [gif.as_slice(), b"extra"].concat();
+        fs::write(&bad, &bytes)?;
+        let record = InventoryRejection {
+            relative_path: relative.to_str().unwrap().into(),
+            blake3: calculate_blake3_hash(&bad)?,
+            reason: "gif_trailing_data".into(),
+        };
+        let event = format!("INVENTORY_REJECTED {}", serde_json::to_string(&record)?);
+        let verify = |mode, audits: &[PathBuf]| {
+            run_integrity_check(
+                &source,
+                &output,
+                &mut String::new(),
+                mode,
+                audits,
+                None,
+                None,
+            )
+        };
+        let audits = std::slice::from_ref(&audit);
+        assert!(verify("images_only", &[]).is_err());
+        for wrong in [
+            event.replace("broken.jpg", "BROKEN.jpg"),
+            event.replace("gif_trailing_data", "gif_invalid"),
+        ] {
+            fs::write(&audit, wrong)?;
+            assert!(verify("images_only", audits).is_err());
+        }
+        fs::write(&audit, serde_json::json!({"event": event}).to_string())?;
+        let stats = verify("images_only", audits)?;
+        assert_eq!(
+            (stats.source_files, stats.matched, stats.integrity_failures),
+            (1, 1, 0)
+        );
+        assert_eq!(verify("videos_only", audits)?.source_files, 0);
+
+        fs::write(output.join(&relative), &bytes)?;
+        assert!(verify("images_only", audits).is_err());
+        fs::remove_file(output.join(&relative))?;
+        fs::write(&bad, [gif.as_slice(), b"other"].concat())?;
+        assert!(verify("images_only", audits).is_err());
+        fs::write(&bad, gif)?;
+        assert!(verify("images_only", audits).is_err());
+        fs::remove_file(&bad)?;
+        assert!(verify("images_only", audits).is_err());
+        #[cfg(unix)]
+        {
+            let target = temporary.path().join("target.gif");
+            fs::write(&target, bytes)?;
+            std::os::unix::fs::symlink(target, bad)?;
+            assert!(verify("images_only", audits).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn standard_verification_requires_readable_selected_audits() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let source = temp.path().join("source");
@@ -5217,7 +5316,8 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         assert_eq!(stats.matched, 1);
         assert_eq!(stats.integrity_failures, 0);
         assert_eq!(stats.source_total_size, picture.metadata()?.len());
-        let (_, directories) = collect_source_media_files(&selection, "images_only")?;
+        let (_, directories) =
+            collect_source_media_files(&selection, "images_only", HashMap::new())?;
 
         let other = temp.path().join("other");
         fs::create_dir(&other)?;

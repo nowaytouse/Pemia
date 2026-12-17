@@ -335,11 +335,12 @@ private struct HistorySummary: Decodable, Equatable {
     let integrity: Integrity
     let failed_files: [String]
     let skipped_files: [String]
+    var inventoryFailures: [String: String] = [:]
     var size: Size?
     var sizeInvalid: Bool
 
     private enum CodingKeys: String, CodingKey {
-        case schema_version, count_scope, img, vid, integrity, failed_files, skipped_files, size, size_invalid
+        case schema_version, count_scope, img, vid, integrity, failed_files, skipped_files, inventory_failures, size, size_invalid
     }
 
     init(schema_version: Int, count_scope: String, img: HistoryMedia, vid: HistoryMedia,
@@ -364,6 +365,11 @@ private struct HistorySummary: Decodable, Equatable {
         integrity = try values.decode(Integrity.self, forKey: .integrity)
         failed_files = try values.decode([String].self, forKey: .failed_files)
         skipped_files = try values.decode([String].self, forKey: .skipped_files)
+        if let codes = try? values.decode([String: String].self, forKey: .inventory_failures), !codes.isEmpty {
+            let paths = Set(failed_files.map { Data($0.utf8) })
+            let known = ["gif_trailing_data", "gif_invalid", "regular_scope_probe_failed"]
+            inventoryFailures = codes.filter { paths.contains(Data($0.key.utf8)) && known.contains($0.value) }
+        }
         size = nil
         sizeInvalid = values.contains(.size_invalid) ? ((try? values.decode(Bool.self, forKey: .size_invalid)) ?? true) : false
         guard !sizeInvalid else { return }
@@ -386,6 +392,17 @@ private struct HistorySummary: Decodable, Equatable {
             if let left = pair.0, let right = pair.1, left.addingReportingOverflow(right).overflow { return false }
         }
         return true
+    }
+
+    func inventoryReason(for path: String) -> String? {
+        // Swift String equality can merge byte-distinct source paths.
+        guard let index = inventoryFailures.index(forKey: path),
+              inventoryFailures[index].key.utf8.elementsEqual(path.utf8) else { return nil }
+        return localized("history.file_failure.reason.\(inventoryFailures[index].value)")
+    }
+
+    var failedFileDescriptions: [String] {
+        failed_files.map { path in inventoryReason(for: path).map { path + " · " + $0 } ?? path }
     }
 
     func sameOutcomes(as other: HistorySummary) -> Bool {
@@ -2622,6 +2639,18 @@ private struct HistoryEntry {
             pending: media.unprocessed, selection: context.inputs.first, runID: runID, cleanups: outputCleanups)
     }
 
+    private var stoppedDuringGIFInventory: Bool {
+        guard let context, !context.dry_run, ["images", "videos", "auto"].contains(context.mode),
+              summary == nil, invocations.isEmpty, finished?.outcome == "failed",
+              let error = finished?.error else { return false }
+        let prefix = "Cannot classify content scan path "
+        let separator = "; inventory is incomplete: GIF animation probe failed for "
+        guard error.hasPrefix(prefix), let boundary = error.range(of: separator) else { return false }
+        let path = error[..<boundary.lowerBound].dropFirst(prefix.count)
+        return !path.isEmpty && error[boundary.upperBound...].utf8.elementsEqual(
+            "\(path): additional non-padding data follows the GIF trailer".utf8)
+    }
+
     var statusKey: String {
         if context?.fastVideo == true, summary?.img.active == true, summary?.vid.active == true { return "result.unconfirmed" }
         if let receipt = recoveryCleanupReceipt { return "cleanup.recovery.\(receipt.outcome)" }
@@ -2664,6 +2693,7 @@ private struct HistoryEntry {
            !fastDeliveryInvalid, fastDeliveries.contains(where: { $0.finalPhotosQuarantineCount != nil }) {
             return "result.final_photos_quarantine_review"
         }
+        if stoppedDuringGIFInventory { return "history.status.inventory_gif_trailing_data" }
         if finished?.outcome == "failed" { return "history.status.failed" }
         if hasProcessorError { return "history.status.failed" }
         if hasFailures { return "history.status.file_failures" }
@@ -3092,12 +3122,13 @@ private enum HistoryStore {
                             current.contradictoryFields.insert("summary")
                             throw HistoryParseError.invalid
                         }
+                        var merged = previous
                         if previous.size != summary.size || previous.sizeInvalid != summary.sizeInvalid {
-                            var merged = previous
                             merged.size = nil
                             merged.sizeInvalid = true
-                            current.summary = merged
                         }
+                        if previous.inventoryFailures != summary.inventoryFailures { merged.inventoryFailures = [:] }
+                        current.summary = merged
                     } else {
                         current.summary = summary
                     }
@@ -3950,6 +3981,7 @@ private enum HistoryStore {
             ["schema_version": value.schema_version, "count_scope": value.count_scope, "img": media(value.img), "vid": media(value.vid),
              "integrity": ["state": nullable(value.integrity.state), "issue_count": nullable(value.integrity.issue_count)],
              "failed_files": value.failed_files, "skipped_files": value.skipped_files, "size_invalid": value.sizeInvalid,
+             "inventory_failures": value.inventoryFailures,
              "size": nullable(value.size.map { ["scope": $0.scope, "input_bytes": nullable($0.input_bytes), "output_bytes": nullable($0.output_bytes)] })]
         }
         let finishedObject: [String: Any]? = entry.finished.map {
@@ -5776,7 +5808,7 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
         if let reason = entry.independentVerificationUnavailable { lines += ["", reason.label] }
         if let error = entry.finished?.error, entry.confirmedPhotosRepairFailure == nil { lines += ["", row("error", error)] }
         lines += entry.issues
-        if let summary = entry.summary, !summary.failed_files.isEmpty { lines += ["", localized("history.failed_files")] + summary.failed_files }
+        if let summary = entry.summary, !summary.failed_files.isEmpty { lines += ["", localized("history.failed_files")] + summary.failedFileDescriptions }
         if let repair = entry.confirmedPhotosRepairFailure { lines += ["", repair.incompletePhotosDetails] }
         lines += storageFailureDetails(entry, privacy: true)
         if entry.hasMixedDeliveryFacts, let text = entry.fastDeliveries.first?.workingCopyRetentionText { lines += ["", text] }
@@ -5994,7 +6026,7 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
         if !entry.issues.isEmpty { lines += ["", localized("history.read_issues")] + entry.issues }
         if entry.legacy { lines += ["", localized("history.legacy_note")] }
         if let summary = entry.summary {
-            if !summary.failed_files.isEmpty { lines += ["", localized("history.failed_files")] + summary.failed_files }
+            if !summary.failed_files.isEmpty { lines += ["", localized("history.failed_files")] + summary.failedFileDescriptions }
             if !summary.skipped_files.isEmpty { lines += ["", localized("history.skipped_files")] + summary.skipped_files }
         }
         lines += ["", row("audit", entry.audit.path)]
@@ -6440,7 +6472,8 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
 
     private func filterFailedFiles() {
         clearFailureDetails()
-        let paths = selected?.summary?.failed_files ?? []
+        let summary = selected?.summary
+        let paths = summary?.failed_files ?? []
         let query = failedSearch.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let grouped = Dictionary(grouping: batchIssueResult?.fileFailures ?? [], by: FailureSourceKey.init)
         let sourceRows = grouped.map { key, failures -> FailureDisplayRow in
@@ -6460,9 +6493,9 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
             let bytes = Data($0.utf8)
             return !recordedPaths.contains(bytes) && seenPaths.insert(bytes).inserted
         }.map {
-            FailureDisplayRow(path: $0, absolutePath: nil, reason: localized(cleanupPaths.contains(Data($0.utf8))
-                ? "history.file_failure.failure_reason_unknown" : "history.file_failure.not_recorded"),
-                              source: nil, observations: [])
+            let reason = summary?.inventoryReason(for: $0) ?? localized(cleanupPaths.contains(Data($0.utf8))
+                ? "history.file_failure.failure_reason_unknown" : "history.file_failure.not_recorded")
+            return FailureDisplayRow(path: $0, absolutePath: nil, reason: reason, source: nil, observations: [])
         }
         let candidates = sourceRows + missingRows
         var matches = 0
@@ -8012,6 +8045,7 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
             vid: HistoryMedia(active: false, succeeded: nil, skipped: nil, ignored: nil, failed: nil, unprocessed: nil, exit_code: nil),
             integrity: HistorySummary.Integrity(state: nil, issue_count: nil),
             failed_files: [existing.path, missing.path, "relative/synthetic.txt"], skipped_files: [])
+        fileEntry.summary?.inventoryFailures = [existing.path: "gif_trailing_data"]
         entries = [fileEntry]
         applyFilter()
         table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
@@ -8024,7 +8058,8 @@ final class ProcessingHistoryPanel: NSWindowController, NSTableViewDataSource, N
         failedTable.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
         updateActions()
         guard selectedFailedPath == existing.path, selectedFailedURL?.path == existing.path,
-              failedCopyButton.isEnabled, failedRevealButton.isEnabled,
+              failureDisplayRows[0].reason == localized("history.file_failure.reason.gif_trailing_data"),
+              !failedDetailsButton.isEnabled, failedCopyButton.isEnabled, failedRevealButton.isEnabled,
               !failedStatus.stringValue.contains(localized("history.failed_files.unavailable")) else {
             throw HostError(message: "Recorded existing path was not exactly selectable")
         }
@@ -8577,6 +8612,30 @@ func runProcessingHistorySelfTests() throws {
     let cancelled = try payload("MFB_HISTORY_FINISHED", ["schema_version": 1, "outcome": "cancelled", "error": NSNull()])
     func parsed(_ events: [String]) throws -> HistoryAudit { HistoryStore.parse(data: try records(events), stamp: "test", audit: fixtureURL) }
     func require(_ condition: Bool, _ message: String) throws { if !condition { throw HostError(message: message) } }
+    do {
+        let ctx = try payload("MFB_HISTORY_CONTEXT", ["schema_version": 1, "inputs": ["/synthetic/input"],
+            "mode": "images", "dry_run": false, "in_place": false, "shortest_path": false])
+        let path = "/synthetic/input/é.gif"
+        func stopped(_ probe: String) throws -> String {
+            try payload("MFB_HISTORY_FINISHED", ["schema_version": 1, "outcome": "failed",
+                "error": "Cannot classify content scan path \(path); inventory is incomplete: GIF animation probe failed for \(probe): additional non-padding data follows the GIF trailer"])
+        }
+        let old = try parsed([ctx, stopped(path)]).entries[0]
+        try require(old.statusKey == "history.status.inventory_gif_trailing_data" && old.summary == nil
+            && old.invocations.isEmpty, "A GIF inventory stop was lost or assigned worker results")
+        try require(try parsed([ctx, stopped("/other.gif")]).entries[0].statusKey == "history.status.failed",
+                    "Mismatched probe paths explained an unrelated error")
+        var value = summaryValue
+        value["img"] = media.merging(["failed": 2]) { _, new in new }
+        value["failed_files"] = [path, "/unknown.gif"]
+        value["inventory_failures"] = [path: "gif_trailing_data", "/unknown.gif": "arbitrary", "/other.gif": "gif_invalid"]
+        let current = try parsed([ctx, payload("MFB_HISTORY_SUMMARY", value), failed]).entries[0]
+        try require(current.summary?.inventoryFailures == [path: "gif_trailing_data"]
+            && current.summary?.inventoryReason(for: "/synthetic/input/e\u{301}.gif") == nil
+            && current.summary?.img.failed == 2 && current.invocations.isEmpty
+            && ProcessingHistoryPanel.render(current).contains(localized("history.file_failure.reason.gif_trailing_data")),
+                    "Inventory reasons changed counts, lost their path binding or implied worker evidence")
+    }
     do {
         let run = "run-advanced-photos"
         let advancedContext = try payload("MFB_HISTORY_CONTEXT", ["schema_version": 1, "run_id": run,

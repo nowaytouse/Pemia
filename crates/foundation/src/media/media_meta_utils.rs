@@ -48,6 +48,31 @@ pub fn gif_has_displayed_motion(path: &Path) -> std::io::Result<bool> {
     }
 }
 
+/// Only intrinsic GIF defects are safe to isolate. Keep read and resource errors fatal.
+#[must_use]
+pub fn gif_content_failure(error: &std::io::Error) -> Option<&'static str> {
+    use gif::DecodingError;
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::InvalidData if error.to_string() == GIF_TRAILING_DATA => {
+            Some("gif_trailing_data")
+        }
+        ErrorKind::InvalidData | ErrorKind::UnexpectedEof => Some("gif_invalid"),
+        _ => match error.get_ref()?.downcast_ref::<DecodingError>()? {
+            DecodingError::Format(_)
+            | DecodingError::LzwError(_)
+            | DecodingError::EndCodeNotFound
+            | DecodingError::UnexpectedEof => Some("gif_invalid"),
+            DecodingError::Io(inner) if inner.kind() == ErrorKind::UnexpectedEof => {
+                Some("gif_invalid")
+            }
+            _ => None,
+        },
+    }
+}
+
+const GIF_TRAILING_DATA: &str = "additional non-padding data follows the GIF trailer";
+
 /// Verify the full stream before comparing composited frames on the same file handle.
 ///
 /// # Errors
@@ -191,7 +216,7 @@ pub(crate) fn verified_gif_layout(
     if !has_md5 && !padding {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "additional non-padding data follows the GIF trailer",
+            GIF_TRAILING_DATA,
         ));
     }
     Ok(GifLayout {

@@ -170,6 +170,12 @@ impl DiscoveredSource {
         &self.path
     }
 
+    /// Target bound during discovery, for read-only secondary probes.
+    #[must_use]
+    pub fn resolved_path(&self) -> &Path {
+        &self.resolved
+    }
+
     #[must_use]
     pub const fn observed_format(&self) -> Option<crate::format_detect::FormatKind> {
         self.format

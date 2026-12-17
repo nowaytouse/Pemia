@@ -6,7 +6,8 @@ use crate::infra::rich_panel::draw_separator;
 use crate::infra::ui_tokens::{colors_enabled, pick_symbol};
 use crate::media::scope::format_bytes;
 use crate::media::scope::{
-    PIPELINE_IMAGE, PIPELINE_VIDEO, format_audit_event, format_session_audit_routed,
+    INVENTORY_REJECTED_PREFIX, InventoryRejection, PIPELINE_IMAGE, PIPELINE_VIDEO,
+    content_probe_failure_code, format_audit_event, format_session_audit_routed,
     observe_scanned_media,
 };
 use anyhow::{Context, Result, bail};
@@ -64,7 +65,7 @@ pub struct ContentScan {
     pub entries: Vec<ScanEntry>,
     pub excluded_non_regular_count: usize,
     pub excluded_regular_count: usize,
-    pub regular_probe_failures: usize,
+    pub probe_failures: usize,
     pub source_root: Option<PathBuf>,
     pub directories: Vec<ScannedDirectory>,
 }
@@ -74,8 +75,16 @@ pub struct ContentScan {
 pub enum ScanRoute {
     Image,
     Video,
+    Unclassified,
     Sidecar,
     CopyOnly,
+}
+
+impl ScanRoute {
+    #[must_use]
+    pub const fn is_media(self) -> bool {
+        matches!(self, Self::Image | Self::Video | Self::Unclassified)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -83,7 +92,7 @@ pub struct ScanEntry {
     pub relative_path: PathBuf,
     pub route: ScanRoute,
     pub selected: bool,
-    pub regular_probe_failed: bool,
+    pub probe_failure: Option<&'static str>,
     pub source: foundation::batch::DiscoveredSource,
 }
 
@@ -389,6 +398,7 @@ pub fn scan_content_with_progress(
     target: &Path,
     filter: ProcessingFilter,
     session_audit: Option<&Path>,
+    fail_fast: bool,
     inspected: impl FnMut(),
 ) -> Result<ContentScan> {
     scan_content_with_options(
@@ -396,6 +406,7 @@ pub fn scan_content_with_progress(
         filter,
         session_audit,
         true,
+        fail_fast,
         check_source_link,
         inspected,
     )
@@ -403,7 +414,7 @@ pub fn scan_content_with_progress(
 
 /// The same inventory policy without progress output, audit writes, or processing.
 pub fn inspect_content(target: &Path, filter: ProcessingFilter) -> Result<ContentScan> {
-    scan_content_with_options(target, filter, None, false, check_source_link, || {})
+    scan_content_with_options(target, filter, None, false, false, check_source_link, || {})
 }
 
 fn scan_content_with_link_check(
@@ -412,7 +423,7 @@ fn scan_content_with_link_check(
     session_audit: Option<&Path>,
     check_link: impl Fn(&Path) -> Result<()>,
 ) -> Result<ContentScan> {
-    scan_content_with_options(target, filter, session_audit, true, check_link, || {})
+    scan_content_with_options(target, filter, session_audit, true, true, check_link, || {})
 }
 
 fn check_source_link(resolved: &Path) -> Result<()> {
@@ -550,6 +561,7 @@ fn scan_content_with_options(
     filter: ProcessingFilter,
     session_audit: Option<&Path>,
     display_summary: bool,
+    fail_fast: bool,
     check_link: impl Fn(&Path) -> Result<()>,
     mut inspected: impl FnMut(),
 ) -> Result<ContentScan> {
@@ -596,22 +608,32 @@ fn scan_content_with_options(
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let (observed, route) = observe_scanned_media(path, metadata).with_context(|| {
+        let incomplete = || {
             format!(
                 "Cannot classify content scan path {}; inventory is incomplete",
                 path.display()
             )
-        })?;
+        };
+        let (observed, owner) = observe_scanned_media(path, metadata).with_context(incomplete)?;
+        let (route, mut probe_failure) = match owner {
+            Ok(route) => (route, None),
+            Err(error) => {
+                foundation::batch_control::checkpoint()?;
+                let Some(code) = content_probe_failure_code(&error).filter(|_| !fail_fast) else {
+                    return Err(error.context(incomplete()));
+                };
+                (None, Some(code))
+            }
+        };
         let is_img = route.as_deref() == Some(PIPELINE_IMAGE);
         let is_vid = route.as_deref() == Some(PIPELINE_VIDEO);
         let in_scope = (filter.accepts_image() && is_img) || (filter.accepts_video() && is_vid);
-        let mut regular_probe_failed = false;
         let covered = if in_scope && exclusive {
             match foundation::delivery_codec_strategy::regular_coverage(path, &mut live) {
                 Ok(covered) => covered,
                 Err(error) => {
                     foundation::batch_control::checkpoint()?;
-                    if foundation::BatchErrorMode::current().is_fail_fast() {
+                    if fail_fast {
                         return Err(error);
                     }
                     if display_summary {
@@ -619,7 +641,7 @@ fn scan_content_with_options(
                             "[FAIL] Regular scope inspection failed, source retained: {error:#}"
                         );
                     }
-                    regular_probe_failed = true;
+                    probe_failure = Some("regular_scope_probe_failed");
                     false
                 }
             }
@@ -632,8 +654,8 @@ fn scan_content_with_options(
                 path.display()
             )
         })?;
-        if regular_probe_failed {
-            scan.regular_probe_failures += 1;
+        if probe_failure.is_some() {
+            scan.probe_failures += 1;
         } else if covered {
             scan.excluded_regular_count += 1;
         } else if is_img {
@@ -647,18 +669,18 @@ fn scan_content_with_options(
                 .checked_add(1)
                 .context("content scan video count overflow")?;
         }
-        if ext == "xmp" && !is_img && !is_vid {
+        if ext == "xmp" && !is_img && !is_vid && probe_failure.is_none() {
             scan.xmp_count = scan
                 .xmp_count
                 .checked_add(1)
                 .context("content scan sidecar count overflow")?;
-        } else if !is_img && !is_vid {
+        } else if !is_img && !is_vid && probe_failure.is_none() {
             scan.other_count = scan
                 .other_count
                 .checked_add(1)
                 .context("content scan other file count overflow")?;
         }
-        let include_size = in_scope && !covered && !regular_probe_failed;
+        let include_size = in_scope && !covered && probe_failure.is_none();
         let relative = path
             .strip_prefix(target)
             .context("content scan source is outside its root")?;
@@ -673,13 +695,15 @@ fn scan_content_with_options(
                 ScanRoute::Image
             } else if is_vid {
                 ScanRoute::Video
+            } else if probe_failure.is_some() {
+                ScanRoute::Unclassified
             } else if ext == "xmp" {
                 ScanRoute::Sidecar
             } else {
                 ScanRoute::CopyOnly
             },
             selected: include_size,
-            regular_probe_failed,
+            probe_failure,
             source: observed,
         });
         if include_size {
@@ -706,7 +730,7 @@ fn scan_content_with_options(
         let routes = match entry.route {
             ScanRoute::Image => &mut scan.routed_images,
             ScanRoute::Video => &mut scan.routed_videos,
-            ScanRoute::CopyOnly | ScanRoute::Sidecar => continue,
+            ScanRoute::Unclassified | ScanRoute::CopyOnly | ScanRoute::Sidecar => continue,
         };
         routes.push(entry.relative_path.display().to_string());
     }
@@ -759,8 +783,33 @@ fn scan_content_with_options(
             .routed_videos
             .iter()
             .map(|rel| format_session_audit_routed(PIPELINE_VIDEO, rel));
-        append_jsonl_audit_records(audit, std::iter::once(summary).chain(images).chain(videos))
-            .context("record content scan routes")?;
+        let rejected = scan
+            .entries
+            .iter()
+            .filter(|entry| entry.route == ScanRoute::Unclassified)
+            .map(|entry| -> Result<String> {
+                let record = InventoryRejection {
+                    relative_path: entry.relative_path.display().to_string(),
+                    blake3: entry.source.content_blake3(),
+                    reason: entry
+                        .probe_failure
+                        .context("missing content failure reason")?
+                        .to_owned(),
+                };
+                Ok(format!(
+                    "{INVENTORY_REJECTED_PREFIX}{}",
+                    serde_json::to_string(&record)?
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        append_jsonl_audit_records(
+            audit,
+            std::iter::once(summary)
+                .chain(images)
+                .chain(videos)
+                .chain(rejected),
+        )
+        .context("record content scan routes")?;
     }
     Ok(scan)
 }
@@ -4776,6 +4825,42 @@ printf '%s\n' "$MFB_TEST_VERIFY_SUMMARY"
         assert!(diagnostic.contains("inventory is incomplete"));
         assert!(diagnostic.contains(&missing.display().to_string()));
         assert!(error.downcast_ref::<io::Error>().is_some());
+    }
+
+    #[test]
+    fn scan_content_retains_malformed_gif_without_routing_or_copying_it() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("input");
+        fs::create_dir(&source)?;
+        let path = source.join("bad.mp4");
+        let gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00;";
+        let bytes = [gif.as_slice(), b"unexpected attachment"].concat();
+        fs::write(&path, &bytes)?;
+        fs::write(source.join("good.gif"), gif)?;
+        for filter in [ProcessingFilter::ImagesOnly, ProcessingFilter::VideosOnly] {
+            let audit = root.path().join(filter.verify_mode_label());
+            let scan = scan_content_with_progress(&source, filter, Some(&audit), false, || {})?;
+            assert_eq!(
+                (scan.total_files, scan.probe_failures, scan.other_count),
+                (2, 1, 0)
+            );
+            assert_eq!(scan.img_count, usize::from(filter.accepts_image()));
+            assert_eq!(scan.vid_count, 0);
+            assert_eq!(scan.entries[0].route, ScanRoute::Unclassified);
+            assert!(!scan.entries[0].selected);
+            let evidence = crate::media::scope::load_session_routing_evidence(&[audit])?;
+            assert_eq!(evidence.rejected["bad.mp4"].reason, "gif_trailing_data");
+            assert_eq!(
+                evidence.rejected["bad.mp4"].blake3,
+                blake3::hash(&bytes).to_hex().as_str()
+            );
+            assert!(scan_content_with_progress(&source, filter, None, true, || {}).is_err());
+        }
+        assert_eq!(fs::read(&path)?, bytes);
+        fs::write(&path, b"GIF89a\x01\x00")?;
+        let inspected = inspect_content(&source, ProcessingFilter::Both)?;
+        assert_eq!(inspected.entries[0].probe_failure, Some("gif_invalid"));
+        Ok(())
     }
 
     #[test]

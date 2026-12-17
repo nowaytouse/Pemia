@@ -637,6 +637,8 @@
   "history.file_failure.retry.unknown": "この記録から再試行が有効かどうかは判断できません。",
   "history.file_failure.reason.gif_missing_end_code": "GIF フレームに LZW 終了コードがありません。元のファイルを保持しました。",
   "history.file_failure.reason.gif_trailing_data": "GIF の終端に追加のデータがあるため、元のファイルを保持しました。",
+  "history.file_failure.reason.gif_invalid": "GIF にアニメーションが含まれるか判定できず、元のファイルを保持しました。",
+  "history.file_failure.reason.regular_scope_probe_failed": "通常処理の対象か判定できず、元のファイルを保持しました。",
   "history.file_failure.reason.gif_palette_index": "GIF フレームがパレットにない色を参照しています。元のファイルを保持しました。",
   "history.file_failure.retry.gif_invalid_frame": "完全なファイルを再取得するか、別の GIF に書き出し、動きと透明度を確認してから再試行してください。",
   "history.file_failure.retry.gif_trailing_data": "元のファイルを残し、末尾のデータを確認してください。アニメーションだけが必要なら、別の GIF に書き出してください。",
@@ -787,6 +789,7 @@
   "history.status.cancelled": "キャンセル済み",
   "history.status.completed": "処理完了",
   "history.status.failed": "エラーで停止",
+  "history.status.inventory_gif_trailing_data": "スキャン中断 · GIF の終端後に追加データがあります",
   "history.status.file_failures": "ファイル失敗あり",
   "history.status.incomplete": "不完全な記録",
   "history.status.legacy": "旧形式の記録",
@@ -1529,5 +1532,5 @@
   "helpguide.firstRun.3.title": "3　新しいタスクを始めるタイミング",
   "helpguide.firstRun.3.body": "通常処理から詳細処理に切り替えたときや対象範囲を変えたときは、新しいタスクを始めます。同じ詳細処理の中断から再開するときだけ、一致する進捗を使います。\n\n除外は内容で判断します。ローカル配布でも通常 IMG と Apple アーカイブの通常 VID の対象が除外されます。未処理、前回失敗したファイル、写真への原本読み込みだけに対応するものも含みます。通常処理で失敗したものを再試行するときは、それだけを選び、除外をオフにして新規タスクを始めます。",
   "helpguide.firstRun.4.title": "4　実行内容と結果を確認する",
-  "helpguide.firstRun.4.body": "実行開始後に「今回の設定」で対象範囲、エンコーダー、修復の許可を確認します。詳細 IMG の再試行・修復回数は操作の回数で、修復に成功したファイル数とは異なります。\n\n「対象外」には除外されたものも含みます。「スキップ」は原本が保持された理由を確認してください。失敗や検証の未完了がある場合は原本と出力を残して処理履歴を確認し、受け渡しを確認するまで原本を削除しないでください。"
+  "helpguide.firstRun.4.body": "実行開始後に「今回の設定」で対象範囲、エンコーダー、修復の許可を確認します。詳細 IMG の再試行・修復回数は操作の回数で、修復に成功したファイル数とは異なります。\n\n「対象外」には除外されたものも含みます。「スキップ」は原本が保持された理由を確認してください。GIF の終端後に識別できないデータがある場合、既定では原本を保持し、そのファイルの失敗を記録して残りのスキャンを続けます。「最初の失敗後に以降の処理を停止」を選んだ場合は、そこでスキャンを中断します。失敗や検証の未完了がある場合は原本と出力を残して処理履歴を確認し、受け渡しを確認するまで原本を削除しないでください。"
 }

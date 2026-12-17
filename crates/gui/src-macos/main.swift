@@ -7976,7 +7976,11 @@ private struct BatchResults {
         }
         var counts: [Int?] { [succeeded, skipped, failed, ignored] }
         var rejectedBeforeSpawn: Bool {
-            admission == "rejected_before_spawn" && exitCode == nil && counts == [0, 0, 1, 0] && unprocessed == 0
+            guard exitCode == nil, unprocessed == 0 else { return false }
+            if admission == "inventory", succeeded == 0, skipped == 0, let failed, let ignored {
+                return failed > 0 || ignored > 0
+            }
+            return admission == "rejected_before_spawn" && counts == [0, 0, 1, 0]
         }
         var countsAreValid: Bool {
             if admission != nil && !rejectedBeforeSpawn || stopReason != nil && exitWithoutCounts == nil { return false }
@@ -18436,6 +18440,13 @@ private func runSelfTest() -> Int32 {
         }
         let refusal = #"MFB_BATCH_RESULT={"schema_version":1,"media":"img","admission":"rejected_before_spawn","succeeded":0,"skipped":0,"failed":1,"ignored":0,"unprocessed":0,"exit_code":null}"#
         let regular = #"MFB_BATCH_RESULT={"schema_version":1,"media":"img","succeeded":1,"skipped":0,"failed":0,"ignored":0,"unprocessed":0,"exit_code":0}"#
+        var inventory = BatchResults()
+        let scan = #"MFB_BATCH_RESULT={"schema_version":1,"media":"img","admission":"inventory","succeeded":0,"skipped":0,"failed":2,"ignored":3,"unprocessed":0,"exit_code":null}"#
+        _ = inventory.ingest(scan)
+        _ = inventory.ingest(regular)
+        guard inventory.hasCompleteCountReport, inventory.hasPartialSuccess, inventory.totals["img"] == [1, 0, 2, 3] else {
+            throw HostError(message: "Inventory failures obscured the worker result")
+        }
         for pair in [[refusal, regular], [regular, refusal]] {
             var statuses = BatchResults()
             for event in pair { _ = statuses.ingest(event) }

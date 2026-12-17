@@ -321,7 +321,7 @@ fn filename_relationships(entries: &[PlannedEntry]) -> Vec<RelationshipObservati
             .map(|item| item.relative_path.as_path()),
         entries
             .iter()
-            .filter(|item| matches!(item.route, ScanRoute::Image | ScanRoute::Video))
+            .filter(|item| item.route.is_media())
             .map(|item| item.relative_path.as_path()),
     );
     let is_aae = |item: &&PlannedEntry| {
@@ -339,7 +339,7 @@ fn filename_relationships(entries: &[PlannedEntry]) -> Vec<RelationshipObservati
             .map(|item| item.relative_path.as_path()),
         entries
             .iter()
-            .filter(|item| matches!(item.route, ScanRoute::Image | ScanRoute::Video))
+            .filter(|item| item.route.is_media())
             .map(|item| item.relative_path.as_path()),
     );
     let mut live_by_stem: BTreeMap<PathBuf, StemCandidates<'_>> = BTreeMap::new();
@@ -393,7 +393,7 @@ fn filename_relationships(entries: &[PlannedEntry]) -> Vec<RelationshipObservati
                     ambiguous,
                 ));
             }
-            ScanRoute::Video | ScanRoute::CopyOnly => {}
+            ScanRoute::Video | ScanRoute::Unclassified | ScanRoute::CopyOnly => {}
         }
     }
     observations
@@ -537,7 +537,16 @@ impl RoutingPlan {
                 }
                 (ScanRoute::Image, true) => (SUBMIT_IMG, "content_routed_to_image_worker"),
                 (ScanRoute::Video, true) => (SUBMIT_VID, "content_routed_to_video_worker"),
-                (_, false) if entry.regular_probe_failed => {
+                (ScanRoute::Unclassified, true) => {
+                    anyhow::bail!("invalid media selected for processing")
+                }
+                (ScanRoute::Unclassified, false) => (
+                    "retain",
+                    entry
+                        .probe_failure
+                        .context("missing probe failure reason")?,
+                ),
+                (_, false) if entry.probe_failure.is_some() => {
                     ("retain", "regular_scope_probe_failed")
                 }
                 (ScanRoute::Image, false) if filter.accepts_image() => {
@@ -611,9 +620,7 @@ impl RoutingPlan {
         );
         let filtered_media = entries
             .iter()
-            .filter(|entry| {
-                !entry.selected && matches!(entry.route, ScanRoute::Image | ScanRoute::Video)
-            })
+            .filter(|entry| !entry.selected && entry.route.is_media())
             .count();
         let accounted = [
             scan.img_count,
@@ -1479,7 +1486,7 @@ mod tests {
                     relative_path: PathBuf::from(&relative),
                     route,
                     selected: true,
-                    regular_probe_failed: false,
+                    probe_failure: None,
                     source,
                 });
                 entries.push(planned(relative, route));
@@ -1491,7 +1498,7 @@ mod tests {
             relative_path: "pair0.jpg.xmp".into(),
             route: ScanRoute::Sidecar,
             selected: false,
-            regular_probe_failed: false,
+            probe_failure: None,
             source: foundation::batch::DiscoveredSource::from_metadata(
                 &sidecar,
                 &fs::metadata(&sidecar)?,

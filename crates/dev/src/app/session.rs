@@ -1173,6 +1173,7 @@ pub fn history_summary_payload(summary: &PipelineSummary) -> serde_json::Value {
             "issue_count": summary.integrity_state.map(|_| summary.integrity_issue_count),
         },
         "failed_files": summary.failed_file_names,
+        "inventory_failures": summary.inventory_failures,
         "skipped_files": summary.skipped_file_names,
         "size": size,
         "size_invalid": size_invalid,

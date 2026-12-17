@@ -20,7 +20,7 @@ use foundation::pipeline::verification::fast_img_relative_key;
 use foundation::pipeline::verification::{
     FastImgStageName, FinalInputObservation, WorkingCopyMarker,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub(super) fn validate_selection(input: &Path) -> Result<()> {
@@ -35,6 +35,27 @@ pub(super) fn validate_selection(input: &Path) -> Result<()> {
     Ok(())
 }
 
+struct OriginalInspection<'a> {
+    observed: &'a [AdmittedImageFile],
+    ignored: Vec<(PathBuf, IgnoredReason)>,
+    finder_metadata: HashSet<&'a Path>,
+}
+
+impl OriginalInspection<'_> {
+    fn verify(&self) -> Result<()> {
+        for source in self.observed {
+            // Finder can rewrite its database in place during long media probes.
+            if self.finder_metadata.contains(source.path())
+                && foundation::io_utils::is_finder_metadata(source.path())?
+            {
+                continue;
+            }
+            source.verify_regular_file_unchanged()?;
+        }
+        Ok(())
+    }
+}
+
 /// Both delivery routes must agree on exclusions and probe errors. A changed
 /// Live Photo index still aborts the entire scan before either route publishes.
 fn inspect_originals<'a>(
@@ -45,12 +66,13 @@ fn inspect_originals<'a>(
     lossless: bool,
     live_photos: &mut LivePhotoScan,
     mut classify: impl FnMut(&'a AdmittedImageFile, String, Result<(FormatKind, bool)>),
-) -> Result<Vec<(PathBuf, IgnoredReason)>> {
+) -> Result<OriginalInspection<'a>> {
     let progress = foundation::progress::FileStageProgress::new(
         observed.len() as u64,
         foundation::progress::FileProgressStage::FastImgSourcePreparation,
     );
     let mut ignored = Vec::new();
+    let mut finder_metadata = HashSet::new();
     let mut deferred = 0;
     for (index, source) in observed.iter().enumerate() {
         foundation::batch_control::checkpoint()?;
@@ -75,6 +97,10 @@ fn inspect_originals<'a>(
                     ignored.push((path.to_owned(), IgnoredReason::StaticGif));
                 }
                 Ok(OriginalProbe::Outside) => {
+                    if foundation::io_utils::is_finder_metadata(path)? {
+                        source.verify_regular_file_unchanged()?;
+                        finder_metadata.insert(path);
+                    }
                     ignored.push((path.to_owned(), IgnoredReason::OutsideCurrentPolicyScope));
                 }
                 Ok(OriginalProbe::Eligible(_) | OriginalProbe::Lossless(_))
@@ -96,7 +122,11 @@ fn inspect_originals<'a>(
             "[RESUME  ] {deferred} file(s) outside the saved {label} Photos task were not rechecked. This includes files excluded before admission. Select only unprocessed files for a new task to avoid duplicate imports."
         );
     }
-    Ok(ignored)
+    Ok(OriginalInspection {
+        observed,
+        ignored,
+        finder_metadata,
+    })
 }
 
 pub(super) fn report_mov_policy(enabled: bool, lossless: bool) {
@@ -156,7 +186,7 @@ pub(super) fn verify_local(
     if options.dry_run.0 {
         println!("[DRY RUN ] Verify {label} originals and keep them in place.");
     }
-    let ignored = inspect_originals(
+    let inspection = inspect_originals(
         &observed,
         &root,
         original,
@@ -182,9 +212,7 @@ pub(super) fn verify_local(
             }
         },
     )?;
-    for source in &observed {
-        source.verify_regular_file_unchanged()?;
-    }
+    inspection.verify()?;
     witness.verify_unchanged()?;
     live_photos.verify_unchanged()?;
     validate_selection(options.input)?;
@@ -268,7 +296,7 @@ pub(super) fn verify_local(
         .len()
         .checked_sub(delivered + skipped + failed)
         .context("overlapping Fast VID local verification results")?;
-    let ignored = IgnoredInventory::new(&root, ignored, expected_ignored)?;
+    let ignored = IgnoredInventory::new(&root, inspection.ignored, expected_ignored)?;
     ignored.emit_markers_from_environment()?;
     super::fast_img_result::print_processor_counts(delivered, skipped, failed, ignored.count(), 0);
     anyhow::ensure!(
@@ -551,7 +579,7 @@ pub(super) fn scan_for_contract(
     let mut verified = Vec::new();
     let mut failures = ProbeFailures::new(0);
     let mut live_photos = LivePhotoScan::default();
-    let ignored = inspect_originals(
+    let inspection = inspect_originals(
         observed,
         root,
         original,
@@ -594,9 +622,7 @@ pub(super) fn scan_for_contract(
     }
     sidecars.verify_unchanged()?;
     live_photos.verify_unchanged()?;
-    for source in observed {
-        source.verify_regular_file_unchanged()?;
-    }
+    inspection.verify()?;
     let expected_ignored = observed
         .len()
         .checked_sub(originals.len() + failures.total)
@@ -606,7 +632,7 @@ pub(super) fn scan_for_contract(
         originals.len()
     );
     Ok(FastImgSourceInventory {
-        ignored: IgnoredInventory::new(root, ignored, expected_ignored)?,
+        ignored: IgnoredInventory::new(root, inspection.ignored, expected_ignored)?,
         modern_lossy_candidates: originals,
         modern_probe_failures: failures,
         source_files: Vec::new(),
@@ -838,6 +864,50 @@ mod tests {
             );
         }
         assert_eq!(fs::read_dir(&root)?.count(), inputs.len());
+        Ok(())
+    }
+
+    #[test]
+    fn vid_preflight_tolerates_only_confirmed_finder_metadata_rewrites() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let finder = root.join(".DS_Store");
+        let hidden = root.join(".hidden.gif");
+        let disguised = root.join("nested/.DS_Store");
+        let gif = [HEADER, FRAME, FRAME_2, b";"].concat();
+        fs::create_dir(root.join("nested"))?;
+        fs::write(&finder, b"\0\0\0\x01Bud1")?;
+        fs::write(&hidden, &gif)?;
+        fs::write(&disguised, &gif)?;
+
+        let (observed, witness) = FastImgInputScope::observe(&root, true)?.into_scan();
+        let mut admitted = Vec::new();
+        let inspection = inspect_originals(
+            &observed,
+            &root,
+            FastVidOriginal::AppleVid,
+            None,
+            true,
+            &mut LivePhotoScan::default(),
+            |source, _, result| {
+                assert!(matches!(result, Ok((FormatKind::Gif, false))));
+                admitted.push(source.path());
+            },
+        )?;
+        assert_eq!(admitted, [hidden.as_path(), disguised.as_path()]);
+        assert_eq!(inspection.ignored.len(), 1);
+        assert_eq!(inspection.ignored[0].0, finder);
+
+        fs::write(&finder, b"\0\0\0\x01Bud1updated")?;
+        inspection.verify()?;
+        witness.verify_unchanged()?;
+        fs::write(&finder, &gif)?;
+        assert!(inspection.verify().is_err());
+        fs::write(&finder, b"\0\0\0\x01Bud1")?;
+        fs::write(&disguised, b"\0\0\0\x01Bud1")?;
+        assert!(inspection.verify().is_err());
+        fs::write(root.join("added.gif"), gif)?;
+        assert!(witness.verify_unchanged().is_err());
         Ok(())
     }
 

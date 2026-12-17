@@ -35,6 +35,8 @@ private struct PreflightEntry: Decodable {
     let suspected_wrapper_or_inspection_failed: Bool?
     let action: String
     let reason: String
+
+    var isSidecarCandidate: Bool { ["image", "video", "unclassified"].contains(route) }
 }
 
 private struct PreflightRelationship: Decodable {
@@ -437,8 +439,15 @@ private struct PreflightSnapshot: Decodable {
                 } else {
                     filtered += 1
                     action = "retain"
-                    reason = "excluded_by_selected_media_filter"
+                    reason = schema >= 9 && ["covered_by_regular_processing", "regular_scope_probe_failed"].contains(entry.reason)
+                        ? entry.reason : "excluded_by_selected_media_filter"
                 }
+            case "unclassified":
+                try require(schema >= 9 && !entry.selected && ["gif_trailing_data", "gif_invalid"].contains(entry.reason),
+                    "invalid unclassified media")
+                filtered += 1
+                action = "retain"
+                reason = entry.reason
             case "sidecar":
                 try require(!entry.selected, "sidecar selected as media")
                 sidecars += 1
@@ -454,8 +463,9 @@ private struct PreflightSnapshot: Decodable {
                     action = "retain"
                     reason = "source_leaf_symlink"
                 } else {
-                    action = plan.in_place_requested ? "retain" : "copy_after_success"
-                    reason = plan.in_place_requested ? "non_media_source_retained_in_place"
+                    let retained = plan.in_place_requested || (schema >= 9 && entry.reason == "non_media_source_retained_in_place")
+                    action = retained ? "retain" : "copy_after_success"
+                    reason = retained ? "non_media_source_retained_in_place"
                         : "non_media_copy_is_conditional_on_successful_adjacent_processing"
                 }
             default:
@@ -475,7 +485,7 @@ private struct PreflightSnapshot: Decodable {
         var aaeMedia: [Data: [PreflightEntry]] = [:]
         var aaeKeys: [Data: Int] = [:]
         if schema >= 9 {
-            for entry in plan.entries where entry.route == "image" || entry.route == "video" {
+            for entry in plan.entries where entry.isSidecarCandidate {
                 let name = xmpFilenameKey(entry.relative_path, removingExtension: false)
                 let stem = xmpFilenameKey(entry.relative_path, removingExtension: true)
                 aaeMedia[stem, default: []].append(entry)
@@ -897,6 +907,7 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
         switch value {
         case "image": return text("Image", "图像", "画像")
         case "video": return text("Video", "视频", "動画")
+        case "unclassified": return text("Unclassified", "无法分类", "分類できません")
         case "sidecar": return "XMP"
         default: return text("Other", "其他", "その他")
         }
@@ -919,6 +930,8 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
         case "source_leaf_symlink": return text("Source is a symbolic link; it is retained", "源文件是符号链接，原位保留", "元ファイルはシンボリックリンクのためそのまま保持")
         case "content_routed_to_video_worker": return text("Video content identified", "内容识别为视频", "内容を動画と識別")
         case "excluded_by_selected_media_filter": return text("Outside selected media filter", "不在选定媒体范围内", "選択したメディア範囲の対象外")
+        case "gif_trailing_data": return text("Extra data follows the GIF trailer", "GIF 结束标记后有额外数据", "GIF の終端後に追加データがあります")
+        case "gif_invalid": return text("Could not tell whether the GIF is animated", "无法判断 GIF 是否包含动画", "GIF にアニメーションが含まれるか判定できません")
         case "regular_scope_probe_failed": return text("Could not determine regular coverage. Original retained.", "无法确认常规模式是否覆盖，保留原件", "通常処理の対象か確認できず、元ファイルを保持")
         case "covered_by_regular_processing": return text("Covered by regular processing", "常规模式已覆盖，本次不处理", "通常処理の対象のため除外")
         case "metadata_sidecar_not_a_separate_media_task": return text("Metadata, not a separate media task", "附属元数据，不单独转码", "付属メタデータ・単独の変換対象ではありません")
@@ -1002,11 +1015,11 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
         let relationships = plan.relationships.filter {
             Data($0.source_relative_path.utf8) == key || ($0.match_basis == "apple_content_identifier"
                 && $0.candidate_relative_paths.contains { Data($0.utf8) == key })
-                || (["adjacent_xmp_name", "xmp_document_id"].contains($0.match_basis) && (entry.route == "image" || entry.route == "video")
+                || (["adjacent_xmp_name", "xmp_document_id"].contains($0.match_basis) && entry.isSidecarCandidate
                     && [xmpFilenameKey(entry.relative_path, removingExtension: false),
                         xmpFilenameKey(entry.relative_path, removingExtension: true)]
                         .contains(xmpFilenameKey($0.source_relative_path, removingExtension: true)))
-                || ($0.kind == "aae_filename" && (entry.route == "image" || entry.route == "video")
+                || ($0.kind == "aae_filename" && entry.isSidecarCandidate
                     && xmpFilenameKey(entry.relative_path, removingExtension: true) == xmpFilenameKey($0.source_relative_path, removingExtension: true))
         }
         var lines = [Self.displayPath(entry.relative_path), "\(routeText(entry.route))  · \(actionText(entry.action))  · \(entry.bytes) "
@@ -1035,7 +1048,7 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
         for relationship in relationships {
             let kind = relationship.kind == "xmp_filename" ? "XMP" : (relationship.kind == "aae_filename" ? "AAE" : "Live Photo")
             lines.append("\(kind): \(relationshipText(relationship.status))")
-            let reverse = ["xmp_filename", "aae_filename"].contains(relationship.kind) && (entry.route == "image" || entry.route == "video")
+            let reverse = ["xmp_filename", "aae_filename"].contains(relationship.kind) && entry.isSidecarCandidate
             let relatedPaths = reverse || entry.route == "video" ? [relationship.source_relative_path] : relationship.candidate_relative_paths
             lines += relatedPaths.map(Self.displayPath)
             if relationship.candidates_truncated && !reverse {
@@ -1370,6 +1383,37 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
                                    "executable_check": "unix_mode_bits"] as [String: Any])]
             return report
         }
+        var mixed = xmpReport(["clip.mov"], ["clip.xmp"], [["clip.mov", "clip.gif"]], ["ambiguous"])
+        if var mixedPlan = (mixed["plans"] as? [[String: Any]])?.first,
+           let items = mixedPlan["entries"] as? [[String: Any]], var retained = items.first {
+            mixedPlan["files_discovered"] = 4
+            mixedPlan["filtered_media"] = 1
+            mixedPlan["other_files"] = 1
+            retained["selected"] = false
+            retained["action"] = "retain"
+            retained["relative_path"] = "notes.txt"
+            retained["route"] = "copy_only"
+            retained["reason"] = "non_media_source_retained_in_place"
+            var failed = retained
+            failed["relative_path"] = "clip.gif"
+            for (route, reason) in [("unclassified", "gif_trailing_data"), ("unclassified", "gif_invalid"),
+                                    ("video", "regular_scope_probe_failed"), ("video", "covered_by_regular_processing")] {
+                failed["route"] = route
+                failed["reason"] = reason
+                mixedPlan["entries"] = items + [failed, retained]
+                mixed["plans"] = [mixedPlan]
+                check(reason, mixed, accepted: true)
+            }
+            failed["route"] = "unclassified"
+            mixedPlan["entries"] = items + [failed, retained]
+            mixed["plans"] = [mixedPlan]
+            check("unclassified input cannot claim regular coverage", mixed)
+            failed["reason"] = "gif_invalid"
+            failed["action"] = "submit_vid"
+            mixedPlan["entries"] = items + [failed, retained]
+            mixed["plans"] = [mixedPlan]
+            check("unclassified media cannot be submitted", mixed)
+        } else { failures.append("invalid mixed inventory fixture") }
         var linked = xmpReport(["linked.mov"], [], [], [])
         do {
             var report = linked

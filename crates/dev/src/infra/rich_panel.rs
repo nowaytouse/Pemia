@@ -232,6 +232,7 @@ pub struct PipelineSummary {
     /// Names (relative) of files that failed conversion, for terminal and
     /// session-log enumeration. Each entry is "filename: reason".
     pub failed_file_names: Vec<String>,
+    pub inventory_failures: std::collections::BTreeMap<String, &'static str>,
     /// Names (relative) of files that were skipped, for terminal and
     /// session-log enumeration. Each entry is "filename: reason".
     pub skipped_file_names: Vec<String>,
