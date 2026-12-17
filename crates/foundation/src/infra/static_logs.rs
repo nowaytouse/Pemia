@@ -2067,8 +2067,7 @@ pub mod messages {
         "HDR Audit: HDR10+ dynamic telemetry successfully harvested (preserved via dhdr10-info)";
     pub const MSG_CORRUPTION_SKIP: &str =
         "[Corruption] JPEG file is truncated or missing EOI, skipping expensive fallback.";
-    pub const MSG_MS_SSIM_INIT: &str =
-        "Initiating multi-channel MS-SSIM analysis (Y+U+V) for structural fidelity audit...";
+    pub const MSG_MS_SSIM_INIT: &str = "Checking available planes for multi-scale SSIM";
     pub const MSG_HDR_INIT: &str = "Initiating HEIC to HDR JXL synthesis pipeline for target: {}";
     pub const MSG_HDR_SYNTH_ACTIVE: &str =
         "Forensic: Executing HDR GainMap synthesis (P3 Conversion: {})";
@@ -2257,13 +2256,10 @@ pub mod messages {
     pub const MSG_SSIM_FAST_MODE: &str = "SSIM Audit: Fast mode active";
     pub const MSG_SSIM_INPUT_DISPLAY: &str = "SSIM Audit: Input: {}";
     pub const MSG_SSIM_PIX_FMT_ERR: &str = "SSIM Audit: Pixel format error";
-    pub const MSG_SSIM_STRATEGY: &str = "SSIM Audit: Strategy: {}";
-    pub const MSG_SSIM_U_BYPASS: &str = "SSIM Audit: U-channel bypass active";
     pub const MSG_SSIM_VMAF_FIX: &str = "SSIM Audit: VMAF fix applied";
     pub const MSG_SSIM_VMAF_MISSING: &str = "SSIM Audit: VMAF data missing";
     pub const MSG_SSIM_VMAF_OLD: &str = "SSIM Audit: Legacy VMAF model detected";
     pub const MSG_SSIM_VMAF_SCORE: &str = "SSIM Audit: VMAF score: {}";
-    pub const MSG_SSIM_V_BYPASS: &str = "SSIM Audit: V-channel bypass active";
     pub const MSG_UI_LOGGER_REINIT: &str = "UI Audit: Logger reinitialized";
     pub const MSG_UI_LOGGER_UNINIT: &str = "UI Audit: Logger uninitialized";
     pub const MSG_XMP_DOC_ID_SCAN: &str = "XMP Audit: Scanning for DocumentID: {}";

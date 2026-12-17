@@ -109,8 +109,6 @@ pub fn calculate_ms_ssim_yuv(
              {estimated_time}s)"
         ));
     }
-    crate::log_detail!(crate::infra::static_logs::messages::MSG_SSIM_STRATEGY);
-
     let (target_width, target_height) = resolve_common_metric_dimensions(input, output)?;
 
     measure_ms_ssim_planes(target_width, target_height, |channel| {
@@ -147,8 +145,14 @@ fn measure_ms_ssim_planes(
     let start_time = std::time::Instant::now();
     let (y, u_ms_ssim, v_ms_ssim) = if short_side < crate::constants::MS_SSIM_CHROMA_MIN_DIM {
         // Chroma is half resolution in 4:2:0. SSIM-All still measures all planes.
+        crate::log_detail!(&format!(
+            "MS-SSIM on Y only at {target_width}x{target_height}: chroma planes too small for multi-scale scoring"
+        ));
         (measure("y"), None, None)
     } else {
+        crate::log_detail!(&format!(
+            "MS-SSIM on Y, U and V at {target_width}x{target_height}"
+        ));
         thread::scope(|scope| {
             let u = scope.spawn(|| measure("u"));
             let v = scope.spawn(|| measure("v"));
@@ -175,16 +179,12 @@ fn measure_ms_ssim_planes(
             crate::infra::static_logs::messages::LABEL_CHROMA_AUDIT,
             format!("U-channel score: {:.4}", u)
         );
-    } else {
-        crate::log_detail!(crate::infra::static_logs::messages::MSG_SSIM_U_BYPASS);
     }
     if let Some(v) = v_ms_ssim {
         crate::log_stat!(
             crate::infra::static_logs::messages::LABEL_CHROMA_AUDIT,
             format!("V-channel score: {:.4}", v)
         );
-    } else {
-        crate::log_detail!(crate::infra::static_logs::messages::MSG_SSIM_V_BYPASS);
     }
 
     let elapsed = start_time.elapsed().as_secs();

@@ -434,6 +434,15 @@ struct TrackingState {
     pub best_psnr_uv: Option<(f64, f64)>,
 }
 
+fn similarity_summary(score: f64, predicted: bool) -> String {
+    let kind = if predicted {
+        "predicted SSIM"
+    } else {
+        "measured SSIM-based score"
+    };
+    format!("   Quality: {kind}={score} (similarity only, pixel equality unverified)")
+}
+
 /// Format the `QualityCheck` log line from result; used for logging and unit
 /// tests (regression: enhanced failure shows reason, not "pure media not
 /// smaller").
@@ -1299,15 +1308,9 @@ impl<'a> ExploreSession<'a> {
         {
             "   Quality: N/A (quality check failed)".to_string()
         } else if let Some(score) = result.ms_ssim_score {
-            let pct = (score * 100.0 * 10.0).round() / 10.0_f64;
-            format!("   Quality: {pct:.1}% (MS-SSIM={score:.4})")
+            similarity_summary(score, false)
         } else if let Some(ssim) = result.ssim {
-            let pct = (ssim * 100.0 * 10.0).round() / 10.0_f64;
-            if result.used_fallback {
-                format!("   Quality: {pct:.1}% (SSIM~{ssim:.4}, predicted)")
-            } else {
-                format!("   Quality: {pct:.1}% (SSIM={ssim:.4})")
-            }
+            similarity_summary(ssim, result.used_fallback)
         } else if result.quality_passed.is_passed()
             && result.ssim.is_none()
             && result.ms_ssim_passed.is_passed()
@@ -1919,13 +1922,13 @@ impl ExploreQualityVerifier<'_> {
                 let score_str = crate::media_conversion_gate::ui_f64_or_na(
                     evaluation.fusion_score,
                     "gpu_coarse_fusion_score",
-                    4,
+                    8,
                 );
                 crate::log_info!(
                     crate::infra::static_logs::messages::LABEL_PHASE_3,
                     &format!(
                         "FUSION SCORE: {score_str} ({w1:.1}×MS-SSIM + {w2:.1}×SSIM_All = \
-                         {w1:.1}×{ms:.4} + {w2:.1}×{ss:.4})",
+                         {w1:.1}×{ms} + {w2:.1}×{ss})",
                         w1 = crate::constants::EXPLORATION_MS_SSIM_WEIGHT,
                         w2 = crate::constants::EXPLORATION_SSIM_ALL_WEIGHT
                     )
@@ -1993,23 +1996,22 @@ impl ExploreQualityVerifier<'_> {
                 crate::log_info!(
                     crate::infra::static_logs::messages::LABEL_PHASE_3,
                     &format!(
-                        "{ok} FUSION SCORE TARGET MET: {score:.4} ≥ {floor:.4}",
+                        "{ok} FUSION SCORE TARGET MET: {score} ≥ {floor}",
                         floor = evaluation.fusion_floor
                     )
                 );
                 result.ms_ssim_passed = CheckResult::Passed;
             } else {
                 crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
-                    "explore_gpu_size",
+                    "explore_gpu_quality",
                     format!(
-                        "{err} FUSION SCORE BELOW TARGET! {score:.4} < {floor:.4} (Quality does \
-                         not meet threshold!)",
+                        "{err} FUSION SCORE BELOW TARGET: {score} < {floor}",
                         floor = evaluation.fusion_floor
                     ),
                 );
                 crate::log_info!(
                     crate::infra::static_logs::messages::LABEL_PHASE_3,
-                    "Suggestion: Lower CRF or disable --compress"
+                    "Candidate rejected by the structural similarity check."
                 );
                 result.ms_ssim_passed = CheckResult::Failed("SSIM below target".into());
             }
@@ -6779,6 +6781,14 @@ mod tests {
         }
         assert!(verifier.verify_animated_ssim_all(&mut result).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn similarity_does_not_claim_percent_quality_or_pixel_equality() {
+        let measured = super::similarity_summary(0.999_999_9, false);
+        assert!(measured.contains("0.9999999") && !measured.contains('%'));
+        assert!(super::similarity_summary(1.0, false).contains("pixel equality unverified"));
+        assert!(super::similarity_summary(0.97, true).contains("predicted SSIM"));
     }
 
     #[test]
