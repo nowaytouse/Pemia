@@ -8061,6 +8061,18 @@ private struct BatchResults {
         }
     }
 
+    var emptyAdvancedDelivery: Bool {
+        guard advancedPhotosReceipt?.photos_verified == 0, !advancedPhotosInvalid,
+              !mandatoryEvidenceConflict, !hasFailure, !isIncomplete, !hasUnprocessed else { return false }
+        return totals.isEmpty || (hasCompleteCountReport && totals.values.allSatisfy { $0[0] == 0 })
+    }
+
+    var partialAdvancedDelivery: Bool {
+        guard !mandatoryEvidenceConflict, !advancedPhotosInvalid, hasCompleteCountReport,
+              hasPartialSuccess, let receipt = advancedPhotosReceipt else { return false }
+        return receipt.photos_verified == processingCountTotal(totals.values.map { $0[0] })
+    }
+
     mutating func ingestRetryReference(_ line: String, requested: Bool, source: String?, parent: String?, strategy: String?, photos: Bool?, runID: String?) -> Bool {
         let raw = LogTone.message(line)
         let isRequest = raw.hasPrefix(FastImgRetryReference.requestPrefix)
@@ -13799,8 +13811,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                     : (batchResults.hasFileFailures ? "result.finished_with_failures" : "result.stopped_with_error"))
                 appendLog("[FAIL] \(englishLog(batchResults.hasPartialSuccess ? "result.partially_completed" : (batchResults.hasFileFailures ? "result.finished_with_failures" : "result.stopped_with_error")))" + countSummary,
                           captureDiagnostics: latestDiagnostics.failure == nil)
-            } else if lastRequest?.advancedPhotos == true, batchResults.totals.isEmpty,
-                      batchResults.advancedPhotosReceipt?.photos_verified == 0 {
+            } else if lastRequest?.advancedPhotos == true, batchResults.emptyAdvancedDelivery {
                 setLocalizedStatus("home.delivery.photos_empty")
                 appendLog("[DONE] " + englishLog("home.delivery.photos_empty"))
             } else if batchResults.isIncomplete
@@ -14172,9 +14183,8 @@ private final class AppController: NSObject, NSWindowDelegate {
                 $0.finalizationError == nil && $0.failedSourceVerificationError == nil && $0.retentionUnknownReason == nil
             }
             && (!batchResults.totals.isEmpty || (!batchResults.fastDeliveryInvalid && !batchResults.fastDeliveries.isEmpty))
-        let emptyAdvancedPhotos = lastRequest?.advancedPhotos == true && batchResults.totals.isEmpty
-            && batchResults.advancedPhotosReceipt?.photos_verified == 0 && terminalExit == 0 && normalExit
-            && !batchResults.mandatoryEvidenceConflict
+        let emptyAdvancedPhotos = lastRequest?.advancedPhotos == true && batchResults.emptyAdvancedDelivery
+            && terminalExit == 0 && normalExit
         let pending = processingCountTotal(Array(batchResults.pendingTotals.values))
         let failures = processingCountTotal(batchResults.totals.values.map { $0[2] })
         let title: String
@@ -14314,7 +14324,8 @@ private final class AppController: NSObject, NSWindowDelegate {
             batchOverviewCleanup.isHidden = !logDetailsExpanded && !cleanupNeedsAttention
         }
         if lastRequest?.advancedPhotos == true, let receipt = batchResults.advancedPhotosReceipt,
-           !batchResults.advancedPhotosInvalid, terminalExit == 0, normalExit, !batchResults.mandatoryEvidenceConflict {
+           !batchResults.advancedPhotosInvalid, normalExit, !batchResults.mandatoryEvidenceConflict,
+           terminalExit == 0 || (terminalExit == 1 && !cancelled && !workerExecution.invalid && batchResults.partialAdvancedDelivery) {
             batchOverviewDelivery.stringValue = receipt.summary
             batchOverviewDelivery.isHidden = emptyAdvancedPhotos
         }
@@ -18259,6 +18270,18 @@ private func runSelfTest() -> Int32 {
         guard emptyAdvanced.advancedPhotosReceipt?.summary == localized("home.delivery.photos_empty") else {
             throw HostError(message: "Empty advanced Photos delivery fabricated a new item")
         }
+        _ = emptyAdvanced.ingest(#"MFB_BATCH_RESULT={"schema_version":1,"media":"img","admission":"inventory","succeeded":0,"skipped":0,"failed":0,"ignored":4,"unprocessed":0,"exit_code":null}"#)
+        guard emptyAdvanced.emptyAdvancedDelivery else { throw HostError(message: "Excluded files hid an empty Photos delivery") }
+        var mixedAdvanced = BatchResults()
+        _ = mixedAdvanced.ingestAdvancedPhotos(advancedReceipt, request: advancedReceiptRequest, runID: "run-1")
+        _ = mixedAdvanced.ingest(#"MFB_BATCH_RESULT={"schema_version":1,"media":"img","admission":"inventory","succeeded":0,"skipped":0,"failed":1,"ignored":1,"unprocessed":0,"exit_code":null}"#)
+        let verifiedPeers = #"MFB_BATCH_RESULT={"schema_version":1,"media":"img","succeeded":3,"skipped":0,"failed":0,"ignored":0,"unprocessed":0,"exit_code":0}"#
+        _ = mixedAdvanced.ingest(verifiedPeers)
+        guard mixedAdvanced.partialAdvancedDelivery, !mixedAdvanced.emptyAdvancedDelivery else {
+            throw HostError(message: "An inventory failure hid verified deliveries")
+        }
+        _ = mixedAdvanced.ingest(verifiedPeers)
+        guard !mixedAdvanced.partialAdvancedDelivery else { throw HostError(message: "Conflicting Photos totals were accepted") }
         let standard = ProcessorRequest(
             targetPath: "/tmp", processingMode: .imagesOnly, operationMode: .adjacent,
             archive: true, force: true, dryRun: true, plain: true, inPlace: true, watch: true

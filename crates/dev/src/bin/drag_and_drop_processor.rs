@@ -2084,8 +2084,9 @@ fn finish_standard_workers(
     let mut first_error = None;
     let outcome = (|| {
         for (index, (plan, scan)) in plans.iter().zip(scans).enumerate() {
+            let excluded = excluded_entire_input(plan, scan);
             if plan.in_place
-                || excluded_entire_input(plan, scan)
+                || (excluded && !advanced_photos_requested())
                 || completed_workers[index] == InputWorkerOutcome::Incomplete
             {
                 continue;
@@ -2108,15 +2109,28 @@ fn finish_standard_workers(
                     .run_id()
                     .context("missing advanced Photos run identity")?;
                 let activity = foundation::image::PhotosImportActivity::snapshot();
-                let outcome = foundation::advanced_photos::finish(
-                    &source,
-                    output,
-                    plan.delete_source,
-                    summary.total_succeeded(),
-                    resumed_photos_selection(plan, scan).as_ref(),
-                    run_id,
-                    &img::lossless_converter::verify_advanced_lossless_output,
-                );
+                let outcome = if excluded {
+                    // No output lease or marker was created for this fresh, empty selection.
+                    anyhow::ensure!(
+                        completed_workers[index] == InputWorkerOutcome::NoConversion
+                            && summary.total_succeeded() == 0,
+                        "PEMIA_DELIVERY_MISMATCH: excluded selection reported a conversion"
+                    );
+                    Ok(foundation::advanced_photos::Receipt {
+                        photos_verified: 0,
+                        source_deleted: 0,
+                    })
+                } else {
+                    foundation::advanced_photos::finish(
+                        &source,
+                        output,
+                        plan.delete_source,
+                        summary.total_succeeded(),
+                        resumed_photos_selection(plan, scan).as_ref(),
+                        run_id,
+                        &img::lossless_converter::verify_advanced_lossless_output,
+                    )
+                };
                 let activity = activity.since();
                 println!(
                     "[PHOTOS] this run: submitted={} acknowledged={}",
@@ -4455,6 +4469,21 @@ fn run_drag_drop_inner(
             );
         }
         if let Some(failed_files) = summary.total_count(3).filter(|count| *count > 0) {
+            if summary.inventory_failures.len() == failed_files
+                && summary.total_unprocessed() == Some(0)
+                && (0..3).all(|index| summary.total_count(index).is_some())
+            {
+                for entry in scans.iter().flat_map(|scan| &scan.entries) {
+                    if entry.probe_failure.is_some() {
+                        foundation::batch_control::checkpoint()?;
+                        entry
+                            .source
+                            .verify_unchanged()
+                            .context("cannot confirm retention of rejected input")?;
+                    }
+                }
+                return Err(CompletedWithFileFailures::OriginalsVerified(failed_files).into());
+            }
             bail!("exiting with failures: {failed_files} file(s) did not complete successfully");
         }
     }
@@ -8501,6 +8530,52 @@ mod tests {
             history_payloads(&session, "MFB_HISTORY_FAST_IMG_RESULT").len(),
             1
         );
+    }
+
+    #[test]
+    fn advanced_photos_fully_excluded_scan_records_zero_without_creating_output() -> Result<()> {
+        if isolated_state_test() {
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        let session = AppSession::start_in(root.path())?.for_run()?;
+        let _photos = foundation::common_utils::EnvGuard::set("PEMIA_ADVANCED_PHOTOS", "1");
+        let _exclusive =
+            foundation::common_utils::EnvGuard::set("PEMIA_ADVANCED_EXCLUDE_REGULAR", "1");
+        let mut args = apply_mode_overrides(Args::try_parse_from(["pemia", "--images-only"])?);
+        let input = root.path().join("input");
+        let output = root.path().join("unused");
+        fs::create_dir(&input)?;
+        let original = input.join("regular.jpeg");
+        fs::write(&original, b"\xff\xd8\xff\xe0synthetic")?;
+        args.inputs = vec![input];
+        args.output = Some(output.clone());
+        args.delete_source = true;
+        let plans = [args];
+        let scans = scan_standard_inputs(&plans, Some(&session), false)?;
+        assert!(excluded_entire_input(&plans[0], &scans[0]));
+        let finish = |outcome| {
+            finish_standard_workers(
+                root.path(),
+                Some(&session),
+                &plans,
+                &scans,
+                &[outcome],
+                &mut PipelineSummary::default(),
+                BatchErrorMode::LogAndContinue,
+            )
+        };
+        assert!(finish(InputWorkerOutcome::ReportedConversion).is_err());
+        assert!(history_payloads(&session, "PEMIA_ADVANCED_PHOTOS_DELIVERY").is_empty());
+        finish(InputWorkerOutcome::NoConversion)?;
+        let receipts = history_payloads(&session, "PEMIA_ADVANCED_PHOTOS_DELIVERY");
+        assert_eq!(receipts.len(), 1);
+        let receipt = &receipts[0];
+        assert_eq!(receipt["photos_verified"], 0);
+        assert_eq!(receipt["source_deleted"], 0);
+        assert_eq!(receipt["photos_import_activity"]["submitted"], 0);
+        assert!(!output.exists() && original.exists());
+        Ok(())
     }
 
     #[test]

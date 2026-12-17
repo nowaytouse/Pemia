@@ -2694,6 +2694,21 @@ private struct HistoryEntry {
             return "result.final_photos_quarantine_review"
         }
         if stoppedDuringGIFInventory { return "history.status.inventory_gif_trailing_data" }
+        if finished?.outcome == "failed", finished?.completed_with_file_errors == true,
+           let context, !context.dry_run, !context.checkpointedMedia, issues.isEmpty,
+           !historyRecordsIncomplete, contradictoryFields.isEmpty,
+           let summary, summary.valid, !summary.inventoryFailures.isEmpty {
+            let active = [summary.img, summary.vid].filter(\.active)
+            if active.count == 1, let media = active.first, media.unprocessed == 0,
+               media.failed == summary.inventoryFailures.count, let succeeded = media.succeeded {
+                if succeeded == 0 { return "history.status.file_failures" }
+                if media.exit_code == 0 && (context.advanced_photos == true
+                    ? (!advancedPhotosInvalid && advancedPhotosReceipt?.photos_verified == succeeded)
+                    : (summary.integrity.state == "CLEAN" && summary.integrity.issue_count == 0)) {
+                    return "history.status.partial"
+                }
+            }
+        }
         if finished?.outcome == "failed" { return "history.status.failed" }
         if hasProcessorError { return "history.status.failed" }
         if hasFailures { return "history.status.file_failures" }
@@ -8635,6 +8650,14 @@ func runProcessingHistorySelfTests() throws {
             && current.summary?.img.failed == 2 && current.invocations.isEmpty
             && ProcessingHistoryPanel.render(current).contains(localized("history.file_failure.reason.gif_trailing_data")),
                     "Inventory reasons changed counts, lost their path binding or implied worker evidence")
+        let retained = try payload("MFB_HISTORY_FINISHED", ["schema_version": 1, "outcome": "failed",
+            "error": "synthetic retained inputs", "completed_with_file_errors": true])
+        value["integrity"] = ["state": "CLEAN", "issue_count": 0]
+        let incomplete = try parsed([ctx, payload("MFB_HISTORY_SUMMARY", value), retained]).entries[0]
+        try require(incomplete.statusKey == "history.status.failed", "Unaccounted failures were hidden")
+        value["inventory_failures"] = [path: "gif_trailing_data", "/unknown.gif": "gif_invalid"]
+        let partial = try parsed([ctx, payload("MFB_HISTORY_SUMMARY", value), retained]).entries[0]
+        try require(partial.statusKey == "history.status.partial", "Retained defects hid verified local results")
     }
     do {
         let run = "run-advanced-photos"
