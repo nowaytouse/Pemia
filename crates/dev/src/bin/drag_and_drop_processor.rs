@@ -1143,7 +1143,7 @@ fn run_scheduled_workers(
                         CompletedWithFileFailures::LocalGifInspection(child_failed).into()
                     } else if child_counts_complete {
                         anyhow::anyhow!(
-                            "{pipeline} command exited with code {child_exit_code} and reported {child_failed} failed file(s)"
+                            "One {pipeline} worker exited with code {child_exit_code} and reported {child_failed} failed file(s)"
                         )
                     } else {
                         anyhow::anyhow!(
@@ -4467,6 +4467,17 @@ fn run_drag_drop_inner(
     );
 
     if let Some(err) = first_error {
+        // A worker can report one file even when several workers failed.
+        if mode_uses_standard_pipeline(&args.mode)
+            && !args.dry_run
+            && summary.total_unprocessed() == Some(0)
+            && let Some(failed) = summary.total_count(3).filter(|count| *count > 1)
+            && dev::infra::rich_panel::completed_file_failure_count(&err).is_none()
+        {
+            return Err(err.context(format!(
+                "Batch total: {failed} failed files. See individual diagnostics above"
+            )));
+        }
         return Err(err);
     }
 
@@ -12217,7 +12228,8 @@ mod tests {
         const FIXTURE_ROOT: &str = "MFB_TEST_STANDARD_PARTIAL_FINALIZATION_ROOT";
         if let Some(root) = std::env::var_os(FIXTURE_ROOT) {
             let root = PathBuf::from(root);
-            let inputs = ["first", "failed", "last"].map(|name| root.join("inputs").join(name));
+            let inputs = ["first", "failed", "last", "failed_again"]
+                .map(|name| root.join("inputs").join(name));
             for input in &inputs {
                 fs::create_dir_all(input)?;
                 fs::write(input.join("photo.jpg"), b"\xff\xd8\xff\xe0synthetic")?;
@@ -12237,7 +12249,8 @@ mod tests {
             let session = AppSession::start_in(&root.join("logs"))?;
             let error = run_drag_drop(&args, Some(&session), None).unwrap_err();
             anyhow::ensure!(
-                format!("{error:#}").contains("reported 1 failed file(s)"),
+                error.to_string().starts_with("Batch total: 2 failed files")
+                    && format!("{error:#}").contains("reported 1 failed file(s)"),
                 "unexpected workflow error: {error:#}"
             );
 
@@ -12269,7 +12282,7 @@ mod tests {
             assert!(failed_output.join("partial.jpg").is_file());
             assert!(!failed_output.join("data.txt").exists());
             assert_eq!(summary[0]["img"]["succeeded"], 2);
-            assert_eq!(summary[0]["img"]["failed"], 1);
+            assert_eq!(summary[0]["img"]["failed"], 2);
             assert!(summary[0]["integrity"]["state"].is_null());
             assert_eq!(finished[0]["outcome"], "failed");
 
@@ -12326,7 +12339,7 @@ esac
 [ "$1" = "--output" ] || exit 3
 mkdir -p "$2" || exit 3
 case "$source" in
-    */failed/*)
+    */failed/*|*/failed_again/*)
         printf 'synthetic partial output' > "$2/partial.jpg" || exit 3
         printf 'Succeeded: 0\nFailed: 1\nSkipped: 0\nIgnored: 0\nUnprocessed: 0\n'
         exit 1 ;;
