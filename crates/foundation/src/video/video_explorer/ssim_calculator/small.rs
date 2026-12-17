@@ -92,7 +92,12 @@ fn compare(
     height: usize,
     frames: usize,
 ) -> Result<Option<usize>> {
-    let mut bytes = vec![0u8; 4 * width * height];
+    let len = width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(4))
+        .filter(|&n| n <= 256 * 1024 * 1024)
+        .context("Invalid or excessive paired luma dimensions")?;
+    let mut bytes = vec![0u8; len];
     let mut first = None;
     for index in 0..frames {
         crate::batch_control::checkpoint()?;
@@ -100,7 +105,7 @@ fn compare(
             .read_exact(&mut bytes)
             .context("Truncated paired luma frame")?;
         let (a, b) = bytes.split_at(bytes.len() / 2);
-        if first.is_none() && has_contour(a, b, width, height) {
+        if first.is_none() && a != b && has_contour(a, b, width, height) {
             first = Some(index);
         }
     }
@@ -179,7 +184,7 @@ mod tests {
                 ensure!(status.success(), "Synthetic ramp encoding failed");
             }
             assert!(super::super::calculate_cambi(&src, 1).is_err());
-            let (a, b, first) = super::super::small_movie_banding(&src, &src, w, h)?;
+            let same = super::super::movie_banding(&src, &src, w, h, 1)?;
             for rate in [1, 6] {
                 let pair = super::super::quality_pair(&src, &dst, rate)?;
                 let vmaf = super::super::calculate_vmaf_y(&src, &dst, rate)?;
@@ -187,9 +192,12 @@ mod tests {
                 assert!(pair.0.is_some() && pair.1.is_some());
                 assert_eq!(pair, (vmaf, uv));
             }
-            assert_eq!((a.to_bits(), first), (b.to_bits(), None));
             assert_eq!(
-                super::super::small_movie_banding(&src, &dst, w, h)?.2,
+                (same.source.to_bits(), same.contour),
+                (same.output.to_bits(), None)
+            );
+            assert_eq!(
+                super::super::movie_banding(&src, &dst, w, h, 1)?.contour,
                 Some(0)
             );
         }

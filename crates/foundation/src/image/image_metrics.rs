@@ -135,7 +135,7 @@ pub fn calculate_ssim(original: &DynamicImage, converted: &DynamicImage) -> Opti
     let height = crate::numeric_cast::u32_to_usize_strict(h1, "h1")?;
 
     if width < WINDOW_SIZE || height < WINDOW_SIZE {
-        return calculate_ssim_simple(original, converted);
+        return calculate_ssim_simple(&orig_gray, &conv_gray);
     }
 
     let window = get_gaussian_window();
@@ -240,10 +240,58 @@ fn calculate_window_ssim(
     numerator / denominator
 }
 
-fn calculate_ssim_simple(original: &DynamicImage, converted: &DynamicImage) -> Option<f64> {
-    let orig_gray = original.to_luma8();
-    let conv_gray = converted.to_luma8();
+/// Diagnostic for the two already decoded 8-bit rasters in the bounded JXL audit.
+/// Cover the entire image with Gaussian windows, overlapping at the edges only.
+/// The independent per-channel proof still decides acceptance.
+pub(super) fn candidate_luma_ssim(
+    original: &DynamicImage,
+    converted: &DynamicImage,
+) -> Option<f64> {
+    if original.dimensions() != converted.dimensions()
+        || original.color() != converted.color()
+        || original.color().bytes_per_pixel() != original.color().channel_count()
+    {
+        return None;
+    }
+    let visible = |image: &DynamicImage| {
+        let mut gray = image.to_luma8();
+        if image.color().has_alpha() {
+            let channels = usize::from(image.color().channel_count());
+            for (y, pixel) in gray
+                .as_mut()
+                .iter_mut()
+                .zip(image.as_bytes().chunks_exact(channels))
+            {
+                let alpha = u16::from(pixel[channels - 1]);
+                *y = u8::try_from((u16::from(*y) * alpha + 127) / 255).unwrap_or(u8::MAX);
+            }
+        }
+        gray
+    };
+    let a = visible(original);
+    let b = visible(converted);
+    let width = usize::try_from(a.width()).ok()?;
+    let height = usize::try_from(a.height()).ok()?;
+    if width < WINDOW_SIZE || height < WINDOW_SIZE {
+        return calculate_ssim_simple(&a, &b);
+    }
+    let window = get_gaussian_window();
+    let starts = |length: usize| {
+        (0..length)
+            .step_by(WINDOW_SIZE)
+            .map(move |i| i.min(length - WINDOW_SIZE))
+    };
+    let mut sum = 0.0;
+    for y in starts(height) {
+        for x in starts(width) {
+            sum += calculate_window_ssim(&a, &b, x, y, &window);
+        }
+    }
+    let count = width.div_ceil(WINDOW_SIZE) * height.div_ceil(WINDOW_SIZE);
+    Some(sum / crate::numeric_cast::usize_to_f64(count))
+}
 
+fn calculate_ssim_simple(orig_gray: &GrayImage, conv_gray: &GrayImage) -> Option<f64> {
     let n_u64 = u64::from(orig_gray.width()) * u64::from(orig_gray.height());
     if n_u64 < 2 {
         return None;
@@ -433,6 +481,34 @@ pub fn ssim_quality_description(ssim: f64) -> &'static str {
 mod tests {
     use super::*;
     use image::RgbImage;
+
+    #[test]
+    fn candidate_ssim_covers_partial_windows_and_respects_visibility() {
+        let image = |alpha: u8, last: u8| {
+            DynamicImage::ImageRgba8(image::RgbaImage::from_fn(23, 15, |x, y| {
+                let v = if x >= 20 && y >= 12 { last } else { 80 };
+                image::Rgba([v, v, v, alpha])
+            }))
+        };
+        let visible = candidate_luma_ssim(&image(255, 80), &image(255, 81));
+        assert!(visible.is_some_and(|s| s > 0.9 && s < 1.0));
+        let hidden = candidate_luma_ssim(&image(0, 80), &image(0, 81));
+        assert!(hidden.is_some_and(|s| (s - 1.0).abs() < 1e-12));
+        let small = DynamicImage::new_luma8(2, 1);
+        assert_eq!(
+            candidate_luma_ssim(&small, &small),
+            calculate_ssim(&small, &small)
+        );
+        assert!(candidate_luma_ssim(&small, &image(255, 80)).is_none());
+        let high = DynamicImage::new_rgba16(2, 1);
+        assert!(candidate_luma_ssim(&high, &high).is_none());
+        let black = DynamicImage::new_rgb8(11, 11);
+        let white = DynamicImage::ImageRgb8(RgbImage::from_pixel(11, 11, image::Rgb([255; 3])));
+        assert_eq!(
+            candidate_luma_ssim(&black, &white),
+            calculate_ssim(&black, &white)
+        );
+    }
 
     #[test]
     fn test_ssim_quality_description() {

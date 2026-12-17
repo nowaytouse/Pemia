@@ -12,7 +12,7 @@ private var guiPreferences: UserDefaults { ApplicationSession.activePreferences 
 private func nativeChildEnvironment() -> [String: String] {
     var environment = ApplicationSession.current?.childEnvironment() ?? ProcessInfo.processInfo.environment
     environment.removeValue(forKey: "PEMIA_ADVANCED_PHOTOS")
-    for key in ["EXCLUDE_REGULAR", "ALLOW_LOSSY", "MERGE_XMP", "PREFER_MOV", "SPECIAL_MEDIA", "AV1", "RESUME", "DELETE_SOURCE", "SOURCE_ROOT", "PHOTOS_OUTPUT"] {
+    for key in ["EXCLUDE_REGULAR", "ALLOW_LOSSY", "MERGE_XMP", "PREFER_MOV", "SPECIAL_MEDIA", "VIDEO_QUALITY", "AV1", "RESUME", "DELETE_SOURCE", "SOURCE_ROOT", "PHOTOS_OUTPUT"] {
         environment.removeValue(forKey: "PEMIA_ADVANCED_" + key)
     }
     environment.removeValue(forKey: "PEMIA_VERIFY_IN_PLACE_REMOVAL")
@@ -745,6 +745,9 @@ private struct ProcessorRequest {
             result["PEMIA_ADVANCED_MERGE_XMP"] = mediaSettings.mergeXmp == false ? "0" : "1"
             result["PEMIA_ADVANCED_SPECIAL_MEDIA"] = mediaSettings.specialMedia == false ? "0" : "1"
             if advancedVideo {
+                if allowLossy && !deleteSource {
+                    result[MediaSetting.vidVmaf.flag] = mediaSettings.videoQualityJSON
+                }
                 result["PEMIA_ADVANCED_AV1"] = mediaSettings.videoCodec == .av1 ? "1" : "0"
                 result["PEMIA_ADVANCED_PREFER_MOV"] = mediaSettings.preferMov == false ? "0" : "1"
             }
@@ -1250,6 +1253,10 @@ private struct FastImgConflictPreview: Decodable {
 private enum MediaSetting: String, CaseIterable {
     case imgConfig, imgFallback, imgJxlDistance, imgJxlEffort, imgJpegEffort, imgJpegSearch, imgSizeTolerance, imgSizeToleranceBytes, imgErrorMode, imgToolPolicy
     case vidCodec, vidErrorMode, vidConfig, vidForceMsSsimLong
+    case vidVmaf, vidPsnr, vidCambi, vidSimilarity
+
+    static let qualityFields: [MediaSetting] = [.vidVmaf, .vidPsnr, .vidCambi, .vidSimilarity]
+    var isQualityLimit: Bool { Self.qualityFields.contains(self) }
     case fastConfig, fastLosslessPixelEffort, fastJpegEffort, fastJpegSearch, fastAvifSpeed, fastErrorMode
     case photosBackend, photosNativeBatch, photosAppleScriptBatch, photosVerificationBatch
     case photosAdaptive, photosMinimumBatch, photosMaximumBatch, photosTargetSeconds
@@ -1274,7 +1281,7 @@ private enum MediaSetting: String, CaseIterable {
     }
 
     func choiceTitle(_ value: String) -> String {
-        if isEffort || isDistance { return value }
+        if isEffort || isDistance || isQualityLimit { return value }
         if self == .fastAvifSpeed { return value }
         if isJpegSearch { return localized("settings.jpeg_search.\(value)") }
         return localized("settings.value.\(value)")
@@ -1320,6 +1327,7 @@ private enum MediaSetting: String, CaseIterable {
         case .vidErrorMode: "--vid-error-mode"
         case .vidConfig: "--vid-config"
         case .vidForceMsSsimLong: "--vid-force-ms-ssim-long"
+        case .vidVmaf, .vidPsnr, .vidCambi, .vidSimilarity: "PEMIA_ADVANCED_VIDEO_QUALITY"
         case .photosBackend: "--photos-backend"
         case .photosNativeBatch: "--photos-native-batch-size"
         case .photosAppleScriptBatch: "--photos-import-batch-size"
@@ -1336,6 +1344,10 @@ private enum MediaSetting: String, CaseIterable {
     var choices: [String] {
         switch self {
         case .performance: ["adaptive", "relaxed", "balanced", "tight"]
+        case .vidVmaf: (86...100).map(String.init)
+        case .vidPsnr: (30...60).map(String.init)
+        case .vidCambi: ["6", "5", "4", "3", "2", "1", "0.5", "0"]
+        case .vidSimilarity: ["0.95", "0.96", "0.97", "0.98", "0.99", "0.995", "0.999", "1"]
         case .imgFallback: ["strict", "same-semantics", "repair"]
         case .imgSizeTolerance,
              .photosAdaptive, .photosPreserveTree, .vidForceMsSsimLong, .externalToolSnapshot, .mergeXmp, .preferMov, .specialMedia: ["true", "false"]
@@ -1408,7 +1420,8 @@ private enum MediaSetting: String, CaseIterable {
     var title: String { localized("settings.\(labelKey)") }
 
     func arguments(_ value: String) -> [String] {
-        choices == ["true", "false"] ? ["\(flag)=\(value)"] : [flag, value]
+        guard !isQualityLimit else { return [] }
+        return choices == ["true", "false"] ? ["\(flag)=\(value)"] : [flag, value]
     }
 }
 
@@ -1494,6 +1507,15 @@ private struct MediaSettings {
     var videoFailure: FileFailurePolicy?
     var videoCodec: VideoCodec?
     var videoForceMsSsimLong: Bool?
+    private var quality: [MediaSetting: String] = [:]
+
+    var videoQualityJSON: String {
+        func number(_ field: MediaSetting) -> String {
+            let value = quality[field] ?? field.choices[0]
+            return field.choices.contains(value) && invalidValues[field] == nil ? value : "null"
+        }
+        return #"{"vmaf":\#(number(.vidVmaf)),"psnr":\#(number(.vidPsnr)),"cambi":\#(number(.vidCambi)),"ssim":\#(number(.vidSimilarity))}"#
+    }
     var videoConfigurationFile: String?
     var performance: String?
     var externalToolSnapshot: Bool?
@@ -1545,6 +1567,7 @@ private struct MediaSettings {
                 .photosRoot: photos.rootFolder, .photosAlbum: photos.album, .photosPreserveTree: photos.preserveTree.map(String.init),
             ]
             var result = stored.compactMapValues { $0 }
+            result.merge(quality) { _, value in value }
             result.merge(invalidValues) { _, invalid in invalid }
             return result
         }
@@ -1591,6 +1614,7 @@ private struct MediaSettings {
                 case .vidConfig: videoConfigurationFile = value
                 case .vidErrorMode: videoFailure = FileFailurePolicy(rawValue: value)
                 case .vidForceMsSsimLong: videoForceMsSsimLong = Bool(value)
+                case .vidVmaf, .vidPsnr, .vidCambi, .vidSimilarity: quality[field] = value
                 case .photosBackend: photos.backend = PhotosImportBackend(rawValue: value)
                 case .photosNativeBatch: photos.nativeBatchSize = Int(value)
                 case .photosAppleScriptBatch: photos.appleScriptBatchSize = Int(value)
@@ -3151,6 +3175,7 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
                     return developer && section == "developer" && !videos && (fast ? field.isFastImage : field.isImage)
                 }
                 if field.isPhotos { return section == "photos" }
+                if field.isQualityLimit { return section == "vid" && videos && !fast }
                 if field.isVideo { return section == "vid" && !fast }
                 return section == "img" && !videos && (fast ? field.isFastImage : field.isImage)
             }
@@ -3214,12 +3239,12 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
                 control.setAccessibilityLabel(field.title)
                 control.toolTip = localized("settings.\(field.labelKey).help")
                 if field == .externalToolSnapshot || field.isArchiveToggle || field.isEffort || field.isJpegSearch
-                    || field.isDistance || field == .fastAvifSpeed {
+                    || field.isDistance || field == .fastAvifSpeed || field.isQualityLimit {
                     control.setAccessibilityHelp(control.toolTip)
                 }
                 control.setContentHuggingPriority(.defaultLow, for: .horizontal)
                 let fieldView: NSView
-                if [.imgFallback, .imgToolPolicy, .fastErrorMode, .externalToolSnapshot].contains(field) {
+                if [.imgFallback, .imgToolPolicy, .fastErrorMode, .externalToolSnapshot, .vidCambi, .vidSimilarity].contains(field) {
                     let note = NSTextField(wrappingLabelWithString: localized("settings.\(field.labelKey).note"))
                     note.font = .systemFont(ofSize: 11)
                     note.textColor = .secondaryLabelColor
@@ -4769,6 +4794,9 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         if popups[.externalToolSnapshot] != nil, displayed[.externalToolSnapshot] == nil {
             displayed[.externalToolSnapshot] = "false"
         }
+        for field in MediaSetting.qualityFields where displayed[field] == nil {
+            displayed[field] = field.choices.first
+        }
         displayed[.imgSizeTolerance] = settings.values[.imgSizeTolerance] ?? "false"
         displayed[.imgSizeToleranceBytes] = settings.values[.imgSizeToleranceBytes] ?? "0"
         for (field, text) in textFields {
@@ -5993,6 +6021,29 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
                 throw HostError(message: "Invalid AVIF speed was accepted")
             }
         }
+        if !fast && videos {
+            let original = draft()
+            defer { restore(original) }
+            var limits = MediaSettings()
+            limits.values = [.vidVmaf: "95", .vidPsnr: "40", .vidCambi: "3", .vidSimilarity: "0.99"]
+            restore(limits)
+            var request = ProcessorRequest(targetPath: "/synthetic", processingMode: .videosOnly, operationMode: .adjacent)
+            request.mediaSettings = draft()
+            let key = MediaSetting.vidVmaf.flag
+            guard request.outputEnvironment[key] == nil,
+                  MediaSetting.qualityFields.allSatisfy({ fieldSections[$0] == "vid" && popups[$0] != nil }) else {
+                throw HostError(message: "Advanced video quality scope mismatch")
+            }
+            request.allowLossy = true
+            let args = try request.mediaSettings.arguments(operation: .adjacent, processing: .videosOnly)
+            guard !args.contains(key), request.outputEnvironment[key] == #"{"vmaf":95,"psnr":40,"cambi":3,"ssim":0.99}"# else {
+                throw HostError(message: "Advanced video quality limits did not reach the worker request")
+            }
+            request.deleteSource = true
+            guard request.outputEnvironment[key] == nil else {
+                throw HostError(message: "Lossy video quality settings leaked into source removal")
+            }
+        }
         if !fast {
             guard fieldSections[.vidForceMsSsimLong] == "vid" else { throw HostError(message: "Video quality decision escaped video settings") }
         }
@@ -6962,6 +7013,10 @@ private struct RunSettings {
         let jpeg_effort_limit, pixel_effort_limit: UInt8?
         let distance_limit: Float?
         let force_ms_ssim_long, cpu_only_search: Bool?
+        struct VideoQuality: Decodable, Equatable {
+            let vmaf, psnr, cambi, ssim: Double
+        }
+        let video_quality: VideoQuality?
 
         func lines(photos: Bool, profile: DeliveryProfile?) -> [String] {
             func flag(_ key: String, _ on: Bool) -> String {
@@ -6990,6 +7045,11 @@ private struct RunSettings {
             }
             if operation == .advanced_vid, allow_lossy {
                 lines.append(localized(extended_search ? "runSettings.extendedVideo" : "runSettings.standardVideo"))
+                if let q = video_quality {
+                    lines.append(extended_search
+                        ? "VMAF ≥ \(q.vmaf) · PSNR U/V ≥ \(q.psnr) dB · CAMBI ≤ \(q.cambi)"
+                        : "\(localized("history.candidates.similarity")) ≥ \(q.ssim)")
+                }
                 if let cpu_only_search { lines.append(flag("settings.cpu_search", cpu_only_search)) }
                 if !extended_search, let force_ms_ssim_long {
                     lines.append(flag("settings.vidForceMsSsimLong", force_ms_ssim_long))

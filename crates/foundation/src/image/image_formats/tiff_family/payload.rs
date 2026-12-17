@@ -221,21 +221,38 @@ impl Layout {
     }
 }
 
-/// The primary raster must have an exact integer representation in the PNG bridge.
-pub(in crate::image) fn plain_lossless_tiff(path: &Path) -> Result<bool> {
+fn plain_raster(path: &Path) -> Result<Option<(File, Layout)>> {
     // Separate colorimetry, linked IFDs and raw sample ranges need their own proof.
     if super::contains_any_ifd_tag(path, &[318, 319, 330, 340, 341, 347, 34665, 34853])? {
-        return Ok(false);
+        return Ok(None);
     }
     let mut file = crate::io_utils::open_regular_nofollow(path)?;
     let mut layout = Layout::default();
     if probe_ifds(&mut file, None, Some(&mut layout))?
-        || !matches!(layout.scalar(259, 1), 1 | 5 | 8 | 32_946 | 32_773)
         || !matches!(layout.scalar(258, 1), 8 | 16)
         // The raster decoder does not honor least-significant-bit-first FillOrder.
         || layout.scalar(266, 1) != 1
         || layout.scalar(284, 1) != 1
     {
+        return Ok(None);
+    }
+    Ok(Some((file, layout)))
+}
+
+/// A single 8-bit JPEG-compressed TIFF raster eligible for native decoding.
+/// # Errors
+/// Returns an error on malformed directory entries or unreadable files.
+pub fn native_jpeg_raster(path: &Path) -> Result<bool> {
+    Ok(plain_raster(path)?
+        .is_some_and(|(_, layout)| layout.scalar(259, 1) == 7 && layout.scalar(258, 1) == 8))
+}
+
+/// The primary raster must have an exact integer representation in the PNG bridge.
+pub(in crate::image) fn plain_lossless_tiff(path: &Path) -> Result<bool> {
+    let Some((mut file, layout)) = plain_raster(path)? else {
+        return Ok(false);
+    };
+    if !matches!(layout.scalar(259, 1), 1 | 5 | 8 | 32_946 | 32_773) {
         return Ok(false);
     }
     let length = file.metadata()?.len();

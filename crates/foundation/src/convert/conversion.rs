@@ -2618,9 +2618,9 @@ fn audit_orientation_pixel_verification_for_delivery(
                 ),
             ));
         }
-        Ok(crate::image::orientation::PixelDiffResult::Mismatch { max_delta, channel }) => {
+        Ok(crate::image::orientation::PixelDiffResult::Mismatch { delta, channel }) => {
             let message = format!(
-                "Delivery orientation pixel verification mismatch for {}: max delta {max_delta}, channel {channel}; source retained.",
+                "Delivery orientation pixel verification mismatch for {}: sample delta {delta}, channel {channel}; source retained.",
                 output.display()
             );
             let kind = std::io::ErrorKind::InvalidData;

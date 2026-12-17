@@ -409,10 +409,15 @@ pub fn calculate_ms_ssim(input: &Path, output: &Path) -> anyhow::Result<Option<f
 }
 
 fn pooled_metric_mean_from_json(stdout: &str, metric: &str) -> anyhow::Result<Option<f64>> {
-    Ok(pooled_metric(stdout, metric)?.map(|(v, _)| v))
+    Ok(pooled_metric(stdout, metric, None)?.map(|(v, _)| v))
 }
 
-fn pooled_metric(stdout: &str, metric: &str) -> anyhow::Result<Option<(f64, usize)>> {
+fn pooled_metric(
+    stdout: &str,
+    metric: &str,
+    rate: Option<usize>,
+) -> anyhow::Result<Option<(f64, Vec<f64>)>> {
+    let mut samples = Vec::new();
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -432,17 +437,27 @@ fn pooled_metric(stdout: &str, metric: &str) -> anyhow::Result<Option<(f64, usiz
             .as_array()
             .filter(|frames| !frames.is_empty())
             .ok_or_else(|| anyhow::anyhow!("CAMBI reported a mean without frame samples"))?;
+        samples.reserve_exact(frames.len());
         for (index, frame) in frames.iter().enumerate() {
-            anyhow::ensure!(
+            if let Some(rate) = rate {
+                let expected = index.checked_mul(rate).and_then(|n| u64::try_from(n).ok());
+                anyhow::ensure!(
+                    expected.is_some() && frame["frameNum"].as_u64() == expected,
+                    "Invalid CAMBI sample position at index {index}"
+                );
+            }
+            samples.push(
                 frame["metrics"]["cambi"]
                     .as_f64()
-                    .is_some_and(crate::video_explorer::precision::is_valid_cambi),
-                "Missing or invalid CAMBI at sampled frame index {index}"
+                    .filter(|c| crate::video_explorer::precision::is_valid_cambi(*c))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("Missing or invalid CAMBI at sampled frame index {index}")
+                    })?,
             );
         }
     }
     mean.as_f64()
-        .map(|v| Some((v, root["frames"].as_array().map_or(0, Vec::len))))
+        .map(|v| Some((v, samples)))
         .ok_or_else(|| anyhow::anyhow!("libvmaf pooled metric {metric}.mean must be a JSON number"))
 }
 
@@ -687,27 +702,76 @@ pub(super) fn retry_contour(
     small::check_contours(input, output, probe.width, probe.height, frames)
 }
 
-pub(super) fn small_movie_banding(
+pub(super) struct Banding {
+    pub source: f64,
+    pub output: f64,
+    pub added: f64,
+    pub contour: Option<usize>,
+}
+
+fn positive_change(src: &[f64], dst: &[f64]) -> anyhow::Result<f64> {
+    anyhow::ensure!(
+        !src.is_empty() && src.len() == dst.len(),
+        "Incomplete CAMBI frame coverage"
+    );
+    let mut sum = 0.0;
+    for (&before, &after) in src.iter().zip(dst) {
+        sum += (after - before).max(0.0);
+    }
+    Ok(sum / crate::numeric_cast::usize_to_f64(src.len()))
+}
+
+pub(super) fn movie_banding(
     input: &Path,
     output: &Path,
     width: u32,
     height: u32,
-) -> anyhow::Result<(f64, f64, Option<usize>)> {
+    sample_rate: usize,
+) -> anyhow::Result<Banding> {
     let size = (width, height);
+    let small = small_movie_guard_supported(width, height);
     anyhow::ensure!(
-        small_movie_guard_supported(width, height)
+        (small || cambi_resolution_supported(width, height))
             && crate::conversion::get_input_dimensions(output).ok() == Some(size),
-        "Small movie banding check requires matching native dimensions"
+        "Banding check requires matching supported native dimensions"
     );
-    let filter = small::reflected_filter(width, height);
-    let (src, frames) = measure_cambi(input, 1, size, &filter)?;
-    let (dst, actual) = measure_cambi(output, 1, size, &filter)?;
-    anyhow::ensure!(
-        frames == actual && frames > 0,
-        "Incomplete mirrored CAMBI frame coverage ({frames} vs {actual})"
-    );
-    let first = small::check_contours(input, output, width, height, frames)?;
-    Ok((src, dst, first))
+    let filter = if small {
+        small::reflected_filter(width, height)
+    } else {
+        "[0:V:0]".into()
+    };
+    let rate = if small { 1 } else { sample_rate.max(1) };
+    let (source, src) = measure_cambi(input, rate, size, &filter)?;
+    let (encoded, dst) = measure_cambi(output, rate, size, &filter)?;
+    // Paired positive differences use the same native samples as the absolute check.
+    // Improvements in one scene cannot cancel new banding in another.
+    let added = positive_change(&src, &dst)?;
+    // Coarse quantization can drive CAMBI to zero even on a visibly stepped ramp.
+    let collapsed = (encoded == 0.0 && source > 0.0)
+        || source - encoded >= crate::constants::EXPLORATION_CAMBI_CLEAN_ALLOWED_RISE;
+    let contour = if small || collapsed {
+        let frames = if rate == 1 {
+            src.len()
+        } else {
+            // Expand only a suspect sampled pair to native full coverage.
+            let (_, a) = measure_cambi(input, 1, size, &filter)?;
+            let (_, b) = measure_cambi(output, 1, size, &filter)?;
+            anyhow::ensure!(
+                a.len() == b.len() && a.len().div_ceil(rate) == src.len(),
+                "Inconsistent native CAMBI coverage"
+            );
+            a.len()
+        };
+        small::check_contours(input, output, width, height, frames)?
+    } else {
+        None
+    };
+    Ok(Banding {
+        source,
+        output: encoded,
+        added,
+        contour,
+    })
 }
 
 fn measure_cambi(
@@ -715,7 +779,7 @@ fn measure_cambi(
     sample_rate: usize,
     (width, height): (u32, u32),
     prefix: &str,
-) -> anyhow::Result<(f64, usize)> {
+) -> anyhow::Result<(f64, Vec<f64>)> {
     // CAMBI needs no reference. Split one native decode for libvmaf's two
     // inputs without resizing or quantizing high-bit-depth video to 8 bits.
     let filter_complex = format!(
@@ -739,7 +803,7 @@ fn measure_cambi(
     match result {
         Ok(out) if out.status.success() => {
             let json = std::str::from_utf8(&out.stdout)?;
-            let score = parse_cambi_observation(json)?.ok_or_else(|| {
+            let score = parse_cambi_observation(json, Some(sample_rate.max(1)))?.ok_or_else(|| {
                 anyhow::anyhow!(
                     "libvmaf returned no valid CAMBI score for {width}x{height}. Check FFmpeg CAMBI support."
                 )
@@ -848,15 +912,18 @@ fn parse_vmaf_mean_from_json(stdout: &str) -> anyhow::Result<Option<f64>> {
 
 #[cfg(test)]
 fn parse_cambi_mean_from_json(stdout: &str) -> anyhow::Result<Option<f64>> {
-    Ok(parse_cambi_observation(stdout)?.map(|(v, _)| v))
+    Ok(parse_cambi_observation(stdout, None)?.map(|(v, _)| v))
 }
 
-fn parse_cambi_observation(stdout: &str) -> anyhow::Result<Option<(f64, usize)>> {
-    let Some((value, count)) = pooled_metric(stdout, "cambi")? else {
+fn parse_cambi_observation(
+    stdout: &str,
+    rate: Option<usize>,
+) -> anyhow::Result<Option<(f64, Vec<f64>)>> {
+    let Some((value, samples)) = pooled_metric(stdout, "cambi", rate)? else {
         return Ok(None);
     };
     if let Some(sealed) = crate::video_explorer::precision::seal_cambi(value) {
-        return Ok(Some((sealed, count)));
+        return Ok(Some((sealed, samples)));
     }
     crate::media_conversion_gate::explore_metric_parse_reject_audit(
         "cambi",
@@ -1033,6 +1100,51 @@ mod tests {
     }
 
     // ── parse_cambi_mean_from_json ────────────────────────────────────────────
+
+    #[test]
+    fn paired_cambi_does_not_cancel_or_truncate_changes() -> anyhow::Result<()> {
+        assert_eq!(positive_change(&[4.0, 0.0], &[0.0, 4.0])?, 2.0);
+        let shifted = r#"{"frames":[{"frameNum":1,"metrics":{"cambi":1}}],"pooled_metrics":{"cambi":{"mean":1}}}"#;
+        assert!(parse_cambi_observation(shifted, Some(1)).is_err());
+        assert!(positive_change(&[], &[]).is_err());
+        assert!(positive_change(&[0.0, 0.0], &[0.0]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libvmaf CAMBI"]
+    fn synthetic_native_ramp_detects_cambi_collapse() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("smooth.mkv");
+        let dst = dir.path().join("stairs.mkv");
+        for (path, n) in [(&src, 1), (&dst, 4)] {
+            let source = format!(
+                "nullsrc=s=640x360:r=10:d=1,geq=lum=16+{n}*floor(X/3/{n}):cb=128:cr=128,format=yuv420p"
+            );
+            let status = std::process::Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &source,
+                    "-c:v",
+                    "ffv1",
+                ])
+                .arg(path)
+                .status()?;
+            anyhow::ensure!(status.success());
+        }
+        for rate in [1, 3] {
+            let same = movie_banding(&src, &src, 640, 360, rate)?;
+            assert_eq!((same.added, same.contour), (0.0, None));
+            let steps = movie_banding(&src, &dst, 640, 360, rate)?;
+            assert!(steps.contour == Some(0) || steps.added > 1.0);
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_parse_cambi_mean_typical() {

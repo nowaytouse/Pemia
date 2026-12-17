@@ -12,9 +12,27 @@ pub enum PixelDiffResult {
     /// The selected contract passed; JPEG geometry still requires separate byte proof.
     Match,
     /// Diff exceeds the selected tolerance.
-    Mismatch { max_delta: u8, channel: u8 },
+    Mismatch { delta: SampleDelta, channel: u8 },
     /// Proof unavailable because its decoder is absent; callers must not accept it.
     SkippedToolAbsent { tool: &'static str },
+}
+
+/// Difference in the comparison's sample domain. Exact checks stop at the first mismatch.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SampleDelta {
+    U8(u8),
+    U16(u16),
+    FloatBits,
+}
+
+impl std::fmt::Display for SampleDelta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::U8(value) => write!(f, "{value}/255"),
+            Self::U16(value) => write!(f, "{value}/65535"),
+            Self::FloatBits => f.write_str("distinct floating-point bit patterns"),
+        }
+    }
 }
 
 /// Explicit pixel-diff tolerance selected by output format and encoder
@@ -179,9 +197,19 @@ pub fn verify_orientation_pixel_diff(
             "pixel-diff: selected JXL proof requires a JXL output".to_string(),
         ));
     }
-    let diff_tolerance = if diff_tolerance == DiffTolerance::BoundedLossyJxl
+    let native_tiff = fmt == FormatKind::Jxl
+        && diff_tolerance != DiffTolerance::JxlReconstructionOrientation
+        && crate::image::format_detect::detect_true_format(source_image)? == FormatKind::Tiff
+        && crate::image_formats::tiff_family::native_jpeg_raster(source_image)
+            .map_err(|e| ImgQualityError::AnalysisError(e.to_string()))?;
+    let diff_tolerance = if (native_tiff || diff_tolerance == DiffTolerance::BoundedLossyJxl)
         && !crate::image_formats::jxl::bounded_lossy_color_domain(source_image, output)?
     {
+        if native_tiff {
+            return Err(ImgQualityError::AnalysisError(
+                "pixel-diff: JPEG-compressed TIFF requires the original 8-bit color domain".into(),
+            ));
+        }
         DiffTolerance::Exact
     } else {
         diff_tolerance
@@ -974,7 +1002,7 @@ fn diff_dynamic_images(
 
     if max_delta > tolerance {
         return Ok(PixelDiffResult::Mismatch {
-            max_delta,
+            delta: SampleDelta::U8(max_delta),
             channel: max_channel,
         });
     }
@@ -1002,6 +1030,13 @@ fn diff_bounded_jxl_samples(
     ) {
         return diff_exact_samples(reference, output);
     }
+    let trial = crate::candidate_trace::selected();
+    if trial != crate::candidate_trace::Id::default() {
+        trial.score(crate::candidate_trace::Scores {
+            ssim: super::image_metrics::candidate_luma_ssim(reference, output),
+            ..Default::default()
+        });
+    }
     let channels = usize::from(color.channel_count());
     let alpha = color.has_alpha().then_some(channels - 1);
     let mut changed_samples = 0usize;
@@ -1016,7 +1051,7 @@ fn diff_bounded_jxl_samples(
             let exact = alpha == Some(channel) || hidden;
             if delta > u8::from(!exact) {
                 return Ok(PixelDiffResult::Mismatch {
-                    max_delta: delta,
+                    delta: SampleDelta::U8(delta),
                     channel: crate::numeric_cast::usize_to_u8_sat(channel),
                 });
             }
@@ -1054,7 +1089,7 @@ fn diff_exact_samples(
             // Equality of floats alone would erase signed zero and NaN payloads.
             if reference.to_bits() != output.to_bits() {
                 return Ok(PixelDiffResult::Mismatch {
-                    max_delta: u8::MAX,
+                    delta: SampleDelta::FloatBits,
                     channel: crate::numeric_cast::usize_to_u8_sat(index % 4),
                 });
             }
@@ -1062,32 +1097,47 @@ fn diff_exact_samples(
         return Ok(PixelDiffResult::Match);
     }
 
-    let ref_samples = ref_img.to_rgba16();
-    let out_samples = out_img.to_rgba16();
-    for (index, (reference, output)) in ref_samples
-        .as_raw()
-        .iter()
-        .zip(out_samples.as_raw().iter())
-        .enumerate()
-    {
-        let delta = reference.abs_diff(*output);
-        if delta != 0 {
-            // The shared mismatch result saturates at 255. Keep the actual
-            // normalized difference without exposing coordinates or samples.
-            tracing::debug!(
-                reference_type = ?ref_img.color(),
-                output_type = ?out_img.color(),
-                channel = index % 4,
-                first_delta_rgba16 = delta,
-                "Exact pixel comparison found a differing sample"
-            );
-            return Ok(PixelDiffResult::Mismatch {
-                max_delta: u8::try_from(delta).unwrap_or(u8::MAX),
-                channel: crate::numeric_cast::usize_to_u8_sat(index % 4),
-            });
-        }
+    let eight_bit = |image: &image::DynamicImage| {
+        matches!(
+            image.color(),
+            image::ColorType::L8
+                | image::ColorType::La8
+                | image::ColorType::Rgb8
+                | image::ColorType::Rgba8
+        )
+    };
+    if eight_bit(ref_img) && eight_bit(out_img) {
+        Ok(compare_rgba(
+            &ref_img.to_rgba8(),
+            &out_img.to_rgba8(),
+            |a: u8, b| SampleDelta::U8(a.abs_diff(b)),
+        ))
+    } else {
+        Ok(compare_rgba(
+            &ref_img.to_rgba16(),
+            &out_img.to_rgba16(),
+            |a: u16, b| SampleDelta::U16(a.abs_diff(b)),
+        ))
     }
-    Ok(PixelDiffResult::Match)
+}
+
+fn compare_rgba<T: Copy + PartialEq>(
+    reference: &[T],
+    output: &[T],
+    delta: impl FnOnce(T, T) -> SampleDelta,
+) -> PixelDiffResult {
+    if let Some((index, (&a, &b))) = reference
+        .iter()
+        .zip(output)
+        .enumerate()
+        .find(|(_, (a, b))| a != b)
+    {
+        return PixelDiffResult::Mismatch {
+            delta: delta(a, b),
+            channel: crate::numeric_cast::usize_to_u8_sat(index % 4),
+        };
+    }
+    PixelDiffResult::Match
 }
 
 fn diff_lossy_avif_structure(
@@ -1109,7 +1159,7 @@ fn diff_lossy_avif_structure(
         Ok(PixelDiffResult::Match)
     } else {
         Ok(PixelDiffResult::Mismatch {
-            max_delta,
+            delta: SampleDelta::U8(max_delta),
             channel: 0,
         })
     }
@@ -1454,9 +1504,10 @@ fn apply_orientation_transform(img: image::DynamicImage, orient: u8) -> image::D
 #[cfg(test)]
 mod tests {
     use super::{
-        DiffTolerance, PixelDiffResult, decode_temp_extension_for_format, diff_dynamic_images,
-        diff_orientation_images, official_source_decoder, orientation_diff_tolerance_for_format,
-        parse_exif_orientation_stdout, read_exif_orientation, read_expected_raster_dimensions,
+        DiffTolerance, PixelDiffResult, SampleDelta, decode_temp_extension_for_format,
+        diff_dynamic_images, diff_orientation_images, official_source_decoder,
+        orientation_diff_tolerance_for_format, parse_exif_orientation_stdout,
+        read_exif_orientation, read_expected_raster_dimensions,
         verify_pixel_diff_against_decoded_image,
     };
     use crate::image::format_detect::FormatKind;
@@ -1935,7 +1986,7 @@ mod tests {
         assert_eq!(
             result,
             PixelDiffResult::Mismatch {
-                max_delta: u8::MAX,
+                delta: SampleDelta::U8(1),
                 channel: 0
             }
         );
@@ -1957,7 +2008,7 @@ mod tests {
         assert_eq!(
             result,
             PixelDiffResult::Mismatch {
-                max_delta: u8::MAX,
+                delta: SampleDelta::U8(1),
                 channel: 3
             }
         );
@@ -1987,7 +2038,7 @@ mod tests {
         assert_eq!(
             result,
             PixelDiffResult::Mismatch {
-                max_delta: 1,
+                delta: SampleDelta::U16(1),
                 channel: 0
             }
         );
@@ -2204,7 +2255,7 @@ mod tests {
         assert_eq!(
             result,
             PixelDiffResult::Mismatch {
-                max_delta: u8::MAX,
+                delta: SampleDelta::U8(200),
                 channel: 0
             }
         );
@@ -2271,7 +2322,7 @@ mod tests {
         assert_eq!(
             result,
             PixelDiffResult::Mismatch {
-                max_delta: u8::MAX,
+                delta: SampleDelta::U8(160),
                 channel: 0
             }
         );
@@ -2372,7 +2423,7 @@ mod tests {
         assert_eq!(
             result,
             PixelDiffResult::Mismatch {
-                max_delta: 2,
+                delta: SampleDelta::U8(2),
                 channel: 0
             }
         );

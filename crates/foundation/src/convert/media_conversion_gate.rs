@@ -7898,11 +7898,7 @@ fn explore_quality_delivery_met(result: &ExploreResult, strict: bool) -> bool {
         if strict {
             return result.has_complete_ultimate_quality_metrics()
                 && result.ultimate_quality_passed.is_passed()
-                && precision::ultimate_metrics_meet_exploration_sanity(
-                    result.vmaf_y_score,
-                    result.cambi_score,
-                    result.psnr_uv_score,
-                );
+                && result.passes_ultimate_limits();
         }
         return result.ultimate_quality_passed.is_passed()
             || result.ultimate_quality_passed.is_skipped();

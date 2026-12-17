@@ -555,6 +555,10 @@ impl ConfidenceBreakdown {
     }
 }
 
+/// Created only after an independent full video and audio comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExactSamples(());
+
 /// The result of a CRF exploration.
 ///
 /// Contains the optimal CRF found, quality metrics, and metadata about the
@@ -573,6 +577,8 @@ pub struct ExploreResult {
     pub psnr: Option<f64>,
     /// Multi-Scale SSIM score (if measured).
     pub ms_ssim: Option<f64>,
+    /// All-channel SSIM used alongside MS-SSIM in the final fusion gate.
+    pub ssim_all: Option<f64>,
     /// Whether the MS-SSIM / fusion quality check passed (standard mode only).
     pub ms_ssim_passed: CheckResult,
     /// Whether the ultimate 3D gate passed (VMAF/CAMBI/PSNR-UV; ultimate mode
@@ -614,6 +620,12 @@ pub struct ExploreResult {
     pub vmaf_y_score: Option<f64>,
     /// Ultimate mode 3D quality gate: CAMBI banding score (lower = better).
     pub cambi_score: Option<f64>,
+    /// Original CAMBI measured on the same frame indices as the candidate.
+    pub cambi_source: Option<f64>,
+    /// Mean positive frame-wise CAMBI difference (improvements cannot cancel defects).
+    pub cambi_added: Option<f64>,
+    /// True only after full decoded sample and timestamp equality was established.
+    pub exact_samples: Option<ExactSamples>,
     /// Ultimate mode 3D quality gate: (`PSNR_U`, `PSNR_V`) in dB.
     pub psnr_uv_score: Option<(f64, f64)>,
     /// Whether an early insight triggered (quality plateau detected, skipped
@@ -633,6 +645,7 @@ impl Default for ExploreResult {
             ssim: None,
             psnr: None,
             ms_ssim: None,
+            ssim_all: None,
             ms_ssim_passed: CheckResult::NotChecked,
             ultimate_quality_passed: CheckResult::NotChecked,
             ms_ssim_score: None,
@@ -650,6 +663,9 @@ impl Default for ExploreResult {
             container_overhead: 0,
             vmaf_y_score: None,
             cambi_score: None,
+            cambi_source: None,
+            cambi_added: None,
+            exact_samples: None,
             psnr_uv_score: None,
             early_insight_triggered: false,
             ultimate_mode: false,
@@ -874,6 +890,22 @@ impl ExploreResult {
         );
     }
 
+    pub(crate) fn passes_ultimate_limits(&self) -> bool {
+        let Ok(limits) = VideoQualityLimits::current() else {
+            return false;
+        };
+        self.cambi_added.is_none_or(|delta| {
+            precision::is_valid_cambi(delta)
+                && delta <= crate::constants::EXPLORATION_CAMBI_CLEAN_ALLOWED_RISE
+        }) && limits.accepts(
+            self.vmaf_y_score,
+            self.psnr_uv_score,
+            self.cambi_score,
+            self.cambi_source,
+            self.exact_samples.is_some(),
+        )
+    }
+
     /// Reject incoherent ultimate passes that slip through without sane metric
     /// values.
     fn enforce_ultimate_metrics_sanity_quality_gate(result: &mut Self) {
@@ -884,11 +916,7 @@ impl ExploreResult {
         {
             return;
         }
-        if precision::ultimate_metrics_meet_exploration_sanity(
-            result.vmaf_y_score,
-            result.cambi_score,
-            result.psnr_uv_score,
-        ) {
+        if result.passes_ultimate_limits() {
             return;
         }
         tracing::warn!(
@@ -1073,6 +1101,7 @@ impl ExploreResult {
             .psnr
             .and_then(|v| (v.is_finite() && v >= 0.0).then_some(v));
         self.ms_ssim = crate::algorithm_seal::seal_optional_unit_metric(self.ms_ssim);
+        self.ssim_all = crate::algorithm_seal::seal_optional_unit_metric(self.ssim_all);
         self.ms_ssim_score = crate::algorithm_seal::seal_optional_unit_metric(self.ms_ssim_score);
         self.vmaf_y_score = self
             .vmaf_y_score

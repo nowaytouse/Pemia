@@ -281,9 +281,9 @@ pub fn verify_pixel_equivalence_integrity(
                 output.display()
             )));
         }
-        PixelDiffResult::Mismatch { max_delta, channel } => {
+        PixelDiffResult::Mismatch { delta, channel } => {
             return Err(ImgQualityError::AnalysisError(format!(
-                "pixel-equivalence: proof failed for {}: max_delta={max_delta} channel={channel}",
+                "pixel-equivalence: proof failed for {}: sample_delta={delta} channel={channel}",
                 output.display()
             )));
         }
@@ -611,9 +611,9 @@ fn verify_final_delivery_integrity_profiled(
                 output.display()
             )));
         }
-        PixelDiffResult::Mismatch { max_delta, channel } => {
+        PixelDiffResult::Mismatch { delta, channel } => {
             return Err(ImgQualityError::AnalysisError(format!(
-                "final-integrity: orientation proof failed for {}: max_delta={max_delta} \
+                "final-integrity: orientation proof failed for {}: sample_delta={delta} \
                  channel={channel}",
                 output.display()
             )));
@@ -9555,12 +9555,9 @@ fn library_handle_from_media_output_probes_with_pixel_verifier(
                             target.rel_path, probe.uuid
                         )));
                     }
-                    Ok(crate::image::orientation::PixelDiffResult::Mismatch {
-                        max_delta,
-                        channel,
-                    }) => {
+                    Ok(crate::image::orientation::PixelDiffResult::Mismatch { delta, channel }) => {
                         return Err(ImgQualityError::AnalysisError(format!(
-                            "Photos verifier pixel-equivalence: mismatch for {} (uuid={}): max_delta={max_delta} channel={channel:?}",
+                            "Photos verifier pixel-equivalence: mismatch for {} (uuid={}): sample_delta={delta} channel={channel:?}",
                             target.rel_path, probe.uuid
                         )));
                     }

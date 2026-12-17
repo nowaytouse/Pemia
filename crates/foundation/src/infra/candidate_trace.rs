@@ -94,6 +94,8 @@ pub struct Scores {
     pub psnr_u: Option<f64>,
     pub psnr_v: Option<f64>,
     pub cambi: Option<f64>,
+    pub cambi_source: Option<f64>,
+    pub cambi_added: Option<f64>,
     pub similarity: Option<f64>,
     pub vmaf_min: Option<f64>,
     pub psnr_u_min: Option<f64>,
@@ -103,7 +105,7 @@ pub struct Scores {
 }
 
 impl Scores {
-    const fn fields(self) -> [(&'static str, Option<f64>); 12] {
+    const fn fields(self) -> [(&'static str, Option<f64>); 14] {
         [
             ("ssim", self.ssim),
             ("ms_ssim", self.ms_ssim),
@@ -111,6 +113,8 @@ impl Scores {
             ("psnr_u", self.psnr_u),
             ("psnr_v", self.psnr_v),
             ("cambi", self.cambi),
+            ("cambi_source", self.cambi_source),
+            ("cambi_added", self.cambi_added),
             ("similarity", self.similarity),
             ("vmaf_min", self.vmaf_min),
             ("psnr_u_min", self.psnr_u_min),
@@ -330,6 +334,11 @@ fn valid_row(row: &Value) -> bool {
                         | "chroma_low"
                         | "ssim_low"
                         | "metrics_missing"
+                        | "measured_better"
+                        | "measured_tie"
+                        | "measured_fallback"
+                        | "measured_lower"
+                        | "added_banding"
                 )
             ),
             "preset" => matches!(

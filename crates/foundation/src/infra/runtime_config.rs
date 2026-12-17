@@ -819,6 +819,10 @@ impl RunFeatures {
         } else if self.operation == AdvancedVid && !self.extended_search {
             value["force_ms_ssim_long"] = json!(config.vid.force_ms_ssim_long);
         }
+        if self.operation == AdvancedVid && self.allow_lossy {
+            value["video_quality"] =
+                json!(crate::video_explorer::VideoQualityLimits::current().ok());
+        }
         value["size_tolerance_bytes"] = json!(if config.img.allow_size_tolerance
             && !matches!(self.operation, RegularVid | RestoreJpeg)
         {

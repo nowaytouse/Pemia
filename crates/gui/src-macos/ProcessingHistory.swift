@@ -4931,7 +4931,7 @@ private struct CandidateTrace: Decodable {
         let w: Bool?
         let e, q, s, g: UInt32?
         let d, crf: Float?
-        let ssim, ms_ssim, vmaf, psnr_u, psnr_v, cambi, similarity: Double?
+        let ssim, ms_ssim, vmaf, psnr_u, psnr_v, cambi, cambi_source, cambi_added, similarity: Double?
         let vmaf_min, psnr_u_min, psnr_v_min, cambi_max, similarity_min: Double?
 
         // Only display numeric fields and known tokens. Never surface arbitrary worker text.
@@ -4957,15 +4957,17 @@ private struct CandidateTrace: Decodable {
             let metrics: [(String, Double?, Double?, String)] = [
                 ("VMAF", vmaf, vmaf_min, "≥"), ("PSNR U (dB)", psnr_u, psnr_u_min, "≥"),
                 ("PSNR V (dB)", psnr_v, psnr_v_min, "≥"), ("CAMBI", cambi, cambi_max, "≤"),
-                ("SSIM", ssim, nil, ""), ("MS-SSIM", ms_ssim, nil, ""),
+                (localized("history.candidates.cambi_source"), cambi_source, nil, ""),
+                (localized("history.candidates.cambi_added"), cambi_added, 1, "≤"),
+                (proof == "bounded" || c == "jxl" ? localized("history.candidates.luma_ssim") : "SSIM", ssim, nil, ""), ("MS-SSIM", ms_ssim, nil, ""),
                 (localized("history.candidates.similarity"), similarity, similarity_min, "≥")
             ]
-            let values = metrics.compactMap { name, number, limit, direction -> String? in
+            var values = metrics.compactMap { name, number, limit, direction -> String? in
                 guard let number else { return nil }
                 return "\(name) \(number)" + (limit.map { " (\(direction) \($0))" } ?? "")
             }
-            if values.isEmpty, let proof, ["jpeg", "pixels", "frames", "bounded"].contains(proof) {
-                return localized("history.candidates.proof.\(proof)")
+            if let proof, ["jpeg", "pixels", "frames", "bounded"].contains(proof) {
+                values.append(localized("history.candidates.proof.\(proof)"))
             }
             return values.isEmpty ? localized("history.candidates.no_score") : values.joined(separator: " · ")
         }
@@ -4977,7 +4979,8 @@ private struct CandidateTrace: Decodable {
             let reasons = ["tested", "fits", "oversize", "encode_failed", "quality_failed", "banding",
                            "verification_failed", "superseded", "highest_quality", "smallest", "lossless",
                            "no_saving", "larger", "tie_higher_effort", "screened", "lower_quality", "contour",
-                           "vmaf_low", "chroma_low", "ssim_low", "metrics_missing"]
+                           "vmaf_low", "chroma_low", "ssim_low", "metrics_missing", "added_banding",
+                           "measured_better", "measured_tie", "measured_fallback", "measured_lower"]
             let probe = r == "tested" && ["probe", "gpu", "sample"].contains(p)
             let reason = probe ? localized("history.candidates.locator") :
                 (reasons.contains(r) ? localized("history.candidates.reason.\(r)") : localized("history.candidates.no_reason"))

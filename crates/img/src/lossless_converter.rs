@@ -206,10 +206,10 @@ impl PixelAudit {
                 );
                 Ok(())
             }
-            PixelDiffResult::Mismatch { max_delta, channel } => Err(std::io::Error::new(
+            PixelDiffResult::Mismatch { delta, channel } => Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 foundation::UnifiedError::conversion_error(format!(
-                    "Final bounded JXL sample proof failed at channel {channel} (delta {max_delta}); original retained"
+                    "Final bounded JXL sample proof failed at channel {channel} (delta {delta}); original retained"
                 )),
             )),
             PixelDiffResult::SkippedToolAbsent { tool } => Err(std::io::Error::new(
@@ -7841,6 +7841,31 @@ fn prepare_input_for_cjxl(
         ensure_avif_jxl_metadata_preservable(input)?;
     }
 
+    if matches!(
+        ext.as_str(),
+        foundation::constants::EXT_TIFF | foundation::constants::EXT_TIF
+    ) && foundation::image_formats::tiff_family::native_jpeg_raster(input)
+        .map_err(|e| ImgQualityError::AnalysisError(e.to_string()))?
+    {
+        // JPEG inverse transforms can round differently in libtiff and image-rs.
+        // Decode the original with the audit's decoder, then preserve its displayed samples.
+        let mut pixels = foundation::image_detection::open_image_with_limits(input)?;
+        let orientation = foundation::image::orientation::read_exif_orientation(input)?;
+        pixels.apply_orientation(
+            image::metadata::Orientation::from_exif(orientation)
+                .ok_or_else(|| ImgQualityError::AnalysisError("Invalid TIFF orientation".into()))?,
+        );
+        let mut raster =
+            foundation::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
+                "jpeg_tiff_raster",
+                None,
+                Some(".pam"),
+            )?;
+        pixels.write_to(&mut raster, image::ImageFormat::Pnm)?;
+        log_detail!("JPEG-compressed TIFF: preserving native decoded samples in an oriented PAM");
+        return Ok((raster.path().to_owned(), Some(raster)));
+    }
+
     // Check if we need 16-bit decode for HDR or high-precision preservation.
     if precision.should_use_high_precision_png16_decode() {
         return try_high_precision_decode(input, color_info, color_assessment, precision);
@@ -10056,6 +10081,89 @@ exit 1
     #[test]
     fn test_is_not_high_quality_480p() {
         assert!(!is_high_quality_animated(854, 480));
+    }
+
+    #[test]
+    fn jpeg_tiff_d0_preserves_native_oriented_samples() -> anyhow::Result<()> {
+        use foundation::image::format_detect::FormatKind;
+        use foundation::image::orientation::{
+            DiffTolerance, PixelDiffResult, verify_orientation_pixel_diff,
+        };
+        if !test_tool_available("exiftool") {
+            return Ok(());
+        }
+        // Single, self-contained grayscale JPEG strip, orientation 6, no shared tables.
+        let pixels = image::GrayImage::from_fn(48, 32, |x, y| {
+            image::Luma([u8::try_from((x * 13 + y * 5) % 256).unwrap()])
+        });
+        let mut jpeg = Vec::new();
+        image::ImageEncoder::write_image(
+            image::codecs::jpeg::JpegEncoder::new(&mut jpeg),
+            pixels.as_raw(),
+            48,
+            32,
+            image::ExtendedColorType::L8,
+        )?;
+        let mut tiff = b"II*\0\x08\0\0\0\x0b\0".to_vec();
+        for (tag, kind, value) in [
+            (256_u16, 4_u16, 48_u32),
+            (257, 4, 32),
+            (258, 3, 8),
+            (259, 3, 7),
+            (262, 3, 1),
+            (273, 4, 146),
+            (274, 3, 6),
+            (277, 3, 1),
+            (278, 4, 32),
+            (279, 4, u32::try_from(jpeg.len())?),
+            (284, 3, 1),
+        ] {
+            tiff.extend(tag.to_le_bytes());
+            tiff.extend(kind.to_le_bytes());
+            tiff.extend(1_u32.to_le_bytes());
+            tiff.extend(value.to_le_bytes());
+        }
+        tiff.extend(0_u32.to_le_bytes());
+        assert_eq!(tiff.len(), 146);
+        tiff.extend(jpeg);
+        let root = tempdir()?;
+        let input = root.path().join("sample.tiff");
+        fs::write(&input, &tiff)?;
+        let (prepared, _guard) = prepare_input_for_cjxl(&input, &ConvertOptions::default(), None)?;
+        let expected = foundation::image_detection::open_image_with_limits(&input)?.rotate90();
+        assert_eq!(
+            foundation::image_detection::open_image_with_limits(&prepared)?,
+            expected
+        );
+        if test_tool_available("cjxl") && test_tool_available("djxl") {
+            let output = root.path().join("sample.jxl");
+            let result = run_direct_jxl_encode_with_effort(
+                &prepared,
+                &output,
+                0.0,
+                1,
+                1,
+                ConvertFlags::empty(),
+                None,
+                None,
+            )?;
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(
+                verify_orientation_pixel_diff(
+                    &input,
+                    &output,
+                    FormatKind::Jxl,
+                    DiffTolerance::Exact
+                )?,
+                PixelDiffResult::Match
+            );
+        }
+        assert_eq!(fs::read(input)?, tiff);
+        Ok(())
     }
 
     #[test]

@@ -18,6 +18,9 @@ pub struct AdvancedRegularPolicy {
     pub allow_lossy: bool,
     pub include_veryslow: bool,
     pub av1: bool,
+    /// Bind resume to the original quality policy. Old records use the default limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_quality_bits: Option<[u64; 4]>,
 }
 
 #[must_use]
@@ -37,6 +40,9 @@ pub fn advanced_regular_policy() -> AdvancedRegularPolicy {
         allow_lossy: advanced_allows_lossy(),
         include_veryslow: std::env::var_os("PEMIA_VID_VERYSLOW").is_some_and(|v| v == "1"),
         av1: std::env::var_os("PEMIA_ADVANCED_AV1").is_some_and(|v| v == "1"),
+        video_quality_bits: crate::video_explorer::VideoQualityLimits::current()
+            .ok()
+            .and_then(crate::video_explorer::VideoQualityLimits::binding),
     }
 }
 

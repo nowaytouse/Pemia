@@ -1764,7 +1764,7 @@ pub mod jxl {
 pub mod tiff_family {
     mod payload;
     pub(in crate::image) use payload::plain_lossless_tiff;
-    pub use payload::{measure_encoded_bytes, primary_jpeg_strip_digest};
+    pub use payload::{measure_encoded_bytes, native_jpeg_raster, primary_jpeg_strip_digest};
 
     use crate::unified_error::{ImgQualityError, Result};
     use serde_json::Value;

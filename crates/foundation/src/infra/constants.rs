@@ -1411,10 +1411,6 @@ pub const EXPLORATION_VMAF_ALLOWED_DROP: f64 = 2.0;
 pub const EXPLORATION_PSNR_ALLOWED_DROP: f64 = 1.5;
 /// Allowed CAMBI rise for clean sources (1.0).
 pub const EXPLORATION_CAMBI_CLEAN_ALLOWED_RISE: f64 = 1.0;
-/// Allowed CAMBI rise for banded sources (1.5).
-pub const EXPLORATION_CAMBI_BANDED_ALLOWED_RISE: f64 = 1.5;
-/// Allowed growth ratio in CAMBI for banded sources (0.15).
-pub const EXPLORATION_CAMBI_BANDED_GROWTH_RATIO: f64 = 0.15;
 /// Weight of MS-SSIM in quality fusion calculation (0.6).
 pub const EXPLORATION_MS_SSIM_WEIGHT: f64 = 0.6;
 /// Weight of SSIM-All in quality fusion calculation (0.4).

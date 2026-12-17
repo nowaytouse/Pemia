@@ -733,6 +733,15 @@ fn validate_media_options(args: &Args) -> Result<()> {
         !args.delete_source || !foundation::delivery_codec_strategy::advanced_allows_lossy(),
         "Lossy processing requires keeping source files"
     );
+    if std::env::var_os(foundation::video_explorer::VideoQualityLimits::KEY).is_some() {
+        anyhow::ensure!(
+            advanced
+                && processing_filter(args) == ProcessingFilter::VideosOnly
+                && foundation::delivery_codec_strategy::advanced_allows_lossy(),
+            "Video quality limits require advanced VID with lossy processing enabled"
+        );
+        foundation::video_explorer::VideoQualityLimits::current()?;
+    }
     if let Some(value) = std::env::var_os("PEMIA_ADVANCED_EXCLUDE_REGULAR") {
         anyhow::ensure!(
             value == "1" && advanced,
@@ -11464,9 +11473,15 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let input = temp.path().join("input");
         fs::create_dir(&input)?;
+        let library = temp.path().join("Debug.photoslibrary");
+        fs::create_dir(&library)?;
         for mode in ["auto", "images", "fast-img", "audit-photos-jxl"] {
             let mut args = Args::try_parse_from(["mfb", "--mode", mode, "--no-resume"])?;
-            args.inputs = vec![input.clone()];
+            args.inputs = vec![if mode == "audit-photos-jxl" {
+                library.clone()
+            } else {
+                input.clone()
+            }];
             for value in [None, Some(false), Some(true)] {
                 args.external_tool_snapshot = value;
                 let commands = plan_cli_invocations(&args, temp.path(), None)?;
