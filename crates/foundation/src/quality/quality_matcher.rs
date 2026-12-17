@@ -2034,17 +2034,17 @@ fn log_result_info(analysis: &QualityAnalysis, result: &MatchedQuality, encoder:
 
     match encoder {
         EncoderType::Av1 | EncoderType::Hevc => {
-            crate::log_success!(
+            crate::log_info!(
                 crate::infra::static_logs::messages::LABEL_DECISION_AUDIT,
-                crate::infra::static_logs::messages::MSG_QUALITY_OPTIMAL_PARAM
+                crate::infra::static_logs::messages::MSG_QUALITY_REFERENCE_PARAM
                     .replace("{}", &format!("CRF {}", result.crf))
             );
         }
         EncoderType::Jxl => {
-            crate::log_success!(
+            crate::log_info!(
                 crate::infra::static_logs::messages::LABEL_DECISION_AUDIT,
-                crate::infra::static_logs::messages::MSG_QUALITY_OPTIMAL_PARAM
-                    .replace("{}", &format!("Distance {:.2}", result.distance))
+                crate::infra::static_logs::messages::MSG_QUALITY_REFERENCE_PARAM
+                    .replace("{}", &format!("Distance {}", result.distance))
             );
         }
     }

@@ -46,7 +46,7 @@ pub fn seal_exploration_crf(crf: f32) -> f32 {
 #[inline]
 #[must_use]
 pub fn cache_key_to_crf(key: i32) -> f32 {
-    if key <= 0_i32 {
+    if key < 0 {
         return f32::NAN;
     }
     crate::numeric_cast::f64_to_f32_lossy(
@@ -491,6 +491,9 @@ mod seal_tests {
 
     #[test]
     fn seal_exploration_crf_snaps_to_cache_grid() {
+        assert_eq!(seal_exploration_crf(0.0).to_bits(), 0.0_f32.to_bits());
+        assert!(seal_exploration_crf(-0.01).is_nan());
+        assert!(cache_key_to_crf(-1).is_nan());
         assert!((seal_exploration_crf(23.126) - 23.13).abs() < f32::EPSILON);
         assert!((seal_exploration_crf(23.0) - 23.0).abs() < f32::EPSILON);
         assert!(seal_exploration_crf(f32::NAN).is_nan());

@@ -2243,7 +2243,7 @@ pub mod messages {
     pub const MSG_QUALITY_CUTTING_EDGE: &str = "Quality Audit: Cutting-edge strategy selected";
     pub const MSG_QUALITY_HDR_CONFIRMED: &str = "Quality Audit: HDR synthesis confirmed";
     pub const MSG_QUALITY_MODERN: &str = "Quality Audit: Modern strategy selected";
-    pub const MSG_QUALITY_OPTIMAL_PARAM: &str = "Quality Audit: Optimal parameter found: {}";
+    pub const MSG_QUALITY_REFERENCE_PARAM: &str = "Quality estimate before search: {}";
     pub const MSG_QUALITY_REPORT_HIGH: &str = "Quality Audit: High-fidelity output verified";
     pub const MSG_QUALITY_REPORT_MEDIUM: &str = "Quality Audit: Medium-fidelity output verified";
     pub const MSG_QUALITY_REPORT_OUTPUT: &str = "Quality Audit: Output report generated";

@@ -47,7 +47,6 @@ use crate::constants::{
 use crate::exploration_policy::{
     DomainCoordinate, ProbeOutcome, SizePolicy, TimelineDomain, VideoCodecDomain,
 };
-use crate::modern_ui::colors::{BRIGHT_GREEN, DIM, GREEN, RESET};
 use crate::types::EncoderPreset;
 
 const MAX_CONSECUTIVE_COMPRESSIONS: u32 = crate::constants::GPU_COARSE_MAX_CONSECUTIVE_COMPRESSIONS;
@@ -1161,13 +1160,16 @@ impl<'a> ExploreSession<'a> {
         crate::log_info!(
             crate::infra::static_logs::messages::LABEL_PHASE_2,
             &format!(
-                "{} CPU Fine-Tune (0.5→0.1 step)",
+                "{} CPU candidate search",
                 crate::media_conversion_gate::ui_icon_pick("🖥️", "[CPU]")
             )
         );
         crate::log_info!(
             crate::infra::static_logs::messages::LABEL_PHASE_2,
-            &format!("Starting from GPU boundary: CRF {:.2}", plan.center_crf)
+            &format!(
+                "Search reference CRF {:.2}, GPU preselection executed: {}",
+                plan.center_crf, plan.gpu_executed
+            )
         );
         let clamped = plan.center_crf.clamp(plan.min_crf, plan.max_crf);
         if (clamped - plan.center_crf).abs() > 0.01 {
@@ -1331,11 +1333,7 @@ impl<'a> ExploreSession<'a> {
             }
         };
         let equivalent_gpu_crf = mapping.cpu_to_gpu(result.optimal_crf);
-        let crf_display = if result.optimal_crf < 0.01 {
-            format!("{:.2} (Lossless)", result.optimal_crf)
-        } else {
-            format!("{:.2}", result.optimal_crf)
-        };
+        let crf_display = format!("{:.2}", result.optimal_crf);
         crate::log_info!(
             crate::infra::static_logs::messages::LABEL_GPU,
             &format!("CRF Mapping: CPU {crf_display} ≈ GPU {equivalent_gpu_crf:.1}")
@@ -2257,6 +2255,15 @@ fn crf_value(key: u32) -> f32 {
     crate::numeric_cast::u32_to_f32(key) / 100.0
 }
 
+// Clamp overshoots to the first allowed encoder tick, then stop even on cache hits.
+fn lower_crf(encoder: VideoEncoder, from: f32, step: f32, floor: f32) -> Option<f32> {
+    let stride = crf_stride(encoder);
+    let floor_key = CrfCache::<u64>::key(floor)?.next_multiple_of(stride);
+    let next = encoder_crf(encoder, (from - step.max(crf_value(stride))).max(0.0))
+        .max(crf_value(floor_key));
+    (next < from).then_some(next)
+}
+
 // A local size reversal can hide a better point just beyond the binary boundary.
 fn refine_crf(
     encoder: VideoEncoder,
@@ -2354,6 +2361,7 @@ impl FineTuneEncoder<'_> {
         mode: AnimatedExplorationEncodeMode,
         encode_preset: EncoderPreset,
     ) -> Result<()> {
+        anyhow::ensure!(crf.is_finite() && crf >= 0.0, "Invalid encoder CRF {crf}");
         let crf = encoder_crf(self.encoder, crf);
         let apply_segment_vf = self.should_apply_segment_sampling(mode);
         let vf_for_encode = self.vf_args_for_mode(mode);
@@ -3101,9 +3109,8 @@ impl<'a> CpuFineTuneSession<'a> {
         crate::log_info!(
             crate::infra::static_logs::messages::LABEL_PHASE_2,
             &format!(
-                "Step: {step:.2} | GPU boundary: CRF {gpu_boundary_crf:.2} | Strategy: Marginal \
-                 benefit analysis",
-                step = Self::STEP_UPWARD
+                "Initial encoder CRF {gpu_boundary_crf:.2}, precision {step:.2}",
+                step = crf_value(crf_stride(encoder))
             )
         );
 
@@ -3508,25 +3515,11 @@ impl<'a> CpuFineTuneSession<'a> {
         };
         let mut wall_hits: u32 = 0;
 
-        let mut test_crf = {
-            let next = gpu_boundary_crf - current_step;
-            if next < search_floor && gpu_boundary_crf > search_floor {
-                search_floor
-            } else {
-                next
-            }
-        };
+        let mut cursor = gpu_boundary_crf;
 
         let mut last_good_crf = gpu_boundary_crf;
         let mut last_good_size = gpu_size;
         let mut last_good_ssim = gpu_ssim;
-
-        let gpu_ssim_baseline = gpu_ssim.inspect(|s| {
-            crate::log_info!(
-                crate::infra::static_logs::messages::LABEL_PHASE_2,
-                &format!("GPU SSIM baseline: {s:.4} (CPU target: break through 0.97+)")
-            );
-        });
 
         let mut consecutive_zero_gains: u32 = 0;
         let mut failure_credibility: f64 = 0.0;
@@ -3564,7 +3557,10 @@ impl<'a> CpuFineTuneSession<'a> {
             );
         }
 
-        while self.iterations < max_iterations_for_video && test_crf >= search_floor {
+        while self.iterations < max_iterations_for_video
+            && let Some(test_crf) = lower_crf(self.encoder, cursor, current_step, search_floor)
+        {
+            cursor = test_crf;
             let current_int_crf =
                 crate::numeric_cast::f32_to_i32_strict(test_crf.floor(), "current_crf");
             if current_int_crf != last_logged_int_crf {
@@ -3576,22 +3572,6 @@ impl<'a> CpuFineTuneSession<'a> {
                     );
                 }
             }
-            if test_crf < search_floor {
-                if current_step > crate::constants::EXPLORATION_MIN_STEP + 0.01 {
-                    crate::log_info!(
-                        crate::infra::static_logs::messages::LABEL_STRATEGY,
-                        &format!("Reached search floor, fine tuning from CRF {last_good_crf:.2}")
-                    );
-                    current_step = crate::constants::EXPLORATION_MIN_STEP;
-                    test_crf = last_good_crf - current_step;
-                    if test_crf < search_floor {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-
             if (test_crf - 0.0).abs() < 0.001
                 && self.duration > HEAVY_VIDEO_THRESHOLD_SECS
                 && self.tracking.best_vmaf.is_none_or(|c| c >= 5.0_f64)
@@ -3608,7 +3588,6 @@ impl<'a> CpuFineTuneSession<'a> {
             }
 
             if self.size_cache.contains_key(test_crf) {
-                test_crf -= current_step;
                 continue;
             }
 
@@ -3773,17 +3752,6 @@ impl<'a> CpuFineTuneSession<'a> {
                 {
                     let ssim_gain = current_ssim - prev_ssim;
 
-                    if let Some(gpu_baseline) = gpu_ssim_baseline.filter(|v| *v > 0.0_f64) {
-                        let ssim_vs_gpu = current_ssim / gpu_baseline;
-                        let _gpu_comparison = if ssim_vs_gpu > 1.01_f64 {
-                            format!("{BRIGHT_GREEN}×{ssim_vs_gpu:.3} GPU{RESET}")
-                        } else if ssim_vs_gpu > 1.001_f64 {
-                            format!("{GREEN}×{ssim_vs_gpu:.4} GPU{RESET}")
-                        } else {
-                            format!("{DIM}≈GPU{RESET}")
-                        };
-                    }
-
                     if current_step <= crate::constants::EXPLORATION_MIN_STEP + 0.01 {
                         if ssim_gain.abs() < crate::constants::EXPLORATION_ZERO_GAIN_THRESHOLD {
                             consecutive_zero_gains += 1;
@@ -3871,8 +3839,6 @@ impl<'a> CpuFineTuneSession<'a> {
                     );
                     break;
                 }
-
-                test_crf -= current_step;
             } else {
                 wall_hits += 1;
 
@@ -3909,8 +3875,7 @@ impl<'a> CpuFineTuneSession<'a> {
                     if self.ultimate_mode {
                         crate::log_info!(
                             crate::infra::static_logs::messages::LABEL_PHASE_2,
-                            "[CPU] 🧱 Size wall hit at 0.01 minimum granularity. Oscillation \
-                             locked down, handing off to Phase 4."
+                            "[CPU] Size limit reached at the minimum coarse step. Continuing to refinement."
                         );
                         break;
                     }
@@ -3934,7 +3899,7 @@ impl<'a> CpuFineTuneSession<'a> {
                 }
 
                 current_step = new_step;
-                test_crf = last_good_crf - current_step;
+                cursor = last_good_crf;
             }
         }
 
@@ -3955,11 +3920,11 @@ impl<'a> CpuFineTuneSession<'a> {
                     iter = self.iterations
                 )
             );
-        } else if test_crf < search_floor {
+        } else if last_good_crf <= search_floor {
             crate::log_info!(
                 crate::infra::static_logs::messages::LABEL_PHASE_2,
                 &format!(
-                    "[CPU] Search floor reached ({search_floor:.1}) - maximum quality achieved"
+                    "[CPU] Search floor CRF {last_good_crf:.2} fits the size target. Final checks pending."
                 )
             );
             crate::log_info!(
@@ -4391,11 +4356,12 @@ impl<'a> CpuFineTuneSession<'a> {
         } else {
             self.min_crf
         };
-        let mut test_crf = compress_point - current_step;
-
-        while test_crf >= search_floor && self.iterations < max_iterations_for_video {
+        let mut cursor = compress_point;
+        while self.iterations < max_iterations_for_video
+            && let Some(test_crf) = lower_crf(self.encoder, cursor, current_step, search_floor)
+        {
+            cursor = test_crf;
             if self.size_cache.contains_key(test_crf) {
-                test_crf -= current_step;
                 continue;
             }
 
@@ -4567,9 +4533,6 @@ impl<'a> CpuFineTuneSession<'a> {
                         );
                     }
                 }
-
-                last_size_pct = pure_media_size_pct;
-                test_crf -= current_step;
             } else {
                 consecutive_failures += 1;
 
@@ -4611,11 +4574,11 @@ impl<'a> CpuFineTuneSession<'a> {
                              {old_step:.2} → {current_step:.2}"
                         )
                     );
-                    test_crf = crate::media_conversion_gate::explore_best_crf_or_backtrack_anchor(
+                    cursor = crate::media_conversion_gate::explore_best_crf_or_backtrack_anchor(
                         self.best_crf,
                         test_crf,
                         old_step,
-                    ) - current_step;
+                    );
                     continue;
                 }
 
@@ -4631,7 +4594,6 @@ impl<'a> CpuFineTuneSession<'a> {
                 }
 
                 current_step = crate::constants::EXPLORATION_PHASE3_DOWNWARD_STEP;
-                test_crf -= current_step;
 
                 if self.ultimate_mode {
                     if !vmaf_improved && !psnr_improved {
@@ -4657,8 +4619,8 @@ impl<'a> CpuFineTuneSession<'a> {
                     );
                     break;
                 }
-                last_size_pct = pure_media_size_pct;
             }
+            last_size_pct = pure_media_size_pct;
         }
 
         Ok(())
@@ -4689,12 +4651,7 @@ impl<'a> CpuFineTuneSession<'a> {
             return Ok(());
         }
 
-        crate::log_info!(
-            crate::infra::static_logs::messages::LABEL_PHASE_4,
-            "Extreme Mode 0.01-Granularity Fine-Tune (Sprint & Backtrack)"
-        );
-
-        let base_step = 0.01_f32;
+        let base_step = crf_value(crf_stride(self.encoder));
         let mut current_step = base_step;
         let max_sprint_step = 1.28_f32;
         let max_fine_failures = PHASE4_ULTIMATE_MAX_FINE_FAILURES;
@@ -4702,7 +4659,7 @@ impl<'a> CpuFineTuneSession<'a> {
         crate::log_info!(
             crate::infra::static_logs::messages::LABEL_PHASE_4,
             &format!(
-                "Starting from 0.1 optimum (CRF {best:.2}) with adaptive step (0.01 → \
+                "Starting from CRF {best:.2} with adaptive step ({base_step:.2} to \
                  {max_sprint_step:.2} sprint)"
             )
         );
@@ -4717,7 +4674,7 @@ impl<'a> CpuFineTuneSession<'a> {
             return Ok(());
         };
         let mut current_best = best;
-        let mut test_crf = best - current_step;
+        let mut cursor = best;
         let mut fine_failures = 0_i32;
         let mut last_size_pct = self.pure_media_size_pct(current_best_size);
         let mut backtrack_count = 0u32;
@@ -4726,24 +4683,17 @@ impl<'a> CpuFineTuneSession<'a> {
         let mut phase4_attempts = 0u32;
         let mut phase4_attempt_cap_hit = false;
 
-        while test_crf >= search_floor && self.iterations < 500 {
+        while self.iterations < 500
+            && let Some(test_crf) = lower_crf(self.encoder, cursor, current_step, search_floor)
+        {
+            cursor = test_crf;
             if phase4_attempts >= PHASE4_MAX_ATTEMPTS {
                 phase4_attempt_cap_hit = true;
                 break;
             }
             phase4_attempts += 1;
 
-            // Round to 0.01 precision to avoid float drift accumulating past 0.0
-            test_crf = (test_crf * 100.0).round() / 100.0;
-            if test_crf < 0.0 {
-                test_crf = 0.0;
-            }
-
             if self.size_cache.contains_key(test_crf) {
-                if crate::float_compare::approx_eq_crf(test_crf, 0.0) {
-                    break;
-                }
-                test_crf -= current_step;
                 continue;
             }
 
@@ -4776,7 +4726,7 @@ impl<'a> CpuFineTuneSession<'a> {
                         step_info = if current_step > base_step + 0.001 {
                             format!("SPRINT step {current_step:.2}")
                         } else {
-                            "0.01-GRANULARITY GAIN".to_string()
+                            format!("FINE step {base_step:.2}")
                         }
                     )
                 );
@@ -4784,7 +4734,7 @@ impl<'a> CpuFineTuneSession<'a> {
                 if crate::float_compare::approx_eq_crf(test_crf, 0.0) {
                     crate::log_info!(
                         crate::infra::static_logs::messages::LABEL_PHASE_4,
-                        "CRF 0.00 reached — physical lossless floor touched."
+                        "CRF 0.00 fits the size target. Final checks pending."
                     );
                     break;
                 }
@@ -4825,7 +4775,6 @@ impl<'a> CpuFineTuneSession<'a> {
                 }
 
                 last_size_pct = pure_media_size_pct;
-                test_crf -= current_step;
             } else {
                 fine_failures += 1_i32;
                 consecutive_successes = 0_i32;
@@ -4846,7 +4795,7 @@ impl<'a> CpuFineTuneSession<'a> {
                     current_step = (current_step / 2.0).max(base_step);
                     backtrack_count += 1;
                     consecutive_successes = 0_i32;
-                    test_crf = current_best - current_step;
+                    cursor = current_best;
                     crate::log_info!(
                         crate::infra::static_logs::messages::LABEL_STRATEGY,
                         &format!(
@@ -4869,16 +4818,17 @@ impl<'a> CpuFineTuneSession<'a> {
                     {
                         crate::log_info!(
                             crate::infra::static_logs::messages::LABEL_PHASE_4,
-                            "Ultimate fallback: forcing final check at CRF 0.00 (lossless floor)"
+                            "Checking the search floor at CRF 0.00"
                         );
-                        test_crf = 0.0;
+                        cursor = current_best;
+                        current_step = current_best;
                         continue;
                     }
                     break;
                 }
 
                 current_step = (current_step / 2.0).max(base_step);
-                test_crf = current_best - current_step;
+                cursor = current_best;
             }
         }
 
@@ -4904,7 +4854,7 @@ impl<'a> CpuFineTuneSession<'a> {
                     crate::log_info!(
                         crate::infra::static_logs::messages::LABEL_PHASE_4,
                         &format!(
-                            "{} [CPU] CRF 0.00 {pure_media_size_pct:6.1}% │ 0.01-GRANULARITY GAIN",
+                            "{} [CPU] CRF 0.00 {pure_media_size_pct:6.1}% │ size target met",
                             crf_pass_prefix(),
                         )
                     );
@@ -6097,6 +6047,22 @@ mod tests {
             mv_magnitudes: Vec::new(),
             pkt_sizes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn descent_tests_the_floor_once_and_respects_encoder_precision() {
+        use super::lower_crf;
+        for (encoder, first) in [(VideoEncoder::Hevc, 23.0_f32), (VideoEncoder::Av1, 30.0)] {
+            let step = first / 1.5;
+            let next = lower_crf(encoder, first, step, 0.0).unwrap();
+            assert!(next > 0.0 && next < step);
+            assert_eq!(lower_crf(encoder, next, step, 0.0), Some(0.0));
+            assert_eq!(lower_crf(encoder, 0.0, step, 0.0), None);
+            assert!(super::encoder_crf(encoder, 0.0).is_finite());
+        }
+        assert_eq!(lower_crf(VideoEncoder::Av1, 2.0, 0.01, 0.0), Some(1.75));
+        assert_eq!(lower_crf(VideoEncoder::Av1, 2.0, 8.0, 1.1), Some(1.25));
+        assert_eq!(lower_crf(VideoEncoder::Av1, 1.25, 8.0, 1.1), None);
     }
 
     #[test]
