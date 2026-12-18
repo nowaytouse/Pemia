@@ -1,4 +1,4 @@
-FROM gcr.io/oss-fuzz-base/base-builder-rust:latest@sha256:728df31ce4865904cf5a222e2744af838873cf4bb5f30d6931a5614788d25261
+FROM gcr.io/oss-fuzz-base/base-builder-rust:latest@sha256:556a4635245ff76819ef848bb2247bc8e79d4c0310bf78627f8fe4af6d39da37
 
 # Install system dependencies needed for foundation
 RUN apt-get update && apt-get install -y \
