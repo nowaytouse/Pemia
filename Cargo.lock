@@ -419,9 +419,9 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cc"
-version = "1.14.0"
+version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2c83b047f9bcb5587644e37662f4d130495e397921920a78a9f7508bb9f9fc9"
+checksum = "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -3049,7 +3049,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 [[package]]
 name = "tracing"
 version = "0.1.45"
-source = "git+https://github.com/tokio-rs/tracing#9ab075898a828427281ee449c18595268b7b4921"
+source = "git+https://github.com/tokio-rs/tracing#0f8037914b4236ca09e74e5543e84f5fe7947ffb"
 dependencies = [
  "pin-project-lite",
  "tracing-attributes",
@@ -3059,7 +3059,7 @@ dependencies = [
 [[package]]
 name = "tracing-appender"
 version = "0.2.6"
-source = "git+https://github.com/tokio-rs/tracing#9ab075898a828427281ee449c18595268b7b4921"
+source = "git+https://github.com/tokio-rs/tracing#0f8037914b4236ca09e74e5543e84f5fe7947ffb"
 dependencies = [
  "crossbeam-channel",
  "symlink",
@@ -3071,7 +3071,7 @@ dependencies = [
 [[package]]
 name = "tracing-attributes"
 version = "0.1.32"
-source = "git+https://github.com/tokio-rs/tracing#9ab075898a828427281ee449c18595268b7b4921"
+source = "git+https://github.com/tokio-rs/tracing#0f8037914b4236ca09e74e5543e84f5fe7947ffb"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3081,7 +3081,7 @@ dependencies = [
 [[package]]
 name = "tracing-core"
 version = "0.1.37"
-source = "git+https://github.com/tokio-rs/tracing#9ab075898a828427281ee449c18595268b7b4921"
+source = "git+https://github.com/tokio-rs/tracing#0f8037914b4236ca09e74e5543e84f5fe7947ffb"
 dependencies = [
  "valuable",
 ]
@@ -3089,7 +3089,7 @@ dependencies = [
 [[package]]
 name = "tracing-log"
 version = "0.2.0"
-source = "git+https://github.com/tokio-rs/tracing#9ab075898a828427281ee449c18595268b7b4921"
+source = "git+https://github.com/tokio-rs/tracing#0f8037914b4236ca09e74e5543e84f5fe7947ffb"
 dependencies = [
  "log",
  "once_cell",
@@ -3099,7 +3099,7 @@ dependencies = [
 [[package]]
 name = "tracing-serde"
 version = "0.2.1"
-source = "git+https://github.com/tokio-rs/tracing#9ab075898a828427281ee449c18595268b7b4921"
+source = "git+https://github.com/tokio-rs/tracing#0f8037914b4236ca09e74e5543e84f5fe7947ffb"
 dependencies = [
  "serde",
  "tracing-core",
@@ -3108,7 +3108,7 @@ dependencies = [
 [[package]]
 name = "tracing-subscriber"
 version = "0.3.24"
-source = "git+https://github.com/tokio-rs/tracing#9ab075898a828427281ee449c18595268b7b4921"
+source = "git+https://github.com/tokio-rs/tracing#0f8037914b4236ca09e74e5543e84f5fe7947ffb"
 dependencies = [
  "matchers",
  "nu-ansi-term",
