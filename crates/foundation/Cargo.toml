@@ -44,7 +44,7 @@ jpegxl-rs = { workspace = true, optional = true }
 flate2 = { workspace = true }
 ctrlc = { workspace = true }
 blake3 = { workspace = true }
-brotli-decompressor = "5"
+brotli-decompressor = "6"
 postgres = { workspace = true }
 pgvector = { workspace = true }
 rusqlite = { workspace = true, features = ["backup"] }

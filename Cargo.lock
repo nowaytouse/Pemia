@@ -48,12 +48,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cc7bb162ec39d46ab1ca8c77bf72e890535becd1751bb45f64c597edb4c8c6b3"
 
 [[package]]
+name = "alloc-no-stdlib"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2fb6cfd47bf496ff64095c20eaba0c201404ee38714d4142fcfa1dc334fcc7a"
+
+[[package]]
 name = "alloc-stdlib"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e76a019e91224d279006ff972f1e984179a6e9feb050adba6ce8274aef23195"
 dependencies = [
- "alloc-no-stdlib",
+ "alloc-no-stdlib 2.0.4",
+]
+
+[[package]]
+name = "alloc-stdlib"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b5c1865780388bfa186411ab5f247819487fc4864c6e9c3106611fa347586e1"
+dependencies = [
+ "alloc-no-stdlib 3.0.0",
 ]
 
 [[package]]
@@ -301,18 +316,18 @@ dependencies = [
 
 [[package]]
 name = "bon"
-version = "3.10.3"
+version = "3.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a05442cd7005532d0cfedec676b5b9333d2b4c7c3afabe2b1a9ce2742fbe2ee6"
+checksum = "7ed3b5bb051fa6dea4d3c76a53381fc77e0db320d30da832cdd1d5c1257b2206"
 dependencies = [
  "bon-macros",
 ]
 
 [[package]]
 name = "bon-macros"
-version = "3.10.3"
+version = "3.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93833e97ac7c46ba97045afcf247238c27057538fcf2f06344662ddd5f567be6"
+checksum = "7b8a07831e6b0d9038b116b052b6534bfb96d7a2363c77dcb3a141368bec7b42"
 dependencies = [
  "darling",
  "ident_case",
@@ -352,8 +367,18 @@ version = "5.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a32acac15fe1967bc3986b2a6347dffc965602354ea6f450ad07e8bfd253583"
 dependencies = [
- "alloc-no-stdlib",
- "alloc-stdlib",
+ "alloc-no-stdlib 2.0.4",
+ "alloc-stdlib 0.2.4",
+]
+
+[[package]]
+name = "brotli-decompressor"
+version = "6.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "968e28b51837a735d00f25c8d10cca6ab376cec4813a65bb8eab1bbce97502c2"
+dependencies = [
+ "alloc-no-stdlib 3.0.0",
+ "alloc-stdlib 0.3.0",
 ]
 
 [[package]]
@@ -527,7 +552,7 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 [[package]]
 name = "console"
 version = "0.16.8"
-source = "git+https://github.com/console-rs/console#495b956f3554dceb2058f78f9f5558090f23164a"
+source = "git+https://github.com/console-rs/console#d26efc5fbef9b42f2d9c5220c71bf9b80458414a"
 dependencies = [
  "encode_unicode",
  "libc",
@@ -574,7 +599,7 @@ dependencies = [
 [[package]]
 name = "crc32fast"
 version = "1.5.6"
-source = "git+https://github.com/srijs/rust-crc32fast#cde6bff6692e2e3fbfb97cb62201b46a05a34bc5"
+source = "git+https://github.com/srijs/rust-crc32fast#3daff451e52e0375686349a10948ab83cfb35212"
 dependencies = [
  "cfg-if",
 ]
@@ -911,7 +936,7 @@ dependencies = [
  "base64",
  "bitflags",
  "blake3",
- "brotli-decompressor",
+ "brotli-decompressor 6.4.2",
  "chrono",
  "clap",
  "console",
@@ -1229,7 +1254,7 @@ dependencies = [
 [[package]]
 name = "indicatif"
 version = "0.18.6"
-source = "git+https://github.com/console-rs/indicatif#74f4abffade36228bb12007fa40b83339c916eff"
+source = "git+https://github.com/console-rs/indicatif#fbd37cd5c930621df31274a6faeff6481e4e5061"
 dependencies = [
  "console",
  "portable-atomic",
@@ -1270,7 +1295,7 @@ dependencies = [
 [[package]]
 name = "insta"
 version = "1.49.0"
-source = "git+https://github.com/mitsuhiko/insta#62c3157fb0997b5b5759764f558f823ad3ed1e65"
+source = "git+https://github.com/mitsuhiko/insta#25b0dd30d42da186459c30672dac10ba8fc09889"
 dependencies = [
  "console",
  "once_cell",
@@ -1312,9 +1337,9 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jobserver"
-version = "0.1.35"
+version = "0.1.36"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
+checksum = "a1cd2b3c7d559deea925c21c9ec750b70fccb124d77d9d66bdaad54796a61be2"
 dependencies = [
  "getrandom 0.4.4",
  "libc",
@@ -1435,7 +1460,7 @@ dependencies = [
 name = "jxl-jbr"
 version = "0.2.1"
 dependencies = [
- "brotli-decompressor",
+ "brotli-decompressor 5.0.3",
  "jxl-bitstream",
  "jxl-frame",
  "jxl-grid",
@@ -1465,7 +1490,7 @@ name = "jxl-oxide"
 version = "0.12.6"
 source = "git+https://github.com/tirr-c/jxl-oxide.git#672a9466247b5591097215ac64ecbe72c7ebc9a6"
 dependencies = [
- "brotli-decompressor",
+ "brotli-decompressor 5.0.3",
  "jxl-bitstream",
  "jxl-color",
  "jxl-frame",
@@ -1579,8 +1604,8 @@ dependencies = [
 
 [[package]]
 name = "libheif-rs"
-version = "3.0.0"
-source = "git+https://github.com/Cykooz/libheif-rs#004a2a2fc16010b3e206c1c2d55f1bc175800219"
+version = "3.1.0"
+source = "git+https://github.com/Cykooz/libheif-rs#b2415860f81afe4ec5bc31e98e313ae441425299"
 dependencies = [
  "cfg-if",
  "enumn",
@@ -1591,15 +1616,15 @@ dependencies = [
 
 [[package]]
 name = "libheif-sys"
-version = "5.3.2+1.23.7"
+version = "5.4.0+1.23.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dca804ade472040762aaf6fb27ee772a15c1fa9a8e19c46f92d8e024a44b280a"
+checksum = "5f8febebd36ccbd51e3435d04bba3c80fa8284adaa5d7b821a837e8f4d13f7d7"
 dependencies = [
  "cfg-if",
  "libc",
  "system-deps",
  "vcpkg",
- "walkdir 2.5.1",
+ "walkdir 3.1.1",
 ]
 
 [[package]]
@@ -2052,7 +2077,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pgvector"
 version = "0.4.2"
-source = "git+https://github.com/pgvector/pgvector-rust#db9a0a3c008728130ce6ba6bbe19acea1d233243"
+source = "git+https://github.com/pgvector/pgvector-rust#98666569d05efcb4a938e33ecdd9673043e14a76"
 dependencies = [
  "bytes",
  "postgres-types",
@@ -2728,9 +2753,9 @@ dependencies = [
 
 [[package]]
 name = "sqlite-wasm-rs"
-version = "0.7.0"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "041d3b724dec5e8a8d664028967a027b9a02b304101e83f4db79af17efc8d860"
+checksum = "96a699020b511fe064f00451f05c8730f19da4d06a1c979e601737569e8ab468"
 dependencies = [
  "cc",
  "rsqlite-vfs",
@@ -2804,9 +2829,9 @@ dependencies = [
 
 [[package]]
 name = "system-deps"
-version = "9.0.1"
+version = "10.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db551ad38aac61d5e0343e0eeeb0163be3115c4e23b6a025959570ee0c03c67d"
+checksum = "3974f72a9ffbcd74f65488dca4296bf2bc1b41246e7531201a3ce046de6a539c"
 dependencies = [
  "cfg-expr",
  "heck",
@@ -2842,7 +2867,7 @@ dependencies = [
 [[package]]
 name = "thiserror"
 version = "2.0.21"
-source = "git+https://github.com/dtolnay/thiserror#aa7e8161d55acd7792f4e3d1d9b1b3052134dfaf"
+source = "git+https://github.com/dtolnay/thiserror#03042ace0b96464ee6a5798763cda772a06b1259"
 dependencies = [
  "thiserror-impl",
 ]
@@ -2850,7 +2875,7 @@ dependencies = [
 [[package]]
 name = "thiserror-impl"
 version = "2.0.21"
-source = "git+https://github.com/dtolnay/thiserror#aa7e8161d55acd7792f4e3d1d9b1b3052134dfaf"
+source = "git+https://github.com/dtolnay/thiserror#03042ace0b96464ee6a5798763cda772a06b1259"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2996,9 +3021,9 @@ dependencies = [
 
 [[package]]
 name = "toml_edit"
-version = "0.25.21+spec-1.1.0"
+version = "0.25.22+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88497dab46de5bf343ec66b05c251e48c6213f3e9170c70a70a823f7abe886a4"
+checksum = "6b9e2f174230a9e221833335599d494f42b5888d57ba05bad4ea1eea52708a79"
 dependencies = [
  "indexmap",
  "toml_datetime",
@@ -3024,7 +3049,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 [[package]]
 name = "tracing"
 version = "0.1.45"
-source = "git+https://github.com/tokio-rs/tracing#10f1f242e65818bf17ef9b8d3367853fc58be804"
+source = "git+https://github.com/tokio-rs/tracing#9ab075898a828427281ee449c18595268b7b4921"
 dependencies = [
  "pin-project-lite",
  "tracing-attributes",
@@ -3033,8 +3058,8 @@ dependencies = [
 
 [[package]]
 name = "tracing-appender"
-version = "0.2.5"
-source = "git+https://github.com/tokio-rs/tracing#10f1f242e65818bf17ef9b8d3367853fc58be804"
+version = "0.2.6"
+source = "git+https://github.com/tokio-rs/tracing#9ab075898a828427281ee449c18595268b7b4921"
 dependencies = [
  "crossbeam-channel",
  "symlink",
@@ -3046,7 +3071,7 @@ dependencies = [
 [[package]]
 name = "tracing-attributes"
 version = "0.1.32"
-source = "git+https://github.com/tokio-rs/tracing#10f1f242e65818bf17ef9b8d3367853fc58be804"
+source = "git+https://github.com/tokio-rs/tracing#9ab075898a828427281ee449c18595268b7b4921"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3056,7 +3081,7 @@ dependencies = [
 [[package]]
 name = "tracing-core"
 version = "0.1.37"
-source = "git+https://github.com/tokio-rs/tracing#10f1f242e65818bf17ef9b8d3367853fc58be804"
+source = "git+https://github.com/tokio-rs/tracing#9ab075898a828427281ee449c18595268b7b4921"
 dependencies = [
  "valuable",
 ]
@@ -3064,7 +3089,7 @@ dependencies = [
 [[package]]
 name = "tracing-log"
 version = "0.2.0"
-source = "git+https://github.com/tokio-rs/tracing#10f1f242e65818bf17ef9b8d3367853fc58be804"
+source = "git+https://github.com/tokio-rs/tracing#9ab075898a828427281ee449c18595268b7b4921"
 dependencies = [
  "log",
  "once_cell",
@@ -3073,8 +3098,8 @@ dependencies = [
 
 [[package]]
 name = "tracing-serde"
-version = "0.2.0"
-source = "git+https://github.com/tokio-rs/tracing#10f1f242e65818bf17ef9b8d3367853fc58be804"
+version = "0.2.1"
+source = "git+https://github.com/tokio-rs/tracing#9ab075898a828427281ee449c18595268b7b4921"
 dependencies = [
  "serde",
  "tracing-core",
@@ -3083,7 +3108,7 @@ dependencies = [
 [[package]]
 name = "tracing-subscriber"
 version = "0.3.24"
-source = "git+https://github.com/tokio-rs/tracing#10f1f242e65818bf17ef9b8d3367853fc58be804"
+source = "git+https://github.com/tokio-rs/tracing#9ab075898a828427281ee449c18595268b7b4921"
 dependencies = [
  "matchers",
  "nu-ansi-term",
@@ -3192,9 +3217,9 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "version-compare"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03c2856837ef78f57382f06b2b8563a2f512f7185d732608fd9176cb3b8edf0e"
+checksum = "0d4a1f349e2ec5ca1ec3dcaa1baae4dac542a45b9d7ea1778f88ab1ed96e48c9"
 
 [[package]]
 name = "vid"
@@ -3579,7 +3604,7 @@ checksum = "7a5a4b21e1a62b67a2970e6831bc091d7b87e119e7f9791aef9702e3bef04448"
 [[package]]
 name = "zerocopy"
 version = "0.8.66"
-source = "git+https://github.com/google/zerocopy#491825bcdbd10e1357c10658819c148da26a9cdd"
+source = "git+https://github.com/google/zerocopy#4cf516b93cb0dc5f247851e14868e46f5bff8811"
 dependencies = [
  "zerocopy-derive",
 ]
@@ -3587,7 +3612,7 @@ dependencies = [
 [[package]]
 name = "zerocopy-derive"
 version = "0.8.66"
-source = "git+https://github.com/google/zerocopy#491825bcdbd10e1357c10658819c148da26a9cdd"
+source = "git+https://github.com/google/zerocopy#4cf516b93cb0dc5f247851e14868e46f5bff8811"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3596,9 +3621,9 @@ dependencies = [
 
 [[package]]
 name = "zlib-rs"
-version = "0.6.9"
+version = "0.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
+checksum = "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14"
 
 [[package]]
 name = "zmij"
@@ -3608,24 +3633,24 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zune-core"
-version = "0.5.4"
+version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1a65ee146f41cb456b005bc898af3ab1495ded4ee61ac3637103f40ccacac18"
+checksum = "3514e5fd6f1c692bc739bae3db0800e91556c305919b06c4d757f69be1da4453"
 
 [[package]]
 name = "zune-inflate"
-version = "0.2.54"
+version = "0.2.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73ab332fe2f6680068f3582b16a24f90ad7096d5d39b974d1c0aff0125116f02"
+checksum = "486bacec05a987e052652dcf937e695b83e3920e19c02e01836b2d2dc561eac9"
 dependencies = [
  "simd-adler32",
 ]
 
 [[package]]
 name = "zune-jpeg"
-version = "0.5.15"
+version = "0.5.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
+checksum = "6eb1cee40a2340f6da285a47e41ff72a40a3a62b23ded56a1612683014489165"
 dependencies = [
  "zune-core",
 ]
