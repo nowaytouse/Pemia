@@ -2222,7 +2222,9 @@ impl VideoEncoder {
 
         *cache.get_or_init(
             || match crate::ffmpeg_builder::FfmpegBuilder::list_encoders() {
-                Ok(encoders) => encoders.contains(encoder),
+                Ok(encoders) => {
+                    crate::FfmpegBuilder::video_encoder_names(&encoders).any(|name| name == encoder)
+                }
                 Err(err) => {
                     crate::media_conversion_gate::delivery_encode_batch_audit(
                         "video_encoder_availability",

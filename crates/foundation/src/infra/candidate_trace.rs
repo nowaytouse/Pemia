@@ -553,7 +553,7 @@ mod tests {
             json!({"c":"hevc","p":"probe","ms":4,"u":"payload","b":654,"r":"fits","crf":17.25});
         let first = t.record(row.clone());
         t.select(first, "highest_quality");
-        for _ in 0..LIMIT + 1 {
+        for _ in 0..=LIMIT {
             t.record(row.clone());
         }
         assert_eq!(t.rows.len(), LIMIT);

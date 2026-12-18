@@ -894,7 +894,7 @@ impl GpuAccel {
         encoder: GpuEncoder,
         diagnostics: &mut Vec<String>,
     ) -> Option<GpuEncoder> {
-        if !encoders.iter().any(|line| line.contains(encoder.name)) {
+        if !encoders.iter().any(|name| name == encoder.name) {
             return None;
         }
 
@@ -1219,17 +1219,12 @@ impl GpuAccel {
 
 /// Gets the list of available video encoders from `FFmpeg`.
 ///
-/// Executes `ffmpeg -encoders` and filters for video encoders (lines starting
-/// with " V").
-///
 /// # Returns
 /// Vector of available video encoder names, or error string if command fails
 fn get_available_encoders() -> Result<Vec<String>, String> {
     match crate::ffmpeg_builder::FfmpegBuilder::list_encoders() {
-        Ok(stdout) => Ok(stdout
-            .lines()
-            .filter(|line| line.starts_with(" V"))
-            .map(std::string::ToString::to_string)
+        Ok(stdout) => Ok(crate::FfmpegBuilder::video_encoder_names(&stdout)
+            .map(str::to_owned)
             .collect()),
         Err(err) => Err(format!("failed to run ffmpeg -encoders: {err}")),
     }

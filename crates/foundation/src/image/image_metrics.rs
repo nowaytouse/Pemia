@@ -154,7 +154,7 @@ mod diagonal_tests {
         for reverse in [false, true] {
             let source: Vec<u8> = (0..64)
                 .flat_map(|y| {
-                    (0..64).map(move |x| ((if reverse { 63 - x } else { x } + y) / 2) as u8)
+                    (0..64).map(move |x| u8::midpoint(if reverse { 63 - x } else { x }, y))
                 })
                 .collect();
             let quantized: Vec<u8> = source.iter().map(|v| v / 4 * 4).collect();

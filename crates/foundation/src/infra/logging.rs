@@ -1674,8 +1674,7 @@ mod tests {
             tracing::error!(target: "tokio_postgres::query", "connection failed");
             tracing::debug!(target: "postgres_helpers", "ordinary debug");
         });
-        let bytes = output.0.lock().unwrap();
-        let text = String::from_utf8_lossy(&bytes);
+        let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
         assert!(!text.contains("synthetic-secret-path"));
         assert!(text.contains("connection failed"));
         assert!(text.contains("ordinary debug"));
@@ -1733,6 +1732,13 @@ mod tests {
                 crate::metadata::MetadataOutputPolicy::Preserve,
             )
             .unwrap();
+            // The paired audit streams JSON separately and can finish with empty diagnostics.
+            log_captured_process_output(
+                "exiftool",
+                std::process::ExitStatus::default(),
+                r#"{"SourceFile":"synthetic.jpg"}"#,
+                "",
+            );
             crate::infra::static_logs::log_metadata_audit_info(
                 &src,
                 &dst,
@@ -1811,7 +1817,10 @@ mod tests {
         assert!(visible.contains("embedded tags and color profiles require separate checks"));
         assert!(visible.contains("[Metadata Integrity]"));
         assert!(records.contains("Captured external-tool diagnostics"));
-        assert!(!records.contains("SourceFile"));
+        for output in [&visible, &plain_records, &records] {
+            assert!(!output.contains("SourceFile"));
+            assert!(!output.contains("synthetic.jpg"));
+        }
         assert!(records.contains("background report remains durable only"));
         assert!(!visible.contains("background report remains durable only"));
     }

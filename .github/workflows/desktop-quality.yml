@@ -360,7 +360,9 @@ jobs:
           # used by the shared IMG foundation instead of accepting a stub.
           command -v ffmpeg
           command -v ffprobe
-          ffmpeg -hide_banner -h encoder=libx265 >/dev/null
+          # Encoder help can exit successfully even for a missing encoder.
+          ffmpeg -nostdin -hide_banner -v error -f lavfi -i color=s=64x64:r=1 \
+            -frames:v 1 -c:v libx265 -preset ultrafast -x265-params pools=none:log-level=error -f null -
           ffprobe -version >/dev/null
 
           for tool in magick exiftool jpegtran ffmpeg ffprobe; do
