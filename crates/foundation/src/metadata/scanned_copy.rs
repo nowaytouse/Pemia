@@ -68,6 +68,16 @@ impl ScannedCopyRoot {
     /// # Errors
     /// Refuses changed files, conflicting destinations and changed parent directories.
     pub fn publish(&self, relative: &Path, source: &FinalInputObservation) -> io::Result<bool> {
+        self.publish_with_metadata(relative, source, source.path(), |_| Ok(()))
+    }
+
+    pub(crate) fn publish_with_metadata(
+        &self,
+        relative: &Path,
+        source: &FinalInputObservation,
+        metadata_source: &Path,
+        prepare: impl FnOnce(&NamedTempFile) -> io::Result<()>,
+    ) -> io::Result<bool> {
         if relative
             .components()
             .any(|c| !matches!(c, Component::Normal(_)))
@@ -96,7 +106,7 @@ impl ScannedCopyRoot {
                     destination.display()
                 )));
             }
-            verify_exact_metadata_copy(source.path(), &destination)?;
+            verify_exact_metadata_copy(metadata_source, &destination)?;
             source.verify_unchanged()?;
             existing.verify_unchanged()?;
             #[cfg(unix)]
@@ -115,13 +125,14 @@ impl ScannedCopyRoot {
         }
         let mut stage = parent.stage()?;
         copy_observed_file_to_stage(source, &mut stage.file)?;
+        prepare(&stage.file)?;
         stage.file.as_file_mut().rewind()?;
         let mut hash = blake3::Hasher::new();
         io::copy(stage.file.as_file_mut(), &mut hash)?;
         if hash.finalize().to_hex().as_str() != source.blake3() {
             return Err(io::Error::other("staged copy differs from scanned source"));
         }
-        verify_exact_metadata_copy(source.path(), stage.file.path())?;
+        verify_exact_metadata_copy(metadata_source, stage.file.path())?;
         source.verify_unchanged()?;
         stage.file.as_file().sync_all()?;
         match stage.publish(name) {

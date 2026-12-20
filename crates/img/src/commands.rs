@@ -143,19 +143,17 @@ pub(crate) enum Commands {
     /// reconstruction after all metadata work, and deletes sources only after
     /// that final proof. External XMP is appended without rewriting the
     /// reconstruction-owned JXL boxes, then reconstruction is proved again.
-    /// Static PNG and proven lossless WebP/AVIF use d=0 pixel encoding with effort
+    /// Static PNG, static GIF and proven lossless WebP/AVIF use d=0 pixel encoding with effort
     /// exploration up to E10. By default a new JXL must save at least one byte.
     /// An explicitly enabled size budget allows growth up to the configured byte limit.
     /// Confirmed-lossy modern stills can be delivered to Photos in their original format.
     ///
-    /// Locked decisions: D1=Photos import only with shortest-path,
-    /// D2=abort on delete failure, D3=exact JBRD plus orientation audit,
-    /// D4=Rust-only, D5=subcommand,
-    /// D6=verified source delete mandatory, D7=content-based admission.
+    /// Sources are retained by default. Explicit source cleanup requires a fresh
+    /// delivery proof for the selected destination.
     #[command(name = "fast-img")]
     FastImg {
         /// Input directory or static image. JXL accepts JPEG, reconstructible JXL,
-        /// static PNG, and confirmed lossless WebP or AVIF.
+        /// static PNG or GIF, and confirmed lossless WebP or AVIF.
         #[arg(value_name = "INPUT")]
         input: PathBuf,
 
@@ -164,7 +162,7 @@ pub(crate) enum Commands {
         #[arg(short, long)]
         output: Option<PathBuf>,
 
-        /// Deprecated for fast-img; verified source cleanup is mandatory.
+        /// Delete source files only after successful delivery verification.
         #[arg(long, default_value_t = false)]
         delete_source: bool,
 
@@ -200,8 +198,8 @@ pub(crate) enum Commands {
         #[arg(long, default_value_t = false, conflicts_with_all = ["retry", "retry_failed"])]
         no_resume: bool,
 
-        /// Enable explicitly gated lab-only encoder/decoder fallbacks. Final verification is unchanged.
-        #[arg(long = "allow_expert_options", default_value_t = false)]
+        /// Legacy flag. Regular IMG never enables advanced recovery.
+        #[arg(long = "allow_expert_options", hide = true, default_value_t = false)]
         allow_expert_options: bool,
 
         /// Meme mode strategy. "jxl" (default) or "avif" (Meme Mode).
@@ -220,7 +218,7 @@ pub(crate) enum Commands {
         extreme_precision: bool,
     },
 
-    /// List native Photos folders/albums with the UUIDs accepted by restore-jpeg.
+    /// List native Photos folders/albums for the JXL audit.
     #[command(name = "photos-albums")]
     PhotosAlbums {
         /// Photos library package to inspect.
@@ -232,28 +230,27 @@ pub(crate) enum Commands {
         json: bool,
     },
 
-    /// Restore exact JPEGs and isolate non-reversible JXL automatically. A
-    /// Photos-library input audits live assets without rewriting media bytes.
-    #[command(name = "restore-jpeg")]
+    /// Audit JPEG recoverability in a Photos library without exporting media.
+    #[command(name = "audit-photos-jxl")]
     RestoreJpeg {
-        /// JXL file/directory, Photos library, or concrete asset inside one.
+        /// Photos library, or a concrete asset inside one.
         #[arg(value_name = "INPUT")]
         input: PathBuf,
 
-        /// Output directory for local exact JPEG restoration.
-        #[arg(short, long)]
+        /// Retired local output option; rejected for Photos audits.
+        #[arg(short, long, hide = true)]
         output: Option<PathBuf>,
 
-        /// Recurse into subdirectories.
-        #[arg(short, long, default_value_t = true)]
+        /// Retired local traversal option.
+        #[arg(short, long, default_value_t = true, hide = true)]
         recursive: bool,
 
-        /// Overwrite existing restored JPEGs.
-        #[arg(short, long, default_value_t = false)]
+        /// Retired local overwrite option; rejected for Photos audits.
+        #[arg(short, long, default_value_t = false, hide = true)]
         force: bool,
 
-        /// Preserve source JXL files after verified JPEG reconstruction.
-        #[arg(long, default_value_t = false)]
+        /// Retired local retention option; rejected for Photos audits.
+        #[arg(long, default_value_t = false, hide = true)]
         keep_source: bool,
 
         /// Audit only one native Photos album UUID.

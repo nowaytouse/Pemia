@@ -389,6 +389,7 @@ impl FinalVerificationInputs {
         let sidecars = XmpSidecarIndex::capture(&paths)?;
         let mut files = BTreeMap::new();
         for (path, expected_hash) in expected {
+            crate::batch_control::checkpoint()?;
             let observed = FinalInputObservation::capture(&path)?;
             if expected_hash.is_empty() || observed.content.blake3 != *expected_hash {
                 return Err(error(format!(
@@ -399,6 +400,7 @@ impl FinalVerificationInputs {
             files.insert(path, observed);
         }
         for path in paths {
+            crate::batch_control::checkpoint()?;
             let selected = sidecars.find(&path)?;
             if let Some(sidecar) = &selected {
                 let std::collections::btree_map::Entry::Vacant(slot) = files.entry(sidecar.clone())
@@ -428,6 +430,7 @@ impl FinalVerificationInputs {
             require_absent(path)?;
         }
         for observed in self.files.values() {
+            crate::batch_control::checkpoint()?;
             observed.verify_unchanged()?;
         }
         Ok(())
@@ -1615,6 +1618,8 @@ mod tests {
         let (ctx, _, _) = fixture(temp.path())?;
         let marker = WorkingCopyMarker::new(ctx.src_dir.clone(), ctx.working_copy.clone(), 1);
         let mut contract = FastImgProcessingContract {
+            keep_xmp_pairs: false,
+            special_media: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: crate::runtime_config::ToolPolicy::Fallback,

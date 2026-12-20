@@ -7,6 +7,11 @@
 use crate::builder_base::ToolBuilder;
 use std::path::Path;
 
+mod small;
+mod temporal;
+
+pub(super) use temporal::{final_quality_pair, spatial_check};
+
 fn common_even_metric_dimensions(
     input_width: u32,
     input_height: u32,
@@ -38,7 +43,7 @@ fn resolve_common_metric_dimensions(input: &Path, output: &Path) -> anyhow::Resu
 /// `max_duration_min`: skip MS-SSIM when video longer than this (e.g. 5.0
 /// normal, 25.0 ultimate).
 ///
-/// Policy skips (GIF, over-duration limit) return `Ok(None)`. Probe or compute
+/// Policy skips (GIF, short plane, over-duration limit) return `Ok(None)`. Probe or compute
 /// failures return `Err`.
 // Rationale: This function handles complex, sequential initialization or
 // business logic where further fragmentation would hinder readability and
@@ -49,7 +54,6 @@ pub fn calculate_ms_ssim_yuv(
     max_duration_min: f64,
 ) -> anyhow::Result<Option<(f64, f64, f64, f64)>> {
     use chrono::Local;
-    use std::thread;
 
     if crate::image::format_detect::detect_true_format(input)?
         == crate::image::format_detect::FormatKind::Gif
@@ -108,61 +112,66 @@ pub fn calculate_ms_ssim_yuv(
              {estimated_time}s)"
         ));
     }
-    crate::log_detail!(crate::infra::static_logs::messages::MSG_SSIM_STRATEGY);
-
     let (target_width, target_height) = resolve_common_metric_dimensions(input, output)?;
 
-    let input_y = input.to_path_buf();
-    let output_y = output.to_path_buf();
-    let input_u = input.to_path_buf();
-    let output_u = output.to_path_buf();
-    let input_v = input.to_path_buf();
-    let output_v = output.to_path_buf();
+    measure_ms_ssim_planes(target_width, target_height, |channel| {
+        calculate_ms_ssim_channel_sampled(
+            input,
+            output,
+            channel,
+            sample_rate,
+            target_width,
+            target_height,
+        )
+    })
+}
+
+fn measure_ms_ssim_planes(
+    target_width: u32,
+    target_height: u32,
+    measure: impl Fn(&str) -> Option<f64> + Sync,
+) -> anyhow::Result<Option<(f64, f64, f64, f64)>> {
+    use chrono::Local;
+    use std::thread;
+
+    let short_side = target_width.min(target_height);
+    if short_side < crate::constants::MS_SSIM_MIN_PLANE_DIM {
+        crate::log_info!(
+            crate::infra::static_logs::messages::LABEL_MS_SSIM,
+            &format!(
+                "{target_width}x{target_height} below minimum multi-scale dimensions. Using all-channel SSIM"
+            )
+        );
+        return Ok(None);
+    }
 
     let start_time = std::time::Instant::now();
-
-    let y_handle = thread::spawn(move || {
-        calculate_ms_ssim_channel_sampled(
-            &input_y,
-            &output_y,
-            "y",
-            sample_rate,
-            target_width,
-            target_height,
-        )
-    });
-    let u_handle = thread::spawn(move || {
-        calculate_ms_ssim_channel_sampled(
-            &input_u,
-            &output_u,
-            "u",
-            sample_rate,
-            target_width,
-            target_height,
-        )
-    });
-    let v_handle = thread::spawn(move || {
-        calculate_ms_ssim_channel_sampled(
-            &input_v,
-            &output_v,
-            "v",
-            sample_rate,
-            target_width,
-            target_height,
-        )
-    });
-
-    let Ok(Some(y_ms_ssim)) = y_handle.join() else {
-        anyhow::bail!("Y channel MS-SSIM calculation failed");
+    let (y, u_ms_ssim, v_ms_ssim) = if short_side < crate::constants::MS_SSIM_CHROMA_MIN_DIM {
+        // Chroma is half resolution in 4:2:0. SSIM-All still measures all planes.
+        crate::log_detail!(&format!(
+            "MS-SSIM on Y only at {target_width}x{target_height}: chroma planes too small for multi-scale scoring"
+        ));
+        (measure("y"), None, None)
+    } else {
+        crate::log_detail!(&format!(
+            "MS-SSIM on Y, U and V at {target_width}x{target_height}"
+        ));
+        thread::scope(|scope| {
+            let u = scope.spawn(|| measure("u"));
+            let v = scope.spawn(|| measure("v"));
+            (
+                measure("y"),
+                u.join().ok().flatten(),
+                v.join().ok().flatten(),
+            )
+        })
     };
-    let u_ms_ssim = match u_handle.join() {
-        Ok(Some(v)) => Some(v),
-        _ => None,
-    };
-    let v_ms_ssim = match v_handle.join() {
-        Ok(Some(v)) => Some(v),
-        _ => None,
-    };
+    let y_ms_ssim = y.ok_or_else(|| anyhow::anyhow!("Y channel MS-SSIM calculation failed"))?;
+    anyhow::ensure!(
+        short_side < crate::constants::MS_SSIM_CHROMA_MIN_DIM
+            || (u_ms_ssim.is_some() && v_ms_ssim.is_some()),
+        "Chroma MS-SSIM calculation failed"
+    );
 
     crate::log_stat!(
         crate::infra::static_logs::messages::LABEL_MS_SSIM_AUDIT,
@@ -173,16 +182,12 @@ pub fn calculate_ms_ssim_yuv(
             crate::infra::static_logs::messages::LABEL_CHROMA_AUDIT,
             format!("U-channel score: {:.4}", u)
         );
-    } else {
-        crate::log_detail!(crate::infra::static_logs::messages::MSG_SSIM_U_BYPASS);
     }
     if let Some(v) = v_ms_ssim {
         crate::log_stat!(
             crate::infra::static_logs::messages::LABEL_CHROMA_AUDIT,
             format!("V-channel score: {:.4}", v)
         );
-    } else {
-        crate::log_detail!(crate::infra::static_logs::messages::MSG_SSIM_V_BYPASS);
     }
 
     let elapsed = start_time.elapsed().as_secs();
@@ -191,13 +196,6 @@ pub fn calculate_ms_ssim_yuv(
         "   MS-SSIM Structural Audit: Completed in {elapsed}s (End: {end_time} - Precision Level \
          3)"
     ));
-
-    if u_ms_ssim.is_none() || v_ms_ssim.is_none() {
-        crate::log_detail!(
-            "   Forensic: Falling back to Y-only structural metric (chroma planes missing or \
-             invalid)"
-        );
-    }
 
     let Some(sealed) =
         crate::video_explorer::precision::seal_ms_ssim_yuv_bundle(y_ms_ssim, u_ms_ssim, v_ms_ssim)
@@ -218,26 +216,6 @@ fn calculate_ms_ssim_channel_sampled(
     target_width: u32,
     target_height: u32,
 ) -> Option<f64> {
-    // For chroma channels (U/V) in YUV 4:2:0, the extracted plane is half the
-    // luma resolution. libvmaf MS-SSIM performs multi-scale downsampling and
-    // fails with "scale below 1x1" when the plane is too small.
-    // Minimum safe luma resolution for chroma MS-SSIM: 256x256 (chroma = 128x128).
-    if matches!(channel, "u" | "v")
-        && (target_width < crate::constants::MS_SSIM_CHROMA_MIN_DIM
-            || target_height < crate::constants::MS_SSIM_CHROMA_MIN_DIM)
-    {
-        crate::log_detail!(&format!(
-            "      ℹ️  Channel {}: resolution {}x{} too small for chroma MS-SSIM (min {}x{}), \
-             skipping",
-            channel.to_uppercase(),
-            target_width,
-            target_height,
-            crate::constants::MS_SSIM_CHROMA_MIN_DIM,
-            crate::constants::MS_SSIM_CHROMA_MIN_DIM
-        ));
-        return None;
-    }
-
     let sample_filter = if sample_rate > 1 {
         format!("select='not(mod(n\\,{sample_rate}))',setpts=N/FRAME_RATE/TB,")
     } else {
@@ -267,65 +245,42 @@ fn calculate_ms_ssim_channel_sampled(
 
     match result {
         Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            // Always try to parse JSON from stdout first — ffmpeg may return
-            // non-zero exit code even when it successfully computed the metric
-            // (e.g. due to harmless warnings written to stderr).
-            if let Some(score) = parse_ms_ssim_from_json(&stdout) {
-                if !out.status.success() {
-                    // Score parsed from a run that did not exit cleanly: the pooled JSON may
-                    // cover a truncated frame set. Accept but surface the condition.
-                    let stderr_tail =
-                        crate::io_utils::tail_error_lines(&String::from_utf8_lossy(&out.stderr), 3);
-                    crate::media_conversion_gate::explore_ssim_metric_degraded_audit(
-                        "explore_ssim_audit",
-                        format!(
-                            "Channel {} MS-SSIM score {score:.4} parsed despite ffmpeg exit {:?}; \
-                             stderr tail: {stderr_tail}",
-                            channel.to_uppercase(),
-                            out.status.code()
-                        ),
-                    );
-                }
-                return Some(score);
+            if out.status.success() {
+                return parse_ms_ssim_from_json(&String::from_utf8_lossy(&out.stdout));
             }
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            crate::log_failure!(
+                crate::infra::static_logs::messages::LABEL_MS_SSIM,
+                &format!("Channel {} MS-SSIM failed!", channel.to_uppercase())
+            );
 
-            // Only report failure if we truly got no usable result
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                crate::log_failure!(
-                    crate::infra::static_logs::messages::LABEL_MS_SSIM,
-                    &format!("Channel {} MS-SSIM failed!", channel.to_uppercase())
+            if stderr.contains("No such filter: 'libvmaf'") {
+                crate::log_detail!(crate::infra::static_logs::messages::MSG_SSIM_VMAF_MISSING);
+                crate::log_detail!(
+                    "         Fix: brew install homebrew-ffmpeg/ffmpeg/ffmpeg --with-libvmaf"
                 );
-
-                if stderr.contains("No such filter: 'libvmaf'") {
-                    crate::log_detail!(crate::infra::static_logs::messages::MSG_SSIM_VMAF_MISSING);
+            } else if stderr.contains("Invalid pixel format")
+                || stderr.contains("Discarding mismatched")
+            {
+                crate::log_detail!(crate::infra::static_logs::messages::MSG_SSIM_PIX_FMT_ERR);
+                crate::log_detail!(
+                    &crate::infra::static_logs::messages::MSG_SSIM_INPUT_DISPLAY
+                        .replace("{}", &input.display().to_string())
+                );
+            } else {
+                let error_lines: Vec<&str> = stderr
+                    .lines()
+                    .filter(|l| {
+                        (l.contains("Error") || l.contains("error") || l.contains("failed"))
+                            && !l.contains("Last message repeated")
+                    })
+                    .take(3)
+                    .collect();
+                if !error_lines.is_empty() {
                     crate::log_detail!(
-                        "         Fix: brew install homebrew-ffmpeg/ffmpeg/ffmpeg --with-libvmaf"
+                        &crate::infra::static_logs::messages::MSG_SSIM_ERR_LINES
+                            .replace("{}", &error_lines.join(" | "))
                     );
-                } else if stderr.contains("Invalid pixel format")
-                    || stderr.contains("Discarding mismatched")
-                {
-                    crate::log_detail!(crate::infra::static_logs::messages::MSG_SSIM_PIX_FMT_ERR);
-                    crate::log_detail!(
-                        &crate::infra::static_logs::messages::MSG_SSIM_INPUT_DISPLAY
-                            .replace("{}", &input.display().to_string())
-                    );
-                } else {
-                    let error_lines: Vec<&str> = stderr
-                        .lines()
-                        .filter(|l| {
-                            (l.contains("Error") || l.contains("error") || l.contains("failed"))
-                                && !l.contains("Last message repeated")
-                        })
-                        .take(3)
-                        .collect();
-                    if !error_lines.is_empty() {
-                        crate::log_detail!(
-                            &crate::infra::static_logs::messages::MSG_SSIM_ERR_LINES
-                                .replace("{}", &error_lines.join(" | "))
-                        );
-                    }
                 }
             }
         }
@@ -385,23 +340,9 @@ pub fn calculate_ms_ssim(input: &Path, output: &Path) -> anyhow::Result<Option<f
         Ok(out) => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
-
-            // Always try to parse JSON from stdout first — ffmpeg may return
-            // non-zero exit code even when it successfully computed the metric.
-            if let Some(ms_ssim) = parse_ms_ssim_from_json(&stdout) {
-                if !out.status.success() {
-                    // Pooled score from an unclean exit may cover a truncated frame set.
-                    let stderr_tail =
-                        crate::io_utils::tail_error_lines(&String::from_utf8_lossy(&out.stderr), 3);
-                    crate::media_conversion_gate::explore_ssim_metric_degraded_audit(
-                        "explore_ssim_audit",
-                        format!(
-                            "MS-SSIM score {ms_ssim:.4} parsed despite ffmpeg exit {:?}; stderr \
-                             tail: {stderr_tail}",
-                            out.status.code()
-                        ),
-                    );
-                }
+            if out.status.success()
+                && let Some(ms_ssim) = parse_ms_ssim_from_json(&stdout)
+            {
                 crate::log_stat!(
                     crate::infra::static_logs::messages::LABEL_MS_SSIM_AUDIT,
                     format!("Composite score: {ms_ssim:.4}")
@@ -409,7 +350,9 @@ pub fn calculate_ms_ssim(input: &Path, output: &Path) -> anyhow::Result<Option<f
                 return Ok(Some(ms_ssim));
             }
 
-            if let Some(ms_ssim) = parse_ms_ssim_from_legacy(&stderr) {
+            if out.status.success()
+                && let Some(ms_ssim) = parse_ms_ssim_from_legacy(&stderr)
+            {
                 crate::log_detail!(
                     &crate::infra::static_logs::messages::MSG_SSIM_SCORE
                         .replace("{}", &format!("{ms_ssim:.4}"))
@@ -469,6 +412,15 @@ pub fn calculate_ms_ssim(input: &Path, output: &Path) -> anyhow::Result<Option<f
 }
 
 fn pooled_metric_mean_from_json(stdout: &str, metric: &str) -> anyhow::Result<Option<f64>> {
+    Ok(pooled_metric(stdout, metric, None)?.map(|(v, _)| v))
+}
+
+fn pooled_metric(
+    stdout: &str,
+    metric: &str,
+    rate: Option<usize>,
+) -> anyhow::Result<Option<(f64, Vec<f64>)>> {
+    let mut samples = Vec::new();
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -482,8 +434,33 @@ fn pooled_metric_mean_from_json(stdout: &str, metric: &str) -> anyhow::Result<Op
     else {
         return Ok(None);
     };
+    if metric == "cambi" {
+        // libvmaf can silently omit an extractor on otherwise successful frames.
+        let frames = root["frames"]
+            .as_array()
+            .filter(|frames| !frames.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("CAMBI reported a mean without frame samples"))?;
+        samples.reserve_exact(frames.len());
+        for (index, frame) in frames.iter().enumerate() {
+            if let Some(rate) = rate {
+                let expected = index.checked_mul(rate).and_then(|n| u64::try_from(n).ok());
+                anyhow::ensure!(
+                    expected.is_some() && frame["frameNum"].as_u64() == expected,
+                    "Invalid CAMBI sample position at index {index}"
+                );
+            }
+            samples.push(
+                frame["metrics"]["cambi"]
+                    .as_f64()
+                    .filter(|c| crate::video_explorer::precision::is_valid_cambi(*c))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("Missing or invalid CAMBI at sampled frame index {index}")
+                    })?,
+            );
+        }
+    }
     mean.as_f64()
-        .map(Some)
+        .map(|v| Some((v, samples)))
         .ok_or_else(|| anyhow::anyhow!("libvmaf pooled metric {metric}.mean must be a JSON number"))
 }
 
@@ -561,6 +538,51 @@ pub fn calculate_vmaf_y(
     output: &Path,
     sample_rate: usize,
 ) -> anyhow::Result<Option<f64>> {
+    Ok(measure_vmaf(input, output, sample_rate, false)?.mean)
+}
+
+pub(super) type QualityPair = (Option<f64>, Option<(f64, f64)>);
+
+#[derive(Default)]
+pub(super) struct VideoMeasurements {
+    pub mean: Option<f64>,
+    pub harmonic: Option<f64>,
+    pub chroma: Option<(f64, f64)>,
+    pub checked_frames: Option<f64>,
+    pub worst_frame: Option<f64>,
+    pub frame_p95: Option<f64>,
+    pub frame_peak: Option<f64>,
+    pub bias_y: Option<f64>,
+    pub bias_u: Option<f64>,
+    pub bias_v: Option<f64>,
+    pub vid_edge_loss: Option<f64>,
+    pub full_scan: Option<f64>,
+    pub bias_limit: Option<f64>,
+    pub steps_limit: Option<f64>,
+    pub loss_limit: Option<f64>,
+    pub patch_bias: Option<f64>,
+    pub patch_limit: Option<f64>,
+    pub plane_bias: f64,
+    pub detail_drop: f64,
+    pub tile_steps: f64,
+    pub defect: Option<(&'static str, usize)>,
+}
+
+pub(super) fn quality_pair(
+    input: &Path,
+    output: &Path,
+    sample_rate: usize,
+) -> anyhow::Result<VideoMeasurements> {
+    measure_vmaf(input, output, sample_rate, true)
+}
+
+fn metric_graph(
+    target_width: u32,
+    target_height: u32,
+    sample_rate: usize,
+    chroma: bool,
+    temporal: bool,
+) -> String {
     let sample_filter = if sample_rate > 1 {
         format!("select='not(mod(n\\,{sample_rate}))',setpts=N/FRAME_RATE/TB,")
     } else {
@@ -568,18 +590,37 @@ pub fn calculate_vmaf_y(
     };
 
     let n_threads = num_cpus_capped();
+    // The final check forks before sampling. Locator probes only run the original graph.
+    let (a, b, log, terminal) = if temporal {
+        ("split[proxy0],", "split[proxy1],", "vmaf.json", ",nullsink")
+    } else {
+        ("", "", "/dev/stdout", "")
+    };
+    let normalize =
+        format!("{sample_filter}scale={target_width}:{target_height}:flags=bicubic,format=yuv420p");
+    let (dis, reference, psnr) = if chroma {
+        (",split[duv]", ",split[ruv]", ";[ruv][duv]psnr")
+    } else {
+        ("", "", "")
+    };
+    format!(
+        "[0:v]{a}{normalize}{dis}[dis];[1:v]{b}{normalize}{reference}[ref];\
+         [dis][ref]libvmaf=shortest=true:ts_sync_mode=nearest:\
+         n_threads={n_threads}:log_fmt=json:log_path={log}{terminal}{psnr}{terminal}"
+    )
+}
+
+fn measure_vmaf(
+    input: &Path,
+    output: &Path,
+    sample_rate: usize,
+    chroma: bool,
+) -> anyhow::Result<VideoMeasurements> {
     let (target_width, target_height) = resolve_common_metric_dimensions(input, output)?;
-
-    // Always use 8-bit yuv420p for VMAF calculation compatibility
-    // VMAF models are trained on 8-bit content
-    let filter = format!(
-        "[0:v]{sample_filter}scale={target_width}:{target_height}:flags=bicubic,\
-         format=yuv420p[dis];[1:v]{sample_filter}scale={target_width}:{target_height}:\
-         flags=bicubic,format=yuv420p[ref];[dis][ref]libvmaf=shortest=true:ts_sync_mode=nearest:\
-         n_threads={n_threads}:log_fmt=json:log_path=/dev/stdout",
-    );
-
+    let filter = metric_graph(target_width, target_height, sample_rate, chroma, false);
     let result = crate::ffmpeg_builder::FfmpegBuilder::new()
+        .arg("-xerror")
+        .arg("-nostats")
         .input(output)
         .input(input)
         .arg("-filter_complex")
@@ -592,58 +633,53 @@ pub fn calculate_vmaf_y(
 
     match result {
         Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            // Always try to parse JSON from stdout first — ffmpeg may return
-            // non-zero exit code even when it successfully computed the metric.
-            if let Some(score) = parse_vmaf_mean_from_json(&stdout)? {
-                if !out.status.success() {
-                    // Pooled VMAF from an unclean exit may cover a truncated frame set.
-                    let stderr_tail =
-                        crate::io_utils::tail_error_lines(&String::from_utf8_lossy(&out.stderr), 3);
-                    crate::media_conversion_gate::explore_ssim_metric_degraded_audit(
-                        "explore_vmaf_audit",
-                        format!(
-                            "VMAF-Y score {score:.4} parsed despite ffmpeg exit {:?}; stderr \
-                             tail: {stderr_tail}",
-                            out.status.code()
-                        ),
-                    );
-                }
-                return Ok(Some(score));
-            }
-
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                crate::log_failure!(
-                    crate::infra::static_logs::messages::LABEL_VMAF_AUDIT,
-                    "VMAF-Y calculation failed! (Forensic Analysis Aborted)"
-                );
-                if stderr.contains("No such filter: 'libvmaf'") {
-                    crate::log_detail!(
-                        "         Cause: libvmaf not available in this ffmpeg build"
-                    );
-                    crate::log_detail!(
-                        "         Fix: brew install homebrew-ffmpeg/ffmpeg/ffmpeg --with-libvmaf"
-                    );
+            if out.status.success() {
+                let json = std::str::from_utf8(&out.stdout)?;
+                let (mean, harmonic) = if chroma {
+                    let (mean, harmonic) = vmaf_sample_means(json)?;
+                    (Some(mean), Some(harmonic))
                 } else {
-                    let error_lines: Vec<&str> = stderr
-                        .lines()
-                        .filter(|l| {
-                            (l.contains("Error") || l.contains("error") || l.contains("failed"))
-                                && !l.contains("Last message repeated")
-                        })
-                        .take(3)
-                        .collect();
-                    if !error_lines.is_empty() {
-                        crate::log_detail!(
-                            &crate::infra::static_logs::messages::MSG_SSIM_ERR_LINES
-                                .replace("{}", &error_lines.join(" | "))
-                        );
-                    }
-                }
-                anyhow::bail!("VMAF-Y calculation failed: {}", stderr.trim());
+                    (parse_vmaf_mean_from_json(json)?, None)
+                };
+                let uv = if chroma {
+                    parse_psnr_uv(out.status, &String::from_utf8_lossy(&out.stderr))?
+                } else {
+                    None
+                };
+                return Ok(VideoMeasurements {
+                    mean,
+                    harmonic,
+                    chroma: uv,
+                    ..Default::default()
+                });
             }
-            Ok(None)
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            crate::log_failure!(
+                crate::infra::static_logs::messages::LABEL_VMAF_AUDIT,
+                "VMAF-Y calculation failed! (Forensic Analysis Aborted)"
+            );
+            if stderr.contains("No such filter: 'libvmaf'") {
+                crate::log_detail!("         Cause: libvmaf not available in this ffmpeg build");
+                crate::log_detail!(
+                    "         Fix: brew install homebrew-ffmpeg/ffmpeg/ffmpeg --with-libvmaf"
+                );
+            } else {
+                let error_lines: Vec<&str> = stderr
+                    .lines()
+                    .filter(|l| {
+                        (l.contains("Error") || l.contains("error") || l.contains("failed"))
+                            && !l.contains("Last message repeated")
+                    })
+                    .take(3)
+                    .collect();
+                if !error_lines.is_empty() {
+                    crate::log_detail!(
+                        &crate::infra::static_logs::messages::MSG_SSIM_ERR_LINES
+                            .replace("{}", &error_lines.join(" | "))
+                    );
+                }
+            }
+            anyhow::bail!("VMAF-Y calculation failed: {}", stderr.trim());
         }
         Err(e) => {
             crate::log_failure!(
@@ -655,50 +691,175 @@ pub fn calculate_vmaf_y(
     }
 }
 
-/// Calculate CAMBI (Contrast Aware Multiscale Banding Index) for the output
-/// video.
-///
-/// CAMBI is a single-video metric (no reference needed) — lower is better (0 =
-/// no banding). Returns `Ok(None)` when no metric is present in successful
-/// output.
+/// `libvmaf` 3.2.1 omits CAMBI when both axes are below 216 pixels.
+/// Its filter can also crash at 16 pixels on the short axis. The paired
+/// VMAF check rounds dimensions down to even values, so 17 is unsafe too.
+#[must_use]
+const fn cambi_resolution_supported(width: u32, height: u32) -> bool {
+    (width >= 216 || height >= 216) && width >= 18 && height >= 18
+}
+
+/// Shared diagnostic for the encoder preflight and final product check.
+#[must_use]
+pub fn cambi_resolution_issue(width: u32, height: u32) -> Option<String> {
+    (!cambi_resolution_supported(width, height)).then(|| {
+        format!(
+            "CAMBI unavailable for {width}x{height}. The quality check requires a long side of at least 216 pixels and a short side of at least 18."
+        )
+    })
+}
+
+/// Measure CAMBI (Contrast Aware Multiscale Banding Index) on decoded frames.
+/// A lower score indicates less banding. Zero is a valid measurement.
 ///
 /// # Errors
-/// Returns an error when temp-file creation, command execution, log read, or
-/// parsing fails.
+/// Reject unsupported dimensions, decoder errors and missing or invalid scores.
 pub fn calculate_cambi(output: &Path, sample_rate: usize) -> anyhow::Result<Option<f64>> {
-    let n_threads = num_cpus_capped();
+    let (width, height) = crate::conversion::get_input_dimensions(output)
+        .map_err(|_| anyhow::anyhow!("Cannot determine frame dimensions for CAMBI"))?;
+    if let Some(issue) = cambi_resolution_issue(width, height) {
+        anyhow::bail!(issue);
+    }
 
-    let log_file = match crate::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
-        "explore_cambi_json",
-        None,
-        Some(".json"),
-    ) {
-        Ok(f) => f,
-        Err(e) => {
-            crate::media_conversion_gate::explore_ssim_metric_degraded_audit(
-                "explore_audit",
-                format!("Failed to create temp file for CAMBI calculation: {e}"),
-            );
-            anyhow::bail!("Failed to create temp file for CAMBI calculation: {e}");
-        }
+    measure_cambi(output, sample_rate, (width, height), "[0:V:0]").map(|(v, _)| Some(v))
+}
+
+/// Conservative envelope for the full-frame small SDR movie check.
+#[must_use]
+pub const fn small_movie_guard_supported(width: u32, height: u32) -> bool {
+    width >= 32
+        && height >= 32
+        && width < 216
+        && height < 216
+        && width.is_multiple_of(2)
+        && height.is_multiple_of(2)
+}
+
+/// Early rejection only. A surviving retry still needs fresh full-frame checks.
+pub(super) fn retry_contour(
+    input: &Path,
+    output: &Path,
+    probe: &crate::ffprobe::FFprobeResult,
+) -> anyhow::Result<Option<usize>> {
+    let Some(frames) = probe
+        .frame_count
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n > 0)
+    else {
+        return Ok(None);
     };
-    let log_path = log_file.path().to_path_buf();
+    if !small_movie_guard_supported(probe.width, probe.height) {
+        return Ok(None);
+    }
+    small::check_contours(input, output, probe.width, probe.height, frames)
+}
 
-    // libvmaf filter requires TWO inputs (main + reference).
-    // For CAMBI (no-reference metric), we feed the same video as both inputs.
-    // Use n_subsample for speed (skips frames inside libvmaf, faster than
-    // select filter which still decodes every frame).
+pub(super) struct Banding {
+    pub source: f64,
+    pub output: f64,
+    pub added: f64,
+    pub contour: Option<usize>,
+}
+
+fn positive_change(src: &[f64], dst: &[f64]) -> anyhow::Result<f64> {
+    anyhow::ensure!(
+        !src.is_empty() && src.len() == dst.len(),
+        "Incomplete CAMBI frame coverage"
+    );
+    let mut sum = 0.0;
+    for (&before, &after) in src.iter().zip(dst) {
+        sum += (after - before).max(0.0);
+    }
+    Ok(sum / crate::numeric_cast::usize_to_f64(src.len()))
+}
+
+impl Banding {
+    // Keep the failing measurement visible. A second pass cannot erase a sampled failure.
+    fn with_full_scan(self, full: Self, limits: super::VideoQualityLimits) -> Self {
+        if self.output > limits.ceiling(self.source, false)
+            || self.added > crate::constants::EXPLORATION_CAMBI_CLEAN_ALLOWED_RISE
+        {
+            return self;
+        }
+        full
+    }
+}
+
+pub(super) fn movie_banding(
+    input: &Path,
+    output: &Path,
+    width: u32,
+    height: u32,
+    sample_rate: usize,
+) -> anyhow::Result<Banding> {
+    let size = (width, height);
+    let small = small_movie_guard_supported(width, height);
+    anyhow::ensure!(
+        (small || cambi_resolution_supported(width, height))
+            && crate::conversion::get_input_dimensions(output).ok() == Some(size),
+        "Banding check requires matching supported native dimensions"
+    );
+    let filter = if small {
+        small::reflected_filter(width, height)
+    } else {
+        "[0:V:0]".into()
+    };
+    let rate = if small { 1 } else { sample_rate.max(1) };
+    let (source, src) = measure_cambi(input, rate, size, &filter)?;
+    let (encoded, dst) = measure_cambi(output, rate, size, &filter)?;
+    // Paired positive differences use the same native samples as the absolute check.
+    // Improvements in one scene cannot cancel new banding in another.
+    let mut scores = Banding {
+        source,
+        output: encoded,
+        added: positive_change(&src, &dst)?,
+        contour: None,
+    };
+    // Coarse quantization can drive CAMBI to zero even on a visibly stepped ramp.
+    let collapsed = (encoded == 0.0 && source > 0.0)
+        || source - encoded >= crate::constants::EXPLORATION_CAMBI_CLEAN_ALLOWED_RISE;
+    if small || collapsed {
+        let frames = if rate == 1 {
+            src.len()
+        } else {
+            // Expand only a suspect sampled pair to native full coverage.
+            let (source, a) = measure_cambi(input, 1, size, &filter)?;
+            let (output, b) = measure_cambi(output, 1, size, &filter)?;
+            anyhow::ensure!(
+                a.len() == b.len() && a.len().div_ceil(rate) == src.len(),
+                "Inconsistent native CAMBI coverage"
+            );
+            let full = Banding {
+                source,
+                output,
+                added: positive_change(&a, &b)?,
+                contour: None,
+            };
+            scores = scores.with_full_scan(full, super::VideoQualityLimits::current()?);
+            a.len()
+        };
+        scores.contour = small::check_contours(input, output, width, height, frames)?;
+    }
+    Ok(scores)
+}
+
+fn measure_cambi(
+    output: &Path,
+    sample_rate: usize,
+    (width, height): (u32, u32),
+    prefix: &str,
+) -> anyhow::Result<(f64, Vec<f64>)> {
+    // CAMBI needs no reference. Split one native decode for libvmaf's two
+    // inputs without resizing or quantizing high-bit-depth video to 8 bits.
     let filter_complex = format!(
-        "[0:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p[ref];[1:v]scale=trunc(iw/2)*2:\
-         trunc(ih/2)*2,format=yuv420p[dist];[dist][ref]libvmaf=feature=name=cambi:n_threads={nt}:\
-         n_subsample={ns}:log_fmt=json:log_path={lp}",
-        nt = n_threads,
+        "{prefix}split[ref][dist];[dist][ref]libvmaf=feature=name=cambi:n_threads={nt}:\
+         n_subsample={ns}:log_fmt=json:log_path=/dev/stdout",
+        nt = num_cpus_capped(),
         ns = sample_rate.max(1),
-        lp = log_path.display(),
     );
 
     let result = crate::ffmpeg_builder::FfmpegBuilder::new()
-        .input(output)
+        .arg("-xerror")
         .input(output)
         .arg("-filter_complex")
         .arg(&filter_complex)
@@ -710,53 +871,28 @@ pub fn calculate_cambi(output: &Path, sample_rate: usize) -> anyhow::Result<Opti
 
     match result {
         Ok(out) if out.status.success() => {
-            // Read JSON from the temp log file
-            let json = match std::fs::read_to_string(&log_path) {
-                Ok(s) => s,
-                Err(e) => {
-                    crate::media_conversion_gate::explore_ssim_metric_degraded_audit(
-                        "explore_audit",
-                        format!(
-                            "Failed to read CAMBI log file at {}: {}",
-                            log_path.display(),
-                            e
-                        ),
-                    );
-                    anyhow::bail!(
-                        "Failed to read CAMBI log file at {}: {e}",
-                        log_path.display()
-                    );
-                }
-            };
-            parse_cambi_mean_from_json(&json)
+            let json = std::str::from_utf8(&out.stdout)?;
+            let score = parse_cambi_observation(json, Some(sample_rate.max(1)))?.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "libvmaf returned no valid CAMBI score for {width}x{height}. Check FFmpeg CAMBI support."
+                )
+            })?;
+            Ok(score)
         }
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            crate::log_failure!(
-                crate::infra::static_logs::messages::LABEL_CAMBI_AUDIT,
-                "CAMBI calculation failed! (Forensic Analysis Aborted)"
-            );
             if stderr.contains("No such filter: 'libvmaf'") {
-                crate::log_detail!(crate::infra::static_logs::messages::MSG_SSIM_VMAF_OLD);
-                crate::log_detail!(crate::infra::static_logs::messages::MSG_SSIM_VMAF_FIX);
-            } else if stderr.contains("cambi")
+                anyhow::bail!("CAMBI requires FFmpeg with the libvmaf filter");
+            }
+            if stderr.contains("cambi")
                 && (stderr.contains("unknown") || stderr.contains("No such"))
             {
-                crate::log_detail!(
-                    "         Cause: libvmaf in this ffmpeg does not support the 'cambi' feature"
-                );
-                crate::log_detail!("         Fix: upgrade to ffmpeg with libvmaf >= 2.x");
-            } else {
-                let error_lines: Vec<&str> = stderr
-                    .lines()
-                    .filter(|l| l.contains("Error") || l.contains("error") || l.contains("failed"))
-                    .take(2)
-                    .collect();
-                if !error_lines.is_empty() {
-                    crate::log_detail!(&format!("         Error: {}", error_lines.join(" | ")));
-                }
+                anyhow::bail!("The installed FFmpeg libvmaf filter does not support CAMBI");
             }
-            anyhow::bail!("CAMBI calculation failed: {}", stderr.trim());
+            anyhow::bail!(
+                "CAMBI measurement failed for {width}x{height} ({})",
+                out.status
+            );
         }
         Err(e) => {
             crate::log_failure!(
@@ -768,101 +904,26 @@ pub fn calculate_cambi(output: &Path, sample_rate: usize) -> anyhow::Result<Opti
     }
 }
 
-/// Calculate PSNR for the U and V chroma channels independently.
-///
-/// Returns `(psnr_u, psnr_v)` in dB, or `Ok(None)` when successful output has
-/// no metric. Uses `extractplanes` + ffmpeg's `psnr` filter (no libvmaf
-/// dependency).
+/// Measure both chroma planes in a single decode of the video pair.
 ///
 /// # Errors
-/// Returns an error when probes, command execution, worker joins, or parsing
-/// fails.
+/// Returns an error when probes, decoding, or metric parsing fail.
 pub fn calculate_psnr_uv(
     input: &Path,
     output: &Path,
     sample_rate: usize,
 ) -> anyhow::Result<Option<(f64, f64)>> {
-    use std::thread;
-
-    let (target_width, target_height) = resolve_common_metric_dimensions(input, output)?;
-
-    let input_u = input.to_path_buf();
-    let output_u = output.to_path_buf();
-    let input_v = input.to_path_buf();
-    let output_v = output.to_path_buf();
-
-    let u_handle = thread::spawn(move || {
-        psnr_single_channel(
-            &input_u,
-            &output_u,
-            "u",
-            sample_rate,
-            target_width,
-            target_height,
-        )
-    });
-    let v_handle = thread::spawn(move || {
-        psnr_single_channel(
-            &input_v,
-            &output_v,
-            "v",
-            sample_rate,
-            target_width,
-            target_height,
-        )
-    });
-
-    let psnr_u = match u_handle.join() {
-        Ok(Ok(Some(value))) => value,
-        Ok(Ok(None)) => {
-            crate::log_failure!(
-                crate::infra::static_logs::messages::LABEL_QUALITY,
-                "PSNR-U channel calculation produced no metric"
-            );
-            return Ok(None);
-        }
-        Ok(Err(err)) => anyhow::bail!("PSNR-U channel calculation failed: {err}"),
-        Err(_) => anyhow::bail!("PSNR-U channel worker panicked"),
-    };
-    let psnr_v = match v_handle.join() {
-        Ok(Ok(Some(value))) => value,
-        Ok(Ok(None)) => {
-            crate::log_failure!(
-                crate::infra::static_logs::messages::LABEL_QUALITY,
-                "PSNR-V channel calculation produced no metric"
-            );
-            return Ok(None);
-        }
-        Ok(Err(err)) => anyhow::bail!("PSNR-V channel calculation failed: {err}"),
-        Err(_) => anyhow::bail!("PSNR-V channel worker panicked"),
-    };
-
-    Ok(Some((psnr_u, psnr_v)))
-}
-
-fn psnr_single_channel(
-    input: &Path,
-    output: &Path,
-    channel: &str,
-    sample_rate: usize,
-    target_width: u32,
-    target_height: u32,
-) -> anyhow::Result<Option<f64>> {
-    let sample_filter = if sample_rate > 1 {
+    let (width, height) = resolve_common_metric_dimensions(input, output)?;
+    let sample = if sample_rate > 1 {
         format!("select='not(mod(n\\,{sample_rate}))',setpts=N/FRAME_RATE/TB,")
     } else {
         String::new()
     };
-
-    // Always use 8-bit yuv420p for PSNR calculation compatibility
-    // PSNR filter works best with consistent bit depth
-    let filter = format!(
-        "[0:v]{sample_filter}scale={target_width}:{target_height}:flags=bicubic,format=yuv420p,\
-         extractplanes={channel}[ref];[1:v]{sample_filter}scale={target_width}:{target_height}:\
-         flags=bicubic,format=yuv420p,extractplanes={channel}[dis];[ref][dis]psnr=stats_file=-",
-    );
-
-    let result = crate::ffmpeg_builder::FfmpegBuilder::new()
+    let normalize = format!("{sample}scale={width}:{height}:flags=bicubic,format=yuv420p");
+    let filter = format!("[0:v]{normalize}[ref];[1:v]{normalize}[dis];[ref][dis]psnr");
+    let out = crate::ffmpeg_builder::FfmpegBuilder::new()
+        .arg("-xerror")
+        .arg("-nostats")
         .input(input)
         .input(output)
         .arg("-filter_complex")
@@ -871,57 +932,108 @@ fn psnr_single_channel(
         .arg("null")
         .output_pipe()
         .build()
-        .output();
+        .output()
+        .map_err(|err| anyhow::anyhow!("PSNR-UV command failed: {err}"))?;
 
-    match result {
-        Ok(out) => {
-            // psnr stats_file=- writes per-frame stats to stdout; we need the average from
-            // stderr summary.
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            parse_psnr_average_y_from_stderr(&stderr)
-        }
-        Err(e) => {
-            crate::log_failure!(
-                crate::infra::static_logs::messages::LABEL_QUALITY,
-                &format!("PSNR-{} command failed: {}", channel.to_uppercase(), e)
-            );
-            Err(e).map_err(|err| anyhow::anyhow!("PSNR-{channel} command failed: {err}"))
-        }
-    }
+    parse_psnr_uv(out.status, &String::from_utf8_lossy(&out.stderr))
 }
 
-/// Parse average PSNR from the ffmpeg psnr filter summary line in stderr.
-/// Example: "PSNR y:41.234 u:39.876 v:40.123 average:40.411 min:38.123
-/// max:42.567" Since we already extracted a single plane (which ffmpeg labels
-/// as 'y'), we read the 'y' value.
-fn parse_psnr_average_y_from_stderr(stderr: &str) -> anyhow::Result<Option<f64>> {
-    for line in stderr.lines() {
-        if line.contains("PSNR") && line.contains("average:") {
-            // Try "y:" field first (for single-plane extraction output)
-            if let Some(pos) = line.find("y:")
-                && let Some(sealed) =
-                    crate::video_explorer::precision::parse_explore_psnr_metric_token(
-                        &line[pos + 2..],
-                    )
-                    .map_err(|err| anyhow::anyhow!("failed to parse PSNR-Y metric token: {err}"))?
-            {
-                return Ok(Some(sealed));
+fn parse_psnr_uv(
+    status: std::process::ExitStatus,
+    stderr: &str,
+) -> anyhow::Result<Option<(f64, f64)>> {
+    anyhow::ensure!(status.success(), "PSNR-UV measurement failed ({status})");
+    // Neither luma nor the aggregate can stand in for an absent chroma plane.
+    let Some(summary) = stderr.lines().rev().find(|line| {
+        line.starts_with("[Parsed_psnr_") && line.contains("] PSNR ") && line.contains(" average:")
+    }) else {
+        return Ok(None);
+    };
+    let channel = |field: &str| -> anyhow::Result<Option<f64>> {
+        let Some(token) = summary
+            .split_once(field)
+            .and_then(|(_, s)| s.split_whitespace().next())
+        else {
+            return Ok(None);
+        };
+        if token != "inf" && !token.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            return Ok(None);
+        }
+        super::precision::parse_explore_psnr_metric_token(token)
+            .map_err(|err| anyhow::anyhow!("Invalid PSNR-UV metric: {err}"))
+    };
+    Ok(channel(" u:")?.zip(channel(" v:")?))
+}
+
+fn vmaf_sample_means(stdout: &str) -> anyhow::Result<(f64, f64)> {
+    vmaf_scores(stdout.as_bytes()).map(|(mean, harmonic, _)| (mean, harmonic))
+}
+
+// Decode one frame at a time, even on a full rescore of a long clip.
+fn vmaf_scores(reader: impl std::io::Read) -> anyhow::Result<(f64, f64, usize)> {
+    use serde::{
+        Deserialize,
+        de::{self, Error as _},
+    };
+    #[derive(Deserialize)]
+    struct Frame {
+        #[serde(rename = "frameNum")]
+        index: usize,
+        metrics: Metric<f64>,
+    }
+    #[derive(Deserialize)]
+    struct Metric<T> {
+        vmaf: T,
+    }
+    #[derive(Deserialize)]
+    struct Pooled {
+        mean: f64,
+    }
+    #[derive(Deserialize)]
+    struct Report {
+        #[serde(deserialize_with = "read_frames")]
+        frames: (usize, f64, f64),
+        pooled_metrics: Metric<Pooled>,
+    }
+    fn read_frames<'de, D: de::Deserializer<'de>>(d: D) -> Result<(usize, f64, f64), D::Error> {
+        struct Frames;
+        impl<'de> de::Visitor<'de> for Frames {
+            type Value = (usize, f64, f64);
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("ordered VMAF frames")
             }
-            // Fallback: "average:" field
-            if let Some(pos) = line.find("average:")
-                && let Some(sealed) =
-                    crate::video_explorer::precision::parse_explore_psnr_metric_token(
-                        &line[pos + 8..],
-                    )
-                    .map_err(|err| {
-                        anyhow::anyhow!("failed to parse PSNR average metric token: {err}")
-                    })?
-            {
-                return Ok(Some(sealed));
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let (mut count, mut sum, mut inverse) = (0, 0., 0.);
+                while let Some(frame) = seq.next_element::<Frame>()? {
+                    // Selection happens before libvmaf, so this is the sampled stream's index.
+                    if frame.index != count {
+                        return Err(A::Error::custom("Missing VMAF frame"));
+                    }
+                    let value = super::precision::seal_vmaf_y(frame.metrics.vmaf)
+                        .ok_or_else(|| A::Error::custom("Invalid frame VMAF"))?;
+                    count += 1;
+                    sum += value;
+                    // libvmaf uses a +1 offset to include zero-score frames.
+                    inverse += (1. + value).recip();
+                }
+                Ok((count, sum, inverse))
             }
         }
+        d.deserialize_seq(Frames)
     }
-    Ok(None)
+    let report: Report = serde_json::from_reader(reader)?;
+    let (count, sum, inverse) = report.frames;
+    anyhow::ensure!(count > 0, "No VMAF frame evidence");
+    let n = crate::numeric_cast::usize_to_f64(count);
+    let mean = super::precision::seal_vmaf_y(report.pooled_metrics.vmaf.mean)
+        .ok_or_else(|| anyhow::anyhow!("Invalid pooled VMAF"))?;
+    // JSON rounds both per-frame and pooled values to six decimal places.
+    anyhow::ensure!(
+        (mean - sum / n).abs() <= 1.1e-6,
+        "Inconsistent VMAF sample mean"
+    );
+    let harmonic = ((n / inverse - 1.0) * 1e6).round() / 1e6;
+    Ok((mean, harmonic.clamp(0.0, mean), count))
 }
 
 fn parse_vmaf_mean_from_json(stdout: &str) -> anyhow::Result<Option<f64>> {
@@ -938,12 +1050,20 @@ fn parse_vmaf_mean_from_json(stdout: &str) -> anyhow::Result<Option<f64>> {
     Ok(None)
 }
 
+#[cfg(test)]
 fn parse_cambi_mean_from_json(stdout: &str) -> anyhow::Result<Option<f64>> {
-    let Some(value) = pooled_metric_mean_from_json(stdout, "cambi")? else {
+    Ok(parse_cambi_observation(stdout, None)?.map(|(v, _)| v))
+}
+
+fn parse_cambi_observation(
+    stdout: &str,
+    rate: Option<usize>,
+) -> anyhow::Result<Option<(f64, Vec<f64>)>> {
+    let Some((value, samples)) = pooled_metric(stdout, "cambi", rate)? else {
         return Ok(None);
     };
     if let Some(sealed) = crate::video_explorer::precision::seal_cambi(value) {
-        return Ok(Some(sealed));
+        return Ok(Some((sealed, samples)));
     }
     crate::media_conversion_gate::explore_metric_parse_reject_audit(
         "cambi",
@@ -965,6 +1085,26 @@ fn num_cpus_capped() -> usize {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn small_planes_skip_only_unsupported_scales() -> anyhow::Result<()> {
+        assert!(
+            measure_ms_ssim_planes(192, 96, |_| panic!("small plane reached libvmaf"))?.is_none()
+        );
+        let y_only = measure_ms_ssim_planes(176, 192, |plane| {
+            assert_eq!(plane, "y");
+            Some(0.98)
+        })?;
+        assert!(y_only.is_some());
+        assert!(measure_ms_ssim_planes(352, 352, |_| Some(0.98))?.is_some());
+        for missing in ["y", "u", "v"] {
+            assert!(
+                measure_ms_ssim_planes(640, 360, |plane| (plane != missing).then_some(0.98))
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
 
     fn ok_metric(result: anyhow::Result<Option<f64>>) -> Option<f64> {
         result.unwrap_or_else(|err| panic!("metric parse failed: {err}"))
@@ -1013,6 +1153,26 @@ mod tests {
     }
 
     // ── parse_vmaf_mean_from_json ─────────────────────────────────────────────
+
+    #[test]
+    fn vmaf_dips_are_visible_and_samples_cannot_be_omitted() -> anyhow::Result<()> {
+        let mut frames: Vec<_> = (0..10)
+            .map(|i| serde_json::json!({"frameNum":i,"metrics":{"vmaf":100}}))
+            .collect();
+        let log = |frames: &[serde_json::Value]| {
+            serde_json::json!({
+                "frames":frames,"pooled_metrics":{"vmaf":{"mean":90}}
+            })
+            .to_string()
+        };
+        assert!(vmaf_sample_means(&log(&frames)).is_err());
+        frames[4]["metrics"]["vmaf"] = serde_json::json!(0);
+        let (mean, harmonic) = vmaf_sample_means(&log(&frames))?;
+        assert!(mean >= 86.0 && harmonic < 10.0);
+        frames.remove(4);
+        assert!(vmaf_sample_means(&log(&frames)).is_err());
+        Ok(())
+    }
 
     #[test]
     fn test_parse_vmaf_mean_typical() {
@@ -1069,12 +1229,103 @@ mod tests {
         assert!((result.unwrap_or_else(|| panic!("missing value")) - 0.5).abs() < 1e-6_f64);
     }
 
+    #[test]
+    fn cambi_requires_a_supported_long_and_short_axis() {
+        for (width, height, supported) in [
+            (160, 96, false),
+            (215, 215, false),
+            (216, 16, false),
+            (640, 17, false),
+            (216, 18, true),
+            (216, 96, true),
+            (640, 360, true),
+        ] {
+            assert_eq!(cambi_resolution_issue(width, height).is_none(), supported);
+            assert_eq!(cambi_resolution_issue(height, width).is_none(), supported);
+        }
+    }
+
+    #[test]
+    fn cambi_requires_a_valid_score_on_every_reported_sample() {
+        use serde_json::json;
+
+        for frames in [
+            json!([]),
+            json!([{"metrics":{"cambi":0}},{"metrics":{"vmaf":99}}]),
+            json!([{"metrics":{"cambi":-0.1}}]),
+        ] {
+            let log = json!({"frames":frames,"pooled_metrics":{"cambi":{"mean":0}}});
+            assert!(parse_cambi_mean_from_json(&log.to_string()).is_err());
+        }
+    }
+
     // ── parse_cambi_mean_from_json ────────────────────────────────────────────
+
+    #[test]
+    fn a_failed_cambi_pass_cannot_be_averaged_away() {
+        let scores = |output, added| Banding {
+            source: 4.0,
+            output,
+            added,
+            contour: None,
+        };
+        let limits = super::super::VideoQualityLimits::DEFAULT;
+        let full = scores(0.0, 0.0).with_full_scan(scores(10.0, 22.0 / 3.0), limits);
+        assert!(full.output > 6.0 && full.added > 1.0);
+        let sampled = scores(4.0, 1.2).with_full_scan(scores(2.5, 0.4), limits);
+        assert!(sampled.added > 1.0);
+    }
+
+    #[test]
+    fn paired_cambi_does_not_cancel_or_truncate_changes() -> anyhow::Result<()> {
+        assert_eq!(positive_change(&[4.0, 0.0], &[0.0, 4.0])?, 2.0);
+        let shifted = r#"{"frames":[{"frameNum":1,"metrics":{"cambi":1}}],"pooled_metrics":{"cambi":{"mean":1}}}"#;
+        assert!(parse_cambi_observation(shifted, Some(1)).is_err());
+        assert!(positive_change(&[], &[]).is_err());
+        assert!(positive_change(&[0.0, 0.0], &[0.0]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libvmaf CAMBI"]
+    fn synthetic_native_ramp_detects_cambi_collapse() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("smooth.mkv");
+        let dst = dir.path().join("stairs.mkv");
+        for (path, n) in [(&src, 1), (&dst, 4)] {
+            let source = format!(
+                "nullsrc=s=640x360:r=10:d=1,geq=lum=16+{n}*floor(X/3/{n}):cb=128:cr=128,format=yuv420p"
+            );
+            let status = std::process::Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &source,
+                    "-c:v",
+                    "ffv1",
+                ])
+                .arg(path)
+                .status()?;
+            anyhow::ensure!(status.success());
+        }
+        for rate in [1, 3] {
+            let same = movie_banding(&src, &src, 640, 360, rate)?;
+            assert_eq!((same.added, same.contour), (0.0, None));
+            let steps = movie_banding(&src, &dst, 640, 360, rate)?;
+            assert!(steps.contour == Some(0) || steps.added > 1.0);
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_parse_cambi_mean_typical() {
         let json = r#"
 {
+  "frames": [{"metrics":{"cambi":7.456}}],
   "pooled_metrics": {
     "cambi": {
       "min": 0.0,
@@ -1092,7 +1343,8 @@ mod tests {
 
     #[test]
     fn test_parse_cambi_mean_zero_banding() {
-        let json = r#"{"pooled_metrics": {"cambi": {"mean": 0.0}}}"#;
+        let json =
+            r#"{"frames":[{"metrics":{"cambi":0}}],"pooled_metrics":{"cambi":{"mean":0.0}}}"#;
         assert!(crate::float_compare::approx_eq_f64(
             metric_value(parse_cambi_mean_from_json(json)),
             0.0
@@ -1107,7 +1359,7 @@ mod tests {
 
     #[test]
     fn test_parse_cambi_mean_high_banding() {
-        let json = r#"{"pooled_metrics": {"cambi": {"mean": 42.789}}}"#;
+        let json = r#"{"frames":[{"metrics":{"cambi":42.789}}],"pooled_metrics":{"cambi":{"mean":42.789}}}"#;
         let result = ok_metric(parse_cambi_mean_from_json(json));
         assert!(result.is_some());
         assert!((result.unwrap_or_else(|| panic!("missing value")) - 42.789).abs() < 1e-6_f64);
@@ -1115,87 +1367,63 @@ mod tests {
 
     #[test]
     fn test_parse_cambi_mean_rejects_negative() {
-        let json = r#"{"pooled_metrics": {"cambi": {"mean": -0.5}}}"#;
+        let json =
+            r#"{"frames":[{"metrics":{"cambi":0}}],"pooled_metrics":{"cambi":{"mean":-0.5}}}"#;
         assert!(ok_metric(parse_cambi_mean_from_json(json)).is_none());
     }
 
-    // ── parse_psnr_average_y_from_stderr ─────────────────────────────────────
-
     #[test]
-    fn test_parse_psnr_standard_ffmpeg_line() {
-        // Standard ffmpeg psnr filter summary line
-        let stderr = "[Parsed_psnr_4 @ 0x123] PSNR y:41.234 u:39.876 v:40.123 average:40.411 \
-                      min:38.123 max:42.567\n";
-        let result = ok_metric(parse_psnr_average_y_from_stderr(stderr));
-        assert!(result.is_some(), "Should parse PSNR from standard line");
-        let v = result.unwrap_or_else(|| panic!("missing value"));
-        assert!((v - 41.234).abs() < 1e-3_f64, "Expected y:41.234, got {v}");
+    fn psnr_reads_both_chroma_planes_from_one_summary() -> anyhow::Result<()> {
+        let stderr = "Input #0: PSNR y:50 u:60 v:70 average:65\n\
+            [Parsed_psnr_4 @ 0x123] PSNR y:inf u:39.876 v:40.123 average:41.1 min:38.1 max:42.6\n\
+            frame=12 fps=25\n";
+        let (u, v) =
+            parse_psnr_uv(std::process::ExitStatus::default(), stderr)?.expect("two chroma planes");
+        assert!((u - 39.876).abs() < 1e-6 && (v - 40.123).abs() < 1e-6);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert!(parse_psnr_uv(std::process::ExitStatus::from_raw(1 << 8), stderr).is_err());
+        }
+        Ok(())
     }
 
     #[test]
-    fn test_parse_psnr_uses_y_field_over_average() {
-        // When both y: and average: are present, y: should be preferred
-        let stderr = "PSNR y:38.5 average:37.0 min:35.0 max:40.0\n";
-        let result = ok_metric(parse_psnr_average_y_from_stderr(stderr));
-        assert!(result.is_some());
-        // Should pick y:38.5, not average:37.0
-        assert!((result.unwrap_or_else(|| panic!("missing value")) - 38.5).abs() < 1e-3_f64);
+    fn psnr_seals_identical_chroma_planes_independently() -> anyhow::Result<()> {
+        for (fields, expected_u, expected_v) in [
+            ("u: inf v: inf", 100.0, 100.0),
+            ("u:inf v:48.130804", 100.0, 48.130_804),
+            ("u:25.5 v:inf", 25.5, 100.0),
+            ("u:99.999 v:25.5", 99.999, 25.5),
+        ] {
+            let line = format!("[Parsed_psnr_0 @ 0x123] PSNR y:inf {fields} average:inf");
+            let (u, v) = parse_psnr_uv(std::process::ExitStatus::default(), &line)?
+                .expect("two chroma planes");
+            assert!((u - expected_u).abs() < 1e-6 && (v - expected_v).abs() < 1e-6);
+        }
+        Ok(())
     }
 
     #[test]
-    fn test_parse_psnr_fallback_to_average() {
-        // No y: field, but average: present
-        let stderr = "PSNR average:39.12 min:37.0 max:41.0\n";
-        let result = ok_metric(parse_psnr_average_y_from_stderr(stderr));
-        assert!(result.is_some());
-        assert!((result.unwrap_or_else(|| panic!("missing value")) - 39.12).abs() < 1e-3_f64);
-    }
-
-    #[test]
-    fn test_parse_psnr_no_psnr_line() {
-        let stderr = "frame=100 fps=25\nEncoding done\n";
-        assert!(ok_metric(parse_psnr_average_y_from_stderr(stderr)).is_none());
-    }
-
-    #[test]
-    fn test_parse_psnr_empty_stderr() {
-        assert!(ok_metric(parse_psnr_average_y_from_stderr("")).is_none());
-    }
-
-    #[test]
-    fn test_parse_psnr_multiline_stderr() {
-        // Realistic multi-line ffmpeg stderr output
-        let stderr = concat!(
-            "ffmpeg version 6.0\n",
-            "  libavcodec 60.3.100\n",
-            "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'test.mp4':\n",
-            "  Stream #0:0: Video: h264\n",
-            "frame=  120 fps= 48 q=-0.0 Lsize=N/A time=00:00:05.00\n",
-            "[Parsed_psnr_1 @ 0xdeadbeef] PSNR y:44.100 u:42.300 v:42.500 average:43.300 \
-             min:41.200 max:46.100\n",
-        );
-        let result = ok_metric(parse_psnr_average_y_from_stderr(stderr));
-        assert!(result.is_some());
-        assert!((result.unwrap_or_else(|| panic!("missing value")) - 44.1).abs() < 1e-3_f64);
-    }
-
-    #[test]
-    fn test_parse_psnr_identical_infinity() {
-        let stderr = "PSNR y:inf u:inf v:inf average:inf min:inf max:inf\n";
-        let result = ok_metric(parse_psnr_average_y_from_stderr(stderr));
-        assert!(result.is_some());
-        assert!(crate::float_compare::approx_eq_f64(
-            result.unwrap_or_else(|| panic!("missing value")),
-            100.0
-        ));
-
-        let stderr_avg = "PSNR average:inf min:inf max:inf\n";
-        let result_avg = ok_metric(parse_psnr_average_y_from_stderr(stderr_avg));
-        assert!(result_avg.is_some());
-        assert!(crate::float_compare::approx_eq_f64(
-            result_avg.unwrap_or_else(|| panic!("missing value")),
-            100.0
-        ));
+    fn psnr_never_substitutes_missing_or_invalid_chroma_scores() -> anyhow::Result<()> {
+        for fields in [
+            "y:50 average:48",
+            "u:44 average:40",
+            "v:45 average:40",
+            "u:40 v:38",
+            "u:-inf v:40 average:40",
+            "u:infjunk v:40 average:40",
+            "u:40 v:nan average:40",
+            "u:42 average:40\n[Parsed_psnr_1 @ 0x123] PSNR v:42 average:40",
+        ] {
+            let line = format!("[Parsed_psnr_0 @ 0x123] PSNR {fields}");
+            assert!(
+                parse_psnr_uv(std::process::ExitStatus::default(), &line)?.is_none(),
+                "{fields}"
+            );
+        }
+        assert!(parse_psnr_uv(std::process::ExitStatus::default(), "")?.is_none());
+        Ok(())
     }
 
     #[test]
@@ -1341,51 +1569,6 @@ mod tests {
         assert!(parse_ms_ssim_from_legacy("MS-SSIM mean: 0.97\n").is_none());
     }
 
-    // ── PSNR edge-case hardening ──────────────────────────────────────────
-
-    #[test]
-    fn test_parse_psnr_inf_with_spaces() {
-        let s = "PSNR y: inf u: inf v: inf average: inf min: inf max: inf\n";
-        let r = ok_metric(parse_psnr_average_y_from_stderr(s));
-        assert!(r.is_some(), "inf with leading spaces");
-        assert!(crate::float_compare::approx_eq_f64(
-            r.unwrap_or_else(|| panic!("missing value")),
-            100.0
-        ));
-    }
-
-    #[test]
-    fn test_parse_psnr_very_high_value() {
-        let s = "PSNR y:99.999 average:99.999 min:95.0 max:99.999\n";
-        assert!((metric_value(parse_psnr_average_y_from_stderr(s)) - 99.999).abs() < 1e-3_f64);
-    }
-
-    #[test]
-    fn test_parse_psnr_low_value() {
-        let s = "PSNR y:25.5 average:24.0 min:20.0 max:30.0\n";
-        assert!((metric_value(parse_psnr_average_y_from_stderr(s)) - 25.5).abs() < 1e-3_f64);
-    }
-
-    #[test]
-    fn test_parse_psnr_negative_inf() {
-        let s = "PSNR y:-inf average:-inf min:-inf max:-inf\n";
-        assert!(crate::float_compare::approx_eq_f64(
-            metric_value(parse_psnr_average_y_from_stderr(s)),
-            100.0
-        ));
-    }
-
-    #[test]
-    fn test_parse_psnr_no_average_keyword() {
-        // Contains PSNR but no "average:" — should return None
-        assert!(
-            ok_metric(parse_psnr_average_y_from_stderr(
-                "PSNR y:45.0 u:42.0 v:43.0\n"
-            ))
-            .is_none()
-        );
-    }
-
     // ── VMAF parser hardening ─────────────────────────────────────────────
 
     #[test]
@@ -1406,7 +1589,8 @@ mod tests {
 
     #[test]
     fn test_parse_cambi_mean_very_small() {
-        let json = r#"{"pooled_metrics": {"cambi": {"mean": 0.01}}}"#;
+        let json =
+            r#"{"frames":[{"metrics":{"cambi":0.01}}],"pooled_metrics":{"cambi":{"mean":0.01}}}"#;
         let r = ok_metric(parse_cambi_mean_from_json(json));
         assert!(r.is_some());
         assert!((r.unwrap_or_else(|| panic!("missing value")) - 0.01).abs() < 1e-6_f64);

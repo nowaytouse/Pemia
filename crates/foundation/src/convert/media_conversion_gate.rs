@@ -1521,8 +1521,7 @@ pub fn ui_explore_ssim_ref_or_none(value: Option<f64>) -> String {
     }
 }
 
-/// GPU coarse-search anchor CRF from warm-start hint (audited baseline when
-/// hint missing).
+/// The first run has no cached hint and starts at the codec baseline.
 #[must_use]
 pub fn explore_search_anchor_crf_or_baseline(
     warm_start_crf: Option<f32>,
@@ -1531,10 +1530,6 @@ pub fn explore_search_anchor_crf_or_baseline(
     if let Some(hint) = warm_start_crf {
         (hint - 2.0).max(crate::constants::ABSOLUTE_MIN_CRF)
     } else {
-        explore_gpu_coarse_fallback_audit(
-            "search_anchor_crf",
-            format!("missing warm_start_crf; using baseline_crf {baseline_crf:.2}"),
-        );
         baseline_crf
     }
 }
@@ -2734,34 +2729,44 @@ pub fn delivery_db_u64_to_usize_or_zero_with_notice(frames: u64, field: &'static
     }
 }
 
-/// Quality-model Python interpreter from env, or audited `python3` default.
+pub const PROJECT_PYTHON_VERSION: &str = include_str!("../../../../.python-version").trim_ascii();
+
+/// Reuse a matching environment or create a separate one beside an older ABI.
+#[must_use]
+pub fn project_python_environment(root: &std::path::Path) -> PathBuf {
+    let existing = root.join(".venv");
+    if existing
+        .join("bin")
+        .join(format!("python{PROJECT_PYTHON_VERSION}"))
+        .is_file()
+    {
+        existing
+    } else {
+        root.join(".venvs").join(PROJECT_PYTHON_VERSION)
+    }
+}
+
+/// Select the configured model interpreter, then the managed interpreter for this Python ABI.
 #[must_use]
 pub fn delivery_quality_model_python_command_or_default() -> String {
-    match std::env::var(crate::constants::ENV_MFB_QUALITY_MODEL_PYTHON) {
-        Ok(value) => {
-            let cmd = value.trim().to_string();
-            if !cmd.is_empty() {
-                return cmd;
-            }
-            delivery_runtime_batch_audit(
-                "delivery_quality_model",
-                "MFB_QUALITY_MODEL_PYTHON empty; using default python3 interpreter",
-            );
-        }
-        Err(std::env::VarError::NotPresent) => {
-            delivery_runtime_batch_audit(
-                "delivery_quality_model",
-                "MFB_QUALITY_MODEL_PYTHON unset; using default python3 interpreter",
-            );
-        }
-        Err(e) => {
-            delivery_runtime_batch_audit(
-                "delivery_quality_model",
-                format!("failed to read MFB_QUALITY_MODEL_PYTHON: {e}; using default python3"),
-            );
-        }
+    if let Ok(value) = std::env::var(crate::constants::ENV_MFB_QUALITY_MODEL_PYTHON)
+        && !value.trim().is_empty()
+    {
+        return value.trim().to_owned();
     }
-    "python3".to_string()
+    #[cfg(unix)]
+    {
+        let command = format!("python{PROJECT_PYTHON_VERSION}");
+        if let Ok(root) = crate::process_lock::inspect_mfb_root_path() {
+            let managed = project_python_environment(&root).join("bin").join(&command);
+            if managed.is_file() {
+                return managed.to_string_lossy().into_owned();
+            }
+        }
+        command
+    }
+    #[cfg(not(unix))]
+    String::from("python3")
 }
 
 /// Resolved `ImageMagick` CLI path, or the shared strict-gated unresolved path.
@@ -2877,13 +2882,8 @@ pub fn probe_encoder_settings_search_string<S: std::hash::BuildHasher>(
     if let Some(settings) = encoder_settings {
         return settings.to_string();
     }
-    tags.get("comment").cloned().unwrap_or_else(|| {
-        delivery_strict_batch_audit(
-            "encoder_settings_comment_missing",
-            "no encoder_settings or comment tag; using empty search string",
-        );
-        String::new()
-    })
+    // Encoder comments are optional. Their absence says nothing about HDR.
+    tags.get("comment").cloned().unwrap_or_default()
 }
 
 /// idet TFF/BFF token parse (`None` when token missing or unparseable).
@@ -4345,14 +4345,10 @@ pub fn warm_start_crf_or_predicted(
         "x264" | "h264" => crate::constants::CRF_X264_DEFAULT,
         _ => crate::constants::EXPLORE_DEFAULT_INITIAL_CRF,
     };
-    explore_gpu_coarse_fallback_audit(
-        "warm_start_predicted_anchor",
-        format!(
-            "{}: no warm-start CRF for {codec}; using codec default search anchor \
-             {codec_default:.2} (predicted {predicted:.2} ignored)",
-            input.display()
-        ),
-    );
+    crate::log_detail!(&format!(
+        "{}: cold start for {codec}, using default CRF {codec_default:.2} (prediction {predicted:.2} ignored)",
+        input.display()
+    ));
     codec_default
 }
 
@@ -4664,18 +4660,6 @@ pub fn path_file_name_or_empty(path: &Path, context: &str) -> String {
         },
         str::to_string,
     )
-}
-
-/// Dolby Vision profile-8 compat id when bitstream omits it (audited default).
-#[must_use]
-pub fn dv_profile8_compat_id_or_default(compat_id: Option<u8>) -> u8 {
-    compat_id.unwrap_or_else(|| {
-        delivery_strict_batch_audit(
-            "dv_compat_id",
-            "HDR AUDIT: missing DV profile-8 compat_id; using default compat id",
-        );
-        crate::constants::DV_PROFILE8_DEFAULT_COMPAT_ID
-    })
 }
 
 /// Byte at `index` for JPEG/MPF probes (audited sentinel when out of range).
@@ -5714,22 +5698,6 @@ pub fn delivery_log_detail_with_optional_path(path: Option<&Path>, reason: &str)
     path.map_or_else(
         || reason.to_string(), // Global operation without path - expected, no warning
         |p| format!("{} — {}", p.display(), reason),
-    )
-}
-
-/// Inline SSIM label for progress bars (`N/A` when unset; audited in strict
-/// delivery).
-#[must_use]
-pub fn ui_ssim_inline_or_na(value: Option<f64>) -> String {
-    value.filter(|v| v.is_finite()).map_or_else(
-        || {
-            delivery_runtime_batch_audit(
-                "ui_ssim_na",
-                "explore progress SSIM unset or non-finite; displaying N/A",
-            );
-            String::from("N/A")
-        },
-        |s| format!("SSIM {s:.4}"),
     )
 }
 
@@ -7930,11 +7898,7 @@ fn explore_quality_delivery_met(result: &ExploreResult, strict: bool) -> bool {
         if strict {
             return result.has_complete_ultimate_quality_metrics()
                 && result.ultimate_quality_passed.is_passed()
-                && precision::ultimate_metrics_meet_exploration_sanity(
-                    result.vmaf_y_score,
-                    result.cambi_score,
-                    result.psnr_uv_score,
-                );
+                && result.passes_ultimate_limits();
         }
         return result.ultimate_quality_passed.is_passed()
             || result.ultimate_quality_passed.is_skipped();
@@ -7979,7 +7943,8 @@ pub fn video_explore_pipeline_acceptable(
     }
 }
 
-fn analysis_format_can_be_animated(format: &str) -> bool {
+#[must_use]
+pub fn analysis_format_can_be_animated(format: &str) -> bool {
     matches!(
         format.to_ascii_uppercase().as_str(),
         "GIF" | "WEBP" | "PNG" | "APNG" | "AVIF" | "JXL" | "HEIC" | "HEIF"
@@ -8716,12 +8681,20 @@ mod tests {
             ultimate_mode: true,
             vmaf_y_score: Some(97.0),
             cambi_score: Some(5.0),
+            cambi_source: Some(5.0),
+            cambi_added: Some(0.0),
             psnr_uv_score: Some((50.0, 49.0)),
             confidence: Some(crate::constants::MIN_EXPLORATION_CONFIDENCE + 0.1),
             ssim: None,
             ..ExploreResult::default()
         };
         assert!(video_explore_pipeline_acceptable(&result, true, false));
+        let mut incomplete = result;
+        incomplete.cambi_added = None;
+        assert!(!video_explore_pipeline_acceptable(&incomplete, true, false));
+        incomplete.cambi_added = Some(0.0);
+        incomplete.cambi_source = None;
+        assert!(!video_explore_pipeline_acceptable(&incomplete, true, false));
     }
 
     #[test]
@@ -8737,6 +8710,8 @@ mod tests {
             ultimate_mode: true,
             vmaf_y_score: Some(97.0),
             cambi_score: Some(5.0),
+            cambi_source: Some(5.0),
+            cambi_added: Some(0.0),
             psnr_uv_score: Some((50.0, 49.0)),
             confidence: Some(0.05),
             ssim: None,
@@ -8758,6 +8733,8 @@ mod tests {
             ultimate_mode: true,
             vmaf_y_score: Some(97.0),
             cambi_score: Some(10.0),
+            cambi_source: Some(10.0),
+            cambi_added: Some(0.0),
             psnr_uv_score: Some((50.0, 49.0)),
             ..ExploreResult::default()
         }
@@ -8779,6 +8756,8 @@ mod tests {
             ultimate_mode: true,
             vmaf_y_score: Some(80.0),
             cambi_score: Some(5.0),
+            cambi_source: Some(5.0),
+            cambi_added: Some(0.0),
             psnr_uv_score: Some((40.0, 40.0)),
             confidence: Some(crate::constants::MIN_EXPLORATION_CONFIDENCE + 0.1),
             ..ExploreResult::default()
@@ -8821,6 +8800,8 @@ mod tests {
             ultimate_mode: false,
             vmaf_y_score: Some(97.0),
             cambi_score: Some(5.0),
+            cambi_source: Some(5.0),
+            cambi_added: Some(0.0),
             psnr_uv_score: Some((50.0, 49.0)),
             ms_ssim_passed: CheckResult::Failed("SSIM below target".into()),
             confidence: Some(0.05),

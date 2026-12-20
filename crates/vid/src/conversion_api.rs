@@ -3,12 +3,12 @@
 use crate::detection_api::Detection;
 use crate::{Rational, Result, VidQualityError};
 
-#[cfg(test)]
 use foundation::MediaPrecision;
 use foundation::analysis_cache::AnalysisCache;
 use foundation::conversion_types::{
     ConversionConfig, ConversionOutput, ConversionStrategy, SelectedCodec, TargetVideoFormat,
 };
+use foundation::image::vid_delivery::{FlatAnimation, flat_animation_playback};
 use foundation::{log_detail, log_success};
 use std::path::Path;
 use std::path::PathBuf;
@@ -125,6 +125,11 @@ fn task_result_to_conversion_output(
     }
 
     if result.skipped {
+        // A carried-over original can have a nonempty output path and size.
+        let strategy = ConversionStrategy {
+            target: TargetVideoFormat::Skip,
+            ..strategy
+        };
         let output_path = result.output_path.unwrap_or_else(|| {
             foundation::media_conversion_gate::delivery_pipeline_batch_audit(
                 "animated_task_skip_missing_output_path",
@@ -215,112 +220,87 @@ fn task_result_to_conversion_output(
     })
 }
 
-fn cleanup_output_file(path: &Path, context: &str) {
-    foundation::media_conversion_gate::delivery_remove_file_or_audit(context, path);
+pub(crate) fn record_no_candidate(input: &Path, expected_size: u64, size_only: bool) -> Result<()> {
+    let retained = std::fs::symlink_metadata(input)?;
+    if !retained.is_file() || retained.len() != expected_size || expected_size == 0 {
+        return Err(VidQualityError::ConversionError(
+            "Cannot confirm retained input after candidate rejection".into(),
+        ));
+    }
+    if size_only {
+        foundation::candidate_trace::selected().reason("no_saving");
+    }
+    foundation::candidate_trace::no_candidate();
+    Ok(())
 }
 
-struct ExploreGateRejectionDecision {
-    failed: bool,
+pub(crate) struct ExploreGateRejectionDecision {
+    pub(crate) failed: bool,
     reason: String,
-    message: String,
-    protect_msg: String,
-    delete_msg: String,
-    label: &'static str,
+    pub(crate) message: String,
+    pub(crate) label: &'static str,
 }
 
 impl ExploreGateRejectionDecision {
-    fn inspect_and_log(input: &Path, explore_result: &foundation::ExploreResult) -> Self {
-        let ultimate_contract = explore_result.uses_ultimate_quality_contract();
-        let actual_ssim = explore_result.ssim;
-        let threshold = explore_result.actual_min_ssim;
-        if ultimate_contract {
-            let reason = foundation::media_conversion_gate::explore_quality_fail_reason(
-                explore_result.quality_passed.failure_reason(),
-                explore_result.enhanced_verify_fail_reason.as_deref(),
-                input,
-            );
+    pub(crate) fn inspect_and_log(input: &Path, result: &foundation::ExploreResult) -> Self {
+        let size = result.measured_size_rejection();
+        let failed = !size && !result.measured_quality_rejection();
+        let reason = if size {
+            result
+                .size_target_met
+                .failure_reason()
+                .unwrap_or("Media payload exceeds size limit")
+        } else {
+            result
+                .enhanced_verify_fail_reason
+                .as_deref()
+                .or_else(|| result.ultimate_quality_passed.failure_reason())
+                .or_else(|| result.ms_ssim_passed.failure_reason())
+                .or_else(|| result.quality_passed.failure_reason())
+                .unwrap_or("Incomplete final quality evidence")
+        };
+        let mut reason = reason.to_owned();
+        if !size && result.uses_ultimate_quality_contract() {
+            let detail = result
+                .ultimate_quality_summary()
+                .unwrap_or_else(|| "VMAF-Y, CAMBI and PSNR-UV unavailable".to_owned());
+            reason = format!("{reason} ({detail})");
+        }
+        if failed {
             foundation::media_conversion_gate::explore_quality_gate_audit(
-                "explore_quality_ultimate",
+                "explore_verification_failed",
                 input,
                 &reason,
             );
-            return Self {
-                failed: true,
-                reason: format!("Quality validation failed: {reason}"),
-                message: format!("Failed: {reason}"),
-                protect_msg: foundation::infra::static_logs::messages::PROTECT_QUALITY_SIZE
-                    .to_string(),
-                delete_msg: foundation::infra::static_logs::messages::DISCARD_QUALITY_SIZE
-                    .to_string(),
-                label: foundation::infra::static_logs::messages::LABEL_QUALITY_FAIL,
-            };
         }
-
-        if !actual_ssim.is_some_and(f64::is_finite) {
-            foundation::media_conversion_gate::explore_quality_gate_audit(
-                "explore_quality_ssim_missing",
-                input,
-                foundation::infra::static_logs::messages::MSG_SSIM_NA_DETAIL,
-            );
-            return Self {
-                failed: true,
-                reason: "SSIM calculation failed".to_string(),
-                message: "Failed: SSIM calculation failed".to_string(),
-                protect_msg: foundation::infra::static_logs::messages::PROTECT_SSIM_NA.to_string(),
-                delete_msg: foundation::infra::static_logs::messages::DISCARD_SSIM_FAIL.to_string(),
-                label: foundation::infra::static_logs::messages::LABEL_SSIM_CALC_FAILED,
-            };
-        }
-
-        if let Some(actual_ssim) = actual_ssim.filter(|ssim| *ssim < threshold) {
-            foundation::media_conversion_gate::explore_quality_gate_audit(
-                "explore_quality_ssim_low",
-                input,
-                format!("SSIM {actual_ssim:.4} < {threshold:.4}"),
-            );
-            return Self {
-                failed: true,
-                reason: format!(
-                    "Quality validation failed: SSIM {actual_ssim:.4} < {threshold:.4}"
-                ),
-                message: format!("Failed: SSIM {actual_ssim:.4} below threshold {threshold:.4}"),
-                protect_msg: foundation::infra::static_logs::messages::PROTECT_QUALITY_LOW
-                    .to_string(),
-                delete_msg: foundation::infra::static_logs::messages::DISCARD_QUALITY_LOW
-                    .to_string(),
-                label: foundation::infra::static_logs::messages::LABEL_QUALITY_FAIL,
-            };
-        }
-
-        let reason = foundation::media_conversion_gate::explore_quality_fail_reason(
-            explore_result.quality_passed.failure_reason(),
-            explore_result.enhanced_verify_fail_reason.as_deref(),
-            input,
-        );
-        foundation::media_conversion_gate::explore_quality_gate_audit(
-            "explore_quality_size",
-            input,
-            &reason,
-        );
+        let label = if failed {
+            foundation::infra::static_logs::messages::LABEL_QUALITY_FAIL
+        } else {
+            "No qualifying candidate"
+        };
+        let message = if failed {
+            format!("Failed: {reason}. Original retained")
+        } else {
+            format!("Skipped: {label}. {reason}. Original retained")
+        };
         Self {
-            failed: false,
-            reason: format!("Optimization target not met: {reason}"),
-            message: format!("Skipped: {reason}"),
-            protect_msg: foundation::infra::static_logs::messages::PROTECT_QUALITY_SIZE.to_string(),
-            delete_msg: foundation::infra::static_logs::messages::DISCARD_QUALITY_SIZE.to_string(),
-            label: foundation::infra::static_logs::messages::LABEL_QUALITY_FAIL,
+            failed,
+            reason,
+            message,
+            label,
         }
     }
 
-    fn emit(&self, input: &Path) {
-        if !self.failed {
-            foundation::progress_mode::video_skipped(input, &self.message);
+    pub(crate) fn emit_summary(&self) {
+        if self.failed {
+            foundation::media_conversion_gate::explore_quality_skip_summary_audit(
+                self.label,
+                foundation::infra::static_logs::messages::PROTECTING_ORIGINAL,
+                foundation::infra::static_logs::messages::DISCARDING_OUTPUT,
+            );
+        } else {
+            foundation::log_info!(self.label, &self.reason);
         }
-        foundation::media_conversion_gate::explore_quality_skip_summary_audit(
-            self.label,
-            &self.protect_msg,
-            &self.delete_msg,
-        );
     }
 
     fn into_output(
@@ -350,95 +330,6 @@ impl ExploreGateRejectionDecision {
                 foundation::unified_error::UnifiedError::IterationLimitExceeded(
                     foundation::IterationError {
                         current: explore_result.iterations,
-                        max: foundation::constants::EXPLORATION_ITERATION_LIMIT,
-                        context: format!("Exploration attempts overflow for {}", input.display()),
-                    },
-                )
-            })?,
-            blake3: None,
-            ignored: false,
-        })
-    }
-}
-
-struct FinalQualityGateFailureDecision {
-    quality_summary: String,
-    reason: String,
-    message: String,
-}
-
-impl FinalQualityGateFailureDecision {
-    fn inspect_and_log(input: &Path, result: &foundation::ExploreResult) -> Self {
-        let ultimate_contract = result.uses_ultimate_quality_contract();
-        let quality_summary = if ultimate_contract {
-            foundation::media_conversion_gate::explore_ultimate_summary_display(
-                result.ultimate_quality_summary(),
-                &format!("video final gate {}", input.display()),
-            )
-        } else {
-            foundation::media_conversion_gate::explore_ms_ssim_score_prefixed(
-                result.ms_ssim_score,
-                &format!("video final gate {}", input.display()),
-            )
-        };
-        let failure_label = if ultimate_contract {
-            foundation::infra::static_logs::messages::MSG_3D_GATE_FAILED
-        } else {
-            foundation::infra::static_logs::messages::MSG_QUALITY_TARGET_FAILED
-        };
-        foundation::media_conversion_gate::explore_quality_gate_audit(
-            "explore_quality_final_gate",
-            input,
-            format!(
-                "{failure_label} ({quality_summary}) │ original protected (quality below threshold)"
-            ),
-        );
-
-        Self {
-            reason: if ultimate_contract {
-                format!("3D quality gate failed ({quality_summary})")
-            } else {
-                format!("Quality target failed ({quality_summary})")
-            },
-            message: if ultimate_contract {
-                format!("Failed: 3D quality gate failed ({quality_summary})")
-            } else {
-                format!(
-                    "Failed: MS-SSIM {quality_summary} below target {:.2}",
-                    foundation::constants::VIDEO_QUALITY_GATE_THRESHOLD
-                )
-            },
-            quality_summary,
-        }
-    }
-
-    fn into_failed_output(
-        self,
-        input: &Path,
-        detection: &Detection,
-        result: &foundation::ExploreResult,
-    ) -> Result<ConversionOutput> {
-        Ok(ConversionOutput {
-            input_path: input.display().to_string(),
-            output_path: input.display().to_string(),
-            strategy: ConversionStrategy {
-                target: TargetVideoFormat::Skip,
-                reason: self.reason,
-                command: String::new(),
-                preserve_audio: detection.flags.streams.has_audio,
-                crf: result.optimal_crf,
-                lossless: false,
-            },
-            input_size: detection.file_size,
-            output_size: detection.file_size,
-            size_ratio: 1.0,
-            success: false,
-            message: self.message,
-            final_crf: result.optimal_crf,
-            exploration_attempts: u8::try_from(result.iterations).map_err(|_| {
-                foundation::unified_error::UnifiedError::IterationLimitExceeded(
-                    foundation::IterationError {
-                        current: result.iterations,
                         max: foundation::constants::EXPLORATION_ITERATION_LIMIT,
                         context: format!("Exploration attempts overflow for {}", input.display()),
                     },
@@ -505,6 +396,126 @@ fn hdr_pix_fmt(detection: &Detection) -> &'static str {
     foundation::hevc_yuv420_output_pix_fmt(detection)
 }
 
+pub(crate) enum VideoCommit {
+    Published(u64),
+    Existing,
+    SizeRejected(String),
+}
+
+// Both normal and best-effort publication must inspect the final, metadata-mutated
+// file. An encoder can exit successfully after ignoring an RPU option.
+fn commit_video_candidate(
+    staged: &Path,
+    output: &Path,
+    config: &ConversionConfig,
+    source: &Path,
+    static_fallback: bool,
+    strategy: &ConversionStrategy,
+) -> std::io::Result<VideoCommit> {
+    let policy = foundation::exploration_policy::SizePolicy::strict_or_allow_growth(
+        config.allow_size_tolerance(),
+        foundation::exploration_policy::configured_size_tolerance_bytes(),
+    );
+    commit_sized_video(
+        staged,
+        output,
+        source,
+        config.force(),
+        policy,
+        |candidate| {
+            foundation::image::special_media::verify_delivery(source, candidate, static_fallback)
+                .map_err(std::io::Error::other)?;
+            if strategy.lossless && strategy.target != TargetVideoFormat::Gif {
+                foundation::image::vid_delivery::advanced::verify_lossless_samples(
+                    source, candidate,
+                )
+                .map_err(std::io::Error::other)?;
+            }
+            Ok(())
+        },
+    )
+}
+
+fn video_payload_fits(
+    original: foundation::StrictPureMediaMeasurement,
+    delivered: foundation::StrictPureMediaMeasurement,
+    policy: foundation::exploration_policy::SizePolicy,
+) -> std::io::Result<bool> {
+    if original.video_packet_bytes == 0
+        || delivered.video_packet_bytes == 0
+        || (original.audio_packet_bytes == 0) != (delivered.audio_packet_bytes == 0)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Missing video payload or changed audio presence. Original retained",
+        ));
+    }
+    Ok(policy.fits(delivered.pure_media_size(), original.pure_media_size()))
+}
+
+pub(crate) fn commit_sized_video(
+    staged: &Path,
+    output: &Path,
+    source: &Path,
+    force: bool,
+    policy: foundation::exploration_policy::SizePolicy,
+    verify: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<VideoCommit> {
+    let mut rejection = None;
+    let mut output_size = None;
+    let published = foundation::conversion::commit_temp_to_output_with_metadata_checked(
+        staged,
+        output,
+        force,
+        Some(source),
+        false,
+        false,
+        |candidate| {
+            // This is the final metadata-mutated candidate, still private. A failed
+            // measurement must never replace (or delete) a pre-existing delivery.
+            let original =
+                foundation::measure_strict_pure_media(source).map_err(std::io::Error::other)?;
+            let delivered =
+                foundation::measure_strict_pure_media(candidate).map_err(std::io::Error::other)?;
+            tracing::info!(
+                ?policy,
+                source_video = original.video_packet_bytes,
+                source_audio = original.audio_packet_bytes,
+                output_video = delivered.video_packet_bytes,
+                output_audio = delivered.audio_packet_bytes,
+                source_file = original.total_file_size,
+                output_file = delivered.total_file_size,
+                "VID delivery size check uses video and audio payload only"
+            );
+            if !video_payload_fits(original, delivered, policy)? {
+                rejection = Some((
+                    original.total_file_size,
+                    format!(
+                        "No qualifying candidate. Video and audio payload exceeds size policy {policy:?} ({} to {} bytes). Original retained",
+                        original.pure_media_size(),
+                        delivered.pure_media_size()
+                    ),
+                ));
+                return Ok(false);
+            }
+            verify(candidate)?;
+            output_size = Some(delivered.total_file_size);
+            Ok(true)
+        },
+    )?;
+    Ok(if published {
+        VideoCommit::Published(
+            output_size
+                .ok_or_else(|| std::io::Error::other("Missing VID delivery size receipt"))?,
+        )
+    } else if let Some((source_size, reason)) = rejection {
+        record_no_candidate(source, source_size, true).map_err(std::io::Error::other)?;
+        VideoCommit::SizeRejected(reason)
+    } else {
+        VideoCommit::Existing
+    })
+}
+
 /// Result of attempting to prepare DV RPU data for x265 injection.
 struct DvRpuResult {
     /// Path to the RPU .bin file for --dolby-vision-rpu
@@ -515,105 +526,39 @@ struct DvRpuResult {
     _temp_dir: tempfile::TempDir,
 }
 
-/// Attempt to extract Dolby Vision RPU data for injection into x265.
-/// Returns `None` if:
-/// - Content is not Dolby Vision
-/// - `dovi_tool` is not installed
-/// - Any extraction step fails (graceful fallback to HDR10)
-fn prepare_dv_rpu(detection: &Detection) -> Option<DvRpuResult> {
+/// Extraction is mandatory on the Dolby Vision encode path. Converting profile
+/// 7 to 8.1 would discard the enhancement layer, so it is never a replacement.
+fn prepare_dv_rpu(detection: &Detection) -> Result<Option<DvRpuResult>> {
     if !detection.flags.hdr.is_dolby_vision {
-        return None;
+        return Ok(None);
     }
-
-    if !foundation::is_dovi_tool_available() {
-        foundation::log_static!(
-            warn,
-            foundation::infra::static_logs::messages::DOVI_TOOL_MISSING
-        );
-        foundation::log_static!(
-            warn,
-            foundation::infra::static_logs::messages::DOVI_TOOL_INSTALL
-        );
-        return None;
-    }
-
-    let temp_dir = match foundation::media_conversion_gate::delivery_temp_dir_in_scratch_or_err(
-        "dv_rpu_temp_dir",
-        "mfb-dv-",
-    ) {
-        Ok(d) => d,
-        Err(e) => {
-            foundation::media_conversion_gate::hdr_metadata_fallback_audit(
-                "dv_rpu_temp_dir",
-                Path::new(&detection.file_path),
-                format!("failed to create temp dir: {e}"),
-            );
-            return None;
-        }
-    };
-
-    let input_path = Path::new(&detection.file_path);
-
-    // Step 1: Extract raw HEVC Annex-B bitstream
-    let raw_hevc = match foundation::extract_hevc_bitstream(input_path, temp_dir.path()) {
-        Ok(p) => p,
-        Err(e) => {
-            foundation::media_conversion_gate::hdr_metadata_fallback_audit(
-                "dv_rpu_bitstream",
-                input_path,
-                format!("bitstream extraction failed: {e}"),
-            );
-            foundation::log_detail!(
-                "HDR Recovery: Downgrading to HDR10 static layer (dynamic metadata extraction failed)"
-            );
-            return None;
-        }
-    };
-
-    // Step 2: Extract RPU (and convert Profile 7 → 8.1 if needed)
-    let rpu_path =
-        match foundation::extract_dv_rpu(&raw_hevc, temp_dir.path(), detection.dv_profile) {
-            Ok(p) => p,
-            Err(e) => {
-                foundation::media_conversion_gate::hdr_metadata_fallback_audit(
-                    "dv_rpu_extract",
-                    input_path,
-                    e.to_string(),
-                );
-                foundation::log_detail!(
-                    foundation::infra::static_logs::messages::HDR_RECOVERY_DOWNGRADE
-                );
-                return None;
-            }
-        };
-
-    // Step 3: Determine x265 profile string
-    let Some(profile_str) = foundation::dv_x265_profile_string(
-        detection.dv_profile,
-        detection.dv_bl_signal_compatibility_id,
-    ) else {
-        foundation::media_conversion_gate::hdr_metadata_fallback_audit(
-            "dv_profile_unsupported",
-            input_path,
-            format!(
-                "unsupported DV profile {:?} for x265; falling back to HDR10",
-                detection.dv_profile
-            ),
-        );
-        return None;
-    };
-
-    foundation::log_success!(
-        foundation::infra::static_logs::messages::LABEL_METADATA,
-        &format!(
-            "HDR Audit: Dolby Vision RPU successfully harvested (Profile {profile_str} preserved)"
+    let prepare = || -> anyhow::Result<DvRpuResult> {
+        let profile_str = foundation::dv_x265_profile_string(
+            detection.dv_profile,
+            detection.dv_bl_signal_compatibility_id,
         )
-    );
-
-    Some(DvRpuResult {
-        rpu_path,
-        profile_str,
-        _temp_dir: temp_dir,
+        .ok_or_else(|| anyhow::anyhow!("unsupported Dolby Vision profile"))?;
+        anyhow::ensure!(
+            foundation::is_dovi_tool_available(),
+            "dovi_tool unavailable"
+        );
+        let temp_dir = foundation::media_conversion_gate::delivery_temp_dir_in_scratch_or_err(
+            "dv_rpu_temp_dir",
+            "mfb-dv-",
+        )?;
+        let raw =
+            foundation::extract_hevc_bitstream(Path::new(&detection.file_path), temp_dir.path())?;
+        let rpu_path = foundation::extract_dv_rpu(&raw, temp_dir.path(), detection.dv_profile)?;
+        Ok(DvRpuResult {
+            rpu_path,
+            profile_str,
+            _temp_dir: temp_dir,
+        })
+    };
+    prepare().map(Some).map_err(|error| {
+        VidQualityError::ConversionError(format!(
+            "Dolby Vision RPU extraction failed, original retained: {error:#}"
+        ))
     })
 }
 
@@ -752,6 +697,33 @@ pub fn determine_strategy_with_apple_compat(
     force: bool,
     codec: SelectedCodec,
 ) -> ConversionStrategy {
+    let format = foundation::image_detection::detect_format_from_bytes(input).ok();
+    let playback = format.as_ref().map_or(FlatAnimation::Other, |_| {
+        flat_animation_playback(input).unwrap_or(FlatAnimation::Retain(
+            "Animation playback could not be confirmed. Original retained",
+        ))
+    });
+    strategy_for_format(
+        result,
+        input,
+        apple_compat,
+        force,
+        codec,
+        format.as_ref(),
+        playback,
+    )
+}
+
+fn strategy_for_format(
+    result: &Detection,
+    input: &Path,
+    apple_compat: bool,
+    force: bool,
+    codec: SelectedCodec,
+    format: Option<&foundation::image_detection::DetectedFormat>,
+    playback: FlatAnimation,
+) -> ConversionStrategy {
+    use foundation::image_detection::DetectedFormat;
     log_detail!(&format!(
         "Pipeline Decision: Analyzing optimal strategy for {} (AppleCompat={}, Force={}, Codec={})",
         input.display(),
@@ -776,72 +748,10 @@ pub fn determine_strategy_with_apple_compat(
         foundation::should_skip_video_codec(result.codec.as_str())
     };
 
-    let mut detection = result.clone();
-    detection.file_path = input.display().to_string();
-
-    // Loop Intent Identification System
-    // For GIF files, use fast-path (from_gif_path) to preserve GIF-specific signals.
-    // For videos, use ffprobe path with structural signal refresh.
-    let loop_verdict = if foundation::should_use_gif_fast_path(input) {
-        // GIF file: use header-level detection
-        match foundation::LoopMeta::from_gif_path(input) {
-            None => {
-                foundation::media_conversion_gate::delivery_api_path_fallback_audit(
-                    "gif_loop_meta",
-                    input,
-                    "GIF loop-meta fast path unavailable; using full detection assess",
-                );
-                foundation::assess_loop_intent(&detection)
-            }
-            Some(meta) => foundation::assess_loop_intent_from_meta(&meta, Some(input)),
-        }
-    } else {
-        // Video file: ensure structural signals are available
-        if detection.pkt_sizes.len() < 3 || detection.pts_deltas.len() < 3 {
-            match crate::detection_api::detect_video_with_cache(input, None) {
-                Ok(fresh) => {
-                    detection = fresh;
-                    detection.file_path = input.display().to_string();
-                    foundation::assess_loop_intent(&detection)
-                }
-                Err(err) => {
-                    foundation::media_conversion_gate::probe_layer_batch_audit(
-                        "loop_intent_signal_refresh_failed",
-                        format!(
-                            "loop-intent structural refresh failed for {}: {err}",
-                            input.display()
-                        ),
-                    );
-                    foundation::LoopIntentVerdict::Error(format!(
-                        "structural signal refresh failed for {}: {err}",
-                        input.display()
-                    ))
-                }
-            }
-        } else {
-            foundation::assess_loop_intent(&detection)
-        }
-    };
-
-    // Centralized Apple-compat delivery policy lives in `foundation::loop_intent`.
-    // `vid` should only orchestrate and convert, not define compatibility policy.
-    let meta_for_policy = foundation::LoopMeta::from_video_detection(&detection);
-    let loop_verdict = foundation::apply_apple_compat_modern_animation_policy(
-        loop_verdict,
-        &meta_for_policy,
-        apple_compat,
-        force,
-    );
-
-    let is_loop_intent = loop_verdict.is_keep_gif();
-
-    // ══════════════════════════════════════════════════════════════════════════════
-    // LOOP ERROR HANDLING: Skip on impossible or conflicting signals
-    // ══════════════════════════════════════════════════════════════════════════════
-    if let foundation::LoopIntentVerdict::Error(reason) = loop_verdict {
+    if let Some(reason) = playback.retention() {
         return ConversionStrategy {
             target: TargetVideoFormat::Skip,
-            reason: format!("Loop Intent Error: {reason}"),
+            reason: reason.to_owned(),
             command: String::new(),
             preserve_audio: false,
             crf: 0.0,
@@ -849,32 +759,45 @@ pub fn determine_strategy_with_apple_compat(
         };
     }
 
-    // ══════════════════════════════════════════════════════════════════════════════
-    // DEFINITE LOOP INTENT: GIF conversions based on 7-layer decision
-    // ══════════════════════════════════════════════════════════════════════════════
-
-    if is_loop_intent && !force {
+    // Preserve real GIFs independently of duration. Only explicit repeat
+    // metadata from a supported animation can authorize a new looping GIF.
+    let native_gif =
+        matches!(format, Some(DetectedFormat::GIF)) && result.frame_count.is_some_and(|n| n > 1);
+    let apple_animation = apple_compat
+        && matches!(
+            format,
+            Some(DetectedFormat::PNG | DetectedFormat::WebP | DetectedFormat::AVIF)
+        )
+        && matches!(playback, FlatAnimation::Infinite { .. });
+    if !force
+        && !result.should_preserve_high_bit_depth()
+        && !result.flags.streams.has_audio
+        && (native_gif || apple_animation)
+    {
+        if apple_animation && playback.gif_delay_ms().is_none() {
+            return ConversionStrategy {
+                target: TargetVideoFormat::Skip,
+                reason: "GIF cannot represent the source frame duration. Original retained"
+                    .to_owned(),
+                command: String::new(),
+                preserve_audio: false,
+                crf: 0.0,
+                lossless: false,
+            };
+        }
         return ConversionStrategy {
             target: TargetVideoFormat::Gif,
-            reason: format!(
-                "Loop intent confirmed ({}) - routing to animated image pipeline",
-                loop_verdict.reason()
-            ),
+            reason: if native_gif {
+                "Native animated GIF retained".to_owned()
+            } else {
+                "Apple compatibility: verified infinite animation playback".to_owned()
+            },
             command: String::new(),
             preserve_audio: false,
             crf: 0.0,
-            lossless: false,
+            lossless: native_gif,
         };
     }
-
-    // LoopWeak / Uncertain: not intercepted — falls through to standard pipeline
-    // (HEVC optimization, apple compat codec conversion, etc.)
-
-    // ══════════════════════════════════════════════════════════════════════════════
-    // APPLE COMPATIBILITY: Codec-based conversion
-    // ══════════════════════════════════════════════════════════════════════════════
-    // If Apple compat is enabled, convert unsupported codecs to HEVC.
-    // This runs AFTER loop intent interception, so animated images take priority.
 
     if skip_decision.should_skip && !force {
         return ConversionStrategy {
@@ -976,6 +899,39 @@ pub fn determine_strategy_with_apple_compat(
     }
 }
 
+/// Report retained input without publishing another artifact or authorizing cleanup.
+pub fn retained_output(
+    input: &Path,
+    output: Option<&Path>,
+    reason: &str,
+) -> Result<ConversionOutput> {
+    let file_size = std::fs::metadata(input)
+        .map_err(|err| VidQualityError::ConversionError(err.to_string()))?
+        .len();
+    foundation::progress_mode::video_skipped(input, reason);
+    Ok(ConversionOutput {
+        input_path: input.display().to_string(),
+        output_path: output.map_or_else(String::new, |path| path.display().to_string()),
+        strategy: ConversionStrategy {
+            target: TargetVideoFormat::Skip,
+            reason: reason.to_string(),
+            command: String::new(),
+            preserve_audio: false,
+            crf: 0.0,
+            lossless: false,
+        },
+        input_size: file_size,
+        output_size: 0,
+        size_ratio: 0.0,
+        success: true,
+        message: reason.into(),
+        final_crf: 0.0,
+        exploration_attempts: 0,
+        blake3: None,
+        ignored: false,
+    })
+}
+
 fn ignored_static_output(
     input: &Path,
     reason: &str,
@@ -1010,6 +966,45 @@ fn ignored_static_output(
     })
 }
 
+// Only archival MKV is eligible for source removal. The small-movie
+// fallback preserves decoded samples but cannot reconstruct the input file.
+fn has_exact_video_route(strategy: &ConversionStrategy) -> bool {
+    strategy.lossless && strategy.target == TargetVideoFormat::HevcLosslessMkv
+}
+
+fn delivery_filename(
+    input: &Path,
+    target: TargetVideoFormat,
+    apple_compat: bool,
+    separate_output: bool,
+) -> String {
+    let stem = foundation::media_conversion_gate::output_stem_for_delivery(input);
+    let ext = target.extension();
+    // Directory verification matches the relative stem. Reserve codec suffixes for in-place collisions.
+    if separate_output {
+        return format!("{stem}.{ext}");
+    }
+    let source = foundation::media_conversion_gate::path_extension_label(input);
+    let suffix = if source.eq_ignore_ascii_case(ext)
+        || (apple_compat && source.eq_ignore_ascii_case("mov"))
+    {
+        match target {
+            TargetVideoFormat::HevcMov
+            | TargetVideoFormat::HevcMp4
+            | TargetVideoFormat::HevcLosslessMkv => "_hevc",
+            TargetVideoFormat::Av1Mp4 => "_av1",
+            TargetVideoFormat::Av2Mp4 => "_av2",
+            TargetVideoFormat::VvcMp4 => "_vvc",
+            TargetVideoFormat::Ffv1Mkv => "_ffv1",
+            TargetVideoFormat::Gif => "_gif",
+            TargetVideoFormat::Ignored | TargetVideoFormat::Skip => "",
+        }
+    } else {
+        ""
+    };
+    format!("{stem}{suffix}.{ext}")
+}
+
 /// Automatically convert video with caching.
 ///
 /// # Errors
@@ -1024,6 +1019,8 @@ pub fn auto_convert_with_cache(
     config: &ConversionConfig,
     cache: Option<&AnalysisCache>,
 ) -> Result<ConversionOutput> {
+    use foundation::delivery_codec_strategy::{FastVidOriginal, OriginalProbe, probe_original};
+    use foundation::image_detection::DetectedFormat;
     let span = tracing::info_span!("video_conversion", file = %input.display());
     let _enter = span.enter();
 
@@ -1059,11 +1056,22 @@ pub fn auto_convert_with_cache(
                 input.display()
             ))
         })?;
-    if detected_input_format == foundation::image_detection::DetectedFormat::GIF
-        && !foundation::media_meta_utils::gif_has_displayed_motion(input).map_err(|err| {
-            VidQualityError::ConversionError(format!("GIF motion verification failed: {err}"))
-        })?
-    {
+    let regular = match detected_input_format {
+        DetectedFormat::GIF
+        | DetectedFormat::MOV
+        | DetectedFormat::MP4
+        | DetectedFormat::MKV
+        | DetectedFormat::WEBM
+        | DetectedFormat::Unknown(_) => probe_original(
+            FastVidOriginal::AppleVid,
+            input,
+            config.apple_compat()
+                || !config.codec.supports_lossless_archival_mkv()
+                || foundation::delivery_codec_strategy::exclude_regular(),
+        )?,
+        _ => OriginalProbe::Outside,
+    };
+    if matches!(regular, OriginalProbe::StaticGif) {
         return ignored_static_output(
             input,
             "GIF has no displayed motion; use IMG",
@@ -1071,8 +1079,10 @@ pub fn auto_convert_with_cache(
         );
     }
 
-    // Skip Live Photos in Apple compat mode
-    if config.apple_compat() && foundation::live_photo::is_live(input) {
+    // A component of a Live Photo is never an independent original delivery.
+    if (config.apple_compat() || !matches!(regular, OriginalProbe::Outside))
+        && foundation::live_photo::LivePhotoScan::default().is_live(input)?
+    {
         let reason = "Live Photo Audit: Asset skipped in Apple Compatibility mode to preserve paired HEIC/MOV association and avoid sidecar fragmentation.";
         foundation::progress_mode::video_skipped(input, reason);
 
@@ -1114,6 +1124,41 @@ pub fn auto_convert_with_cache(
             blake3: None,
             ignored: false,
         });
+    }
+    let keep_original = |reason: &str| -> Result<ConversionOutput> {
+        let copied = foundation::copy_original_on_skip(
+            input,
+            config.output_dir.as_deref(),
+            config.base_dir.as_deref(),
+        )
+        .map_err(|err| VidQualityError::GeneralError(err.to_string()))?;
+        retained_output(input, copied.as_deref().or(Some(input)), reason)
+    };
+    if let OriginalProbe::Eligible(kind) | OriginalProbe::Lossless(kind) = regular {
+        if foundation::delivery_codec_strategy::exclude_regular() {
+            return ignored_static_output(input, "Covered by regular VID", None);
+        }
+        let encode = matches!(regular, OriginalProbe::Lossless(_));
+        if encode && !config.codec.supports_lossless_archival_mkv() {
+            return keep_original(
+                "Distribution cannot preserve this lossless source. Original retained",
+            );
+        }
+        if let Some(result) =
+            foundation::image::vid_delivery::advanced::deliver(input, config, kind, encode)?
+        {
+            return Ok(result);
+        }
+        return keep_original(if encode {
+            "No smaller verified lossless MOV delivery. Original retained"
+        } else {
+            "Verified VID original retained in place or with its companions"
+        });
+    }
+    if foundation::ffprobe::validate_hevc_quicktime_mov(input).map_err(|err| {
+        VidQualityError::ConversionError(format!("MOV original verification failed: {err}"))
+    })? {
+        return keep_original("Legacy HEVC MOV retained without transcoding");
     }
     let mut detection = crate::detection_api::detect_video_with_cache(input, cache)?;
 
@@ -1297,7 +1342,7 @@ pub fn auto_convert_with_cache(
     }
 
     // Short clips may over-report frame_count on first pass; refresh sparse structural signals
-    // before static isolation (matches `determine_strategy_with_apple_compat` refresh path).
+    // before static isolation.
     if detection.pkt_sizes.len() < 3 || detection.pts_deltas.len() < 3 {
         detection = crate::detection_api::detect_video_with_cache(input, cache).map_err(|err| {
             let message = format!(
@@ -1311,6 +1356,23 @@ pub fn auto_convert_with_cache(
             VidQualityError::ConversionError(message)
         })?;
         detection.file_path = input.display().to_string();
+    }
+
+    // WebM often omits nb_frames. Multiple decoded pictures prove motion
+    // eligibility but the sampled frame count must never become a duration.
+    if detection.frame_count.is_none_or(|n| n <= 1)
+        && detection.frame_types.len() >= 2
+        && matches!(
+            detected_input_format,
+            foundation::image_detection::DetectedFormat::MOV
+                | foundation::image_detection::DetectedFormat::MP4
+                | foundation::image_detection::DetectedFormat::MKV
+                | foundation::image_detection::DetectedFormat::WEBM
+        )
+    {
+        let reason = foundation::image::special_media::video_retention(input, &detection)
+            .map_err(|e| VidQualityError::ConversionError(e.to_string()))?;
+        return keep_original(reason.unwrap_or("Multiple frames decoded but the total frame count could not be confirmed. Original retained"));
     }
 
     // --- Strict Animated Isolation: Ignore static images in vid ---
@@ -1330,45 +1392,102 @@ pub fn auto_convert_with_cache(
         return ignored_static_output(input, reason, ignore_class);
     }
 
-    // Warn about dynamic HDR metadata that will be stripped during re-encode
-    if detection.flags.hdr.is_dolby_vision {
-        if foundation::is_dovi_tool_available() {
-            foundation::log_detail!(
-                foundation::infra::static_logs::messages::DOLBY_VISION_DETECTED
-            );
-        } else {
-            foundation::log_static!(
-                warn,
-                foundation::infra::static_logs::messages::DOVI_TOOL_MISSING
-            );
-            foundation::log_hint!(
-                "Install dovi_tool to preserve DV metadata: cargo install dovi_tool",
-            );
-        }
+    let playback = flat_animation_playback(input)
+        .map_err(|e| VidQualityError::ConversionError(e.to_string()))?;
+    if let Some(reason) = playback.retention() {
+        return keep_original(reason);
     }
-    if detection.flags.hdr.is_hdr10_plus {
-        foundation::log_static!(
-            warn,
-            foundation::infra::static_logs::messages::HDR10PLUS_TOOL_MISSING
+    if detection.is_hdr()
+        && !foundation::delivery_codec_strategy::advanced_regular_policy().special_media
+    {
+        return keep_original("Special media processing disabled. HDR original retained");
+    }
+    if detection.flags.hdr.is_dolby_vision && !foundation::is_dovi_tool_available() {
+        return keep_original("Dolby Vision dynamic metadata tool unavailable. Original retained");
+    }
+    if (detection.is_hdr() && config.codec != SelectedCodec::Hevc)
+        || (detection.should_preserve_high_bit_depth()
+            && should_delegate_to_animated_mp4_matched(input, &detection)?)
+    {
+        return keep_original(
+            "Selected encoder or animation preprocessing cannot preserve HDR or bit depth. Original retained",
         );
     }
 
     detection.file_path = input.display().to_string();
 
-    let strategy = determine_strategy_with_apple_compat(
+    let mut strategy = strategy_for_format(
         &detection,
         input,
         config.apple_compat(),
         config.force(),
         config.codec,
+        Some(&detected_input_format),
+        playback,
     );
 
+    let removal_requested = config.should_delete_original()
+        || std::env::var_os("PEMIA_VERIFY_IN_PLACE_REMOVAL").is_some()
+        || std::env::var_os("PEMIA_ADVANCED_DELETE_SOURCE").is_some();
+    let small_movie = matches!(
+        strategy.target,
+        TargetVideoFormat::HevcMov | TargetVideoFormat::HevcMp4 | TargetVideoFormat::Av1Mp4
+    ) && matches!(
+        detected_input_format,
+        DetectedFormat::MOV | DetectedFormat::MP4 | DetectedFormat::MKV | DetectedFormat::WEBM
+    ) && detection.width.zip(detection.height).is_some_and(|(w, h)| {
+        foundation::video_explorer::ssim_calculator::cambi_resolution_issue(w, h).is_some()
+    });
+    let small_lossy = small_movie
+        && !strategy.lossless
+        && config.ultimate_mode()
+        && detection.compression != crate::detection_api::CompressionType::Lossless
+        && foundation::delivery_codec_strategy::advanced_allows_lossy()
+        && !removal_requested
+        && !detection.is_hdr()
+        && matches!(detection.pix_fmt.as_str(), "yuv420p" | "yuv420p10le")
+        && detection.width.zip(detection.height).is_some_and(|(w, h)| {
+            foundation::video_explorer::ssim_calculator::small_movie_guard_supported(w, h)
+        });
+    if small_lossy {
+        foundation::log_detail!(
+            "Small SDR movie: retain original and check every frame with mirrored CAMBI and native luma contours"
+        );
+    }
+    let small_exact = small_movie && !small_lossy;
+    if small_exact {
+        if matches!(
+            strategy.target,
+            TargetVideoFormat::HevcMov | TargetVideoFormat::HevcMp4
+        ) && detection
+            .width
+            .zip(detection.height)
+            .is_some_and(|(w, h)| w.min(h) < 16 || !w.is_multiple_of(2) || !h.is_multiple_of(2))
+        {
+            return keep_original(
+                "Exact 4:2:0 HEVC requires even dimensions of at least 16 pixels. Original retained without resizing",
+            );
+        }
+        if removal_requested {
+            return keep_original(
+                "CAMBI unsupported at this size. Decoded-sample verification requires retaining the original. Disable source removal to try it",
+            );
+        }
+        strategy.lossless = true;
+        strategy.crf = 0.0;
+        strategy.reason = "CAMBI unsupported at this size. Require exact decoded samples and timing. Original retained".into();
+    }
+
     log_detail!(&format!(
-        "Conversion strategy determined for {}: Target={}, Reason={}, CRF={:.1}, Lossless={}",
+        "Conversion strategy determined for {}: Target={}, Reason={}, CRF={}, Lossless={}",
         input.display(),
         strategy.target.extension(),
         strategy.reason,
-        strategy.crf,
+        if strategy.lossless {
+            "not applicable".to_owned()
+        } else {
+            format!("{:.1}", strategy.crf)
+        },
         strategy.lossless
     ));
 
@@ -1382,6 +1501,43 @@ pub fn auto_convert_with_cache(
         return Err(VidQualityError::GeneralError(e.to_string()));
     }
 
+    if detection.compression == crate::detection_api::CompressionType::Lossless
+        && !config.codec.supports_lossless_archival_mkv()
+    {
+        return keep_original(
+            "Distribution cannot preserve this lossless source. Original retained",
+        );
+    }
+    if detection.should_preserve_high_bit_depth() && strategy.target == TargetVideoFormat::Gif {
+        return keep_original(
+            "GIF cannot preserve high bit depth or HDR video color. Original retained",
+        );
+    }
+    let lossless_only =
+        !foundation::delivery_codec_strategy::advanced_allows_lossy() || removal_requested;
+    if strategy.target == TargetVideoFormat::HevcLosslessMkv
+        && std::env::var_os("PEMIA_ADVANCED_PHOTOS").is_some()
+    {
+        return keep_original("Lossless MKV requires local delivery. Original retained");
+    }
+    if strategy.target != TargetVideoFormat::Skip && lossless_only {
+        if !small_exact && !has_exact_video_route(&strategy) {
+            return keep_original(
+                "This route can change samples. Lossy encoding requires explicit consent and retained sources",
+            );
+        }
+        if should_delegate_to_animated_mp4_matched(input, &detection)? {
+            return keep_original(
+                "Animated preprocessing cannot prove exact samples and timing. Original retained",
+            );
+        }
+    }
+    // Avoid another presentation probe (up to 300 packets) for policy-only retention.
+    if let Some(reason) = foundation::image::special_media::video_retention(input, &detection)
+        .map_err(|e| VidQualityError::ConversionError(e.to_string()))?
+    {
+        return keep_original(reason);
+    }
     if strategy.target == TargetVideoFormat::Skip {
         foundation::progress_mode::video_skipped(input, &strategy.reason);
 
@@ -1409,6 +1565,10 @@ ignored: false,
 });
     }
 
+    let removal_input = config
+        .should_delete_original()
+        .then(|| foundation::pipeline::verification::FinalInputObservation::capture(input))
+        .transpose()?;
     let output_dir = foundation::media_conversion_gate::resolve_output_dir_for_delivery(
         input,
         config.base_dir.as_deref(),
@@ -1417,19 +1577,22 @@ ignored: false,
 
     std::fs::create_dir_all(&output_dir)?;
 
-    let stem = foundation::media_conversion_gate::output_stem_for_delivery(input);
-    let target_ext = strategy.target.extension();
-    let input_ext = foundation::media_conversion_gate::path_extension_label(input);
     // GIF as source has no Apple compatibility issue; use the already-sniffed codec, not its suffix.
     let source_is_gif = content_codec == Some(foundation::quality_matcher::SourceCodec::Gif);
 
-    let output_path = if input_ext.eq_ignore_ascii_case(target_ext)
-        || (config.apple_compat() && input_ext.eq_ignore_ascii_case("mov"))
-    {
-        output_dir.join(format!("{stem}_hevc.{target_ext}"))
-    } else {
-        output_dir.join(format!("{stem}.{target_ext}"))
-    };
+    let separate_output = config.output_dir.is_some()
+        && !config.in_place()
+        && input
+            .parent()
+            .and_then(|p| p.canonicalize().ok())
+            .zip(output_dir.canonicalize().ok())
+            .is_some_and(|(source, dest)| source != dest);
+    let output_path = output_dir.join(delivery_filename(
+        input,
+        strategy.target,
+        config.apple_compat(),
+        separate_output,
+    ));
     let output_path = foundation::conversion::reserve_output_path(input, &output_path);
     foundation::conversion::validate_output_path(&output_path, config.base_dir.as_deref())
         .map_err(VidQualityError::ConversionError)?;
@@ -1474,7 +1637,23 @@ ignored: false,
         strategy.reason
     ));
 
-    let (output_size, final_crf, attempts, explore_result_opt) = match strategy.target {
+    let allow_static = config.allow_hdr10plus_static_fallback() && !lossless_only;
+    let static_fallback;
+    let (pre_metadata_size, final_crf, attempts, explore_result_opt) = match strategy.target {
+        _ if small_exact => {
+            static_fallback = false;
+            if !foundation::image::vid_delivery::lossless_mov::encode_exact_movie(
+                input,
+                &temp_path,
+                strategy.target,
+                config.archive_mode(),
+            )? {
+                return keep_original(
+                    "CAMBI unsupported at this size and exact encoding cannot preserve these tracks. Original retained",
+                );
+            }
+            (std::fs::metadata(&temp_path)?.len(), 0.0, 0, None)
+        }
         TargetVideoFormat::Ignored => {
             return Err(VidQualityError::GeneralError(
                 "Unexpected Ignored target reached in conversion flow".to_string(),
@@ -1503,7 +1682,7 @@ ignored: false,
                     input, &detection, strategy, task, 0.0, 0, cache,
                 );
             }
-            let size = execute_lossless(
+            let (size, downgraded) = execute_lossless(
                 &detection,
                 &temp_path,
                 config.child_threads,
@@ -1520,14 +1699,16 @@ ignored: false,
                     } else {
                         foundation::delivery_codec_strategy::EncoderModeFlags::empty()
                     },
-                config.allow_hdr10plus_static_fallback(),
+                allow_static,
             )?;
+            static_fallback = downgraded;
             (size, 0.0, 0, None)
         }
         TargetVideoFormat::Gif => {
-            let result = crate::animated_image::convert_to_gif_apple_compat(
+            let result = crate::animated_image::convert_to_gif_with_playback(
                 input,
                 &convert_options_from_config(config),
+                playback,
             )?;
 
             if result.outcome() != foundation::conversion::Outcome::Converted {
@@ -1621,11 +1802,12 @@ ignored: false,
                         input.display()
                     ),
                 );
-                let initial_crf = calculate_matched_crf(&detection, &config.codec)?;
+                let (initial_crf, source) = measured_crf(input, &detection, config.codec)?;
                 let task = crate::animated_image::convert_to_mp4_matched(
                     input,
                     &convert_options,
                     initial_crf,
+                    source,
                     animated_raster_has_alpha(input),
                 )?;
                 let (final_crf, exploration_attempts) = if task.skipped || !task.success {
@@ -1662,15 +1844,13 @@ ignored: false,
                 );
             }
 
-            let vf_args = foundation::get_ffmpeg_dimension_args(
-                detection.width.ok_or_else(|| {
-                    anyhow::anyhow!("ffprobe returned no width for {}", detection.file_path)
-                })?,
-                detection.height.ok_or_else(|| {
-                    anyhow::anyhow!("ffprobe returned no height for {}", detection.file_path)
-                })?,
-                false,
-            );
+            let width = detection
+                .width
+                .ok_or_else(|| anyhow::anyhow!("ffprobe returned no width"))?;
+            let height = detection
+                .height
+                .ok_or_else(|| anyhow::anyhow!("ffprobe returned no height"))?;
+            let vf_args = foundation::get_ffmpeg_dimension_args(width, height, false);
             let input_path = Path::new(&detection.file_path);
 
             // Log media info to log file only (for SSIM/quality context); not shown on terminal.
@@ -1703,6 +1883,17 @@ ignored: false,
                 .map_err(VidQualityError::ConversionError)?;
 
             let ultimate = flag_mode.is_ultimate();
+            if ultimate
+                && !small_lossy
+                && let Some(reason) =
+                    foundation::video_explorer::ssim_calculator::cambi_resolution_issue(
+                        width, height,
+                    )
+            {
+                return keep_original(&format!(
+                    "{reason} Skipped before encoding. Original retained"
+                ));
+            }
 
             let use_gpu = config.use_gpu();
             if !use_gpu {
@@ -1720,7 +1911,7 @@ ignored: false,
                 }
             }
 
-            let predicted_crf = calculate_matched_crf(&detection, &config.codec)?;
+            let (predicted_crf, source) = measured_crf(input, &detection, config.codec)?;
             let warm_start_crf = if let Some(hint) = detection.precision.last_best_crf {
                 foundation::log_hint!(&format!(
                     "Warm Start: Utilizing cached CRF hint ({hint:.1}) for accelerated anchor search"
@@ -1753,9 +1944,9 @@ ignored: false,
                 predicted_crf,
                 search_crf
             ));
-            let dv_rpu = prepare_dv_rpu(&detection);
-            let hdr10plus =
-                prepare_hdr10plus_metadata(&detection, config.allow_hdr10plus_static_fallback())?;
+            let dv_rpu = prepare_dv_rpu(&detection)?;
+            let hdr10plus = prepare_hdr10plus_metadata(&detection, allow_static)?;
+            static_fallback = detection.flags.hdr.is_hdr10_plus && hdr10plus.is_none();
             let hdr_x265_params = build_hevc_x265_extra_params(
                 &detection,
                 hdr_pix_fmt(&detection),
@@ -1780,6 +1971,8 @@ ignored: false,
                 .codec
                 .explore_with_gpu(&foundation::GpuSearchRequest {
                     input: input.to_path_buf(),
+                    source,
+                    prepared_input: None,
                     output: temp_path.clone(),
                     vf_args,
                     baseline_crf: search_crf,
@@ -1811,93 +2004,110 @@ ignored: false,
                 foundation::log_detail!(log_line);
             }
 
-            // --- Explore phase: quality/SSIM or size did not meet target; decide whether to keep or discard output. ---
-            if !explore_result.pipeline_acceptable(config.match_quality(), config.explore_smaller())
-                && (config.match_quality() || config.explore_smaller())
+            // Refuse missing or failed quality evidence before either publication path.
+            let quality_required =
+                config.match_quality() || explore_result.uses_ultimate_quality_contract();
+            let quality_block = explore_result.perceptual_quality_failed()
+                || explore_result.measured_quality_rejection()
+                || (quality_required && !explore_result.perceptual_quality_met())
+                || explore_result.enhanced_verify_fail_reason.is_some();
+            if quality_block
+                || ((quality_required || config.explore_smaller())
+                    && !explore_result
+                        .pipeline_acceptable(quality_required, config.explore_smaller()))
             {
                 let decision =
                     ExploreGateRejectionDecision::inspect_and_log(input, &explore_result);
-                decision.emit(input);
 
-                // Keep/discard by exact video + audio packet payload; total size is reporting only.
-                if foundation::should_keep_apple_fallback_hevc_output(
-                    foundation::AppleFallbackKeepRequest {
-                        codec_str: detection.codec.as_str(),
-                        input_pure_media_size: explore_result.input_pure_media_size,
-                        output_pure_media_size: explore_result.output_pure_media_size,
-                        flags: foundation::AppleFallbackFlags {
-                            outcome: foundation::AppleOutcomeFlags {
-                                allow_size_tolerance: config.allow_size_tolerance(),
-                            },
-                            context: foundation::AppleContextFlags {
-                                apple_compat: config.apple_compat(),
-                                source_is_gif,
-                                ultimate_explore: explore_result.ultimate_mode,
+                // Compatibility fallback still requires measured quality and a final payload size check.
+                if !quality_block
+                    && explore_result.measured_size_rejection()
+                    && foundation::should_keep_apple_fallback_hevc_output(
+                        foundation::AppleFallbackKeepRequest {
+                            codec_str: detection.codec.as_str(),
+                            input_pure_media_size: explore_result.input_pure_media_size,
+                            output_pure_media_size: explore_result.output_pure_media_size,
+                            flags: foundation::AppleFallbackFlags {
+                                outcome: foundation::AppleOutcomeFlags {
+                                    allow_size_tolerance: config.allow_size_tolerance(),
+                                },
+                                context: foundation::AppleContextFlags {
+                                    apple_compat: config.apple_compat(),
+                                    source_is_gif,
+                                    ultimate_explore: explore_result.ultimate_mode,
+                                },
                             },
                         },
-                    },
-                ) {
+                    )
+                {
                     foundation::media_conversion_gate::apple_compat_fallback_audit(
                         "apple_compat_hevc_quality",
                         input,
                         format!(
-                            "keeping best-effort HEVC (CRF {:.1}, {} iters) despite missing quality/size targets",
+                            "checking best-effort HEVC (CRF {:.1}, {} iters) against the delivery policy",
                             explore_result.optimal_crf, explore_result.iterations
                         ),
                     );
-                    if !foundation::conversion::commit_temp_to_output_with_metadata(
+                    let output_size = match commit_video_candidate(
                         &temp_path,
                         &output_path,
-                        config.force(),
-                        Some(input),
+                        config,
+                        input,
+                        static_fallback,
+                        &strategy,
                     )? {
-                        return Ok(concurrent_output_skip_conversion_output(
+                        VideoCommit::Published(size) => size,
+                        VideoCommit::SizeRejected(reason) => return keep_original(&reason),
+                        VideoCommit::Existing => return Ok(concurrent_output_skip_conversion_output(
                             input,
                             &detection,
                             ConversionStrategy {
                                 target: hevc_delivery_target(config.apple_compat()),
-                                reason: "Apple compat fallback: best-effort HEVC kept (quality/size below target)".to_string(),
+                                reason: "Apple compat fallback: best-effort HEVC passed delivery checks".to_string(),
                                 command: String::new(),
                                 preserve_audio: detection.flags.streams.has_audio,
                                 crf: explore_result.optimal_crf,
                                 lossless: false,
                             },
-                        ));
-                    }
+                        )),
+                    };
                     return Ok(ConversionOutput {
-input_path: input.display().to_string(),
-output_path: output_path.display().to_string(),
-strategy: ConversionStrategy {
-target: hevc_delivery_target(config.apple_compat()),
-reason: "Apple compat fallback: best-effort HEVC kept (quality/size below target)".to_string(),
-command: String::new(),
-preserve_audio: detection.flags.streams.has_audio,
-crf: explore_result.optimal_crf,
-lossless: false,
-},
-input_size: detection.file_size,
-output_size: explore_result.output_size,
-size_ratio: {
-let ratio = Rational::from((explore_result.output_size, detection.file_size.max(1)));
-ratio.to_f64()
-},
-success: true,
-message: format!(
-"Apple compat fallback: kept best-effort output (CRF {:.1}, {} iters); quality/size below target — file is HEVC and importable",
-explore_result.optimal_crf,
-explore_result.iterations
-),
-final_crf: explore_result.optimal_crf,
-exploration_attempts: u8::try_from(explore_result.iterations).map_err(|_| {
-VidQualityError::ConversionError(format!(
-"Exploration iteration limit exceeded ({} > 255) for {}",
-explore_result.iterations,
-input.display()
-))
-})?,
-blake3: None,
-ignored: false,
-});
+                        input_path: input.display().to_string(),
+                        output_path: output_path.display().to_string(),
+                        strategy: ConversionStrategy {
+                            target: hevc_delivery_target(config.apple_compat()),
+                            reason:
+                                "Apple compat fallback: best-effort HEVC passed delivery checks"
+                                    .to_string(),
+                            command: String::new(),
+                            preserve_audio: detection.flags.streams.has_audio,
+                            crf: explore_result.optimal_crf,
+                            lossless: false,
+                        },
+                        input_size: detection.file_size,
+                        output_size,
+                        size_ratio: {
+                            let ratio = Rational::from((output_size, detection.file_size.max(1)));
+                            ratio.to_f64()
+                        },
+                        success: true,
+                        message: format!(
+                            "Apple compat fallback: kept best-effort output (CRF {:.1}, {} iters); quality and payload checks passed",
+                            explore_result.optimal_crf, explore_result.iterations
+                        ),
+                        final_crf: explore_result.optimal_crf,
+                        exploration_attempts: u8::try_from(explore_result.iterations).map_err(
+                            |_| {
+                                VidQualityError::ConversionError(format!(
+                                    "Exploration iteration limit exceeded ({} > 255) for {}",
+                                    explore_result.iterations,
+                                    input.display()
+                                ))
+                            },
+                        )?,
+                        blake3: None,
+                        ignored: false,
+                    });
                 }
 
                 foundation::media_conversion_gate::delivery_remove_file_or_audit(
@@ -1912,6 +2122,15 @@ ignored: false,
                 )
                 .map_err(|e| VidQualityError::GeneralError(e.to_string()))?;
 
+                if !decision.failed {
+                    record_no_candidate(
+                        input,
+                        detection.file_size,
+                        explore_result.measured_size_rejection(),
+                    )?;
+                    foundation::progress_mode::video_skipped(input, &decision.message);
+                }
+                decision.emit_summary();
                 return decision.into_output(input, &detection, &explore_result);
             }
 
@@ -1943,6 +2162,59 @@ ignored: false,
         }
     };
 
+    // Verify temp file exists before commit
+    if !temp_path.exists() {
+        foundation::media_conversion_gate::delivery_api_path_fallback_audit(
+            "temp_missing_before_commit",
+            input,
+            format!(
+                "temp output missing before commit ({})",
+                temp_path.display()
+            ),
+        );
+        return Err(VidQualityError::ConversionError(format!(
+            "Temp file not found: {}",
+            temp_path.display()
+        )));
+    }
+
+    let output_size = match commit_video_candidate(
+        &temp_path,
+        &output_path,
+        config,
+        input,
+        static_fallback,
+        &strategy,
+    )
+    .map_err(|e| {
+        VidQualityError::ConversionError(format!(
+            "Commit failed: {} (temp: {}, output: {})",
+            e,
+            temp_path.display(),
+            output_path.display()
+        ))
+    })? {
+        VideoCommit::Published(size) => size,
+        VideoCommit::SizeRejected(reason) => return keep_original(&reason),
+        VideoCommit::Existing => {
+            log_detail!("Output was created concurrently, skipping overwrite");
+            return Ok(concurrent_output_skip_conversion_output(
+                input, &detection, strategy,
+            ));
+        }
+    };
+
+    let metadata_delta =
+        foundation::video_explorer::detect_metadata_size(pre_metadata_size, output_size);
+    if metadata_delta > 0 {
+        foundation::log_detail!(&format!("Metadata: +{metadata_delta} bytes"));
+    }
+    let size_ratio = {
+        let ratio = Rational::from((output_size, detection.file_size.max(1)));
+        ratio.to_f64()
+    };
+
+    // Only published and verified candidates may seed the next search.
     let cache_exact_hint = success_status_for_cache(
         strategy.target,
         explore_result_opt.as_ref(),
@@ -1988,340 +2260,27 @@ ignored: false,
         }
     }
 
-    // Verify temp file exists before commit
-    if !temp_path.exists() {
-        foundation::media_conversion_gate::delivery_api_path_fallback_audit(
-            "temp_missing_before_commit",
-            input,
-            format!(
-                "temp output missing before commit ({})",
-                temp_path.display()
-            ),
-        );
-        return Err(VidQualityError::ConversionError(format!(
-            "Temp file not found: {}",
-            temp_path.display()
-        )));
-    }
-
-    if !foundation::conversion::commit_temp_to_output_with_metadata(
-        &temp_path,
-        &output_path,
-        config.force(),
-        Some(input),
-    )
-    .map_err(|e| {
-        VidQualityError::ConversionError(format!(
-            "Commit failed: {} (temp: {}, output: {})",
-            e,
-            temp_path.display(),
-            output_path.display()
-        ))
-    })? {
-        log_detail!("Output was created concurrently, skipping overwrite");
-        return Ok(concurrent_output_skip_conversion_output(
-            input,
-            &detection,
-            strategy.clone(),
-        ));
-    }
-
-    if let Some(ref result) = explore_result_opt {
-        let quality_block = if config.match_quality() {
-            !result.perceptual_quality_met()
-        } else {
-            result.perceptual_quality_failed()
-        };
-        if quality_block {
-            let decision = FinalQualityGateFailureDecision::inspect_and_log(input, result);
-
-            // Only keep best-effort HEVC when source is Apple-incompatible (AV1/VP9/VVC/AV2).
-            if config.apple_compat()
-                && !source_is_gif
-                && foundation::is_apple_incompatible_video_codec(detection.codec.as_str())
-            {
-                foundation::media_conversion_gate::apple_compat_fallback_audit(
-                    "apple_compat_hevc_quality",
-                    input,
-                    "quality below target; keeping best-effort HEVC for iOS import",
-                );
-                foundation::log_detail!(&format!(
-                    "Keeping best-effort output: last attempt CRF {:.1} ({} iterations), file is HEVC and importable",
-                    result.optimal_crf, result.iterations
-                ));
-                return Ok(ConversionOutput {
-                    input_path: input.display().to_string(),
-                    output_path: output_path.display().to_string(),
-                    strategy: ConversionStrategy {
-                        target: hevc_delivery_target(config.apple_compat()),
-                        reason:
-                            "Apple compat fallback: best-effort HEVC kept (quality below target)"
-                                .to_string(),
-                        command: String::new(),
-                        preserve_audio: detection.flags.streams.has_audio,
-                        crf: result.optimal_crf,
-                        lossless: false,
-                    },
-                    input_size: detection.file_size,
-                    output_size: result.output_size,
-                    size_ratio: {
-                        let ratio =
-                            Rational::from((result.output_size, detection.file_size.max(1)));
-                        ratio.to_f64()
-                    },
-                    success: true,
-                    message: format!(
-                        "Apple compat fallback: kept best-effort output (CRF {:.1}, {} iters); {} below target — file is HEVC and importable",
-                        result.optimal_crf, result.iterations, decision.quality_summary
-                    ),
-                    final_crf: result.optimal_crf,
-                    exploration_attempts: u8::try_from(result.iterations).map_err(|_| {
-                        VidQualityError::ConversionError(format!(
-                            "Exploration iteration limit exceeded ({} > 255) for {}",
-                            result.iterations,
-                            input.display()
-                        ))
-                    })?,
-                    blake3: None,
-                    ignored: false,
-                });
-            }
-
-            if output_path.exists() {
-                let cleanup_ctx = if result.uses_ultimate_quality_contract() {
-                    "3D quality gate cleanup"
-                } else {
-                    "low MS-SSIM cleanup"
-                };
-                cleanup_output_file(&output_path, cleanup_ctx);
-                foundation::log_detail!(&format!(
-                    "↳ Discarded output: {} below target/floor",
-                    decision.quality_summary
-                ));
-            }
-            if temp_path.exists() {
-                let cleanup_ctx = if result.uses_ultimate_quality_contract() {
-                    "temporary output cleanup after 3D gate failure"
-                } else {
-                    "temporary output cleanup after low MS-SSIM"
-                };
-                cleanup_output_file(&temp_path, cleanup_ctx);
-            }
-
-            foundation::copy_on_skip_or_fail(
-                input,
-                config.output_dir.as_deref(),
-                config.base_dir.as_deref(),
-                false,
-            )
-            .map_err(|e| VidQualityError::GeneralError(e.to_string()))?;
-
-            return decision.into_failed_output(input, &detection, result);
-        }
-    }
-
-    let pre_metadata_size = output_size;
-
-    let actual_output_size =
-        foundation::media_conversion_gate::delivery_output_file_len_or_estimate(
-            &output_path,
-            output_size,
-        );
-
-    let metadata_delta =
-        foundation::video_explorer::detect_metadata_size(pre_metadata_size, actual_output_size);
-
-    let verify_result = foundation::verify_strict_pure_media_paths(
-        input,
-        &output_path,
-        config.allow_size_tolerance(),
-    )
-    .map_err(|err| {
-        VidQualityError::ConversionError(format!(
-            "Strict pure-media verification failed for {} -> {}: {err}",
-            input.display(),
-            output_path.display()
-        ))
-    })?;
-
-    if metadata_delta > 0
-        || verify_result.output_container_overhead
-            > foundation::constants::CONTAINER_OVERHEAD_REPORT_THRESHOLD
-    {
-        foundation::log_detail!(&format!(" Metadata: +{metadata_delta} bytes"));
-        foundation::log_detail!(&format!(
-            "{} Container/metadata overhead: {} bytes",
-            foundation::modern_ui::symbols::pick("📦", "[PKG]"),
-            verify_result.output_container_overhead,
-        ));
-    }
-
-    let pure_media_within_tolerance = verify_result.pure_media_compressed;
-
-    // --- require_compression phase: primary decision by exact video + audio packet payload. ---
-    if config.require_compression() && !pure_media_within_tolerance {
-        foundation::media_conversion_gate::delivery_api_path_fallback_audit(
-            "compression_requirement_failed",
-            input,
-            format!(
-                "pure media {} → {} ({:+.1}%)",
-                foundation::format_bytes(verify_result.input_pure_media_size),
-                foundation::format_bytes(verify_result.output_pure_media_size),
-                verify_result.pure_media_size_change_percent()
-            ),
-        );
-        log_detail!(&format!(
-            "total-file diagnostic: {} -> {} ({:+.1}%), container_overhead_diff={:+}B",
-            foundation::format_bytes(detection.file_size),
-            foundation::format_bytes(actual_output_size),
-            verify_result.total_size_change_percent(),
-            verify_result.container_overhead_diff
-        ));
-        foundation::log_detail!(&format!(
-            "{} Original file PROTECTED",
-            foundation::modern_ui::symbols::SHIELD
-        ));
-
-        // Apple-compat fallback uses the same pure-media payload contract.
-        if foundation::should_keep_apple_fallback_hevc_output(
-            foundation::AppleFallbackKeepRequest {
-                codec_str: detection.codec.as_str(),
-                input_pure_media_size: verify_result.input_pure_media_size,
-                output_pure_media_size: verify_result.output_pure_media_size,
-                flags: foundation::AppleFallbackFlags {
-                    outcome: foundation::AppleOutcomeFlags {
-                        allow_size_tolerance: config.allow_size_tolerance(),
-                    },
-                    context: foundation::AppleContextFlags {
-                        apple_compat: config.apple_compat(),
-                        source_is_gif,
-                        ultimate_explore: config.ultimate_mode(),
-                    },
-                },
-            },
-        ) {
-            foundation::media_conversion_gate::apple_compat_fallback_audit(
-                "apple_compat_hevc_compression",
-                input,
-                "pure-media compression check failed; keeping best-effort HEVC",
-            );
-            foundation::log_detail!(&format!(
-                "Keeping best-effort output: last attempt CRF {final_crf:.1} ({attempts} iterations), file is HEVC and importable"
-            ));
-            return Ok(ConversionOutput {
-                input_path: input.display().to_string(),
-                output_path: output_path.display().to_string(),
-                strategy: ConversionStrategy {
-                    target: hevc_delivery_target(config.apple_compat()),
-                    reason:
-                        "Apple compat fallback: best-effort HEVC kept (compression check failed)"
-                            .to_string(),
-                    command: String::new(),
-                    preserve_audio: detection.flags.streams.has_audio,
-                    crf: final_crf,
-                    lossless: false,
-                },
-                input_size: detection.file_size,
-                output_size: actual_output_size,
-                size_ratio: Rational::from((actual_output_size, detection.file_size.max(1)))
-                    .to_f64(),
-                success: true,
-                message: format!(
-                    "Apple compat fallback: kept best-effort output (CRF {final_crf:.1}, {attempts} iters); pure-media compression check failed, but file is HEVC and importable"
-                ),
-                final_crf,
-                exploration_attempts: attempts,
-                blake3: None,
-                ignored: false,
-            });
-        }
-
-        if output_path.exists() {
-            cleanup_output_file(&output_path, "compression failure cleanup");
-            foundation::log_detail!(&format!(
-                "↳ Discarded output: pure media increased to {} ({:+.1}%)",
-                foundation::format_bytes(verify_result.output_pure_media_size),
-                verify_result.pure_media_size_change_percent()
+    if let Some(source) = removal_input {
+        let delivered =
+            foundation::pipeline::verification::FinalInputObservation::capture(&output_path)?;
+        if !has_exact_video_route(&strategy)
+            || !foundation::live_photo::find_live_companions(input)?.is_empty()
+        {
+            return Err(VidQualityError::ConversionError(
+                "Source removal requires a standalone lossless video".into(),
             ));
         }
-        if temp_path.exists() {
-            cleanup_output_file(
-                &temp_path,
-                "temporary output cleanup after compression failure",
-            );
-        }
-
-        foundation::copy_on_skip_or_fail(
-            input,
-            config.output_dir.as_deref(),
-            config.base_dir.as_deref(),
-            false,
-        )
-        .map_err(|e| VidQualityError::GeneralError(e.to_string()))?;
-
-        return Ok(ConversionOutput {
-            input_path: input.display().to_string(),
-            output_path: input.display().to_string(),
-            strategy: ConversionStrategy {
-                target: TargetVideoFormat::Skip,
-                reason: format!(
-                    "Compression target not met: pure media {} → {} ({:+.1}%)",
-                    foundation::format_bytes(verify_result.input_pure_media_size),
-                    foundation::format_bytes(verify_result.output_pure_media_size),
-                    verify_result.pure_media_size_change_percent(),
-                ),
-                command: String::new(),
-                preserve_audio: detection.flags.streams.has_audio,
-                crf: final_crf,
-                lossless: false,
-            },
-            input_size: detection.file_size,
-            output_size: detection.file_size,
-            size_ratio: 1.0,
-            success: true,
-            message: format!(
-                "Skipped: pure media not smaller ({} → {})",
-                foundation::format_bytes(verify_result.input_pure_media_size),
-                foundation::format_bytes(verify_result.output_pure_media_size),
-            ),
-            final_crf,
-            exploration_attempts: attempts,
-            blake3: None,
-            ignored: false,
-        });
-    }
-
-    if verify_result.is_container_overhead_issue() {
-        log_detail!(&format!(
-            "pure media shrank ({:+.1}%) but total file grew ({:+.1}%) due to container overhead diff {:+}B",
-            verify_result.pure_media_size_change_percent(),
-            verify_result.total_size_change_percent(),
-            verify_result.container_overhead_diff
-        ));
-    }
-
-    let output_size = actual_output_size;
-    let size_ratio = {
-        let ratio = Rational::from((output_size, detection.file_size.max(1)));
-        ratio.to_f64()
-    };
-
-    if config.should_delete_original() {
-        if let Err(e) = foundation::conversion::safe_delete_original(
+        foundation::image::vid_delivery::advanced::verify_lossless_samples(input, &output_path)?;
+        foundation::checkpoint::safe_delete_original_observed(
             input,
             &output_path,
             foundation::MIN_OUTPUT_SIZE_BEFORE_DELETE_VIDEO,
-        ) {
-            foundation::media_conversion_gate::delivery_api_path_fallback_audit(
-                "delete_original_failed",
-                input,
-                e.to_string(),
-            );
-        } else {
-            foundation::log_detail!(
-                foundation::infra::static_logs::messages::ORIGINAL_DELETED_VERIFIED
-            );
-        }
+            &source,
+            &delivered,
+        )?;
+        foundation::log_detail!(
+            foundation::infra::static_logs::messages::ORIGINAL_DELETED_VERIFIED
+        );
     }
 
     foundation::log_detail!(&format!(
@@ -2344,7 +2303,9 @@ ignored: false,
         output_size,
         size_ratio,
         success: true,
-        message: if attempts > 0 {
+        message: if small_exact {
+            "Decoded video samples, timing and tracks verified. Original retained".to_owned()
+        } else if attempts > 0 {
             format!("Explored {attempts} CRF values, final CRF: {final_crf}")
         } else {
             "Conversion successful".to_string()
@@ -2384,6 +2345,25 @@ fn best_effort_status_for_cache(
         && explore_result.is_some_and(|r| {
             !r.pipeline_acceptable(match_quality, explore_smaller) && r.quality_passed.is_failed()
         })
+}
+
+// Use the same packet measurement for the initial estimate and the search.
+// A container bitrate includes tags, artwork, audio and mux overhead.
+fn measured_crf(
+    input: &Path,
+    detection: &Detection,
+    codec: SelectedCodec,
+) -> Result<(f32, foundation::StrictPureMediaMeasurement)> {
+    let source = foundation::measure_strict_pure_media(input)?;
+    let mut media = detection.clone();
+    media.file_size = source.video_packet_bytes;
+    media.bitrate = foundation::media_conversion_gate::probe_ffprobe_bit_rate_or_derived_from_size(
+        None,
+        media.file_size,
+        media.duration_secs,
+    );
+    media.video_bitrate = media.bitrate.or(detection.video_bitrate);
+    Ok((calculate_matched_crf(&media, &codec)?, source))
 }
 
 /// Calculate matched CRF based on detection results and selected codec.
@@ -2460,7 +2440,7 @@ fn execute_lossless(
     apple_compat: bool,
     encoder_modes: foundation::delivery_codec_strategy::EncoderModeFlags,
     allow_hdr10plus_static_fallback: bool,
-) -> Result<u64> {
+) -> Result<(u64, bool)> {
     if !codec.supports_lossless_archival_mkv() {
         return Err(VidQualityError::ConversionError(format!(
             "lossless archival encode requires --codec hevc; got {}",
@@ -2475,8 +2455,7 @@ fn execute_lossless(
         format!("{codec_name} lossless encode: slow path with large output expected"),
     );
 
-    // Attempt to extract DV RPU for injection (None = not DV or graceful fallback)
-    let dv_rpu = prepare_dv_rpu(detection);
+    let dv_rpu = prepare_dv_rpu(detection)?;
 
     // Attempt to extract HDR10+ metadata for injection
     let hdr10plus = prepare_hdr10plus_metadata(detection, allow_hdr10plus_static_fallback)?;
@@ -2588,7 +2567,10 @@ fn execute_lossless(
         });
     }
 
-    Ok(std::fs::metadata(output)?.len())
+    Ok((
+        std::fs::metadata(output)?.len(),
+        detection.flags.hdr.is_hdr10_plus && hdr10plus.is_none(),
+    ))
 }
 
 #[cfg(test)]
@@ -2596,6 +2578,26 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::Builder;
+
+    #[test]
+    fn final_video_gate_counts_audio_but_ignores_metadata_growth() {
+        use foundation::exploration_policy::SizePolicy;
+        let media = |video, audio, total| foundation::StrictPureMediaMeasurement {
+            video_packet_bytes: video,
+            audio_packet_bytes: audio,
+            total_file_size: total,
+        };
+        let source = media(900, 100, 4096);
+        let strict = SizePolicy::StrictlySmaller;
+        assert!(video_payload_fits(source, media(899, 100, 8192), strict).unwrap());
+        assert!(!video_payload_fits(source, media(800, 200, 1200), strict).unwrap());
+        let larger = media(800, 201, 1200);
+        assert!(!video_payload_fits(source, larger, strict).unwrap());
+        let allowance = SizePolicy::AllowGrowth { max_extra_bytes: 1 };
+        assert!(video_payload_fits(source, larger, allowance).unwrap());
+        assert!(video_payload_fits(source, media(800, 0, 1200), allowance).is_err());
+        assert!(video_payload_fits(source, media(0, 100, 1200), allowance).is_err());
+    }
 
     const MINIMAL_TRANSPARENT_LOOP_GIF: &[u8] = &[
         b'G', b'I', b'F', b'8', b'9', b'a', // Header
@@ -2626,10 +2628,76 @@ mod tests {
     }
 
     #[test]
+    fn special_media_short_high_depth_sdr_and_hdr_never_select_gif() {
+        let mut detection = Detection {
+            format: "mp4".into(),
+            frame_count: Some(12),
+            duration_secs: Some(1.0),
+            fps: Some(12.0),
+            pkt_sizes: test_pkt_sizes(),
+            pts_deltas: test_pts_deltas(),
+            ..Detection::default()
+        };
+        detection.bit_depth = Some(10);
+        for hdr in [false, true] {
+            detection.flags.hdr.is_dolby_vision = hdr;
+            assert_eq!(detection.is_hdr(), hdr);
+            for apple in [true, false] {
+                let plan = determine_strategy_with_apple_compat(
+                    &detection,
+                    Path::new("short.mp4"),
+                    apple,
+                    false,
+                    SelectedCodec::Hevc,
+                );
+                assert_ne!(plan.target, TargetVideoFormat::Gif);
+            }
+        }
+    }
+
+    #[test]
+    fn special_media_dolby_does_not_downgrade_on_missing_or_unsupported_profile() {
+        let mut detection = Detection::default();
+        assert!(matches!(prepare_dv_rpu(&detection), Ok(None)));
+        detection.flags.hdr.is_dolby_vision = true;
+        assert!(prepare_dv_rpu(&detection).is_err());
+        detection.dv_profile = Some(7);
+        detection.dv_bl_signal_compatibility_id = Some(6);
+        assert!(prepare_dv_rpu(&detection).is_err());
+    }
+
+    #[test]
     fn test_target_format() {
         assert_eq!(TargetVideoFormat::HevcLosslessMkv.extension(), "MKV");
         assert_eq!(TargetVideoFormat::HevcMov.extension(), "MOV");
         assert_eq!(TargetVideoFormat::HevcMp4.extension(), "MP4");
+    }
+
+    #[test]
+    fn delivery_filename_uses_target_for_collision_suffix() {
+        use TargetVideoFormat::{Av1Mp4, Gif, HevcLosslessMkv, HevcMov, HevcMp4};
+
+        for (input, target, apple, expected) in [
+            ("clip.Mp4", Av1Mp4, false, "clip_av1.MP4"),
+            ("clip.mp4", HevcMp4, false, "clip_hevc.MP4"),
+            ("clip.mov", HevcMov, true, "clip_hevc.MOV"),
+            ("clip.mov", HevcLosslessMkv, true, "clip_hevc.MKV"),
+            ("clip.mov", Gif, true, "clip_gif.GIF"),
+            ("clip.mov", Av1Mp4, false, "clip.MP4"),
+        ] {
+            assert_eq!(
+                delivery_filename(Path::new(input), target, apple, false),
+                expected
+            );
+            assert_eq!(
+                delivery_filename(Path::new(input), target, apple, true),
+                format!("clip.{}", target.extension())
+            );
+        }
+        assert_eq!(
+            delivery_filename(Path::new("clip_av1.mp4"), Av1Mp4, false, true),
+            "clip_av1.MP4"
+        );
     }
 
     #[test]
@@ -3581,194 +3649,112 @@ mod tests {
     }
 
     #[test]
-    fn test_gif_like_video_recovery() {
-        use crate::detection_api::{CompressionType, DetectedCodec};
-        let det = crate::detection_api::Detection {
-            file_path: "sticker.mp4".into(),
-            codec: DetectedCodec::H264,
-            compression: CompressionType::Standard,
-            width: Some(512),
-            height: Some(512),
-            duration_secs: Some(2.0),
+    fn short_silent_movie_uses_the_selected_video_codec() {
+        use foundation::image_detection::DetectedFormat;
+        let detection = Detection {
+            codec: crate::detection_api::DetectedCodec::H264,
+            compression: crate::detection_api::CompressionType::Standard,
+            format: "mov,mp4,m4a,3gp,3g2,mj2".into(),
+            width: Some(160),
+            height: Some(96),
+            frame_count: Some(4),
+            duration_secs: Some(1.0),
+            fps: Some(4.0),
+            file_size: 8037,
+            loop_count: Some(0),
+            pkt_sizes: test_pkt_sizes(),
+            pts_deltas: test_pts_deltas(),
+            ..Detection::default()
+        };
+        for (apple, codec, expected) in [
+            (true, SelectedCodec::Hevc, TargetVideoFormat::HevcMov),
+            (false, SelectedCodec::Av1, TargetVideoFormat::Av1Mp4),
+        ] {
+            for format in [
+                Some(DetectedFormat::MP4),
+                Some(DetectedFormat::Unknown("mpegts".into())),
+                None,
+            ] {
+                let plan = super::strategy_for_format(
+                    &detection,
+                    Path::new("synthetic.gif"),
+                    apple,
+                    false,
+                    codec,
+                    format.as_ref(),
+                    FlatAnimation::Other,
+                );
+                assert_eq!(plan.target, expected, "{format:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn native_gif_detection_uses_input_bytes_without_loop_scoring() -> anyhow::Result<()> {
+        let mut gif = Builder::new().suffix(".mp4").tempfile()?;
+        gif.write_all(MINIMAL_TRANSPARENT_LOOP_GIF)?;
+        let detection = Detection {
+            file_path: "stale.mp4".into(),
+            frame_count: Some(2),
+            ..Detection::default()
+        };
+        for apple in [false, true] {
+            let plan = determine_strategy_with_apple_compat(
+                &detection,
+                gif.path(),
+                apple,
+                false,
+                SelectedCodec::Hevc,
+            );
+            assert_eq!(plan.target, TargetVideoFormat::Gif);
+            assert!(plan.lossless);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn apple_gif_conversion_needs_native_playback_evidence() {
+        use foundation::image_detection::DetectedFormat;
+        let mut detection = Detection {
+            format: "webp".into(),
+            codec: crate::detection_api::DetectedCodec::Unknown("webp".into()),
+            compression: crate::detection_api::CompressionType::Standard,
             frame_count: Some(50),
-            fps: Some(25.0),
-            file_size: 500_000,
-            ..Default::default()
+            loop_count: Some(0),
+            ..Detection::default()
         };
-
-        let meta = foundation::LoopMeta::from_video_detection(&det);
-        let profile = foundation::unit_test_loop_reference_profile();
-        let verdict = foundation::evaluate_loop_tree(&meta, Some(&profile)).verdict;
-        assert!(
-            verdict.is_keep_gif(),
-            "short silent sticker-like clip should stay in GIF domain, got {verdict:?}"
-        );
-        assert!(
-            verdict.reason().contains("Layer"),
-            "unexpected tree reason: {}",
-            verdict.reason()
-        );
-    }
-
-    #[test]
-    fn test_strategy_uses_current_input_path_for_native_gif_loop_intent() {
-        use crate::detection_api::{CompressionType, DetectedCodec};
-
-        let mut gif = Builder::new()
-            .suffix(".gif")
-            .tempfile()
-            .unwrap_or_else(|e| panic!("error: {e:?}"));
-        gif.write_all(MINIMAL_TRANSPARENT_LOOP_GIF)
-            .unwrap_or_else(|e| panic!("error: {e:?}"));
-        let _stale_detection = crate::detection_api::Detection {
-            file_path: "/stale/cache-hit.mp4".to_string(),
-            format: "gif".into(),
-            codec: DetectedCodec::Unknown("gif".into()),
-            compression: CompressionType::Lossless,
-            width: Some(1),
-            height: Some(1),
-            duration_secs: Some(0.2),
-            frame_count: Some(2),
-            fps: Some(10.0),
-            file_size: std::fs::metadata(gif.path())
-                .unwrap_or_else(|e| panic!("error: {e:?}"))
-                .len(),
-            ..Default::default()
-        };
-
-        assert!(foundation::should_use_gif_fast_path(gif.path()));
-        let meta = foundation::LoopMeta::from_gif_path(gif.path()).unwrap_or_else(|| {
-            panic!(
-                "native GIF at {} must yield loop meta",
-                gif.path().display()
+        let plan = |detection: &Detection, apple, playback| {
+            strategy_for_format(
+                detection,
+                Path::new("sticker.webp"),
+                apple,
+                false,
+                SelectedCodec::Hevc,
+                Some(&DetectedFormat::WebP),
+                playback,
             )
-        });
-        let profile = foundation::unit_test_loop_reference_profile();
-        let verdict = foundation::evaluate_loop_tree(&meta, Some(&profile)).verdict;
-        assert!(
-            verdict.is_keep_gif(),
-            "loop tree must use current gif path, not stale detection.file_path; got {verdict:?}"
-        );
-        assert!(
-            verdict.reason().contains("Layer 0") || verdict.reason().contains("Layer 1-B"),
-            "unexpected reason: {}",
-            verdict.reason()
-        );
-    }
-
-    #[test]
-    fn test_strategy_uses_current_input_path_for_native_gif_loop_intent_apple_compat() {
-        use crate::detection_api::{CompressionType, DetectedCodec};
-
-        let mut gif = Builder::new()
-            .suffix(".gif")
-            .tempfile()
-            .unwrap_or_else(|e| panic!("error: {e:?}"));
-        gif.write_all(MINIMAL_TRANSPARENT_LOOP_GIF)
-            .unwrap_or_else(|e| panic!("error: {e:?}"));
-        let _stale_detection = crate::detection_api::Detection {
-            file_path: "/stale/cache-hit.mp4".to_string(),
-            format: "gif".into(),
-            codec: DetectedCodec::Unknown("gif".into()),
-            compression: CompressionType::Lossless,
-            width: Some(1),
-            height: Some(1),
-            duration_secs: Some(0.2),
-            frame_count: Some(2),
-            fps: Some(10.0),
-            file_size: std::fs::metadata(gif.path())
-                .unwrap_or_else(|e| panic!("error: {e:?}"))
-                .len(),
-            ..Default::default()
+            .target
         };
-
-        let meta = foundation::LoopMeta::from_gif_path(gif.path()).unwrap_or_else(|| {
-            panic!(
-                "native GIF at {} must yield loop meta",
-                gif.path().display()
-            )
-        });
-        let profile = foundation::unit_test_loop_reference_profile();
-        let tree_verdict = foundation::evaluate_loop_tree(&meta, Some(&profile)).verdict;
-        let verdict = foundation::apply_apple_compat_modern_animation_policy(
-            tree_verdict,
-            &meta,
-            true,
-            false,
-        );
-        assert!(
-            verdict.is_keep_gif(),
-            "apple-compat GIF loop should keep GIF domain, got {verdict:?}"
-        );
-    }
-
-    #[test]
-    fn test_apple_compat_forces_gif_for_modern_animated_webp_even_if_loop_tree_errors() {
-        use crate::detection_api::{CompressionType, DetectedCodec};
-
-        // Simulate an animated WebP with degenerate duration (the historical edge case).
-        // Apple compat must still force GIF delivery for modern animated formats *when it is
-        // clearly an animated-image (short / sticker-like) asset*.
-        let det = crate::detection_api::Detection {
-            file_path: "IMG_0116.WEBP".into(),
-            format: "webp".into(),
-            codec: DetectedCodec::Unknown("webp".into()),
-            compression: CompressionType::Standard,
-            width: Some(512),
-            height: Some(512),
-            duration_secs: Some(0.0),
-            frame_count: Some(12),
-            fps: Some(0.0),
-            file_size: 500_000,
-            ..Default::default()
+        let infinite = FlatAnimation::Infinite {
+            frames: 50,
+            frame_ticks: 40,
+            timescale: 1000,
         };
-
-        let strategy = determine_strategy_with_apple_compat(
-            &det,
-            Path::new(&det.file_path),
-            true,
-            false,
-            SelectedCodec::Hevc,
-        );
-
-        assert_eq!(strategy.target, TargetVideoFormat::Gif);
-        assert!(
-            strategy
-                .reason
-                .contains("Apple compat policy: modern animated format"),
-            "unexpected reason: {}",
-            strategy.reason
-        );
-    }
-
-    #[test]
-    fn test_apple_compat_does_not_force_gif_for_long_modern_animation() {
-        use crate::detection_api::{CompressionType, DetectedCodec};
-
-        // Long animations are video-like and must remain eligible for HEVC delivery in apple compat.
-        let det = crate::detection_api::Detection {
-            file_path: "LONG_ANIM.WEBP".into(),
-            format: "webp".into(),
-            codec: DetectedCodec::Unknown("webp".into()),
-            compression: CompressionType::Standard,
-            width: Some(720),
-            height: Some(720),
-            duration_secs: Some(foundation::constants::EXTREME_LONG_ABSOLUTE_LIMIT_SECS + 5.0),
-            frame_count: Some(600),
-            fps: Some(30.0),
-            file_size: 5_000_000,
-            ..Default::default()
-        };
-
-        let strategy = determine_strategy_with_apple_compat(
-            &det,
-            Path::new(&det.file_path),
-            true,
-            false,
-            SelectedCodec::Hevc,
-        );
-
-        assert_ne!(strategy.target, TargetVideoFormat::Gif);
+        for duration in [2.0, 600.0] {
+            detection.duration_secs = Some(duration);
+            assert_ne!(
+                plan(&detection, true, FlatAnimation::Other),
+                TargetVideoFormat::Gif
+            );
+            assert_eq!(plan(&detection, true, infinite), TargetVideoFormat::Gif);
+            assert_ne!(plan(&detection, false, infinite), TargetVideoFormat::Gif);
+            assert_eq!(
+                plan(&detection, true, FlatAnimation::Retain("finite loop")),
+                TargetVideoFormat::Skip
+            );
+        }
+        detection.flags.streams.has_audio = true;
+        assert_ne!(plan(&detection, true, infinite), TargetVideoFormat::Gif);
     }
 
     #[test]
@@ -3777,7 +3763,13 @@ mod tests {
             quality_passed: foundation::types::CheckResult::Failed(
                 "Pure media not smaller than input".to_string(),
             ),
+            size_target_met: foundation::types::CheckResult::Failed(
+                "Pure media not smaller than input".into(),
+            ),
             ssim: Some(0.99_f64),
+            ssim_all: Some(0.99),
+            ms_ssim_score: Some(0.99),
+            ms_ssim_passed: foundation::types::CheckResult::Passed,
             actual_min_ssim: 0.95,
             input_pure_media_size: 1_000_000,
             output_pure_media_size: 1_100_000,
@@ -3790,7 +3782,7 @@ mod tests {
 
         assert_eq!(
             decision.message,
-            "Skipped: Pure media not smaller than input"
+            "Skipped: No qualifying candidate. Pure media not smaller than input. Original retained"
         );
         assert!(
             decision
@@ -3813,7 +3805,65 @@ mod tests {
     }
 
     #[test]
-    fn quality_verification_rejection_is_failed_not_skipped() {
+    fn oversize_is_a_skip_only_when_all_quality_evidence_is_present() {
+        use foundation::types::CheckResult;
+        let mut result = foundation::ExploreResult {
+            ultimate_mode: true,
+            size_target_met: CheckResult::Failed("Size".into()),
+            ultimate_quality_passed: CheckResult::Passed,
+            input_pure_media_size: 100,
+            output_pure_media_size: 120,
+            vmaf_y_score: Some(99.0),
+            vmaf_mean: Some(99.0),
+            psnr_uv_score: Some((45.0, 46.0)),
+            cambi_score: Some(0.0),
+            cambi_source: Some(0.0),
+            cambi_added: Some(0.0),
+            ..Default::default()
+        };
+        let inspect = |r: &foundation::ExploreResult| {
+            ExploreGateRejectionDecision::inspect_and_log(Path::new("synthetic.mov"), r)
+        };
+        assert!(!inspect(&result).failed);
+        result.enhanced_verify_fail_reason = Some("Wrong duration".into());
+        assert!(inspect(&result).failed);
+        result.enhanced_verify_fail_reason = None;
+        result.cambi_score = None;
+        assert!(inspect(&result).failed);
+    }
+
+    #[test]
+    fn incomplete_video_quality_proof_names_missing_metric() {
+        let result = foundation::ExploreResult {
+            ultimate_mode: true,
+            quality_passed: foundation::types::CheckResult::Failed("3D quality gate failed".into()),
+            vmaf_y_score: Some(98.0),
+            psnr_uv_score: Some((44.0, 45.0)),
+            ..Default::default()
+        };
+        let decision =
+            ExploreGateRejectionDecision::inspect_and_log(Path::new("synthetic.mov"), &result);
+        assert!(decision.failed);
+        assert!(decision.message.contains("CAMBI=N/A"));
+        assert!(decision.message.contains("Original retained"));
+    }
+
+    #[test]
+    fn failed_perceptual_check_is_not_an_apple_size_fallback() {
+        let result = foundation::ExploreResult {
+            ssim: Some(0.99),
+            actual_min_ssim: 0.95,
+            ms_ssim_passed: foundation::types::CheckResult::Failed("Chroma mismatch".into()),
+            ..Default::default()
+        };
+        let decision =
+            ExploreGateRejectionDecision::inspect_and_log(Path::new("synthetic.mov"), &result);
+        assert!(decision.failed);
+        assert!(decision.message.contains("Chroma mismatch"));
+    }
+
+    #[test]
+    fn incomplete_ssim_rejection_is_failed_not_skipped() {
         let explore_result = foundation::ExploreResult {
             quality_passed: foundation::types::CheckResult::Failed(
                 "SSIM below threshold".to_string(),
@@ -3840,6 +3890,77 @@ mod tests {
             )
             .expect("quality failure output");
         assert_eq!(output.outcome(), foundation::conversion::Outcome::Failed);
+    }
+
+    #[test]
+    fn measured_ssim_rejection_retains_without_reporting_a_crash() {
+        let mut result = foundation::ExploreResult {
+            input_pure_media_size: 100,
+            output_pure_media_size: 95,
+            size_target_met: foundation::types::CheckResult::Passed,
+            ms_ssim_passed: foundation::types::CheckResult::Failed("low similarity".into()),
+            ssim: Some(0.96),
+            ssim_all: Some(0.93),
+            ms_ssim_score: Some(0.93),
+            actual_min_ssim: 0.95,
+            ..Default::default()
+        };
+        let inspect = |r: &foundation::ExploreResult| {
+            ExploreGateRejectionDecision::inspect_and_log(Path::new("synthetic.mov"), r)
+        };
+        let decision = inspect(&result);
+        assert!(!decision.failed);
+        assert!(decision.message.contains("No qualifying candidate"));
+        result.used_fallback = true;
+        assert!(inspect(&result).failed);
+        result.used_fallback = false;
+        result.ssim_all = None;
+        assert!(inspect(&result).failed);
+    }
+
+    #[test]
+    fn no_candidate_requires_retained_nonempty_source() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("synthetic.mov");
+        assert!(record_no_candidate(&input, 5, false).is_err());
+        std::fs::write(&input, b"")?;
+        assert!(record_no_candidate(&input, 0, false).is_err());
+        std::fs::write(&input, b"frame")?;
+        assert!(record_no_candidate(&input, 6, true).is_err());
+        record_no_candidate(&input, 5, true)?;
+        assert_eq!(std::fs::read(&input)?, b"frame");
+        Ok(())
+    }
+
+    #[test]
+    fn copied_animation_skip_is_not_an_encoded_delivery() {
+        let input = Path::new("synthetic.gif");
+        let mut task =
+            foundation::TaskResult::skipped_custom(input, 100, "quality", "quality_gate");
+        task.output_path = Some("copy.gif".into());
+        task.output_size = Some(100);
+        let output = task_result_to_conversion_output(
+            input,
+            &Detection {
+                file_size: 100,
+                ..Default::default()
+            },
+            ConversionStrategy {
+                target: TargetVideoFormat::HevcMov,
+                reason: "animated conversion".into(),
+                command: String::new(),
+                preserve_audio: false,
+                crf: 12.0,
+                lossless: false,
+            },
+            task,
+            0.0,
+            0,
+            None,
+        )
+        .expect("retained original");
+        assert_eq!(output.outcome(), foundation::conversion::Outcome::Skipped);
+        assert_eq!(output.strategy.target, TargetVideoFormat::Skip);
     }
 
     #[test]
@@ -3921,6 +4042,157 @@ mod tests {
         assert!(result.ignored);
         assert_eq!(result.output_path, "");
         assert_eq!(std::fs::read(&path)?, data);
+        Ok(())
+    }
+
+    #[test]
+    fn wide_vid_preserves_animated_gif_original() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("animated.mp4");
+        let header = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff";
+        let frame = b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00";
+        let other = b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00";
+        let data = [header.as_slice(), frame, other, b";"].concat();
+        std::fs::write(&path, &data)?;
+        let result = auto_convert_with_cache(&path, &ConversionConfig::default(), None)?;
+        assert!(result.success && !result.ignored);
+        assert_eq!(result.strategy.target, TargetVideoFormat::Skip);
+        assert_eq!(std::fs::read(&path)?, data);
+
+        // A separately staged original must reach the Photos receipt path.
+        let output = directory.path().join("delivery");
+        let config = ConversionConfig {
+            output_dir: Some(output.clone()),
+            base_dir: Some(directory.path().to_path_buf()),
+            ..Default::default()
+        };
+        let delivered = auto_convert_with_cache(&path, &config, None)?;
+        assert_eq!(delivered.strategy.target, TargetVideoFormat::Gif);
+        assert_eq!(
+            delivered.outcome(),
+            foundation::conversion::Outcome::Converted
+        );
+        assert_eq!(
+            delivered.strategy.reason,
+            foundation::image::vid_delivery::advanced::ORIGINAL
+        );
+        assert_eq!(std::fs::read(output.join("animated.gif"))?, data);
+        assert_eq!(std::fs::read(&path)?, data);
+        std::fs::write(output.join("animated.gif"), b"unrelated")?;
+        assert!(auto_convert_with_cache(&path, &config, None).is_err());
+        assert_eq!(std::fs::read(&path)?, data);
+        assert_eq!(std::fs::read(output.join("animated.gif"))?, b"unrelated");
+        Ok(())
+    }
+
+    #[test]
+    fn wide_vid_requires_a_proven_lossless_target_for_cleanup() {
+        use TargetVideoFormat::{Av1Mp4, Gif, HevcLosslessMkv, HevcMov};
+        for (target, lossless, eligible) in [
+            (Av1Mp4, false, false),
+            (Gif, true, false),
+            (HevcMov, true, false),
+            (HevcLosslessMkv, false, false),
+            (HevcLosslessMkv, true, true),
+        ] {
+            let strategy = ConversionStrategy {
+                target,
+                lossless,
+                reason: String::new(),
+                command: String::new(),
+                preserve_audio: false,
+                crf: 0.0,
+            };
+            assert_eq!(has_exact_video_route(&strategy), eligible);
+        }
+    }
+
+    #[test]
+    fn wide_vid_original_copy_preserves_plain_and_compound_xmp_after_extension_fix()
+    -> anyhow::Result<()> {
+        for compound in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let source_dir = directory.path().join("input");
+            let output_dir = directory.path().join("output");
+            std::fs::create_dir(&source_dir)?;
+            std::fs::create_dir(&output_dir)?;
+            let source = source_dir.join("animated.mp4");
+            let header = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff";
+            let first = b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00";
+            let second = b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00";
+            let bytes = [header.as_slice(), first, second, b";"].concat();
+            std::fs::write(&source, &bytes)?;
+            let xmp = source_dir.join(if compound {
+                "animated.mp4.xmp"
+            } else {
+                "animated.xmp"
+            });
+            let metadata = b"<xmp>synthetic</xmp>";
+            std::fs::write(&xmp, metadata)?;
+            let aae = source_dir.join("animated.AAE");
+            std::fs::write(&aae, b"synthetic adjustment")?;
+            let config = ConversionConfig {
+                output_dir: Some(output_dir.clone()),
+                base_dir: Some(source_dir),
+                ..Default::default()
+            };
+            let result = auto_convert_with_cache(&source, &config, None)?;
+            let output = std::path::PathBuf::from(result.output_path);
+            assert_eq!(output, output_dir.join("animated.gif"));
+            assert_eq!(std::fs::read(&output)?, bytes);
+            let expected = output_dir.join(if compound {
+                "animated.gif.xmp"
+            } else {
+                "animated.xmp"
+            });
+            assert_eq!(
+                foundation::metadata::find_xmp_sidecar(&output)?,
+                Some(expected.clone())
+            );
+            assert_eq!(std::fs::read(expected)?, metadata);
+            assert_eq!(
+                foundation::metadata::find_aae_sidecar(&output)?,
+                Some(output_dir.join("animated.AAE"))
+            );
+            assert_eq!(
+                std::fs::read(output_dir.join("animated.AAE"))?,
+                b"synthetic adjustment"
+            );
+            assert_eq!(std::fs::read(&source)?, bytes);
+            assert_eq!(std::fs::read(xmp)?, metadata);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wide_vid_original_copy_refuses_ambiguous_companion_and_keeps_adjacent_input()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("animated.mp4");
+        let header = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff";
+        let first = b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00";
+        let second = b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00";
+        let bytes = [header.as_slice(), first, second, b";"].concat();
+        std::fs::write(&source, &bytes)?;
+        std::fs::write(directory.path().join("animated.xmp"), b"synthetic")?;
+        std::fs::write(directory.path().join("animated.jpg"), b"other source")?;
+        let output_dir = directory.path().join("output");
+        std::fs::create_dir(&output_dir)?;
+        let config = ConversionConfig {
+            output_dir: Some(output_dir.clone()),
+            base_dir: Some(directory.path().to_path_buf()),
+            ..Default::default()
+        };
+        assert!(auto_convert_with_cache(&source, &config, None).is_err());
+        assert_eq!(std::fs::read(&source)?, bytes);
+        assert_eq!(std::fs::read_dir(&output_dir)?.count(), 0);
+        let adjacent = ConversionConfig {
+            output_dir: Some(directory.path().to_path_buf()),
+            ..Default::default()
+        };
+        let result = auto_convert_with_cache(&source, &adjacent, None)?;
+        assert_eq!(std::path::Path::new(&result.output_path), source);
+        assert_eq!(std::fs::read(&source)?, bytes);
         Ok(())
     }
 

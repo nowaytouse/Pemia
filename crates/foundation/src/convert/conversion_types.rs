@@ -216,7 +216,7 @@ impl Default for ConversionConfig {
 impl ConversionConfig {
     #[must_use]
     pub const fn should_delete_original(&self) -> bool {
-        self.delete_original() || self.in_place()
+        self.delete_original()
     }
 }
 
@@ -366,7 +366,7 @@ mod smoke_tests {
 
         config.flags |= ConfigFlags::IN_PLACE;
         assert!(config.in_place());
-        assert!(config.should_delete_original());
+        assert!(!config.should_delete_original());
     }
 
     #[test]

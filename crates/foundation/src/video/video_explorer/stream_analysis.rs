@@ -336,7 +336,9 @@ pub fn calculate_ssim_enhanced(input: &Path, output: &Path) -> Result<Option<f64
         match result {
             Ok(out) => {
                 let stderr = String::from_utf8_lossy(&out.stderr);
-                if let Some(ssim) = parse_ssim_from_output(&stderr)? {
+                if out.status.success()
+                    && let Some(ssim) = parse_ssim_from_output(&stderr)?
+                {
                     crate::log_info!(
                         crate::infra::static_logs::messages::LABEL_FFMPEG,
                         format!("SSIM calculated via {name}: {ssim:.4}")
@@ -389,10 +391,18 @@ fn run_ssim_all_filter(
         }
     };
 
-    // Some filters (ssim) might return non-zero exit code if the streams
-    // end at slightly different points for GIFs, even if the result is valid.
-    // We parse stderr regardless of out.status.
-    let stderr = String::from_utf8_lossy(&ffmpeg_output.stderr);
+    // A failed filter may still emit a valid-looking score for a prefix.
+    // Let the caller retry its other filter chains from the beginning.
+    completed_ssim_all(
+        ffmpeg_output.status.success(),
+        &String::from_utf8_lossy(&ffmpeg_output.stderr),
+    )
+}
+
+fn completed_ssim_all(success: bool, stderr: &str) -> Result<Option<(f64, f64, f64, f64)>> {
+    if !success {
+        return Ok(None);
+    }
     for line in stderr.lines() {
         if line.contains("SSIM Y:") && line.contains("All:") {
             let y = extract_ssim_value(line, "Y:")?;
@@ -705,6 +715,14 @@ mod tests {
     }
 
     // ── parse_ssim_from_output ────────────────────────────────────────────
+
+    #[test]
+    fn incomplete_filter_cannot_authorize_a_prefix_score() -> anyhow::Result<()> {
+        let prefix = "SSIM Y:0.999 U:0.998 V:0.997 All:0.998";
+        assert!(super::completed_ssim_all(true, prefix)?.is_some());
+        assert!(super::completed_ssim_all(false, prefix)?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn test_parse_ssim_from_output_typical() {

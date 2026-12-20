@@ -35,6 +35,8 @@ private struct PreflightEntry: Decodable {
     let suspected_wrapper_or_inspection_failed: Bool?
     let action: String
     let reason: String
+
+    var isSidecarCandidate: Bool { ["image", "video", "unclassified"].contains(route) }
 }
 
 private struct PreflightRelationship: Decodable {
@@ -437,8 +439,17 @@ private struct PreflightSnapshot: Decodable {
                 } else {
                     filtered += 1
                     action = "retain"
-                    reason = "excluded_by_selected_media_filter"
+                    let scopeReason = ["covered_by_regular_processing", "regular_scope_probe_failed"].contains(entry.reason)
+                        || (entry.route == "video" && movieProbeReasons.contains(entry.reason))
+                    reason = schema >= 9 && scopeReason
+                        ? entry.reason : "excluded_by_selected_media_filter"
                 }
+            case "unclassified":
+                try require(schema >= 9 && !entry.selected && ["gif_trailing_data", "gif_invalid", "gif_incomplete", "gif_missing_end_code", "gif_palette_index", "gif_unknown_block"].contains(entry.reason),
+                    "invalid unclassified media")
+                filtered += 1
+                action = "retain"
+                reason = entry.reason
             case "sidecar":
                 try require(!entry.selected, "sidecar selected as media")
                 sidecars += 1
@@ -454,8 +465,9 @@ private struct PreflightSnapshot: Decodable {
                     action = "retain"
                     reason = "source_leaf_symlink"
                 } else {
-                    action = plan.in_place_requested ? "retain" : "copy_after_success"
-                    reason = plan.in_place_requested ? "non_media_source_retained_in_place"
+                    let retained = plan.in_place_requested || (schema >= 9 && entry.reason == "non_media_source_retained_in_place")
+                    action = retained ? "retain" : "copy_after_success"
+                    reason = retained ? "non_media_source_retained_in_place"
                         : "non_media_copy_is_conditional_on_successful_adjacent_processing"
                 }
             default:
@@ -475,7 +487,7 @@ private struct PreflightSnapshot: Decodable {
         var aaeMedia: [Data: [PreflightEntry]] = [:]
         var aaeKeys: [Data: Int] = [:]
         if schema >= 9 {
-            for entry in plan.entries where entry.route == "image" || entry.route == "video" {
+            for entry in plan.entries where entry.isSidecarCandidate {
                 let name = xmpFilenameKey(entry.relative_path, removingExtension: false)
                 let stem = xmpFilenameKey(entry.relative_path, removingExtension: true)
                 aaeMedia[stem, default: []].append(entry)
@@ -605,6 +617,10 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
     private let detail = NSTextView()
     private let status = NSTextField(labelWithString: "")
     private let progress = NSProgressIndicator()
+    private let revealXMP = NSButton()
+    private var ambiguousPairs: [(media: String, sidecar: String)] = [] {
+        didSet { revealXMP.isHidden = ambiguousPairs.isEmpty }
+    }
     private var plan: PreflightPlan?
     private var rows: [PreflightEntry] = []
 
@@ -694,7 +710,15 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
         progress.style = .spinning
         progress.controlSize = .small
         progress.isDisplayedWhenStopped = false
-        let footer = NSStackView(views: [progress, status])
+        revealXMP.title = text("Choose an XMP pair to reveal…", "选择一组 XMP 在访达中核对…", "Finder で確認する XMP ペアを選択…")
+        revealXMP.toolTip = localized("history.file_failure.reason.xmp_ambiguous")
+        revealXMP.setAccessibilityLabel(revealXMP.title)
+        revealXMP.setAccessibilityHelp(revealXMP.toolTip)
+        revealXMP.target = self
+        revealXMP.action = #selector(showXMPMatches)
+        revealXMP.isHidden = true
+        let footer = NSStackView(views: [progress, status, revealXMP])
+        status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         footer.spacing = 8
         status.font = .systemFont(ofSize: 11)
         status.textColor = .secondaryLabelColor
@@ -717,6 +741,7 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
     }
 
     func showLoading(input: String) {
+        ambiguousPairs = []
         plan = nil
         rows = []
         table.deselectAll(nil)
@@ -867,6 +892,7 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
     }
 
     func showError(_ message: String) {
+        ambiguousPairs = []
         progress.stopAnimation(nil)
         plan = nil
         rows = []
@@ -897,6 +923,7 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
         switch value {
         case "image": return text("Image", "图像", "画像")
         case "video": return text("Video", "视频", "動画")
+        case "unclassified": return text("Unclassified", "无法分类", "分類できません")
         case "sidecar": return "XMP"
         default: return text("Other", "其他", "その他")
         }
@@ -913,12 +940,22 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
     }
 
     private func reasonText(_ value: String) -> String {
+        if movieProbeReasons.contains(value) || value == "gif_unknown_block" {
+            return localized("history.file_failure.reason." + value)
+        }
         switch value {
         case "content_routed_to_image_worker": return text("Image content identified", "内容识别为图像", "内容を画像と識別")
         case "suspected_wrapper_or_inspection_failed": return text("Possible wrapped file or inspection failure; retained for review", "疑似包装文件或无法检查，已保留待核对", "包装ファイルの可能性または検査失敗のため確認用に保持")
         case "source_leaf_symlink": return text("Source is a symbolic link; it is retained", "源文件是符号链接，原位保留", "元ファイルはシンボリックリンクのためそのまま保持")
         case "content_routed_to_video_worker": return text("Video content identified", "内容识别为视频", "内容を動画と識別")
         case "excluded_by_selected_media_filter": return text("Outside selected media filter", "不在选定媒体范围内", "選択したメディア範囲の対象外")
+        case "gif_trailing_data": return text("Extra data follows the GIF trailer", "GIF 结束标记后有额外数据", "GIF の終端後に追加データがあります")
+        case "gif_incomplete": return text("Incomplete GIF stream", "GIF 数据提前结束", "GIF データが途中で終了しました")
+        case "gif_missing_end_code": return localized("history.file_failure.retry.gif_missing_end_code")
+        case "gif_palette_index": return text("Invalid GIF color index", "GIF 颜色索引超出调色板范围", "GIF の色番号がパレット範囲外です")
+        case "gif_invalid": return text("Could not tell whether the GIF is animated", "无法判断 GIF 是否包含动画", "GIF にアニメーションが含まれるか判定できません")
+        case "regular_scope_probe_failed": return text("Could not determine regular coverage. Original retained.", "无法确认常规模式是否覆盖，保留原件", "通常処理の対象か確認できず、元ファイルを保持")
+        case "covered_by_regular_processing": return text("Covered by regular processing", "常规模式已覆盖，本次不处理", "通常処理の対象のため除外")
         case "metadata_sidecar_not_a_separate_media_task": return text("Metadata, not a separate media task", "附属元数据，不单独转码", "付属メタデータ・単独の変換対象ではありません")
         case "non_media_source_retained_in_place": return text("Other file retained in place", "其他文件原位保留", "その他のファイルを元の場所に保持")
         default: return text("Copy only after successful adjacent processing", "相邻处理成功后才复制", "隣接処理の成功後にのみコピー")
@@ -928,6 +965,7 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
     func controlTextDidChange(_ notification: Notification) { applyFilter() }
 
     private func applyFilter() {
+        ambiguousPairs = []
         let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         rows = (plan?.entries ?? []).filter { entry in
             query.isEmpty || [entry.relative_path, entry.route, routeText(entry.route), entry.action,
@@ -994,21 +1032,33 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
+        ambiguousPairs = []
         guard rows.indices.contains(table.selectedRow), let plan else { detail.string = ""; return }
         let entry = rows[table.selectedRow]
         let key = Data(entry.relative_path.utf8)
         let relationships = plan.relationships.filter {
             Data($0.source_relative_path.utf8) == key || ($0.match_basis == "apple_content_identifier"
                 && $0.candidate_relative_paths.contains { Data($0.utf8) == key })
-                || (["adjacent_xmp_name", "xmp_document_id"].contains($0.match_basis) && (entry.route == "image" || entry.route == "video")
+                || (["adjacent_xmp_name", "xmp_document_id"].contains($0.match_basis) && entry.isSidecarCandidate
                     && [xmpFilenameKey(entry.relative_path, removingExtension: false),
                         xmpFilenameKey(entry.relative_path, removingExtension: true)]
                         .contains(xmpFilenameKey($0.source_relative_path, removingExtension: true)))
-                || ($0.kind == "aae_filename" && (entry.route == "image" || entry.route == "video")
+                || ($0.kind == "aae_filename" && entry.isSidecarCandidate
                     && xmpFilenameKey(entry.relative_path, removingExtension: true) == xmpFilenameKey($0.source_relative_path, removingExtension: true))
         }
         var lines = [Self.displayPath(entry.relative_path), "\(routeText(entry.route))  · \(actionText(entry.action))  · \(entry.bytes) "
             + text("bytes", "字节", "バイト"), reasonText(entry.reason)]
+        let conflicts = relationships.filter { $0.kind == "xmp_filename" && $0.status == "ambiguous" }
+        if !conflicts.isEmpty {
+            lines.insert(localized("history.file_failure.reason.xmp_ambiguous"), at: 1)
+            let media = Set(conflicts.flatMap(\.candidate_relative_paths).map { Data($0.utf8) })
+            for group in plan.relationships where group.kind == "xmp_filename" && group.status == "ambiguous"
+                && group.candidate_relative_paths.contains(where: { media.contains(Data($0.utf8)) }) {
+                for path in group.candidate_relative_paths where media.contains(Data(path.utf8)) {
+                    ambiguousPairs.append((path, group.source_relative_path))
+                }
+            }
+        }
         if let evidence = entry.img_fidelity { lines.append(evidence.description) }
         for (name, sidecar) in [("XMP", plan.single_file_xmp), ("AAE", plan.single_file_aae)] {
             guard let sidecar else { continue }
@@ -1033,7 +1083,7 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
         for relationship in relationships {
             let kind = relationship.kind == "xmp_filename" ? "XMP" : (relationship.kind == "aae_filename" ? "AAE" : "Live Photo")
             lines.append("\(kind): \(relationshipText(relationship.status))")
-            let reverse = ["xmp_filename", "aae_filename"].contains(relationship.kind) && (entry.route == "image" || entry.route == "video")
+            let reverse = ["xmp_filename", "aae_filename"].contains(relationship.kind) && entry.isSidecarCandidate
             let relatedPaths = reverse || entry.route == "video" ? [relationship.source_relative_path] : relationship.candidate_relative_paths
             lines += relatedPaths.map(Self.displayPath)
             if relationship.candidates_truncated && !reverse {
@@ -1043,6 +1093,32 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
             }
         }
         detail.string = lines.joined(separator: "\n")
+    }
+
+    @objc private func showXMPMatches() {
+        let menu = NSMenu()
+        for (index, pair) in ambiguousPairs.enumerated() {
+            let title = "\(Self.displayPath(pair.media))  ↔  \(Self.displayPath(pair.sidecar))"
+            let item = menu.addItem(withTitle: title, action: #selector(revealXMPPair(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = index
+        }
+        menu.popUp(positioning: nil, at: .zero, in: revealXMP)
+    }
+
+    @objc private func revealXMPPair(_ sender: NSMenuItem) {
+        guard let plan, ambiguousPairs.indices.contains(sender.tag) else { return }
+        let pair = ambiguousPairs[sender.tag]
+        let root = URL(fileURLWithPath: plan.input, isDirectory: true).resolvingSymlinksInPath()
+        let urls = [pair.media, pair.sidecar].map { root.appendingPathComponent($0, isDirectory: false) }
+        guard urls.allSatisfy({ url in
+            url.resolvingSymlinksInPath().path.utf8.elementsEqual(url.path.utf8)
+                && (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+        }) else {
+            status.stringValue = text("Files changed or unavailable. Inspect again.", "文件已变动或不可用，请重新预检。", "ファイルが変更されたか、利用できません。再確認してください。")
+            return
+        }
+        NSWorkspace.shared.activateFileViewerSelecting(urls)
     }
 
     private func relationshipText(_ status: String) -> String {
@@ -1368,6 +1444,38 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
                                    "executable_check": "unix_mode_bits"] as [String: Any])]
             return report
         }
+        var mixed = xmpReport(["clip.mov"], ["clip.xmp"], [["clip.mov", "clip.gif"]], ["ambiguous"])
+        if var mixedPlan = (mixed["plans"] as? [[String: Any]])?.first,
+           let items = mixedPlan["entries"] as? [[String: Any]], var retained = items.first {
+            mixedPlan["files_discovered"] = 4
+            mixedPlan["filtered_media"] = 1
+            mixedPlan["other_files"] = 1
+            retained["selected"] = false
+            retained["action"] = "retain"
+            retained["relative_path"] = "notes.txt"
+            retained["route"] = "copy_only"
+            retained["reason"] = "non_media_source_retained_in_place"
+            var failed = retained
+            failed["relative_path"] = "clip.gif"
+            for (route, reason) in [("unclassified", "gif_trailing_data"), ("unclassified", "gif_invalid"),
+                                    ("unclassified", "gif_unknown_block"), ("video", "movie_aac_packet"),
+                                    ("video", "regular_scope_probe_failed"), ("video", "covered_by_regular_processing")] {
+                failed["route"] = route
+                failed["reason"] = reason
+                mixedPlan["entries"] = items + [failed, retained]
+                mixed["plans"] = [mixedPlan]
+                check(reason, mixed, accepted: true)
+            }
+            failed["route"] = "unclassified"
+            mixedPlan["entries"] = items + [failed, retained]
+            mixed["plans"] = [mixedPlan]
+            check("unclassified input cannot claim regular coverage", mixed)
+            failed["reason"] = "gif_invalid"
+            failed["action"] = "submit_vid"
+            mixedPlan["entries"] = items + [failed, retained]
+            mixed["plans"] = [mixedPlan]
+            check("unclassified media cannot be submitted", mixed)
+        } else { failures.append("invalid mixed inventory fixture") }
         var linked = xmpReport(["linked.mov"], [], [], [])
         do {
             var report = linked
@@ -1599,7 +1707,21 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
             if !panel.detail.string.contains("CLIP.Mp4.XMP") || !panel.detail.string.contains(panel.relationshipText("candidate")) {
                 failures.append("v9 media detail omitted the candidate XMP")
             }
+            if !panel.revealXMP.isHidden { failures.append("A unique match offered conflict resolution") }
+            let duplicates = xmpReport(["clip.mp4"], ["clip.xmp", "CLIP.MP4.XMP"],
+                [["clip.mp4"], ["clip.mp4"]], ["ambiguous", "ambiguous"])
+            try panel.loadReport(data: JSONSerialization.data(withJSONObject: duplicates), expectedInput: "/synthetic/preflight")
+            for row in [0, 1] {
+                panel.table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                panel.tableViewSelectionDidChange(Notification(name: NSTableView.selectionDidChangeNotification))
+                if panel.revealXMP.isHidden || panel.revealXMP.accessibilityHelp()?.isEmpty != false
+                    || panel.ambiguousPairs.map(\.media) != ["clip.mp4", "clip.mp4"]
+                    || Set(panel.ambiguousPairs.map(\.sidecar)) != Set(["clip.xmp", "CLIP.MP4.XMP"]) {
+                    failures.append("XMP conflict lost adjacent candidates or accessibility guidance")
+                }
+            }
             try panel.loadReport(data: JSONSerialization.data(withJSONObject: original), expectedInput: "/synthetic/preflight")
+            if !panel.revealXMP.isHidden { failures.append("Stale XMP conflict action") }
             panel.table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
             panel.tableViewSelectionDidChange(Notification(name: NSTableView.selectionDidChangeNotification))
             if panel.detail.string.contains(".jpg.xmp") { failures.append("legacy media detail gained reverse XMP evidence") }

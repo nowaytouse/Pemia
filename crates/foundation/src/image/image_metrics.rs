@@ -11,6 +11,174 @@ use crate::types::ssim::Ssim;
 use image::{DynamicImage, GenericImageView, GrayImage};
 use rayon::prelude::*;
 
+pub(super) mod bounded;
+const TILE: usize = 16;
+
+// Count each position once, including overlapping runs of four adjacent scanlines.
+const fn aligned_steps(mask: u16) -> u32 {
+    let runs = mask & (mask >> 1) & (mask >> 2) & (mask >> 3);
+    (runs | (runs << 1) | (runs << 2) | (runs << 3)).count_ones()
+}
+
+/// Only the reference sets these limits. Flat areas get stricter color and
+/// contour checks, while detailed pictures get stricter texture protection.
+/// Bound the adjustment to one eighth of the existing rejection limit.
+pub(crate) fn spatial_limits(
+    scores: &mut crate::candidate_trace::Scores,
+    energy: u64,
+    pairs: usize,
+    video: bool,
+) {
+    if pairs == 0 {
+        return;
+    }
+    let mean = crate::numeric_cast::u64_to_f64(energy) / crate::numeric_cast::usize_to_f64(pairs);
+    // One level is the largest adjacent change considered smooth by the contour test.
+    let smooth = 1.0 / (1.0 + mean);
+    let bias = if video { 2.0 } else { 0.75 };
+    let steps = if video { 32.0 } else { 16.0 };
+    scores.bias_limit = Some(bias * (1.0 - smooth / 8.0));
+    scores.steps_limit = Some((steps * (1.0 - smooth / 8.0)).round());
+    scores.loss_limit = Some(0.5 * (1.0 - (1.0 - smooth) / 8.0));
+}
+
+/// Compare paired 8-bit planes. Return total attenuation for the temporal summary.
+pub(crate) fn luma_gradients(
+    a: &[u8],
+    b: &[u8],
+    width: usize,
+    video: bool,
+    scores: &mut crate::candidate_trace::Scores,
+) -> u64 {
+    let height = a.len() / width;
+    let min_energy = if video { 512 } else { 0 };
+    let mut source = 0_u64;
+    let mut lost = 0_u64;
+    let mut breaks = 0_usize;
+    let mut peak_steps = 0;
+    for top in (0..height).step_by(TILE) {
+        for left in (0..width).step_by(TILE) {
+            let (mut original, mut candidate, mut edges) = (0u32, 0u32, 0u32);
+            let mut masks = [0u16; 4 * TILE];
+            let mut diagonal = [[0u16; 2 * (2 * TILE - 1)]; 2];
+            let previous = breaks;
+            let mut pair = |i: usize, stride: usize, shoulders: bool, slot: usize, line: usize| {
+                let j = i + stride;
+                let before = a[i].abs_diff(a[j]);
+                let after = b[i].abs_diff(b[j]);
+                original += u32::from(before);
+                candidate += u32::from(after);
+                edges += u32::from(before > 0);
+                lost += u64::from(before.saturating_sub(after));
+                // A two-level jump between plateaus in a source varying by at most one level.
+                if after >= 2
+                    && before <= 1
+                    && shoulders
+                    && b[i - stride] == b[i]
+                    && b[j] == b[j + stride]
+                    && a[i - stride].abs_diff(a[i]) <= 1
+                    && a[j].abs_diff(a[j + stride]) <= 1
+                {
+                    breaks += 1;
+                    // Keep both axes and both polarities separate.
+                    masks[slot + usize::from(b[i] > b[j]) * 2 * TILE] |= 1 << line;
+                    if stride == 1 && slot < TILE {
+                        let polarity = usize::from(b[i] > b[j]) * (2 * TILE - 1);
+                        diagonal[0][polarity + slot + line] |= 1 << line;
+                        diagonal[1][polarity + slot + TILE - 1 - line] |= 1 << line;
+                    }
+                }
+            };
+            for y in top..(top + TILE).min(height) {
+                for x in left..(left + TILE).min(width) {
+                    let i = y * width + x;
+                    if x + 1 < width {
+                        pair(i, 1, x > 0 && x + 2 < width, x - left, y - top);
+                    }
+                    if y + 1 < height {
+                        pair(i, width, y > 0 && y + 2 < height, TILE + y - top, x - left);
+                    }
+                }
+            }
+            source += u64::from(original);
+            // The tile veto measures net flattening. Random gradient changes can
+            // have high gross loss while retaining the same local contrast.
+            if edges >= 32 && original >= min_energy {
+                let drop = f64::from(original.saturating_sub(candidate)) / f64::from(original);
+                scores.tile_loss = Some(drop.max(scores.tile_loss.unwrap_or_default()));
+            }
+            if breaks - previous >= 4 {
+                peak_steps = peak_steps.max(masks.into_iter().map(aligned_steps).sum::<u32>());
+                for direction in diagonal {
+                    peak_steps = peak_steps.max(direction.into_iter().map(aligned_steps).sum());
+                }
+            }
+        }
+    }
+    spatial_limits(scores, source, 2 * a.len() - width - height, video);
+    if source > 0 {
+        scores.edge_loss =
+            Some(crate::numeric_cast::u64_to_f64(lost) / crate::numeric_cast::u64_to_f64(source));
+    }
+    if width.max(height) >= 4 {
+        scores.ramp_breaks = Some(crate::numeric_cast::usize_to_f64(breaks));
+        scores.tile_steps = Some(f64::from(peak_steps));
+    }
+    lost
+}
+
+#[cfg(test)]
+mod diagonal_tests {
+    use super::luma_gradients;
+    use crate::candidate_trace::Scores;
+
+    #[test]
+    fn source_texture_tightens_without_weakening_either_profile() {
+        for video in [false, true] {
+            let mut flat = Scores::default();
+            let mut rich = Scores::default();
+            super::spatial_limits(&mut flat, 0, 100, video);
+            super::spatial_limits(&mut rich, 1800, 100, video);
+            assert!(flat.steps_limit < rich.steps_limit && flat.bias_limit < rich.bias_limit);
+            assert!(rich.loss_limit < flat.loss_limit);
+            for s in [flat, rich] {
+                assert!(s.loss_limit.unwrap() <= 0.5);
+                assert!(s.bias_limit.unwrap() <= if video { 2.0 } else { 0.75 });
+                assert!(s.steps_limit.unwrap() <= if video { 32.0 } else { 16.0 });
+            }
+        }
+    }
+
+    #[test]
+    fn diagonal_contours_require_new_sustained_steps() {
+        for reverse in [false, true] {
+            let source: Vec<u8> = (0..64)
+                .flat_map(|y| {
+                    (0..64).map(move |x| u8::midpoint(if reverse { 63 - x } else { x }, y))
+                })
+                .collect();
+            let quantized: Vec<u8> = source.iter().map(|v| v / 4 * 4).collect();
+            let mut scores = Scores::default();
+            luma_gradients(&source, &quantized, 64, false, &mut scores);
+            assert!(scores.tile_steps.is_some_and(|steps| steps >= 16.0));
+            let mut unchanged = Scores::default();
+            luma_gradients(&quantized, &quantized, 64, false, &mut unchanged);
+            assert_eq!(unchanged.tile_steps, Some(0.0));
+            let mut sparse = source.clone();
+            for y in 0..64 {
+                if y % 16 < 3 {
+                    sparse[y * 64..(y + 1) * 64].copy_from_slice(&quantized[y * 64..(y + 1) * 64]);
+                }
+            }
+            let mut noise = Scores::default();
+            luma_gradients(&source, &sparse, 64, false, &mut noise);
+            assert_eq!(noise.tile_steps, Some(0.0));
+        }
+    }
+}
+
+const SCALE_WEIGHTS: [f64; 5] = [0.044_8, 0.285_6, 0.300_1, 0.236_3, 0.133_3];
+
 const K1: f64 = crate::constants::SSIM_K1;
 const K2: f64 = crate::constants::SSIM_K2;
 const L: f64 = crate::constants::MAX_8BIT_VALUE_F64;
@@ -135,7 +303,7 @@ pub fn calculate_ssim(original: &DynamicImage, converted: &DynamicImage) -> Opti
     let height = crate::numeric_cast::u32_to_usize_strict(h1, "h1")?;
 
     if width < WINDOW_SIZE || height < WINDOW_SIZE {
-        return calculate_ssim_simple(original, converted);
+        return calculate_ssim_simple(&orig_gray, &conv_gray);
     }
 
     let window = get_gaussian_window();
@@ -149,7 +317,7 @@ pub fn calculate_ssim(original: &DynamicImage, converted: &DynamicImage) -> Opti
 
     let ssim_sum: f64 = positions
         .par_iter()
-        .map(|&(x, y)| calculate_window_ssim(&orig_gray, &conv_gray, x, y, &window))
+        .map(|&(x, y)| calculate_window_ssim(&orig_gray, &conv_gray, x, y, &window).0)
         .sum();
 
     if positions.is_empty() {
@@ -173,7 +341,7 @@ fn calculate_window_ssim(
     x: usize,
     y: usize,
     window: &[[f64; WINDOW_SIZE]; WINDOW_SIZE],
-) -> f64 {
+) -> (f64, f64) {
     // Single read of the window to avoid repeated get_pixel (cache-friendly).
     let mut buf_x = [[0.0f64; WINDOW_SIZE]; WINDOW_SIZE];
     let mut buf_y = [[0.0f64; WINDOW_SIZE]; WINDOW_SIZE];
@@ -237,13 +405,98 @@ fn calculate_window_ssim(
     let numerator = (2.0 * mean_x).mul_add(mean_y, C1) * 2.0f64.mul_add(cov_xy, C2);
     let denominator = (mean_x.mul_add(mean_x, mean_y * mean_y) + C1) * (var_x + var_y + C2);
 
-    numerator / denominator
+    (
+        numerator / denominator,
+        2.0f64.mul_add(cov_xy, C2) / (var_x + var_y + C2),
+    )
 }
 
-fn calculate_ssim_simple(original: &DynamicImage, converted: &DynamicImage) -> Option<f64> {
-    let orig_gray = original.to_luma8();
-    let conv_gray = converted.to_luma8();
+/// Diagnostic for the two already decoded 8-bit rasters in the bounded JXL audit.
+/// Cover the entire image with Gaussian windows, overlapping at the edges only.
+/// The independent per-channel proof still decides acceptance.
+pub(super) fn candidate_luma_ssim(
+    original: &DynamicImage,
+    converted: &DynamicImage,
+    scores: &mut crate::candidate_trace::Scores,
+) -> Option<(f64, f64)> {
+    if original.dimensions() != converted.dimensions()
+        || original.color() != converted.color()
+        || original.color().bytes_per_pixel() != original.color().channel_count()
+    {
+        return None;
+    }
+    let visible = |image: &DynamicImage| {
+        let mut gray = image.to_luma8();
+        if image.color().has_alpha() {
+            let channels = usize::from(image.color().channel_count());
+            for (y, pixel) in gray
+                .as_mut()
+                .iter_mut()
+                .zip(image.as_bytes().chunks_exact(channels))
+            {
+                let alpha = u16::from(pixel[channels - 1]);
+                *y = u8::try_from((u16::from(*y) * alpha + 127) / 255).unwrap_or(u8::MAX);
+            }
+        }
+        gray
+    };
+    let mut a = visible(original);
+    let mut b = visible(converted);
+    let mut width = usize::try_from(a.width()).ok()?;
+    let mut height = usize::try_from(a.height()).ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    luma_gradients(&a, &b, width, false, scores);
+    if width < WINDOW_SIZE || height < WINDOW_SIZE {
+        return calculate_ssim_simple(&a, &b).map(|s| (s, s));
+    }
+    let window = get_gaussian_window();
+    let starts = |length: usize| {
+        (0..length)
+            .step_by(WINDOW_SIZE)
+            .map(move |i| i.min(length - WINDOW_SIZE))
+    };
+    let mut full_resolution = None;
+    let mut product = 1.0_f64;
+    let mut weight_sum = 0.0_f64;
+    for (scale, weight) in SCALE_WEIGHTS.into_iter().enumerate() {
+        let (mut sum, mut structure, mut min) = (0.0, 0.0, f64::INFINITY);
+        for y in starts(height) {
+            for x in starts(width) {
+                let (score, cs) = calculate_window_ssim(&a, &b, x, y, &window);
+                sum += score;
+                structure += cs;
+                min = min.min(score);
+            }
+        }
+        let count = crate::numeric_cast::usize_to_f64(
+            width.div_ceil(WINDOW_SIZE) * height.div_ceil(WINDOW_SIZE),
+        );
+        if scale == 0 {
+            full_resolution = Some((sum / count, min));
+        }
+        // Pool contrast and structure at every scale, luminance only at the coarsest.
+        let last = scale + 1 == SCALE_WEIGHTS.len() || width.min(height) / 2 < WINDOW_SIZE;
+        let score = if last { sum } else { structure };
+        product *= (score / count).clamp(0.0, 1.0).powf(weight);
+        weight_sum += weight;
+        if last {
+            if scale != 0 {
+                scores.ms_ssim = Some(product.powf(1.0 / weight_sum));
+            }
+            break;
+        }
+        let half = |g: &GrayImage| image::imageops::thumbnail(g, g.width() / 2, g.height() / 2);
+        a = half(&a);
+        b = half(&b);
+        width /= 2;
+        height /= 2;
+    }
+    full_resolution
+}
 
+fn calculate_ssim_simple(orig_gray: &GrayImage, conv_gray: &GrayImage) -> Option<f64> {
     let n_u64 = u64::from(orig_gray.width()) * u64::from(orig_gray.height());
     if n_u64 < 2 {
         return None;
@@ -343,14 +596,8 @@ fn calculate_ssim_simple(original: &DynamicImage, converted: &DynamicImage) -> O
 /// Panics if internal image resizing fails or if the SSIM calculation
 /// encounters an invalid numeric state.
 pub fn calculate_ms_ssim(original: &DynamicImage, converted: &DynamicImage) -> Option<f64> {
-    let scales = 5;
-    let weights = [
-        0.044_8_f64,
-        0.285_6_f64,
-        0.300_1_f64,
-        0.236_3_f64,
-        0.133_3_f64,
-    ];
+    let weights = SCALE_WEIGHTS;
+    let scales = weights.len();
 
     let mut orig = original.clone();
     let mut conv = converted.clone();
@@ -433,6 +680,46 @@ pub fn ssim_quality_description(ssim: f64) -> &'static str {
 mod tests {
     use super::*;
     use image::RgbImage;
+
+    #[test]
+    fn candidate_ssim_covers_partial_windows_and_respects_visibility() {
+        let candidate_luma_ssim = |a: &DynamicImage, b: &DynamicImage| {
+            super::candidate_luma_ssim(a, b, &mut crate::candidate_trace::Scores::default())
+        };
+        let image = |alpha: u8, last: u8| {
+            DynamicImage::ImageRgba8(image::RgbaImage::from_fn(23, 15, |x, y| {
+                let v = if x >= 20 && y >= 12 { last } else { 80 };
+                image::Rgba([v, v, v, alpha])
+            }))
+        };
+        let visible = candidate_luma_ssim(&image(255, 80), &image(255, 81));
+        assert!(visible.is_some_and(|(s, min)| s > 0.9 && s < 1.0 && min < s));
+        let hidden = candidate_luma_ssim(&image(0, 80), &image(0, 81));
+        assert!(
+            hidden.is_some_and(|(s, min)| (s - 1.0).abs() < 1e-12 && (min - 1.0).abs() < 1e-12)
+        );
+        let small = DynamicImage::new_luma8(2, 1);
+        assert_eq!(
+            candidate_luma_ssim(&small, &small),
+            calculate_ssim(&small, &small).map(|s| (s, s))
+        );
+        assert!(candidate_luma_ssim(&small, &image(255, 80)).is_none());
+        let high = DynamicImage::new_rgba16(2, 1);
+        assert!(candidate_luma_ssim(&high, &high).is_none());
+        let black = DynamicImage::new_rgb8(11, 11);
+        let faint_blue =
+            DynamicImage::ImageRgb8(RgbImage::from_pixel(11, 11, image::Rgb([0, 0, 1])));
+        assert_ne!(black.as_bytes(), faint_blue.as_bytes());
+        assert_eq!(
+            candidate_luma_ssim(&black, &faint_blue),
+            candidate_luma_ssim(&black, &black)
+        );
+        let white = DynamicImage::ImageRgb8(RgbImage::from_pixel(11, 11, image::Rgb([255; 3])));
+        assert_eq!(
+            candidate_luma_ssim(&black, &white),
+            calculate_ssim(&black, &white).map(|s| (s, s))
+        );
+    }
 
     #[test]
     fn test_ssim_quality_description() {

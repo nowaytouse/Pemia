@@ -29,6 +29,8 @@ pub mod jxl_utils;
 
 pub mod gain_map;
 
+pub mod special_media;
+
 pub mod live_photo;
 
 pub mod loop_intent;
@@ -40,10 +42,13 @@ pub mod animated_image_quality_features;
 
 pub mod candidate_comparator;
 
+pub mod advanced_local_delete;
+pub mod advanced_photos;
 pub mod fast_img;
 pub mod vid_delivery;
 
 mod photos_import_metrics;
+pub use photos_import_metrics::PhotosImportActivity;
 
 #[cfg(any(target_os = "macos", test))]
 mod photos_import_schedule;
@@ -56,9 +61,11 @@ pub mod format_detect;
 pub mod format_identity;
 
 mod avif_lossless;
+pub(crate) mod legacy_raster;
 pub mod modern_lossy_static;
 
 pub mod png_validation;
+mod psd;
 
 pub mod photos_jxl_audit;
 

@@ -37,6 +37,8 @@ fn fixture(root: &Path, journaled: bool) -> Result<(WorkingCopyMarker, WorkingCo
     parent.stage = FastImgStageName::CleanupComplete;
     parent.primary_cleanup_journal = journaled;
     parent.processing_contract = Some(FastImgProcessingContract {
+        keep_xmp_pairs: false,
+        special_media: false,
         schema: 1,
         size_tolerance_bytes: None,
         tool_policy: crate::runtime_config::ToolPolicy::Single,

@@ -9,6 +9,11 @@ members = [
 exclude = ["crates/dev/dispatch2", "vendor/jxl-jbr"]
 resolver = "2"
 
+[workspace.metadata.smart-build]
+reuse-after-clean = true
+# Only the app and helper plists consume the Git revision.
+bundle-only-revision = true
+
 [workspace.lints.rust]
 internal_features = "allow"
 incomplete_features = "allow"
@@ -175,7 +180,7 @@ bitflags = { git = "https://github.com/bitflags/bitflags", features = [
 ], version = ">= 2.0" }
 
 # Database and Caching
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 blake3 = { git = "https://github.com/BLAKE3-team/BLAKE3" }
 rmp-serde = { git = "https://github.com/3Hren/msgpack-rust" }
 postgres = { features = ["with-serde_json-1"], version = ">= 0.19" }
@@ -208,7 +213,7 @@ lto = "thin"
 opt-level = 3
 codegen-units = 1
 panic = "abort"
-# Preserve linker layout. Smart Build applies native stripping to final macOS executables.
+# Preserve linker layout for the signed macOS executables.
 strip = "none"
 overflow-checks = true
 

@@ -52,9 +52,16 @@ pub fn report_recoverable_single_file_error(
 }
 
 fn is_recoverable_single_file_error(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<crate::UnifiedError>()
-        .is_some_and(|error| error.category() == crate::unified_error::ErrorCategory::Recoverable)
+    // Verifiers cross io::Result boundaries. Require a typed rejection.
+    let io = match error.downcast_ref::<crate::UnifiedError>() {
+        Some(crate::UnifiedError::IoError(io)) => Some(io),
+        Some(other) => return other.is_recoverable(),
+        None => error.downcast_ref::<std::io::Error>(),
+    };
+    io.filter(|io| io.kind() == std::io::ErrorKind::InvalidData)
+        .and_then(std::io::Error::get_ref)
+        .and_then(|cause| cause.downcast_ref::<crate::UnifiedError>())
+        .is_some_and(crate::UnifiedError::is_recoverable)
 }
 
 /// Current-run converted files only; a missing measurement invalidates its total.
@@ -707,6 +714,21 @@ mod tests {
         let recoverable = anyhow::Error::new(crate::UnifiedError::analysis_error("bad input"))
             .context("single-file conversion");
         assert!(super::is_recoverable_single_file_error(&recoverable));
+        let rejection = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            crate::UnifiedError::analysis_error("unproven replacement"),
+        );
+        assert!(super::is_recoverable_single_file_error(
+            &anyhow::Error::new(crate::UnifiedError::IoError(rejection))
+        ));
+        for kind in [
+            std::io::ErrorKind::InvalidData,
+            std::io::ErrorKind::PermissionDenied,
+        ] {
+            assert!(!super::is_recoverable_single_file_error(
+                &anyhow::Error::new(std::io::Error::new(kind, "unknown failure"))
+            ));
+        }
         assert!(!super::is_recoverable_single_file_error(&anyhow::anyhow!(
             "unclassified system failure"
         )));

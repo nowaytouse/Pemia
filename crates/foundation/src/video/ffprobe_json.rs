@@ -29,6 +29,8 @@ pub struct FfprobeSideData {
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct FfprobeStream {
     #[serde(default)]
+    pub codec_tag_string: Option<String>,
+    #[serde(default)]
     pub color_space: Option<String>,
     #[serde(default)]
     pub color_transfer: Option<String>,
@@ -373,13 +375,10 @@ pub fn pix_fmt_indicates_float(pix_fmt: Option<&str>) -> bool {
         return false;
     };
 
-    let pf_lower = pix_fmt.to_ascii_lowercase();
-    pf_lower.contains('f')
-        && (pf_lower.contains("32") || pf_lower.contains("16") || pf_lower.contains("64"))
-        && (pf_lower.contains("pf32")
-            || pf_lower.contains("f32")
-            || pf_lower.contains("pf16")
-            || pf_lower.contains("f16"))
+    let fmt = pix_fmt.to_ascii_lowercase();
+    ["f16", "f32", "f64"]
+        .iter()
+        .any(|pattern| fmt.contains(pattern))
 }
 
 /// Returns whether an `FFmpeg` pixel format carries a real alpha plane/channel.
@@ -399,6 +398,7 @@ pub fn pix_fmt_has_alpha(pix_fmt: Option<&str>) -> bool {
         || pix_fmt.starts_with("gbrap")
         || pix_fmt.starts_with("ya8")
         || pix_fmt.starts_with("ya16")
+        || pix_fmt.starts_with("yaf")
         || pix_fmt.starts_with("ayuv")
         || pix_fmt.starts_with("vuya")
         || pix_fmt == "pal8"
@@ -551,13 +551,10 @@ fn parse_side_data_list(
         let sd_type =
             crate::media_conversion_gate::probe_side_data_type_label(sd.side_data_type.as_deref());
 
-        if sd_type.contains("dolby vision") || sd_type.contains("dovi") {
+        if crate::ffprobe::dolby_vision_side_data(&sd_type) {
             *is_dolby_vision = true;
         }
-        if sd_type.contains("hdr dynamic")
-            || sd_type.contains("st2094")
-            || sd_type.contains("hdr10+")
-        {
+        if crate::ffprobe::hdr10plus_side_data(&sd_type) {
             *is_hdr10_plus = true;
         }
         if sd_type.contains("mastering display")
@@ -751,7 +748,7 @@ pub fn extract_color_info(input: &Path) -> ColorInfo {
         .clone()
         .filter(|s| !s.is_empty() && s != "unknown");
 
-    let mut is_dolby_vision = false;
+    let mut is_dolby_vision = crate::ffprobe::dolby_vision_tag(stream.codec_tag_string.as_deref());
     let mut is_hdr10_plus = false;
     let mut mastering_display: Option<String> = None;
     let mut max_cll: Option<String> = None;
@@ -1196,8 +1193,13 @@ pub fn check_pts_integrity(input: &Path) -> anyhow::Result<PtsIntegrity> {
         .input(input)
         .loglevel("error")
         .select_stream(crate::ffmpeg_builder::StreamType::Video, 0)
-        .show_entries("packet=pts_time")
-        .print_format("csv=p=0")
+        // B-frames reorder packet timestamps. Only decoded frames are in
+        // presentation order. This bounded check selects the encoder mode.
+        .arg("-threads")
+        .arg("1")
+        .show_frames()
+        .show_entries("frame=pts:frame_side_data=")
+        .print_format("default=nw=1")
         .read_intervals("%+#100")
         .build()
         .output()
@@ -1231,50 +1233,44 @@ pub fn check_pts_integrity(input: &Path) -> anyhow::Result<PtsIntegrity> {
         }
     };
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut last_pts: Option<f64> = None;
-    let mut has_duplicates = false;
-    let mut has_backwards = false;
+    classify_frame_pts(std::str::from_utf8(&output.stdout)?)
+}
 
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let pts = trimmed.parse::<f64>().map_err(|err| {
-            anyhow::anyhow!(
-                "failed to parse PTS value {trimmed:?} for {}: {err}",
-                input.display()
-            )
-        })?;
-        if let Some(last) = last_pts {
-            // Large epsilon for floating point comparison issues
-            if pts < last - 1e-4_f64 {
-                has_backwards = true;
-                break;
-            } else if crate::numeric_cast::is_effectively_equal(
-                pts,
-                last,
-                crate::numeric_cast::FloatContext::FfmpegMeasurement,
-            ) {
-                has_duplicates = true;
+fn classify_frame_pts(records: &str) -> anyhow::Result<PtsIntegrity> {
+    let mut previous = None;
+    let mut result = PtsIntegrity::Healthy;
+    for value in records.lines().filter_map(|s| s.strip_prefix("pts=")) {
+        let pts = value.trim().parse::<i64>()?;
+        if let Some(last) = previous {
+            if pts < last {
+                return Ok(PtsIntegrity::Broken);
+            }
+            if pts == last {
+                result = PtsIntegrity::Duplicate;
             }
         }
-        last_pts = Some(pts);
+        previous = Some(pts);
     }
-
-    Ok(if has_backwards {
-        PtsIntegrity::Broken
-    } else if has_duplicates {
-        PtsIntegrity::Duplicate
-    } else {
-        PtsIntegrity::Healthy
-    })
+    anyhow::ensure!(
+        previous.is_some(),
+        "No decoded frame timestamps for encoder setup"
+    );
+    Ok(result)
 }
 
 #[cfg(test)]
 mod pts_integrity_tests {
     use super::*;
+
+    #[test]
+    fn frame_pts_use_exact_ticks_and_reject_missing_evidence() -> anyhow::Result<()> {
+        assert_eq!(classify_frame_pts("pts=0\npts=1")?, PtsIntegrity::Healthy);
+        assert_eq!(classify_frame_pts("pts=1\npts=1")?, PtsIntegrity::Duplicate);
+        assert_eq!(classify_frame_pts("pts=1\npts=0")?, PtsIntegrity::Broken);
+        assert!(classify_frame_pts("pts=N/A").is_err());
+        assert!(classify_frame_pts("").is_err());
+        Ok(())
+    }
 
     #[test]
     fn pts_integrity_missing_file_returns_error_not_healthy() {

@@ -226,7 +226,7 @@ fn verify_pure_media_sizes(
     let output_pure_media = output_video.saturating_add(output_audio);
     let size_policy = crate::exploration_policy::SizePolicy::strict_or_allow_growth(
         allow_size_tolerance,
-        crate::constants::DEFAULT_SIZE_TOLERANCE_BYTES,
+        crate::exploration_policy::configured_size_tolerance_bytes(),
     );
     let pure_media_compressed = size_policy.fits(output_pure_media, input_pure_media);
 
@@ -257,14 +257,14 @@ fn verify_pure_media_sizes(
 
 #[inline]
 #[must_use]
-pub const fn is_video_compressed(
+pub fn is_video_compressed(
     input_video_size: u64,
     output_video_size: u64,
     allow_size_tolerance: bool,
 ) -> bool {
     let size_policy = crate::exploration_policy::SizePolicy::strict_or_allow_growth(
         allow_size_tolerance,
-        crate::constants::DEFAULT_SIZE_TOLERANCE_BYTES,
+        crate::exploration_policy::configured_size_tolerance_bytes(),
     );
     size_policy.fits(output_video_size, input_video_size)
 }

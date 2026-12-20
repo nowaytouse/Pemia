@@ -309,7 +309,143 @@ impl AppSession {
         let report: serde_json::Value =
             serde_json::from_str(payload).context("decode fast-img result for history")?;
         anyhow::ensure!(
-            report["schema_version"] == 1 && stats.counts_complete(),
+            report["schema_version"] == 1,
+            "unsupported fast-img result schema"
+        );
+        let missing_identifiers = report.get("final_photos_identifiers_missing");
+        if report.get("final_photos_quarantine_observation").is_some()
+            || report.get("photos_repair_failure").is_some()
+            || report.get("photos_source_cleanup_stopped").is_some()
+            || report.get("photos_final_metadata_failure").is_some()
+            || report.get("photos_in_trash").is_some()
+        {
+            anyhow::ensure!(
+                stats.exit_code == 2
+                    && missing_identifiers.is_none()
+                    && report["photos_quarantine_blocked"].is_null()
+                    && report["photos_quarantine_locations"].is_null()
+                    && report["primary_cleanup_complete"] == false
+                    && [
+                        "verification_deferred",
+                        "original_verification_deferred",
+                        "photos_delivery_deferred",
+                        "retained_only_complete"
+                    ]
+                    .iter()
+                    .all(|field| report[field].as_bool() != Some(true))
+                    && report["finalization_error"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty()),
+                "reported Photos blocker conflicts with final delivery state"
+            );
+        }
+        if let Some(observation) = report.get("final_photos_quarantine_observation") {
+            let locations: foundation::fast_img::PhotosQuarantineLocations =
+                serde_json::from_value(observation.clone())
+                    .context("invalid final Photos quarantine observation")?;
+            let count = u64::try_from(locations.affected)?;
+            anyhow::ensure!(
+                count > 0
+                    && locations.agrees_with(locations.affected)
+                    && ["encoded", "photos_verified"]
+                        .iter()
+                        .all(|key| report[key].as_u64().is_some_and(|n| count <= n))
+                    && report["photos_repair_failure"].is_null()
+                    && report["primary_verification_complete"] == true,
+                "final Photos quarantine observation conflicts with delivery evidence"
+            );
+        }
+        if let Some(value) = report.get("photos_in_trash") {
+            let counts: foundation::fast_img::PhotosItemsInTrash =
+                serde_json::from_value(value.clone())
+                    .context("invalid Photos Recently Deleted counts")?;
+            anyhow::ensure!(
+                (1..=counts.requested).contains(&counts.trashed)
+                    && report["photos_verified"]
+                        .as_u64()
+                        .is_some_and(|n| counts.requested as u64 <= n)
+                    && report["photos_import_activity"].is_object()
+                    && [
+                        "photos_final_metadata_failure",
+                        "photos_source_cleanup_stopped",
+                        "photos_repair_failure",
+                        "final_photos_quarantine_observation"
+                    ]
+                    .iter()
+                    .all(|key| report.get(key).is_none()),
+                "Photos Recently Deleted counts conflict with delivery evidence"
+            );
+        }
+        if let Some(value) = report.get("photos_final_metadata_failure") {
+            let counts: foundation::pipeline::verification::MetadataVerificationCounts =
+                serde_json::from_value(value.clone())
+                    .context("invalid final metadata check counts")?;
+            let encoded = report["encoded"]
+                .as_u64()
+                .context("missing encoded count")?;
+            anyhow::ensure!(
+                counts.confirms_failure(usize::try_from(encoded)?)
+                    && report["photos_import_activity"].is_object()
+                    && report["photos_verified"] == report["encoded"]
+                    && report["primary_verification_complete"] == false
+                    && report["retained_delivery_complete"].as_bool() != Some(true)
+                    && report["photos_repair_failure"].is_null()
+                    && report["final_photos_quarantine_observation"].is_null()
+                    && report["photos_source_cleanup_stopped"].is_null(),
+                "final metadata counts conflict with Photos delivery evidence"
+            );
+        }
+        if let Some(stopped) = report.get("photos_source_cleanup_stopped") {
+            anyhow::ensure!(
+                stopped == true
+                    && report["primary_verification_complete"] == true
+                    && report["original_delivery"].is_null()
+                    && report["final_photos_quarantine_observation"].is_null()
+                    && report["photos_repair_failure"].is_null()
+                    && report["retained_delivery_complete"].as_bool() != Some(true)
+                    && stats.succeeded > 0
+                    && report["encoded"].as_u64() == Some(u64::try_from(stats.succeeded)?)
+                    && report["photos_verified"] == report["encoded"],
+                "source cleanup stop conflicts with fresh Photos delivery evidence"
+            );
+        }
+        if let Some(stage) = report.get("photos_repair_failure") {
+            serde_json::from_value::<foundation::unified_error::PhotosRepairFailure>(stage.clone())
+                .context("invalid Photos repair failure stage")?;
+            anyhow::ensure!(
+                report["photos_verified"].as_u64().is_some_and(|n| n > 0),
+                "Photos repair blocker requires saved receipts"
+            );
+        }
+        if let Some(declined) = report.get("photos_repair_declined") {
+            anyhow::ensure!(
+                declined.as_bool() == Some(true) && missing_identifiers.is_some(),
+                "Photos repair decision has no matching missing-identifier report"
+            );
+        }
+        if let Some(value) = missing_identifiers {
+            let requested = value["requested"]
+                .as_u64()
+                .context("invalid Photos identifier request count")?;
+            let missing = value["missing"]
+                .as_u64()
+                .context("invalid missing Photos identifier count")?;
+            anyhow::ensure!(
+                value.as_object().is_some_and(|object| object.len() == 2)
+                    && report["photos_verified"]
+                        .as_u64()
+                        .is_some_and(|total| requested <= total)
+                    && missing > 0
+                    && missing <= requested
+                    && stats.exit_code != 0
+                    && report["finalization_error"]
+                        .as_str()
+                        .is_some_and(|error| !error.is_empty()),
+                "invalid final Photos identifier blocker"
+            );
+        }
+        anyhow::ensure!(
+            stats.counts_complete(),
             "fast-img history requires complete current result counts"
         );
         for (key, expected) in [
@@ -346,14 +482,16 @@ impl AppSession {
                         .is_some_and(|total| verified <= total)
                     && cleaned <= u64::try_from(stats.succeeded)?
                     && verified.checked_sub(cleaned).is_some_and(|pending| {
-                        report["unprocessed"]
-                            .as_u64()
-                            .is_some_and(|total| pending <= total)
+                        report["retained_delivery_complete"].as_bool() == Some(true)
+                            || report["unprocessed"]
+                                .as_u64()
+                                .is_some_and(|total| pending <= total)
                     }),
                 "original-format delivery counts conflict with the current worker result"
             );
         }
         self.append_history_event("MFB_HISTORY_FAST_IMG_RESULT", report.clone())?;
+        self.tool_snapshots.record_original_result(&report)?;
         Ok(Some(report))
     }
 
@@ -592,6 +730,21 @@ impl AppSession {
     /// Returns failures to serialize, persist or write the final summary.
     pub fn finish_log(&self, summary: &PipelineSummary, size_summary: Option<&str>) -> Result<()> {
         self.append_history_event("MFB_HISTORY_SUMMARY", history_summary_payload(summary))?;
+        let mut policy = self.tool_snapshots.policy_summary()?;
+        policy["schema_version"] = serde_json::json!(1);
+        policy["count_scope"] = serde_json::json!("processor outcomes, not unique files");
+        policy["img"] = processor_history_counts(&summary.img, summary.has_image_stats());
+        policy["vid"] = processor_history_counts(&summary.vid, summary.has_video_stats());
+        if let Some(repair) = &summary.vid_repair {
+            policy["vid_repair"] = serde_json::to_value(repair)?;
+        }
+        let policy_line = format!("MFB_RUN_POLICY_REPORT={policy}");
+        // Keep the native status independent of the size of the detailed policy record.
+        println!(
+            "PEMIA_MEDIA_REPAIR_SUMMARY={}",
+            policy["media_repair_attempts"]
+        );
+        println!("{policy_line}");
         let mut file = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -599,6 +752,7 @@ impl AppSession {
             .with_context(|| format!("open session log {}", self.session_log.display()))?;
         writeln!(file, "\n========================================")?;
         writeln!(file, "Final Statistics")?;
+        writeln!(file, "{policy_line}")?;
         writeln!(file, "========================================")?;
         writeln!(
             file,
@@ -608,42 +762,52 @@ impl AppSession {
         writeln!(file, "Verbose Log: {}", self.verbose_log.display())?;
         let label =
             |count: Option<usize>| count.map_or_else(|| "unknown".to_owned(), |n| n.to_string());
-        for (media, stats, active) in [
-            ("Images", &summary.img, summary.has_image_stats()),
-            ("Videos", &summary.vid, summary.has_video_stats()),
-        ] {
-            if active {
-                writeln!(
-                    file,
-                    "{media}: {} succeeded, {} skipped, {} ignored, {} failed, {} unprocessed",
-                    label(stats.reported[0].then_some(stats.succeeded)),
-                    label(stats.reported[1].then_some(stats.skipped)),
-                    label(stats.reported[2].then_some(stats.ignored)),
-                    label(stats.reported[3].then_some(stats.failed)),
-                    label(stats.unprocessed)
-                )?;
+        if !summary.has_file_count_receipt() {
+            writeln!(file, "{}", summary.missing_count_message())?;
+        } else {
+            for (media, stats, active) in [
+                ("Images", &summary.img, summary.has_image_stats()),
+                ("Videos", &summary.vid, summary.has_video_stats()),
+            ] {
+                if active {
+                    if !stats.reported.iter().any(|reported| *reported)
+                        && stats.unprocessed.is_none()
+                    {
+                        writeln!(file, "{media}: no file count receipt")?;
+                        continue;
+                    }
+                    writeln!(
+                        file,
+                        "{media}: {} succeeded, {} skipped, {} ignored, {} failed, {} unprocessed",
+                        label(stats.reported[0].then_some(stats.succeeded)),
+                        label(stats.reported[1].then_some(stats.skipped)),
+                        label(stats.reported[2].then_some(stats.ignored)),
+                        label(stats.reported[3].then_some(stats.failed)),
+                        label(stats.unprocessed)
+                    )?;
+                }
             }
+            writeln!(
+                file,
+                "Total: {} succeeded, {} skipped, {} ignored, {} failed, {} unprocessed",
+                label(summary.total_count(0)),
+                label(summary.total_count(1)),
+                label(summary.total_count(2)),
+                label(summary.total_count(3)),
+                label(summary.total_unprocessed())
+            )?;
+            writeln!(
+                file,
+                "Count scope: processor outcomes, not unique files or Photos assets"
+            )?;
+            writeln!(
+                file,
+                "Conversion Success Rate: {}",
+                summary
+                    .success_rate()
+                    .map_or_else(|| "N/A".to_owned(), |rate| rate.to_string())
+            )?;
         }
-        writeln!(
-            file,
-            "Total: {} succeeded, {} skipped, {} ignored, {} failed, {} unprocessed",
-            label(summary.total_count(0)),
-            label(summary.total_count(1)),
-            label(summary.total_count(2)),
-            label(summary.total_count(3)),
-            label(summary.total_unprocessed())
-        )?;
-        writeln!(
-            file,
-            "Count scope: processor outcomes, not unique files or Photos assets"
-        )?;
-        writeln!(
-            file,
-            "Conversion Success Rate: {}",
-            summary
-                .success_rate()
-                .map_or_else(|| "N/A".to_owned(), |rate| rate.to_string())
-        )?;
         if let Some(state) = summary.integrity_state {
             writeln!(
                 file,
@@ -772,6 +936,8 @@ pub struct RunContext {
     pub dry_run: bool,
     pub in_place: bool,
     pub shortest_path: bool,
+    pub advanced_photos: bool,
+    pub delete_source: bool,
     pub retry: bool,
     pub resume: bool,
     pub no_resume: bool,
@@ -800,13 +966,25 @@ pub fn run_with_history(
                 .collect::<Result<Vec<_>>>()?;
             let output = context.output.as_deref().map(absolute).transpose()?;
             let backup = context.backup.as_deref().map(absolute).transpose()?;
+            let advanced_policy = matches!(context.mode.as_str(), "images" | "videos" | "auto").then(|| {
+                serde_json::json!({
+                    "exclude_regular": foundation::delivery_codec_strategy::exclude_regular(),
+                    "vid_repair": foundation::runtime_config::advanced_vid_repair(),
+                    "processing": foundation::delivery_codec_strategy::advanced_regular_policy(),
+                })
+            });
+            if let Some(policy) = &advanced_policy {
+                println!("[POLICY] Advanced delivery {policy}");
+            }
             session.append_history_event("MFB_HISTORY_CONTEXT", serde_json::json!({
+                "advanced_policy": advanced_policy,
                 "schema_version": 1,
                 "inputs": serde_json::to_value(inputs).context("encode history input paths")?,
                 "output": serde_json::to_value(output).context("encode history output path")?,
                 "backup": serde_json::to_value(backup).context("encode history backup path")?,
                 "mode": context.mode, "dry_run": context.dry_run, "in_place": context.in_place,
                 "shortest_path": context.shortest_path, "version": env!("CARGO_PKG_VERSION"),
+                "advanced_photos": context.advanced_photos, "delete_source": context.delete_source,
                 "retry": context.retry, "resume": context.resume, "no_resume": context.no_resume,
                 "output_sequence": history_store::session_output_cursor(&session.log_dir, &session.stamp)?,
             }))
@@ -911,7 +1089,7 @@ pub fn processor_history_counts(stats: &ProcessorStats, active: bool) -> serde_j
         });
     let count =
         |index: usize, value| (active && stats.reported[index] && inventory_valid).then_some(value);
-    serde_json::json!({
+    let mut fields = serde_json::json!({
         "active": active,
         "succeeded": count(0, stats.succeeded),
         "skipped": count(1, stats.skipped),
@@ -920,13 +1098,23 @@ pub fn processor_history_counts(stats: &ProcessorStats, active: bool) -> serde_j
         "unprocessed": stats.unprocessed.filter(|_| active && inventory_valid),
         // A signal has no OS exit code. Its identity belongs to the process receipt.
         "exit_code": (active && stats.exit_code >= 0).then_some(stats.exit_code),
-    })
+    });
+    if active && let Some(reason) = stats.no_counts_stop_reason() {
+        fields["stop_reason"] = reason.into();
+    }
+    fields
 }
 
 /// Byte measurements for conversions in this run, shared by the live and archived summaries.
 pub fn converted_size_receipt(
     summary: &PipelineSummary,
 ) -> Option<(&'static str, ProcessorByteTotals)> {
+    if summary.vid_repair.is_some()
+        && summary.vid.only_prelaunch_rejections
+        && !summary.has_image_stats()
+    {
+        return None;
+    }
     let active = [
         (&summary.img, summary.has_image_stats()),
         (&summary.vid, summary.has_video_stats()),
@@ -995,6 +1183,8 @@ pub fn history_summary_payload(summary: &PipelineSummary) -> serde_json::Value {
             "issue_count": summary.integrity_state.map(|_| summary.integrity_issue_count),
         },
         "failed_files": summary.failed_file_names,
+        "inventory_failures": summary.inventory_failures,
+        "vid_repair": summary.vid_repair,
         "skipped_files": summary.skipped_file_names,
         "size": size,
         "size_invalid": size_invalid,
@@ -1004,6 +1194,26 @@ pub fn history_summary_payload(summary: &PipelineSummary) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_counts_are_described_without_inventing_totals() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let session = AppSession::start_in(temp.path())?;
+        let mut summary = PipelineSummary::default();
+        summary.add_image_stats(&ProcessorStats {
+            exit_code: 1,
+            ..ProcessorStats::default()
+        });
+        session.finish_log(&summary, None)?;
+        let log = fs::read_to_string(session.session_log())?;
+        assert!(log.contains("No file count receipt was recorded."));
+        assert!(!log.contains("Total: unknown"));
+        assert!(!log.contains("Conversion Success Rate: N/A"));
+        let receipt = history_summary_payload(&summary);
+        assert!(receipt["img"]["succeeded"].is_null());
+        assert_eq!(receipt["img"]["exit_code"], 1);
+        Ok(())
+    }
 
     #[test]
     fn project_label_archives_canonical_session_artifacts_without_worker_output() -> Result<()> {
@@ -1092,6 +1302,8 @@ mod tests {
         let mut parent = WorkingCopyMarker::new(source.clone(), root.join("source_optimized"), 1);
         parent.stage = FastImgStageName::CleanupComplete;
         parent.processing_contract = Some(FastImgProcessingContract {
+            keep_xmp_pairs: false,
+            special_media: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: foundation::runtime_config::ToolPolicy::Single,

@@ -1,7 +1,7 @@
 //! Shared worker invocation, execution, and launch/configuration observation.
 
 use crate::infra::hardening::delegated_exit_code;
-use crate::infra::history_store::HistoryOutputWriter;
+use crate::infra::history_store::{CandidateRecord, HistoryOutputWriter};
 use crate::infra::log_paths::append_jsonl_audit_record;
 use crate::infra::process_stream::{
     ChildProcessObservation, ProcessorStats, stream_process_with_pty_observed,
@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail};
 use foundation::batch::history_source_set::{
     HISTORY_SOURCE_SET_EVENT, HISTORY_SOURCE_SET_PREFIX, HistorySourceSet,
 };
+use foundation::candidate_trace;
 use foundation::infra::runtime_config::RuntimeConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,6 +45,18 @@ pub trait WorkerSession {
 pub struct ToolSnapshotBindings {
     pipelines: std::sync::Mutex<BTreeMap<String, PipelineToolSnapshot>>,
     settings_receipts: std::sync::Mutex<BTreeMap<String, serde_json::Value>>,
+    policy_history: std::sync::Mutex<BTreeMap<String, Vec<serde_json::Value>>>,
+    original_results: std::sync::Mutex<Vec<serde_json::Value>>,
+    encoder_profiles: std::sync::Mutex<EncoderProfiles>,
+    single_file_results: std::sync::Mutex<Vec<serde_json::Value>>,
+    single_file_results_omitted: AtomicU64,
+}
+
+#[derive(Default)]
+struct EncoderProfiles {
+    launches: BTreeMap<String, u64>,
+    rejected_or_overflow: u64,
+    media_repair_attempts: BTreeMap<String, u64>,
 }
 
 #[derive(Default)]
@@ -53,22 +66,240 @@ struct PipelineToolSnapshot {
     blocked: Option<String>,
 }
 
+fn parse_file_route(payload: &str) -> Option<serde_json::Value> {
+    if payload.len() > 1024 {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(payload).ok()?;
+    let fields = value.as_object()?;
+    if fields.len() != 3 {
+        return None;
+    }
+    let route = fields.get("route")?.as_str()?;
+    if !matches!(
+        route,
+        "original" | "encoded" | "skipped" | "ignored" | "failed"
+    ) {
+        return None;
+    }
+    let target = fields.get("target")?;
+    if !target.is_null()
+        && (route != "encoded"
+            || !target.as_str().is_some_and(|name| {
+                matches!(
+                    name,
+                    "Ffv1Mkv"
+                        | "Av1Mp4"
+                        | "Av2Mp4"
+                        | "VvcMp4"
+                        | "Gif"
+                        | "HevcLosslessMkv"
+                        | "HevcMov"
+                        | "HevcMp4"
+                )
+            }))
+    {
+        return None;
+    }
+    let crf = fields.get("final_crf")?;
+    if !crf.is_null()
+        && (route != "encoded"
+            || !crf
+                .as_f64()
+                .is_some_and(|v| v.is_finite() && (-100.0..=100.0).contains(&v)))
+    {
+        return None;
+    }
+    Some(value)
+}
+
 impl ToolSnapshotBindings {
     fn report_settings(
         &self,
         pipeline: &str,
         receipt: serde_json::Value,
-        emit: impl FnOnce(&str) -> Result<()>,
+        mut emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<()> {
         let mut previous = self
             .settings_receipts
             .lock()
             .map_err(|_| anyhow::anyhow!("settings receipt lock poisoned"))?;
         if previous.get(pipeline) != Some(&receipt) {
+            if let Some(features) = receipt.get("features").filter(|v| v.is_object()) {
+                emit(&format!("PEMIA_RUNTIME_FEATURES={features}"))?;
+            }
             emit(&format!("Effective {pipeline} runtime settings: {receipt}"))?;
+            let safe = serde_json::json!({
+                "features": receipt.get("features"),
+                "config": receipt.get("config"),
+                "batch_errors": receipt.get("batch_errors"),
+                "environment": receipt.get("environment"),
+            });
+            self.policy_history
+                .lock()
+                .map_err(|_| anyhow::anyhow!("policy history lock poisoned"))?
+                .entry(pipeline.to_owned())
+                .or_default()
+                .push(safe);
             previous.insert(pipeline.to_owned(), receipt);
         }
         Ok(())
+    }
+
+    pub(super) fn record_original_result(&self, report: &serde_json::Value) -> Result<()> {
+        let original = report
+            .get("original_delivery")
+            .filter(|value| !value.is_null());
+        let mut safe = serde_json::json!({
+            "encoded": report.get("encoded").and_then(serde_json::Value::as_u64).filter(|encoded| report.get("succeeded").and_then(serde_json::Value::as_u64).is_some_and(|total| *encoded <= total)),
+            "original_photos_verified": original.and_then(|value| value.get("photos_verified")).and_then(serde_json::Value::as_u64),
+            "original_cleanup_confirmed": original.and_then(|value| value.get("source_cleanup_confirmed")).and_then(serde_json::Value::as_u64),
+        });
+        if let Some(blocker) = report.get("final_photos_identifiers_missing") {
+            safe["final_photos_identifiers_missing"] = blocker.clone();
+        }
+        self.original_results
+            .lock()
+            .map_err(|_| anyhow::anyhow!("original results lock poisoned"))?
+            .push(safe);
+        Ok(())
+    }
+
+    fn observe_media_repair(&self, pipeline: &str, action: &str) -> Result<bool> {
+        if pipeline != "img"
+            || !matches!(
+                action,
+                "jpeg_orientation"
+                    | "jpeg_tail"
+                    | "jpeg_reconstruction"
+                    | "icc_d50"
+                    | "imagemagick"
+                    | "ffmpeg"
+                    | "jpegtran"
+                    | "exiftool"
+            )
+        {
+            return Ok(false);
+        }
+        let mut profiles = self
+            .encoder_profiles
+            .lock()
+            .map_err(|_| anyhow::anyhow!("encoder profile lock poisoned"))?;
+        let attempts = profiles
+            .media_repair_attempts
+            .entry(action.to_owned())
+            .or_default();
+        *attempts = attempts.saturating_add(1);
+        Ok(true)
+    }
+
+    fn observe_encoder_settings(&self, pipeline: &str, payload: &str) -> Result<()> {
+        let mut profiles = self
+            .encoder_profiles
+            .lock()
+            .map_err(|_| anyhow::anyhow!("encoder profile lock poisoned"))?;
+        let parsed = (|| -> Option<String> {
+            if payload.len() > 4096 || !matches!(pipeline, "img" | "vid") {
+                return None;
+            }
+            let value: serde_json::Value = serde_json::from_str(payload).ok()?;
+            let object = value.as_object()?;
+            if object.len() != 2 {
+                return None;
+            }
+            let tool = object.get("tool")?.as_str()?;
+            if !matches!(tool, "cjxl" | "ffmpeg" | "avifenc") {
+                return None;
+            }
+            let switches = object.get("switches")?.as_array()?;
+            if switches.len() > 16
+                || !switches.iter().all(|s| {
+                    s.as_str()
+                        .is_some_and(foundation::process_runner::valid_encoder_switch)
+                })
+            {
+                return None;
+            }
+            serde_json::to_string(
+                &serde_json::json!({"pipeline":pipeline,"tool":tool,"switches":switches}),
+            )
+            .ok()
+        })();
+        if let Some(key) = parsed
+            && (profiles.launches.len() < 32 || profiles.launches.contains_key(&key))
+        {
+            let count = profiles.launches.entry(key).or_default();
+            *count = count.saturating_add(1);
+            return Ok(());
+        }
+        profiles.rejected_or_overflow = profiles.rejected_or_overflow.saturating_add(1);
+        Ok(())
+    }
+
+    fn record_planned_file_result(
+        &self,
+        plan: &PlannedInvocation,
+        pipeline: &str,
+        stats: &ProcessorStats,
+        route: Option<serde_json::Value>,
+    ) -> Result<()> {
+        let mut files = self
+            .single_file_results
+            .lock()
+            .map_err(|_| anyhow::anyhow!("file result lock poisoned"))?;
+        if files.len() < 128 {
+            files.push(serde_json::json!({
+                "queue_index": plan.queue_index,
+                "queue_total": plan.queue_total,
+                "pipeline": pipeline,
+                "counts": crate::app::session::processor_history_counts(stats, true),
+                "processing_decision": route,
+            }));
+        } else {
+            self.single_file_results_omitted
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    pub(super) fn policy_summary(&self) -> Result<serde_json::Value> {
+        let settings = self
+            .policy_history
+            .lock()
+            .map_err(|_| anyhow::anyhow!("policy history lock poisoned"))?
+            .clone();
+        let original = self
+            .original_results
+            .lock()
+            .map_err(|_| anyhow::anyhow!("original results lock poisoned"))?
+            .clone();
+        let profiles = self
+            .encoder_profiles
+            .lock()
+            .map_err(|_| anyhow::anyhow!("encoder profile lock poisoned"))?;
+        let observed = profiles
+            .launches
+            .iter()
+            .map(|(key, count)| {
+                let mut profile: serde_json::Value =
+                    serde_json::from_str(key).context("decode stored encoder profile")?;
+                profile["launches"] = serde_json::json!(count);
+                Ok(profile)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(serde_json::json!({
+            "effective_settings_by_pipeline": settings,
+            "media_repair_attempts": profiles.media_repair_attempts,
+            "media_repair_scope": "observed repair operations attempted, not successful repairs or unique files",
+            "encoder_launch_profiles": observed,
+            "encoder_profile_rejected_or_overflow": profiles.rejected_or_overflow,
+            "encoder_profile_scope": "process launches, including candidates and failures; not final selected settings",
+            "validated_fast_delivery_receipts": original,
+            "planned_file_outcomes": self.single_file_results.lock()
+                .map_err(|_| anyhow::anyhow!("file result lock poisoned"))?.clone(),
+            "planned_file_outcomes_omitted": self.single_file_results_omitted.load(Ordering::Relaxed),
+            "per_file_route_and_actual_parameters": "processing decisions only where a single-file worker emitted valid evidence; null means unknown, and encoder launch profiles are not final selections",
+        }))
     }
 
     fn manifest(&self, pipeline: &str) -> Result<Option<String>> {
@@ -587,12 +818,27 @@ pub struct ChildConfigMarker {
     pub pipeline: String,
     pub package_version: String,
     pub config: RuntimeConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features: Option<foundation::runtime_config::RunFeatures>,
     pub sources: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<serde_json::Value>,
 }
 
 impl ChildConfigMarker {
+    fn feature_receipt(&self) -> Option<serde_json::Value> {
+        let mut receipt = self.features?.log_receipt(&self.config);
+        if self.pipeline == "vid"
+            && let Some(mode) = self
+                .environment
+                .as_ref()
+                .and_then(|env| env.pointer("/video_coarse_search/value"))
+        {
+            receipt["cpu_only_search"] = serde_json::json!(mode == "cpu");
+        }
+        Some(receipt)
+    }
+
     pub fn parse(payload: &str, expected_pipeline: &str) -> Result<Self> {
         anyhow::ensure!(
             matches!(expected_pipeline, "img" | "vid"),
@@ -615,11 +861,17 @@ impl ChildConfigMarker {
             "child config marker package_version is empty"
         );
         marker.config.validate()?;
+        anyhow::ensure!(
+            marker
+                .features
+                .is_none_or(|features| features.pipeline() == expected_pipeline),
+            "child features do not match the processing worker"
+        );
         if let Some(environment) = &marker.environment {
             let fields = environment
                 .as_object()
                 .context("invalid environment receipt")?;
-            let names = [
+            let required = [
                 "ffmpeg_timeout_seconds",
                 "ffprobe_timeout_seconds",
                 "cjxl_timeout_seconds",
@@ -627,11 +879,14 @@ impl ChildConfigMarker {
                 "gui_log_level",
                 "file_log_level",
             ];
+            let video_search = fields
+                .contains_key("video_coarse_search")
+                .then_some("video_coarse_search");
             anyhow::ensure!(
-                fields.len() == names.len(),
+                fields.len() == required.len() + usize::from(video_search.is_some()),
                 "invalid environment receipt fields"
             );
-            for name in names {
+            for name in required.into_iter().chain(video_search) {
                 let item = fields
                     .get(name)
                     .and_then(serde_json::Value::as_object)
@@ -642,6 +897,7 @@ impl ChildConfigMarker {
                     .context("missing environment receipt value")?;
                 let valid = match name {
                     "low_memory_requested" => value.is_boolean(),
+                    "video_coarse_search" => matches!(value.as_str(), Some("auto" | "cpu")),
                     "gui_log_level" | "file_log_level" => value.as_str().is_some_and(|level| {
                         matches!(
                             level,
@@ -1115,6 +1371,8 @@ impl LaunchCommand {
         }
         let mut collected_error = None;
         let mut child_status: Option<ExitStatus> = None;
+        let mut file_route = None;
+        let mut file_route_rejected = false;
         let stats = if let Some(session) = session {
             let mut output = HistoryOutputWriter::open(session.log_dir(), session.stamp())?;
             let heartbeat = session.session_audit().to_path_buf();
@@ -1135,6 +1393,10 @@ impl LaunchCommand {
                     .and_then(|value| value.run_id.as_deref()),
             ));
             env_overrides.push(("MFB_INVOCATION_ID", invocation_id));
+            env_overrides.push((
+                "PEMIA_CANDIDATE_TRACE",
+                self.planned_invocation.as_ref().map(|_| "1"),
+            ));
             if let Err(error) = self.verify_sources_unchanged(invocation_error.as_ref()) {
                 let reason = if error.is::<SourceLeafSymlink>() {
                     Some("source_leaf_symlink")
@@ -1170,11 +1432,58 @@ impl LaunchCommand {
             let mut seen_config_marker = false;
             let mut source_set = None;
             let mut source_set_rejected = false;
+            let mut trials = None;
             let result = stream_process_with_pty_observed(
                 &argv,
                 None,
                 &env_overrides,
                 |line| {
+                    if let Some(payload) = line.strip_prefix(candidate_trace::PREFIX) {
+                        // Treat duplicates as ambiguous. Never echo the private transport to log files.
+                        trials = Some(
+                            if trials.is_none() && payload.len() <= candidate_trace::MAX_BYTES {
+                                payload.to_owned()
+                            } else {
+                                String::new()
+                            },
+                        );
+                        return;
+                    }
+                    if let Some(payload) = line.strip_prefix("PEMIA_FILE_ROUTE=") {
+                        if self.planned_invocation.is_some() {
+                            if file_route.is_some() || file_route_rejected {
+                                file_route = None;
+                                file_route_rejected = true;
+                            } else {
+                                file_route = parse_file_route(payload);
+                                file_route_rejected = file_route.is_none();
+                            }
+                        }
+                        return;
+                    }
+                    if let Some(action) = line.strip_prefix("PEMIA_MEDIA_REPAIR=") {
+                        match session
+                            .tool_snapshots()
+                            .observe_media_repair(expected_pipeline, action)
+                        {
+                            Ok(true) => {}
+                            Ok(false) => return,
+                            Err(error) => {
+                                session_log_error.get_or_insert(error);
+                                return;
+                            }
+                        }
+                    }
+                    if let Some(payload) = line.strip_prefix("PEMIA_ENCODER_SETTINGS=") {
+                        if let Err(error) = session
+                            .tool_snapshots()
+                            .observe_encoder_settings(expected_pipeline, payload)
+                            && session_log_error.is_none()
+                        {
+                            session_log_error = Some(error);
+                        }
+                        return;
+                    }
                     if let Some(payload) = line.strip_prefix(HISTORY_SOURCE_SET_PREFIX) {
                         if source_set.is_some() {
                             source_set = None;
@@ -1217,7 +1526,15 @@ impl LaunchCommand {
                                             )?;
                                         }
                                         let receipt = serde_json::json!({
+                                            "features": marker.feature_receipt(),
                                             "config": marker.config.log_receipt(),
+                                            "version": &marker.package_version,
+                                            "batch_errors": {
+                                                "file_error": if marker.config.execution.error_mode.is_fail_fast() { "stop" } else { "record and continue when isolated" },
+                                                "optional_input": "skip",
+                                                "shared_or_unclassified_failure": "stop and retain",
+                                                "cleanup": "requires independent custody proof",
+                                            },
                                             "environment": marker.environment,
                                         });
                                         let mut marker = serde_json::to_value(marker)?;
@@ -1310,6 +1627,32 @@ impl LaunchCommand {
                 },
             );
             set_child_active(false);
+            if let (Some(plan), Some(raw)) = (&self.planned_invocation, trials) {
+                let route = file_route
+                    .as_ref()
+                    .and_then(|v| v["route"].as_str())
+                    .filter(|r| {
+                        *r == "failed"
+                            || (result.is_ok() && child_status.is_some_and(|s| s.success()))
+                    })
+                    .unwrap_or("unconfirmed");
+                if let Some(trace) = candidate_trace::for_history(&raw, route) {
+                    let record = CandidateRecord {
+                        run: &plan.run_id,
+                        invocation: &plan.invocation_id,
+                        pipeline: expected_pipeline,
+                        queue_index: plan.queue_index,
+                        trace: &trace,
+                    };
+                    if output.flush_with_candidates(Some(record)).is_err() {
+                        eprintln!(
+                            "[WARN] Candidate comparison unavailable. Retrying history without optional diagnostics."
+                        );
+                    }
+                } else {
+                    eprintln!("[WARN] Rejected invalid or ambiguous candidate comparison.");
+                }
+            }
             if let Err(error) = output.flush()
                 && session_log_error.is_none()
             {
@@ -1461,6 +1804,17 @@ impl LaunchCommand {
             |signal| format!("terminated by signal {signal}"),
         );
         if let Some(session) = session {
+            if let Some(plan) = &self.planned_invocation
+                && let Err(cause) = session.tool_snapshots().record_planned_file_result(
+                    plan,
+                    expected_pipeline,
+                    &stats,
+                    file_route,
+                )
+                && collected_error.is_none()
+            {
+                collected_error = Some(cause);
+            }
             let count = |index: usize, value: usize| {
                 stats.reported[index]
                     .then_some(value)
@@ -1537,6 +1891,103 @@ impl LaunchCommand {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn policy_summary_counts_encoder_launches_and_omits_untrusted_paths() -> anyhow::Result<()> {
+        let bindings = ToolSnapshotBindings::default();
+        let valid = r#"{"tool":"cjxl","switches":["-d=0","-e=7"]}"#;
+        bindings.observe_encoder_settings("img", valid)?;
+        bindings.observe_encoder_settings("img", valid)?;
+        bindings
+            .observe_encoder_settings("img", r#"{"tool":"cjxl","switches":["/private/name"]}"#)?;
+        bindings.observe_encoder_settings("img", r#"{"tool":"/private/name","switches":[]}"#)?;
+        bindings.record_original_result(&serde_json::json!({
+            "encoded": 2, "private": "/private/name",
+            "original_delivery": {"photos_verified": 3, "source_cleanup_confirmed": 2}
+        }))?;
+        let plan = PlannedInvocation {
+            run_id: "/private/name".into(),
+            invocation_id: "/private/name".into(),
+            arguments_sha256: String::new(),
+            planned_xmp: "/private/name".into(),
+            planned_aae: "/private/name".into(),
+            queue_index: 1,
+            queue_total: 1,
+        };
+        bindings.record_planned_file_result(
+            &plan,
+            "vid",
+            &ProcessorStats::default(),
+            parse_file_route(r#"{"route":"original","target":null,"final_crf":null}"#),
+        )?;
+        let report = bindings.policy_summary()?;
+        assert_eq!(
+            report["planned_file_outcomes"][0]["processing_decision"]["route"],
+            "original"
+        );
+        assert_eq!(report["encoder_launch_profiles"][0]["launches"], 2);
+        assert_eq!(report["encoder_profile_rejected_or_overflow"], 2);
+        assert_eq!(
+            report["validated_fast_delivery_receipts"][0]["original_photos_verified"],
+            3
+        );
+        assert!(!report.to_string().contains("/private/name"));
+        assert!(
+            report["encoder_profile_scope"]
+                .as_str()
+                .unwrap()
+                .contains("not final")
+        );
+        assert!(
+            parse_file_route(r#"{"route":"original","target":null,"final_crf":null}"#).is_some()
+        );
+        assert!(
+            parse_file_route(r#"{"route":"encoded","target":"HevcMov","final_crf":19.0}"#)
+                .is_some()
+        );
+        assert!(
+            parse_file_route(r#"{"route":"encoded","target":"/private/name","final_crf":19.0}"#)
+                .is_none()
+        );
+        assert!(
+            parse_file_route(
+                r#"{"route":"original","target":null,"final_crf":null,"path":"/private/name"}"#
+            )
+            .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn media_repair_counts_require_an_observed_operation() -> anyhow::Result<()> {
+        let bindings = super::ToolSnapshotBindings::default();
+        let mut lines = Vec::new();
+        for _ in 0..2 {
+            bindings.report_settings(
+                "img",
+                serde_json::json!({"features":{"repair":"repair"}}),
+                |line| {
+                    lines.push(line.to_owned());
+                    Ok(())
+                },
+            )?;
+        }
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], r#"PEMIA_RUNTIME_FEATURES={"repair":"repair"}"#);
+        assert!(!bindings.observe_media_repair("img", "/private/name")?);
+        assert!(!bindings.observe_media_repair("vid", "jpeg_tail")?);
+        assert_eq!(
+            bindings.policy_summary()?["media_repair_attempts"],
+            serde_json::json!({})
+        );
+        assert!(bindings.observe_media_repair("img", "jpeg_tail")?);
+        assert!(bindings.observe_media_repair("img", "jpeg_tail")?);
+        assert_eq!(
+            bindings.policy_summary()?["media_repair_attempts"],
+            serde_json::json!({"jpeg_tail": 2})
+        );
+        Ok(())
+    }
+
     #[test]
     fn settings_receipts_report_first_and_changed_values_per_pipeline() -> anyhow::Result<()> {
         let bindings = super::ToolSnapshotBindings::default();
@@ -2271,6 +2722,34 @@ mod tests {
         let mut with_environment = valid.clone();
         with_environment["environment"] = foundation::runtime_config::environment_log_receipt();
         assert!(ChildConfigMarker::parse(&with_environment.to_string(), "img").is_ok());
+        let mut legacy = with_environment.clone();
+        legacy["environment"]
+            .as_object_mut()
+            .unwrap()
+            .remove("video_coarse_search");
+        assert!(ChildConfigMarker::parse(&legacy.to_string(), "img").is_ok());
+        let mut video = legacy.clone();
+        video["pipeline"] = serde_json::json!("vid");
+        video["features"] = serde_json::json!(foundation::runtime_config::RunFeatures::advanced(
+            foundation::runtime_config::MediaOperation::AdvancedVid,
+            true
+        ));
+        let receipt = |marker: &serde_json::Value| {
+            ChildConfigMarker::parse(&marker.to_string(), "vid")
+                .unwrap()
+                .feature_receipt()
+                .unwrap()
+        };
+        assert!(receipt(&video).get("cpu_only_search").is_none());
+        video["environment"]["video_coarse_search"] =
+            serde_json::json!({"value":"cpu","source":"environment"});
+        assert_eq!(receipt(&video)["cpu_only_search"], true);
+        video["environment"] = serde_json::Value::Null;
+        assert!(receipt(&video).get("cpu_only_search").is_none());
+        let mut invalid_search = with_environment.clone();
+        invalid_search["environment"]["video_coarse_search"]["value"] =
+            serde_json::json!("unknown");
+        assert!(ChildConfigMarker::parse(&invalid_search.to_string(), "img").is_err());
         with_environment["environment"]["gui_log_level"]["value"] =
             serde_json::json!("/private/secret");
         assert!(ChildConfigMarker::parse(&with_environment.to_string(), "img").is_err());

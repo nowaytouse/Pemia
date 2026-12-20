@@ -1,5 +1,6 @@
 //! - `vid`: all video encoding (including animated image → video)
 
+use crate::conversion_api::ExploreGateRejectionDecision;
 use crate::{Result, VidQualityError};
 use foundation::ToolBuilder;
 use foundation::conversion::{ConvertOptions, TaskResult};
@@ -7,11 +8,9 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use foundation::constants::ANIMATION_CLIP_THRESHOLD_SECS;
 use foundation::conversion::{
     determine_output_path_with_base, is_already_processed, mark_as_processed,
 };
-use foundation::loop_intent::{LoopMeta, is_lossless_exploration_safe};
 use foundation::{log_detail, log_info};
 
 fn run_animated_process(mut command: Command) -> std::io::Result<Output> {
@@ -50,178 +49,6 @@ fn cleanup_temp_output(temp_output: &Path, _input: &Path) {
 
 fn required_tool_available(name: &str) -> bool {
     foundation::common_utils::resolve_tool_path(name).is_some()
-}
-
-struct AnimatedGateRejectionDecision {
-    failed: bool,
-    label: &'static str,
-    protect_msg: String,
-    delete_msg: String,
-    message: String,
-    reason_code: &'static str,
-}
-
-impl AnimatedGateRejectionDecision {
-    fn inspect_and_log(input: &Path, explore_result: &foundation::ExploreResult) -> Self {
-        let ultimate_contract = explore_result.uses_ultimate_quality_contract();
-        let actual_ssim = explore_result.ssim;
-        let threshold = explore_result.actual_min_ssim;
-
-        if ultimate_contract {
-            let reason = foundation::media_conversion_gate::explore_quality_fail_reason(
-                explore_result.quality_passed.failure_reason(),
-                explore_result.enhanced_verify_fail_reason.as_deref(),
-                input,
-            );
-            foundation::media_conversion_gate::explore_quality_gate_audit(
-                "explore_quality_ultimate",
-                input,
-                &reason,
-            );
-            return Self {
-                failed: true,
-                label: foundation::infra::static_logs::messages::LABEL_QUALITY_SIZE_FAIL,
-                protect_msg: foundation::infra::static_logs::messages::PROTECT_QUALITY_SIZE
-                    .to_string(),
-                delete_msg: foundation::infra::static_logs::messages::DISCARD_QUALITY_SIZE
-                    .to_string(),
-                message: format!("Failed: {reason}"),
-                reason_code: "quality_failed",
-            };
-        }
-
-        if actual_ssim.is_none() {
-            foundation::media_conversion_gate::explore_quality_gate_audit(
-                "explore_quality_ssim_missing",
-                input,
-                format!(
-                    "{} │ cannot validate quality │ may indicate codec compatibility issues",
-                    foundation::infra::static_logs::messages::SSIM_CALC_FAILED
-                ),
-            );
-            return Self {
-                failed: true,
-                label: foundation::infra::static_logs::messages::LABEL_SSIM_CALC_FAILED,
-                protect_msg: foundation::infra::static_logs::messages::PROTECT_SSIM_NA.to_string(),
-                delete_msg: foundation::infra::static_logs::messages::DISCARD_SSIM_FAIL.to_string(),
-                message: format!(
-                    "Failed: {}",
-                    foundation::infra::static_logs::messages::SSIM_CALC_FAILED
-                ),
-                reason_code: "quality_failed",
-            };
-        }
-
-        if let Some(ssim) = actual_ssim
-            && ssim < threshold
-        {
-            let score_str = foundation::media_conversion_gate::explore_ms_ssim_score_display(
-                explore_result.ms_ssim_score,
-                &format!("animated quality fail {}", input.display()),
-            );
-            foundation::media_conversion_gate::explore_quality_gate_audit(
-                "explore_quality_ssim_low",
-                input,
-                format!("SSIM {ssim:.4} < {threshold:.4} (Score: {score_str})"),
-            );
-            return Self {
-                failed: true,
-                label: foundation::infra::static_logs::messages::LABEL_QUALITY_FAIL,
-                protect_msg: foundation::infra::static_logs::messages::PROTECT_QUALITY_LOW
-                    .to_string(),
-                delete_msg: foundation::infra::static_logs::messages::DISCARD_QUALITY_LOW
-                    .to_string(),
-                message: format!("Failed: SSIM {ssim:.4} below threshold {threshold:.4}"),
-                reason_code: "quality_failed",
-            };
-        }
-
-        let reason = foundation::media_conversion_gate::explore_quality_fail_reason(
-            explore_result.quality_passed.failure_reason(),
-            explore_result.enhanced_verify_fail_reason.as_deref(),
-            input,
-        );
-        foundation::media_conversion_gate::explore_quality_gate_audit(
-            "explore_quality_size",
-            input,
-            &reason,
-        );
-        Self {
-            failed: false,
-            label: foundation::infra::static_logs::messages::LABEL_QUALITY_FAIL,
-            protect_msg: foundation::infra::static_logs::messages::PROTECT_QUALITY_SIZE.to_string(),
-            delete_msg: foundation::infra::static_logs::messages::DISCARD_QUALITY_SIZE.to_string(),
-            message: format!("Skipped: {reason}"),
-            reason_code: "size_gate",
-        }
-    }
-
-    fn emit_summary(&self) {
-        foundation::media_conversion_gate::explore_quality_skip_summary_audit(
-            self.label,
-            &self.protect_msg,
-            &self.delete_msg,
-        );
-    }
-}
-
-struct AnimatedFinalGateFailureDecision {
-    label: &'static str,
-    message: String,
-    reason_code: &'static str,
-}
-
-impl AnimatedFinalGateFailureDecision {
-    fn inspect_and_log(input: &Path, explore_result: &foundation::ExploreResult) -> Self {
-        let ultimate_contract = explore_result.uses_ultimate_quality_contract();
-        let quality_summary = if ultimate_contract {
-            foundation::media_conversion_gate::explore_ultimate_summary_display(
-                explore_result.ultimate_quality_summary(),
-                &format!("animated final gate {}", input.display()),
-            )
-        } else {
-            foundation::media_conversion_gate::explore_ms_ssim_score_display(
-                explore_result.ms_ssim_score,
-                &format!("animated final gate {}", input.display()),
-            )
-        };
-
-        foundation::media_conversion_gate::explore_quality_gate_audit(
-            "explore_quality_final_gate",
-            input,
-            format!(
-                "{} summary: {quality_summary}",
-                foundation::infra::static_logs::messages::QUALITY_GATE_FAILED
-            ),
-        );
-
-        let label = if ultimate_contract {
-            foundation::infra::static_logs::messages::LABEL_3D_QUALITY_GATE_FAILED
-        } else {
-            foundation::infra::static_logs::messages::LABEL_QUALITY_TARGET_FAILED
-        };
-
-        Self {
-            label,
-            message: if ultimate_contract {
-                format!("Failed: 3D quality gate failed ({quality_summary})")
-            } else {
-                format!(
-                    "Failed: MS-SSIM {quality_summary} below target {:.2}",
-                    foundation::constants::VIDEO_QUALITY_GATE_THRESHOLD
-                )
-            },
-            reason_code: "quality_gate_failed",
-        }
-    }
-
-    fn emit_summary(&self) {
-        foundation::media_conversion_gate::explore_quality_skip_summary_audit(
-            self.label,
-            foundation::infra::static_logs::messages::PROTECTING_ORIGINAL,
-            foundation::infra::static_logs::messages::DISCARDING_OUTPUT,
-        );
-    }
 }
 
 fn probe_video_streams(input: &Path) -> Result<Vec<VideoStreamInfo>> {
@@ -1067,39 +894,36 @@ fn skipped_already_processed(input: &Path, options: &ConvertOptions) -> Result<T
     .map_err(|e| VidQualityError::ConversionError(e.to_string()))
 }
 
-fn skipped_output_exists(input: &Path, output: &Path, _input_size: u64) -> Result<TaskResult> {
+fn skipped_output_exists(input: &Path, output: &Path) -> Result<TaskResult> {
     TaskResult::skipped_exists(input, output)
         .map_err(|e| VidQualityError::ConversionError(e.to_string()))
 }
 
-/// Return true when the input is either a native GIF or a GIF-like silent loop
-/// video that the scorer says should stay in the GIF domain.
-fn assess_loop_intent_for_path(path: &Path) -> Option<foundation::LoopIntentVerdict> {
-    if foundation::should_use_gif_fast_path(path)
-        && let Some(meta) = foundation::LoopMeta::from_gif_path(path)
-    {
-        return Some(foundation::assess_loop_intent_from_meta(&meta, Some(path)));
-    }
-
-    match foundation::probe_video(path) {
-        Ok(probe) => Some(foundation::assess_loop_intent_from_probe(&probe, path)),
-        Err(err) => {
-            foundation::media_conversion_gate::probe_layer_batch_audit(
-                "loop_intent_probe_failed",
-                format!(
-                    "Loop intent probe failed for {}; refusing GIF-domain fallback: {err}",
-                    path.display()
-                ),
-            );
-            None
+fn publish_animation(
+    input: &Path,
+    staged: &Path,
+    output: &Path,
+    options: &ConvertOptions,
+) -> Result<Option<TaskResult>> {
+    use crate::conversion_api::{VideoCommit, commit_sized_video};
+    match commit_sized_video(
+        staged,
+        output,
+        input,
+        options.force(),
+        options.effective_size_policy(),
+        |candidate| {
+            foundation::image::special_media::verify_delivery(input, candidate, false)
+                .map_err(std::io::Error::other)
+        },
+    )? {
+        VideoCommit::Published(_) => Ok(None),
+        VideoCommit::Existing => skipped_output_exists(input, output).map(Some),
+        VideoCommit::SizeRejected(reason) => {
+            skipped_with_fallback(input, options, &reason, "size_increase_beyond_tolerance")
+                .map(Some)
         }
     }
-}
-
-/// Return true when the input is either a native GIF or a GIF-like silent loop
-/// video that the scorer says should stay in the GIF domain.
-fn is_gif_meme(path: &Path) -> bool {
-    assess_loop_intent_for_path(path).is_some_and(|verdict| verdict.is_keep_gif())
 }
 
 /// Returns true if the file is an animated image format but effectively static (0 or negligible duration).
@@ -1176,14 +1000,12 @@ pub fn convert_to_mp4(input: &Path, options: &ConvertOptions) -> Result<TaskResu
         return ignored_static_animated(input);
     }
 
-    // GIF / GIF-like video meme-score: if the asset behaves like a looping sticker, keep it
-    // in the GIF domain instead of re-encoding to a video container.
-    if is_gif_meme(input) {
+    if foundation::is_gif_magic(input)? {
         return skipped_with_fallback(
             input,
             options,
-            "Skipped: GIF-like asset identified as meme/sticker (meme-score / loop score)",
-            "gif_meme",
+            "Native GIF retained without video encoding",
+            "native_gif",
         );
     }
 
@@ -1212,7 +1034,7 @@ pub fn convert_to_mp4(input: &Path, options: &ConvertOptions) -> Result<TaskResu
     );
 
     if output.exists() && !options.force() {
-        return skipped_output_exists(input, &output, input_size);
+        return skipped_output_exists(input, &output);
     }
 
     let temp_output = foundation::path_safety::isolated_temp_path_for_search(&output)
@@ -1323,15 +1145,10 @@ pub fn convert_to_mp4(input: &Path, options: &ConvertOptions) -> Result<TaskResu
                 );
             }
 
-            if !foundation::conversion::commit_temp_to_output_with_metadata(
-                &temp_output,
-                &output,
-                options.force(),
-                Some(input),
-            )? {
-                return skipped_output_exists(input, &output, input_size);
+            if let Some(skip) = publish_animation(input, &temp_output, &output, options)? {
+                return Ok(skip);
             }
-
+            let output_size = fs::metadata(&output)?.len();
             mark_as_processed(input);
 
             if options.should_delete_original()
@@ -1410,6 +1227,7 @@ pub fn convert_to_mp4_matched(
     input: &Path,
     options: &ConvertOptions,
     initial_crf: f32,
+    source: foundation::StrictPureMediaMeasurement,
     has_alpha: bool,
 ) -> Result<TaskResult> {
     if !options.force() && is_already_processed(input) {
@@ -1426,14 +1244,12 @@ pub fn convert_to_mp4_matched(
         return ignored_static_animated(input);
     }
 
-    // GIF / GIF-like video meme-score: if the asset behaves like a looping sticker, keep it
-    // in the GIF domain instead of re-encoding to a video container.
-    if is_gif_meme(input) {
+    if foundation::is_gif_magic(input)? {
         return skipped_with_fallback(
             input,
             options,
-            "Skipped: GIF-like asset identified as meme/sticker (meme-score / loop score)",
-            "gif_meme",
+            "Native GIF retained without video encoding",
+            "native_gif",
         );
     }
 
@@ -1441,14 +1257,14 @@ pub fn convert_to_mp4_matched(
 
     let input_ext = content_aware_extension_or_path_extension(
         input,
-        &format!("gif meme path {}", input.display()),
+        &format!("animated input {}", input.display()),
     )?;
 
     let ext = if options.apple_compat() { "MOV" } else { "MP4" };
     let output = get_output_path(input, ext, options)?;
 
     if output.exists() && !options.force() {
-        return skipped_output_exists(input, &output, input_size);
+        return skipped_output_exists(input, &output);
     }
 
     let temp_output = foundation::path_safety::isolated_temp_path_for_search(&output)
@@ -1720,63 +1536,17 @@ pub fn convert_to_mp4_matched(
         );
     }
 
-    let is_gif = foundation::is_gif_magic(&final_input).map_err(|e| {
-        VidQualityError::ConversionError(format!(
-            "Failed to probe GIF magic for {}: {e}",
-            final_input.display()
-        ))
-    })?;
-    let mut actual_initial_crf = initial_crf;
-
-    let probe = foundation::ffprobe::probe_video(input).map_err(|e| {
-        if options.verbose() {
-            foundation::log_detail!(
-                "{} ffprobe analysis failed for {}: {}",
-                foundation::modern_ui::symbols::pick(
-                    foundation::modern_ui::symbols::WARNING,
-                    foundation::modern_ui::symbols::plain::WARNING,
-                ),
-                input.display(),
-                e
-            );
-        }
-        foundation::media_conversion_gate::probe_layer_audit(
-            "animated_lossless_safety_ffprobe_failed",
-            input,
-            format!("ffprobe failed during animated lossless-safety decision: {e}"),
-        );
-        VidQualityError::ConversionError(format!(
-            "ffprobe failed during animated lossless-safety decision for {}: {e}",
-            input.display()
-        ))
-    })?;
-    let is_safe_for_lossless = if let Some(dur_val) = probe.duration {
-        let duration = foundation::numeric_cast::f64_to_f32_lossy(dur_val);
-        (is_gif && flag_mode.is_ultimate())
-            && (if duration < ANIMATION_CLIP_THRESHOLD_SECS {
-                let meta = LoopMeta::from_ffprobe_result(&probe, input);
-                is_lossless_exploration_safe(&meta, Some(input))
-            } else {
-                false
-            })
-    } else {
-        false
-    };
-
-    if is_safe_for_lossless {
-        // [Data-Driven Optimization]
-        // Allow long, low-entropy memes to undergo CRF 0.00 probing.
-        // High-value artwork still maintains a 30s threshold to prevent overflow.
-        actual_initial_crf = 0.0;
-    } else if let Some(hint) = options.codec.warm_start_crf_hint() {
+    let actual_initial_crf = if let Some(hint) = options.codec.warm_start_crf_hint() {
         if options.verbose() {
             log_detail!(
                 "  Warm Start: Utilizing global {} success CRF ({hint:.1}) for anchor convergence",
                 options.codec.as_str().to_uppercase()
             );
         }
-        actual_initial_crf = foundation::numeric_cast::f64_to_f32_lossy(hint);
-    }
+        foundation::numeric_cast::f64_to_f32_lossy(hint)
+    } else {
+        initial_crf
+    };
 
     if options.verbose() {
         log_detail!(
@@ -1787,6 +1557,17 @@ pub fn convert_to_mp4_matched(
     }
 
     let ultimate = flag_mode.is_ultimate();
+    if ultimate
+        && let Some(reason) =
+            foundation::video_explorer::ssim_calculator::cambi_resolution_issue(width, height)
+    {
+        return skipped_with_fallback(
+            input,
+            options,
+            &format!("{reason} Skipped before encoding. Original retained"),
+            "cambi_resolution",
+        );
+    }
     let explore_preset = if options.archive() {
         foundation::EncoderPreset::Veryslow
     } else if ultimate {
@@ -1797,7 +1578,9 @@ pub fn convert_to_mp4_matched(
     let explore_result = options
         .codec
         .explore_with_gpu(&foundation::GpuSearchRequest {
-            input: final_input,
+            input: input.to_path_buf(),
+            source,
+            prepared_input: (final_input != input).then_some(final_input),
             output: temp_output.clone(),
             vf_args: vf_args.clone(),
             baseline_crf: actual_initial_crf,
@@ -1829,129 +1612,51 @@ pub fn convert_to_mp4_matched(
         log_detail!("{log}");
     }
 
-    // apple_compat mode: compatibility takes priority over file size.
-    // However, if the source is already apple-compatible (like GIF/APNG), size guard stays active.
-    // For definitive loop assets, compatibility/domain correctness beats size.
-    // If loop intent says this should stay in the GIF domain, do not apply the size guard.
-    let is_guard_active =
-        foundation::is_size_guard_active(&input_ext, options.apple_compat()) && !is_gif_meme(input);
-
-    if is_guard_active {
-        let verification = foundation::verify_strict_pure_media_paths(
-            input,
-            &temp_output,
-            options.allow_size_tolerance(),
-        )
-        .map_err(|err| {
-            VidQualityError::ConversionError(format!(
-                "Strict animated pure-media verification failed for {} -> {}: {err}",
-                input.display(),
-                temp_output.display()
-            ))
-        })?;
-        if !verification.pure_media_compressed {
-            let size_increase_pct = verification.pure_media_size_change_percent();
-            let codec_name = options.codec.as_str().to_uppercase();
-            if let Err(e) = fs::remove_file(&temp_output) {
-                log_detail!(&format!(
-                    "Cleanup Audit: Failed to remove pure-media-oversized {codec_name} temporary output at {}. Error: {e}",
-                    temp_output.display()
-                ));
-            }
-            if options.allow_size_tolerance() {
-                log_detail!(
-                    "   Skipping: {} pure media larger than input by {:.1}% (allowed growth: {} bytes)",
-                    codec_name,
-                    size_increase_pct,
-                    foundation::constants::DEFAULT_SIZE_TOLERANCE_BYTES
-                );
-            } else {
-                log_detail!(
-                    "   Skipping: {} pure media larger than input by {:.1}% (strict mode: no tolerance)",
-                    codec_name,
-                    size_increase_pct
-                );
-            }
-            log_detail!(
-                "   Pure-media comparison: {} → {} bytes ({:+.1}%)",
-                verification.input_pure_media_size,
-                verification.output_pure_media_size,
-                size_increase_pct
-            );
-            return skipped_with_fallback_owned(
-                input,
-                options,
-                format!(
-                    "Skipped: {codec_name} pure media larger than input by {size_increase_pct:.1}% ({width}x{height}, tolerance exceeded)"
-                ),
-                "size_increase_beyond_tolerance".to_string(),
-            );
-        }
-    }
-
-    // apple_compat: if exploration gates failed only because the file couldn't be compressed
-    // (not because of actual quality degradation), still accept the HEVC output.
-    // A larger-but-playable HEVC is always better than a non-playable original (e.g. AVIF).
+    // The common publication path checks payload after metadata transfer,
+    // including candidates admitted by the Apple compatibility policy.
     let pipeline_ok =
         explore_result.pipeline_acceptable(options.match_quality(), options.explore());
-    let quality_or_compat_ok = pipeline_ok
-        || (options.apple_compat()
-            && !explore_result.uses_ultimate_quality_contract()
-            && explore_result
-                .ssim
-                .is_some_and(|s| s >= foundation::constants::ACCEPTABLE_MIN_SSIM));
-
-    if !quality_or_compat_ok {
-        let decision = AnimatedGateRejectionDecision::inspect_and_log(input, &explore_result);
+    let size_only = explore_result.measured_size_rejection();
+    let size_fallback = options.apple_compat()
+        && size_only
+        && !explore_result.uses_ultimate_quality_contract()
+        && explore_result
+            .ssim
+            .is_some_and(|s| s >= foundation::constants::ACCEPTABLE_MIN_SSIM);
+    if !(pipeline_ok || size_fallback)
+        || explore_result.enhanced_verify_fail_reason.is_some()
+        || !explore_result.perceptual_quality_met()
+        || explore_result.measured_quality_rejection()
+    {
+        let decision = ExploreGateRejectionDecision::inspect_and_log(input, &explore_result);
         decision.emit_summary();
-
-        return if decision.failed {
-            failed_with_fallback_owned(
+        if decision.failed {
+            return failed_with_fallback_owned(
                 input,
                 options,
                 decision.message,
-                decision.reason_code.to_string(),
-            )
+                "quality_failed".to_string(),
+            );
+        }
+        let reason = if size_only {
+            "size_gate"
         } else {
-            skipped_with_fallback_owned(
-                input,
-                options,
-                decision.message,
-                decision.reason_code.to_string(),
-            )
+            "quality_gate"
         };
+        let retained =
+            skipped_with_fallback_owned(input, options, decision.message, reason.to_owned())?;
+        crate::conversion_api::record_no_candidate(input, input_size, size_only)?;
+        return Ok(retained);
     }
 
-    let final_gate_block = if options.match_quality() {
-        !explore_result.perceptual_quality_met()
-    } else {
-        explore_result.perceptual_quality_failed()
-    };
-    if final_gate_block {
-        let decision = AnimatedFinalGateFailureDecision::inspect_and_log(input, &explore_result);
-        decision.emit_summary();
-
-        return failed_with_fallback_owned(
-            input,
-            options,
-            decision.message,
-            decision.reason_code.to_string(),
-        );
+    if let Some(skip) = publish_animation(input, &temp_output, &output, options)? {
+        return Ok(skip);
     }
-
+    let output_size = fs::metadata(&output)?.len();
     if pipeline_ok {
         options
             .codec
             .record_global_crf_hit(explore_result.optimal_crf);
-    }
-
-    if !foundation::conversion::commit_temp_to_output_with_metadata(
-        &temp_output,
-        &output,
-        options.force(),
-        Some(input),
-    )? {
-        return skipped_output_exists(input, &output, input_size);
     }
 
     mark_as_processed(input);
@@ -1979,13 +1684,14 @@ pub fn convert_to_mp4_matched(
         &output,
         &foundation::conversion::VideoExplorationMetrics {
             input_size,
-            output_size: explore_result.output_size,
+            output_size,
             codec_name: options.codec.as_str(),
             crf: explore_result.optimal_crf,
-            is_lossless: explore_result.optimal_crf
-                < foundation::numeric_cast::f64_to_f32_lossy(
-                    foundation::constants::NEGLIGIBLE_DURATION_SECS,
-                ),
+            is_lossless: options.codec == foundation::conversion_types::SelectedCodec::Hevc
+                && explore_result.optimal_crf
+                    < foundation::numeric_cast::f64_to_f32_lossy(
+                        foundation::constants::NEGLIGIBLE_DURATION_SECS,
+                    ),
             iterations: explore_result.iterations,
             ssim: explore_result.ssim,
             explored_from_crf: Some(actual_initial_crf),
@@ -2012,7 +1718,7 @@ pub fn convert_to_mkv_lossless(input: &Path, options: &ConvertOptions) -> Result
     let output = get_output_path(input, "mkv", options)?;
 
     if output.exists() && !options.force() {
-        return skipped_output_exists(input, &output, input_size);
+        return skipped_output_exists(input, &output);
     }
 
     let temp_output = foundation::path_safety::isolated_temp_path_for_search(&output)
@@ -2048,7 +1754,10 @@ pub fn convert_to_mkv_lossless(input: &Path, options: &ConvertOptions) -> Result
     };
 
     let max_threads = get_max_threads(options);
-    let x265_params = format!("lossless=1:log-level=error:pools={max_threads}");
+    let x265_params = format!(
+        "{}:log-level=error:pools={max_threads}",
+        foundation::x265_params::LOSSLESS
+    );
     let mut builder = foundation::FfmpegBuilder::new();
     builder
         .overwrite()
@@ -2083,17 +1792,10 @@ pub fn convert_to_mkv_lossless(input: &Path, options: &ConvertOptions) -> Result
 
     match result {
         Ok(output_cmd) if output_cmd.status.success() => {
-            let output_size = fs::metadata(&temp_output)?.len();
-
-            if !foundation::conversion::commit_temp_to_output_with_metadata(
-                &temp_output,
-                &output,
-                options.force(),
-                Some(input),
-            )? {
-                return skipped_output_exists(input, &output, input_size);
+            if let Some(skip) = publish_animation(input, &temp_output, &output, options)? {
+                return Ok(skip);
             }
-
+            let output_size = fs::metadata(&output)?.len();
             mark_as_processed(input);
 
             if options.should_delete_original()
@@ -2166,6 +1868,16 @@ pub fn convert_to_mkv_lossless(input: &Path, options: &ConvertOptions) -> Result
 /// # Panics
 /// Panics if the tolerance ratio cannot be converted to a finite rational number.
 pub fn convert_to_gif_apple_compat(input: &Path, options: &ConvertOptions) -> Result<TaskResult> {
+    let playback = foundation::image::vid_delivery::flat_animation_playback(input)
+        .map_err(|err| VidQualityError::ConversionError(err.to_string()))?;
+    convert_to_gif_with_playback(input, options, playback)
+}
+
+pub(crate) fn convert_to_gif_with_playback(
+    input: &Path,
+    options: &ConvertOptions,
+    playback: foundation::image::vid_delivery::FlatAnimation,
+) -> Result<TaskResult> {
     if !options.force() && is_already_processed(input) {
         return skipped_already_processed(input, options);
     }
@@ -2197,6 +1909,19 @@ pub fn convert_to_gif_apple_compat(input: &Path, options: &ConvertOptions) -> Re
         );
     }
 
+    let (foundation::image::vid_delivery::FlatAnimation::Infinite { frames, .. }, Some(delay)) =
+        (playback, playback.gif_delay_ms())
+    else {
+        return skipped_with_fallback(
+            input,
+            options,
+            playback.retention().unwrap_or(
+                "No verified infinite animation with GIF-compatible timing. Original retained",
+            ),
+            "gif_playback_not_verified",
+        );
+    };
+
     let prep = match prepare_animated_raster_for_encode(
         input,
         options,
@@ -2216,7 +1941,7 @@ pub fn convert_to_gif_apple_compat(input: &Path, options: &ConvertOptions) -> Re
     }
 
     if output.exists() && !options.force() {
-        return skipped_output_exists(input, &output, input_size);
+        return skipped_output_exists(input, &output);
     }
 
     let temp_output = foundation::path_safety::isolated_temp_path_for_search(&output)
@@ -2272,33 +1997,18 @@ pub fn convert_to_gif_apple_compat(input: &Path, options: &ConvertOptions) -> Re
                 }
             };
 
-        let probe_res = foundation::probe_video(input).map_err(|e| {
-            VidQualityError::ConversionError(format!("Failed to probe source for FPS: {e}"))
-        })?;
-
-        let duration_val = probe_res.duration.ok_or_else(|| {
-            VidQualityError::ConversionError(
-                "Source duration missing - cannot determine native speed".to_string(),
-            )
-        })?;
-
-        let fps = foundation::media_conversion_gate::gif_encode_fps_from_probe(
-            input,
-            duration_val,
-            extracted_count,
-            probe_res.avg_frame_rate,
-            probe_res.frame_rate,
-        )
-        .ok_or_else(|| {
-            VidQualityError::ConversionError(
-                "Source metadata lacks both duration and frame rate - cannot determine native speed"
-                    .to_string(),
-            )
-        })?;
-
+        if extracted_count != frames {
+            return failed_with_fallback(
+                input,
+                options,
+                "GIF extraction changed the frame count. Original retained",
+                "gif_frame_count_changed",
+            );
+        }
+        let fps = 1000.0 / f64::from(delay);
         if options.verbose() {
             log_detail!(
-                "   🔧 GIF Encoding: Native speed ({extracted_count} frames / {duration_val:.2}s duration) -> target speed: {fps:.3} FPS",
+                "GIF encoding: {frames} frames at {delay} ms each, infinite repeat, {fps:.3} FPS",
             );
         }
         let mut gifski_builder = foundation::GifskiBuilder::new();
@@ -2411,64 +2121,10 @@ pub fn convert_to_gif_apple_compat(input: &Path, options: &ConvertOptions) -> Re
         );
     }
 
-    // apple_compat: compatibility takes priority — a playable GIF is always
-    // better than a non-playable original (e.g. animated AVIF).
-    // But if the source is already playable (like APNG or GIF), size guard stays active.
-    let is_guard_active = foundation::is_size_guard_active(&input_ext, options.apple_compat());
-
-    if is_guard_active {
-        let verification = foundation::verify_strict_pure_media_paths(
-            input,
-            &temp_output,
-            options.allow_size_tolerance(),
-        )
-        .map_err(|err| {
-            VidQualityError::ConversionError(format!(
-                "Strict GIF pure-media verification failed for {} -> {}: {err}",
-                input.display(),
-                temp_output.display()
-            ))
-        })?;
-        if !verification.pure_media_compressed {
-            let size_increase_pct = verification.pure_media_size_change_percent();
-            if let Err(e) = fs::remove_file(&temp_output) {
-                log_detail!("[cleanup] Failed to remove pure-media-oversized GIF output: {e}");
-            }
-            if options.allow_size_tolerance() {
-                log_detail!(
-                    "   Skipping: GIF pure media larger than input by {size_increase_pct:.1}% (allowed growth: {} bytes)",
-                    foundation::constants::DEFAULT_SIZE_TOLERANCE_BYTES,
-                );
-            } else {
-                log_detail!(
-                    "   Skipping: GIF pure media larger than input by {size_increase_pct:.1}% (strict mode: no tolerance)",
-                );
-            }
-            log_detail!(
-                "   Pure-media comparison: {} → {} bytes ({size_increase_pct:+.1}%)",
-                verification.input_pure_media_size,
-                verification.output_pure_media_size,
-            );
-            return skipped_with_fallback_owned(
-                input,
-                options,
-                format!(
-                    "Skipped: GIF pure media larger than input by {size_increase_pct:.1}% (tolerance exceeded)"
-                ),
-                "size_increase_beyond_tolerance".to_string(),
-            );
-        }
+    if let Some(skip) = publish_animation(input, &temp_output, &output, options)? {
+        return Ok(skip);
     }
-
-    if !foundation::conversion::commit_temp_to_output_with_metadata(
-        &temp_output,
-        &output,
-        options.force(),
-        Some(input),
-    )? {
-        return skipped_output_exists(input, &output, input_size);
-    }
-
+    let output_size = fs::metadata(&output)?.len();
     mark_as_processed(input);
 
     if options.should_delete_original()
@@ -2772,32 +2428,35 @@ mod tests {
             quality_passed: foundation::types::CheckResult::Failed(
                 "Pure media not smaller than input".to_string(),
             ),
+            size_target_met: foundation::types::CheckResult::Failed(
+                "Pure media not smaller than input".into(),
+            ),
             ssim: Some(0.99_f64),
+            ssim_all: Some(0.99),
+            ms_ssim_score: Some(0.99),
+            ms_ssim_passed: foundation::types::CheckResult::Passed,
             actual_min_ssim: 0.95,
             input_pure_media_size: 1_000_000,
             output_pure_media_size: 1_100_000,
             ..Default::default()
         };
-        let decision = AnimatedGateRejectionDecision::inspect_and_log(
+        let decision = ExploreGateRejectionDecision::inspect_and_log(
             Path::new("/tmp/test.gif"),
             &explore_result,
         );
 
         assert_eq!(
             decision.message,
-            "Skipped: Pure media not smaller than input"
+            "Skipped: No qualifying candidate. Pure media not smaller than input. Original retained"
         );
-        assert_eq!(
-            decision.label,
-            foundation::infra::static_logs::messages::LABEL_QUALITY_FAIL
-        );
+        assert_eq!(decision.label, "No qualifying candidate");
         assert!(!decision.failed);
         assert!(!decision.message.contains("total file"));
     }
 
     #[test]
     fn animated_quality_verification_rejection_is_failed_not_skipped() {
-        let decision = AnimatedGateRejectionDecision::inspect_and_log(
+        let decision = ExploreGateRejectionDecision::inspect_and_log(
             Path::new("/tmp/test.gif"),
             &foundation::ExploreResult {
                 quality_passed: foundation::types::CheckResult::Failed(
@@ -2811,7 +2470,10 @@ mod tests {
 
         assert!(decision.failed);
         assert!(decision.message.starts_with("Failed:"));
-        assert_eq!(decision.reason_code, "quality_failed");
+        assert_eq!(
+            decision.label,
+            foundation::infra::static_logs::messages::LABEL_QUALITY_FAIL
+        );
     }
 
     #[test]
@@ -2842,13 +2504,6 @@ mod tests {
     }
 
     #[test]
-    fn loop_intent_probe_failure_returns_no_gif_verdict() {
-        let missing = Path::new("/tmp/mfb_missing_loop_probe_input_123456.mp4");
-
-        assert!(assess_loop_intent_for_path(missing).is_none());
-    }
-
-    #[test]
     fn probe_video_streams_missing_input_returns_error() {
         let missing = Path::new("/tmp/mfb_missing_stream_probe_input_123456.mp4");
 
@@ -2856,9 +2511,7 @@ mod tests {
     }
 
     #[test]
-    fn test_short_gif_loop_intent_uses_gif_header_fast_path() {
-        // Keep the payload intentionally tiny: loop intent should come from the GIF header scan,
-        // not from a fragile ffprobe-only path.
+    fn native_gif_repeat_is_read_from_the_container() -> std::io::Result<()> {
         let gif_data: &[u8] = &[
             b'G', b'I', b'F', b'8', b'9', b'a', // Header
             0x01, 0x00, 0x01, 0x00, // Logical screen: 1x1
@@ -2886,23 +2539,10 @@ mod tests {
         file.write_all(gif_data)
             .unwrap_or_else(|e| panic!("error: {e:?}"));
 
-        let meta = foundation::LoopMeta::from_gif_path(file.path()).unwrap_or_else(|| {
-            panic!(
-                "short looping GIF at {} must yield loop meta",
-                file.path().display()
-            )
-        });
-        let profile = foundation::unit_test_loop_reference_profile();
-        let verdict = foundation::evaluate_loop_tree(&meta, Some(&profile)).verdict;
-
-        assert!(
-            verdict.is_keep_gif(),
-            "expected short looping GIF to stay in GIF domain, got {verdict:?}"
-        );
-        assert!(
-            foundation::should_use_gif_fast_path(file.path()),
-            "GIF fast path must be selected for native GIF input"
-        );
+        let scan = foundation::media_meta_utils::scan_gif_headers(file.path())?;
+        assert_eq!(scan.loop_count, Some(0));
+        assert_eq!(scan.frame_count, 2);
+        Ok(())
     }
 
     #[test]

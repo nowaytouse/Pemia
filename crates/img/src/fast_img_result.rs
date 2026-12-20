@@ -11,10 +11,10 @@ use foundation::fast_img_store::{
     FailedRetryAdmission, FailedRetryContext, FailedRetrySourceRoute, verify_failed_retry_admission,
 };
 use foundation::pipeline::verification::{
-    FastImgStageName, GateResult, WorkingCopyMarker, gate1_complete_or_later,
-    gate3_complete_or_later, retained_source_blake3, write_marker_atomic,
+    FastImgStageName, GateResult, MetadataVerificationCounts, WorkingCopyMarker,
+    gate1_complete_or_later, gate3_complete_or_later, retained_source_blake3, write_marker_atomic,
 };
-use foundation::unified_error::PhotosDeliveryDeferred;
+use foundation::unified_error::{PhotosDeliveryDeferred, PhotosRepairFailure};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Current scan evidence only; never an import, cleanup, or retry admission.
@@ -30,6 +30,15 @@ impl ProbeFailures {
             total,
             hashes: BTreeMap::new(),
         }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct PrimarySourceCleanupStopped;
+
+impl std::fmt::Display for PrimarySourceCleanupStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("verified source cleanup stopped")
     }
 }
 
@@ -84,6 +93,34 @@ impl std::fmt::Display for PhotosQuarantineBlocked {
 
 impl std::error::Error for PhotosQuarantineBlocked {}
 
+#[derive(Debug)]
+struct FinalMetadataFailure {
+    counts: MetadataVerificationCounts,
+    diagnostic: String,
+}
+
+impl std::fmt::Display for FinalMetadataFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.diagnostic)
+    }
+}
+impl std::error::Error for FinalMetadataFailure {}
+
+pub(super) fn final_local_failure(result: &GateResult, diagnostic: String) -> anyhow::Error {
+    let mut failed = result.checks.iter().filter(|check| !check.passed);
+    if !result.passed
+        && let Some(check) = failed.next()
+        && check.name == "metadata"
+        && failed.next().is_none()
+        && let Some(counts) = check.metadata_counts
+        && counts.confirms_failure(counts.expected)
+        && counts.failed == check.affected_files.len()
+    {
+        return FinalMetadataFailure { counts, diagnostic }.into();
+    }
+    anyhow::Error::msg(diagnostic)
+}
+
 pub(super) fn final_quarantine_count(result: &GateResult) -> Option<usize> {
     let required = [
         "count",
@@ -121,19 +158,74 @@ pub(super) enum DiscoveryOutcome {
     NoEligibleSources,
 }
 
+#[derive(Debug)]
+pub(super) struct VerificationDeferred;
+
+impl std::fmt::Display for VerificationDeferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "final verification deferred by request; originals retained"
+        )
+    }
+}
+impl std::error::Error for VerificationDeferred {}
+
+#[derive(Debug)]
+pub(super) struct OriginalVerificationDeferred;
+
+impl std::fmt::Display for OriginalVerificationDeferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "original-format verification deferred by request; original sources retained"
+        )
+    }
+}
+impl std::error::Error for OriginalVerificationDeferred {}
+
+#[derive(Debug)]
+pub(super) struct PhotosRepairDeclined(pub foundation::fast_img::MissingPhotosIdentifiers);
+
+impl std::fmt::Display for PhotosRepairDeclined {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Photos repair deferred by user; sources and checkpoint retained")
+    }
+}
+
+impl std::error::Error for PhotosRepairDeclined {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+struct MissingPhotosIdentifiersReport {
+    requested: usize,
+    missing: usize,
+}
+
 #[derive(Debug, serde::Serialize)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "The serialized report records independent verification and cleanup receipts"
 )]
 struct Report {
+    verification_deferred: bool,
+    original_verification_deferred: bool,
     schema_version: u8,
     source_directory: std::path::PathBuf,
     output_directory: std::path::PathBuf,
     photos_delivery_deferred: bool,
     photos_quarantine_blocked: Option<usize>,
     photos_quarantine_locations: Option<PhotosQuarantineLocations>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    final_photos_quarantine_observation: Option<PhotosQuarantineLocations>,
     primary_verification_complete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    photos_import_activity: Option<foundation::image::PhotosImportActivity>,
+    #[serde(skip)]
+    primary_readiness_complete: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     discovery_outcome: Option<DiscoveryOutcome>,
     succeeded: usize,
@@ -155,8 +247,21 @@ struct Report {
     failed_source_proof: Option<FailedSourceProof>,
     retention_unknown_reason: Option<String>,
     primary_cleanup_complete: bool,
+    retained_delivery_complete: bool,
     retained_only_complete: bool,
     finalization_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    final_photos_identifiers_missing: Option<MissingPhotosIdentifiersReport>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    photos_repair_declined: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    photos_repair_failure: Option<PhotosRepairFailure>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    photos_source_cleanup_stopped: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    photos_final_metadata_failure: Option<MetadataVerificationCounts>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    photos_in_trash: Option<foundation::fast_img::PhotosItemsInTrash>,
     #[serde(skip)]
     settled_original_failures: Option<usize>,
 }
@@ -251,7 +356,7 @@ impl Report {
         let delivered = if photos {
             gate3_complete_or_later(&marker.stage)
         } else {
-            gate1_complete_or_later(&marker.stage)
+            gate1_complete_or_later(&marker.stage) && marker.gate1_checks.all_passed()
         };
         let primary_succeeded = if delivered {
             marker.blake3_log.len()
@@ -281,7 +386,12 @@ impl Report {
             original_cleanup_confirmed <= original_photos_verified,
             "original-format cleanup exceeds verified Photos receipts"
         );
-        let succeeded = checked_add(primary_succeeded, original_cleanup_confirmed, "succeeded")?;
+        let original_succeeded = if marker.retained_delivery_complete {
+            original_photos_verified
+        } else {
+            original_cleanup_confirmed
+        };
+        let succeeded = checked_add(primary_succeeded, original_succeeded, "succeeded")?;
         // Count only explicit file failures; unresolved originals stay unprocessed.
         let anonymous_original_failures = match (routed, recorded_failures) {
             (None, Some(failures)) => failures
@@ -462,22 +572,38 @@ impl Report {
                     verified_relative_paths,
                 })
         };
-        let retained_only_complete =
-            recorded_failures.is_some_and(|failures| {
+        // Scan rejections are outside the checkpoint. A fully accounted original
+        // batch can finish normally even when no file reached the import tool.
+        let rejected_before_delivery = ((photos
+            && marker.is_terminal()
+            && marker
+                .tier2_failed_sources
+                .len()
+                .checked_add(unbound_failures)
+                == Some(failed))
+            || (marker.stage == FastImgStageName::ScanComplete
+                && marker.src_jpeg_count == 0
+                && failed == unbound_failures))
+            && marker
+                .photos_submission_history()
+                .is_none_or(|history| history.intents.is_empty());
+        let retained_only_complete = failed > 0
+            && succeeded == 0
+            && unprocessed == 0
+            && marker.blake3_log.is_empty()
+            && photos_verified == 0
+            && !marker.tier2_in_progress
+            && recorded_failures.map_or(rejected_before_delivery, |failures| {
                 failures.total == failed
-                    && failed > 0
-                    && succeeded == 0
-                    && unprocessed == 0
-                    && marker.blake3_log.is_empty()
-                    && photos_verified == 0
-                    && !marker.tier2_in_progress
-                    && matches!(
-                        marker.stage,
-                        FastImgStageName::TranscodeComplete | FastImgStageName::Gate1Failed
-                    )
-                    && failed_sources_verified == Some(failed)
-                    && source_retained == Some(dispositions)
-            }) && match marker.skipped_sources.iter().try_for_each(|(rel, entry)| {
+                    && (rejected_before_delivery
+                        || matches!(
+                            marker.stage,
+                            FastImgStageName::TranscodeComplete | FastImgStageName::Gate1Failed
+                        ))
+            })
+            && failed_sources_verified == Some(failed)
+            && source_retained == Some(dispositions)
+            && match marker.skipped_sources.iter().try_for_each(|(rel, entry)| {
                 verify_retained_source(&marker.src_dir, rel, &entry.src)
             }) {
                 Ok(()) => true,
@@ -491,11 +617,18 @@ impl Report {
             schema_version: 1,
             source_directory: std::path::absolute(&marker.src_dir)?,
             output_directory: std::path::absolute(&marker.working_copy)?,
+            verification_deferred: false,
+            original_verification_deferred: false,
             photos_delivery_deferred: false,
             photos_quarantine_blocked: None,
             photos_quarantine_locations: None,
-            primary_verification_complete: gate1_complete_or_later(&marker.stage),
+            final_photos_quarantine_observation: None,
+            primary_readiness_complete: gate1_complete_or_later(&marker.stage),
+            primary_verification_complete: !marker.blake3_log.is_empty()
+                && delivered
+                && marker.gate1_checks.all_passed(),
             discovery_outcome: None,
+            photos_import_activity: None,
             succeeded,
             skipped,
             ignored: 0,
@@ -515,16 +648,34 @@ impl Report {
             failed_source_proof,
             retention_unknown_reason,
             primary_cleanup_complete: marker.stage == FastImgStageName::CleanupComplete,
+            retained_delivery_complete: marker.retained_delivery_complete,
             retained_only_complete,
             finalization_error: None,
-            settled_original_failures: (marker.is_terminal() && anonymous_original_failures == 0)
+            final_photos_identifiers_missing: None,
+            photos_repair_declined: false,
+            photos_repair_failure: None,
+            photos_source_cleanup_stopped: false,
+            photos_final_metadata_failure: None,
+            photos_in_trash: None,
+            settled_original_failures: (marker.is_delivery_complete()
+                && anonymous_original_failures == 0)
                 .then_some(marker.tier2_failed_sources.len()),
         })
     }
 
     fn record_execution(&mut self, execution: &anyhow::Result<()>, photos: bool) {
+        self.original_verification_deferred = photos
+            && execution
+                .as_ref()
+                .err()
+                .is_some_and(anyhow::Error::is::<OriginalVerificationDeferred>);
+        self.verification_deferred = !self.primary_cleanup_complete
+            && execution
+                .as_ref()
+                .err()
+                .is_some_and(anyhow::Error::is::<VerificationDeferred>);
         self.photos_delivery_deferred = photos
-            && self.primary_verification_complete
+            && self.primary_readiness_complete
             && !self.primary_cleanup_complete
             && self.unprocessed > 0
             && execution.as_ref().err().is_some_and(|error| {
@@ -532,7 +683,7 @@ impl Report {
                     .chain()
                     .any(<dyn std::error::Error>::is::<PhotosDeliveryDeferred>)
             });
-        self.photos_quarantine_locations = execution
+        let observed_quarantine = execution
             .as_ref()
             .err()
             .filter(|error| error.chain().count() == 1)
@@ -540,21 +691,101 @@ impl Report {
             .map(|error| error.locations)
             .filter(|locations| {
                 photos
-                    && self.succeeded == 0
-                    && self.failed == 0
-                    && locations.affected > 0
-                    && locations.affected <= self.unprocessed
-                    && self.encoded == self.unprocessed
-                    && self.photos_verified == self.unprocessed
                     && !self.primary_cleanup_complete
-                    && self.source_retained.is_some()
-                    && self.skipped.checked_add(self.unprocessed) == self.source_retained
+                    && locations.affected > 0
+                    && locations.agrees_with(locations.affected)
+                    && locations.affected <= self.encoded.min(self.photos_verified)
             });
+        self.photos_quarantine_locations = observed_quarantine.filter(|locations| {
+            self.succeeded == 0
+                && self.failed == 0
+                && locations.affected > 0
+                && locations.affected <= self.unprocessed
+                && self.encoded == self.unprocessed
+                && self.photos_verified == self.unprocessed
+                && !self.primary_cleanup_complete
+                && self.source_retained.is_some()
+                && self.skipped.checked_add(self.unprocessed) == self.source_retained
+        });
+        self.final_photos_quarantine_observation =
+            observed_quarantine.filter(|_| self.photos_quarantine_locations.is_none());
         self.photos_quarantine_blocked = self
             .photos_quarantine_locations
             .map(|locations| locations.affected);
         // A typed final Gate 2 result includes a fresh local recheck even after the checkpoint rolls back.
-        self.primary_verification_complete |= self.photos_quarantine_blocked.is_some();
+        self.primary_verification_complete |= observed_quarantine.is_some();
+        self.final_photos_identifiers_missing = execution.as_ref().err().and_then(|error| {
+            error
+                .chain()
+                .find_map(|cause| {
+                    cause.downcast_ref::<foundation::fast_img::MissingPhotosIdentifiers>()
+                })
+                .and_then(|missing| {
+                    (photos
+                        && (1..=missing.requested).contains(&missing.missing)
+                        && missing.requested <= self.photos_verified)
+                        .then_some(MissingPhotosIdentifiersReport {
+                            requested: missing.requested,
+                            missing: missing.missing,
+                        })
+                })
+        });
+        self.photos_repair_declined = self.final_photos_identifiers_missing.is_some()
+            && execution
+                .as_ref()
+                .is_err_and(anyhow::Error::is::<PhotosRepairDeclined>);
+        self.photos_repair_failure = execution
+            .as_ref()
+            .err()
+            .filter(|_| {
+                photos
+                    && self.photos_verified > 0
+                    && !self.primary_cleanup_complete
+                    && self.final_photos_identifiers_missing.is_none()
+                    && !self.photos_delivery_deferred
+                    && !self.verification_deferred
+                    && !self.original_verification_deferred
+            })
+            .and_then(PhotosRepairFailure::from_error);
+        self.photos_in_trash = execution
+            .as_ref()
+            .err()
+            .and_then(|error| {
+                error.chain().find_map(|cause| {
+                    cause.downcast_ref::<foundation::fast_img::PhotosItemsInTrash>()
+                })
+            })
+            .copied()
+            .filter(|counts| {
+                photos
+                    && !self.primary_cleanup_complete
+                    && self.photos_repair_failure.is_none()
+                    && (1..=counts.requested).contains(&counts.trashed)
+                    && counts.requested <= self.photos_verified
+            });
+        self.photos_final_metadata_failure = execution
+            .as_ref()
+            .err()
+            .and_then(|error| error.downcast_ref::<FinalMetadataFailure>())
+            .map(|failure| failure.counts)
+            .filter(|counts| {
+                photos
+                    && !self.primary_verification_complete
+                    && !self.primary_cleanup_complete
+                    && self.encoded == self.photos_verified
+                    && counts.confirms_failure(self.encoded)
+            });
+        self.photos_source_cleanup_stopped = photos
+            && self.primary_verification_complete
+            && !self.primary_cleanup_complete
+            && !self.retained_delivery_complete
+            && self.original_delivery.is_none()
+            && self.encoded > 0
+            && self.encoded == self.photos_verified
+            && self.encoded == self.succeeded
+            && execution
+                .as_ref()
+                .is_err_and(anyhow::Error::is::<PrimarySourceCleanupStopped>);
         self.finalization_error = execution.as_ref().err().and_then(|error| {
             let isolated_file_failures =
                 error
@@ -565,13 +796,22 @@ impl Report {
                                 || (failures.originals > 0
                                     && self.settled_original_failures == Some(failures.originals)))
                             && self.unprocessed == 0
-                            && (self.primary_cleanup_complete || self.retained_only_complete)
+                            && (self.primary_cleanup_complete
+                                || self.retained_delivery_complete
+                                || self.retained_only_complete)
                             && self.failed_sources_verified == Some(self.failed)
                             && (!photos || self.photos_verified == self.succeeded)
                     });
             (!isolated_file_failures).then(|| format!("{error:#}"))
         });
-        self.retained_only_complete &= self.finalization_error.is_none() && execution.is_err();
+        self.retained_only_complete &= self.finalization_error.is_none()
+            && self
+                .photos_import_activity
+                .is_none_or(|activity| activity.submitted == 0 && activity.acknowledged == 0);
+        if self.retained_only_complete {
+            self.primary_cleanup_complete = false;
+            self.retained_delivery_complete = false;
+        }
     }
 }
 
@@ -582,17 +822,31 @@ pub(super) fn finish(
     originals: &[ModernLossyStaticCandidate],
     probe_failures: &ProbeFailures,
     ignored: usize,
-    animations: super::fast_vid_original::ArchiveAnimations,
     discovery_outcome: Option<DiscoveryOutcome>,
+    import_activity: foundation::image::PhotosImportActivity,
     execution: anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let execution = execution.and_then(|()| {
+    let mut execution = execution.and_then(|()| {
         anyhow::ensure!(
             !marker.tier2_in_progress,
             "fast-img original-format delivery or source cleanup remains pending"
         );
         Ok(())
     });
+    // Count scan rejections once, only for an exact, unwrapped worker count.
+    if retry.is_none()
+        && probe_failures.total > 0
+        && let Err(error) = &mut execution
+        && error.chain().count() == 1
+        && let Some(recorded) = error.downcast_mut::<FileFailures>()
+        && recorded.originals == marker.tier2_failed_sources.len()
+        && recorded.total == marker.failed_source_count()
+    {
+        recorded.total = recorded
+            .total
+            .checked_add(probe_failures.total)
+            .ok_or_else(|| anyhow::anyhow!("fast-img failure count overflow"))?;
+    }
     let recorded_failures = execution
         .as_ref()
         .err()
@@ -611,26 +865,26 @@ pub(super) fn finish(
         Ok(()) => error,
         Err(execution) => error.context(format!("execution also failed: {execution:#}")),
     })?;
-    report.record_execution(&execution, photos);
     if execution.is_ok() {
         report.discovery_outcome = discovery_outcome;
     }
     report.ignored = ignored;
-    report.succeeded += animations.delivered;
-    report.encoded += animations.delivered;
-    report.photos_verified += animations.delivered;
-    report.skipped += animations.retained;
-    report.failed += animations.failed;
-    if animations.total() > 0 {
-        report.source_retained = report
-            .source_retained
-            .and_then(|n| n.checked_add(animations.delivered + animations.retained));
-        if animations.failed > 0 {
-            report.source_retained = None;
-            report.failed_sources_verified = None;
-            report.retention_unknown_reason = Some("animation verification did not finish".into());
+    let execution = execution.and_then(|()| {
+        if photos && report.failed == 0 && report.unprocessed == 0 && report.discovery_outcome.is_none() {
+            anyhow::ensure!(report.photos_verified > 0 && report.photos_verified == report.succeeded,
+                "PEMIA_DELIVERY_MISMATCH: Photos delivery requested but completed media lack matching library receipts (succeeded={}, skipped={}, verified={})",
+                report.succeeded, report.skipped, report.photos_verified);
         }
+        Ok(())
+    });
+    if photos {
+        report.photos_import_activity = Some(import_activity);
+        println!(
+            "[PHOTOS] this run: submitted={} acknowledged={}; checkpoint: verified={}",
+            import_activity.submitted, import_activity.acknowledged, report.photos_verified
+        );
     }
+    report.record_execution(&execution, photos);
     let mut payload = serde_json::to_string(&report)?;
     if payload.len() > 16_384 && report.failed_source_proof.take().is_some() {
         payload = serde_json::to_string(&report)?;
@@ -643,11 +897,51 @@ pub(super) fn finish(
         report.ignored,
         report.unprocessed,
     );
-    println!(
-        "[RESULT  ] encoded={} Photos-verified={} unprocessed={} primary-cleanup-complete={}",
-        report.encoded, report.photos_verified, report.unprocessed, report.primary_cleanup_complete
-    );
-    if let Some(original) = &report.original_delivery {
+    if report.photos_source_cleanup_stopped {
+        println!(
+            "[RESULT  ] Photos final Gate 2 passed for {} item(s); source cleanup stopped. See the source cleanup diagnostic.",
+            report.photos_verified
+        );
+    } else if let Some(phase) = report.photos_repair_failure {
+        println!(
+            "[RESULT  ] Photos repair incomplete: could not {phase}; resume this task to reconcile prior submissions before importing again"
+        );
+        println!(
+            "[RESULT  ] encoded={} saved-photos-receipts={} final-photos-verification=incomplete unprocessed={}",
+            report.encoded, report.photos_verified, report.unprocessed
+        );
+    } else if let Some(locations) = report.final_photos_quarantine_observation {
+        println!(
+            "[RESULT  ] final Photos verification blocked: quarantine observed on {} item(s), working copies={}, Photos originals={}; file failures={}, cleanup incomplete",
+            locations.affected, locations.working_copies, locations.photos_originals, report.failed
+        );
+    } else if let Some(missing) = &report.final_photos_identifiers_missing {
+        let next = if report.photos_repair_declined {
+            "repair deferred by user; resume the saved task to choose again"
+        } else {
+            "resume the saved task in Pemia to review repair options"
+        };
+        println!(
+            "[RESULT  ] Photos custody incomplete: {} of {} saved identifiers missing; {next}",
+            missing.missing, missing.requested
+        );
+        println!(
+            "[RESULT  ] encoded={} unprocessed={} historical-primary-cleanup-complete={}",
+            report.encoded, report.unprocessed, report.primary_cleanup_complete
+        );
+    } else {
+        println!(
+            "[RESULT  ] encoded={} Photos-verified={} unprocessed={} primary-cleanup-complete={}",
+            report.encoded,
+            report.photos_verified,
+            report.unprocessed,
+            report.primary_cleanup_complete
+        );
+    }
+    if let Some(original) = &report.original_delivery
+        && report.final_photos_identifiers_missing.is_none()
+        && report.photos_repair_failure.is_none()
+    {
         println!(
             "[RESULT  ] Original-format Photos verified={} source-cleanup-confirmed={} source-cleanup-unconfirmed={}",
             original.photos_verified,
@@ -699,7 +993,18 @@ pub(super) fn finalize_sources<T, U>(
 mod tests {
     use super::*;
     use anyhow::Context;
-    use foundation::pipeline::verification::{Blake3Entry, SkippedSourceEntry};
+    use foundation::pipeline::verification::{Blake3Entry, Gate1Checks, SkippedSourceEntry};
+
+    fn verified_local_checks() -> Gate1Checks {
+        Gate1Checks {
+            count: true.into(),
+            size: true.into(),
+            blake3: true.into(),
+            metadata: true.into(),
+            orient: true.into(),
+            decode: true.into(),
+        }
+    }
 
     fn partial_marker(root: &std::path::Path, successes: usize) -> WorkingCopyMarker {
         let mut marker =
@@ -727,6 +1032,27 @@ mod tests {
     }
 
     #[test]
+    fn passing_preimport_checks_cannot_certify_photos_delivery() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut marker = partial_marker(root.path(), 1);
+        marker.gate1_checks = verified_local_checks();
+        for stage in [
+            FastImgStageName::Gate1Passed,
+            FastImgStageName::ImportComplete,
+            FastImgStageName::Gate3Failed,
+        ] {
+            marker.stage = stage;
+            let report = Report::from_marker(&marker, true, &[], 0, None)?;
+            assert!(!report.primary_verification_complete);
+            assert_eq!(report.succeeded, 0);
+            assert_eq!(report.unprocessed, 1);
+        }
+        marker.stage = FastImgStageName::Gate3Passed;
+        assert!(Report::from_marker(&marker, true, &[], 0, None)?.primary_verification_complete);
+        Ok(())
+    }
+
+    #[test]
     fn partial_success_counts_survive_finalization_errors() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         for successes in [100, 1163] {
@@ -748,8 +1074,8 @@ mod tests {
                 &[],
                 &ProbeFailures::default(),
                 0,
-                crate::fast_vid_original::ArchiveAnimations::default(),
                 None,
+                foundation::image::PhotosImportActivity::default(),
                 Ok(()),
             )
             .err()
@@ -762,8 +1088,8 @@ mod tests {
                 &[],
                 &ProbeFailures::default(),
                 0,
-                crate::fast_vid_original::ArchiveAnimations::default(),
                 None,
+                foundation::image::PhotosImportActivity::default(),
                 Err(anyhow::anyhow!("backend unavailable")),
             )
             .err()
@@ -842,6 +1168,21 @@ mod tests {
     }
 
     #[test]
+    fn original_deferred_result_is_distinct_from_primary_deferral() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let marker = partial_marker(root.path(), 1);
+        let mut report = Report::from_marker(&marker, true, &[], 0, None)?;
+        report.record_execution(&Err(OriginalVerificationDeferred.into()), true);
+        assert!(report.original_verification_deferred);
+        assert!(!report.verification_deferred);
+        assert_eq!(
+            serde_json::to_value(&report)?["original_verification_deferred"].as_bool(),
+            Some(true)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn failed_source_retention_is_not_inferred_from_retained_successes() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let marker = partial_marker(root.path(), 1);
@@ -876,7 +1217,7 @@ mod tests {
         let deferred = Err(anyhow::Error::new(backend).context("import verifier failed"));
         report.record_execution(&deferred, true);
         assert!(report.photos_delivery_deferred);
-        assert!(report.primary_verification_complete);
+        assert!(!report.primary_verification_complete);
         assert_eq!(report.succeeded, 0);
         assert_eq!(report.unprocessed, 1);
         assert!(
@@ -993,10 +1334,70 @@ mod tests {
     }
 
     #[test]
+    fn missing_photos_identifiers_are_reported_separately_from_file_failures() -> anyhow::Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let marker = partial_marker(root.path(), 1);
+        let mut report = Report::from_marker(&marker, true, &[], 0, None)?;
+        report.photos_verified = 3;
+        let error = anyhow::Error::new(foundation::unified_error::UnifiedError::from(
+            anyhow::Error::new(foundation::fast_img::MissingPhotosIdentifiers {
+                requested: 3,
+                missing: 2,
+            }),
+        ))
+        .context("final custody verification");
+        report.record_execution(&Err(error), true);
+        let json = serde_json::to_value(&report)?;
+        assert_eq!(json["final_photos_identifiers_missing"]["requested"], 3);
+        assert_eq!(json["final_photos_identifiers_missing"]["missing"], 2);
+        assert_eq!(json["failed"], 1);
+        let blocked = foundation::fast_img::PhotosItemsInTrash {
+            requested: 3,
+            trashed: 1,
+        };
+        report.record_execution(
+            &Err(anyhow::Error::new(blocked).context("saved inventory")),
+            true,
+        );
+        let receipt = serde_json::to_value(&report)?;
+        assert_eq!(receipt["photos_in_trash"]["trashed"], 1);
+        assert!(receipt.get("final_photos_identifiers_missing").is_none());
+        assert_eq!(receipt["primary_cleanup_complete"], false);
+        assert_eq!(json["primary_cleanup_complete"], false);
+        assert!(json["finalization_error"].as_str().is_some());
+        report.primary_cleanup_complete = true;
+        report.record_execution(
+            &Err(anyhow::Error::new(
+                foundation::fast_img::MissingPhotosIdentifiers {
+                    requested: 3,
+                    missing: 2,
+                },
+            )),
+            true,
+        );
+        assert!(report.final_photos_identifiers_missing.is_some());
+        assert!(!report.photos_repair_declined);
+        let declined = PhotosRepairDeclined(foundation::fast_img::MissingPhotosIdentifiers {
+            requested: 3,
+            missing: 2,
+        });
+        report.record_execution(
+            &Err(anyhow::Error::new(declined).context("resumed Gate 2")),
+            true,
+        );
+        let json = serde_json::to_value(&report)?;
+        assert_eq!(json["photos_repair_declined"], true);
+        assert_eq!(json["final_photos_identifiers_missing"]["missing"], 2);
+        Ok(())
+    }
+
+    #[test]
     fn only_verified_completed_file_failures_are_not_finalization_errors() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let mut marker = partial_marker(root.path(), 1);
         marker.stage = FastImgStageName::CleanupComplete;
+        marker.gate1_checks = verified_local_checks();
         std::fs::create_dir_all(&marker.src_dir)?;
         let source = marker.src_dir.join("invalid.jpg");
         std::fs::write(&source, b"original failed source")?;
@@ -1017,8 +1418,8 @@ mod tests {
                 &[],
                 &ProbeFailures::default(),
                 0,
-                crate::fast_vid_original::ArchiveAnimations::default(),
                 None,
+                foundation::image::PhotosImportActivity::default(),
                 failure
             )
             .err()
@@ -1082,6 +1483,7 @@ mod tests {
                 } else {
                     vec![]
                 },
+                metadata_counts: None,
                 file_failure_reasons: std::collections::BTreeMap::default(),
                 failure_scope: CheckFailureScope::Shared,
             })
@@ -1092,6 +1494,128 @@ mod tests {
         assert_eq!(final_quarantine_count(&gate), None);
         gate.checks.pop();
         assert_eq!(final_quarantine_count(&gate), None);
+    }
+
+    #[test]
+    fn final_metadata_report_uses_the_completed_check() -> anyhow::Result<()> {
+        use foundation::pipeline::verification::{CheckDetail, CheckFailureScope};
+        let root = tempfile::tempdir()?;
+        let mut report = Report::from_marker(&partial_marker(root.path(), 1), true, &[], 0, None)?;
+        report.encoded = 3;
+        report.photos_verified = 3;
+        report.primary_verification_complete = false;
+        let counts = MetadataVerificationCounts {
+            expected: 3,
+            verified: 2,
+            failed: 1,
+        };
+        let check = CheckDetail {
+            name: "metadata",
+            passed: false,
+            expected: String::new(),
+            actual: "private detail".into(),
+            affected_files: vec!["synthetic.jxl".into()],
+            metadata_counts: Some(counts),
+            file_failure_reasons: BTreeMap::new(),
+            failure_scope: CheckFailureScope::Files,
+        };
+        let mut gate = GateResult {
+            passed: false,
+            checks: vec![check.clone()],
+        };
+        report.record_execution(
+            &Err(final_local_failure(&gate, "any diagnostic".into())),
+            true,
+        );
+        assert_eq!(report.photos_final_metadata_failure, Some(counts));
+        report.photos_verified -= 1;
+        report.record_execution(
+            &Err(final_local_failure(&gate, "any diagnostic".into())),
+            true,
+        );
+        assert_eq!(report.photos_final_metadata_failure, None);
+        gate.checks.push(check);
+        assert!(
+            !final_local_failure(&gate, "other checks also failed".into())
+                .is::<FinalMetadataFailure>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn photos_source_cleanup_stop_requires_this_runs_unlink_error() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut marker = partial_marker(root.path(), 1);
+        marker.gate1_checks = verified_local_checks();
+        marker.photos_imported_assets.push(
+            foundation::pipeline::verification::LibraryAssetRecord {
+                rel_path: "0.jxl".into(),
+                blake3: "output-0".into(),
+                photos_uuid: Some("synthetic-asset".into()),
+                ..Default::default()
+            },
+        );
+        let mut report = Report::from_marker(&marker, true, &[], 0, None)?;
+        let stopped = Err(
+            anyhow::anyhow!("synthetic companion changed").context(PrimarySourceCleanupStopped)
+        );
+        report.record_execution(&stopped, true);
+        assert_eq!(
+            serde_json::to_value(&report)?["photos_source_cleanup_stopped"],
+            true
+        );
+        assert!(
+            report
+                .finalization_error
+                .as_deref()
+                .is_some_and(|error| error.contains("synthetic companion changed"))
+        );
+        report.record_execution(
+            &Err(anyhow::anyhow!("verified source cleanup stopped")),
+            true,
+        );
+        assert!(!report.photos_source_cleanup_stopped);
+        report.record_execution(&stopped, false);
+        assert!(!report.photos_source_cleanup_stopped);
+        report.photos_verified = 0;
+        report.record_execution(&stopped, true);
+        assert!(!report.photos_source_cleanup_stopped);
+        Ok(())
+    }
+
+    #[test]
+    fn photos_repair_failure_report_distinguishes_stage_from_saved_receipts() -> anyhow::Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let mut marker = partial_marker(root.path(), 3);
+        for index in 0..3 {
+            marker.photos_imported_assets.push(
+                foundation::pipeline::verification::LibraryAssetRecord {
+                    rel_path: format!("{index}.jxl"),
+                    blake3: format!("output-{index}"),
+                    photos_uuid: Some(format!("saved-{index}")),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut report = Report::from_marker(&marker, true, &[], 0, None)?;
+        let receipt_error = anyhow::anyhow!("synthetic output digest differs")
+            .context(PhotosRepairFailure::ReceiptCommit);
+        let wrapped = anyhow::Error::new(foundation::unified_error::UnifiedError::Other(
+            receipt_error,
+        ))
+        .context("PhotoKit repair");
+        let execution = Err(PhotosRepairFailure::Reconciliation.annotate(wrapped));
+        report.record_execution(&execution, true);
+        let json = serde_json::to_value(&report)?;
+        assert_eq!(json["photos_repair_failure"], "receipt_commit");
+        assert_eq!(json["photos_verified"], 3);
+        assert!(json["final_photos_identifiers_missing"].is_null());
+        report.record_execution(&Err(anyhow::anyhow!("unrelated failure")), true);
+        assert!(report.photos_repair_failure.is_none());
+        report.record_execution(&execution, false);
+        assert!(report.photos_repair_failure.is_none());
+        Ok(())
     }
 
     #[test]
@@ -1130,6 +1654,133 @@ mod tests {
         );
         assert_eq!(report.photos_quarantine_blocked, None);
         assert_eq!(report.photos_quarantine_locations, None);
+        assert!(report.final_photos_quarantine_observation.is_none());
+        report.failed = 1;
+        report.succeeded = 4;
+        report.unprocessed = 0;
+        report.record_execution(&Err(blocked().into()), true);
+        assert!(report.photos_quarantine_blocked.is_none());
+        assert_eq!(report.final_photos_quarantine_observation, Some(locations));
+        assert_eq!(report.failed, 1);
+        assert!(!report.primary_cleanup_complete);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_delivery_counts_rejected_originals_and_scan_failures_together() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let src = root.path().join("source");
+        std::fs::create_dir(&src)?;
+        let mut marker = WorkingCopyMarker::new(src.clone(), root.path().join("output"), 0);
+        let mut probes = ProbeFailures::default();
+        for index in 0..43 {
+            let rel = format!("rejected-{index}.gif");
+            let path = src.join(&rel);
+            std::fs::write(&path, rel.as_bytes())?;
+            probes.hashes.insert(rel, calculate_blake3_hash(&path)?);
+        }
+        probes.total = probes.hashes.len();
+        let build =
+            |marker: &WorkingCopyMarker, execution: anyhow::Result<()>| -> anyhow::Result<Report> {
+                let mut report = Report::from_execution(
+                    marker,
+                    None,
+                    true,
+                    &[],
+                    &probes,
+                    execution.as_ref().err().and_then(|e| e.downcast_ref()),
+                    None,
+                )?;
+                report.record_execution(&execution, true);
+                Ok(report)
+            };
+        let scan = build(&marker, Ok(()))?;
+        assert!(scan.retained_only_complete);
+        assert_eq!((scan.failed, scan.source_retained), (43, Some(43)));
+        let file = src.join("metadata.gif");
+        std::fs::write(&file, b"synthetic metadata failure")?;
+        marker.tier2_failed_sources.insert(
+            "metadata.gif".into(),
+            SkippedSourceEntry {
+                src: calculate_blake3_hash(&file)?,
+                reason: "damaged metadata".into(),
+            },
+        );
+        marker.stage = FastImgStageName::CleanupComplete;
+        for keep_sources in [false, true] {
+            marker.retained_delivery_complete = keep_sources;
+            let report = build(&marker, Ok(()))?;
+            assert_eq!((report.failed, report.source_retained), (44, Some(44)));
+            assert_eq!(report.failures_outside_retry_inventory, Some(43));
+            assert!(report.retained_only_complete);
+            assert!(!report.primary_cleanup_complete && !report.retained_delivery_complete);
+            assert!(report.failed_source_proof.is_none());
+        }
+        marker.retained_delivery_complete = false;
+        let mut submitted = Report::from_execution(&marker, None, true, &[], &probes, None, None)?;
+        submitted.photos_import_activity = Some(foundation::image::PhotosImportActivity {
+            submitted: 1,
+            acknowledged: 0,
+        });
+        submitted.record_execution(&Ok(()), true);
+        assert!(!submitted.retained_only_complete);
+        let err = finish(
+            &marker,
+            None,
+            true,
+            &[],
+            &probes,
+            0,
+            None,
+            foundation::image::PhotosImportActivity::default(),
+            Err(FileFailures::originals(1).into()),
+        )
+        .err()
+        .context("rejections must remain file failures")?;
+        assert_eq!(
+            err.downcast_ref::<FileFailures>().map(|f| f.total),
+            Some(44)
+        );
+        assert!(build(&marker, Err(err))?.retained_only_complete);
+        assert!(
+            !build(&marker, Err(anyhow::anyhow!("checkpoint unavailable")))?.retained_only_complete
+        );
+        marker.tier2_in_progress = true;
+        assert!(!build(&marker, Ok(()))?.retained_only_complete);
+        marker.tier2_in_progress = false;
+        std::fs::write(src.join("rejected-0.gif"), b"changed")?;
+        assert!(!build(&marker, Ok(()))?.retained_only_complete);
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_originals_report_retention_without_claiming_cleanup() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let src = root.path().join("source");
+        std::fs::create_dir(&src)?;
+        let file = src.join("bad.gif");
+        std::fs::write(&file, b"synthetic rejected original")?;
+        let mut marker = WorkingCopyMarker::new(src, root.path().join("output"), 0);
+        marker.stage = FastImgStageName::CleanupComplete;
+        marker.tier2_failed_sources.insert(
+            "bad.gif".into(),
+            SkippedSourceEntry {
+                src: calculate_blake3_hash(&file)?,
+                reason: "damaged metadata".into(),
+            },
+        );
+        let build = || -> anyhow::Result<Report> {
+            let failures = FileFailures::originals(1);
+            let mut report = Report::from_marker(&marker, true, &[], 0, Some(&failures))?;
+            report.record_execution(&Err(failures.into()), true);
+            Ok(report)
+        };
+        let report = build()?;
+        assert!(report.retained_only_complete);
+        assert!(!report.primary_cleanup_complete);
+        assert_eq!((report.failed, report.source_retained), (1, Some(1)));
+        std::fs::write(file, b"changed")?;
+        assert!(!build()?.retained_only_complete);
         Ok(())
     }
 
@@ -1177,6 +1828,54 @@ mod tests {
         assert!(!report.primary_verification_complete);
         assert_eq!(report.source_retained, Some(2));
         assert_eq!(report.finalization_error, None);
+        let rejected = marker.src_dir.join("rejected.png");
+        std::fs::write(&rejected, b"synthetic failed admission")?;
+        let probes = ProbeFailures {
+            total: 1,
+            hashes: BTreeMap::from([("rejected.png".into(), calculate_blake3_hash(&rejected)?)]),
+        };
+        let mixed = finish(
+            &marker,
+            None,
+            true,
+            &[],
+            &probes,
+            0,
+            None,
+            foundation::image::PhotosImportActivity::default(),
+            Err(FileFailures::primary(1).into()),
+        )
+        .err()
+        .context("mixed file failures must remain an error")?;
+        assert_eq!(
+            mixed.downcast_ref::<FileFailures>().map(|v| v.total),
+            Some(2)
+        );
+        let combined = Report::from_execution(
+            &marker,
+            None,
+            true,
+            &[],
+            &probes,
+            mixed.downcast_ref(),
+            None,
+        )?;
+        assert!(combined.retained_only_complete);
+        assert_eq!(combined.source_retained, Some(3));
+        assert_eq!(combined.failures_outside_retry_inventory, Some(1));
+        std::fs::write(&rejected, b"changed")?;
+        assert!(
+            !Report::from_execution(
+                &marker,
+                None,
+                true,
+                &[],
+                &probes,
+                mixed.downcast_ref(),
+                None
+            )?
+            .retained_only_complete
+        );
         let wrapped = anyhow::Error::new(FileFailures::primary(1)).context("marker write failed");
         assert!(!build_report(Err(wrapped))?.retained_only_complete);
         std::fs::write(&skipped, b"modified retained source")?;
@@ -1247,6 +1946,9 @@ mod tests {
             (0, 3, 1, 3)
         );
         let local = Report::from_marker(&marker, false, &[], 0, None)?;
+        assert_eq!((local.succeeded, local.unprocessed), (0, 3));
+        marker.gate1_checks = verified_local_checks();
+        let local = Report::from_marker(&marker, false, &[], 0, None)?;
         assert_eq!((local.succeeded, local.unprocessed), (3, 0));
         marker.skipped_sources = marker.failed_sources.clone();
         assert!(Report::from_marker(&marker, true, &[], 0, None).is_err());
@@ -1291,6 +1993,25 @@ mod tests {
         );
 
         marker.tier2_in_progress = false;
+        marker.stage = FastImgStageName::Gate3Passed;
+        marker.retained_delivery_complete = true;
+        let retained = Report::from_marker(&marker, true, &[], 0, None)?;
+        assert_eq!(
+            (
+                retained.succeeded,
+                retained.unprocessed,
+                retained.source_retained
+            ),
+            (1, 0, Some(1))
+        );
+        assert_eq!(
+            retained
+                .original_delivery
+                .map(|original| original.source_cleanup_confirmed),
+            Some(0)
+        );
+        marker.retained_delivery_complete = false;
+        marker.stage = FastImgStageName::CleanupComplete;
         let conflicting = Report::from_marker(&marker, true, &[], 0, None)?;
         assert_eq!((conflicting.succeeded, conflicting.unprocessed), (0, 1));
 

@@ -488,6 +488,18 @@ pub fn log_file_includes_progress() -> bool {
     })
 }
 
+// Driver debug and trace events can contain bound SQL parameter values.
+pub(crate) fn sql_driver_log_is_safe(metadata: &tracing::Metadata<'_>) -> bool {
+    let target = metadata.target();
+    let driver = ["tokio_postgres", "postgres"].iter().any(|name| {
+        target == *name
+            || target
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with("::"))
+    });
+    !driver || *metadata.level() <= Level::INFO
+}
+
 fn log_layer_accepts_metadata(metadata: &tracing::Metadata<'_>) -> bool {
     log_file_includes_progress() || metadata.target() != "mfb::progress"
 }
@@ -1118,6 +1130,9 @@ pub fn init(program_name: &str, config: &LogConfig) -> Result<()> {
 
     tracing_subscriber::registry()
         .with(registry_filter)
+        .with(tracing_subscriber::filter::filter_fn(
+            sql_driver_log_is_safe,
+        ))
         .with(run_log_layer)
         .with(stderr_layer)
         .with(json_layer)
@@ -1646,6 +1661,26 @@ mod tests {
     }
 
     #[test]
+    fn sql_driver_debug_parameters_never_reach_output() {
+        let output = CaptureWriter::default();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_subscriber::filter::filter_fn(
+                sql_driver_log_is_safe,
+            ))
+            .with(fmt::layer().with_writer(output.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!(target: "tokio_postgres::query", "synthetic-secret-path");
+            tracing::trace!(target: "postgres::client", "synthetic-secret-path");
+            tracing::error!(target: "tokio_postgres::query", "connection failed");
+            tracing::debug!(target: "postgres_helpers", "ordinary debug");
+        });
+        let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        assert!(!text.contains("synthetic-secret-path"));
+        assert!(text.contains("connection failed"));
+        assert!(text.contains("ordinary debug"));
+    }
+
+    #[test]
     fn test_log_config_default() {
         let config = LogConfig::default();
         assert_eq!(config.max_file_size, DEFAULT_MAX_LOG_FILE_SIZE_BYTES);
@@ -1697,6 +1732,13 @@ mod tests {
                 crate::metadata::MetadataOutputPolicy::Preserve,
             )
             .unwrap();
+            // The paired audit streams JSON separately and can finish with empty diagnostics.
+            log_captured_process_output(
+                "exiftool",
+                std::process::ExitStatus::default(),
+                r#"{"SourceFile":"synthetic.jpg"}"#,
+                "",
+            );
             crate::infra::static_logs::log_metadata_audit_info(
                 &src,
                 &dst,
@@ -1775,7 +1817,10 @@ mod tests {
         assert!(visible.contains("embedded tags and color profiles require separate checks"));
         assert!(visible.contains("[Metadata Integrity]"));
         assert!(records.contains("Captured external-tool diagnostics"));
-        assert!(!records.contains("SourceFile"));
+        for output in [&visible, &plain_records, &records] {
+            assert!(!output.contains("SourceFile"));
+            assert!(!output.contains("synthetic.jpg"));
+        }
         assert!(records.contains("background report remains durable only"));
         assert!(!visible.contains("background report remains durable only"));
     }

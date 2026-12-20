@@ -31,6 +31,7 @@ chrono = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 walkdir = { workspace = true }
+unicode-normalization = "0.1"
 libc = { workspace = true }
 xattr = { workspace = true }
 filetime = { workspace = true }
@@ -43,6 +44,7 @@ jpegxl-rs = { workspace = true, optional = true }
 flate2 = { workspace = true }
 ctrlc = { workspace = true }
 blake3 = { workspace = true }
+brotli-decompressor = "6"
 postgres = { workspace = true }
 pgvector = { workspace = true }
 rusqlite = { workspace = true, features = ["backup"] }
@@ -52,11 +54,11 @@ infer = { workspace = true }
 goblin = { workspace = true }
 quick-xml = { workspace = true }
 exr = { workspace = true }
-serial_test = ">= 3.0"
 arbitrary = { features = ["derive"], optional = true, version = ">= 1.0" }
 rug = { workspace = true, optional = true }
 gmp-mpfr-sys = { workspace = true, optional = true }
 gif = ">= 0.12"
+md-5 = "0.11"
 webp = ">= 0.2"
 jxl-oxide = { git = "https://github.com/tirr-c/jxl-oxide.git", version = ">= 0.12" }
 
@@ -64,6 +66,7 @@ jxl-oxide = { git = "https://github.com/tirr-c/jxl-oxide.git", version = ">= 0.1
 rustix = { version = "1.1", features = ["fs"] }
 
 [dev-dependencies]
+serial_test = ">= 3.0"
 proptest = { workspace = true }
 
 [[bin]]

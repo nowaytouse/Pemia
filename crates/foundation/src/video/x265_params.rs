@@ -102,6 +102,9 @@ pub fn format(
     params
 }
 
+/// x265 4.4 slow presets can filter source frames before lossless coding.
+pub const LOSSLESS: &str = "lossless=1:mcstf=0:selective-mcstf=0";
+
 #[must_use]
 pub fn format_x265_lossless_params(
     max_threads: usize,
@@ -109,7 +112,7 @@ pub fn format_x265_lossless_params(
     profile: X265MemoryProfile,
 ) -> String {
     let pool_threads = capped_pool_threads(max_threads, profile);
-    let mut params = format!("lossless=1:log-level=error:pools={pool_threads}");
+    let mut params = format!("{LOSSLESS}:log-level=error:pools={pool_threads}");
     apply_memory_profile(&mut params, profile, pool_threads);
     append_extra_params(&mut params, extra_params);
     params
@@ -369,7 +372,7 @@ mod tests {
     #[test]
     fn lossless_builder_preserves_lossless_flag() {
         let params = format_x265_lossless_params(2, None, X265MemoryProfile::LowMemory);
-        assert!(params.starts_with("lossless=1:"));
+        assert!(params.starts_with("lossless=1:mcstf=0:selective-mcstf=0:"));
         assert!(params.contains("frame-threads=1"));
         assert!(params.contains("pools=2"));
     }

@@ -22,6 +22,7 @@
 //! ```
 
 use crate::builder_base::ToolBuilder;
+use crate::candidate_trace::Trial;
 use crate::{FfmpegBuilder, FfprobeBuilder};
 use chrono::{DateTime, FixedOffset, Utc};
 use std::any::Any;
@@ -656,7 +657,20 @@ impl Default for GpuAccel {
     }
 }
 
+pub(crate) fn hardware_search_allowed(setting: Option<&std::ffi::OsStr>) -> bool {
+    setting.is_none_or(|value| value == "auto")
+}
+
 impl GpuAccel {
+    /// Only the initial search consults this preference. CPU mode avoids the hardware probe.
+    #[must_use]
+    pub(crate) fn for_coarse_search() -> Self {
+        if hardware_search_allowed(std::env::var_os("PEMIA_GPU_SEARCH").as_deref()) {
+            Self::detect_with_retry()
+        } else {
+            Self::default()
+        }
+    }
     /// Detects available GPU acceleration and returns a cached snapshot.
     ///
     /// Successful probes stay cached for the same executable and environment.
@@ -690,6 +704,10 @@ impl GpuAccel {
 
     /// Prints GPU detection information to stderr.
     pub fn print_detection_info(&self) {
+        if !hardware_search_allowed(std::env::var_os("PEMIA_GPU_SEARCH").as_deref()) {
+            info!(target: "gpu_detection", "CPU-only search selected. Hardware probe disabled");
+            return;
+        }
         let diagnostics = Self::last_probe_diagnostics();
         if !crate::progress_mode::is_verbose_mode() {
             if self.enabled {
@@ -876,7 +894,7 @@ impl GpuAccel {
         encoder: GpuEncoder,
         diagnostics: &mut Vec<String>,
     ) -> Option<GpuEncoder> {
-        if !encoders.iter().any(|line| line.contains(encoder.name)) {
+        if !encoders.iter().any(|name| name == encoder.name) {
             return None;
         }
 
@@ -1201,17 +1219,12 @@ impl GpuAccel {
 
 /// Gets the list of available video encoders from `FFmpeg`.
 ///
-/// Executes `ffmpeg -encoders` and filters for video encoders (lines starting
-/// with " V").
-///
 /// # Returns
 /// Vector of available video encoder names, or error string if command fails
 fn get_available_encoders() -> Result<Vec<String>, String> {
     match crate::ffmpeg_builder::FfmpegBuilder::list_encoders() {
-        Ok(stdout) => Ok(stdout
-            .lines()
-            .filter(|line| line.starts_with(" V"))
-            .map(std::string::ToString::to_string)
+        Ok(stdout) => Ok(crate::FfmpegBuilder::video_encoder_names(&stdout)
+            .map(str::to_owned)
             .collect()),
         Err(err) => Err(format!("failed to run ffmpeg -encoders: {err}")),
     }
@@ -2623,7 +2636,7 @@ fn prepare_gpu_search(
 ) -> anyhow::Result<(GpuSearchPreparation, Vec<String>)> {
     use anyhow::bail;
 
-    let gpu = GpuAccel::detect_with_retry();
+    let gpu = GpuAccel::for_coarse_search();
     if !gpu.is_available() {
         let messages = gpu_unavailable_messages();
         let result = base_gpu_coarse_result(GpuType::None, encoder, 0, Vec::new(), input_size);
@@ -2876,6 +2889,16 @@ fn calculate_gpu_warmup_input_size(
     .ok_or_else(|| anyhow::anyhow!("Failed to calculate GPU warmup input size"))
 }
 
+// Report the actual device setting as well as the software CRF coordinate. The GPU
+// probe's measured payload belongs to its sampled timeline only.
+fn gpu_trial(codec: &'static str, encoder: &'static str, crf: f32, args: &[String]) -> Trial {
+    let trial = Trial::new(codec, "gpu").preset(encoder).crf(crf);
+    match args.get(1).and_then(|value| value.parse::<u32>().ok()) {
+        Some(quality) => trial.gpu_q(quality),
+        None => trial,
+    }
+}
+
 fn encode_gpu_warmup(
     input: &std::path::Path,
     output: &std::path::Path,
@@ -2907,6 +2930,7 @@ fn encode_gpu_warmup(
     builder.codec_audio("none").output(&warmup_output);
 
     let mut cmd = builder.build();
+    let trial = gpu_trial(gpu_encoder.codec, gpu_encoder.name, crf, &crf_args);
     let result = cmd.output().context("Failed to run warmup encode")?;
     let size = if result.status.success() {
         crate::stream_size::measure_strict_pure_media(&warmup_output)
@@ -2918,6 +2942,9 @@ fn encode_gpu_warmup(
             String::from_utf8_lossy(&result.stderr)
         ))
     };
+    if let Ok(bytes) = &size {
+        let _ = trial.finish(Some(*bytes), "payload", "tested");
+    }
     crate::media_conversion_gate::delivery_remove_file_or_audit(
         "gpu_warmup_output",
         &warmup_output,
@@ -2980,6 +3007,7 @@ fn encode_gpu_sample(
     let mut cmd = builder.build();
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
+    let trial = gpu_trial(gpu_encoder.codec, gpu_encoder.name, crf, &crf_args);
     let mut child = cmd.spawn().context("Failed to spawn ffmpeg")?;
     let start_time = Instant::now();
 
@@ -3151,7 +3179,9 @@ fn encode_gpu_sample(
     crate::log_detail!(
         &crate::infra::static_logs::messages::MSG_GPU_DONE_TIME.replace("{}", &beijing_time_now())
     );
-    Ok(crate::stream_size::measure_strict_pure_media(output)?.pure_media_size())
+    let size = crate::stream_size::measure_strict_pure_media(output)?.pure_media_size();
+    let _ = trial.finish(Some(size), "payload", "tested");
+    Ok(size)
 }
 
 fn encode_gpu_parallel_probe(
@@ -3171,7 +3201,8 @@ fn encode_gpu_parallel_probe(
             let extra_args = gpu_encoder.extra_args();
             let input_path = input.to_path_buf();
             let output_path = output.with_extension(format!("tmp{i}.mp4"));
-            let encoder_name = gpu_encoder.name.to_string();
+            let encoder_name = gpu_encoder.name;
+            let codec = gpu_encoder.codec;
             let sample_dur = actual_sample_duration;
 
             Ok(thread::spawn(move || {
@@ -3183,7 +3214,7 @@ fn encode_gpu_parallel_probe(
                     .arg("-t")
                     .arg(format!("{sample_dur}"))
                     .input(&input_path)
-                    .vcodec_str(&encoder_name);
+                    .vcodec_str(encoder_name);
 
                 for arg in &crf_args {
                     builder.arg(arg);
@@ -3195,6 +3226,7 @@ fn encode_gpu_parallel_probe(
                 builder.codec_audio("none").output(&output_path);
 
                 let mut cmd = builder.build();
+                let trial = gpu_trial(codec, encoder_name, crf, &crf_args);
                 let result = cmd.output();
 
                 let size = match result {
@@ -3212,6 +3244,9 @@ fn encode_gpu_parallel_probe(
                     Err(e) => Err(anyhow::anyhow!("{e}")),
                 };
 
+                if let Ok(bytes) = &size {
+                    let _ = trial.finish(Some(*bytes), "payload", "tested");
+                }
                 crate::media_conversion_gate::delivery_remove_file_or_audit(
                     "gpu_probe_output",
                     &output_path,
@@ -4540,6 +4575,14 @@ pub fn get_cpu_search_range_from_gpu(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hardware_search_is_automatic_unless_cpu_or_an_unknown_option_is_selected() {
+        assert!(hardware_search_allowed(None));
+        assert!(hardware_search_allowed(Some("auto".as_ref())));
+        assert!(!hardware_search_allowed(Some("cpu".as_ref())));
+        assert!(!hardware_search_allowed(Some("unknown".as_ref())));
+    }
 
     #[test]
     fn test_estimate_cpu_search_center() {

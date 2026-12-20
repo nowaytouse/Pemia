@@ -5,7 +5,7 @@
 Python SSOT: `crates/dev/scripts/mfb_log_paths.py`  
 Rust mirror: `foundation::logging::LogConfig::unified_log_dir()` and `progress_mode::set_default_run_log_file`.
 
-The native host selects GUI and file thresholds independently. The defaults are WARN and DEBUG. Audit receipts carry processing evidence even at a lower diagnostic verbosity. One structured event stays on one JSONL line, including across the 64 MiB rotation boundary. New installations use `~/.pemia`. Installations with existing journals use their recorded root to preserve resumability.
+The native host selects GUI and file thresholds independently. The defaults are WARN and DEBUG. Audit receipts carry processing evidence even at a lower diagnostic verbosity. One structured event stays on one JSONL line, including across the 64 MiB rotation boundary. The production app uses `~/.pemia/logs` for every launch. Previously saved history paths cannot redirect a new session. Debug windows and build self-tests use isolated directories.
 
 ## Log root resolution
 

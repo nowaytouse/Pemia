@@ -25,7 +25,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: nightly
           targets: aarch64-apple-darwin
@@ -98,7 +98,11 @@ jobs:
           CODESIGN_IDENTITY: "-"
         run: |
           set -euo pipefail
-          cargo run --locked --release -p dev --bin smart_build -- --gui
+          rev=$(cat .github/smart-build-revision)
+          [[ "$rev" =~ ^[0-9a-f]{40}$ ]]
+          cargo install --locked --git https://github.com/nowaytouse/smart-build.git --rev "$rev" --root "$RUNNER_TEMP/smart-build" smart-build
+          "$RUNNER_TEMP/smart-build/bin/smart-build"
+          "$RUNNER_TEMP/smart-build/bin/smart-build" --check
           codesign --verify --deep --strict Pemia.app
           ditto -c -k --sequesterRsrc --keepParent Pemia.app "$RELEASE_ARCHIVE"
 
@@ -151,7 +155,7 @@ jobs:
             > /tmp/nightly_release_notes.md
 
       - name: Publish nightly release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: nightly-latest
           name: Nightly Build

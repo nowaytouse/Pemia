@@ -1411,10 +1411,6 @@ pub const EXPLORATION_VMAF_ALLOWED_DROP: f64 = 2.0;
 pub const EXPLORATION_PSNR_ALLOWED_DROP: f64 = 1.5;
 /// Allowed CAMBI rise for clean sources (1.0).
 pub const EXPLORATION_CAMBI_CLEAN_ALLOWED_RISE: f64 = 1.0;
-/// Allowed CAMBI rise for banded sources (1.5).
-pub const EXPLORATION_CAMBI_BANDED_ALLOWED_RISE: f64 = 1.5;
-/// Allowed growth ratio in CAMBI for banded sources (0.15).
-pub const EXPLORATION_CAMBI_BANDED_GROWTH_RATIO: f64 = 0.15;
 /// Weight of MS-SSIM in quality fusion calculation (0.6).
 pub const EXPLORATION_MS_SSIM_WEIGHT: f64 = 0.6;
 /// Weight of SSIM-All in quality fusion calculation (0.4).
@@ -2062,10 +2058,6 @@ pub const BANDING_DIFF_MIN: i16 = 3;
 /// Scan step for diagonal banding detection (8).
 pub const BANDING_DIAG_SCAN_STEP: usize = 8;
 
-/// Small PNG file threshold (500KB).
-/// PNG files smaller than this will be skipped to avoid overhead.
-pub const SMALL_PNG_THRESHOLD_BYTES: u64 = 500 * KB;
-
 /// Initial buffer size for stderr capture (64KB).
 pub const STDERR_BUFFER_INITIAL: usize = 64 * 1024;
 
@@ -2101,7 +2093,9 @@ pub const SSIM_GAUSSIAN_SIGMA: f64 = 1.5;
 pub const QUALITY_ANALYSIS_SHORT_DURATION_MIN: f64 = 1.0;
 pub const QUALITY_ANALYSIS_SAMPLE_RATE_SHORT: usize = 1;
 pub const QUALITY_ANALYSIS_SAMPLE_RATE_LONG: usize = 3;
-pub const MS_SSIM_CHROMA_MIN_DIM: u32 = 256;
+// Five scales, four halvings and an 11-pixel window on the smallest plane.
+pub const MS_SSIM_MIN_PLANE_DIM: u32 = 11 * 16;
+pub const MS_SSIM_CHROMA_MIN_DIM: u32 = 2 * MS_SSIM_MIN_PLANE_DIM;
 pub const ANIMATED_SSIM_TARGET_MIN: f64 = 0.92;
 
 /// Entropy ratio threshold for medium-confidence quantization (0.40).
@@ -3110,7 +3104,7 @@ pub const FFPROBE_ARG_PRINT_FORMAT: &str = "-print_format";
 pub const FFPROBE_ARG_READ_INTERVALS: &str = "-read_intervals";
 /// CONTRACT: `run_ffprobe_json` frame entries — must include `side_data_list`
 /// for HDR10+.
-pub const FFPROBE_FRAME_SHOW_ENTRIES: &str = "frame=pict_type,pkt_pts_time,pkt_size,side_data_list";
+pub const FFPROBE_FRAME_SHOW_ENTRIES: &str = "frame=stream_index,pict_type,pts,pkt_pts_time,pkt_size,pix_fmt,color_transfer,color_range,color_primaries,color_space,chroma_location,interlaced_frame,repeat_pict,side_data_list";
 pub const FFPROBE_ARG_COUNT_FRAMES: &str = "-count_frames";
 pub const FFPROBE_ARG_PATTERN_TYPE: &str = "-pattern_type";
 
@@ -3564,10 +3558,6 @@ pub const ENV_JXL_INTENSITY_TARGET: &str = "MFB_JXL_INTENSITY_TARGET";
 pub const ENV_MFB_ERROR_MODE: &str = "MFB_ERROR_MODE";
 pub const ENV_MFB_DRAG_DROP_ERROR_MODE: &str = "MFB_DRAG_DROP_ERROR_MODE";
 pub const ENV_MFB_DRAG_DROP_FAIL_FAST: &str = "MFB_DRAG_DROP_FAIL_FAST";
-
-// --- Dolby Vision Constants ---
-/// Default compatibility ID for Dolby Vision Profile 8 (8.1).
-pub const DV_PROFILE8_DEFAULT_COMPAT_ID: u8 = 1;
 
 pub const JPEG_SOI_MAGIC: &[u8] = &[0xFF, 0xD8];
 pub const PNG_SIGNATURE_MAGIC: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];

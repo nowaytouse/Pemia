@@ -50,6 +50,10 @@ pub struct LibraryAssetRecord {
     /// Adjacent XMP BLAKE3 proven inside the Photos-delivered original.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xmp_sidecar_blake3: Option<String>,
+    /// Historical key for a verified MOV delivery without XMP. The input hash
+    /// and contract determine whether to recheck packet copy or decoded samples.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mov_stream_copy: bool,
     /// Source quarantine digest for a byte-identical Fast VID original (historical field name).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gif_source_quarantine_blake3: Option<String>,
@@ -58,13 +62,39 @@ pub struct LibraryAssetRecord {
     pub gif_photos_quarantine_blake3: Option<String>,
 }
 
+/// Audit trail for a user-approved repair of one missing primary Photos asset.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PhotosRepairRecord {
+    pub old_receipt: LibraryAssetRecord,
+    pub replacement: Option<LibraryAssetRecord>,
+    #[serde(default)]
+    pub restored: bool,
+    pub submission_count: usize,
+    pub library: PathBuf,
+    pub albums_blake3: String,
+}
+
 impl LibraryAssetRecord {
+    #[must_use]
+    pub fn has_mov_stream_copy(&self) -> bool {
+        self.mov_stream_copy
+            && self.xmp_sidecar_blake3.is_none()
+            && self.gif_source_quarantine_blake3.is_none()
+            && self.gif_photos_quarantine_blake3.is_none()
+            && self
+                .library_blake3
+                .as_ref()
+                .is_some_and(|hash| hash != &self.blake3)
+    }
+
     /// Match original or XMP-enriched Photos bytes to the admitted sidecar.
     #[must_use]
     pub fn matches_original_xmp(&self, expected: Option<&str>) -> bool {
         self.xmp_sidecar_blake3.as_deref() == expected
             && match expected {
                 Some(_) => self.library_blake3.is_some(),
+                None if self.mov_stream_copy => self.has_mov_stream_copy(),
                 None => self
                     .library_blake3
                     .as_ref()
@@ -76,6 +106,16 @@ impl LibraryAssetRecord {
         &self,
         fast_vid_original: bool,
     ) -> Result<(), String> {
+        if self.mov_stream_copy
+            && (!fast_vid_original
+                || !self.has_mov_stream_copy()
+                || self
+                    .photos_uuid
+                    .as_deref()
+                    .is_none_or(|id| id.trim().is_empty()))
+        {
+            return Err("Invalid MOV delivery evidence".into());
+        }
         if let Some(photos) = &self.gif_photos_quarantine_blake3 {
             validate_submission_blake3("Photos original quarantine", photos)?;
             if self
@@ -137,6 +177,25 @@ pub struct PipelineCtx {
     pub output_format: Option<crate::image::format_detect::FormatKind>,
 }
 
+/// Measured source/output pairs. Presentation evidence never authorizes cleanup.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MetadataVerificationCounts {
+    pub expected: usize,
+    pub verified: usize,
+    pub failed: usize,
+}
+
+impl MetadataVerificationCounts {
+    #[must_use]
+    pub const fn confirms_failure(self, expected: usize) -> bool {
+        self.expected == expected
+            && self.failed > 0
+            && self.failed <= expected
+            && self.verified == expected - self.failed
+    }
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct CheckDetail {
     pub name: &'static str,
@@ -144,6 +203,8 @@ pub struct CheckDetail {
     pub expected: String,
     pub actual: String,
     pub affected_files: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata_counts: Option<MetadataVerificationCounts>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub file_failure_reasons: BTreeMap<PathBuf, String>,
     pub failure_scope: CheckFailureScope,
@@ -199,10 +260,39 @@ impl GateResult {
         &self,
         ctx: &PipelineCtx,
     ) -> anyhow::Result<BTreeMap<String, String>> {
+        self.isolated_source_failures_for(
+            ctx,
+            &["count", "size", "blake3", "metadata", "orient", "decode"],
+            &["count", "size", "blake3"],
+        )
+    }
+
+    /// Isolate a file-local metadata failure in the local-delivery gate.
+    pub fn isolated_local_metadata_failures(
+        &self,
+        ctx: &PipelineCtx,
+    ) -> anyhow::Result<BTreeMap<String, String>> {
+        self.isolated_source_failures_for(ctx, &["count", "size", "metadata"], &["count", "size"])
+    }
+
+    /// Isolate only explicitly file-local readiness failures with a complete mapping.
+    pub fn isolated_readiness_failures(
+        &self,
+        ctx: &PipelineCtx,
+    ) -> anyhow::Result<BTreeMap<String, String>> {
+        self.isolated_source_failures_for(ctx, &["count", "ready"], &["count"])
+    }
+
+    fn isolated_source_failures_for(
+        &self,
+        ctx: &PipelineCtx,
+        required: &[&str],
+        structural: &[&str],
+    ) -> anyhow::Result<BTreeMap<String, String>> {
         anyhow::ensure!(!self.passed, "a passing gate has no failures to isolate");
         anyhow::ensure!(
-            self.checks.len() == LOCAL_REQUIRED_CHECKS.len()
-                && LOCAL_REQUIRED_CHECKS.iter().all(|(name, _)| {
+            self.checks.len() == required.len()
+                && required.iter().all(|name| {
                     self.checks
                         .iter()
                         .filter(|check| check.name == *name)
@@ -215,11 +305,11 @@ impl GateResult {
             ctx.blake3_log.len() == ctx.expected_count && ctx.expected_count > 0,
             "source/output proof inventory is incomplete"
         );
-        for name in ["count", "size", "blake3"] {
+        for name in structural {
             anyhow::ensure!(
                 self.checks
                     .iter()
-                    .any(|check| check.name == name && check.passed),
+                    .any(|check| check.name == *name && check.passed),
                 "structural check {name} did not pass"
             );
         }
@@ -260,21 +350,16 @@ impl GateResult {
                 // Aggregate summaries may describe only the first failed file.
                 // Attribute them only when there is exactly one affected output.
                 let reason = if let Some(reason) = check.file_failure_reasons.get(output) {
-                    format!(
-                        "Gate 1 {} failed for {}: {}",
-                        check.name,
-                        output.display(),
-                        reason
-                    )
+                    format!("{} failed for {}: {}", check.name, output.display(), reason)
                 } else if check.affected_files.len() == 1 {
                     format!(
-                        "Gate 1 {} failed for {}; check summary: {}",
+                        "{} failed for {}; check summary: {}",
                         check.name,
                         output.display(),
                         check.actual
                     )
                 } else {
-                    format!("Gate 1 {} failed for {}", check.name, output.display())
+                    format!("{} failed for {}", check.name, output.display())
                 };
                 failures
                     .entry((*source).clone())
@@ -299,6 +384,8 @@ pub trait VerificationGate {
 }
 
 pub struct Gate1Local;
+/// Structural readiness only. Photos submission also requires full local verification.
+pub struct Gate1ImportReady;
 pub struct Gate2Import;
 pub struct Gate3Deep;
 /// Final custody checks, evaluated only after the caller refreshes local and Photos evidence.
@@ -327,6 +414,89 @@ const LOCAL_REQUIRED_CHECKS: [(&str, LocalCheckProbe); 6] = [
     }),
 ];
 
+impl VerificationGate for Gate1ImportReady {
+    fn name(&self) -> &'static str {
+        "Gate 1 — Photos import readiness"
+    }
+
+    fn run(&self, ctx: &PipelineCtx) -> GateResult {
+        let count = detail(
+            "count",
+            ctx.blake3_log.len() == ctx.expected_count,
+            format!("{} planned outputs", ctx.expected_count),
+            format!("{} manifest entries", ctx.blake3_log.len()),
+            Vec::new(),
+        );
+        if !count.passed {
+            return gate_result(vec![count]);
+        }
+        let mut outputs = BTreeSet::new();
+        let mut failures = Vec::new();
+        let mut reasons = BTreeMap::new();
+        let mut file_local = true;
+        let mut shared_error = None;
+        for (source, entry) in &ctx.blake3_log {
+            if let Err(error) = crate::batch_control::checkpoint() {
+                shared_error = Some(error.to_string());
+                break;
+            }
+            let checked = (|| -> anyhow::Result<PathBuf> {
+                validate_marker_relative_path("source path", source).map_err(anyhow::Error::msg)?;
+                let output = entry
+                    .out_rel
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("missing output mapping"))?;
+                validate_marker_relative_path("output path", output).map_err(anyhow::Error::msg)?;
+                let valid_hash = |hash: &str| {
+                    hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                };
+                anyhow::ensure!(
+                    valid_hash(&entry.src) && valid_hash(&entry.out),
+                    "invalid accepted manifest hash"
+                );
+                anyhow::ensure!(
+                    outputs.insert(output.to_owned()),
+                    "duplicate output mapping"
+                );
+                validate_no_symlink_components(&ctx.working_copy, Path::new(output))
+                    .map_err(anyhow::Error::msg)?;
+                Ok(ctx.working_copy.join(output))
+            })();
+            let output = match checked {
+                Ok(output) => output,
+                Err(error) => {
+                    shared_error = Some(error.to_string());
+                    break;
+                }
+            };
+            match crate::io_utils::open_regular_input_leaf(&output).and_then(|file| file.metadata())
+            {
+                Ok(metadata) if metadata.is_file() && metadata.len() > 0 => {}
+                Ok(_) => {
+                    failures.push(output.clone());
+                    reasons.insert(output, "output is empty or not a regular file".into());
+                }
+                Err(error) => {
+                    file_local &= error.kind() == std::io::ErrorKind::NotFound;
+                    failures.push(output.clone());
+                    reasons.insert(output, error.to_string());
+                }
+            }
+        }
+        file_local &= shared_error.is_none();
+        let mut ready = detail(
+            "ready",
+            failures.is_empty() && shared_error.is_none(),
+            "unique mapped readable nonempty outputs and accepted manifest".into(),
+            shared_error.unwrap_or_else(|| format!("{} output(s) unavailable", failures.len())),
+            failures,
+        );
+        ready = file_failures(ready, file_local);
+        ready.file_failure_reasons = reasons;
+        gate_result(vec![count, ready])
+    }
+}
+
 impl VerificationGate for Gate1Local {
     fn name(&self) -> &'static str {
         "Gate 1 — Pre-import local verification"
@@ -338,6 +508,32 @@ impl VerificationGate for Gate1Local {
 }
 
 impl Gate1Local {
+    /// Local delivery performs structural and metadata checks here; its typed
+    /// final source/output proof performs hash, decode and orientation checks.
+    #[must_use]
+    pub fn run_local_metadata(
+        &self,
+        ctx: &PipelineCtx,
+        error_mode: crate::BatchErrorMode,
+    ) -> GateResult {
+        let probes = [
+            LOCAL_REQUIRED_CHECKS[0],
+            LOCAL_REQUIRED_CHECKS[1],
+            LOCAL_REQUIRED_CHECKS[3],
+        ];
+        let activity = GateActivity::new(GateActivityKind::Local);
+        run_local_checks_with_probes(
+            GateActivityKind::Local,
+            &probes,
+            ctx,
+            || local_output_inventory(ctx, true),
+            |check, completed, total, state, files| {
+                activity.emit(check, completed, total, state, files);
+            },
+            error_mode,
+        )
+    }
+
     /// Resume only independently bound per-file work; aggregate gates stay fresh.
     #[must_use]
     pub fn run_with_error_mode_and_resume(
@@ -418,6 +614,7 @@ impl Gate1Local {
             Ok(None) => {
                 let activity = GateActivity::new(kind);
                 run_local_checks(
+                    kind,
                     ctx,
                     || local_output_inventory(ctx, scoped_inventory),
                     |check, completed, total, state, files| {
@@ -487,6 +684,7 @@ impl Gate1Local {
         });
         crate::ui::progress::emit_log_phase(crate::ui::progress::LogPhase::Verification);
         run_local_checks_with_probes(
+            kind,
             &probes,
             ctx,
             || local_output_inventory(ctx, scoped_inventory),
@@ -506,6 +704,7 @@ impl Gate1Local {
         crate::ui::progress::emit_log_phase(crate::ui::progress::LogPhase::Verification);
         let activity = GateActivity::new(GateActivityKind::Local);
         run_local_checks(
+            GateActivityKind::Local,
             ctx,
             || collect_delivery_output_files(&ctx.working_copy, None),
             |check, completed, total, state, files| {
@@ -556,8 +755,8 @@ fn finish_local_proof_phase(checked: CheckDetail, resume: &Gate1ProofCache<'_>) 
         return detail(
             "decode",
             false,
-            "decoded outputs and unchanged Gate 1 verification inputs/tools".into(),
-            format!("shared Gate 1 completion guard failed: {error}"),
+            "decoded outputs and unchanged local verification inputs/tools".into(),
+            format!("shared local verification completion guard failed: {error}"),
             Vec::new(),
         );
     }
@@ -565,6 +764,7 @@ fn finish_local_proof_phase(checked: CheckDetail, resume: &Gate1ProofCache<'_>) 
 }
 
 fn run_local_checks(
+    gate: GateActivityKind,
     ctx: &PipelineCtx,
     inventory: impl FnOnce() -> anyhow::Result<Vec<PathBuf>>,
     emit: impl FnMut(
@@ -576,10 +776,18 @@ fn run_local_checks(
     ),
     error_mode: crate::BatchErrorMode,
 ) -> GateResult {
-    run_local_checks_with_probes(&LOCAL_REQUIRED_CHECKS, ctx, inventory, emit, error_mode)
+    run_local_checks_with_probes(
+        gate,
+        &LOCAL_REQUIRED_CHECKS,
+        ctx,
+        inventory,
+        emit,
+        error_mode,
+    )
 }
 
 fn run_local_checks_with_probes<F>(
+    gate: GateActivityKind,
     probes: &[(&'static str, F)],
     ctx: &PipelineCtx,
     inventory: impl FnOnce() -> anyhow::Result<Vec<PathBuf>>,
@@ -611,10 +819,11 @@ where
         }
     };
     // Reject cheap structural failures before launching metadata/decoder tools.
-    run_required_checks(probes, ctx, &jxl_files, emit, error_mode)
+    run_required_checks(gate, probes, ctx, &jxl_files, emit, error_mode)
 }
 
 fn run_required_checks<F>(
+    gate: GateActivityKind,
     probes: &[(&'static str, F)],
     ctx: &PipelineCtx,
     files: &[PathBuf],
@@ -675,7 +884,16 @@ where
                 Vec::new(),
             )
         };
-        tracing::info!(target: "verification_gate", gate = "local", check = check.name,
+        if check.name == "metadata" && !check.passed {
+            for (path, reason) in &check.file_failure_reasons {
+                crate::media_conversion_gate::delivery_pipeline_path_audit(
+                    "fast_img_local_metadata",
+                    path,
+                    format!("{} metadata verification failed: {reason}", gate.label()),
+                );
+            }
+        }
+        tracing::info!(target: "verification_gate", gate = gate.label(), check = check.name,
             duration_ms = started.elapsed().as_secs_f64() * 1000.0, passed = check.passed,
             "required check completed");
         let passed = check.passed;
@@ -696,8 +914,8 @@ where
                 file_progress,
             );
             if !can_continue {
-                tracing::info!(target: "verification_gate", deferred_checks = probes.len() - checks.len(),
-                    "remaining checks not run after shared or fail-fast failure; import and cleanup blocked");
+                tracing::info!(target: "verification_gate", gate = gate.label(), deferred_checks = probes.len() - checks.len(),
+                    "remaining checks deferred after shared or fail-fast failure");
                 break;
             }
         }
@@ -1130,6 +1348,7 @@ impl Gate2Final {
         });
         let activity = GateActivity::new(GateActivityKind::PhotosCustody);
         let outputs = run_local_checks_with_probes(
+            GateActivityKind::PhotosCustody,
             &probes,
             ctx,
             || local_output_inventory(ctx, true),
@@ -1188,6 +1407,7 @@ const fn detail(
         expected,
         actual,
         affected_files,
+        metadata_counts: None,
         file_failure_reasons: BTreeMap::new(),
         failure_scope: CheckFailureScope::Shared,
     }
@@ -1240,9 +1460,9 @@ fn check_blake3_logged_outputs(
                 Err(err) => {
                     hash_read_errors += 1;
                     crate::media_conversion_gate::delivery_pipeline_path_audit(
-                        "fast_img_gate1_blake3_src",
+                        "fast_img_local_blake3_src",
                         &src,
-                        format!("source BLAKE3 read failed during Gate 1 proof: {err}"),
+                        format!("source BLAKE3 read failed during local verification: {err}"),
                     );
                     false
                 }
@@ -1256,9 +1476,9 @@ fn check_blake3_logged_outputs(
                 Err(err) => {
                     hash_read_errors += 1;
                     crate::media_conversion_gate::delivery_pipeline_path_audit(
-                        "fast_img_gate1_blake3_out",
+                        "fast_img_local_blake3_out",
                         &out,
-                        format!("output BLAKE3 read failed during Gate 1 proof: {err}"),
+                        format!("output BLAKE3 read failed during local verification: {err}"),
                     );
                     false
                 }
@@ -1366,11 +1586,6 @@ fn check_meme_metadata_with_probe(
                 if first_mismatch.is_none() {
                     first_mismatch = Some(err.to_string());
                 }
-                crate::media_conversion_gate::delivery_pipeline_path_audit(
-                    "fast_img_gate1_meme_cleared_metadata",
-                    &out,
-                    format!("Meme Mode cleared-metadata verification failed during Gate 1: {err}"),
-                );
                 file_failure_reasons.insert(out.clone(), err.to_string());
                 failures.push(out);
             }
@@ -1494,11 +1709,6 @@ fn check_exact_metadata_with_probe(
                 if first_mismatch.is_none() {
                     first_mismatch = Some(err.to_string());
                 }
-                crate::media_conversion_gate::delivery_pipeline_path_audit(
-                    "fast_img_gate1_metadata",
-                    &out,
-                    format!("metadata verification failed during Gate 1: {err}"),
-                );
                 file_failure_reasons.insert(out.clone(), err.to_string());
                 failures.push(out);
             }
@@ -1526,6 +1736,11 @@ fn check_exact_metadata_with_probe(
         ),
         file_local,
     );
+    result.metadata_counts = Some(MetadataVerificationCounts {
+        expected: ctx.expected_count,
+        verified,
+        failed: mismatch_count,
+    });
     result.file_failure_reasons = file_failure_reasons;
     result
 }
@@ -1580,9 +1795,9 @@ fn check_nonzero_size(expected: usize, files: &[PathBuf]) -> CheckDetail {
             Ok(metadata) => metadata.len() == 0,
             Err(err) => {
                 crate::media_conversion_gate::delivery_pipeline_path_audit(
-                    "fast_img_gate1_size",
+                    "fast_img_local_size",
                     path,
-                    format!("metadata read failed during Gate 1 size check: {err}"),
+                    format!("metadata read failed during local size check: {err}"),
                 );
                 true
             }
@@ -1687,14 +1902,14 @@ fn check_orientation_policy_with_resume(
             }
             let reconstructed = if source_format == FormatKind::Jxl {
                 let jpeg = crate::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
-                    "fast_img_gate1_reconstruct_source",
+                    "fast_img_local_reconstruct_source",
                     Some("mfb_gate1_source"),
                     Some(".jpg"),
                 )?;
                 crate::image::jxl_utils::run_exact_jpeg_reconstruction(
                     source,
                     jpeg.path(),
-                    "Fast IMG Gate 1 source JPEG reconstruction",
+                    "Fast IMG local source JPEG reconstruction",
                 )
                 .map_err(std::io::Error::other)?;
                 crate::image::jxl_utils::verify_reconstructed_jpeg_bytes(source, jpeg.path())
@@ -1809,7 +2024,7 @@ where
                     Err(err) => {
                         file_local &= err.kind() == std::io::ErrorKind::InvalidData;
                         crate::media_conversion_gate::delivery_pipeline_path_audit(
-                            "fast_img_gate1_orientation_reconstruction",
+                            "fast_img_local_orientation_reconstruction",
                             path,
                             format!(
                                 "Orientation tag lacks the required source-specific proof: {err}"
@@ -1824,9 +2039,9 @@ where
             Err(err) => {
                 file_local = false;
                 crate::media_conversion_gate::delivery_pipeline_path_audit(
-                    "fast_img_gate1_orientation_probe",
+                    "fast_img_local_orientation_probe",
                     path,
-                    format!("orientation probe failed during Gate 1 orientation check: {err}"),
+                    format!("orientation probe failed during local orientation check: {err}"),
                 );
                 probe_errors.push(format!("{}: {err}", path.display()));
                 failures.push(path.clone());
@@ -2431,12 +2646,13 @@ mod tests {
         assert!(
             result
                 .actual
-                .contains("shared Gate 1 completion guard failed")
+                .contains("shared local verification completion guard failed")
         );
         let mut states = Vec::new();
         let probe =
             |_: &PipelineCtx, _: &[PathBuf], _: &mut dyn FnMut(usize, usize)| result.clone();
         let gate = super::run_required_checks(
+            super::GateActivityKind::Local,
             &[("decode", probe)],
             &ctx,
             &[output],
@@ -2466,6 +2682,153 @@ mod tests {
         let mut expected = vec![avif, jxl];
         expected.sort();
         assert_eq!(files, expected);
+    }
+
+    #[test]
+    fn photos_readiness_checkpoint_resumes_to_fresh_strict_mock_custody() {
+        const NAME: &str = "pipeline::verification::tests::photos_readiness_checkpoint_resumes_to_fresh_strict_mock_custody";
+        if !super::super::gate1_resume::isolate_final_verification_test(NAME).unwrap() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let src_dir = root.path().join("source");
+        let working_copy = root.path().join("output");
+        std::fs::create_dir(&src_dir).unwrap();
+        std::fs::create_dir(&working_copy).unwrap();
+        let source = src_dir.join("sample.jpg");
+        let output = working_copy.join("sample.JXL");
+        image::RgbImage::from_pixel(256, 256, image::Rgb([30, 50, 70]))
+            .save_with_format(&source, image::ImageFormat::Jpeg)
+            .unwrap();
+        let encoded =
+            std::process::Command::new(crate::common_utils::resolve_tool_path("cjxl").unwrap())
+                .args(["--lossless_jpeg=1", "--effort=1"])
+                .arg(&source)
+                .arg(&output)
+                .output()
+                .unwrap();
+        assert!(
+            encoded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&encoded.stderr)
+        );
+        crate::metadata::preserve_filesystem_for_delivery(&source, &output).unwrap();
+        let output_hash = calculate_blake3_hash(&output).unwrap();
+        let mut marker = super::WorkingCopyMarker::new(src_dir.clone(), working_copy.clone(), 1);
+        marker.blake3_log.insert(
+            "sample.jpg".into(),
+            Blake3Entry {
+                out_rel: Some("sample.JXL".into()),
+                src: calculate_blake3_hash(&source).unwrap(),
+                out: output_hash.clone(),
+                library_asset: Some(output_hash.clone()),
+            },
+        );
+        let mut ctx = PipelineCtx {
+            src_dir,
+            working_copy,
+            blake3_log: marker.blake3_log.clone(),
+            expected_count: 1,
+            library_handle: None,
+            metadata_policy: crate::metadata::MetadataOutputPolicy::Preserve,
+            output_format: Some(crate::image::format_detect::FormatKind::Jxl),
+        };
+        let ready = super::Gate1ImportReady.run(&ctx);
+        assert!(ready.passed, "{ready:?}");
+        marker.apply_gate1(&ready);
+        assert!(!marker.gate1_checks.all_passed());
+        assert!(
+            crate::fast_img::import_media_outputs_with_checkpointed_library_verifier(
+                &mut marker,
+                false
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("full local Gate 1")
+        );
+        marker.stage = super::FastImgStageName::ImportComplete;
+        let mut saved = serde_json::to_value(&marker).unwrap();
+        let _ = saved["gate1_checks"]
+            .as_object_mut()
+            .unwrap()
+            .remove("metadata");
+        let restored: super::WorkingCopyMarker = serde_json::from_value(saved).unwrap();
+        assert!(source.exists());
+        assert!(!restored.gate1_checks.decode.0 && !restored.gate2_checks.no_error.0);
+
+        let _scope = crate::common_utils::UncachedVerificationScope::new().unwrap();
+        let local = Gate1Local.run_fresh(&ctx, crate::BatchErrorMode::LogAndContinue, &restored);
+        assert!(local.passed, "{local:?}");
+        assert!(
+            !super::Gate2Final.run(&ctx).passed,
+            "missing mock custody must fail"
+        );
+        ctx.library_handle = Some(LibraryHandle {
+            imported_assets: vec![LibraryAssetRecord {
+                rel_path: "sample.JXL".into(),
+                blake3: output_hash,
+                sync_status: "photos_local".into(),
+                photos_uuid: Some("synthetic-uuid".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let strict = super::Gate2Final.run(&ctx);
+        assert!(strict.passed, "{strict:?}");
+        assert!(
+            source.exists(),
+            "mock verification must never delete the source"
+        );
+    }
+
+    #[test]
+    fn photos_readiness_is_compact_and_isolates_only_bound_outputs() {
+        let root = tempfile::tempdir().unwrap();
+        let mut ctx = ctx_with_library(2, vec![]);
+        ctx.working_copy = root.path().to_path_buf();
+        for stem in ["good", "bad"] {
+            ctx.blake3_log.insert(
+                format!("{stem}.jpg"),
+                Blake3Entry {
+                    out_rel: Some(format!("{stem}.jxl")),
+                    src: "a".repeat(64),
+                    out: "b".repeat(64),
+                    library_asset: None,
+                },
+            );
+        }
+        std::fs::write(
+            root.path().join("good.jxl"),
+            b"synthetic, deliberately not an image",
+        )
+        .unwrap();
+        let missing = super::Gate1ImportReady.run(&ctx);
+        assert!(!missing.passed);
+        assert_eq!(
+            missing
+                .checks
+                .iter()
+                .map(|check| check.name)
+                .collect::<Vec<_>>(),
+            vec!["count", "ready"]
+        );
+        let failed = missing.isolated_readiness_failures(&ctx).unwrap();
+        assert_eq!(failed.len(), 1);
+        assert!(failed.contains_key("bad.jpg"));
+
+        std::fs::write(root.path().join("bad.jxl"), b"also not an image").unwrap();
+        assert!(super::Gate1ImportReady.run(&ctx).passed);
+        assert!(
+            !Gate1Local.run(&ctx).passed,
+            "readiness must not stand in for strict checks"
+        );
+
+        ctx.blake3_log.get_mut("bad.jpg").unwrap().out_rel = Some("good.jxl".into());
+        let duplicate = super::Gate1ImportReady.run(&ctx);
+        assert!(!duplicate.passed);
+        assert!(duplicate.isolated_readiness_failures(&ctx).is_err());
+        ctx.blake3_log.get_mut("bad.jpg").unwrap().out_rel = None;
+        assert!(!super::Gate1ImportReady.run(&ctx).passed);
     }
 
     #[test]
@@ -2513,6 +2876,7 @@ mod tests {
         let ctx = ctx_with_library(1, vec![]);
         let mut events = vec![];
         let result = super::run_required_checks(
+            super::GateActivityKind::Local,
             &probes,
             &ctx,
             &[],
@@ -2535,6 +2899,7 @@ mod tests {
         events.clear();
         assert!(
             super::run_required_checks(
+                super::GateActivityKind::Local,
                 &[("count", &probe), ("size", &probe)],
                 &ctx,
                 &[],
@@ -2555,6 +2920,7 @@ mod tests {
         events.clear();
         assert!(
             !super::run_required_checks::<super::LocalCheckProbe>(
+                super::GateActivityKind::Local,
                 &[],
                 &ctx,
                 &[],
@@ -2604,6 +2970,7 @@ mod tests {
         ] {
             let mut events = Vec::new();
             let result = super::run_required_checks(
+                super::GateActivityKind::Local,
                 &probes,
                 &ctx,
                 &[],
@@ -2646,6 +3013,7 @@ mod tests {
         };
         let mut events = Vec::new();
         let result = super::run_required_checks(
+            super::GateActivityKind::Local,
             &probes,
             &ctx,
             &[],
@@ -2673,6 +3041,7 @@ mod tests {
         };
         events.clear();
         let result = super::run_required_checks(
+            super::GateActivityKind::Local,
             &probes,
             &ctx,
             &[],
@@ -2725,6 +3094,15 @@ mod tests {
                 reason(out),
             ))
         });
+        assert_eq!(
+            exact.metadata_counts,
+            Some(super::MetadataVerificationCounts {
+                expected: 2,
+                verified: 0,
+                failed: 2
+            })
+        );
+        assert!(clear.metadata_counts.is_none());
         for metadata in [exact, clear] {
             let mut checks = super::LOCAL_REQUIRED_CHECKS
                 .iter()
@@ -2812,7 +3190,7 @@ mod tests {
         let result = super::gate_result(checks);
         let failures = result.isolated_source_failures(&ctx).unwrap();
         assert_eq!(failures.keys().collect::<Vec<_>>(), vec!["bad.jpg"]);
-        assert!(failures["bad.jpg"].contains("Gate 1 metadata"));
+        assert!(failures["bad.jpg"].starts_with("metadata failed for "));
         assert!(!result.passed);
         for index in 0..result.checks.len() {
             let mut incomplete = result.clone();
@@ -2884,6 +3262,7 @@ mod tests {
         };
         let mut events = Vec::new();
         let result = super::run_required_checks(
+            super::GateActivityKind::Local,
             &[("decode", probe)],
             &ctx,
             &[],
@@ -2932,6 +3311,7 @@ mod tests {
         ctx.working_copy = root.path().join("missing");
         let mut events = vec![];
         let result = super::run_local_checks(
+            super::GateActivityKind::Local,
             &ctx,
             || {
                 Err(std::io::Error::new(
@@ -2963,6 +3343,7 @@ mod tests {
             ctx.working_copy = working_copy;
             events.clear();
             let result = super::run_local_checks(
+                super::GateActivityKind::Local,
                 &ctx,
                 || super::collect_delivery_output_files(&ctx.working_copy, None),
                 |name, n, total, state, _| events.push((name, n, total, state)),
@@ -3096,6 +3477,7 @@ mod tests {
                     quarantined: false,
                     photos_uuid: None,
                     library_blake3: None,
+                    mov_stream_copy: false,
                     xmp_sidecar_blake3: None,
                     gif_source_quarantine_blake3: None,
                     gif_photos_quarantine_blake3: None,
@@ -3107,6 +3489,7 @@ mod tests {
                     quarantined: false,
                     photos_uuid: None,
                     library_blake3: None,
+                    mov_stream_copy: false,
                     xmp_sidecar_blake3: None,
                     gif_source_quarantine_blake3: None,
                     gif_photos_quarantine_blake3: None,
@@ -3475,6 +3858,33 @@ mod tests {
             "metadata gate must expose exact-copy mismatch: {}",
             result.actual
         );
+        for (gate, label) in [
+            (super::GateActivityKind::Local, "Gate 1"),
+            (super::GateActivityKind::PhotosCustody, "Gate 2"),
+        ] {
+            let log = tempfile::NamedTempFile::new().unwrap();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(std::sync::Mutex::new(log.reopen().unwrap()))
+                .finish();
+            let probe =
+                |_: &PipelineCtx, _: &[PathBuf], _: &mut dyn FnMut(usize, usize)| result.clone();
+            tracing::subscriber::with_default(subscriber, || {
+                let checked = super::run_required_checks(
+                    gate,
+                    &[("metadata", probe)],
+                    &ctx,
+                    &[],
+                    |_, _, _, _, _| {},
+                    crate::BatchErrorMode::LogAndContinue,
+                );
+                assert!(!checked.passed);
+            });
+            let lines = std::fs::read_to_string(log.path()).unwrap();
+            assert!(lines.contains(&format!("{label} metadata verification failed")));
+        }
 
         ctx.expected_count = 2;
         let mut incomplete_attempts = Vec::new();
@@ -3941,6 +4351,7 @@ mod tests {
                 quarantined: false,
                 photos_uuid: None,
                 library_blake3: None,
+                mov_stream_copy: false,
                 xmp_sidecar_blake3: None,
                 gif_source_quarantine_blake3: None,
                 gif_photos_quarantine_blake3: None,
@@ -4123,6 +4534,7 @@ mod tests {
                     quarantined: false,
                     photos_uuid: None,
                     library_blake3: None,
+                    mov_stream_copy: false,
                     xmp_sidecar_blake3: None,
                     gif_source_quarantine_blake3: None,
                     gif_photos_quarantine_blake3: None,
@@ -4134,6 +4546,7 @@ mod tests {
                     quarantined: false,
                     photos_uuid: None,
                     library_blake3: None,
+                    mov_stream_copy: false,
                     xmp_sidecar_blake3: None,
                     gif_source_quarantine_blake3: None,
                     gif_photos_quarantine_blake3: None,
@@ -4182,6 +4595,7 @@ mod tests {
                     quarantined: false,
                     photos_uuid: None,
                     library_blake3: None,
+                    mov_stream_copy: false,
                     xmp_sidecar_blake3: None,
                     gif_source_quarantine_blake3: None,
                     gif_photos_quarantine_blake3: None,
@@ -4193,6 +4607,7 @@ mod tests {
                     quarantined: false,
                     photos_uuid: None,
                     library_blake3: None,
+                    mov_stream_copy: false,
                     xmp_sidecar_blake3: None,
                     gif_source_quarantine_blake3: None,
                     gif_photos_quarantine_blake3: None,
@@ -4354,6 +4769,18 @@ pub struct Gate1Checks {
     pub decode: CheckPassed,
 }
 
+impl Gate1Checks {
+    #[must_use]
+    pub const fn all_passed(&self) -> bool {
+        self.count.0
+            && self.size.0
+            && self.blake3.0
+            && self.metadata.0
+            && self.orient.0
+            && self.decode.0
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Gate2Checks {
@@ -4375,6 +4802,12 @@ pub struct Gate3Checks {
 #[serde(deny_unknown_fields)]
 pub struct FastImgProcessingContract {
     pub schema: u8,
+    /// Older tasks always merged adjacent XMP. Keep their serialized identity.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_xmp_pairs: bool,
+    /// Absent in checkpoints created before verified HDR delivery.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub special_media: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_tolerance_bytes: Option<u64>,
     pub tool_policy: crate::runtime_config::ToolPolicy,
@@ -4388,7 +4821,15 @@ pub enum FastImgEncodingParameters {
     /// Deliver an original resource without running an encoder.
     Gif,
     HevcMov,
-    AppleVid,
+    AppleVid {
+        // Tasks created before MOV normalization always retained the MP4 container.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        prefer_mov: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        lossless_mov: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        veryslow: bool,
+    },
     Jxl {
         jpeg_effort: u8,
         jpeg_effort_search: crate::runtime_config::JpegEffortSearch,
@@ -4409,6 +4850,32 @@ pub enum FastImgEncodingParameters {
 
 impl FastImgProcessingContract {
     #[must_use]
+    pub const fn prefers_mov(&self) -> bool {
+        matches!(
+            self.encoding,
+            FastImgEncodingParameters::AppleVid {
+                prefer_mov: true,
+                ..
+            }
+        )
+    }
+
+    #[must_use]
+    pub const fn admits_lossless_mov(&self) -> bool {
+        matches!(
+            self.encoding,
+            FastImgEncodingParameters::AppleVid {
+                lossless_mov: true,
+                ..
+            }
+        )
+    }
+
+    pub(crate) const fn allows_staged_mov(&self) -> bool {
+        self.prefers_mov() || self.admits_lossless_mov()
+    }
+
+    #[must_use]
     pub const fn admits_lossless_pixels(&self) -> bool {
         matches!(
             self.encoding,
@@ -4424,6 +4891,16 @@ impl FastImgProcessingContract {
     #[must_use]
     pub fn matches_current_settings(&self, current: &Self) -> bool {
         let mut effective = current.clone();
+        if !self.admits_lossless_mov()
+            && let FastImgEncodingParameters::AppleVid {
+                lossless_mov,
+                veryslow,
+                ..
+            } = &mut effective.encoding
+        {
+            *lossless_mov = false;
+            *veryslow = false;
+        }
         // Existing GIF imports keep the staged filenames bound to their saved Photos requests.
         if self.encoding == FastImgEncodingParameters::Gif
             && effective.encoding == self.encoding
@@ -4462,8 +4939,18 @@ impl FastImgProcessingContract {
                 self.schema
             ));
         }
+        if self.special_media && !matches!(strategy, "jxl" | "apple-vid") {
+            return Err("Special media requires JXL or Apple VID".into());
+        }
         match &self.encoding {
-            FastImgEncodingParameters::AppleVid if strategy == "apple-vid" && self.schema == 2 => {
+            FastImgEncodingParameters::AppleVid {
+                veryslow: true,
+                lossless_mov: false,
+                ..
+            } => Err("The veryslow preset requires lossless MOV encoding".into()),
+            FastImgEncodingParameters::AppleVid { .. }
+                if strategy == "apple-vid" && self.schema == 2 =>
+            {
                 Ok(())
             }
             FastImgEncodingParameters::Gif if strategy == "gif" => Ok(()),
@@ -4769,6 +5256,13 @@ pub struct WorkingCopyMarker {
     pub skipped_sources: SkippedSourceLog,
     #[serde(default, deserialize_with = "deserialize_unique_marker_map")]
     pub failed_sources: FailedSourceLog,
+    /// Exclusions selected on restart. They never authorize delivery or removal.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_unique_marker_map"
+    )]
+    pub excluded_failures: BTreeMap<String, String>,
     #[serde(
         default,
         skip_serializing_if = "BTreeMap::is_empty",
@@ -4785,6 +5279,16 @@ pub struct WorkingCopyMarker {
     /// Primary fast-img Photos assets, including UUIDs needed for fresh resume verification.
     #[serde(default)]
     pub photos_imported_assets: Vec<LibraryAssetRecord>,
+    /// Historical receipts for failed sources, never active delivery or deletion authority.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_unique_marker_map"
+    )]
+    pub withheld_photos_receipts: BTreeMap<String, LibraryAssetRecord>,
+    /// Repair records remain audit evidence after the current receipt is replaced.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) photos_repair_history: Vec<PhotosRepairRecord>,
     /// Append-only evidence survives failure isolation, cleanup, and retry.
     /// Missing historical coverage is retained rather than upgraded on read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4792,9 +5296,43 @@ pub struct WorkingCopyMarker {
     /// Canonical Photos library selected for this marker's import custody proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub photos_library_path: Option<PathBuf>,
+    /// macOS package directory identity, independent of the mount number and SQLite rotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub photos_package_binding: Option<String>,
+    /// Explicit source-cleanup choice for this task. Missing legacy intent never authorizes deletion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_source: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_source_directory: bool,
+    /// Verified delivery finished while retaining the source files.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retained_delivery_complete: bool,
+    /// Conversion-time source and companion observations, scoped to one launcher run.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub advanced_source_inputs: BTreeMap<String, (String, crate::checkpoint::DeliveryInputs)>,
+    /// Rebuild these outputs from the observed source before allowing verified cleanup.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub advanced_gif_repairs: BTreeSet<String>,
+    /// File-scoped advanced tasks may place their private output beside this one file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advanced_single_source: Option<String>,
+    /// Older checkpoints always include the regular media scope.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub advanced_exclude_regular: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advanced_policy: Option<crate::delivery_codec_strategy::AdvancedRegularPolicy>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub advanced_worker_settings: BTreeMap<String, String>,
     /// Naming policy bound before Photos import, so resume cannot change destinations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub photos_import_naming_policy: Option<String>,
+    /// Photos collection identifiers for the logical destinations of this task.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_unique_marker_map"
+    )]
+    pub(crate) photos_album_identifiers: BTreeMap<String, String>,
     /// Positive local-delivery intent recorded at initial admission. Historical
     /// checkpoints without this field may predate either delivery route.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -4809,6 +5347,11 @@ pub struct WorkingCopyMarker {
     /// Photos delivery evidence. Missing historical intent is never filled in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub processing_contract: Option<FastImgProcessingContract>,
+    // Historical display only. Neither preference authorizes cleanup or delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    initial_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    initial_verification: Option<String>,
     /// Digest of the immutable Core admission rows for a new full-discovery task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) admission_plan_blake3: Option<String>,
@@ -4958,6 +5501,51 @@ pub fn validate_no_symlink_components(root: &Path, rel: &Path) -> Result<(), Str
 }
 
 impl WorkingCopyMarker {
+    pub fn validate_advanced_source_scope(&self) -> Result<(), String> {
+        if !self.advanced_gif_repairs.is_empty()
+            && (!self.advanced_policy.is_some_and(|policy| policy.vid_repair)
+                || self.advanced_gif_repairs.iter().any(|relative| {
+                    !self.advanced_source_inputs.contains_key(relative)
+                        || !self.blake3_log.get(relative).is_some_and(|entry| {
+                            entry.src != entry.out
+                                && entry.out_rel.as_deref().map(Path::new)
+                                    == Some(Path::new(relative).with_extension("gif").as_path())
+                        })
+                }))
+        {
+            return Err("invalid advanced GIF recovery evidence".into());
+        }
+        if (self.advanced_exclude_regular
+            || self.advanced_policy.is_some()
+            || !self.advanced_worker_settings.is_empty())
+            && self.strategy != "advanced-photos"
+        {
+            return Err("advanced scope belongs to another task".into());
+        }
+        if let Some(single) = &self.advanced_single_source {
+            if self.strategy != "advanced-photos" {
+                return Err("single-file scope belongs to another task".into());
+            }
+            validate_marker_relative_path("single source", single)?;
+            if Path::new(single).components().count() != 1
+                || self.blake3_log.keys().any(|key| key != single)
+                || self.advanced_source_inputs.keys().any(|key| key != single)
+            {
+                return Err("advanced single-file task contains another source".into());
+            }
+        }
+        if self.working_copy == self.src_dir || self.src_dir.starts_with(&self.working_copy) {
+            return Err("source and output roots overlap".into());
+        }
+        if self.working_copy.starts_with(&self.src_dir)
+            && (self.advanced_single_source.is_none()
+                || self.working_copy.parent() != Some(self.src_dir.as_path()))
+        {
+            return Err("nested output requires a single-file sibling task".into());
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn new(src_dir: PathBuf, working_copy: PathBuf, src_jpeg_count: usize) -> Self {
         Self {
@@ -4976,10 +5564,13 @@ impl WorkingCopyMarker {
             tier2_cleanup_journal: false,
             skipped_sources: SkippedSourceLog::new(),
             failed_sources: FailedSourceLog::new(),
+            excluded_failures: BTreeMap::new(),
             tier2_failed_sources: FailedSourceLog::new(),
             tier2_imported_assets: Vec::new(),
             tier2_in_progress: false,
             photos_imported_assets: Vec::new(),
+            withheld_photos_receipts: BTreeMap::new(),
+            photos_repair_history: Vec::new(),
             photos_submission_history: Some(PhotosSubmissionHistory {
                 schema: 1,
                 complete_from_creation: true,
@@ -4987,12 +5578,29 @@ impl WorkingCopyMarker {
                 confirmed_unsent: BTreeSet::new(),
             }),
             photos_library_path: None,
+            photos_package_binding: None,
             photos_import_naming_policy: None,
+            photos_album_identifiers: BTreeMap::new(),
             local_delivery_requested: false,
+            delete_source: None,
+            in_source_directory: false,
+            retained_delivery_complete: false,
+            advanced_source_inputs: BTreeMap::new(),
+            advanced_gif_repairs: BTreeSet::new(),
+            advanced_single_source: None,
+            advanced_exclude_regular: false,
+            advanced_policy: None,
+            advanced_worker_settings: BTreeMap::new(),
             error: None,
             strategy: "jxl".to_string(),
             metadata_policy_version: 0,
             processing_contract: None,
+            initial_profile: std::env::var("PEMIA_INITIAL_PROFILE")
+                .ok()
+                .filter(|v| matches!(v.as_str(), "apple-archive" | "local-distribution")),
+            initial_verification: std::env::var("PEMIA_INITIAL_VERIFICATION")
+                .ok()
+                .filter(|v| matches!(v.as_str(), "strict" | "quick" | "skip")),
             admission_plan_blake3: None,
             failed_retry_manifest_blake3: None,
             failed_retry_primary_source_count: None,
@@ -5016,6 +5624,22 @@ impl WorkingCopyMarker {
     #[must_use]
     pub const fn is_terminal(&self) -> bool {
         matches!(self.stage, FastImgStageName::CleanupComplete) && !self.tier2_in_progress
+    }
+
+    /// Delivery may finish without deleting the source files.
+    #[must_use]
+    pub const fn is_delivery_complete(&self) -> bool {
+        self.is_terminal()
+            || (self.retained_delivery_complete
+                && !matches!(self.delete_source, Some(true))
+                && !self.tier2_in_progress
+                && matches!(
+                    self.stage,
+                    FastImgStageName::TranscodeComplete
+                        | FastImgStageName::Gate1Failed
+                        | FastImgStageName::Gate1Passed
+                        | FastImgStageName::Gate3Passed
+                ))
     }
 
     #[must_use]
@@ -5114,6 +5738,28 @@ impl WorkingCopyMarker {
             Some(count) => count,
             None => self.src_jpeg_count,
         }
+    }
+
+    /// Extract only path and content identity. Delivery evidence never follows a restart.
+    pub fn failure_exclusions(&self) -> std::io::Result<BTreeMap<String, String>> {
+        let mut failures = BTreeMap::new();
+        for (rel, entry) in self.all_failed_sources() {
+            validate_marker_relative_path("previous failure", rel)
+                .map_err(std::io::Error::other)?;
+            validate_submission_blake3("previous failure", &entry.src)
+                .map_err(std::io::Error::other)?;
+            if failures.insert(rel.clone(), entry.src.clone()).is_some() {
+                return Err(std::io::Error::other(
+                    "Ambiguous previous failure evidence; sources retained",
+                ));
+            }
+        }
+        if failures.is_empty() {
+            return Err(std::io::Error::other(
+                "No recorded failures in the selected task",
+            ));
+        }
+        Ok(failures)
     }
 
     pub fn all_failed_sources(&self) -> impl Iterator<Item = (&String, &SkippedSourceEntry)> {
@@ -5216,7 +5862,40 @@ impl WorkingCopyMarker {
         }
 
         let mut tier2_paths = BTreeSet::new();
+        let mut mov_submissions = BTreeSet::new();
+        if self.strategy == "apple-vid"
+            && self
+                .processing_contract
+                .as_ref()
+                .is_some_and(FastImgProcessingContract::allows_staged_mov)
+            && let Some(history) = self.photos_submission_history()
+        {
+            for (index, intent) in history.intents.iter().enumerate() {
+                if intent.kind == PhotosSubmissionKind::Original
+                    && !history.confirmed_unsent.contains(&index)
+                    && self.photos_library_path.is_some()
+                    && self.photos_library_path == intent.photos_library_path
+                    // Original submissions use the source-relative key even after a container change.
+                    && intent.output_rel == intent.source_rel
+                {
+                    mov_submissions.insert((
+                        intent.source_rel.as_str(),
+                        intent.source_blake3.as_str(),
+                        intent.output_blake3.as_str(),
+                    ));
+                }
+            }
+        }
         for asset in &self.tier2_imported_assets {
+            if asset.mov_stream_copy
+                && !mov_submissions.contains(&(
+                    asset.rel_path.as_str(),
+                    asset.blake3.as_str(),
+                    asset.library_blake3.as_deref().unwrap_or_default(),
+                ))
+            {
+                return Err("MOV delivery has no matching submission to the bound library".into());
+            }
             asset.validate_original_quarantine_binding(
                 crate::delivery_codec_strategy::FastVidOriginal::from_strategy(&self.strategy)
                     .is_some(),
@@ -5229,10 +5908,25 @@ impl WorkingCopyMarker {
             }
         }
 
+        for (source, asset) in &self.withheld_photos_receipts {
+            validate_marker_relative_path("withheld Photos output", &asset.rel_path)?;
+            asset.validate_original_quarantine_binding(false)?;
+            if self.photos_library_path.is_none()
+                || !self.failed_sources.contains_key(source)
+                || !primary_paths.insert(asset.rel_path.as_str())
+                || asset.photos_uuid.as_deref().is_none_or(str::is_empty)
+            {
+                return Err(
+                    "withheld Photos receipt lacks a unique failed source and library binding"
+                        .into(),
+                );
+            }
+        }
         let mut photos_uuids = BTreeSet::new();
         for asset in self
             .photos_imported_assets
             .iter()
+            .chain(self.withheld_photos_receipts.values())
             .chain(&self.tier2_imported_assets)
         {
             if let Some(uuid) = asset.photos_uuid.as_deref()
@@ -5419,6 +6113,27 @@ pub fn working_copy_dir(src: &Path) -> PathBuf {
     src.with_file_name(format!("{name}_optimized"))
 }
 
+/// Give a local delivery and its sidecars a stable name distinct from the source stem.
+pub fn in_place_delivery_relative_path(staged: &Path) -> std::io::Result<PathBuf> {
+    if staged
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err(std::io::Error::other("invalid staged delivery path"));
+    }
+    let mut name = staged
+        .file_stem()
+        .ok_or_else(|| std::io::Error::other("missing output name"))?
+        .to_owned();
+    name.push(".pemia.");
+    name.push(
+        staged
+            .extension()
+            .ok_or_else(|| std::io::Error::other("missing output extension"))?,
+    );
+    Ok(staged.with_file_name(name))
+}
+
 /// Choose a fresh local delivery directory. A resumed job always keeps its saved directory.
 pub fn local_delivery_output_base(src: &Path) -> std::io::Result<PathBuf> {
     let selected = std::env::var_os("PEMIA_LOCAL_OUTPUT_PARENT");
@@ -5560,6 +6275,29 @@ pub fn photos_working_copy_base(src: &Path) -> std::io::Result<PathBuf> {
     Ok(directory.join(format!("{key}_optimized")))
 }
 
+pub(crate) fn allocated_working_copy_name(base: &str, name: &str) -> bool {
+    name == base
+        || name
+            .strip_prefix(base)
+            .and_then(|suffix| suffix.strip_prefix('_'))
+            .is_some_and(|suffix| {
+                !suffix.starts_with('0')
+                    && suffix.bytes().all(|byte| byte.is_ascii_digit())
+                    && suffix.parse::<usize>().is_ok_and(|ordinal| ordinal >= 2)
+            })
+}
+
+pub(crate) fn is_private_photos_working_copy(src: &Path, output: &Path) -> bool {
+    photos_working_copy_base(src).is_ok_and(|base| {
+        output.parent() == base.parent()
+            && base
+                .file_name()
+                .and_then(|s| s.to_str())
+                .zip(output.file_name().and_then(|s| s.to_str()))
+                .is_some_and(|(base, name)| allocated_working_copy_name(base, name))
+    })
+}
+
 /// Refuse state initialization that would write inside a Photos task's source or its parent.
 pub fn validate_photos_state_location(src: &Path) -> std::io::Result<()> {
     let directory = photos_working_copy_directory()?;
@@ -5696,10 +6434,66 @@ pub fn resolve_working_copy_dir_for_delivery(
     photos: bool,
 ) -> std::io::Result<PathBuf> {
     let markers = matching_working_copy_markers(src, strategy)?;
-    match latest_working_copy_marker(&markers)? {
+    match selected_working_copy_marker(&markers)? {
         Some(marker) => Ok(marker.working_copy.clone()),
         None => resolve_fresh_working_copy_dir_for_delivery(src, photos),
     }
+}
+
+impl WorkingCopyMarker {
+    /// Read-only summary. Never send asset identifiers or per-file records to the picker.
+    #[must_use]
+    pub fn resume_choice(&self) -> serde_json::Value {
+        let mut choice = serde_json::json!({
+            "output":self.working_copy, "started":self.started_at, "strategy":self.strategy,
+            "stage":self.stage.as_str(), "terminal":self.is_delivery_complete(),
+            "encoded":self.encoded_count, "failed":self.failed_source_count(),
+            "receipts":self.photos_imported_assets.len()+self.tier2_imported_assets.len(),
+            "library":self.photos_library_path, "delete":self.delete_source,
+            "in_place":self.in_source_directory, "local":self.local_delivery_requested,
+            "contract":self.processing_contract, "naming":self.photos_import_naming_policy,
+            "pinned":if self.tool_snapshot_identity.is_some() {Some(true)} else {self.tool_snapshot_disabled.then_some(false)},
+            "albums":self.photos_album_identifiers.len(),
+            "profile":self.initial_profile, "verification":self.initial_verification,
+        });
+        // Include changes to individual receipts even if totals have not changed.
+        // Stream the ordered marker into the hash without cloning the file manifest.
+        let mut digest = blake3::Hasher::new();
+        if serde_json::to_writer(&mut digest, self).is_ok() {
+            choice["token"] = digest.finalize().to_hex().to_string().into();
+        }
+        choice
+    }
+}
+
+/// Resolve against the same source and strategy again at launch. A selection is
+/// never an output path or permission to skip the ordinary resume checks.
+pub fn selected_working_copy_marker(
+    markers: &[WorkingCopyMarker],
+) -> std::io::Result<Option<&WorkingCopyMarker>> {
+    match std::env::var("PEMIA_RESUME_SELECTION") {
+        Err(std::env::VarError::NotPresent) => latest_working_copy_marker(markers),
+        Ok(token) if token.is_empty() => latest_working_copy_marker(markers),
+        Ok(token) => marker_for_selection(markers, &token).map(Some),
+        Err(_) => Err(std::io::Error::other("Invalid checkpoint selection")),
+    }
+}
+
+pub fn marker_for_selection<'a>(
+    markers: &'a [WorkingCopyMarker],
+    token: &str,
+) -> std::io::Result<&'a WorkingCopyMarker> {
+    let mut matches = markers
+        .iter()
+        .filter(|marker| marker.resume_choice()["token"] == token);
+    if let Some(selected) = matches.next()
+        && matches.next().is_none()
+    {
+        return Ok(selected);
+    }
+    Err(std::io::Error::other(
+        "PEMIA_CHECKPOINT_CHANGED: selected task changed or disappeared. Select it again.",
+    ))
 }
 
 pub fn latest_working_copy_marker(
@@ -5780,6 +6574,15 @@ fn resolve_working_copy_dir_inner(
 ) -> std::io::Result<PathBuf> {
     let base = if photos {
         photos_working_copy_base(src)?
+    } else if crate::delivery_codec_strategy::RegularLocalDestination::requested()
+        .map_err(std::io::Error::other)?
+        == Some(crate::delivery_codec_strategy::RegularLocalDestination::InPlace)
+    {
+        let private = photos_working_copy_base(src)?;
+        let name = private
+            .file_name()
+            .ok_or_else(|| std::io::Error::other("missing private output name"))?;
+        private.with_file_name(format!("in-place-{}", name.to_string_lossy()))
     } else {
         local_delivery_output_base(src)?
     };
@@ -5814,6 +6617,14 @@ fn resolve_working_copy_dir_inner(
     }
 }
 
+pub(crate) fn valid_photos_album_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 1024
+        && id.trim() == id
+        && !id.chars().any(char::is_control)
+        && !matches!(id, "missing value" | "MFB_NOT_FOUND")
+}
+
 pub(crate) fn validate_marker_structure(marker: &WorkingCopyMarker) -> std::io::Result<()> {
     if marker.schema != FAST_IMG_MARKER_SCHEMA_VERSION {
         return Err(std::io::Error::other(format!(
@@ -5821,9 +6632,61 @@ pub(crate) fn validate_marker_structure(marker: &WorkingCopyMarker) -> std::io::
             marker.schema, FAST_IMG_MARKER_SCHEMA_VERSION
         )));
     }
+    if let Some(binding) = &marker.photos_package_binding {
+        validate_submission_blake3("library package", binding).map_err(std::io::Error::other)?;
+        if marker.photos_library_path.is_none() {
+            return Err(std::io::Error::other(
+                "Photos package binding is missing its library path",
+            ));
+        }
+    }
+    for (rel, hash) in &marker.excluded_failures {
+        validate_marker_relative_path("excluded source", rel).map_err(std::io::Error::other)?;
+        validate_submission_blake3("excluded source", hash).map_err(std::io::Error::other)?;
+        if marker.failed_retry_manifest_blake3.is_some()
+            || marker.blake3_log.contains_key(rel)
+            || marker.skipped_sources.contains_key(rel)
+            || marker.failed_sources.contains_key(rel)
+            || marker.tier2_failed_sources.contains_key(rel)
+        {
+            return Err(std::io::Error::other(
+                "Excluded failure conflicts with task results",
+            ));
+        }
+    }
+    if !marker.advanced_source_inputs.is_empty() && marker.strategy != "advanced-photos" {
+        return Err(std::io::Error::other(
+            "advanced source evidence belongs to a different task",
+        ));
+    }
+    for (relative, (run_id, inputs)) in &marker.advanced_source_inputs {
+        if !marker.blake3_log.contains_key(relative)
+            || run_id.is_empty()
+            || run_id.len() > 256
+            || !run_id.bytes().all(|byte| byte.is_ascii_graphic())
+            || !inputs.matches_source(&marker.src_dir, Path::new(relative))
+        {
+            return Err(std::io::Error::other("invalid advanced source evidence"));
+        }
+    }
     marker
         .validate_photos_submission_history()
         .map_err(std::io::Error::other)?;
+    if !marker.photos_album_identifiers.is_empty() {
+        let mut ids = BTreeSet::new();
+        if marker.photos_library_path.is_none()
+            || marker.photos_album_identifiers.iter().any(|(name, id)| {
+                name.is_empty()
+                    || name.contains(['\n', '\r', '\0'])
+                    || !valid_photos_album_id(id)
+                    || !ids.insert(id)
+            })
+        {
+            return Err(std::io::Error::other(
+                "invalid or unbound Photos album identifiers",
+            ));
+        }
+    }
     if let Some(contract) = &marker.processing_contract {
         contract
             .validate(&marker.strategy)
@@ -5867,13 +6730,9 @@ pub(crate) fn validate_marker_structure(marker: &WorkingCopyMarker) -> std::io::
     marker
         .validate_source_disposition_disjoint()
         .map_err(std::io::Error::other)?;
-    if marker.working_copy == marker.src_dir || marker.working_copy.starts_with(&marker.src_dir) {
-        return Err(std::io::Error::other(format!(
-            "fast-img marker output must not be inside source tree: source={} output={}",
-            marker.src_dir.display(),
-            marker.working_copy.display()
-        )));
-    }
+    marker
+        .validate_advanced_source_scope()
+        .map_err(std::io::Error::other)?;
     Ok(())
 }
 
@@ -6105,6 +6964,62 @@ mod photos_submission_tests {
 
     fn marker(root: &Path) -> WorkingCopyMarker {
         WorkingCopyMarker::new(root.join("Photos"), root.join("Photos_optimized"), 1)
+    }
+
+    #[test]
+    fn failure_exclusions_cover_both_routes_and_reject_conflicting_evidence() -> std::io::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let mut parent = marker(temp.path());
+        let failure = super::SkippedSourceEntry {
+            src: "a".repeat(64),
+            reason: "synthetic".into(),
+        };
+        parent
+            .failed_sources
+            .insert("a.jpg".into(), failure.clone());
+        parent
+            .tier2_failed_sources
+            .insert("b.webp".into(), failure.clone());
+        parent
+            .skipped_sources
+            .insert("kept.jpg".into(), failure.clone());
+        let selected = parent.failure_exclusions()?;
+        assert_eq!(selected.len(), 2);
+        assert!(!selected.contains_key("kept.jpg"));
+        parent.tier2_failed_sources.insert("a.jpg".into(), failure);
+        assert!(parent.failure_exclusions().is_err());
+        parent.excluded_failures = selected;
+        assert!(super::validate_marker_structure(&parent).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_selection_does_not_follow_newer_or_changed_tasks() {
+        let root = tempfile::tempdir().unwrap();
+        let mut older = marker(root.path());
+        older.started_at = "2026-01-01T12:00:00Z".into();
+        let mut newer = older.clone();
+        newer.started_at = "2026-01-02T12:00:00Z".into();
+        newer.working_copy = root.path().join("Photos_optimized_2");
+        let token = older.resume_choice()["token"].as_str().unwrap().to_owned();
+        let mut tasks = [older, newer];
+        assert_eq!(
+            super::latest_working_copy_marker(&tasks)
+                .unwrap()
+                .unwrap()
+                .working_copy,
+            tasks[1].working_copy
+        );
+        assert_eq!(
+            super::marker_for_selection(&tasks, &token)
+                .unwrap()
+                .working_copy,
+            tasks[0].working_copy
+        );
+        assert!(super::marker_for_selection(&tasks[1..], &token).is_err());
+        tasks[0].delete_source = Some(true);
+        assert!(super::marker_for_selection(&tasks, &token).is_err());
     }
 
     #[test]
@@ -6443,6 +7358,8 @@ mod working_copy_tests {
 
     fn processing_contract() -> super::FastImgProcessingContract {
         super::FastImgProcessingContract {
+            keep_xmp_pairs: false,
+            special_media: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: crate::runtime_config::ToolPolicy::Fallback,
@@ -6467,6 +7384,16 @@ mod working_copy_tests {
         let parsed =
             parse_marker_for_working_copy(&serde_json::to_vec(&valid).unwrap(), &wc).unwrap();
         assert_eq!(parsed.processing_contract, marker.processing_contract);
+        assert!(
+            valid
+                .pointer("/processing_contract/special_media")
+                .is_none()
+        );
+        let mut enabled = valid.clone();
+        enabled["processing_contract"]["special_media"] = true.into();
+        let parsed =
+            parse_marker_for_working_copy(&serde_json::to_vec(&enabled).unwrap(), &wc).unwrap();
+        assert!(parsed.processing_contract.unwrap().special_media);
 
         let mut legacy = valid.clone();
         legacy
@@ -7312,6 +8239,7 @@ mod fast_gate_policy_tests {
                 expected: "expected detail".to_string(),
                 actual: "actual detail".to_string(),
                 affected_files: Vec::new(),
+                metadata_counts: None,
                 file_failure_reasons: std::collections::BTreeMap::new(),
                 failure_scope: super::CheckFailureScope::Shared,
             }],

@@ -2034,17 +2034,17 @@ fn log_result_info(analysis: &QualityAnalysis, result: &MatchedQuality, encoder:
 
     match encoder {
         EncoderType::Av1 | EncoderType::Hevc => {
-            crate::log_success!(
+            crate::log_info!(
                 crate::infra::static_logs::messages::LABEL_DECISION_AUDIT,
-                crate::infra::static_logs::messages::MSG_QUALITY_OPTIMAL_PARAM
+                crate::infra::static_logs::messages::MSG_QUALITY_REFERENCE_PARAM
                     .replace("{}", &format!("CRF {}", result.crf))
             );
         }
         EncoderType::Jxl => {
-            crate::log_success!(
+            crate::log_info!(
                 crate::infra::static_logs::messages::LABEL_DECISION_AUDIT,
-                crate::infra::static_logs::messages::MSG_QUALITY_OPTIMAL_PARAM
-                    .replace("{}", &format!("Distance {:.2}", result.distance))
+                crate::infra::static_logs::messages::MSG_QUALITY_REFERENCE_PARAM
+                    .replace("{}", &format!("Distance {}", result.distance))
             );
         }
     }
@@ -2407,7 +2407,7 @@ pub fn should_keep_apple_fallback_hevc_output(request: AppleFallbackKeepRequest<
     }
     crate::exploration_policy::SizePolicy::strict_or_allow_growth(
         request.flags.outcome.allow_size_tolerance,
-        crate::constants::DEFAULT_SIZE_TOLERANCE_BYTES,
+        crate::exploration_policy::configured_size_tolerance_bytes(),
     )
     .fits(
         request.output_pure_media_size,

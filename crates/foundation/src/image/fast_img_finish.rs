@@ -246,12 +246,15 @@ pub(super) fn inspect_saved_photos_originals_with(
     let _scope = crate::common_utils::UncachedVerificationScope::new()?;
     let (library, outputs) = verify_output_photos_custody_with(
         marker,
-        &mut |ids, library| match super::photos_original_lookup::query(ids, library)? {
-            super::photos_original_lookup::Lookup::Probes(probes) => Ok(probes),
-            super::photos_original_lookup::Lookup::UnsupportedLayout(reason) => {
-                Err(super::ImgQualityError::AnalysisError(format!(
-                    "Photos preview cannot read the original-resource layout: {reason}"
-                )))
+        &mut |ids, library| {
+            super::photos_original_lookup::check_saved_identifiers(ids, library, 1, || {})?;
+            match super::photos_original_lookup::query(ids, library)? {
+                super::photos_original_lookup::Lookup::Probes(probes) => Ok(probes),
+                super::photos_original_lookup::Lookup::UnsupportedLayout(reason) => {
+                    Err(super::ImgQualityError::AnalysisError(format!(
+                        "Photos preview cannot read the original-resource layout: {reason}"
+                    )))
+                }
             }
         },
         &mut active_library,
@@ -373,10 +376,9 @@ fn verify_output_photos_custody_with(
     quarantined: &mut impl FnMut(&Path, Option<(&Path, PhotosResource<'_>)>) -> super::Result<bool>,
     on_files: &mut dyn FnMut(usize, usize),
 ) -> Result<(Option<PathBuf>, BTreeMap<PathBuf, (String, String)>)> {
-    use crate::pipeline::verification::FastImgStageName;
     ensure!(
-        marker.stage == FastImgStageName::CleanupComplete && !marker.tier2_in_progress,
-        "output custody requires completed source cleanup"
+        marker.is_delivery_complete(),
+        "output custody requires a completed verified delivery"
     );
     marker
         .validate_library_asset_receipts_unique()
@@ -1013,6 +1015,8 @@ mod tests {
         );
         parent.stage = FastImgStageName::CleanupComplete;
         parent.processing_contract = Some(FastImgProcessingContract {
+            keep_xmp_pairs: false,
+            special_media: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: crate::runtime_config::ToolPolicy::Single,
@@ -1181,6 +1185,8 @@ mod tests {
         parent.stage = FastImgStageName::CleanupComplete;
         parent.tier2_cleanup_journal = true;
         parent.processing_contract = Some(FastImgProcessingContract {
+            keep_xmp_pairs: false,
+            special_media: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: crate::runtime_config::ToolPolicy::Single,

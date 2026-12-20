@@ -25,7 +25,42 @@ impl PlannedSource {
     /// # Errors
     /// Returns path resolution, serialization or transport-bound errors.
     pub fn encode(source: &DiscoveredSource) -> Result<String> {
-        let encoded = serde_json::to_string(&Self::from_observation(source)?)?;
+        Self::from_observation(source)?.to_bounded_json()
+    }
+
+    pub(crate) fn encode_for_storage(source: &DiscoveredSource) -> Result<String> {
+        let mut proof = Self::from_observation(source)?;
+        proof.identity.bind_volume(&proof.source)?;
+        proof.to_bounded_json()
+    }
+
+    /// Preserve the byte-exact committed intent and its digest across a remount.
+    /// A prior claim can only be retained after independently observing the file.
+    pub(crate) fn cleanup_claim(source: &DiscoveredSource, saved: Option<&str>) -> Result<String> {
+        let current = Self::encode_for_storage(source)?;
+        if let Some(saved) = saved {
+            ensure!(
+                Self::same_receipt(saved, &current)?,
+                "file changed since the cleanup intent; source retained"
+            );
+            Ok(saved.to_owned())
+        } else {
+            Ok(current)
+        }
+    }
+
+    /// The cleanup intent may have been created after the original admission's mount.
+    pub(crate) fn same_receipt(saved: &str, current: &str) -> Result<bool> {
+        let saved = Self::parse(saved)?;
+        let current = Self::parse(current)?;
+        Ok(saved.identity.matches_receipt(&current.identity)
+            && saved.source.as_os_str() == current.source.as_os_str()
+            && saved.resolved.as_os_str() == current.resolved.as_os_str()
+            && saved.content_blake3 == current.content_blake3)
+    }
+
+    fn to_bounded_json(&self) -> Result<String> {
+        let encoded = serde_json::to_string(self)?;
         ensure!(
             encoded.len() <= MAX_PROOF_BYTES,
             "planned source exceeds transport bound"
@@ -143,8 +178,22 @@ impl PlannedSource {
             }
             result => result.context("planned worker source is unavailable")?,
         };
+        let live = super::CachedFileIdentity::from_metadata(&metadata)?;
+        #[cfg(target_os = "macos")]
+        let observed_identity = if matches!(
+            proof.identity.device,
+            crate::infra::volume::Volume::Mac { .. }
+        ) {
+            let mut bound = live.clone();
+            bound.bind_volume(&input)?;
+            bound
+        } else {
+            live.clone()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let observed_identity = live.clone();
         ensure!(
-            super::CachedFileIdentity::from_metadata(&metadata)? == proof.identity,
+            proof.identity.matches_receipt(&observed_identity),
             crate::UnifiedError::analysis_error(
                 "worker source identity changed after preflight; source retained and processing refused"
             )
@@ -153,7 +202,7 @@ impl PlannedSource {
             .context("planned worker source could not be read consistently")?;
         ensure!(
             observed.resolved == proof.resolved
-                && observed.identity == proof.identity
+                && observed.identity == live
                 && observed.content_blake3() == proof.content_blake3,
             crate::UnifiedError::analysis_error(
                 "worker source changed after preflight; source retained and processing refused"
@@ -218,25 +267,24 @@ impl PlannedSidecar {
     fn check_selection(
         self,
         kind: SidecarKind,
-        input: &Path,
         actual: std::io::Result<Option<PathBuf>>,
     ) -> Result<Option<(PlannedSource, PathBuf)>> {
-        let reject = || {
+        let reject = |reason: &str| {
             crate::UnifiedError::analysis_error(format!(
-                "{} selection changed, is ambiguous, or is unsafe for {}; source and sidecar retained",
-                kind.label(),
-                input.display()
+                "{} selection changed or rejected: {reason}; source and sidecar retained",
+                kind.label()
             ))
         };
         if matches!(self, Self::Ambiguous) {
-            return Err(reject().into());
+            return Err(reject("ambiguous during inventory").into());
         }
         let actual = actual.map_err(|error| {
             if matches!(
                 error.kind(),
                 std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidData
             ) {
-                anyhow::Error::from(reject()).context(error.to_string())
+                anyhow::Error::from(reject("ambiguous or unsafe at launch"))
+                    .context(error.to_string())
             } else {
                 anyhow::Error::from(error)
             }
@@ -248,7 +296,9 @@ impl PlannedSidecar {
             {
                 Ok(Some((expected, path)))
             }
-            _ => Err(reject().into()),
+            (Self::Absent, Some(_)) => Err(reject("new sidecar").into()),
+            (Self::Present(_), None) => Err(reject("sidecar missing").into()),
+            _ => Err(reject("different sidecar").into()),
         }
     }
 }
@@ -434,7 +484,7 @@ fn verify_sidecar_claims(
     let input = std::path::absolute(input)?;
     let check = |kind, encoded, actual| -> Result<()> {
         if let Some((expected, path)) =
-            PlannedSidecar::parse(encoded)?.check_selection(kind, &input, actual)?
+            PlannedSidecar::parse(encoded)?.check_selection(kind, actual)?
         {
             verify(kind, expected, &path)?;
         }
@@ -566,6 +616,40 @@ impl PlannedSourceArgs {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn persisted_cleanup_survives_remount_but_rejects_a_different_volume_or_replacement()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let input = directory.path().canonicalize()?.join("image.jpg");
+        std::fs::write(&input, b"synthetic")?;
+        let observed = DiscoveredSource::from_metadata(&input, &std::fs::metadata(&input)?)?;
+        let live = PlannedSource::encode(&observed)?;
+        let saved = PlannedSource::encode_for_storage(&observed)?;
+        let mut old = PlannedSource::parse(&saved)?;
+        let crate::infra::volume::Volume::Mac { device, .. } = &mut old.identity.device else {
+            panic!("missing volume binding")
+        };
+        *device ^= 1;
+        let remounted = old.to_bounded_json()?;
+        assert!(PlannedSource::same_receipt(&remounted, &saved)?);
+        assert_eq!(
+            PlannedSource::cleanup_claim(&observed, Some(&remounted))?,
+            remounted
+        );
+        assert!(!PlannedSource::same_receipt(&remounted, &live)?);
+        PlannedSource::verify(&remounted, &input)?;
+        let crate::infra::volume::Volume::Mac { uuid, .. } = &mut old.identity.device else {
+            unreachable!()
+        };
+        uuid[0] ^= 1;
+        assert!(PlannedSource::verify(&old.to_bounded_json()?, &input).is_err());
+        std::fs::rename(&input, input.with_extension("old"))?;
+        std::fs::write(&input, b"synthetic")?;
+        assert!(PlannedSource::verify(&remounted, &input).is_err());
+        Ok(())
+    }
+
     #[test]
     fn planned_source_binds_complete_bytes_path_and_resolved_target() -> Result<()> {
         let directory = tempfile::tempdir()?;
@@ -651,6 +735,12 @@ mod tests {
         verify_sidecars_before_launch(claim, None, &input)?;
         args.verify_for_input(Some(&input))?;
         std::fs::write(&ambiguous, b"<xmp>extra</xmp>")?;
+        let rejection =
+            verify_sidecars_before_launch(&encode_sidecar_claim(None, true)?, None, &input)
+                .expect_err("ambiguous planned XMP")
+                .to_string();
+        assert!(rejection.contains("ambiguous during inventory"));
+        assert!(!rejection.contains("Photo.jpg"));
         assert!(verify_sidecars_before_launch(claim, None, &input).is_err());
         assert!(args.verify_for_input(Some(&input)).is_err());
         std::fs::remove_file(&ambiguous)?;

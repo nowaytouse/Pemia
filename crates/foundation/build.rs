@@ -1,4 +1,8 @@
 fn main() -> Result<(), Box<dyn core::error::Error>> {
+    // App revisions are stamped at packaging time. A Git ref is not a Rust input.
+    for variable in ["DOCS_RS", "MFB_HOME_ROOT", "HOME", "SDKROOT"] {
+        println!("cargo:rerun-if-env-changed={variable}");
+    }
     // Match libheif-sys's documentation-only build: no native linking or media I/O.
     if std::env::var_os("DOCS_RS").is_some() {
         return Ok(());

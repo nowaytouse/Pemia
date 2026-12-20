@@ -273,6 +273,8 @@ mod algo;
 mod convert;
 mod db;
 pub mod image;
+pub use image::advanced_local_delete;
+pub use image::advanced_photos;
 #[macro_use]
 pub mod infra;
 mod media;
@@ -540,8 +542,8 @@ pub use file_copier::{
     verify_output_completeness, verify_output_completeness_for_domain, verify_output_count,
 };
 pub use smart_file_copier::{
-    check_extension_mismatch_readonly, copy_on_skip_or_fail, fix_extension_if_mismatch,
-    smart_copy_with_structure,
+    check_extension_mismatch_readonly, copy_on_skip_or_fail, copy_original_on_skip,
+    fix_extension_if_mismatch, smart_copy_with_structure,
 };
 
 pub use image::fast_img::{

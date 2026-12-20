@@ -10,6 +10,7 @@ pub(super) struct DirectoryView {
     membership: blake3::Hash,
     candidates: BTreeMap<String, Vec<PathBuf>>,
     aae_candidates: BTreeMap<String, Vec<PathBuf>>,
+    shared_xmp: BTreeSet<String>,
 }
 
 impl XmpSidecarIndex {
@@ -48,6 +49,20 @@ impl XmpSidecarIndex {
     /// # Errors
     /// Rejects changed directory evidence, ambiguous names and non-regular candidates.
     pub fn find(&self, src: &Path) -> io::Result<Option<PathBuf>> {
+        self.select_xmp(src, false)
+    }
+
+    // Original-format import requires exclusive custody before submission.
+    pub(crate) fn find_exclusive(&self, src: &Path) -> io::Result<Option<PathBuf>> {
+        if !self.include_aae {
+            return Err(io::Error::other(
+                "Original import needs both XMP and AAE evidence",
+            ));
+        }
+        self.select_xmp(src, true)
+    }
+
+    fn select_xmp(&self, src: &Path, exclusive: bool) -> io::Result<Option<PathBuf>> {
         let parent = crate::media_conversion_gate::path_parent_or_dot(src);
         let view = self.checked_directory(parent, false)?;
         let (stem, full_name) = super::xmp_source_names(src)?;
@@ -58,6 +73,11 @@ impl XmpSidecarIndex {
                     continue;
                 }
                 let path = super::require_regular_sidecar(candidate.clone(), "XMP")?;
+                if exclusive && view.shared_xmp.contains(name) {
+                    return Err(io::Error::other(
+                        "More than one source matches this XMP. Use a full filename such as photo.jpg.xmp before import",
+                    ));
+                }
                 if let Some(previous) = &selected {
                     if previous == &path {
                         continue;
@@ -75,6 +95,7 @@ impl XmpSidecarIndex {
                 selected = Some(path);
             }
         }
+        drop(view);
         Ok(selected)
     }
 
@@ -213,7 +234,36 @@ impl DirectoryView {
                 aae_candidates.entry(key).or_default().push(path);
             }
         }
+        let mut shared_xmp = BTreeSet::new();
+        if include_aae && !candidates.is_empty() {
+            // Check the whole directory, including unselected siblings, once per snapshot.
+            let mut seen = BTreeSet::new();
+            for entry in fs::read_dir(parent)? {
+                let entry = entry?;
+                let path = PathBuf::from(entry.file_name());
+                if super::xmp_candidate_key(&path).is_some()
+                    || super::aae_candidate_key(&path).is_some()
+                {
+                    continue;
+                }
+                let Ok((stem, full)) = super::xmp_source_names(&path) else {
+                    continue;
+                };
+                for key in std::iter::once(&stem).chain((full != stem).then_some(&full)) {
+                    if candidates.contains_key(key)
+                        && !entry.file_type()?.is_dir()
+                        && !seen.insert(key.clone())
+                    {
+                        shared_xmp.insert(key.clone());
+                    }
+                }
+            }
+        }
         let mut membership = blake3::Hasher::new();
+        for key in &shared_xmp {
+            membership.update(&[0]);
+            membership.update(key.as_bytes());
+        }
         for name in names {
             let bytes = name.as_encoded_bytes();
             membership.update(
@@ -236,6 +286,7 @@ impl DirectoryView {
             membership: membership.finalize(),
             candidates,
             aae_candidates,
+            shared_xmp,
         })
     }
 }
@@ -353,6 +404,62 @@ mod tests {
             "XMP lookup 256 siblings: live={live_elapsed:?}, indexed={:?}",
             started.elapsed()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn original_import_refuses_shared_stems_before_submission() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("still.psd");
+        let xmp = dir.path().join("still.xmp");
+        fs::write(&file, [])?;
+        fs::write(&xmp, [])?;
+        let snapshot = || XmpSidecarIndex::capture_xmp_and_aae(std::slice::from_ref(&file));
+        let first = snapshot()?;
+        assert_eq!(first.find_exclusive(&file)?, Some(xmp.clone()));
+        fs::write(dir.path().join("STILL.jpg"), [])?;
+        assert!(first.verify_unchanged().is_err());
+        assert!(snapshot()?.find_exclusive(&file).is_err());
+        fs::rename(xmp, dir.path().join("still.psd.xmp"))?;
+        assert!(snapshot()?.find_exclusive(&file)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn xmp_and_aae_match_canonical_unicode_and_reject_ambiguous_aliases() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("Café.01.JPG");
+        let xmp = dir.path().join("CAFE\u{301}.01.jpg.XmP");
+        let aae = dir.path().join("CAFE\u{301}.01.AAe");
+        for path in [&src, &xmp, &aae] {
+            fs::write(path, [])?;
+        }
+        let index = XmpSidecarIndex::capture_xmp_and_aae(std::slice::from_ref(&src))?;
+        let live = crate::metadata::find_xmp_and_aae(&src)?;
+        assert_eq!(index.find(&src)?, live.xmp);
+        assert_eq!(index.find_aae(&src)?, live.aae);
+        assert!(live.xmp.is_some() && live.aae.is_some());
+        fs::write(dir.path().join("Café.01.xmp"), [])?;
+        assert!(index.verify_unchanged().is_err());
+        assert!(crate::metadata::find_xmp_sidecar(&src).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Exiv2"]
+    fn exiv2_xmp_fallback_never_borrows_a_sibling_path() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("original.xmp");
+        let output = dir.path().join("delivery.jpg");
+        let other = output.with_extension("xmp");
+        image::RgbImage::new(8, 8).save(&output)?;
+        let packet = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Label="Synthetic"/></rdf:RDF></x:xmpmeta>"#;
+        fs::write(&other, "unrelated")?;
+        fs::write(&src, packet)?;
+        crate::metadata::try_merge_xmp_exiv2(&src, &output)?;
+        fs::write(&src, packet.replace("Synthetic", "Changed"))?;
+        assert!(crate::metadata::try_merge_xmp_exiv2(&src, &output).is_err());
+        assert_eq!(fs::read_to_string(&other)?, "unrelated");
         Ok(())
     }
 

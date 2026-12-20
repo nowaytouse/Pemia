@@ -80,7 +80,7 @@ fn contract_should_run_structural_repair_gate_locked() {
 #[test]
 fn contract_nuclear_repair_exiftool_argv_locked() {
     let mut builder = crate::ExiftoolBuilder::new();
-    append_nuclear_repair_exiftool(&mut builder, Path::new("src.jpg"), "jpg");
+    append_nuclear_repair_exiftool(&mut builder, Path::new("src.jpg"), "jpg").unwrap();
     builder.input(Path::new("dst.jpg"));
     let args: Vec<String> = builder
         .build()
@@ -125,7 +125,7 @@ fn contract_nuclear_repair_exiftool_argv_locked() {
 #[test]
 fn contract_jxl_source_metadata_copy_excludes_orientation() {
     let mut builder = crate::ExiftoolBuilder::new();
-    append_source_metadata_copy_args(&mut builder, Path::new("src.jpg"), true);
+    append_source_metadata_copy_args(&mut builder, Path::new("src.jpg"), true).unwrap();
     builder.input(Path::new("dst.jxl"));
     let args: Vec<String> = builder
         .build()
@@ -159,7 +159,7 @@ fn contract_jxl_rehydrate_uses_block_exclusion_not_tag_allowlist() {
         &mut builder,
         Path::new("source.jpg"),
         true,
-    );
+    ).unwrap();
     builder.input(Path::new("output.jxl"));
     let args: Vec<String> = builder
         .build()

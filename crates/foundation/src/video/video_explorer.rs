@@ -555,6 +555,10 @@ impl ConfidenceBreakdown {
     }
 }
 
+/// Created only after an independent full video and audio comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExactSamples(());
+
 /// The result of a CRF exploration.
 ///
 /// Contains the optimal CRF found, quality metrics, and metadata about the
@@ -573,6 +577,8 @@ pub struct ExploreResult {
     pub psnr: Option<f64>,
     /// Multi-Scale SSIM score (if measured).
     pub ms_ssim: Option<f64>,
+    /// All-channel SSIM used alongside MS-SSIM in the final fusion gate.
+    pub ssim_all: Option<f64>,
     /// Whether the MS-SSIM / fusion quality check passed (standard mode only).
     pub ms_ssim_passed: CheckResult,
     /// Whether the ultimate 3D gate passed (VMAF/CAMBI/PSNR-UV; ultimate mode
@@ -610,10 +616,18 @@ pub struct ExploreResult {
     pub output_pure_media_size: u64,
     /// Container overhead in bytes (metadata, headers, etc.).
     pub container_overhead: u64,
-    /// Ultimate mode 3D quality gate: VMAF Y-channel score (0–100).
+    /// Lower of the arithmetic and harmonic VMAF scores at final verification.
     pub vmaf_y_score: Option<f64>,
+    /// Preserve the arithmetic mean so ranking cannot hide a regression behind a better harmonic score.
+    pub vmaf_mean: Option<f64>,
     /// Ultimate mode 3D quality gate: CAMBI banding score (lower = better).
     pub cambi_score: Option<f64>,
+    /// Original CAMBI measured on the same frame indices as the candidate.
+    pub cambi_source: Option<f64>,
+    /// Mean positive frame-wise CAMBI difference (improvements cannot cancel defects).
+    pub cambi_added: Option<f64>,
+    /// True only after full decoded sample and timestamp equality was established.
+    pub exact_samples: Option<ExactSamples>,
     /// Ultimate mode 3D quality gate: (`PSNR_U`, `PSNR_V`) in dB.
     pub psnr_uv_score: Option<(f64, f64)>,
     /// Whether an early insight triggered (quality plateau detected, skipped
@@ -633,6 +647,7 @@ impl Default for ExploreResult {
             ssim: None,
             psnr: None,
             ms_ssim: None,
+            ssim_all: None,
             ms_ssim_passed: CheckResult::NotChecked,
             ultimate_quality_passed: CheckResult::NotChecked,
             ms_ssim_score: None,
@@ -649,7 +664,11 @@ impl Default for ExploreResult {
             output_pure_media_size: 0,
             container_overhead: 0,
             vmaf_y_score: None,
+            vmaf_mean: None,
             cambi_score: None,
+            cambi_source: None,
+            cambi_added: None,
+            exact_samples: None,
             psnr_uv_score: None,
             early_insight_triggered: false,
             ultimate_mode: false,
@@ -830,6 +849,61 @@ impl ExploreResult {
         }
     }
 
+    // Only final measurements can turn a rejected encode into a normal retention.
+    fn measured_final_product(&self) -> bool {
+        if self.used_fallback
+            || self.enhanced_verify_fail_reason.is_some()
+            || self.input_pure_media_size == 0
+            || self.output_pure_media_size == 0
+            || !(self.size_target_met.is_passed() || self.size_target_met.is_failed())
+        {
+            return false;
+        }
+        if self.uses_ultimate_quality_contract() {
+            return self
+                .vmaf_y_score
+                .zip(self.vmaf_mean)
+                .is_some_and(|(score, mean)| {
+                    precision::is_valid_vmaf_y(score)
+                        && precision::is_valid_vmaf_y(mean)
+                        && score <= mean
+                })
+                && self
+                    .psnr_uv_score
+                    .is_some_and(|(u, v)| u.is_finite() && v.is_finite() && u >= 0.0 && v >= 0.0)
+                && [self.cambi_score, self.cambi_source, self.cambi_added]
+                    .into_iter()
+                    .all(|s| s.is_some_and(precision::is_valid_cambi));
+        }
+        self.ssim.is_some_and(precision::is_valid_ssim)
+            && self.ssim_all.is_some_and(precision::is_valid_ssim)
+            && self.ms_ssim_score.is_some_and(precision::is_valid_ssim)
+            && precision::is_valid_ssim(self.actual_min_ssim)
+    }
+
+    /// Includes relative finalist rejection and excludes missing or invalid evidence.
+    #[must_use]
+    pub fn measured_quality_rejection(&self) -> bool {
+        self.measured_final_product()
+            && (self.perceptual_quality_failed()
+                || (!self.uses_ultimate_quality_contract()
+                    && self.ms_ssim_passed.is_passed()
+                    && self.ssim.is_some_and(|s| s < self.actual_min_ssim)))
+    }
+
+    /// Only a completed quality check may classify an oversized output as a size-only miss.
+    #[must_use]
+    pub fn measured_size_rejection(&self) -> bool {
+        self.size_target_met.is_failed()
+            && self.measured_final_product()
+            && if self.uses_ultimate_quality_contract() {
+                self.ultimate_quality_passed.is_passed() && self.passes_ultimate_limits()
+            } else {
+                self.ms_ssim_passed.is_passed()
+                    && self.ssim.is_some_and(|s| s >= self.actual_min_ssim)
+            }
+    }
+
     /// Whether the explore output has a smaller pure-media payload than the input.
     #[must_use]
     pub fn size_compression_met(&self) -> bool {
@@ -874,6 +948,24 @@ impl ExploreResult {
         );
     }
 
+    pub(crate) fn passes_ultimate_limits(&self) -> bool {
+        let Ok(limits) = VideoQualityLimits::current() else {
+            return false;
+        };
+        self.cambi_source.is_some()
+            && self.cambi_added.is_some_and(|delta| {
+                precision::is_valid_cambi(delta)
+                    && delta <= crate::constants::EXPLORATION_CAMBI_CLEAN_ALLOWED_RISE
+            })
+            && limits.accepts(
+                self.vmaf_y_score,
+                self.psnr_uv_score,
+                self.cambi_score,
+                self.cambi_source,
+                self.exact_samples.is_some(),
+            )
+    }
+
     /// Reject incoherent ultimate passes that slip through without sane metric
     /// values.
     fn enforce_ultimate_metrics_sanity_quality_gate(result: &mut Self) {
@@ -884,11 +976,7 @@ impl ExploreResult {
         {
             return;
         }
-        if precision::ultimate_metrics_meet_exploration_sanity(
-            result.vmaf_y_score,
-            result.cambi_score,
-            result.psnr_uv_score,
-        ) {
+        if result.passes_ultimate_limits() {
             return;
         }
         tracing::warn!(
@@ -1073,10 +1161,10 @@ impl ExploreResult {
             .psnr
             .and_then(|v| (v.is_finite() && v >= 0.0).then_some(v));
         self.ms_ssim = crate::algorithm_seal::seal_optional_unit_metric(self.ms_ssim);
+        self.ssim_all = crate::algorithm_seal::seal_optional_unit_metric(self.ssim_all);
         self.ms_ssim_score = crate::algorithm_seal::seal_optional_unit_metric(self.ms_ssim_score);
-        self.vmaf_y_score = self
-            .vmaf_y_score
-            .and_then(|v| (v.is_finite() && (0.0..=100.0).contains(&v)).then_some(v));
+        self.vmaf_y_score = self.vmaf_y_score.and_then(precision::seal_vmaf_y);
+        self.vmaf_mean = self.vmaf_mean.and_then(precision::seal_vmaf_y);
         self.cambi_score = self
             .cambi_score
             .and_then(|v| (v.is_finite() && v >= 0.0).then_some(v));
@@ -2134,7 +2222,9 @@ impl VideoEncoder {
 
         *cache.get_or_init(
             || match crate::ffmpeg_builder::FfmpegBuilder::list_encoders() {
-                Ok(encoders) => encoders.contains(encoder),
+                Ok(encoders) => {
+                    crate::FfmpegBuilder::video_encoder_names(&encoders).any(|name| name == encoder)
+                }
                 Err(err) => {
                     crate::media_conversion_gate::delivery_encode_batch_audit(
                         "video_encoder_availability",
@@ -6386,6 +6476,8 @@ mod tests {
             ultimate_mode: true,
             vmaf_y_score: Some(96.0),
             cambi_score: Some(5.0),
+            cambi_source: Some(5.0),
+            cambi_added: Some(0.0),
             psnr_uv_score: Some((48.0, 47.0)),
             ultimate_quality_passed: CheckResult::Passed,
             quality_passed: CheckResult::Passed,
@@ -6524,6 +6616,38 @@ mod prop_tests_v69 {
     }
 
     #[test]
+    fn only_conclusive_final_scores_allow_candidate_rejection() {
+        let mut result = ExploreResult {
+            input_pure_media_size: 100,
+            output_pure_media_size: 90,
+            size_target_met: CheckResult::Passed,
+            quality_passed: CheckResult::Failed("quality".into()),
+            ultimate_mode: true,
+            ultimate_quality_passed: CheckResult::Failed("banding".into()),
+            vmaf_mean: Some(98.0),
+            vmaf_y_score: Some(97.0),
+            psnr_uv_score: Some((42.0, 43.0)),
+            cambi_source: Some(0.1),
+            cambi_score: Some(2.6),
+            cambi_added: Some(2.5),
+            ..Default::default()
+        };
+        assert!(result.measured_quality_rejection());
+        assert!(!result.measured_size_rejection());
+        result.enhanced_verify_fail_reason = Some("timeline".into());
+        assert!(!result.measured_quality_rejection());
+        result.enhanced_verify_fail_reason = None;
+        result.vmaf_mean = None;
+        assert!(!result.measured_quality_rejection());
+        result.vmaf_mean = Some(98.0);
+        result.cambi_added = Some(f64::NAN);
+        assert!(!result.measured_quality_rejection());
+        result.cambi_added = Some(2.5);
+        result.psnr_uv_score = None;
+        assert!(!result.measured_quality_rejection());
+    }
+
+    #[test]
     fn explore_result_ultimate_backfills_confidence_from_3d_metrics() {
         let mut result = ExploreResult {
             optimal_crf: 30.0,
@@ -6532,6 +6656,8 @@ mod prop_tests_v69 {
             ultimate_quality_passed: CheckResult::Passed,
             vmaf_y_score: Some(95.0),
             cambi_score: Some(5.0),
+            cambi_source: Some(5.0),
+            cambi_added: Some(0.0),
             psnr_uv_score: Some((44.0, 43.0)),
             iterations: 12,
             size_target_met: CheckResult::Passed,
@@ -6575,6 +6701,8 @@ mod prop_tests_v69 {
             ultimate_quality_passed: CheckResult::Passed,
             vmaf_y_score: Some(80.0),
             cambi_score: Some(5.0),
+            cambi_source: Some(5.0),
+            cambi_added: Some(0.0),
             psnr_uv_score: Some((40.0, 40.0)),
             confidence: Some(crate::constants::MIN_EXPLORATION_CONFIDENCE + 0.4),
             size_target_met: CheckResult::Passed,
@@ -6616,6 +6744,8 @@ mod prop_tests_v69 {
             ms_ssim_passed: CheckResult::NotChecked,
             vmaf_y_score: Some(96.5),
             cambi_score: Some(5.0),
+            cambi_source: Some(5.0),
+            cambi_added: Some(0.0),
             psnr_uv_score: Some((48.0, 47.0)),
             size_target_met: CheckResult::Passed,
             ..Default::default()

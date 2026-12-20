@@ -6,7 +6,8 @@ use crate::infra::rich_panel::draw_separator;
 use crate::infra::ui_tokens::{colors_enabled, pick_symbol};
 use crate::media::scope::format_bytes;
 use crate::media::scope::{
-    PIPELINE_IMAGE, PIPELINE_VIDEO, format_audit_event, format_session_audit_routed,
+    INVENTORY_REJECTED_PREFIX, InventoryRejection, PIPELINE_IMAGE, PIPELINE_VIDEO,
+    content_probe_failure_code, format_audit_event, format_session_audit_routed,
     observe_scanned_media,
 };
 use anyhow::{Context, Result, bail};
@@ -62,7 +63,11 @@ pub struct ContentScan {
     pub routed_images: Vec<String>,
     pub routed_videos: Vec<String>,
     pub entries: Vec<ScanEntry>,
+    /// Entry indices admitted by verified GIF recovery after worker planning.
+    pub recovered_gifs: Vec<usize>,
     pub excluded_non_regular_count: usize,
+    pub excluded_regular_count: usize,
+    pub probe_failures: usize,
     pub source_root: Option<PathBuf>,
     pub directories: Vec<ScannedDirectory>,
 }
@@ -72,8 +77,16 @@ pub struct ContentScan {
 pub enum ScanRoute {
     Image,
     Video,
+    Unclassified,
     Sidecar,
     CopyOnly,
+}
+
+impl ScanRoute {
+    #[must_use]
+    pub const fn is_media(self) -> bool {
+        matches!(self, Self::Image | Self::Video | Self::Unclassified)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -81,6 +94,7 @@ pub struct ScanEntry {
     pub relative_path: PathBuf,
     pub route: ScanRoute,
     pub selected: bool,
+    pub probe_failure: Option<&'static str>,
     pub source: foundation::batch::DiscoveredSource,
 }
 
@@ -386,6 +400,7 @@ pub fn scan_content_with_progress(
     target: &Path,
     filter: ProcessingFilter,
     session_audit: Option<&Path>,
+    fail_fast: bool,
     inspected: impl FnMut(),
 ) -> Result<ContentScan> {
     scan_content_with_options(
@@ -393,6 +408,7 @@ pub fn scan_content_with_progress(
         filter,
         session_audit,
         true,
+        fail_fast,
         check_source_link,
         inspected,
     )
@@ -400,7 +416,7 @@ pub fn scan_content_with_progress(
 
 /// The same inventory policy without progress output, audit writes, or processing.
 pub fn inspect_content(target: &Path, filter: ProcessingFilter) -> Result<ContentScan> {
-    scan_content_with_options(target, filter, None, false, check_source_link, || {})
+    scan_content_with_options(target, filter, None, false, false, check_source_link, || {})
 }
 
 fn scan_content_with_link_check(
@@ -409,7 +425,7 @@ fn scan_content_with_link_check(
     session_audit: Option<&Path>,
     check_link: impl Fn(&Path) -> Result<()>,
 ) -> Result<ContentScan> {
-    scan_content_with_options(target, filter, session_audit, true, check_link, || {})
+    scan_content_with_options(target, filter, session_audit, true, true, check_link, || {})
 }
 
 fn check_source_link(resolved: &Path) -> Result<()> {
@@ -547,6 +563,7 @@ fn scan_content_with_options(
     filter: ProcessingFilter,
     session_audit: Option<&Path>,
     display_summary: bool,
+    fail_fast: bool,
     check_link: impl Fn(&Path) -> Result<()>,
     mut inspected: impl FnMut(),
 ) -> Result<ContentScan> {
@@ -559,6 +576,11 @@ fn scan_content_with_options(
 
     let mut scan = ContentScan::default();
 
+    let exclusive = foundation::delivery_codec_strategy::exclude_regular();
+    // The launcher applies fail-fast to the repair outcome before dispatching workers.
+    let repair_gif =
+        filter == ProcessingFilter::VideosOnly && foundation::runtime_config::advanced_vid_repair();
+    let mut live = foundation::live_photo::LivePhotoScan::default();
     scan.directories = visit_source_entries_with(target, check_link, |path, _, _, metadata| {
         path.file_name().and_then(|n| n.to_str()).with_context(|| {
             format!(
@@ -591,44 +613,83 @@ fn scan_content_with_options(
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let (observed, route) = observe_scanned_media(path, metadata).with_context(|| {
+        let incomplete = || {
             format!(
                 "Cannot classify content scan path {}; inventory is incomplete",
                 path.display()
             )
-        })?;
+        };
+        let (observed, owner) = observe_scanned_media(path, metadata).with_context(incomplete)?;
+        let (route, mut probe_failure) = match owner {
+            Ok(route) => (route, None),
+            Err(error) => {
+                foundation::batch_control::checkpoint()?;
+                let Some(code) =
+                    content_probe_failure_code(&error).filter(|_| !fail_fast || repair_gif)
+                else {
+                    return Err(error.context(incomplete()));
+                };
+                (None, Some(code))
+            }
+        };
+        let is_img = route.as_deref() == Some(PIPELINE_IMAGE);
+        let is_vid = route.as_deref() == Some(PIPELINE_VIDEO);
+        let in_scope = (filter.accepts_image() && is_img) || (filter.accepts_video() && is_vid);
+        let covered = if in_scope && exclusive {
+            match foundation::delivery_codec_strategy::regular_coverage(path, &mut live) {
+                Ok(covered) => covered,
+                Err(error) => {
+                    foundation::batch_control::checkpoint()?;
+                    if fail_fast {
+                        return Err(error);
+                    }
+                    let code = foundation::ffprobe::movie_failure_code(&error)
+                        .unwrap_or("regular_scope_probe_failed");
+                    if display_summary {
+                        eprintln!(
+                            "[FAIL] Regular scope inspection failed, source retained: {code}"
+                        );
+                    }
+                    probe_failure = Some(code);
+                    false
+                }
+            }
+        } else {
+            false
+        };
         observed.verify_discovery_metadata().with_context(|| {
             format!(
                 "source changed during content scan {}; inventory is incomplete",
                 path.display()
             )
         })?;
-        let is_img = route.as_deref() == Some(PIPELINE_IMAGE);
-        let is_vid = route.as_deref() == Some(PIPELINE_VIDEO);
-        if is_img {
+        if probe_failure.is_some() {
+            scan.probe_failures += 1;
+        } else if covered {
+            scan.excluded_regular_count += 1;
+        } else if is_img {
             scan.img_count = scan
                 .img_count
                 .checked_add(1)
                 .context("content scan image count overflow")?;
-        }
-        if is_vid {
+        } else if is_vid {
             scan.vid_count = scan
                 .vid_count
                 .checked_add(1)
                 .context("content scan video count overflow")?;
         }
-        if ext == "xmp" && !is_img && !is_vid {
+        if ext == "xmp" && !is_img && !is_vid && probe_failure.is_none() {
             scan.xmp_count = scan
                 .xmp_count
                 .checked_add(1)
                 .context("content scan sidecar count overflow")?;
-        } else if !is_img && !is_vid {
+        } else if !is_img && !is_vid && probe_failure.is_none() {
             scan.other_count = scan
                 .other_count
                 .checked_add(1)
                 .context("content scan other file count overflow")?;
         }
-        let include_size = (filter.accepts_image() && is_img) || (filter.accepts_video() && is_vid);
+        let include_size = in_scope && !covered && probe_failure.is_none();
         let relative = path
             .strip_prefix(target)
             .context("content scan source is outside its root")?;
@@ -643,12 +704,15 @@ fn scan_content_with_options(
                 ScanRoute::Image
             } else if is_vid {
                 ScanRoute::Video
+            } else if probe_failure.is_some() {
+                ScanRoute::Unclassified
             } else if ext == "xmp" {
                 ScanRoute::Sidecar
             } else {
                 ScanRoute::CopyOnly
             },
             selected: include_size,
+            probe_failure,
             source: observed,
         });
         if include_size {
@@ -660,6 +724,7 @@ fn scan_content_with_options(
         inspected();
         Ok(())
     })?;
+    live.verify_unchanged()?;
     scan.source_root = scan.directories.first().map(|dir| dir.resolved.clone());
     if !filter.accepts_video() {
         scan.vid_count = 0;
@@ -674,7 +739,7 @@ fn scan_content_with_options(
         let routes = match entry.route {
             ScanRoute::Image => &mut scan.routed_images,
             ScanRoute::Video => &mut scan.routed_videos,
-            ScanRoute::CopyOnly | ScanRoute::Sidecar => continue,
+            ScanRoute::Unclassified | ScanRoute::CopyOnly | ScanRoute::Sidecar => continue,
         };
         routes.push(entry.relative_path.display().to_string());
     }
@@ -727,8 +792,33 @@ fn scan_content_with_options(
             .routed_videos
             .iter()
             .map(|rel| format_session_audit_routed(PIPELINE_VIDEO, rel));
-        append_jsonl_audit_records(audit, std::iter::once(summary).chain(images).chain(videos))
-            .context("record content scan routes")?;
+        let rejected = scan
+            .entries
+            .iter()
+            .filter(|entry| entry.route == ScanRoute::Unclassified)
+            .map(|entry| -> Result<String> {
+                let record = InventoryRejection {
+                    relative_path: entry.relative_path.display().to_string(),
+                    blake3: entry.source.content_blake3(),
+                    reason: entry
+                        .probe_failure
+                        .context("missing content failure reason")?
+                        .to_owned(),
+                };
+                Ok(format!(
+                    "{INVENTORY_REJECTED_PREFIX}{}",
+                    serde_json::to_string(&record)?
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        append_jsonl_audit_records(
+            audit,
+            std::iter::once(summary)
+                .chain(images)
+                .chain(videos)
+                .chain(rejected),
+        )
+        .context("record content scan routes")?;
     }
     Ok(scan)
 }
@@ -1111,11 +1201,10 @@ pub fn sync_non_media_files(
     for entry in scan.entries.iter().filter(|entry| entry.selected) {
         include_parents(&entry.relative_path);
     }
-    for entry in scan
-        .entries
-        .iter()
-        .filter(|entry| entry.route == ScanRoute::CopyOnly)
-    {
+    for entry in scan.entries.iter().filter(|entry| {
+        entry.route == ScanRoute::CopyOnly
+            && !foundation::delivery_codec_strategy::exclude_regular()
+    }) {
         let _transaction = foundation::batch_control::begin_transaction()?;
         if foundation::conversion::input_file_is_symlink(entry.source.path())? {
             retained += 1;
@@ -1462,8 +1551,7 @@ fn fast_img_file_failure_receipt(
 ) -> Option<Value> {
     let report = fast_img_counted_failure_receipt(text, stats)?;
     let count = |key| usize::try_from(report.get(key)?.as_u64()?).ok();
-    if failures_outside_checkpoint(&report, stats.failed)? != 0
-        || count("failed_sources_retained") != Some(stats.failed)
+    if count("failed_sources_retained") != Some(stats.failed)
         || count("failed_sources_verified") != Some(stats.failed)
         || !report.get("finalization_error")?.is_null()
         || !report.get("retention_unknown_reason")?.is_null()
@@ -1483,6 +1571,9 @@ pub fn fast_img_partial_cleanup_verified(
     photos: bool,
 ) -> Option<usize> {
     let report = fast_img_file_failure_receipt(text, stats)?;
+    if failures_outside_checkpoint(&report, stats.failed)? != 0 {
+        return None;
+    }
     (fast_img_delivery_matches(&report, stats, source, output, photos)
         && report["retained_only_complete"].as_bool() != Some(true))
     .then_some(stats.failed)
@@ -1490,6 +1581,22 @@ pub fn fast_img_partial_cleanup_verified(
 
 // Shared delivery checks are necessary evidence, never sufficient authority for cleanup.
 fn fast_img_delivery_matches(
+    report: &Value,
+    stats: &crate::infra::process_stream::ProcessorStats,
+    source: &Path,
+    output: &Path,
+    photos: bool,
+) -> bool {
+    fast_img_delivery_scope_matches(report, stats, source, output, photos)
+        && (report["primary_verification_complete"].as_bool() == Some(true)
+            || (photos
+                && report["encoded"].as_u64() == Some(0)
+                && report["retained_delivery_complete"].as_bool() == Some(true)))
+        && (report["primary_cleanup_complete"].as_bool() == Some(true)
+            || report["retained_delivery_complete"].as_bool() == Some(true))
+}
+
+fn fast_img_delivery_scope_matches(
     report: &Value,
     stats: &crate::infra::process_stream::ProcessorStats,
     source: &Path,
@@ -1513,8 +1620,6 @@ fn fast_img_delivery_matches(
     delivered
         && report["source_directory"].as_str().map(Path::new) == Some(source)
         && report["output_directory"].as_str().map(Path::new) == Some(output)
-        && report["primary_verification_complete"].as_bool() == Some(true)
-        && report["primary_cleanup_complete"].as_bool() == Some(true)
 }
 
 /// Display evidence only; does not authorize output cleanup or retry.
@@ -1542,7 +1647,11 @@ pub fn fast_img_partial_delivery_presentation(
         let Some(verified) = original["photos_verified"].as_u64() else {
             return false;
         };
-        if verified == 0 || original["source_cleanup_confirmed"].as_u64() != Some(verified) {
+        if verified == 0
+            || (original["source_cleanup_confirmed"].as_u64() != Some(verified)
+                && !(report["retained_delivery_complete"].as_bool() == Some(true)
+                    && original["source_cleanup_confirmed"].as_u64() == Some(0)))
+        {
             return false;
         }
         verified
@@ -1579,15 +1688,29 @@ pub fn fast_img_partial_delivery_presentation(
         || verified.as_u64() != Some(failed)
         || !reason.is_null()
         || !verification_error.is_null();
+    // Original-only imports have no encoded-output gate. Their own proof can
+    // explain a partial result, never authorize cleanup of the working copy.
+    let originals_complete = photos
+        && original_count == succeeded
+        && original["source_cleanup_confirmed"].as_u64() == Some(succeeded)
+        && report["primary_verification_complete"].as_bool() == Some(false)
+        && report["primary_cleanup_complete"].as_bool() == Some(true)
+        && report["original_verification_deferred"].as_bool() == Some(false)
+        && report["verification_deferred"].as_bool() == Some(false)
+        && report["source_retained"]
+            .as_u64()
+            .is_some_and(|n| n >= failed)
+        && !retention_unverified
+        && fast_img_delivery_scope_matches(&report, stats, source, output, photos);
     stats.succeeded > 0
-        && fast_img_delivery_matches(&report, stats, source, output, photos)
+        && (originals_complete || fast_img_delivery_matches(&report, stats, source, output, photos))
         && report["encoded"]
             .as_u64()
             .and_then(|count| count.checked_add(original_count))
             == Some(succeeded)
         && report["photos_delivery_deferred"].as_bool() == Some(false)
         && finalization.is_null()
-        && (retention_unverified || outside_checkpoint > 0)
+        && (originals_complete || retention_unverified || outside_checkpoint > 0)
 }
 
 pub fn fast_img_retained_only_verified(
@@ -1599,7 +1722,14 @@ pub fn fast_img_retained_only_verified(
     let Some(report) = fast_img_file_failure_receipt(text, stats) else {
         return false;
     };
-    stats.succeeded == 0
+    // A retained-only receipt never authorizes cleanup or expands a retry.
+    let activity = &report["photos_import_activity"];
+    failures_outside_checkpoint(&report, stats.failed).is_some()
+        && stats.succeeded == 0
+        && (activity.is_null()
+            || (activity["submitted"].as_u64() == Some(0)
+                && activity["acknowledged"].as_u64() == Some(0)))
+        && report["retained_delivery_complete"].as_bool() != Some(true)
         && report["encoded"].as_u64() == Some(0)
         && report["photos_verified"].as_u64() == Some(0)
         && report["retained_only_complete"].as_bool() == Some(true)
@@ -3626,6 +3756,8 @@ printf '%s\n' "$MFB_TEST_VERIFY_SUMMARY"
         let mut marker = WorkingCopyMarker::new(src.clone(), output.clone(), 3);
         marker.stage = FastImgStageName::Gate1Passed;
         marker.processing_contract = Some(FastImgProcessingContract {
+            keep_xmp_pairs: false,
+            special_media: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: foundation::runtime_config::ToolPolicy::Single,
@@ -4307,10 +4439,21 @@ printf '%s\n' "$MFB_TEST_VERIFY_SUMMARY"
             )
         };
         assert!(verified(&receipt));
+        let mut scanned = receipt.clone();
+        scanned["failures_outside_retry_inventory"] = 1.into();
+        scanned["photos_import_activity"] = serde_json::json!({"submitted":0,"acknowledged":0});
+        assert!(verified(&scanned));
+        scanned["failures_outside_retry_inventory"] = 2.into();
+        assert!(!verified(&scanned));
         for (key, value) in [
             ("source_directory", "/other".into()),
             ("output_directory", "/other".into()),
             ("retained_only_complete", false.into()),
+            ("retained_delivery_complete", true.into()),
+            (
+                "photos_import_activity",
+                serde_json::json!({"submitted":1,"acknowledged":0}),
+            ),
             ("source_retained", 1.into()),
             ("encoded", 1.into()),
             ("photos_verified", 1.into()),
@@ -4691,6 +4834,61 @@ printf '%s\n' "$MFB_TEST_VERIFY_SUMMARY"
         assert!(diagnostic.contains("inventory is incomplete"));
         assert!(diagnostic.contains(&missing.display().to_string()));
         assert!(error.downcast_ref::<io::Error>().is_some());
+    }
+
+    #[test]
+    fn scan_content_retains_malformed_gif_without_routing_or_copying_it() -> Result<()> {
+        let repair =
+            std::env::var_os("PEMIA_ADVANCED_VID_REPAIR").is_some_and(|value| value == "1");
+        if !repair {
+            let thread = std::thread::current();
+            let child = Command::new(std::env::current_exe()?)
+                .args(["--exact", thread.name().context("missing test name")?])
+                .env("PEMIA_ADVANCED_VID_REPAIR", "1")
+                .output()?;
+            assert!(
+                child.status.success()
+                    && String::from_utf8_lossy(&child.stdout).contains("running 1 test")
+            );
+        }
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("input");
+        fs::create_dir(&source)?;
+        let path = source.join("bad.mp4");
+        let gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00;";
+        let bytes = [gif.as_slice(), b"unexpected attachment"].concat();
+        fs::write(&path, &bytes)?;
+        fs::write(source.join("good.gif"), gif)?;
+        for filter in [ProcessingFilter::ImagesOnly, ProcessingFilter::VideosOnly] {
+            let audit = root.path().join(filter.verify_mode_label());
+            let scan = scan_content_with_progress(&source, filter, Some(&audit), false, || {})?;
+            assert_eq!(
+                (scan.total_files, scan.probe_failures, scan.other_count),
+                (2, 1, 0)
+            );
+            assert_eq!(scan.img_count, usize::from(filter.accepts_image()));
+            assert_eq!(scan.vid_count, 0);
+            assert_eq!(scan.entries[0].route, ScanRoute::Unclassified);
+            assert!(!scan.entries[0].selected);
+            let evidence = crate::media::scope::load_session_routing_evidence(&[audit])?;
+            assert_eq!(evidence.rejected["bad.mp4"].reason, "gif_trailing_data");
+            assert_eq!(
+                evidence.rejected["bad.mp4"].blake3,
+                blake3::hash(&bytes).to_hex().as_str()
+            );
+            let strict = scan_content_with_progress(&source, filter, None, true, || {});
+            if repair && filter == ProcessingFilter::VideosOnly {
+                let pending = strict?;
+                assert_eq!((pending.probe_failures, pending.vid_count), (1, 0));
+            } else {
+                assert!(strict.is_err());
+            }
+        }
+        assert_eq!(fs::read(&path)?, bytes);
+        fs::write(&path, b"GIF89a\x01\x00")?;
+        let inspected = inspect_content(&source, ProcessingFilter::Both)?;
+        assert_eq!(inspected.entries[0].probe_failure, Some("gif_incomplete"));
+        Ok(())
     }
 
     #[test]

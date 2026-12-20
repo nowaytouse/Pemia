@@ -6,6 +6,8 @@ pub mod static_logs;
 
 pub mod numeric_cast;
 
+pub mod volume;
+
 pub mod config_load;
 
 pub mod runtime_config;
@@ -17,6 +19,8 @@ pub mod unified_error;
 pub mod app_error;
 
 pub mod logging;
+
+pub mod candidate_trace;
 
 pub mod common_utils;
 

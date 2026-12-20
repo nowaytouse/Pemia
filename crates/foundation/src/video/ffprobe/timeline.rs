@@ -1,0 +1,722 @@
+//! Final proof for a video replacement. The admission probe stops after a packet
+//! budget. Here we drain both decoders to EOF in presentation order, including
+//! audio after the last picture. Storage is bounded by one record per reader
+//! and one clock per stream, independent of the length of the movie.
+use crate::builder_base::ToolBuilder;
+use crate::process_runner::{ManagedProcess, video_process_hard_timeout};
+use anyhow::{Context, Result, ensure};
+use serde_json::Value;
+use std::io::{BufRead, BufReader, Read};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+const FIELDS: &str = concat!(
+    "frame=stream_index,pts,duration,width,height,pix_fmt,sample_aspect_ratio,",
+    "color_space,color_range,color_transfer,color_primaries,chroma_location,",
+    "interlaced_frame,repeat_pict,nb_samples,sample_fmt,channels,channel_layout",
+    ":frame_side_data=side_data_type,el_present_flag,red_x,red_y,green_x,green_y,",
+    "blue_x,blue_y,white_point_x,white_point_y,min_luminance,max_luminance,max_content,max_average"
+);
+
+#[derive(Clone, Copy)]
+struct Clock {
+    num: i128,
+    den: i128,
+}
+
+impl Clock {
+    fn parse(value: &Value) -> Result<Self> {
+        let (a, b) = value
+            .as_str()
+            .and_then(|s| s.split_once('/'))
+            .context("Missing track time base")?;
+        // With positive i32 rationals and nonnegative i64 timestamps all
+        // cross products (including the factor of two) fit in signed i128.
+        let num = i128::from(a.parse::<i32>()?);
+        let den = i128::from(b.parse::<i32>()?);
+        ensure!(num > 0 && den > 0, "Invalid track time base");
+        Ok(Self { num, den })
+    }
+
+    fn matches(self, a: i64, other: Self, b: i64) -> bool {
+        let left = self.num * other.den;
+        let right = other.num * self.den;
+        // Same clock requires an exact match. Rescaling permits at most
+        // half a destination tick, never cumulative drift. A finer output
+        // clock must not hide changes within one original tick.
+        (i128::from(a) * left - i128::from(b) * right).abs() * 2 <= right
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Picture {
+    pts: i64,
+    end: i64,
+    dynamic: u8,
+    light: Option<blake3::Hash>,
+}
+
+struct Track<'a> {
+    info: &'a Value,
+    clock: Clock,
+    count: u64,
+    end: i64,
+    last_pts: i64,
+    min_step: i64,
+    max_step: i64,
+    layout: Option<String>,
+}
+
+impl<'a> Track<'a> {
+    fn new(info: &'a Value) -> Result<Self> {
+        Ok(Self {
+            info,
+            clock: Clock::parse(&info["time_base"])?,
+            count: 0,
+            end: 0,
+            last_pts: 0,
+            min_step: i64::MAX,
+            max_step: 0,
+            layout: None,
+        })
+    }
+
+    fn observe(&mut self, frame: &str) -> Result<Option<Picture>> {
+        let video = self.info["codec_type"] == "video";
+        let pts = number(frame, "pts")?;
+        let duration = number(frame, "duration")?;
+        ensure!(
+            pts >= 0 && duration > 0,
+            "Invalid decoded timestamp or duration"
+        );
+        let end = pts
+            .checked_add(duration)
+            .context("Frame end timestamp overflow")?;
+        if self.count == 0 {
+            ensure!(
+                pts == 0,
+                "Nonzero track origin prevents offset verification"
+            );
+        } else {
+            ensure!(
+                pts > self.last_pts && pts.abs_diff(self.end) <= 1 && end > self.end,
+                "Timeline has gaps, overlaps or reversed timestamps"
+            );
+        }
+        if video {
+            ensure!(
+                number(frame, "interlaced_frame")? == 0 && number(frame, "repeat_pict")? == 0,
+                "Interlaced or repeated fields during playback"
+            );
+            if self.count > 0 {
+                self.min_step = self.min_step.min(pts - self.last_pts);
+                self.max_step = self.max_step.max(pts - self.last_pts);
+            }
+            self.min_step = self.min_step.min(duration);
+            self.max_step = self.max_step.max(duration);
+            ensure!(
+                self.max_step - self.min_step <= 1,
+                "Variable video frame duration"
+            );
+            for key in ["width", "height"] {
+                ensure!(
+                    self.info[key].as_i64() == Some(number(frame, key)?),
+                    "Frame dimensions differ from track metadata"
+                );
+            }
+            ensure!(
+                field(frame, "pix_fmt") == self.info["pix_fmt"].as_str()
+                    && field(frame, "pix_fmt").is_some(),
+                "Video pixel format changed"
+            );
+            ensure!(
+                matches!(
+                    field(frame, "sample_aspect_ratio"),
+                    Some("1:1" | "N/A" | "0:1")
+                ),
+                "Frame pixel aspect ratio changed"
+            );
+            for key in [
+                "color_space",
+                "color_range",
+                "color_transfer",
+                "color_primaries",
+                "chroma_location",
+            ] {
+                let v = field(frame, key).context("Missing video frame color field")?;
+                if let Some(declared) = self.info[key].as_str() {
+                    ensure!(
+                        v == declared,
+                        "Frame and track color declarations differ ({key})"
+                    );
+                }
+            }
+        } else {
+            let samples = number(frame, "nb_samples")?;
+            let hz = super::parse_u64_string_field(&self.info["sample_rate"])
+                .context("Missing audio sample rate")?;
+            ensure!(
+                samples > 0
+                    && hz > 0
+                    && self.clock.matches(
+                        duration,
+                        Clock {
+                            num: 1,
+                            den: i128::from(i32::try_from(hz)?)
+                        },
+                        samples
+                    ),
+                "Audio frame duration differs from sample count"
+            );
+            ensure!(
+                self.info["channels"].as_i64() == Some(number(frame, "channels")?),
+                "Audio channel count changed"
+            );
+        }
+        // Compare the decoded fields too, including a transition to/from
+        // unknown. A stream header by itself cannot prove a stable layout.
+        let attrs = if video { "width=" } else { "sample_fmt=" };
+        let layout = frame
+            .split_once(attrs)
+            .context("Incomplete decoded properties")?
+            .1;
+        let layout = layout
+            .split("\n[")
+            .next()
+            .context("Missing decoded properties")?;
+        if let Some(previous) = &self.layout {
+            if video {
+                ensure!(
+                    previous == layout,
+                    "Dimensions, pixel aspect ratio, sampling or color changed during playback"
+                );
+            } else {
+                ensure!(
+                    previous
+                        .lines()
+                        .filter(|s| !s.starts_with("nb_samples="))
+                        .eq(layout.lines().filter(|s| !s.starts_with("nb_samples="))),
+                    "Audio sample format or channel layout changed during playback"
+                );
+            }
+        } else {
+            self.layout = Some(layout.to_owned());
+        }
+        let (dynamic, light) = side_data(frame)?;
+        self.last_pts = pts;
+        self.count += 1;
+        self.end = end;
+        Ok(video.then_some(Picture {
+            pts,
+            end,
+            dynamic,
+            light,
+        }))
+    }
+
+    fn finish(&self, mov_container: bool) -> Result<()> {
+        ensure!(self.count > 0, "No decoded frames");
+        let frame_count = super::parse_u64_string_field(&self.info["nb_frames"]);
+        if self.info["codec_type"] == "video"
+            && let Some(count) = frame_count
+        {
+            ensure!(
+                count == self.count,
+                "Declared {count} frames but decoded {}",
+                self.count
+            );
+        }
+        if let Some(duration) = self.info["duration_ts"].as_i64()
+            && self.end.abs_diff(duration) > 1
+        {
+            // MOV edits can round to milliseconds before conversion back to track ticks.
+            // Only accept that exact round trip. Frame times still match pairwise.
+            let scale = self.clock.num * 1000;
+            let ms = (i128::from(self.end) * scale + self.clock.den / 2) / self.clock.den;
+            let rounded = (ms * self.clock.den + scale / 2) / scale;
+            ensure!(
+                mov_container
+                    && self.info["codec_type"] == "video"
+                    && frame_count == Some(self.count)
+                    && duration > 0
+                    && rounded == i128::from(duration)
+                    && (i128::from(self.end) - rounded).abs() * 2 < i128::from(self.min_step),
+                "Decoded end time {} differs from declared track end {duration} ticks",
+                self.end
+            );
+        }
+        Ok(())
+    }
+}
+
+fn field<'a>(frame: &'a str, key: &str) -> Option<&'a str> {
+    frame
+        .lines()
+        .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+}
+
+fn number(frame: &str, key: &str) -> Result<i64> {
+    field(frame, key)
+        .and_then(|v| v.parse().ok())
+        .with_context(|| format!("Missing or invalid decoded field {key}"))
+}
+
+const DV: u8 = 1;
+const PLUS: u8 = 2;
+fn side_data(frame: &str) -> Result<(u8, Option<blake3::Hash>)> {
+    let mut dynamic = 0;
+    let mut light = None;
+    for sd in frame.split("[SIDE_DATA]").skip(1) {
+        let (body, _) = sd
+            .split_once("[/SIDE_DATA]")
+            .context("Truncated frame side data")?;
+        let name = field(body, "side_data_type")
+            .context("Missing frame side data type")?
+            .to_ascii_lowercase();
+        if let Some(reason) = super::unsupported_side_data(
+            &name,
+            matches!(field(body, "el_present_flag"), Some("1" | "true")),
+        ) {
+            anyhow::bail!("{reason}");
+        }
+        ensure!(
+            !super::spatial_audio_metadata(&name),
+            "Frame contains spatial audio metadata. Original retained"
+        );
+        if super::dolby_vision_side_data(&name) {
+            dynamic |= DV;
+        }
+        if super::hdr10plus_side_data(&name) {
+            dynamic |= PLUS;
+        }
+        if name.contains("mastering display") || name.contains("content light") {
+            let hash = light.get_or_insert_with(blake3::Hasher::new);
+            hash.update(body.as_bytes());
+        }
+    }
+    Ok((dynamic, light.map(|h| h.finalize())))
+}
+
+struct Movie<'a> {
+    tracks: Vec<Track<'a>>,
+    mov_container: bool,
+    video: usize,
+    input: BufReader<&'a mut dyn Read>,
+    buffer: Vec<u8>,
+    dynamic: u8,
+}
+
+impl<'a> Movie<'a> {
+    fn new(input: &'a mut dyn Read, json: &'a Value) -> Result<Self> {
+        let tracks = json["streams"]
+            .as_array()
+            .context("Missing track inventory")?
+            .iter()
+            .filter(|s| matches!(s["codec_type"].as_str(), Some("video" | "audio")))
+            .map(Track::new)
+            .collect::<Result<Vec<_>>>()?;
+        let video = tracks
+            .iter()
+            .position(|t| t.info["codec_type"] == "video")
+            .context("Missing video track")?;
+        let hdr = super::extract_hdr_side_data(json);
+        Ok(Self {
+            tracks,
+            mov_container: json["format"]["format_name"]
+                .as_str()
+                .is_some_and(|formats| {
+                    formats
+                        .split(',')
+                        .any(|format| matches!(format, "mov" | "mp4"))
+                }),
+            video,
+            input: BufReader::with_capacity(65536, input),
+            buffer: Vec::new(),
+            dynamic: (u8::from(hdr.is_dolby_vision()) * DV) | (u8::from(hdr.hdr10_plus) * PLUS),
+        })
+    }
+
+    fn next_picture(&mut self, progress: &AtomicU64) -> Result<Option<Picture>> {
+        loop {
+            self.buffer.clear();
+            let mut record = (&mut self.input).take(65536);
+            loop {
+                if record.read_until(b'\n', &mut self.buffer)? == 0 {
+                    ensure!(
+                        self.buffer.is_empty(),
+                        "Oversized or truncated frame record"
+                    );
+                    for t in &self.tracks {
+                        t.finish(self.mov_container)?;
+                    }
+                    return Ok(None);
+                }
+                if self.buffer.ends_with(b"[/FRAME]\n") {
+                    break;
+                }
+            }
+            let frame = std::str::from_utf8(&self.buffer)?;
+            ensure!(
+                frame.starts_with("[FRAME]\n") && !frame.contains("\n[FRAME]\n"),
+                "Invalid decoded record boundary"
+            );
+            let index = number(frame, "stream_index")?;
+            let track = self
+                .tracks
+                .iter_mut()
+                .find(|t| t.info["index"].as_i64() == Some(index))
+                .context("Undeclared track")?;
+            progress.fetch_add(1, Ordering::Relaxed);
+            let n = track.count + 1;
+            if let Some(pic) = track
+                .observe(frame)
+                .with_context(|| format!("Track {index}, frame {n}"))?
+            {
+                ensure!(
+                    pic.dynamic & !self.dynamic == 0,
+                    "Frame {n} contains dynamic HDR not seen during preflight"
+                );
+                return Ok(Some(pic));
+            }
+        }
+    }
+
+    fn picture_track(&self) -> &Track<'_> {
+        &self.tracks[self.video]
+    }
+}
+
+fn compare(
+    mut src: Movie<'_>,
+    mut dst: Movie<'_>,
+    static_fallback: bool,
+    progress: &AtomicU64,
+) -> Result<u64> {
+    let src_time = src.picture_track().clock;
+    let dst_time = dst.picture_track().clock;
+    let mut n = 0;
+    loop {
+        let left = src.next_picture(progress).context("Full source decode")?;
+        let right = dst.next_picture(progress).context("Full output decode")?;
+        match (left, right) {
+            (Some(x), Some(y)) => {
+                n += 1;
+                ensure!(
+                    src_time.matches(x.pts, dst_time, y.pts)
+                        && src_time.matches(x.end, dst_time, y.end),
+                    "Timing mismatch at frame {n}"
+                );
+                let expected = if static_fallback {
+                    x.dynamic & !PLUS
+                } else {
+                    x.dynamic
+                };
+                ensure!(
+                    expected == y.dynamic && x.light == y.light,
+                    "HDR metadata timing or luminance changed at frame {n}"
+                );
+            }
+            (None, None) => break,
+            _ => anyhow::bail!("Frame counts differ after {n} frames"),
+        }
+    }
+    let audio = |t: &&Track<'_>| t.info["codec_type"] == "audio";
+    let mut delivered = dst.tracks.iter().filter(audio);
+    for track in src.tracks.iter().filter(audio) {
+        let other = delivered
+            .next()
+            .context("Missing corresponding audio track")?;
+        ensure!(
+            track.clock.matches(track.end, other.clock, other.end),
+            "Audio track end time changed"
+        );
+    }
+    ensure!(delivered.next().is_none(), "Unexpected output audio track");
+    Ok(n)
+}
+
+// A blocked decoder cannot block the other forever. Reset the idle deadline as
+// frames arrive; keep the ordinary video hard limit and GUI cancellation.
+fn decoded<T>(
+    path: &Path,
+    progress: &AtomicU64,
+    read: impl FnOnce(&mut dyn Read) -> Result<T>,
+) -> Result<T> {
+    let mut builder = crate::ffmpeg_builder::FfprobeBuilder::new();
+    builder
+        .input(path)
+        .loglevel("error")
+        .arg("-threads")
+        .arg("1")
+        .arg("-err_detect")
+        .arg("explode")
+        .show_frames()
+        .show_entries(FIELDS)
+        .print_format("default");
+    let (process, mut pipe) = ManagedProcess::spawn_captured_binary_stdout(&mut builder.build())?;
+    let stop = AtomicBool::new(false);
+    let idle = super::ffprobe_timeout();
+    std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let mut last = Instant::now();
+            let mut seen = 0;
+            let mut interruption = None;
+            let status = process.wait_liveness_timeout_cancellable(
+                Duration::from_secs(120),
+                video_process_hard_timeout(),
+                "video timeline",
+                || {
+                    let current = progress.load(Ordering::Relaxed);
+                    if current != seen {
+                        last = Instant::now();
+                        seen = current;
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        return Ok(true);
+                    }
+                    if last.elapsed() > idle {
+                        interruption = Some(anyhow::anyhow!(
+                            "No decoded frame for {} seconds during full verification",
+                            idle.as_secs()
+                        ));
+                        return Ok(true);
+                    }
+                    match crate::batch_control::is_cancelled() {
+                        Ok(false) => Ok(false),
+                        Ok(true) => {
+                            interruption = Some(
+                                std::io::Error::new(
+                                    std::io::ErrorKind::Interrupted,
+                                    "Full timeline verification cancelled",
+                                )
+                                .into(),
+                            );
+                            Ok(true)
+                        }
+                        Err(error) => {
+                            interruption = Some(error.into());
+                            Ok(true)
+                        }
+                    }
+                },
+            );
+            (status, interruption)
+        });
+        let result = read(&mut pipe);
+        drop(pipe);
+        stop.store(result.is_err(), Ordering::Relaxed);
+        let (status, interruption) = watcher
+            .join()
+            .map_err(|_| anyhow::anyhow!("Decoder monitor failure"))?;
+        if let Some(error) = interruption {
+            return Err(error);
+        }
+        let value = result?;
+        let status = status?;
+        ensure!(
+            status.status.success() && status.stderr.trim().is_empty(),
+            "Full decode reported errors or exited abnormally"
+        );
+        Ok(value)
+    })
+}
+
+pub(super) fn verify(
+    source: &Path,
+    candidate: &Path,
+    original: &Value,
+    delivered: &Value,
+    static_fallback: bool,
+) -> Result<()> {
+    let start = Instant::now();
+    let progress = AtomicU64::new(0);
+    let total = decoded(source, &progress, |left| {
+        decoded(candidate, &progress, |right| {
+            compare(
+                Movie::new(left, original)?,
+                Movie::new(right, delivered)?,
+                static_fallback,
+                &progress,
+            )
+        })
+    })
+    .map_err(|error| {
+        anyhow::anyhow!("Full timeline verification failed. Original retained: {error:#}")
+    })?;
+    tracing::info!(
+        frames = total,
+        elapsed_ms = start.elapsed().as_millis(),
+        "Full timeline and per-frame presentation verified"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn frames(count: usize, step: i64, change: impl Fn(usize, String) -> String) -> String {
+        (0..count).map(|i|{
+            let pts=i64::try_from(i).unwrap()*step;
+            let frame=format!("[FRAME]\nstream_index=0\npts={pts}\nduration={step}\nwidth=32\nheight=24\npix_fmt=yuv420p\nsample_aspect_ratio=1:1\ninterlaced_frame=0\nrepeat_pict=0\ncolor_range=tv\ncolor_space=bt709\ncolor_primaries=bt709\ncolor_transfer=bt709\nchroma_location=left\n[/FRAME]\n");
+            change(i,frame)
+        }).collect()
+    }
+    fn inventory(base: &str) -> Value {
+        json!({"streams":[{"index":0,"codec_type":"video","time_base":base,"width":32,"height":24,"pix_fmt":"yuv420p"}]})
+    }
+    fn verify_records(mut a: &[u8], mut b: &[u8], src: &Value, dst: &Value) -> Result<u64> {
+        compare(
+            Movie::new(&mut a, src)?,
+            Movie::new(&mut b, dst)?,
+            false,
+            &AtomicU64::new(0),
+        )
+    }
+    #[test]
+    fn mov_edit_rounding_requires_exact_frames_and_millisecond_round_trip() -> Result<()> {
+        let bytes = frames(4, 1024, |_, s| s);
+        let exact = inventory("1/12288");
+        let mut edited = exact.clone();
+        let check = |meta: &Value| verify_records(bytes.as_bytes(), bytes.as_bytes(), meta, &exact);
+        edited["streams"][0]["duration_ts"] = json!(4092);
+        edited["streams"][0]["nb_frames"] = json!("4");
+        assert!(check(&edited).is_err());
+        edited["format"]["format_name"] = json!("mov,mp4,m4a,3gp,3g2,mj2");
+        assert_eq!(check(&edited)?, 4);
+        for duration in [4091, 4093, 3072] {
+            edited["streams"][0]["duration_ts"] = json!(duration);
+            assert!(check(&edited).is_err());
+        }
+        edited["streams"][0]["duration_ts"] = json!(4092);
+        edited["streams"][0]["nb_frames"] = Value::Null;
+        assert!(check(&edited).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn full_timeline_checks_late_frames_beyond_packet_budget_and_end_of_stream() -> Result<()> {
+        let source = inventory("1/24000");
+        let target = inventory("1/90000");
+        let clean = frames(380, 1000, |_, s| s);
+        let out = frames(380, 3750, |_, s| s);
+        let check = |bytes: &[u8]| verify_records(clean.as_bytes(), bytes, &source, &target);
+        assert_eq!(check(out.as_bytes())?, 380);
+        let tail = out.rfind("[FRAME]").unwrap();
+        for offset in [0, tail, tail + 8, out.len() - 4] {
+            assert!(check(&out.as_bytes()[..offset]).is_err());
+        }
+        for (old, new) in [
+            ("pts=1421250", "pts=1421251"),
+            ("duration=3750", "duration=3749"),
+            ("width=32", "width=64"),
+            ("color_transfer=bt709", "color_transfer=smpte2084"),
+            ("color_range=tv", "color_range=unknown"),
+            ("chroma_location=left", "chroma_location=center"),
+            (
+                "[/FRAME]",
+                "[SIDE_DATA]\nside_data_type=ICC profile\n[/SIDE_DATA]\n[/FRAME]",
+            ),
+            ("pix_fmt=yuv420p", "pix_fmt=yuv420p10le"),
+            ("sample_aspect_ratio=1:1", "sample_aspect_ratio=4:3"),
+            ("repeat_pict=0", "repeat_pict=1"),
+            ("interlaced_frame=0", "interlaced_frame=1"),
+            (
+                "[/FRAME]",
+                "[SIDE_DATA]\nside_data_type=HDR Dynamic Metadata SMPTE2094-40 (HDR10+)\n[/SIDE_DATA]\n[/FRAME]",
+            ),
+            (
+                "[/FRAME]",
+                "[SIDE_DATA]\nside_data_type=A53 Closed Captions\n[/SIDE_DATA]\n[/FRAME]",
+            ),
+            (
+                "[/FRAME]",
+                "[SIDE_DATA]\nside_data_type=Dolby Vision RPU Data\n[/SIDE_DATA]\n[/FRAME]",
+            ),
+        ] {
+            let changed = out[..tail].to_owned() + &out[tail..].replace(old, new);
+            assert_ne!(out, changed);
+            assert!(check(changed.as_bytes()).is_err(), "accepted {new}");
+        }
+        let mut wrong = source.clone();
+        wrong["streams"][0]["nb_frames"] = json!("381");
+        assert!(verify_records(clean.as_bytes(), clean.as_bytes(), &wrong, &wrong).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn synthetic_movie_preserves_rescaled_clocks_and_blocks_a_late_gap() -> Result<()> {
+        use std::process::Command;
+        if !super::super::is_ffprobe_available()
+            || Command::new("ffmpeg").arg("-version").output().is_err()
+        {
+            eprintln!("ffmpeg/ffprobe unavailable; synthetic timeline test skipped");
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let render = |name: &str, options: &[&str]| -> Result<std::path::PathBuf> {
+            let path = dir.path().join(name);
+            let output = Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=48x32:rate=24:duration=16",
+                    "-c:v",
+                    "mpeg4",
+                    "-threads",
+                    "1",
+                    "-fps_mode",
+                    "passthrough",
+                ])
+                .args(options)
+                .arg(&path)
+                .output()?;
+            ensure!(
+                output.status.success(),
+                "fixture generation failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(path)
+        };
+        let reordered = render("b-frames.mp4", &["-bf", "2"])?;
+        assert_eq!(
+            crate::ffprobe_json::check_pts_integrity(&reordered)?,
+            crate::ffprobe_json::PtsIntegrity::Healthy
+        );
+        let source = render("original.mp4", &[])?;
+        let rescaled = render("rescaled.mp4", &["-video_track_timescale", "90000"])?;
+        let gap = render("gap.mp4", &["-vf", r"setpts=PTS+3*gte(N\,375)"])?;
+        let verify = |a: &Path, b: &Path| crate::image::special_media::verify_delivery(a, b, false);
+        verify(&source, &rescaled)?;
+        let error = verify(&source, &gap).unwrap_err();
+        assert!(error.to_string().contains("Full timeline"), "{error:#}");
+        assert!(verify(&gap, &gap).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn timeline_validates_last_audio_frame_and_rejects_drift() -> Result<()> {
+        let mut json = inventory("1/24");
+        json["streams"].as_array_mut().unwrap().push(json!({"codec_type":"audio","index":1,"channels":2,"time_base":"1/48000","sample_rate":"48000"}));
+        let first = frames(2, 1, |_, s| s);
+        let audio = |pts: i64| {
+            format!(
+                "[FRAME]\nstream_index=1\npts={pts}\nduration=1000\nsample_fmt=fltp\nnb_samples=1000\nchannels=2\nchannel_layout=stereo\n[/FRAME]\n"
+            )
+        };
+        let clean = first.clone() + &audio(0) + &audio(1000);
+        let check = |out: &str| verify_records(clean.as_bytes(), out.as_bytes(), &json, &json);
+        assert_eq!(check(&clean)?, 2);
+        assert!(check(&first).is_err());
+        assert!(check(&(first.clone() + &audio(0))).is_err());
+        assert!(check(&(first.clone() + &audio(0) + &audio(1050))).is_err());
+        assert!(check(&(first + &audio(0) + &audio(1000).replace("stereo", "mono"))).is_err());
+        Ok(())
+    }
+}

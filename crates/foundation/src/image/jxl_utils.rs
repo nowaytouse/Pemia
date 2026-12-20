@@ -29,7 +29,7 @@ fn first_nonempty_tool_line(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes)
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty())
+        .find(|line| !line.is_empty() && !line.starts_with("JPEG XL decoder v"))
         .unwrap_or("no diagnostic")
         .to_string()
 }
@@ -222,7 +222,10 @@ fn run_strict_jpeg_reconstruction(
         timings,
     )?;
     let explicit_diagnostic = djxl_diagnostic(&explicit);
-    if !djxl_rejected_explicit_reconstruction_option(&explicit_diagnostic) {
+    if explicit.status.success()
+        || explicit.status.code().is_none()
+        || !djxl_rejected_explicit_reconstruction_option(&explicit_diagnostic)
+    {
         return Ok((explicit, DjxlReconstructionMode::ExplicitFlag));
     }
 
@@ -402,6 +405,15 @@ pub fn probe_jpeg_reconstruction_eligibility(
             && !line.contains("not available")
     });
 
+    // A pixel-encoded JXL has no JPEG to reconstruct. Do not rely on a missing
+    // jxlinfo line alone: inspect the actual boxes before skipping the strict probe.
+    let has_jbrd = super::static_payload::has_jxl_box(path, *b"jbrd")
+        .map_err(|error| format!("JXL reconstruction box scan failed: {error}"))?;
+    if !has_jbrd && !advertises_reconstruction {
+        verify_jxl_pixel_health(path)?;
+        return Ok(JpegReconstructionEligibility::PixelOnly);
+    }
+
     let strict_output = crate::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
         "jxl_exact_reconstruction_probe",
         None,
@@ -414,6 +426,12 @@ pub fn probe_jpeg_reconstruction_eligibility(
         "strict JPEG reconstruction probe",
         &mut JpegReconstructionTimings::default(),
     )?;
+    if strict.status.code().is_none() {
+        return Err(format!(
+            "strict JPEG decoder terminated ({})",
+            strict.status
+        ));
+    }
     if djxl_completed_exact_jpeg_reconstruction(&strict) {
         let strict_output_len = strict_output
             .as_file()
@@ -449,28 +467,36 @@ pub fn probe_jpeg_reconstruction_eligibility(
         )
     };
 
+    verify_jxl_pixel_health(path)
+        .map_err(|error| format!("exact reconstruction failed ({strict_diagnostic}); {error}"))?;
+    Ok(JpegReconstructionEligibility::AdvertisedButRejected {
+        diagnostic: strict_diagnostic,
+    })
+}
+
+fn verify_jxl_pixel_health(path: &Path) -> Result<(), String> {
     let pixel_temp_dir = crate::media_conversion_gate::delivery_temp_dir_in_scratch_or_err(
         "jxl_pixel_reconstruction_probe",
         "mfb-jxl-pixel-",
     )
     .map_err(|error| format!("pixel reconstruction temp allocation failed: {error}"))?;
     let pixel_output = pixel_temp_dir.path().join("decoded.png");
-    let mut pixel_command = DjxlBuilder::new().input(path).output(&pixel_output).build();
+    let mut pixel_command = crate::DjxlBuilder::new()
+        .input(path)
+        .output(&pixel_output)
+        .build();
     let pixel = run_jxl_inspection(&mut pixel_command, "JXL pixel health probe")?;
     if !pixel.status.success() {
         return Err(format!(
-            "djxl rejected both exact reconstruction ({strict_diagnostic}) and pixel decode ({})",
+            "djxl pixel decode failed ({}): {}",
+            pixel.status,
             first_nonempty_tool_line(&pixel.stderr)
         ));
     }
-
-    if advertises_reconstruction {
-        Ok(JpegReconstructionEligibility::AdvertisedButRejected {
-            diagnostic: strict_diagnostic,
-        })
-    } else {
-        Ok(JpegReconstructionEligibility::PixelOnly)
+    if !std::fs::metadata(&pixel_output).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
+        return Err("djxl pixel decode produced no image".into());
     }
+    Ok(())
 }
 
 /// Extract ICC Profile from source image and return temp file path

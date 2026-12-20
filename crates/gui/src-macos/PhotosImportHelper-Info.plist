@@ -8,6 +8,7 @@
 <key>CFBundleExecutable</key><string>mfb-photos-import</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>$(MFB_VERSION)</string>
+<key>PemiaBuildRevision</key><string>unknown</string>
 <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>CFBundleVersion</key><string>$(MFB_VERSION)</string>

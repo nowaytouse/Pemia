@@ -22,7 +22,7 @@ pub const SKIP_EXTS: &[&str] = &[
     "json", "jsonl", "txt", "log", "md", "sqlite", "db", "sh", "py", "rs", "toml",
 ];
 
-pub const PURE_VIDEO_FORMATS: &[&str] = &["mp4", "mov", "mkv", "webm"];
+pub const PURE_VIDEO_FORMATS: &[&str] = &["mp4", "mov", "mkv", "webm", "avi"];
 
 pub const VID_STATIC_IGNORE_CLASSES: &[&str] =
     &["vid_static_single_frame", "vid_static_unknown_frames"];
@@ -57,18 +57,26 @@ fn read_prefix(path: &Path, limit: usize) -> Result<Vec<u8>> {
 }
 
 pub fn detect_true_format(path: &Path) -> Result<String> {
-    Ok(media_format_name(rust_detect_true_format(path)?))
+    media_format_name(path, rust_detect_true_format(path)?)
 }
 
 /// Detect a verification input without following a file symlink.
 pub fn detect_regular_media_format(path: &Path) -> Result<String> {
-    Ok(media_format_name(
+    media_format_name(
+        path,
         foundation::image::format_detect::detect_regular_file_format(path)?,
-    ))
+    )
 }
 
-fn media_format_name(kind: FormatKind) -> String {
-    match kind {
+fn media_format_name(path: &Path, kind: FormatKind) -> Result<String> {
+    // AVI has no FormatKind variant. Share the regular VID proof across
+    // the launcher, single-file inspection and final delivery inventory.
+    if kind == FormatKind::Unknown
+        && foundation::image::vid_delivery::lossless_mov::admit(path)? == Some(FormatKind::Unknown)
+    {
+        return Ok("avi".to_owned());
+    }
+    Ok(match kind {
         FormatKind::Jpeg => "jpeg".to_string(),
         FormatKind::Png => "png".to_string(),
         FormatKind::Heic => "heic".to_string(),
@@ -92,7 +100,7 @@ fn media_format_name(kind: FormatKind) -> String {
         FormatKind::Mkv => "mkv".to_string(),
         FormatKind::Webm => "webm".to_string(),
         FormatKind::Unknown => "unknown".to_string(),
-    }
+    })
 }
 
 pub fn is_animated_webp(path: &Path) -> Result<bool> {
@@ -221,9 +229,24 @@ pub fn is_animated_jxl(path: &Path) -> Result<bool> {
     Ok(parsed)
 }
 
+#[derive(Debug)]
+struct GifProbeFailure(String);
+
+impl std::fmt::Display for GifProbeFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GIF animation probe failed for {}", self.0)
+    }
+}
+
+#[must_use]
+pub fn content_probe_failure_code(error: &anyhow::Error) -> Option<&'static str> {
+    error.downcast_ref::<GifProbeFailure>()?;
+    foundation::media_meta_utils::gif_content_failure(error.downcast_ref::<std::io::Error>()?)
+}
+
 pub fn is_animated_gif(path: &Path) -> Result<bool> {
     foundation::media_meta_utils::gif_has_displayed_motion(path)
-        .with_context(|| format!("GIF animation probe failed for {}", path.display()))
+        .with_context(|| GifProbeFailure(path.display().to_string()))
 }
 
 pub fn true_format_owner(path: &Path, true_format: &str) -> Result<Option<String>> {
@@ -312,16 +335,17 @@ pub fn classify_media_owner(path: &Path) -> Result<Option<String>> {
 pub(crate) fn observe_scanned_media(
     path: &Path,
     metadata: &std::fs::Metadata,
-) -> Result<(foundation::batch::DiscoveredSource, Option<String>)> {
+) -> Result<(foundation::batch::DiscoveredSource, Result<Option<String>>)> {
     use foundation::batch::DiscoveredSource;
     if !classifiable_path(path) {
-        return Ok((DiscoveredSource::from_metadata(path, metadata)?, None));
+        return Ok((DiscoveredSource::from_metadata(path, metadata)?, Ok(None)));
     }
     let source = DiscoveredSource::from_media_metadata(path, metadata)?;
     let kind = source
         .observed_format()
         .context("missing scanned media format")?;
-    let owner = true_format_owner(path, &media_format_name(kind))?;
+    let read_path = source.resolved_path();
+    let owner = true_format_owner(read_path, &media_format_name(read_path, kind)?);
     Ok((source, owner))
 }
 
@@ -990,8 +1014,37 @@ pub fn is_video_like(path: &Path) -> Result<bool> {
     Ok(classify_media_owner(path)?.as_deref() == Some(PIPELINE_VIDEO))
 }
 
+pub const INVENTORY_REJECTED_PREFIX: &str = "INVENTORY_REJECTED ";
+pub const GIF_RECOVERED_PREFIX: &str = "GIF_RECOVERED ";
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InventoryRejection {
+    pub relative_path: String,
+    pub blake3: String,
+    pub reason: String,
+}
+
+#[derive(Default)]
+pub struct SessionRoutingEvidence {
+    pub routes: HashMap<String, String>,
+    pub rejected: HashMap<String, InventoryRejection>,
+    pub recovered_gifs: HashMap<String, String>,
+}
+
 pub fn load_session_routing(audit_paths: &[PathBuf]) -> Result<HashMap<String, String>> {
-    let mut routing = HashMap::new();
+    Ok(load_session_routing_evidence(audit_paths)?.routes)
+}
+
+fn valid_session_path(relative: &str) -> bool {
+    !relative.is_empty()
+        && Path::new(relative)
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+}
+
+pub fn load_session_routing_evidence(audit_paths: &[PathBuf]) -> Result<SessionRoutingEvidence> {
+    let mut evidence = SessionRoutingEvidence::default();
     for path in audit_paths {
         let resolved = path
             .canonicalize()
@@ -1016,6 +1069,43 @@ pub fn load_session_routing(audit_paths: &[PathBuf]) -> Result<HashMap<String, S
             } else {
                 line.as_str()
             };
+            if let Some(record) = event.strip_prefix(GIF_RECOVERED_PREFIX) {
+                let relative: String = serde_json::from_str(record)?;
+                let rejected = evidence
+                    .rejected
+                    .get(&relative)
+                    .filter(|r| r.reason.starts_with("gif_"))
+                    .context("missing rejected GIF observation for recovery")?;
+                evidence
+                    .recovered_gifs
+                    .insert(relative, rejected.blake3.clone());
+                continue;
+            }
+            if let Some(record) = event.strip_prefix(INVENTORY_REJECTED_PREFIX) {
+                let rejection: InventoryRejection =
+                    serde_json::from_str(record).with_context(|| {
+                        format!("invalid inventory rejection on line {}", index + 1)
+                    })?;
+                let relative = &rejection.relative_path;
+                anyhow::ensure!(
+                    valid_session_path(relative)
+                        && !rejection.reason.is_empty()
+                        && blake3::Hash::from_hex(&rejection.blake3)?.to_hex().as_str()
+                            == rejection.blake3,
+                    "invalid inventory rejection on line {}",
+                    index + 1
+                );
+                if let Some(previous) = evidence.rejected.get(relative) {
+                    anyhow::ensure!(
+                        previous == &rejection,
+                        "conflicting inventory rejections on line {}",
+                        index + 1
+                    );
+                } else {
+                    evidence.rejected.insert(relative.clone(), rejection);
+                }
+                continue;
+            }
             let Some((pipeline, relative)) = event
                 .strip_prefix("ROUTED pipeline=")
                 .and_then(|record| record.split_once(" path="))
@@ -1027,14 +1117,12 @@ pub fn load_session_routing(audit_paths: &[PathBuf]) -> Result<HashMap<String, S
                 PIPELINE_VIDEO | "vid" => PIPELINE_VIDEO,
                 _ => continue,
             };
-            if relative.is_empty()
-                || !Path::new(relative)
-                    .components()
-                    .all(|component| matches!(component, std::path::Component::Normal(_)))
-            {
+            if !valid_session_path(relative) {
                 continue;
             }
-            if let Some(previous) = routing.insert(relative.to_owned(), pipeline.to_owned())
+            if let Some(previous) = evidence
+                .routes
+                .insert(relative.to_owned(), pipeline.to_owned())
                 && previous != pipeline
             {
                 anyhow::bail!(
@@ -1044,7 +1132,14 @@ pub fn load_session_routing(audit_paths: &[PathBuf]) -> Result<HashMap<String, S
             }
         }
     }
-    Ok(routing)
+    anyhow::ensure!(
+        evidence
+            .rejected
+            .keys()
+            .all(|path| !evidence.routes.contains_key(path)),
+        "session both routed and rejected the same source"
+    );
+    Ok(evidence)
 }
 
 fn text_audit_fields(line: &str) -> Option<HashMap<&str, String>> {
@@ -1571,6 +1666,42 @@ mod tests {
     }
 
     #[test]
+    fn inventory_rejections_require_valid_unambiguous_session_evidence() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let audit = temporary.path().join("session.log");
+        let record = InventoryRejection {
+            relative_path: "nested/图 a\"\nclip.gif".into(),
+            blake3: "ab".repeat(32),
+            reason: "gif_invalid".into(),
+        };
+        let event = format!(
+            "{INVENTORY_REJECTED_PREFIX}{}",
+            serde_json::to_string(&record)?
+        );
+        let load = || load_session_routing_evidence(std::slice::from_ref(&audit));
+        crate::infra::log_paths::append_jsonl_audit_record(&audit, &event)?;
+        let evidence = load()?;
+        assert_eq!(evidence.rejected.get(&record.relative_path), Some(&record));
+        assert!(evidence.routes.is_empty());
+        let route = format_session_audit_routed(PIPELINE_IMAGE, &record.relative_path);
+        crate::infra::log_paths::append_jsonl_audit_record(&audit, &route)?;
+        assert!(load().is_err());
+        for invalid in [
+            "INVENTORY_REJECTED {}".to_owned(),
+            event.replace("nested/", "../"),
+            event.replace(&record.blake3, &record.blake3.to_uppercase()),
+            format!(
+                "{event}\n{}",
+                event.replace("gif_invalid", "gif_trailing_data")
+            ),
+        ] {
+            fs::write(&audit, invalid)?;
+            assert!(load().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn worker_audit_indexes_exact_scoped_paths_and_decodes_quoted_fields() -> Result<()> {
         let temporary = tempfile::tempdir()?;
         let root = temporary.path().canonicalize()?;
@@ -1663,6 +1794,52 @@ mod tests {
         let path = tempdir.path().join("unknown.xyz");
         fs::write(&path, b"some random data of unknown format").unwrap();
         assert_eq!(detect_true_format(&path).unwrap(), "unknown");
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg and ffprobe"]
+    fn lossless_avi_uses_vid_for_scan_and_final_verification() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let ffmpeg = foundation::common_utils::resolve_tool_path("ffmpeg").context("ffmpeg")?;
+        for (name, frames, expected) in [
+            ("motion.bin", "4", Some(PIPELINE_VIDEO)),
+            ("still.avi", "1", None),
+        ] {
+            let path = root.path().join(name);
+            let output = Command::new(&ffmpeg)
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=s=64x64:r=4",
+                    "-frames:v",
+                    frames,
+                    "-c:v",
+                    "ffv1",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-f",
+                    "avi",
+                ])
+                .arg(&path)
+                .output()?;
+            anyhow::ensure!(output.status.success(), "synthetic AVI generation failed");
+            let (_, owner) = observe_scanned_media(&path, &fs::metadata(&path)?)?;
+            let owner = owner?;
+            assert_eq!(owner.as_deref(), expected);
+            assert_eq!(classify_media_owner(&path)?.as_deref(), expected);
+            let format = detect_regular_media_format(&path)?;
+            assert_eq!(format, if expected.is_some() { "avi" } else { "unknown" });
+            assert!(!true_format_matches_processing_mode(
+                &path,
+                &format,
+                "images_only"
+            )?);
+        }
+        Ok(())
     }
 
     #[test]

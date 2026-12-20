@@ -7,15 +7,34 @@ use crate::unified_error::{ImgQualityError, Result};
 use std::{collections::BTreeMap, path::Path, process::Command, time::Duration};
 
 /// Called after the strict still-container/avifdec checks and before the
-/// post-probe source hash. Accept one image with optional straight alpha.
-pub(super) fn proven_static_compression(path: &Path, data: &[u8]) -> Result<CompressionType> {
+/// post-probe source hash. Only a simple image can prove pixel losslessness.
+pub(super) fn proven_static_compression(
+    path: &Path,
+    data: &[u8],
+    tiles: Vec<u32>,
+) -> Result<CompressionType> {
     let Some(ffmpeg) = resolve_tool_path(crate::constants::TOOL_FFMPEG) else {
         return Ok(CompressionType::Unknown);
     };
     if resolve_tool_path(crate::constants::TOOL_AVIFDEC).is_none() {
         return Ok(CompressionType::Unknown);
     }
-    let Some((item_ids, lossless_layout)) = simple_plane_ids(data)? else {
+    // Bound the number of temporary streams and decoder probes for a derived
+    // grid. Subsampled grids have already been decided without spawning FFmpeg.
+    let grid = !tiles.is_empty();
+    let (item_ids, lossless_layout) = if grid {
+        if tiles.len() > 16 {
+            tracing::debug!(
+                tile_count = tiles.len(),
+                "AVIF grid exceeds the frame inspection budget"
+            );
+            return Ok(CompressionType::Unknown);
+        }
+        (tiles, false)
+    } else if let Some(planes) = simple_plane_ids(data)? {
+        planes
+    } else {
+        tracing::debug!("AVIF item layout does not prove which coded planes to inspect");
         return Ok(CompressionType::Unknown);
     };
     // Select by HEIF item ID. Older demuxers which cannot expose an alpha
@@ -37,7 +56,7 @@ pub(super) fn proven_static_compression(path: &Path, data: &[u8]) -> Result<Comp
         ])
         .arg(crate::safe_path_arg(path).as_ref());
     let mut streams = Vec::with_capacity(item_ids.len());
-    for id in item_ids {
+    for id in &item_ids {
         let target = scratch.path().join(format!("{id}.obu"));
         extract
             .arg("-map")
@@ -55,6 +74,10 @@ pub(super) fn proven_static_compression(path: &Path, data: &[u8]) -> Result<Comp
         )
     };
     if !run(&mut extract)?.status.success() {
+        tracing::debug!(
+            ?item_ids,
+            "AVIF coded streams could not be isolated by item ID"
+        );
         return Ok(CompressionType::Unknown);
     }
     let mut all_lossless = true;
@@ -85,12 +108,24 @@ pub(super) fn proven_static_compression(path: &Path, data: &[u8]) -> Result<Comp
                 "-",
             ]))?;
         if !output.status.success() {
+            tracing::debug!(
+                item_id = item_ids[index],
+                "AVIF frame header inspection failed"
+            );
             return Ok(CompressionType::Unknown);
         }
         let trace = String::from_utf8_lossy(&output.stderr);
         let (frames, fields) = trace_fields(&trace);
+        let lossy = frame_trace_lossy(frames, &fields);
+        tracing::debug!(item_id = item_ids[index], grid, frames,
+            base_q_idx = ?fields.get("base_q_idx"), lossy, "AVIF frame inspection");
+        if grid && lossy {
+            // One quantized constituent proves loss. Never infer a lossless
+            // assembled image from the absence of a quantized tile.
+            return Ok(CompressionType::Lossy);
+        }
         all_lossless &= frame_trace_lossless(frames, &fields, index > 0);
-        any_lossy |= frame_trace_lossy(frames, &fields);
+        any_lossy |= lossy;
     }
     if any_lossy {
         Ok(CompressionType::Lossy)
@@ -205,10 +240,14 @@ fn frame_trace_lossy(frames: usize, fields: &BTreeMap<&str, Option<&str>>) -> bo
 /// quantizer deltas, segment overrides, super-resolution or synthesized grain.
 fn frame_trace_lossless(frames: usize, fields: &BTreeMap<&str, Option<&str>>, alpha: bool) -> bool {
     let is = |name: &str, value: &str| fields.get(name) == Some(&Some(value));
+    let inactive = |enabled: &str, used: &str| {
+        (is(enabled, "0") && !fields.contains_key(used)) || (is(enabled, "1") && is(used, "0"))
+    };
     if frames != 1
         || !is("still_picture", "1")
-        || !is("enable_superres", "0")
-        || !is("film_grain_params_present", "0")
+        || !inactive("enable_superres", "use_superres")
+        || !inactive("film_grain_params_present", "apply_grain")
+        || fields.contains_key("delta_q_present")
         || !is("base_q_idx", "0")
         || !is("segmentation_enabled", "0")
         || !is("delta_q_y_dc.delta_coded", "0")
@@ -216,28 +255,76 @@ fn frame_trace_lossless(frames: usize, fields: &BTreeMap<&str, Option<&str>>, al
         return false;
     }
     if is("mono_chrome", "1") {
-        return is("color_range", "1");
+        return is("color_range", "1")
+            && !is("seq_profile", "1")
+            && !fields.contains_key("delta_q_u_dc.delta_coded");
     }
     // BT.709 primaries + sRGB transfer + identity matrix imply full range
     // and no subsampling; AV1 omits the color_range bit in that branch.
     let implicit_rgb = is("color_primaries", "1")
         && is("transfer_characteristics", "13")
         && is("matrix_coefficients", "0");
+    // Profile 1 omits mono_chrome. A missing or contradictory signalled
+    // field must never be interpreted as an implied zero.
+    let rgb = if is("seq_profile", "1") {
+        !fields.contains_key("mono_chrome")
+    } else {
+        is("mono_chrome", "0")
+    };
+    let separate = is("separate_uv_delta_q", "1");
+    let v_coded = fields.contains_key("delta_q_v_dc.delta_coded")
+        || fields.contains_key("delta_q_v_ac.delta_coded");
     !alpha
+        && rgb
         && is("matrix_coefficients", "0")
         && (implicit_rgb
             || (is("color_range", "1") && (is("seq_profile", "1") || is("subsampling_x", "0"))))
         && is("delta_q_u_dc.delta_coded", "0")
         && is("delta_q_u_ac.delta_coded", "0")
-        && (is("separate_uv_delta_q", "0")
-            || is("diff_uv_delta", "0")
-            || (is("delta_q_v_dc.delta_coded", "0") && is("delta_q_v_ac.delta_coded", "0")))
+        && if separate && is("diff_uv_delta", "1") {
+            is("delta_q_v_dc.delta_coded", "0") && is("delta_q_v_ac.delta_coded", "0")
+        } else {
+            !v_coded
+                && ((separate && is("diff_uv_delta", "0"))
+                    || (is("separate_uv_delta_q", "0") && !fields.contains_key("diff_uv_delta")))
+        }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{frame_trace_lossy, trace_fields};
     use crate::ToolBuilder;
+
+    #[test]
+    fn lossless_requires_consistent_chroma_and_frame_controls() {
+        let mut fields = [
+            "segmentation_enabled",
+            "base_q_idx",
+            "delta_q_y_dc.delta_coded",
+            "delta_q_u_dc.delta_coded",
+            "delta_q_u_ac.delta_coded",
+            "matrix_coefficients",
+            "enable_superres",
+            "film_grain_params_present",
+            "separate_uv_delta_q",
+        ]
+        .into_iter()
+        .map(|key| (key, Some("0")))
+        .collect::<std::collections::BTreeMap<_, _>>();
+        for key in ["seq_profile", "still_picture", "color_range"] {
+            fields.insert(key, Some("1"));
+        }
+        assert!(super::frame_trace_lossless(1, &fields, false));
+        fields.insert("enable_superres", Some("1"));
+        assert!(!super::frame_trace_lossless(1, &fields, false));
+        fields.insert("use_superres", Some("0"));
+        assert!(super::frame_trace_lossless(1, &fields, false));
+        fields.insert("delta_q_v_dc.delta_coded", Some("1"));
+        assert!(!super::frame_trace_lossless(1, &fields, false));
+        fields.remove("delta_q_v_dc.delta_coded");
+        fields.insert("diff_uv_delta", None);
+        assert!(!super::frame_trace_lossless(1, &fields, false));
+    }
 
     #[test]
     fn oriented_avif_accepts_lossy_frame_proof_without_admitting_a_flattened_lossless_copy()
@@ -276,9 +363,81 @@ mod tests {
                 String::from_utf8_lossy(&run.stderr)
             );
             assert_eq!(
-                super::proven_static_compression(&avif, &std::fs::read(&avif)?)?,
+                super::proven_static_compression(&avif, &std::fs::read(&avif)?, Vec::new())?,
                 expected
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn avif_grid_checks_the_referenced_tiles_before_admission() -> anyhow::Result<()> {
+        use super::CompressionType;
+        use crate::image::modern_lossy_static::scan_fast_img_static_candidates;
+        let root = tempfile::tempdir()?;
+        let png = root.path().join("source.png");
+        image::RgbImage::from_fn(256, 256, |x, y| {
+            image::Rgb([x.to_le_bytes()[0], y.to_le_bytes()[0], 100])
+        })
+        .save(&png)?;
+        for (yuv, quality, expected) in [
+            ("420", 70, CompressionType::Lossy),
+            ("444", 70, CompressionType::Lossy),
+            ("444", 100, CompressionType::Unknown),
+        ] {
+            let path = root.path().join(format!("grid-{yuv}-{quality}.avif"));
+            let run = crate::AvifencBuilder::new()
+                .jobs("1")
+                .speed(8)
+                .quality(quality)
+                .yuv(yuv)
+                .arg("--grid")
+                .arg("2x2")
+                .input(&png)
+                .output(&path)
+                .build()
+                .output()?;
+            anyhow::ensure!(
+                run.status.success(),
+                "synthetic AVIF grid encode failed: {}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            let bytes = std::fs::read(&path)?;
+            let (header, tiles) = crate::image_formats::avif::compression_evidence(&bytes, &path)?;
+            assert_eq!(tiles.len(), 4);
+            assert_eq!(
+                header,
+                if yuv == "420" {
+                    CompressionType::Lossy
+                } else {
+                    CompressionType::Unknown
+                }
+            );
+            let scan = scan_fast_img_static_candidates(root.path(), std::slice::from_ref(&path))?;
+            assert!(scan.probe_failures.is_empty(), "{:?}", scan.probe_failures);
+            assert!(scan.lossless_sources.is_empty());
+            assert_eq!(
+                scan.candidates.len(),
+                usize::from(expected == CompressionType::Lossy)
+            );
+            assert_eq!(
+                scan.retained.len(),
+                usize::from(expected == CompressionType::Unknown)
+            );
+            if yuv == "420" {
+                // Replace the second tile ID with a duplicate of the first.
+                let mut malformed = bytes;
+                let ids = malformed
+                    .windows(4)
+                    .position(|part| part == b"dimg")
+                    .unwrap()
+                    + 8;
+                malformed.copy_within(ids..ids + 2, ids + 2);
+                assert_eq!(
+                    crate::image_formats::avif::classify_compression(&malformed, &path)?,
+                    CompressionType::Unknown
+                );
+            }
         }
         Ok(())
     }

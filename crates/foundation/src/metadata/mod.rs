@@ -26,6 +26,7 @@ mod gif_xmp;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+mod mov_xmp;
 #[cfg(target_os = "macos")]
 mod network;
 mod output_audit;
@@ -36,6 +37,39 @@ mod windows;
 mod xmp_preview;
 mod xmp_sidecar_index;
 pub use xmp_preview::compare_xmp_document_ids;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum OriginalXmpError {
+    DamagedGif,
+    PsdConflict,
+}
+
+impl OriginalXmpError {
+    pub(crate) fn from_io(error: &std::io::Error) -> Option<Self> {
+        error.get_ref()?.downcast_ref::<Self>().copied()
+    }
+
+    pub(crate) const fn failure(self) -> (&'static str, &'static str) {
+        match self {
+            Self::DamagedGif => (
+                "gif_xmp_damaged",
+                "GIF XMP packet cannot be verified. Merging could discard embedded fields. Original GIF and XMP sidecar retained",
+            ),
+            Self::PsdConflict => (
+                "psd_xmp_conflict",
+                "Embedded PSD XMP differs from its sidecar. Both originals retained",
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for OriginalXmpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.failure().1)
+    }
+}
+
+impl std::error::Error for OriginalXmpError {}
 
 /// Both relationship previews use the remaining inspection budget and disable
 /// executable `ExifTool` configuration before passing any arguments.
@@ -74,20 +108,222 @@ pub use delivery_policy::{
 };
 pub use exif::preserve_internal;
 
+// Preserve atom IDs that FFmpeg recognizes and short dates such as a year alone.
+pub(crate) const QUICKTIME_TEXT_COPY: &[&str] = &[
+    "--ItemList:Description",
+    "-ItemList:ID-desc:Description<ItemList:ID-desc:Description",
+    "-ItemList:ID-a9des:Description<ItemList:ID-a9des:Description",
+    "-ItemList:ID-dscp:Description<ItemList:ID-dscp:Description",
+    "-ItemList:ContentCreateDate#<ItemList:ContentCreateDate#",
+    "-UserData:ContentCreateDate#<UserData:ContentCreateDate#",
+];
+
+const MAX_ADDITIONAL_PNG_FIELDS: usize = 128;
+
+// ExifTool distinguishes this PNG keyword from its own diagnostic field.
+fn png_text_tag(keyword: &str) -> &str {
+    match keyword {
+        "Warning" => "PNGWarning",
+        other => other,
+    }
+}
+
+// Keep unknown simple keywords in the same namespace as known literal PNG text.
+// Only bounded identifiers can enter the ExifTool schema. Values stay in the file.
+fn additional_png_text_fields(path: &std::path::Path) -> std::io::Result<Vec<(String, String)>> {
+    use std::io::Read;
+    let mut fields = std::collections::BTreeMap::new();
+    crate::image::png_validation::inspect_chunks(path, |kind, len, reader| {
+        if matches!(kind, b"tEXt" | b"zTXt" | b"iTXt") {
+            let mut buf = [0u8; 80];
+            let n = usize::try_from(len.min(80)).unwrap_or(80);
+            reader.read_exact(&mut buf[..n])?;
+            reader.seek_relative(-i64::from(len.min(80)))?;
+            if let Some(end) = buf[..n].iter().position(|&b| b == 0)
+                && end > 0
+                && buf[..end]
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                && let Ok(tag) = std::str::from_utf8(&buf[..end]).map(png_text_tag)
+                && !PNG_TO_XMP
+                    .iter()
+                    .any(|(key, _)| key[4..].eq_ignore_ascii_case(tag))
+            {
+                fields.insert(format!("PNG:{tag}"), format!("XMP-pemiaPNG:Text{tag}Value"));
+                if fields.len() > MAX_ADDITIONAL_PNG_FIELDS {
+                    return Err(crate::unified_error::ImgQualityError::AnalysisError(
+                        "Too many distinct PNG text fields for a verified XMP copy".into(),
+                    ));
+                }
+            }
+        }
+        Ok(false)
+    })
+    .map_err(std::io::Error::other)?;
+    Ok(fields.into_iter().collect())
+}
+
 // JXL has no PNG text chunks. Use writable XMP properties for equivalent data.
 const PNG_TO_XMP: &[(&str, &str)] = &[
     ("PNG:CreationTime", "XMP-xmp:CreateDate"),
     ("PNG:Software", "XMP-xmp:CreatorTool"),
+    (
+        "PNG:SignificantBits",
+        "XMP-pemiaPNG:TextSignificantBitsValue",
+    ),
     ("PNG:Title", "XMP-dc:Title"),
+    ("PNG:Description", "XMP-dc:Description"),
+    ("PNG:Author", "XMP-dc:Creator"),
+    ("PNG:Copyright", "XMP-dc:Rights"),
+    ("PNG:Comment", "XMP-exif:UserComment"),
     ("PNG:Source", "XMP-dc:Source"),
+    // These are literal PNG text keywords. They must never set EXIF orientation or pixel layout.
+    (
+        "PNG:EXIFOrientation",
+        "XMP-pemiaPNG:TextEXIFOrientationValue",
+    ),
+    ("PNG:Datecreate", "XMP-pemiaPNG:TextDatecreateValue"),
+    ("PNG:Datemodify", "XMP-pemiaPNG:TextDatemodifyValue"),
+    ("PNG:Datetimestamp", "XMP-pemiaPNG:TextDatetimestampValue"),
+    ("PNG:Parameters", "XMP-pemiaPNG:TextParametersValue"),
+    ("PNG:Disclaimer", "XMP-pemiaPNG:TextDisclaimerValue"),
+    (
+        "PNG:ThumbDocumentPages",
+        "XMP-pemiaPNG:TextThumbDocumentPagesValue",
+    ),
+    (
+        "PNG:ThumbImageHeight",
+        "XMP-pemiaPNG:TextThumbImageHeightValue",
+    ),
+    (
+        "PNG:ThumbImageWidth",
+        "XMP-pemiaPNG:TextThumbImageWidthValue",
+    ),
+    ("PNG:ThumbMTime", "XMP-pemiaPNG:TextThumbMTimeValue"),
+    ("PNG:ThumbMimetype", "XMP-pemiaPNG:TextThumbMimetypeValue"),
+    ("PNG:ThumbSize", "XMP-pemiaPNG:TextThumbSizeValue"),
+    ("PNG:ThumbURI", "XMP-pemiaPNG:TextThumbURIValue"),
+    ("PNG:PNGWarning", "XMP-pemiaPNG:TextPNGWarningValue"),
+    ("PNG:Unknown", "XMP-pemiaPNG:TextUnknownValue"),
+    ("PNG:ExifMake", "XMP-pemiaPNG:TextExifMakeValue"),
+    ("PNG:ExifModel", "XMP-pemiaPNG:TextExifModelValue"),
+    (
+        "PNG:ExifExifVersion",
+        "XMP-pemiaPNG:TextExifExifVersionValue",
+    ),
+    (
+        "PNG:ExifFlashPixVersion",
+        "XMP-pemiaPNG:TextExifFlashPixVersionValue",
+    ),
+    (
+        "PNG:ExifComponentsConfiguration",
+        "XMP-pemiaPNG:TextExifComponentsConfigurationValue",
+    ),
+    ("PNG:ExifGamma", "XMP-pemiaPNG:TextExifGammaValue"),
+    (
+        "PNG:ExifYCbCrPositioning",
+        "XMP-pemiaPNG:TextExifYCbCrPositioningValue",
+    ),
+    ("PNG:ExifColorSpace", "XMP-pemiaPNG:TextExifColorSpaceValue"),
+    (
+        "PNG:ExifDateTimeOriginal",
+        "XMP-pemiaPNG:TextExifDateTimeOriginalValue",
+    ),
+    ("PNG:ExifDateTime", "XMP-pemiaPNG:TextExifDateTimeValue"),
+    (
+        "PNG:ExifUserComment",
+        "XMP-pemiaPNG:TextExifUserCommentValue",
+    ),
+    (
+        "PNG:ExifImageLength",
+        "XMP-pemiaPNG:TextExifImageLengthValue",
+    ),
+    ("PNG:ExifImageWidth", "XMP-pemiaPNG:TextExifImageWidthValue"),
+    (
+        "PNG:ExifLightSource",
+        "XMP-pemiaPNG:TextExifLightSourceValue",
+    ),
+    ("PNG:ExifSoftware", "XMP-pemiaPNG:TextExifSoftwareValue"),
+    (
+        "PNG:ExifSubSecTimeOriginal",
+        "XMP-pemiaPNG:TextExifSubSecTimeOriginalValue",
+    ),
+    (
+        "PNG:ExifImageUniqueID",
+        "XMP-pemiaPNG:TextExifImageUniqueIDValue",
+    ),
+    (
+        "PNG:Iccmanufacturer",
+        "XMP-pemiaPNG:TextIccmanufacturerValue",
+    ),
+    ("PNG:Iccmodel", "XMP-pemiaPNG:TextIccmodelValue"),
+    (
+        "PNG:ExifDateTimeDigitized",
+        "XMP-pemiaPNG:TextExifDateTimeDigitizedValue",
+    ),
+    ("PNG:Camera", "XMP-pemiaPNG:TextCameraValue"),
+    (
+        "PNG:CyclesViewLayerrender_time",
+        "XMP-pemiaPNG:TextCyclesViewLayerrender_timeValue",
+    ),
+    (
+        "PNG:CyclesViewLayersamples",
+        "XMP-pemiaPNG:TextCyclesViewLayersamplesValue",
+    ),
+    (
+        "PNG:CyclesViewLayersynchronization_time",
+        "XMP-pemiaPNG:TextCyclesViewLayersynchronization_timeValue",
+    ),
+    (
+        "PNG:CyclesViewLayertotal_time",
+        "XMP-pemiaPNG:TextCyclesViewLayertotal_timeValue",
+    ),
+    ("PNG:Date", "XMP-pemiaPNG:TextDateValue"),
+    ("PNG:File", "XMP-pemiaPNG:TextFileValue"),
+    ("PNG:Frame", "XMP-pemiaPNG:TextFrameValue"),
+    ("PNG:RenderTime", "XMP-pemiaPNG:TextRenderTimeValue"),
+    ("PNG:Scene", "XMP-pemiaPNG:TextSceneValue"),
+    ("PNG:Time", "XMP-pemiaPNG:TextTimeValue"),
+    ("PNG:Extras", "XMP-pemiaPNG:TextExtrasValue"),
+    ("PNG:Postprocessing", "XMP-pemiaPNG:TextPostprocessingValue"),
+    ("PNG:Icccopyright", "XMP-pemiaPNG:TextIcccopyrightValue"),
+    ("PNG:Iccdescription", "XMP-pemiaPNG:TextIccdescriptionValue"),
+    (
+        "PNG:Generation_time",
+        "XMP-pemiaPNG:TextGeneration_timeValue",
+    ),
+    ("PNG:GenerationTime", "XMP-pemiaPNG:TextGenerationTimeValue"),
+    (
+        "PNG:ExifExifImageLength",
+        "XMP-pemiaPNG:TextExifExifImageLengthValue",
+    ),
+    (
+        "PNG:ExifExifImageWidth",
+        "XMP-pemiaPNG:TextExifExifImageWidthValue",
+    ),
+    ("PNG:ExifExifOffset", "XMP-pemiaPNG:TextExifExifOffsetValue"),
+    (
+        "PNG:ExifPhotometricInterpretation",
+        "XMP-pemiaPNG:TextExifPhotometricInterpretationValue",
+    ),
 ];
 
 pub(crate) const MICROSOFT_PHOTO_URI_WARNING: &str =
     "[minor] Fixed incorrect URI for xmlns:MicrosoftPhoto";
 
+pub(crate) const APNG_AFTER_IDAT_WARNING: &str =
+    "[minor] Text/EXIF chunk(s) found after APNG IDAT (may be ignored by some readers)";
 pub(crate) const PNG_AFTER_IDAT_WARNING: &str =
     "[minor] Text/EXIF chunk(s) found after PNG IDAT (may be ignored by some readers)";
 pub(crate) const DOCUMENT_ANCESTORS_LIMIT_WARNING: &str = "[Minor] Extracted only 1000 photoshop:DocumentAncestors items. Ignore minor errors to extract all";
+
+// Only the maker-note directory offsets are suspect. Delivery still requires identical EXIF.
+pub(crate) fn maker_note_offset_warning(message: &str) -> bool {
+    message
+        .strip_prefix("[minor] Possibly incorrect maker notes offsets (fix by ")
+        .and_then(|s| s.strip_suffix("?)"))
+        .is_some_and(|offset| offset.parse::<i32>().is_ok())
+}
 
 /// `ExifTool` coalesces identical diagnostics by appending an occurrence count.
 pub(crate) fn exiftool_warning_text(warning: &str) -> &str {
@@ -128,9 +364,22 @@ pub(crate) fn verify_output_embedded_metadata_with_explicit_xmp(
 ) -> io::Result<()> {
     output_audit::verify_output_embedded_metadata_with_explicit_xmp(src, xmp, dst)
 }
+
+// The MP4 and MOV are compared before an optional XMP merge. Sidecars
+// are verified independently against the final transport or copied locally.
+pub(crate) fn verify_remux_metadata(src: &Path, dst: &Path) -> io::Result<()> {
+    output_audit::verify_output_embedded_metadata_with_discovery(
+        src,
+        dst,
+        MetadataOutputPolicy::PreserveSource,
+        &|_| Ok(None),
+    )
+    .map(|_| ())
+}
+
 pub use output_audit::{
     MetadataOutputPolicy, OutputMetadataAudit, embedded_metadata_is_clear,
-    has_embedded_icc_profile, verify_output_embedded_metadata,
+    has_embedded_icc_profile, quicktime_mux_args, verify_output_embedded_metadata,
 };
 
 /// Measure the file emitted by `ExifTool` after removing all embedded metadata.
@@ -1445,6 +1694,7 @@ struct JxlBoxSpan {
     box_size: u64,
     payload_offset: u64,
     payload_size: u64,
+    compressed: bool,
 }
 
 struct AppendableJxlContainer {
@@ -1656,13 +1906,23 @@ fn validate_appendable_jxl_container(path: &Path) -> io::Result<AppendableJxlCon
                 format!("invalid JXL box boundary in {}", path.display()),
             ));
         }
+        let compressed = header[4..8] == *b"brob";
+        let mut kind = [header[4], header[5], header[6], header[7]];
+        if compressed {
+            if box_size - header_size < 4 {
+                return Err(io::Error::other("Truncated JXL compressed box type"));
+            }
+            file.read_exact(&mut kind)?;
+        }
+        let prefix = header_size + if compressed { 4 } else { 0 };
         let span = JxlBoxSpan {
             box_offset: offset,
             box_size,
-            payload_offset: offset + header_size,
-            payload_size: box_size - header_size,
+            payload_offset: offset + prefix,
+            payload_size: box_size - prefix,
+            compressed,
         };
-        if header[4..8] == *b"xml " {
+        if kind == *b"xml " {
             xml_box_count = xml_box_count
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("JXL XML box counter overflow"))?;
@@ -1759,6 +2019,56 @@ pub(crate) fn append_gain_map_to_jxl(dst: &Path, bundle: &[u8]) -> io::Result<()
     crate::io_utils::sync_committed_file_and_parent(dst)
 }
 
+// A brob-wrapped XML packet is the same carrier as plain XML. Never rewrite its JBRD-owned bytes.
+fn jxl_xml_hash(path: &Path, packet: JxlBoxSpan) -> io::Result<String> {
+    use brotli_decompressor::{BrotliDecompressStream, BrotliResult, BrotliState, StandardAlloc};
+    if !packet.compressed {
+        return blake3_file_span(path, packet.payload_offset, packet.payload_size);
+    }
+    let mut file = std::fs::File::open(path)?;
+    file.seek(SeekFrom::Start(packet.payload_offset))?;
+    let mut input = file.take(packet.payload_size);
+    let mut state = BrotliState::new_strict(StandardAlloc {}, StandardAlloc {}, StandardAlloc {});
+    let mut hasher = blake3::Hasher::new();
+    let (mut buffer, mut decoded) = ([0u8; 16384], [0u8; 16384]);
+    let (mut available, mut offset, mut total) = (0, 0, 0);
+    loop {
+        if available == 0 && input.limit() > 0 {
+            available = input.read(&mut buffer)?;
+            if available == 0 {
+                return Err(io::Error::other("Truncated JXL compressed XMP payload"));
+            }
+            offset = 0;
+        }
+        let mut capacity = decoded.len();
+        let mut written = 0;
+        let result = BrotliDecompressStream(
+            &mut available,
+            &mut offset,
+            &buffer,
+            &mut capacity,
+            &mut written,
+            &mut decoded,
+            &mut total,
+            &mut state,
+        );
+        if total as u64 > XMP_OVERLAY_MAX_BYTES {
+            return Err(io::Error::other(
+                "Decoded JXL XMP exceeds the archive safety limit",
+            ));
+        }
+        hasher.update(&decoded[..written]);
+        match result {
+            BrotliResult::ResultSuccess if available == 0 && input.limit() == 0 => {
+                return Ok(hasher.finalize().to_hex().to_string());
+            }
+            BrotliResult::NeedsMoreInput if input.limit() > 0 => {}
+            BrotliResult::NeedsMoreOutput if written > 0 => {}
+            _ => return Err(io::Error::other("Invalid or incomplete compressed JXL XMP")),
+        }
+    }
+}
+
 fn jxl_last_xml_payload_matches(
     path: &Path,
     container: &AppendableJxlContainer,
@@ -1768,6 +2078,9 @@ fn jxl_last_xml_payload_matches(
     let Some(last_xml) = container.last_xml else {
         return Ok(false);
     };
+    if last_xml.compressed {
+        return Ok(jxl_xml_hash(path, last_xml)? == blake3_open_file_hash(xmp)?);
+    }
     if last_xml.payload_size != payload_size {
         return Ok(false);
     }
@@ -1985,7 +2298,7 @@ pub(crate) fn verify_jxl_xmp_digest_custody(
     let packet = container.last_xml.ok_or_else(|| {
         io::Error::other("recorded JXL has no final XMP overlay; sidecar custody is unknown")
     })?;
-    if blake3_file_span(dst, packet.payload_offset, packet.payload_size)? != expected_packet
+    if jxl_xml_hash(dst, packet)? != expected_packet
         || blake3_file_hash(dst)? != expected_output
         || jxl_file_identity(dst)? != before
     {
@@ -2025,7 +2338,7 @@ fn append_xmp_overlay(xmp_path: &Path, dst: &Path, effort_hash: Option<&str>) ->
             let packet = container
                 .last_xml
                 .ok_or_else(|| io::Error::other("Missing XMP overlay"))?;
-            if blake3_file_span(dst, packet.payload_offset, packet.payload_size)? != expected {
+            if jxl_xml_hash(dst, packet)? != expected {
                 return Err(io::Error::other(
                     "Existing XMP overlay differs from the search packet",
                 ));
@@ -2047,7 +2360,7 @@ fn append_xmp_overlay(xmp_path: &Path, dst: &Path, effort_hash: Option<&str>) ->
     let original_jbrd_hash = jxl_box_hash(dst, container.jbrd)?;
     let original_xmp_hash = container
         .last_xml
-        .map(|span| blake3_file_span(dst, span.payload_offset, span.payload_size))
+        .map(|span| jxl_xml_hash(dst, span))
         .transpose()?;
     // Hash the already-open descriptor rather than reopening the path. If a
     // sidecar is concurrently replaced, the audit hash still describes the
@@ -2305,10 +2618,20 @@ pub fn find_aae_sidecar(src: &Path) -> io::Result<Option<PathBuf>> {
     scan_adjacent_sidecars(src, false, true)?.aae
 }
 
+pub(crate) fn sidecar_key(value: &str) -> String {
+    use unicode_normalization::UnicodeNormalization as _;
+    let lower = value.to_lowercase();
+    if lower.is_ascii() {
+        lower
+    } else {
+        lower.nfc().collect()
+    }
+}
+
 fn aae_source_stem(src: &Path) -> io::Result<String> {
     src.file_stem()
         .and_then(|value| value.to_str())
-        .map(str::to_lowercase)
+        .map(sidecar_key)
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -2322,7 +2645,7 @@ pub(crate) fn aae_candidate_key(path: &Path) -> Option<String> {
         .filter(|ext| ext.eq_ignore_ascii_case("aae"))
         .and_then(|_| path.file_stem())
         .and_then(|stem| stem.to_str())
-        .map(str::to_lowercase)
+        .map(sidecar_key)
 }
 
 /// Compute where an AAE sidecar belongs after conversion.
@@ -2998,6 +3321,36 @@ pub fn preserve_directory_with_log(base_dir: &Path, output_dir: &Path) -> io::Re
 pub type DirectoryTimestampsMap =
     std::collections::HashMap<std::path::PathBuf, (filetime::FileTime, filetime::FileTime)>;
 
+/// Snapshot only ancestors of selected inputs, including the source root.
+/// # Errors
+/// Rejects paths outside the input tree and linked or missing directories.
+pub fn save_delivery_ancestors<'a>(
+    root: &Path,
+    files: impl IntoIterator<Item = &'a Path>,
+) -> io::Result<DirectoryTimestampsMap> {
+    let mut saved = DirectoryTimestampsMap::new();
+    for file in files {
+        let relative = file.strip_prefix(root).map_err(io::Error::other)?;
+        crate::pipeline::verification::validate_no_symlink_components(root, relative)
+            .map_err(io::Error::other)?;
+        for parent in relative.ancestors().skip(1) {
+            let path = root.join(parent);
+            if saved.contains_key(&path) {
+                break;
+            }
+            let meta = require_existing_directory(&path, "delivery ancestor")?;
+            saved.insert(
+                path,
+                (
+                    filetime::FileTime::from_system_time(meta.accessed()?),
+                    filetime::FileTime::from_system_time(meta.modified()?),
+                ),
+            );
+        }
+    }
+    Ok(saved)
+}
+
 /// Returns an `io::Result` if saving fails.
 pub fn save_directory_timestamps(dir: &Path) -> io::Result<DirectoryTimestampsMap> {
     use std::collections::HashMap;
@@ -3672,73 +4025,63 @@ fn copy_supplemental_xattrs(src: &Path, dst: &Path) -> io::Result<()> {
     })
 }
 
-/// Fallback: try exiv2 to merge XMP into the destination (exiv2 -i expects
-/// sidecar named \\<stem\\>.xmp beside image). Returns true if exiv2 merge
-/// succeeded. No fake success; only when exiv2 actually succeeds do we return
-/// true.
-fn try_merge_xmp_exiv2(xmp_path: &Path, dst: &Path) -> bool {
-    let Some(parent) = dst.parent() else {
-        return false;
-    };
-    let Some(stem_raw) = dst.file_stem() else {
-        return false;
-    };
-    let stem = stem_raw.to_string_lossy();
-    let sidecar_for_exiv2 = parent.join(format!("{stem}.xmp"));
-    if sidecar_for_exiv2 == *xmp_path {
-        return false;
+// Never borrow the destination's .xmp name, even for a temporary file.
+fn try_merge_xmp_exiv2(xmp_path: &Path, dst: &Path) -> io::Result<()> {
+    let mut packet = crate::io_utils::open_regular_nofollow(xmp_path)?;
+    let length = validate_xmp_preview_document(&mut packet, xmp_path)?;
+    let mut expected = Vec::new();
+    (&mut packet).take(length).read_to_end(&mut expected)?;
+    if crate::numeric_cast::usize_to_u64(expected.len()) != length {
+        return Err(io::Error::other("XMP changed during validation"));
     }
-    if let Err(e) = std::fs::copy(xmp_path, &sidecar_for_exiv2) {
-        crate::media_conversion_gate::delivery_metadata_path_audit(
-            "delivery_metadata_xmp",
-            dst,
-            format!(
-                "Failed to prepare temporary XMP sidecar for exiv2 fallback (xmp={}, dst={}): {}",
-                xmp_path.display(),
-                dst.display(),
-                e
-            ),
-        );
-        return false;
-    }
-    let out = crate::tool_builders::Exiv2Builder::new()
-        .arg("-ix")
-        .input(dst)
-        .build()
-        .output();
-    let ok = match &out {
-        Ok(out) if out.status.success() => true,
-        Ok(out) => {
-            crate::media_conversion_gate::delivery_metadata_path_audit(
-                "delivery_metadata_xmp",
-                dst,
-                format!(
-                    "Metadata Audit: exiv2 returned non-zero exit code during XMP harvest for \
-                     {dst_display}: {stderr}",
-                    dst_display = dst.display(),
-                    stderr = String::from_utf8_lossy(&out.stderr).trim(),
-                ),
-            );
-            false
+    let run = |arg: &str, input: Option<std::fs::File>| {
+        let mut command = crate::tool_builders::Exiv2Builder::new()
+            .arg(arg)
+            .input(dst)
+            .build();
+        if let Some(file) = input {
+            command.stdin(file);
         }
-        Err(err) => {
-            crate::media_conversion_gate::delivery_metadata_path_audit(
-                "delivery_metadata_xmp",
-                dst,
-                format!(
-                    "Failed to launch exiv2 for XMP fallback (dst={}): {}",
-                    dst.display(),
-                    err
-                ),
-            );
-            false
-        }
+        // Diagnostic capture normalizes line endings. Compare the actual packet bytes.
+        let (process, stdout) =
+            crate::process_runner::ManagedProcess::spawn_captured_binary_stdout(&mut command)
+                .map_err(io::Error::other)?;
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(move || {
+                let mut bytes = Vec::new();
+                stdout.take(length + 1).read_to_end(&mut bytes)?;
+                Ok(bytes)
+            });
+            let output = process
+                .wait_liveness_timeout(
+                    std::time::Duration::from_secs(15),
+                    std::time::Duration::from_secs(90),
+                    "XMP fallback",
+                )
+                .map_err(io::Error::other)?;
+            if !output.status.success() || !output.stderr.trim().is_empty() {
+                return Err(io::Error::other("Exiv2 XMP command failed"));
+            }
+            reader
+                .join()
+                .map_err(|_| io::Error::other("XMP reader stopped"))?
+        })
     };
-    crate::media_conversion_gate::delivery_remove_file_or_audit(
-        "metadata_exiv2_sidecar",
-        &sidecar_for_exiv2,
-    );
-    ok
+    let existing = run("-pX", None)?;
+    if existing == expected {
+        return Ok(());
+    }
+    if !existing.is_empty() {
+        return Err(io::Error::other(
+            "refusing to replace existing embedded XMP",
+        ));
+    }
+    packet.rewind()?;
+    run("-iX-", Some(packet))?;
+    if run("-pX", None)? != expected {
+        return Err(io::Error::other("embedded XMP differs from the sidecar"));
+    }
+    Ok(())
 }
 
 /// Returns whether Exiv2 may be used after the primary XMP merge failed.
@@ -3756,7 +4099,12 @@ fn exiv2_xmp_fallback_allowed(dst: &Path) -> io::Result<bool> {
             dst.display()
         ))
     })?;
-    Ok(!crate::xmp_merger::xmp_rewrite_requires_immutable_container(format))
+    Ok(
+        !crate::xmp_merger::xmp_rewrite_requires_immutable_container(format)
+            && crate::xmp_merger::protected_container_reason(dst, format)
+                .map_err(io::Error::other)?
+                .is_none(),
+    )
 }
 
 fn merge_xmp_sidecar(src: &Path, dst: &Path) -> io::Result<bool> {
@@ -3822,14 +4170,8 @@ fn merge_xmp_sidecar(src: &Path, dst: &Path) -> io::Result<bool> {
             } else {
                 tracing::warn!(error = %err_str, "ExifTool XMP merge failed; trying Exiv2");
             }
-            let fallback_ok = try_merge_xmp_exiv2(&xmp, dst);
-            if fallback_ok {
-                crate::log_info!(
-                    crate::infra::static_logs::messages::LABEL_METADATA,
-                    crate::infra::static_logs::messages::MSG_METADATA_XMP_FALLBACK_SUCCESS
-                );
-                Ok(())
-            } else {
+            let fallback = try_merge_xmp_exiv2(&xmp, dst);
+            if let Err(error) = fallback {
                 if crate::progress_mode::has_log_file() && !format_unsupported {
                     crate::log_info!(
                         crate::infra::static_logs::messages::LABEL_METADATA,
@@ -3837,10 +4179,16 @@ fn merge_xmp_sidecar(src: &Path, dst: &Path) -> io::Result<bool> {
                     );
                 }
                 Err(io::Error::other(format!(
-                    "Failed to merge XMP sidecar {} into {}: {err_str}; exiv2 fallback failed",
+                    "Failed to merge XMP sidecar {} into {}: {err_str}; exiv2 fallback failed: {error}",
                     xmp.display(),
                     dst.display()
                 )))
+            } else {
+                crate::log_info!(
+                    crate::infra::static_logs::messages::LABEL_METADATA,
+                    crate::infra::static_logs::messages::MSG_METADATA_XMP_FALLBACK_SUCCESS
+                );
+                Ok(())
             }
         });
         result
@@ -3868,31 +4216,21 @@ pub(crate) fn xmp_candidate_key(path: &Path) -> Option<String> {
         // replacing invalid bytes with a visible Unicode character.
         return None;
     };
-    Some(candidate_stem.to_lowercase())
+    Some(sidecar_key(candidate_stem))
 }
 
 pub(crate) fn xmp_source_names(src: &Path) -> io::Result<(String, String)> {
-    let stem = src
-        .file_stem()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "XMP source has no supported file stem",
-            )
-        })?
-        .to_lowercase();
-    let full_name = src
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "XMP source has no supported file name",
-            )
-        })?
-        .to_lowercase();
-    Ok((stem, full_name))
+    let key = |name: Option<&std::ffi::OsStr>| {
+        name.and_then(|value| value.to_str())
+            .map(sidecar_key)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "XMP source has no supported file name",
+                )
+            })
+    };
+    Ok((key(src.file_stem())?, key(src.file_name())?))
 }
 
 /// Find a unique adjacent XMP candidate using supported stem or compound names.

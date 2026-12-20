@@ -36,12 +36,12 @@
 //! - **TIFF**: Compression tag (259) across ALL IFDs; JPEG (6,7)→lossy,
 //!   others→lossless. Supports both standard TIFF and `BigTIFF` (0x002B). No
 //!   tag → assumed lossless.
-//! - **AVIF**: every av1C record must prove 4:2:0/4:2:2 before a lossy verdict;
-//!   4:4:4/monochrome remains unknown because pixel format does not prove AV1
-//!   quantization state. Err when required structure is missing/malformed.
-//! - **HEIC**: every hvcC record must prove 4:2:0/4:2:2, or a sole RExt/SCC
-//!   record must prove PPS bypass disabled. Monochrome/4:4:4 with bypass
-//!   permission remains unknown. Err when hvcC is malformed.
+//! - **AVIF**: check the primary image or all referenced grid tiles for shared
+//!   4:2:0/4:2:2 chroma evidence. For simple stills, inspect the coded AV1 planes
+//!   before deciding on 4:4:4 or monochrome. Never infer losslessness from depth.
+//! - **HEIC**: require matching hvcC and SPS chroma and depth on the primary
+//!   item or its tiles. Subsampling or disabled PPS bypass can prove loss.
+//!   Permission to bypass quantization alone cannot prove losslessness.
 //! - **JXL**: Container jbrd box→JPEG-reconstruction semantics; VarDCT/XYB
 //!   and jxlinfo-confirmed Modular lossy→lossy; hedged "possibly lossless"
 //!   Modular streams remain unknown.
@@ -136,6 +136,35 @@ pub fn open_image_with_limits(path: &Path) -> Result<DynamicImage> {
     }
 
     Ok(img)
+}
+
+/// Decode one complete GIF frame without discarding the transparent palette RGB.
+/// Unsupported canvas and container semantics return `None`.
+pub fn open_lossless_gif_frame(path: &Path) -> Result<Option<DynamicImage>> {
+    let scan = crate::media_meta_utils::scan_gif_headers(path)?;
+    crate::media_meta_utils::gif_has_displayed_motion(path)?;
+    if scan.frame_count != 1 || scan.needs_original_container {
+        return Ok(None);
+    }
+    let mut options = gif::DecodeOptions::new();
+    options.set_color_output(gif::ColorOutput::RGBA);
+    options.check_frame_consistency(true);
+    options.check_lzw_end_code(true);
+    let mut decoder = options
+        .read_info(std::io::BufReader::new(std::fs::File::open(path)?))
+        .map_err(|e| ImgQualityError::AnalysisError(format!("GIF decode failed: {e}")))?;
+    let (width, height) = (decoder.width(), decoder.height());
+    let frame = decoder
+        .read_next_frame()
+        .map_err(|e| ImgQualityError::AnalysisError(format!("GIF decode failed: {e}")))?
+        .ok_or_else(|| ImgQualityError::AnalysisError("GIF has no frame".into()))?;
+    if frame.left != 0 || frame.top != 0 || frame.width != width || frame.height != height {
+        return Ok(None);
+    }
+    let image =
+        image::RgbaImage::from_raw(u32::from(width), u32::from(height), frame.buffer.to_vec())
+            .ok_or_else(|| ImgQualityError::AnalysisError("Invalid GIF raster".into()))?;
+    Ok(Some(DynamicImage::ImageRgba8(image)))
 }
 
 pub(super) fn open_image_with_limits_without_png_heuristic(path: &Path) -> Result<DynamicImage> {
@@ -966,6 +995,13 @@ fn isobmff_confirmed_static_only(path: &Path) -> Result<bool> {
     if is_isobmff_animated_sequence(path)? {
         return Ok(false);
     }
+    if super::special_media::heif_has_multiple_assets(
+        &super::modern_lossy_static::read_static_probe_input(path)?,
+    )
+    .map_err(|error| ImgQualityError::AnalysisError(error.to_string()))?
+    {
+        return Ok(false);
+    }
     if crate::ffprobe::isobmff_cover_stream_ambiguous(path) {
         return Ok(false);
     }
@@ -1500,13 +1536,7 @@ pub fn detect_compression(format: &DetectedFormat, path: &Path) -> Result<Compre
                 crate::constants::MAX_IMAGE_ANALYSIS_FILE_SIZE,
             )
             .map_err(|e| ImgQualityError::AnalysisError(e.to_string()))?;
-            let data = std::fs::read(path)?;
-
-            if crate::image_formats::webp::is_animated_from_bytes(&data) {
-                return detect_webp_animation_compression(&data);
-            }
-
-            let is_lossless = crate::image_formats::webp::is_lossless_from_bytes(&data)?;
+            let is_lossless = crate::image_formats::webp::is_lossless(path)?;
             Ok(if is_lossless {
                 CompressionType::Lossless
             } else {
@@ -2419,7 +2449,10 @@ struct PngQuantizationWeights {
     heuristic: f64,
 }
 
-fn decompress_png_text_bounded(data: &[u8], remaining_budget: &mut usize) -> Result<Vec<u8>> {
+pub(super) fn decompress_png_text_bounded(
+    data: &[u8],
+    remaining_budget: &mut usize,
+) -> Result<Vec<u8>> {
     let allowed = *remaining_budget;
     let read_limit = u64::try_from((*remaining_budget).saturating_add(1)).map_err(|error| {
         ImgQualityError::AnalysisError(format!(
@@ -3677,14 +3710,7 @@ pub fn detect_image(path: &Path) -> Result<DetectionResult> {
         }
         DetectedFormat::WebP => {
             precision.bit_depth = Some(8);
-            let data = std::fs::read(path)?;
-            if crate::image_formats::webp::is_animated_from_bytes(&data) {
-                let comp = detect_webp_animation_compression(&data)?;
-                precision.is_lossless_deterministic = comp == CompressionType::Lossless;
-            } else {
-                precision.is_lossless_deterministic =
-                    crate::image_formats::webp::is_lossless_from_bytes(&data)?;
-            }
+            precision.is_lossless_deterministic = crate::image_formats::webp::is_lossless(path)?;
         }
         DetectedFormat::JPEG => {
             precision.bit_depth = match crate::conversion::jpeg_precision_from_header(path) {
@@ -4269,16 +4295,6 @@ pub(crate) fn synthetic_two_frame_apng_for_test() -> Vec<u8> {
 // Enhanced Format-Specific Lossless Detection
 // ============================================================================
 
-/// Detect WebP animated compression by traversing all ANMF (animation frame)
-/// chunks.
-fn detect_webp_animation_compression(data: &[u8]) -> Result<CompressionType> {
-    if crate::image_formats::webp::detect_webp_animation_is_lossless(data)? {
-        Ok(CompressionType::Lossless)
-    } else {
-        Ok(CompressionType::Lossy)
-    }
-}
-
 /// Detect TIFF compression type — traverses ALL IFDs. Supports both standard
 /// TIFF and `BigTIFF`.
 fn detect_tiff_compression(path: &Path) -> Result<CompressionType> {
@@ -4297,7 +4313,7 @@ pub(super) fn detect_avif_compression(
     validated_static: bool,
 ) -> Result<CompressionType> {
     let data = super::modern_lossy_static::read_static_probe_input(path)?;
-    let header = crate::image_formats::avif::classify_compression(&data, path)?;
+    let (header, tiles) = crate::image_formats::avif::compression_evidence(&data, path)?;
     // A metadata-only buffer can describe chroma, but contains no frame to inspect.
     if header != CompressionType::Unknown
         || ![*b"mdat", *b"idat"]
@@ -4317,7 +4333,7 @@ pub(super) fn detect_avif_compression(
             super::format_detect::FormatKind::Avif,
         )?;
     }
-    let codec = super::avif_lossless::proven_static_compression(path, &data)?;
+    let codec = super::avif_lossless::proven_static_compression(path, &data, tiles)?;
     // The delivery scan already rehashes admitted sources. Bind a standalone
     // verdict to the bytes the external frame probes were asked to inspect too.
     if !validated_static
@@ -4334,13 +4350,7 @@ pub(super) fn detect_avif_compression(
 
 /// Detect HEIC/HEIF compression from positive codec evidence.
 fn detect_heic_compression(path: &Path) -> Result<CompressionType> {
-    crate::common_utils::validate_file_size_limit(
-        path,
-        crate::constants::IMAGE_ANALYSIS_FILE_SIZE_LIMIT,
-    )
-    .map_err(|e| ImgQualityError::AnalysisError(e.to_string()))?;
-
-    let data = std::fs::read(path)?;
+    let data = super::modern_lossy_static::read_static_probe_input(path)?;
     crate::image_heic_analysis::classify_heic_compression(&data, path)
 }
 

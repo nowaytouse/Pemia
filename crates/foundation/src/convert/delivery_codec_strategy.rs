@@ -47,6 +47,13 @@ use crate::video_explorer::gpu_coarse_search::{
 };
 use crate::video_explorer::{ExploreResult, VideoEncoder};
 
+mod advanced_scope;
+pub use advanced_scope::{
+    AdvancedRegularPolicy, OriginalProbe, RegularScope, advanced_allows_lossy,
+    advanced_regular_policy, check_advanced_overwrite, covered_by_regular, exclude_regular,
+    probe_original, regular_coverage,
+};
+
 /// Committed default video delivery codec (HEVC).
 pub const DEFAULT_DELIVERY_CODEC: SelectedCodec = SelectedCodec::Hevc;
 
@@ -115,7 +122,51 @@ pub fn resolve_cli_img_static_delivery(
     ImgStaticDelivery::parse_cli_label(label).map_err(anyhow::Error::msg)
 }
 
-/// Original resources handled by Fast VID without encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegularLocalDestination {
+    Adjacent,
+    InPlace,
+}
+
+/// Check the GUI's selected destination against the route at the execution boundary.
+/// Older direct callers have no separate GUI selection, but conflicting local routes still fail.
+///
+/// # Errors
+/// Returns an error if the configured destination disagrees with the requested worker.
+pub fn check_photos_intent(import: bool) -> Result<()> {
+    let actual = if import { "photos" } else { "local" };
+    if let Some(requested) = std::env::var_os("PEMIA_DELIVERY_INTENT") {
+        anyhow::ensure!(
+            requested == actual,
+            "PEMIA_DELIVERY_MISMATCH: configured destination={} executable route={actual}; processing stopped before delivery",
+            match requested.to_str() {
+                Some("photos") => "photos",
+                Some("local") => "local",
+                _ => "invalid",
+            }
+        );
+    }
+    anyhow::ensure!(
+        !import || RegularLocalDestination::requested()?.is_none(),
+        "PEMIA_DELIVERY_MISMATCH: Photos and a local destination were both requested"
+    );
+    Ok(())
+}
+
+impl RegularLocalDestination {
+    /// # Errors
+    /// Reject an unrecognized delivery choice before opening an output.
+    pub fn requested() -> Result<Option<Self>> {
+        match std::env::var_os("PEMIA_REGULAR_LOCAL_DESTINATION").as_deref() {
+            None => Ok(None),
+            Some(value) if value == "adjacent" => Ok(Some(Self::Adjacent)),
+            Some(value) if value == "in-place" => Ok(Some(Self::InPlace)),
+            Some(_) => anyhow::bail!("invalid regular local delivery destination"),
+        }
+    }
+}
+
+/// Regular VID selection, including legacy original-only checkpoints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FastVidOriginal {
     AppleVid,
@@ -137,9 +188,9 @@ impl FastVidOriginal {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::AppleVid => "GIF / HEVC MOV",
+            Self::AppleVid => "GIF / HEVC hvc1 (MOV/MP4) / lossless MOV",
             Self::AnimatedGif => "GIF",
-            Self::HevcMov => "HEVC MOV",
+            Self::HevcMov => "HEVC hvc1 (MOV/MP4)",
         }
     }
 
@@ -186,7 +237,7 @@ pub enum DeliveryProduct {
 #[must_use]
 pub fn vid_run_routing_summary(codec: SelectedCodec) -> String {
     format!(
-        "per-file: loop_intent→GIF? → skip rules → {} delivery (lossless archival→{} MKV today)",
+        "Loop inference disabled. Preserve native GIFs. Apple GIF conversion requires verified infinite playback. Video delivery: {} (lossless archive: {} MKV)",
         codec.delivery_label_prefix(),
         SelectedCodec::Hevc.delivery_label_prefix()
     )
@@ -350,7 +401,7 @@ pub fn build_video_convert_options(flags: &RunDeliveryFlags) -> ConvertOptions {
 
     ConvertOptions {
         flags: convert_flags,
-        size_tolerance_bytes: crate::constants::DEFAULT_SIZE_TOLERANCE_BYTES,
+        size_tolerance_bytes: crate::exploration_policy::configured_size_tolerance_bytes(),
         output_dir: flags.output_dir.clone(),
         base_dir: flags.base_dir.clone(),
         codec: flags.codec,

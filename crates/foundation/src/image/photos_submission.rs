@@ -82,7 +82,7 @@ fn intents_for_entries(
     entries: &[PhotosImportPendingEntry],
     kind: PhotosSubmissionKind,
     backend: &PhotosSubmissionBackend,
-    enriched: Option<&BTreeMap<String, (String, String, String)>>,
+    enriched: Option<&super::StagedOriginals>,
 ) -> Result<Vec<PhotosSubmissionIntent>> {
     entries
         .iter()
@@ -92,7 +92,7 @@ fn intents_for_entries(
             {
                 if delivered != &entry.blake3_entry.out {
                     return Err(ImgQualityError::AnalysisError(format!(
-                        "Photos submission XMP delivery identity differs for {}",
+                        "Photos submission staged delivery identity differs for {}",
                         entry.source_rel
                     )));
                 }
@@ -120,7 +120,7 @@ pub(super) fn record_native(
     entries: &[PhotosImportPendingEntry],
     request: &serde_json::Value,
     kind: PhotosSubmissionKind,
-    enriched: Option<&BTreeMap<String, (String, String, String)>>,
+    enriched: Option<&super::StagedOriginals>,
 ) -> Result<()> {
     let build = || -> anyhow::Result<Vec<PhotosSubmissionIntent>> {
         anyhow::ensure!(
@@ -225,7 +225,7 @@ pub(super) fn prepare_applescript(
     marker: &mut WorkingCopyMarker,
     entries: &[PhotosImportPendingEntry],
     kind: PhotosSubmissionKind,
-    enriched: Option<&BTreeMap<String, (String, String, String)>>,
+    enriched: Option<&super::StagedOriginals>,
 ) -> Result<Vec<AppleScriptSubmissionPermit>> {
     require_library_space(marker.photos_library_path.as_deref(), entries)?;
     prepare_applescript_with(marker, entries, kind, enriched, write_marker_atomic)
@@ -237,7 +237,7 @@ pub(super) fn uncertainty_matches(
     marker: &WorkingCopyMarker,
     intent: &PhotosSubmissionIntent,
     entry: &PhotosImportPendingEntry,
-    enriched: Option<&BTreeMap<String, (String, String, String)>>,
+    enriched: Option<&super::StagedOriginals>,
 ) -> bool {
     let source_blake3 = enriched
         .and_then(|proofs| proofs.get(&entry.source_rel))
@@ -291,7 +291,7 @@ fn prepare_applescript_with(
     marker: &mut WorkingCopyMarker,
     entries: &[PhotosImportPendingEntry],
     kind: PhotosSubmissionKind,
-    enriched: Option<&BTreeMap<String, (String, String, String)>>,
+    enriched: Option<&super::StagedOriginals>,
     persist: impl FnOnce(&WorkingCopyMarker) -> std::io::Result<()>,
 ) -> Result<Vec<AppleScriptSubmissionPermit>> {
     if entries.is_empty() {
@@ -667,7 +667,7 @@ mod tests {
         };
         let mut enriched = BTreeMap::from([(
             "image.heic".into(),
-            (source_hash.clone(), output_hash.clone(), xmp_hash),
+            (source_hash.clone(), output_hash.clone(), Some(xmp_hash)),
         )]);
         let intents = intents_for_entries(
             &marker,

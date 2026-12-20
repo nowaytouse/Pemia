@@ -29,7 +29,7 @@ jobs:
 
       - name: Install Rust toolchain
         id: rust-toolchain
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: aarch64-apple-darwin
@@ -107,7 +107,11 @@ jobs:
           CODESIGN_IDENTITY: "-"
         run: |
           set -euo pipefail
-          cargo run --locked --release -p dev --bin smart_build -- --gui
+          rev=$(cat .github/smart-build-revision)
+          [[ "$rev" =~ ^[0-9a-f]{40}$ ]]
+          cargo install --locked --git https://github.com/nowaytouse/smart-build.git --rev "$rev" --root "$RUNNER_TEMP/smart-build" smart-build
+          "$RUNNER_TEMP/smart-build/bin/smart-build"
+          "$RUNNER_TEMP/smart-build/bin/smart-build" --check
           codesign --verify --deep --strict Pemia.app
           ARCHIVE="Pemia-${GITHUB_REF_NAME}-macos-arm64.zip"
           ditto -c -k --sequesterRsrc --keepParent Pemia.app "$ARCHIVE"
@@ -183,6 +187,7 @@ jobs:
           ARCHS: arm64
         run: |
           set -euo pipefail
+          export PATH="$RUNNER_TEMP/smart-build/bin:$PATH"
           bash integrations/media-router/build-macos.sh "$RUNNER_TEMP/pemia-media-router"
           "$RUNNER_TEMP/pemia-media-router" --self-test
           ditto -c -k --keepParent "$RUNNER_TEMP/pemia-media-router" Pemia-FluxDown-macos-arm64.zip
@@ -240,7 +245,7 @@ jobs:
         run: ls -lh release-assets/
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
 
@@ -276,7 +281,7 @@ jobs:
           fi
 
       - name: Create / update GitHub Release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ github.ref_name }}
           name: ${{ github.ref_name }}

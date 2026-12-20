@@ -389,7 +389,7 @@ pub fn prune_empty_directories_within(
     root: &Path,
     candidates: &[PathBuf],
 ) -> std::io::Result<usize> {
-    prune_empty_directory_candidates_within(root, candidates, true, false)
+    prune_empty_directory_candidates_within(root, candidates, true, None)
 }
 
 /// Remove empty descendants below a controlled root while preserving the root.
@@ -404,7 +404,7 @@ pub fn prune_empty_descendants_within(
     root: &Path,
     candidates: &[PathBuf],
 ) -> std::io::Result<usize> {
-    prune_empty_directory_candidates_within(root, candidates, false, false)
+    prune_empty_directory_candidates_within(root, candidates, false, None)
 }
 
 /// Remove empty directories and genuine Finder metadata left behind after a
@@ -421,7 +421,7 @@ pub fn prune_delivered_directories_within(
     root: &Path,
     candidates: &[PathBuf],
 ) -> std::io::Result<usize> {
-    prune_empty_directory_candidates_within(root, candidates, true, true)
+    prune_delivered_directories_recorded(root, candidates, true, &mut Vec::new())
 }
 
 /// Equivalent to [`prune_delivered_directories_within`] while preserving the
@@ -434,14 +434,27 @@ pub fn prune_delivered_descendants_within(
     root: &Path,
     candidates: &[PathBuf],
 ) -> std::io::Result<usize> {
-    prune_empty_directory_candidates_within(root, candidates, false, true)
+    prune_delivered_directories_recorded(root, candidates, false, &mut Vec::new())
+}
+
+/// Record actual Finder file removals for the caller's enclosing timestamp check.
+///
+/// # Errors
+/// Returns an error under the same rules as [`prune_delivered_directories_within`].
+pub fn prune_delivered_directories_recorded(
+    root: &Path,
+    candidates: &[PathBuf],
+    remove_root: bool,
+    removed_files: &mut Vec<PathBuf>,
+) -> std::io::Result<usize> {
+    prune_empty_directory_candidates_within(root, candidates, remove_root, Some(removed_files))
 }
 
 fn prune_empty_directory_candidates_within(
     root: &Path,
     candidates: &[PathBuf],
     remove_root: bool,
-    remove_finder_metadata: bool,
+    mut finder_removals: Option<&mut Vec<PathBuf>>,
 ) -> std::io::Result<usize> {
     let invalid = |message: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, message);
     // Bounded post-delivery pruning still enforces the protected-root checks.
@@ -529,9 +542,14 @@ fn prune_empty_directory_candidates_within(
     let mut removed_paths = Vec::new();
     let cleanup = (|| -> std::io::Result<usize> {
         for directory in directories {
-            if remove_finder_metadata
+            if let Some(receipts) = &mut finder_removals
                 && let Some(path) = remove_finder_metadata_if_only_entry(&directory)?
             {
+                // The enclosing snapshot binds removals to the original, possibly aliased root.
+                let relative = path
+                    .strip_prefix(&canonical_root)
+                    .map_err(std::io::Error::other)?;
+                receipts.push(root.join(relative));
                 removed_paths.push(path);
             }
             match fs::remove_dir(&directory) {

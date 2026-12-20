@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+pub mod advanced;
+pub mod lossless_mov;
+
 /// A single eligible animation or movie. An existing target format is retained in place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
@@ -48,7 +51,9 @@ pub fn target(path: &Path, distribution: bool) -> Result<Option<Target>> {
             }
             animated
         }
-        FormatKind::Mov if distribution && crate::ffprobe::validate_hevc_quicktime_mov(path)? => {
+        FormatKind::Mov | FormatKind::Mp4
+            if distribution && crate::ffprobe::validate_hvc1_video(path)?.is_some() =>
+        {
             return Ok(Some(Target::Av1));
         }
         _ => false,
@@ -112,14 +117,18 @@ fn animation(
             &mut crate::io_utils::open_regular_nofollow(path)?,
             &mut header,
         )?;
-        ensure!(
-            header[24] <= 8
-                && !super::png_validation::has_matching_chunk(path, |chunk| matches!(
+        if header[24] > 8
+            || super::png_validation::has_matching_chunk(path, |chunk| {
+                matches!(
                     chunk,
-                    b"cICP" | b"gAMA" | b"cHRM" | b"iCCP"
-                ))?,
-            "extended color or high-depth APNG requires an independent color proof"
-        );
+                    b"cICP" | b"gAMA" | b"cHRM" | b"iCCP" | b"cLLI" | b"mDCV"
+                )
+            })?
+        {
+            return Err(
+                KeepSource("APNG bit depth or color fidelity cannot be verified after preprocessing. Original retained").into(),
+            );
+        }
         // Includes IEND, sequence order, acTL/fcTL consistency and every chunk CRC.
         ensure!(
             super::png_validation::parse_apng_animation(&fs::read(path)?)?.is_some(),
@@ -133,10 +142,9 @@ fn animation(
     } else {
         ImageReaderOptions::with_format(stream, format).into_reader()?
     };
-    ensure!(
-        !crate::metadata::has_embedded_icc_profile(path)?,
-        "embedded color profile requires an independent color proof"
-    );
+    if crate::metadata::has_embedded_icc_profile(path)? {
+        return Err(KeepSource("Animation has an embedded color profile that cannot be verified after conversion. Original retained").into());
+    }
     let repeats = if format == ImageFormat::Gif {
         match crate::media_meta_utils::scan_gif_headers(path)?.loop_count {
             Some(0) => None,
@@ -166,10 +174,9 @@ fn animation(
             "animation exceeds bounded verification workspace"
         );
         let (n, d) = frame.delay().numer_denom_ms();
-        ensure!(
-            n > 0 && d > 0 && n % d == 0,
-            "frame delay cannot be represented exactly in milliseconds"
-        );
+        if n == 0 || d == 0 || !n.is_multiple_of(d) {
+            return Err(KeepSource("Animation frame durations cannot be expressed as whole milliseconds. Original retained").into());
+        }
         frames.push(display_frame(frame.buffer(), n / d));
         visit(frames.len() - 1, frame)?;
     }
@@ -178,6 +185,131 @@ fn animation(
         "no displayed motion"
     );
     Ok(Timeline { repeats, frames })
+}
+
+/// Native playback evidence for the advanced encoder. An absent loop tag in a
+/// video probe is never treated as permission to add infinite playback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlatAnimation {
+    Other,
+    Retain(&'static str),
+    Infinite {
+        frames: usize,
+        frame_ticks: u64,
+        timescale: u64,
+    },
+}
+
+impl FlatAnimation {
+    #[must_use]
+    pub const fn retention(self) -> Option<&'static str> {
+        match self {
+            Self::Retain(reason) => Some(reason),
+            Self::Other | Self::Infinite { .. } => None,
+        }
+    }
+
+    /// GIF delays are whole centiseconds. Keep fractional source ticks for
+    /// video delivery and never round them to qualify a GIF.
+    #[must_use]
+    pub fn gif_delay_ms(self) -> Option<u32> {
+        let Self::Infinite {
+            frame_ticks,
+            timescale,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let ticks = frame_ticks.checked_mul(100)?;
+        if ticks == 0 || timescale == 0 || !ticks.is_multiple_of(timescale) {
+            return None;
+        }
+        Some(u32::from(u16::try_from(ticks / timescale).ok()?) * 10)
+    }
+
+    pub(super) fn verify_gif(self, path: &Path) -> Result<()> {
+        let Self::Infinite { frames, .. } = self else {
+            anyhow::bail!("Source has no verified infinite animation timeline");
+        };
+        let milliseconds = self.gif_delay_ms().context("Unrepresentable GIF delay")?;
+        let actual = animation(path, ImageFormat::Gif, |_, _| Ok(()))?;
+        ensure!(
+            actual.repeats.is_none()
+                && actual.frames.len() == frames
+                && actual.frames.iter().all(|f| f.milliseconds == milliseconds),
+            "GIF frame count, timing or repetitions differ from source"
+        );
+        Ok(())
+    }
+}
+
+/// # Errors
+/// Returns an error on unreadable media or an incomplete frame sequence.
+pub fn flat_animation_retention(path: &Path) -> Result<Option<&'static str>> {
+    Ok(flat_animation_playback(path)?.retention())
+}
+
+/// Generic video cannot prove finite repeats, varying delays or alpha. The
+/// exact GIF/AVIF route can still represent these when the final timeline matches.
+///
+/// # Errors
+/// Returns an error on unreadable media or an incomplete frame sequence.
+pub fn flat_animation_playback(path: &Path) -> Result<FlatAnimation> {
+    let format = match detect_regular_file_format(path)? {
+        FormatKind::Png if super::png_validation::is_apng_file(path)? => ImageFormat::Png,
+        FormatKind::WebP if crate::image_formats::webp::is_animated(path)? => ImageFormat::WebP,
+        FormatKind::Avif
+            if crate::image_detection::detect_animation(
+                path,
+                &crate::image_detection::DetectedFormat::AVIF,
+            )?
+            .0 =>
+        {
+            return flat_avif_playback(&avif_info(path)?);
+        }
+        _ => return Ok(FlatAnimation::Other),
+    };
+    let mut alpha = false;
+    let result = animation(path, format, |_, frame| {
+        alpha |= frame.buffer().pixels().iter().any(|p| p.0[3] != 255);
+        Ok(())
+    });
+    let timeline = match result {
+        Err(error) if error.is::<KeepSource>() => {
+            return Ok(FlatAnimation::Retain(error.downcast::<KeepSource>()?.0));
+        }
+        other => other?,
+    };
+    if alpha {
+        return Ok(FlatAnimation::Retain(
+            "Flat video cannot preserve animation transparency. Original retained",
+        ));
+    }
+    if timeline.repeats.is_some() {
+        return Ok(FlatAnimation::Retain(
+            "Ordinary video cannot preserve a finite loop count. Original retained",
+        ));
+    }
+    let milliseconds = timeline
+        .frames
+        .first()
+        .context("empty animation")?
+        .milliseconds;
+    if timeline
+        .frames
+        .iter()
+        .any(|f| f.milliseconds != milliseconds)
+    {
+        return Ok(FlatAnimation::Retain(
+            "Animation has variable frame durations. Original retained",
+        ));
+    }
+    Ok(FlatAnimation::Infinite {
+        frames: timeline.frames.len(),
+        frame_ticks: u64::from(milliseconds),
+        timescale: 1000,
+    })
 }
 
 fn png_frame(root: &Path, index: usize) -> PathBuf {
@@ -282,25 +414,101 @@ fn verify_animation(expected: &Timeline, output: &Path, target: Target, work: &P
     Ok(())
 }
 
-fn avif_timeline(path: &Path, work: &Path, source: bool) -> Result<Timeline> {
-    let info = run(
+fn avif_info(path: &Path) -> Result<String> {
+    run(
         tool("avifdec")?.args(["-j", "2", "--info"]).arg(path),
         "AVIF sequence inventory",
-    )?;
-    let field = |key: &str| {
-        info.lines()
-            .filter_map(|line| line.trim().strip_prefix("* ")?.split_once(':'))
-            .find_map(|(k, v)| (k.trim() == key).then_some(v.trim()))
-    };
-    ensure!(
-        field("Bit Depth") == Some("8")
-            && field("ICC Profile") == Some("Absent")
-            && field("Transformations") == Some("None")
-            && field("Gain map") == Some("Absent")
-            && matches!(field("Color Primaries"), Some("1" | "2"))
-            && matches!(field("Transfer Char."), Some("13" | "2")),
-        "unsupported AVIF depth, color, gain map or display transform"
-    );
+    )
+}
+
+fn avif_field<'a>(info: &'a str, key: &str) -> Option<&'a str> {
+    info.lines()
+        .filter_map(|line| line.trim().strip_prefix("* ")?.split_once(':'))
+        .find_map(|(k, v)| (k.trim() == key).then_some(v.trim()))
+}
+
+fn simple_avif_color(info: &str) -> bool {
+    avif_field(info, "Bit Depth") == Some("8")
+        && avif_field(info, "ICC Profile") == Some("Absent")
+        && avif_field(info, "Transformations") == Some("None")
+        && avif_field(info, "Gain map") == Some("Absent")
+        && matches!(avif_field(info, "Color Primaries"), Some("1" | "2"))
+        && matches!(avif_field(info, "Transfer Char."), Some("13" | "2"))
+}
+
+fn avif_timescale(info: &str) -> Result<u64> {
+    let timescale = info
+        .lines()
+        .filter_map(|line| {
+            line.trim()
+                .strip_prefix("* ")?
+                .split_once(" timescales per second,")
+        })
+        .find_map(|(number, _)| number.parse::<u64>().ok())
+        .context("missing AVIF timescale")?;
+    ensure!(timescale > 0, "invalid AVIF timescale");
+    Ok(timescale)
+}
+
+fn flat_avif_playback(info: &str) -> Result<FlatAnimation> {
+    if !simple_avif_color(info) || avif_field(info, "Alpha") != Some("Absent") {
+        return Ok(FlatAnimation::Retain(
+            "Animated AVIF transparency, color or display transforms cannot be verified. Original retained",
+        ));
+    }
+    if !avif_field(info, "Repeat Count").is_some_and(|v| v.eq_ignore_ascii_case("infinite")) {
+        return Ok(FlatAnimation::Retain(
+            "Animated AVIF loop count cannot be guaranteed. Original retained",
+        ));
+    }
+    let timescale = avif_timescale(info)?;
+    let mut frames = 0;
+    let mut frame_ticks = 0;
+    let mut next_pts = 0_u64;
+    for record in info
+        .lines()
+        .filter(|line| line.contains("* Decoded frame ["))
+    {
+        let duration = avif_ticks(record, "[duration ")?;
+        if !record.contains(&format!("Decoded frame [{frames}]"))
+            || avif_ticks(record, "[pts ")? != next_pts
+            || duration == 0
+            || (frames != 0 && frame_ticks != duration)
+        {
+            return Ok(FlatAnimation::Retain(
+                "Animated AVIF frame timing cannot be guaranteed. Original retained",
+            ));
+        }
+        next_pts = next_pts
+            .checked_add(duration)
+            .context("AVIF timestamp overflow")?;
+        frame_ticks = duration;
+        frames += 1;
+    }
+    ensure!(frames >= 2, "Animated AVIF frame sequence is incomplete");
+    Ok(FlatAnimation::Infinite {
+        frames,
+        frame_ticks,
+        timescale,
+    })
+}
+
+fn avif_ticks(record: &str, prefix: &str) -> Result<u64> {
+    let value = record
+        .split_once(prefix)
+        .and_then(|(_, v)| v.split_once('('))
+        .and_then(|(_, v)| v.split_once(" timescales)]"))
+        .context("invalid AVIF frame timestamp")?
+        .0;
+    Ok(value.parse()?)
+}
+
+fn avif_timeline(path: &Path, work: &Path, source: bool) -> Result<Timeline> {
+    let info = avif_info(path)?;
+    if !simple_avif_color(&info) {
+        return Err(KeepSource("AVIF bit depth, color, gain map or display transforms cannot be verified. Original retained").into());
+    }
+    let field = |key: &str| avif_field(&info, key);
     let (w, h) = field("Resolution")
         .and_then(|v| v.split_once('x'))
         .context("missing AVIF resolution")?;
@@ -312,16 +520,7 @@ fn avif_timeline(path: &Path, work: &Path, source: bool) -> Result<Timeline> {
         value if value.eq_ignore_ascii_case("infinite") => None,
         value => Some(value.parse()?),
     };
-    let timescale = info
-        .lines()
-        .filter_map(|line| {
-            line.trim()
-                .strip_prefix("* ")?
-                .split_once(" timescales per second,")
-        })
-        .find_map(|(number, _)| number.parse::<u64>().ok())
-        .context("missing AVIF timescale")?;
-    ensure!(timescale > 0, "invalid AVIF timescale");
+    let timescale = avif_timescale(&info)?;
     let records = info
         .lines()
         .filter(|line| line.contains("* Decoded frame ["))
@@ -345,17 +544,8 @@ fn avif_timeline(path: &Path, work: &Path, source: bool) -> Result<Timeline> {
     let mut frames = Vec::with_capacity(records.len());
     let mut next_pts = 0u64;
     for (i, record) in records.iter().enumerate() {
-        let ticks = |prefix: &str| -> Result<u64> {
-            let value = record
-                .split_once(prefix)
-                .and_then(|(_, v)| v.split_once('('))
-                .and_then(|(_, v)| v.split_once(" timescales)]"))
-                .context("invalid AVIF frame timestamp")?
-                .0;
-            Ok(value.parse()?)
-        };
-        let pts = ticks("[pts ")?;
-        let duration = ticks("[duration ")?;
+        let pts = avif_ticks(record, "[pts ")?;
+        let duration = avif_ticks(record, "[duration ")?;
         ensure!(
             record.contains(&format!("Decoded frame [{i}]")) && pts == next_pts && duration > 0,
             "AVIF frame timeline is not continuous"
@@ -384,6 +574,276 @@ fn avif_timeline(path: &Path, work: &Path, source: bool) -> Result<Timeline> {
     Ok(Timeline { repeats, frames })
 }
 
+/// Prefer `QuickTime` only when every original track, packet and display property
+/// can be verified. The caller owns the private staging directory.
+///
+/// # Errors
+/// Refuses a source that changed since admission, including during a failed attempt.
+pub fn prepare_hvc1_mov(
+    source: &Path,
+    expected: &str,
+    staged: &Path,
+    sidecar: Option<&Path>,
+) -> Result<Option<String>> {
+    use crate::common_utils::{UncachedVerificationScope, calculate_blake3_hash};
+    let _fresh = UncachedVerificationScope::new()?;
+    crate::batch_control::checkpoint()?;
+    let result = remux_hvc1(source, staged, sidecar);
+    crate::batch_control::checkpoint()?;
+    ensure!(
+        calculate_blake3_hash(source)? == expected,
+        "MP4 changed during MOV preparation"
+    );
+    match result {
+        Ok(hash) => {
+            tracing::info!(source_blake3 = expected, mov_blake3 = %hash, "VID hvc1 MP4 → MOV verified, all streams copied");
+            Ok(Some(hash))
+        }
+        Err(error) if error.is::<KeepSource>() => {
+            tracing::info!(reason = %error, "VID kept original MP4 because MOV equivalence was not established");
+            Ok(None)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "VID MOV preference unavailable, keeping the original MP4 container");
+            Ok(None)
+        }
+    }
+}
+
+fn mov_hdr(source: &Path) -> Result<bool> {
+    let (probe, reason) = crate::ffprobe::probe_presentation(source)?;
+    if let Some(reason) = reason {
+        return Err(KeepSource(reason).into());
+    }
+    if !probe.is_hdr() {
+        return Ok(false);
+    }
+    if crate::runtime_config::active().is_some_and(|config| !config.execution.special_media)
+        || probe.hdr.is_dolby_vision()
+        || probe.hdr.hdr10_plus
+        || probe.bit_depth != Some(10)
+        || probe.color_primaries.as_deref() != Some("bt2020")
+        || probe.color_space.as_deref() != Some("bt2020nc")
+        || !matches!(
+            probe.color_transfer.as_deref(),
+            Some(crate::constants::HDR_TRANSFER_PQ | crate::constants::HDR_TRANSFER_HLG)
+        )
+    {
+        return Err(KeepSource(super::special_media::HDR).into());
+    }
+    Ok(true)
+}
+
+fn remux_hvc1(source: &Path, staged: &Path, sidecar: Option<&Path>) -> Result<String> {
+    use crate::metadata::MetadataLayerOutcome;
+    let hdr = mov_hdr(source)?;
+    if hdr && sidecar.is_some() {
+        return Err(
+            KeepSource("HDR stream copy with an XMP sidecar requires original custody").into(),
+        );
+    }
+    if let Some(xmp) = sidecar
+        && let Some(reason) = super::special_media::sidecar_reason(xmp)?
+    {
+        return Err(KeepSource(reason).into());
+    }
+    crate::xmp_merger::check_mov_xmp_append(source)?;
+    ensure!(
+        crate::ffprobe::hvc1_container(source)? == Some(FormatKind::Mp4),
+        "expected hvc1 MP4"
+    );
+    let before = simple_movie(source)?;
+    let streams = before["streams"].as_array().context("MP4 missing tracks")?;
+    ensure!(
+        streams.iter().all(|s| s["codec_type"] == "audio"
+            || (s["codec_type"] == "video"
+                && s["codec_tag_string"] == "hvc1"
+                && s["disposition"]["attached_pic"] == 0))
+            && before["chapters"].as_array().is_some_and(Vec::is_empty),
+        "MP4 contains extra resources, cover art or chapters"
+    );
+    // The MOV muxer otherwise rescales low-frequency video clocks (e.g. 600 to 19200).
+    let timescale = streams
+        .iter()
+        .find(|track| track["codec_type"] == "video")
+        .and_then(|track| track["time_base"].as_str())
+        .and_then(|base| base.strip_prefix("1/"))
+        .and_then(|den| den.parse::<i32>().ok())
+        .filter(|den| *den > 0)
+        .context("Invalid MP4 video time base")?;
+    run(
+        tool("ffmpeg")?
+            .args(["-nostdin", "-v", "error", "-xerror", "-n", "-i"])
+            .arg(source)
+            .args([
+                "-map",
+                "0",
+                "-video_track_timescale",
+                &timescale.to_string(),
+                "-map_metadata:g",
+                "-1",
+                "-map_chapters",
+                "0",
+                "-c",
+                "copy",
+                "-fflags",
+                "+bitexact",
+                "-f",
+                "mov",
+            ])
+            .arg(staged),
+        "hvc1 packet copy into QuickTime MOV",
+    )?;
+    // MOV muxing normally relocates ItemList values into UserData and
+    // overwrites the encoder attribution. Restore the original tag groups once.
+    restore_mov_metadata(source, staged)?;
+    ensure!(
+        crate::ffprobe::hvc1_container(staged)? == Some(FormatKind::Mov),
+        "missing hvc1 QuickTime output"
+    );
+    verify_stream_copy(source, staged, &before, hdr)?;
+    let report = crate::metadata::preserve_filesystem_for_delivery(source, staged)?;
+    ensure!(
+        !matches!(report.timestamps, MetadataLayerOutcome::PartialAudit)
+            && !matches!(report.xattr, MetadataLayerOutcome::PartialAudit),
+        "MOV filesystem metadata incomplete"
+    );
+    crate::io_utils::sync_committed_file_and_parent(staged)?;
+    crate::common_utils::calculate_blake3_hash(staged)
+}
+
+fn restore_mov_metadata(source: &Path, staged: &Path) -> Result<()> {
+    run(
+        tool("exiftool")?
+            .args(["-config", "", "-overwrite_original", "-tagsfromfile"])
+            .arg(crate::path_safety::exiftool_source_path(source).as_ref())
+            .args(["-ItemList:all", "-Keys:all", "-UserData:all"])
+            .args(crate::metadata::QUICKTIME_TEXT_COPY)
+            .args([
+                "-QuickTime:CreateDate",
+                "-QuickTime:ModifyDate",
+                "-TrackCreateDate",
+                "-TrackModifyDate",
+                "-MediaCreateDate",
+                "-MediaModifyDate",
+            ])
+            .arg(staged),
+        "MOV archival metadata transfer",
+    )?;
+    Ok(())
+}
+
+pub(super) fn reverify_mov(source: &Path, output: &Path) -> Result<()> {
+    if lossless_mov::source_format(source)?.is_some() {
+        return lossless_mov::verify(source, output);
+    }
+    ensure!(
+        crate::ffprobe::hvc1_container(source)? == Some(FormatKind::Mp4)
+            && crate::ffprobe::hvc1_container(output)? == Some(FormatKind::Mov),
+        "MOV custody requires an hvc1 MP4 source and hvc1 MOV delivery"
+    );
+    verify_stream_copy(source, output, &simple_movie(source)?, mov_hdr(source)?)
+}
+
+fn verify_stream_copy(
+    source: &Path,
+    output: &Path,
+    before: &serde_json::Value,
+    hdr: bool,
+) -> Result<()> {
+    let after = simple_movie(output)?;
+    verify_mov_tracks(before, &after)?;
+    let hashes = tempfile::tempdir()?;
+    if movie_frame_hash(source, hashes.path(), "source.hash", true)?
+        != movie_frame_hash(output, hashes.path(), "mov.hash", true)?
+    {
+        return Err(mov_packet_difference(hashes.path())?.into());
+    }
+    if hdr {
+        super::special_media::verify_delivery(source, output, false)?;
+    } else {
+        crate::ffprobe::verify_movie_timeline(source, output, before, &after)?;
+    }
+    crate::metadata::verify_remux_metadata(source, output)?;
+    Ok(())
+}
+
+// Diagnostic only. Even a side-data-only difference can trim decoded audio.
+fn mov_packet_difference(work: &Path) -> Result<KeepSource> {
+    use std::io::BufRead;
+    let mut a = BufReader::new(fs::File::open(work.join("source.hash"))?);
+    let mut b = BufReader::new(fs::File::open(work.join("mov.hash"))?);
+    let (mut left, mut right) = (String::new(), String::new());
+    loop {
+        left.clear();
+        right.clear();
+        let n = a.read_line(&mut left)?;
+        let m = b.read_line(&mut right)?;
+        if n == 0 || m == 0 {
+            return Ok(KeepSource("MOV packet count or manifest differs"));
+        }
+        if left != right {
+            if left.starts_with('#') || right.starts_with('#') {
+                return Ok(KeepSource(
+                    "MOV codec configuration or stream header differs",
+                ));
+            }
+            let mut fields = right.trim_end().splitn(7, ',');
+            let field = left
+                .trim_end()
+                .splitn(7, ',')
+                .position(|s| Some(s) != fields.next());
+            return Ok(KeepSource(match field {
+                Some(0) => "MOV packet stream order differs",
+                Some(1..=3) => "MOV packet timestamps or duration differ",
+                Some(4..=5) => "MOV compressed packet bytes differ",
+                _ => "MOV packet side data differs",
+            }));
+        }
+    }
+}
+
+fn verify_mov_tracks(before: &serde_json::Value, after: &serde_json::Value) -> Result<()> {
+    let source = before["streams"].as_array().context("MP4 missing tracks")?;
+    let output = after["streams"].as_array().context("MOV missing tracks")?;
+    ensure!(
+        !source.is_empty() && source.len() == output.len(),
+        KeepSource("MOV track count changed")
+    );
+    for (a, b) in source
+        .iter()
+        .zip(output)
+        .chain(std::iter::once((&before["format"], &after["format"])))
+    {
+        for (key, value) in a.as_object().context("missing movie inventory")? {
+            if matches!(
+                key.as_str(),
+                "tags" | "filename" | "size" | "bit_rate" | "max_bit_rate" | "probe_score"
+            ) {
+                continue;
+            }
+            if b.get(key) != Some(value) {
+                return Err(anyhow::Error::new(KeepSource("MOV track property changed"))
+                    .context(format!("MOV track property changed: {key}")));
+            }
+        }
+        if let Some(tags) = a["tags"].as_object() {
+            for (key, value) in tags {
+                if !matches!(
+                    key.as_str(),
+                    "major_brand" | "compatible_brands" | "minor_version" | "vendor_id"
+                ) {
+                    ensure!(
+                        b["tags"].get(key) == Some(value),
+                        KeepSource("MOV metadata changed")
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn simple_movie(source: &Path) -> Result<serde_json::Value> {
     let data = run(
         tool("ffprobe")?
@@ -392,6 +852,7 @@ fn simple_movie(source: &Path) -> Result<serde_json::Value> {
                 "error",
                 "-show_streams",
                 "-show_chapters",
+                "-show_format",
                 "-print_format",
                 "json",
                 "-i",
@@ -402,29 +863,52 @@ fn simple_movie(source: &Path) -> Result<serde_json::Value> {
     Ok(serde_json::from_str(&data)?)
 }
 
-fn verify_movie_samples(path: &Path, work: &Path, name: &str) -> Result<blake3::Hash> {
+fn movie_frame_hash(
+    path: &Path,
+    work: &Path,
+    name: &str,
+    packet_copy: bool,
+) -> Result<blake3::Hash> {
     let hashes = work.join(name);
     run(
         tool("ffmpeg")?
             .args(["-nostdin", "-v", "error", "-xerror", "-copyts", "-i"])
             .arg(path)
-            .args([
-                "-map",
-                "0:v",
-                "-map",
-                "0:a?",
-                "-c:v",
-                "rawvideo",
-                "-c:a",
-                "pcm_s32le",
-                "-fps_mode",
-                "passthrough",
-                "-f",
-                "framehash",
-            ])
+            .args(if packet_copy {
+                &[
+                    "-map",
+                    "0",
+                    "-c",
+                    "copy",
+                    "-abort_on",
+                    "empty_output_stream",
+                ][..]
+            } else {
+                &[
+                    "-map",
+                    "0:v",
+                    "-map",
+                    "0:a?",
+                    "-c:v",
+                    "rawvideo",
+                    "-c:a",
+                    "pcm_s32le",
+                    "-fps_mode",
+                    "passthrough",
+                ][..]
+            })
+            .args(["-f", "framehash"])
             .arg(&hashes),
-        "decoded movie samples and timing",
+        if packet_copy {
+            "compressed movie packets and timing"
+        } else {
+            "decoded movie samples and timing"
+        },
     )?;
+    ensure!(
+        fs::metadata(&hashes)?.len() > 0,
+        "empty movie hash manifest"
+    );
     Ok(blake3::Hasher::new()
         .update_reader(fs::File::open(hashes)?)?
         .finalize())
@@ -454,6 +938,9 @@ pub fn deliver_local(source: &Path, output: &Path, target: Target) -> Result<boo
 }
 
 fn deliver_verified(source: &Path, output: &Path, target: Target) -> Result<bool> {
+    if let Some(reason) = super::special_media::original_only(source)? {
+        return Err(KeepSource(reason).into());
+    }
     if target == Target::ExistingAvif {
         let work = tempfile::tempdir()?;
         avif_timeline(source, work.path(), false)?;
@@ -524,6 +1011,7 @@ fn deliver_verified(source: &Path, output: &Path, target: Target) -> Result<bool
                     "-movflags",
                     "+faststart",
                 ])
+                .args(crate::metadata::quicktime_mux_args(source, &candidate))
                 .arg(&candidate),
             "lossless AV1 video encoding",
         )?;
@@ -601,9 +1089,12 @@ fn deliver_verified(source: &Path, output: &Path, target: Target) -> Result<bool
                 );
             }
         }
+        // Framehash protects decoded samples, but carries no per-frame
+        // color, field-order or dynamic metadata evidence.
+        crate::ffprobe::verify_movie_timeline(source, &candidate, &a, &b)?;
         ensure!(
-            verify_movie_samples(source, work.path(), "source.hash")?
-                == verify_movie_samples(&candidate, work.path(), "candidate.hash")?,
+            movie_frame_hash(source, work.path(), "source.hash", false)?
+                == movie_frame_hash(&candidate, work.path(), "candidate.hash", false)?,
             "AV1 decoded samples or timing differ"
         );
     }
@@ -648,7 +1139,220 @@ mod tests {
     use super::*;
     use image::codecs::gif::{GifEncoder, Repeat};
 
+    #[test]
+    fn mov_packet_diagnostics_distinguish_side_data_from_sample_loss() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let packet = "1, 60544, 60544, 736, 216, synthetic";
+        fs::write(dir.path().join("source.hash"), format!("{packet}\n"))?;
+        let output = dir.path().join("mov.hash");
+        for (line, reason) in [
+            (format!("{packet}, S=1, 10, padding"), "side data"),
+            (packet.replace("736", "1024"), "duration"),
+            (packet.replace("synthetic", "other"), "compressed"),
+        ] {
+            fs::write(&output, format!("{line}\n"))?;
+            let diagnostic = mov_packet_difference(dir.path())?;
+            assert!(diagnostic.0.contains(reason));
+            assert!(!diagnostic.0.contains("synthetic"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quicktime_mux_preserves_one_copy_per_source_tag_group() -> Result<()> {
+        if !crate::ExiftoolBuilder::check_available() || tool("ffmpeg").is_err() {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("movie.bin");
+        run(
+            tool("ffmpeg")?
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=s=64x64:r=2:d=1",
+                ])
+                .args(["-c:v", "mpeg4", "-metadata", "comment=original"])
+                .args(["-metadata", "date=2000", "-metadata", "description=summary"])
+                .args(["-metadata", "title=title", "-f", "mp4"])
+                .arg(&source),
+            "synthetic movie tags",
+        )?;
+        for copies in [1, 3] {
+            if copies == 3 {
+                run(
+                    tool("exiftool")?
+                        .args(["-config", "", "-overwrite_original"])
+                        .args(["-UserData:Comment=other", "-Keys:Comment=original"])
+                        .arg(&source),
+                    "multiple original comment groups",
+                )?;
+            }
+            let output = dir.path().join(format!("result{copies}.MOV"));
+            run(
+                tool("ffmpeg")?
+                    .args(["-v", "error", "-i"])
+                    .arg(&source)
+                    .args(["-map", "0", "-c", "copy"])
+                    .args(crate::metadata::quicktime_mux_args(&source, &output))
+                    .arg(&output),
+                "QuickTime mux",
+            )?;
+            crate::metadata::preserve_internal(&source, &output)?;
+            crate::metadata::verify_output_embedded_metadata(
+                &source,
+                &output,
+                crate::metadata::MetadataOutputPolicy::Preserve,
+            )?;
+            let tags = simple_movie(&output)?;
+            assert_eq!(tags["format"]["tags"]["description"], "summary");
+            assert_eq!(tags["format"]["tags"]["date"], "2000");
+            let text = run(
+                tool("exiftool")?
+                    .args([
+                        "-config",
+                        "",
+                        "-s3",
+                        "-a",
+                        "-Comment",
+                        "-UserData:UserData_des",
+                    ])
+                    .args([
+                        "-Keys:MajorBrand",
+                        "-Keys:MinorVersion",
+                        "-Keys:CompatibleBrands",
+                    ])
+                    .arg(&output),
+                "count physical metadata tags",
+            )?;
+            assert_eq!(text.lines().count(), copies);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hvc1_mov_preference_copies_all_packets_and_preserves_metadata() -> Result<()> {
+        use crate::conversion_types::{
+            ConfigFlags, ConversionConfig, SelectedCodec, TargetVideoFormat,
+        };
+        if !crate::ExiftoolBuilder::check_available() || tool("ffmpeg").is_err() {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("disguised.bin");
+        let mov = dir.path().join("result.mov");
+        run(
+            tool("ffmpeg")?
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=160x96:rate=25:duration=1",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=1220:duration=1:sample_rate=48000",
+                    "-threads",
+                    "1",
+                    "-c:v",
+                    "libx265",
+                    "-x265-params",
+                    "pools=1:frame-threads=1",
+                    "-tag:v",
+                    "hvc1",
+                    "-c:a",
+                    "aac",
+                    "-metadata",
+                    "title=synthetic",
+                    "-metadata",
+                    "description=synthetic description",
+                    "-video_track_timescale",
+                    "600",
+                    "-metadata",
+                    "creation_time=2021-11-09T06:00:00Z",
+                    "-f",
+                    "mp4",
+                ])
+                .arg(&input),
+            "synthetic hvc1 MP4",
+        )?;
+        let source = crate::common_utils::calculate_blake3_hash(&input)?;
+        let hash = remux_hvc1(&input, &mov, None)?;
+        reverify_mov(&input, &mov)?;
+        assert!(reverify_mov(&mov, &input).is_err());
+        assert_ne!(source, hash);
+        assert_eq!(crate::common_utils::calculate_blake3_hash(&input)?, source);
+        assert_eq!(
+            crate::ffprobe::validate_hvc1_video(&mov)?,
+            Some(FormatKind::Mov)
+        );
+        let delivered = simple_movie(&mov)?;
+        let original = simple_movie(&input)?;
+        assert_eq!(original["streams"][0]["time_base"], "1/600");
+        assert_eq!(delivered["streams"][0]["time_base"], "1/600");
+        assert_eq!(
+            original["format"]["tags"]["description"],
+            "synthetic description"
+        );
+        assert_eq!(
+            delivered["format"]["tags"]["description"],
+            "synthetic description"
+        );
+        let mut changed = delivered.clone();
+        changed["streams"][1]["sample_rate"] = "44100".into();
+        assert!(verify_mov_tracks(&original, &changed).is_err_and(|e| e.is::<KeepSource>()));
+        for key in ["title", "description"] {
+            let mut drift = delivered.clone();
+            drift["format"]["tags"][key] = "changed".into();
+            assert!(verify_mov_tracks(&original, &drift).is_err());
+        }
+        for (codec, flags, target, reason) in [
+            (
+                SelectedCodec::Hevc,
+                ConfigFlags::APPLE_COMPAT,
+                TargetVideoFormat::HevcMov,
+                advanced::REMUX,
+            ),
+            (
+                SelectedCodec::Av1,
+                ConfigFlags::empty(),
+                TargetVideoFormat::HevcMp4,
+                advanced::ORIGINAL,
+            ),
+        ] {
+            let config = ConversionConfig {
+                output_dir: Some(dir.path().join(codec.as_str())),
+                codec,
+                flags,
+                ..Default::default()
+            };
+            let result = advanced::deliver(&input, &config, FormatKind::Mp4, false)?
+                .context("Missing advanced hvc1 delivery")?;
+            assert_eq!(result.strategy.target, target);
+            assert_eq!(result.strategy.reason, reason);
+            if target == TargetVideoFormat::HevcMov {
+                reverify_mov(&input, Path::new(&result.output_path))?;
+            } else {
+                assert_eq!(result.blake3.as_deref(), Some(source.as_str()));
+            }
+        }
+        let held = dir.path().join("held.mov");
+        assert!(prepare_hvc1_mov(&mov, &hash, &held, None)?.is_none());
+        assert!(!held.exists());
+        Ok(())
+    }
+
     fn synthetic_apng(alpha: u8) -> Result<Vec<u8>> {
+        apng_at_depth(alpha, 8)
+    }
+
+    fn apng_at_depth(alpha: u8, depth: u8) -> Result<Vec<u8>> {
         use flate2::write::ZlibEncoder;
         use std::io::Write as _;
         let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
@@ -665,7 +1369,7 @@ mod tests {
         let mut header = [0_u8; 13];
         header[..4].copy_from_slice(&64_u32.to_be_bytes());
         header[4..8].copy_from_slice(&64_u32.to_be_bytes());
-        header[8..10].copy_from_slice(&[8, 6]);
+        header[8..10].copy_from_slice(&[depth, 6]);
         chunk(b"IHDR", &header)?;
         chunk(b"acTL", &[0, 0, 0, 2, 0, 0, 0, 3])?;
         for (index, color) in [(0_u32, [255, 0, 0, 255]), (1, [0, 64, 200, alpha])] {
@@ -676,9 +1380,18 @@ mod tests {
             control[20..24].copy_from_slice(&[0, 7, 0, 100]);
             chunk(b"fcTL", &control)?;
             let mut encoder = ZlibEncoder::new(Vec::new(), flate2::Compression::none());
+            let row = if depth == 16 {
+                color
+                    .into_iter()
+                    .flat_map(|c| [c, c])
+                    .collect::<Vec<_>>()
+                    .repeat(64)
+            } else {
+                color.repeat(64)
+            };
             for _ in 0..64 {
                 encoder.write_all(&[0])?;
-                encoder.write_all(&color.repeat(64))?;
+                encoder.write_all(&row)?;
             }
             let compressed = encoder.finish()?;
             if index == 0 {
@@ -691,6 +1404,72 @@ mod tests {
         }
         chunk(b"IEND", &[])?;
         Ok(bytes)
+    }
+
+    #[test]
+    fn special_media_16bit_apng_preservation_never_rewrites_frames_for_sidecar() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let input = temp.path().join("still.png");
+        let output = temp.path().join("out");
+        let data = apng_at_depth(255, 16)?;
+        fs::write(&input, &data)?;
+        let xmp = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Label="Synthetic"/></rdf:RDF></x:xmpmeta>"#;
+        fs::write(input.with_extension("xmp"), xmp)?;
+        assert!(flat_animation_retention(&input)?.is_some_and(|s| s.contains("bit depth")));
+        let dst = crate::smart_copy_with_structure(&input, &output, Some(temp.path()), false)?;
+        assert_eq!(fs::read(dst)?, data);
+        assert_eq!(fs::read(output.join("still.xmp"))?, xmp);
+        Ok(())
+    }
+
+    #[test]
+    fn flat_animation_preserves_alpha_finite_loops_and_variable_delays() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("input");
+        fs::write(&input, synthetic_apng(128)?)?;
+        assert!(flat_animation_retention(&input)?.is_some_and(|s| s.contains("transparency")));
+        let mut bytes = synthetic_apng(255)?;
+        fs::write(&input, &bytes)?;
+        assert!(flat_animation_retention(&input)?.is_some_and(|s| s.contains("loop count")));
+        // Infinite repeats and constant delays are eligible for the flat encoder.
+        bytes[45..49].fill(0);
+        let crc = crc32fast::hash(&bytes[37..49]);
+        bytes[49..53].copy_from_slice(&crc.to_be_bytes());
+        fs::write(&input, &bytes)?;
+        let playback = flat_animation_playback(&input)?;
+        assert_eq!(playback.gif_delay_ms(), Some(70));
+        let output = dir.path().join("delivery.gif");
+        for (repeat, delays, expected) in [
+            (Repeat::Infinite, vec![70, 70], true),
+            (Repeat::Finite(1), vec![70, 70], false),
+            (Repeat::Infinite, vec![80, 60], false),
+            (Repeat::Infinite, vec![70, 70, 70], false),
+        ] {
+            let mut gif = GifEncoder::new(fs::File::create(&output)?);
+            gif.set_repeat(repeat)?;
+            for (color, delay) in (1_u8..).zip(delays) {
+                gif.encode_frame(image::Frame::from_parts(
+                    image::RgbaImage::from_pixel(64, 64, image::Rgba([color * 60, 0, 0, 255])),
+                    0,
+                    0,
+                    image::Delay::from_millis(delay),
+                ))?;
+            }
+            drop(gif);
+            assert_eq!(playback.verify_gif(&output).is_ok(), expected);
+        }
+        let fractional = FlatAnimation::Infinite {
+            frames: 2,
+            frame_ticks: 1,
+            timescale: 24,
+        };
+        assert_eq!(fractional.gif_delay_ms(), None);
+        bytes[82] = 9; // Low byte of the first fcTL delay numerator.
+        let crc = crc32fast::hash(&bytes[57..87]);
+        bytes[87..91].copy_from_slice(&crc.to_be_bytes());
+        fs::write(&input, bytes)?;
+        assert!(flat_animation_retention(&input)?.is_some_and(|s| s.contains("duration")));
+        Ok(())
     }
 
     #[test]

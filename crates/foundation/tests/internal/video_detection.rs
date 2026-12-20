@@ -257,27 +257,11 @@ impl RealHevcColorFixture {
             return false;
         }
 
-        let encoder_help = Command::new(crate::constants::TOOL_FFMPEG)
-            .args(["-hide_banner", "-h", "encoder=libx265"])
-            .output();
-
-        match encoder_help {
-            Ok(output) if output.status.success() => true,
-            Ok(output) => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                eprintln!(
-                    "skipping real HEVC color detection test: libx265 unavailable ({})",
-                    stderr.trim()
-                );
-                false
-            }
-            Err(err) => {
-                eprintln!(
-                    "skipping real HEVC color detection test: cannot inspect libx265 support ({err})"
-                );
-                false
-            }
+        if !crate::test_ci_contract::libx265_available_or_ci_panic() {
+            eprintln!("skipping real HEVC color detection test: libx265 unavailable");
+            return false;
         }
+        true
     }
 
     fn generate(kind: RealHevcColorFixtureKind) -> Result<Self, String> {
@@ -399,7 +383,6 @@ fn test_video_detection_sanity_pass_through() {
 #[test]
 fn test_real_hevc_color_signal_chain_distinguishes_hdr10_plus_from_bt2020_sdr() {
     crate::test_ci_contract::require_ffmpeg_toolchain_in_ci("HEVC HDR10+ color signal chain");
-    crate::test_ci_contract::require_libx265_encoder_in_ci("HEVC HDR10+ color signal chain");
     if !RealHevcColorFixture::environment_ready() {
         return;
     }

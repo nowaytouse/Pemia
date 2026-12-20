@@ -57,7 +57,7 @@ from fabrication_policy import (
     run_training_except_policy,
     training_quality_exit,
 )
-from fastmode_paths import default_mfb_state_root
+from fastmode_paths import default_mfb_state_root, managed_training_python
 from media_scope import (
     ANIMATION_CAPABLE_IMAGE_EXTS as MEDIA_SCOPE_ANIMATION_CAPABLE_IMAGE_EXTS,
 )
@@ -183,7 +183,7 @@ TRAINING_PIPELINE_SCRIPT = ROOT / "crates" / "dev" / "scripts" / "training_pipel
 TRAINING_REQUIREMENTS_FILE = ROOT / "crates" / "dev" / "scripts" / "requirements.txt"
 TRAIN_BIN_QUALITY = ROOT / "target" / "debug" / "train_quality"
 TRAIN_BIN_KNN = ROOT / "target" / "debug" / "train_knn"
-STATE_VENV_PYTHON = default_mfb_state_root() / ".venv" / "bin" / "python"
+STATE_VENV_PYTHON = managed_training_python(ROOT)
 RUN_TRAINING_SCRIPT = SCRIPTS_DIR / "run_training.py"
 DEFAULT_CONNSTR = "postgresql://localhost/modern_format_boost"
 # Hard SSOT ingest ceilings — enforced in enforce_training_db_caps() after profile merge.

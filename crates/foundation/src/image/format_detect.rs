@@ -210,6 +210,15 @@ impl VerifiedSourceFormat {
 
 /// Returns the structural validity of a `QuickTime` `ftyp`, or None for other content.
 pub(crate) fn quicktime_brand(file: &mut std::fs::File) -> std::io::Result<Option<bool>> {
+    Ok(match movie_brand(file)? {
+        Some(FormatKind::Mov) => Some(true),
+        Some(FormatKind::Unknown) => Some(false),
+        _ => None,
+    })
+}
+
+/// Read the actual movie container, including padding before ftyp.
+pub(crate) fn movie_brand(file: &mut std::fs::File) -> std::io::Result<Option<FormatKind>> {
     use std::io::{Read, Seek, SeekFrom};
     let length = file.metadata()?.len();
     let mut offset = 0u64;
@@ -239,14 +248,23 @@ pub(crate) fn quicktime_brand(file: &mut std::fs::File) -> std::io::Result<Optio
             }
             let mut brand = [0u8; 4];
             file.read_exact(&mut brand)?;
-            if &brand == b"qt  " {
-                return Ok(Some(
-                    size >= header_len + 8
-                        && size <= length - offset
-                        && (size - header_len - 8) % 4 == 0,
-                ));
-            }
-            break;
+            let kind = if &brand == b"qt  " {
+                FormatKind::Mov
+            } else if is_mp4_brand(&brand) {
+                FormatKind::Mp4
+            } else {
+                break;
+            };
+            return Ok(Some(
+                if size >= header_len + 8
+                    && size <= length - offset
+                    && (size - header_len - 8) % 4 == 0
+                {
+                    kind
+                } else {
+                    FormatKind::Unknown
+                },
+            ));
         }
         if !matches!(&atom[4..], b"wide" | b"free" | b"skip") || size < header_len {
             break;
@@ -267,12 +285,11 @@ pub(crate) fn detect_open_format(path: &Path, file: &mut std::fs::File) -> Resul
 
     let b = &buf[..n];
 
-    if n >= 8 && matches!(&b[4..8], b"ftyp" | b"wide" | b"free" | b"skip") {
-        match quicktime_brand(file)? {
-            Some(true) => return Ok(FormatKind::Mov),
-            Some(false) => return Ok(FormatKind::Unknown),
-            None => {}
-        }
+    if n >= 8
+        && matches!(&b[4..8], b"ftyp" | b"wide" | b"free" | b"skip")
+        && let Some(kind) = movie_brand(file)?
+    {
+        return Ok(kind);
     }
 
     if crate::image_formats::jxl::has_signature(b) {
@@ -627,6 +644,10 @@ pub fn validate_jpeg_forensic(path: &Path) -> Result<ForensicFormatCheck> {
     validate_format_forensic(path, FormatKind::Jpeg)
 }
 
+/// Stable, path-free reason for a strict AVIF grid rejection.
+pub const AVIF_GRID_DIMENSIONS: &str =
+    "AVIF grid dimensions are not aligned to the chroma subsampling. Original retained.";
+
 fn validate_format_with_tool(
     path: &Path,
     policy: ForensicFormatTool,
@@ -657,11 +678,36 @@ fn validate_format_with_tool(
             path.display()
         ))
     })?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // avifdec can print "Image decoded" before rejecting the grid. Only its
+    // failure status and the specific diagnostic establish this failure.
+    if !output.status.success()
+        && policy.format == FormatKind::Avif
+        && stdout
+            .lines()
+            .chain(stderr.lines())
+            .map(str::trim)
+            .any(|line| {
+                line.starts_with("* Grid image width (")
+                    && line.contains("shall be even if chroma is subsampled in that dimension")
+            })
+    {
+        // Admission reports this failure once. Do not also report a tool crash.
+        tracing::debug!(
+            target: "mfb.format_detect", exit_code = ?output.status.code(),
+            stdout_bytes = output.stdout.len(), stderr_bytes = output.stderr.len(),
+            "avifdec rejected grid dimensions for chroma subsampling"
+        );
+        return Err(ImgQualityError::AnalysisError(
+            AVIF_GRID_DIMENSIONS.to_owned(),
+        ));
+    }
     crate::infra::logging::log_captured_process_output(
         &crate::common_utils::format_command_for_audit(&command),
         output.status,
-        &String::from_utf8_lossy(&output.stdout),
-        &String::from_utf8_lossy(&output.stderr),
+        &stdout,
+        &stderr,
     );
 
     if output.status.success() {
@@ -681,8 +727,6 @@ fn validate_format_with_tool(
         });
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
     Err(forensic_validation_error(format!(
         "forensic validation failed for {} using {} ({}, status={}): stdout={} stderr={}",
         path.display(),
@@ -968,6 +1012,23 @@ mod tests {
             err.to_string().contains("jpeginfo"),
             "unexpected missing-tool error: {err}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn avif_grid_rejection_after_decode_is_a_single_path_free_admission_error() {
+        let file = write_tmp(b"synthetic");
+        let mut policy = forensic_tool_for_format(FormatKind::Avif).unwrap();
+        policy.args_before_path = &[
+            "-c",
+            "echo 'Image decoded'; echo ' * Grid image width (127) or height (64) or tile width (64) or height (64) shall be even if chroma is subsampled in that dimension.' >&2; exit 1",
+        ];
+        let error = validate_format_with_tool(file.path(), policy, Path::new("/bin/sh"))
+            .expect_err("a success line cannot override the decoder's failure");
+        assert!(matches!(
+            error,
+            ImgQualityError::AnalysisError(reason) if reason == AVIF_GRID_DIMENSIONS
+        ));
     }
 
     #[cfg(unix)]

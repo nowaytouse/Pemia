@@ -6610,6 +6610,28 @@ fn media_conversion_resume_gpu_cli_unwrap_or_strict_defaults() {
 }
 
 #[test]
+fn dolby_vision_requires_an_explicit_compatible_base_layer() {
+    use foundation::hdr::dv_x265_profile_string;
+    for (profile, compatibility) in [
+        (None, None),
+        (Some(8), None),
+        (Some(8), Some(9)),
+        (Some(7), Some(6)),
+        (Some(5), None),
+    ] {
+        assert_eq!(dv_x265_profile_string(profile, compatibility), None);
+    }
+    for (profile, compatibility, expected) in
+        [(5, 0, "5.0"), (8, 1, "8.1"), (8, 2, "8.2"), (8, 4, "8.4")]
+    {
+        assert_eq!(
+            dv_x265_profile_string(Some(profile), Some(compatibility)).as_deref(),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
 fn media_conversion_metadata_encode_unwrap_or_strict_defaults() {
     let root = workspace_root();
     let gate = fs::read_to_string(join_legacy_aware(
@@ -6623,7 +6645,6 @@ fn media_conversion_metadata_encode_unwrap_or_strict_defaults() {
         "path_file_stem_or_empty",
         "path_file_name_or_empty",
         "encode_stderr_last_line_or_unknown",
-        "dv_profile8_compat_id_or_default",
     ] {
         assert!(
             gate.contains(sym),
@@ -6662,8 +6683,11 @@ fn media_conversion_metadata_encode_unwrap_or_strict_defaults() {
         ),
         (
             "crates/foundation/src/hdr.rs",
-            &["dv_profile8_compat_id_or_default"][..],
-            &["compat_id.unwrap_or(crate::constants::DV_PROFILE8_DEFAULT_COMPAT_ID)"][..],
+            &["dv_x265_profile_string", "verify_hdr_candidate"][..],
+            &[
+                "dv_profile8_compat_id_or_default",
+                "DV_PROFILE8_DEFAULT_COMPAT_ID",
+            ][..],
         ),
         (
             "crates/foundation/src/jxl_utils.rs",
@@ -18319,10 +18343,10 @@ fn ci_quality_workflow_runs_fail_loud_strict_clippy() {
         "rust-toolchain.toml must select the rolling nightly channel"
     );
     assert!(
-        workflow.contains("dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8"),
+        workflow.contains("dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31"),
         "ci-quality workflow must use the audited rust-toolchain commit"
     );
-    for job in ["dispatch2-macos", "dispatch2-linux"] {
+    for job in ["validation", "dispatch2-linux"] {
         let setup = workflow
             .split_once(&format!("\n  {job}:"))
             .expect("dispatch2 job must exist")
@@ -18332,7 +18356,7 @@ fn ci_quality_workflow_runs_fail_loud_strict_clippy() {
             .0;
         assert!(
             setup.contains(concat!(
-                "uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1\n",
+                "uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1\n",
                 "        with:\n",
                 "          toolchain: nightly\n"
             )),
@@ -18486,12 +18510,13 @@ fn nightly_publication_requires_all_production_gates() {
         .and_then(|(_, tail)| tail.split_once("\n    permissions:"))
         .map(|(needs, _)| needs)
         .expect("nightly release dependencies must exist");
+    assert!(workflow.contains("dispatch2_macos: ${{ steps.dispatch2_macos.outcome }}"));
+    assert!(release.contains("needs.validation.outputs.dispatch2_macos == 'success'"));
     for gate in [
         "validation",
         "package-quality",
         "health-check",
         "security-audit",
-        "dispatch2-macos",
         "dispatch2-linux",
         "deep-audit",
     ] {

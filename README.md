@@ -1,31 +1,61 @@
 # Pemia
 
-<img src="docs/assets/pemia-logo.png" alt="Pemia" width="128" height="128">
+<img src="docs/assets/pemia-logo.png" alt="Pemia raccoon holding a photo and a filmstrip" width="128" height="128">
 
-Pemia is a native macOS app for optimizing image, animation and video collections. Its desktop interface is available in English, 简体中文 and 日本語.
+Pemia is a native macOS app for optimizing photos, animations and videos. You can save a local copy or deliver eligible media to Apple Photos. The interface supports English, 简体中文 and 日本語.
 
-[简体中文](docs/README_ZH.md) · [Release notes](docs/CHANGELOG.md) · [Documentation](docs/README.md)
+[简体中文快速上手](docs/README_ZH.md) · [Releases](https://github.com/nowaytouse/Pemia/releases) · [Changelog](docs/CHANGELOG.md) · [Build on macOS](#build-on-macos)
 
-## Using the app
+## First run
 
-Open **Pemia.app**, select a file or folder and choose a media operation. **IMG** handles stills. **VID** handles animation and video. Advanced IMG and Advanced VID expose additional processing for inputs that require it.
+1. Open **Pemia.app** and drop in a small folder. Keep sidecars with their originals and previous outputs outside the selection.
+2. Choose **IMG** for stills or **VID** for moving media. Run these separately on mixed collections.
+3. Choose **Output folder**. Check that **Delete source after verification** and **Allow lossy re-encoding** are off. Both the original and the result stay available for comparison.
 
-Choose the delivery profile on the home screen or in Settings. Apple Archive supports optional Apple Photos delivery. Distribution targets local or web delivery with AV1 video and AVIF animation. FluxDown uses a separate [real-time worker](integrations/media-router/) with its own input and receipt contract.
+| Mode | What it handles |
+| --- | --- |
+| IMG | Reversible JPEG to JXL, lossless JXL from eligible stills and original PSD imports into Photos. |
+| VID | Animated GIF and HEVC tagged `hvc1` in MOV or MP4. Apple Archive also supports selected lossless video. |
+| Advanced IMG | Regular IMG plus additional still formats, optional retries and controlled repair. |
+| Advanced VID | Regular VID plus additional video and animation routes. Eligible videos can use HEVC for Apple Archive or AV1 for Local Distribution. |
 
-Choose **Meme mode (AVIF)** directly from the operation menu to make static images for sharing. It clears removable EXIF, XMP and IPTC metadata. The Photos checkbox selects the destination independently of the default delivery profile. After successful delivery verification, Pemia removes the corresponding local source.
+Already processed a collection? In Advanced mode, **Skip files covered by regular processing** excludes files by content, even those never processed or previously failed. To retry regular failures, select those files separately and clear the exclusion. Start a new task when changing scope.
 
-A successful conversion must meet its verification and size requirements. An original already suitable for delivery can keep its original bytes. A verified local IMG delivery can remove its corresponding source. Photos delivery and source cleanup have separate receipts. If verification is incomplete, consult the processing history before retrying.
+In **Advanced VID**, enable **Try GIF recovery** to repair rejected animations, even when skipping regular files. Pemia compares every displayed frame and its timing before delivering the repaired GIF to your chosen folder or Photos in the same run. In-place processing adds a `.repaired.gif` copy beside the source. Photos delivery requires a separate library receipt.
 
-## Logs and settings
+History keeps repair size changes separate from compression savings. A repair can add bytes. With **Delete source files** enabled, Pemia rebuilds the GIF from the current source and checks the delivered bytes, metadata and companions before removing the source. Photos also requires a fresh match against the original in the selected library. Failed checks keep the source. A field merge alone never authorizes removal of an XMP sidecar.
 
-GUI diagnostics default to warnings. File logging defaults to debug. Both thresholds can be changed independently. Performance settings also expose low-memory mode and time limits for FFmpeg and FFprobe, and an idle timeout for reversible JPEG transcoding. New installations keep runtime data in `~/.pemia`. An existing installation can continue using its original state root so its saved jobs can resume.
+**Meme mode (AVIF)** creates stills for sharing and clears removable EXIF, XMP and IPTC metadata. Keep the originals for archiving.
 
-## Building on macOS
+## Check the result
 
-From the checkout, use the project’s Smart Build command. It builds the workers, assembles the native app, signs it, verifies the bundle and publishes it in the project directory.
+Press **⌘?** in the app for the selected mode. **Try Advanced** walks through a first run. **How the Searches Work** covers the settings, trial sizes and quality checks. **Verification and Delivery** describes the separate checks for local output and Photos.
+
+- **Run settings** shows what the worker received. Lossy re-encoding is opt-in and can change pixels. Source deletion disables it.
+- **Processing History → Compare Candidates** shows which trials were measured and why they were selected or rejected. Advanced search targets the best quality among tested candidates that save at least one byte of media. Separate metadata and container overhead can still increase disk size. The size allowance applies at delivery only.
+- In eligible advanced lossy searches, evidence of color shifts, weakened edges or new banding can disqualify a candidate. Every candidate can be rejected. Exact JPEG reconstruction and lossless pixel checks still apply to their respective routes. Pixel equality alone cannot recover the source container.
+- A measured rejection with the original retained counts as **skipped**. A decoding error, missing required evidence or failed retention counts as **failed**. Check the delivery and cleanup results separately from the candidate decision.
+
+For Photos, Gate 1 checks readiness before import. Gate 2 independently checks delivery before cleanup. A quick or deferred final check retains the source. Resume the same task with strict verification and the original Photos library. Clearing `~/.pemia` removes checkpoints and import receipts. Local history lives in `~/.pemia/logs`.
+
+Use **Krokiet → Organize Files → Media recovery** to extract original JPEGs from reversible JXL files. The Photos recovery audit in Pemia only reports recoverability.
+
+## Build on macOS
+
+Install Rust, the macOS development tools and required media libraries including x264, vvenc, vvdec and libheif. Media operations use tools such as cjxl, djxl, [FFmpeg](docs/FFMPEG_SETUP.md) and ExifTool. The optional Photos helper can live at `~/.local/share/pemia/tools/bin/osxphotos`, outside the task data directory.
+
+Run these commands from the project root. The [build recipe](SmartBuild.toml) requires [Smart Build](https://github.com/nowaytouse/smart-build) 0.10.0 or newer.
 
 ```sh
-cargo run --locked --release -p dev --bin smart_build -- --gui
+cargo install --git https://github.com/nowaytouse/smart-build.git smart-build
+smart-build
+smart-build --check --installed "$PWD/Pemia.app"
 ```
 
-The macOS build uses Homebrew codec libraries, including x264, vvenc, vvdec and libheif. Media operations also use external tools such as cjxl, djxl, ffmpeg and ExifTool. Install the required tools and libraries before opening the app. A local build requires a code-signing identity. See the [documentation map](docs/README.md) and [license](LICENSE).
+Use `smart-build --stage` to inspect a signed candidate before installation. If the checkout already has a trusted legacy app, use `smart-build --adopt` for the first build and keep the receipt in `.smart-build/`. Changing the signer can affect Photos permissions. Set `CODESIGN_IDENTITY=-` only for an ad hoc test build.
+
+## For contributors
+
+- [CI and releases](docs/dev/CI.md) · [Runtime configuration](docs/dev/config/RUNTIME_CONFIG.md) · [Training commands](docs/PYTHON_RUST_MIGRATION.md)
+- [Verification contracts](docs/hardening/) · [Media Router integration](integrations/media-router/) · [Standalone static2jxl snapshot](integrations/static2jxl/)
+- [License](LICENSE) · [Distribution and third-party notices](docs/LICENSING.md)

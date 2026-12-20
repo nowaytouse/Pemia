@@ -143,7 +143,7 @@ fn prior_intents<'a>(
     admitted: &BTreeMap<String, String>,
     entries: &[PhotosImportPendingEntry],
     kind: PhotosSubmissionKind,
-    enriched: &BTreeMap<String, (String, String, String)>,
+    enriched: &super::StagedOriginals,
     library: Option<&Path>,
 ) -> Result<Vec<Vec<&'a PhotosSubmissionIntent>>> {
     let Some(first) = entries.first() else {
@@ -319,6 +319,7 @@ where
         gif_photos_quarantine_blake3: quarantine.gif_photos_quarantine_blake3,
         photos_uuid: Some(probe.uuid),
         library_blake3: None,
+        mov_stream_copy: false,
         xmp_sidecar_blake3: None,
     }))
 }
@@ -328,7 +329,7 @@ fn reconcile_with<Q, P, D, J>(
     admitted: &BTreeMap<String, String>,
     entries: &[PhotosImportPendingEntry],
     kind: PhotosSubmissionKind,
-    enriched: &BTreeMap<String, (String, String, String)>,
+    enriched: &super::StagedOriginals,
     library: Option<&Path>,
     query: &mut Q,
     quarantined: &mut P,
@@ -420,7 +421,7 @@ pub(super) fn reconcile<Q, P>(
     marker: &mut WorkingCopyMarker,
     entries: &[PhotosImportPendingEntry],
     kind: PhotosSubmissionKind,
-    enriched: &BTreeMap<String, (String, String, String)>,
+    enriched: &super::StagedOriginals,
     library: Option<&Path>,
     query: &mut Q,
     quarantined: &mut P,
@@ -443,7 +444,9 @@ where
         crate::db::fast_img_store::verify_failed_retry_admission(&marker.src_dir, admission)
             .map_err(unresolved)?;
         if admission.route == Some(crate::db::fast_img_store::FailedRetrySourceRoute::Original) {
-            let staged_xmp = enriched.get(&entry.source_rel).map(|(_, _, xmp)| xmp);
+            let staged_xmp = enriched
+                .get(&entry.source_rel)
+                .and_then(|(_, _, xmp)| xmp.as_ref());
             let admitted_xmp = match &admission.xmp {
                 crate::db::fast_img_store::FailedRetrySidecar::Absent => None,
                 crate::db::fast_img_store::FailedRetrySidecar::Present { blake3, .. } => {
@@ -472,6 +475,7 @@ where
     // A resumed child can itself have an unacknowledged request. Its own
     // append-only history is subject to the same gate as the parent's history.
     ancestors.push(marker.clone());
+    let album_identifiers = marker.photos_album_identifiers.clone();
     let assets = reconcile_with(
         &ancestors,
         &admitted,
@@ -484,10 +488,12 @@ where
         &mut |entry| {
             let candidate = super::photos_import_candidate_from_pending(entry);
             let candidates = std::slice::from_ref(&candidate);
+            let entries = super::photos_import_candidate_manifest_entries(candidates);
+            let targets = super::album_binding::targets(&entries, &album_identifiers)?;
             let output = super::run_photos_import_applescript_session_mode_in_library(
                 "failed-only prior submission reconciliation",
-                &super::photos_import_candidate_manifest_entries(candidates),
-                "reconcile_all",
+                &targets,
+                "reconcile_all_by_id",
                 library,
             )?;
             super::photos_reconciled_candidate_ids(candidates, &output)?

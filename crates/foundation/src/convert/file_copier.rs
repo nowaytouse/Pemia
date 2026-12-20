@@ -681,6 +681,31 @@ impl FileStats {
 
 #[must_use]
 pub fn count_files(dir: &Path, recursive: bool) -> FileStats {
+    count_files_for_domain(dir, recursive, VerifyDomain::All)
+}
+
+// A preserved animated raster keeps its original suffix. Count it in the same
+// domain as the processor that handled it, without admitting ordinary stills.
+fn belongs_to_vid(path: &Path) -> crate::unified_error::Result<bool> {
+    use crate::image_detection::{DetectedFormat, detect_animation, detect_format_from_bytes};
+    let format = detect_format_from_bytes(path)?;
+    match format {
+        DetectedFormat::MOV | DetectedFormat::MP4 | DetectedFormat::MKV | DetectedFormat::WEBM => {
+            Ok(true)
+        }
+        DetectedFormat::PNG if !crate::image::png_validation::is_apng_file(path)? => Ok(false),
+        DetectedFormat::PNG
+        | DetectedFormat::GIF
+        | DetectedFormat::WebP
+        | DetectedFormat::AVIF
+        | DetectedFormat::HEIC
+        | DetectedFormat::HEIF
+        | DetectedFormat::JXL => Ok(detect_animation(path, &format)?.0),
+        _ => Ok(false),
+    }
+}
+
+fn count_files_for_domain(dir: &Path, recursive: bool, domain: VerifyDomain) -> FileStats {
     let mut stats = FileStats {
         total: 0,
         images: 0,
@@ -732,9 +757,20 @@ pub fn count_files(dir: &Path, recursive: bool) -> FileStats {
 
         let ext = crate::media_conversion_gate::path_extension_lowercase_or_empty_unchecked(path);
 
-        if SUPPORTED_IMAGE_EXTENSIONS.contains(&ext.as_str()) {
+        let image = SUPPORTED_IMAGE_EXTENSIONS.contains(&ext.as_str());
+        let video = SUPPORTED_VIDEO_EXTENSIONS.contains(&ext.as_str());
+        if domain != VerifyDomain::All && image && video {
+            match belongs_to_vid(path) {
+                Ok(true) => stats.videos += 1,
+                Ok(false) => stats.images += 1,
+                Err(error) => {
+                    stats.scan_errors += 1;
+                    tracing::warn!(%error, "Cannot verify media type during output count");
+                }
+            }
+        } else if image {
             stats.images += 1;
-        } else if SUPPORTED_VIDEO_EXTENSIONS.contains(&ext.as_str()) {
+        } else if video {
             stats.videos += 1;
         } else if SIDECAR_EXTENSIONS.contains(&ext.as_str()) {
             stats.sidecars += 1;
@@ -779,8 +815,8 @@ pub fn verify_output_completeness_for_domain(
     recursive: bool,
     domain: VerifyDomain,
 ) -> VerifyResult {
-    let input_stats = count_files(input_dir, recursive);
-    let output_stats = count_files(output_dir, recursive);
+    let input_stats = count_files_for_domain(input_dir, recursive, domain);
+    let output_stats = count_files_for_domain(output_dir, recursive, domain);
 
     // Compare like-for-like: do not treat output sidecars/videos as "extra" when
     // the domain only expects images + passthrough files (matches Rust verify
@@ -805,7 +841,15 @@ pub fn verify_output_count(
     recursive: bool,
     domain: VerifyDomain,
 ) -> VerifyResult {
-    let output_stats = count_files(output_dir, recursive);
+    // A batch containing only ignored files may never create an output root.
+    // Permission errors, dangling links and any missing expected output still fail.
+    if expected == 0
+        && std::fs::symlink_metadata(output_dir)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return compare_output_counts(0, 0, 0);
+    }
+    let output_stats = count_files_for_domain(output_dir, recursive, domain);
     compare_output_counts(
         expected,
         count_for_domain(&output_stats, domain),
@@ -931,6 +975,31 @@ mod tests {
         assert!(verify.passed, "{}", verify.message);
         assert_eq!(verify.expected, 1);
         assert_eq!(verify.actual, 1);
+    }
+
+    #[test]
+    fn special_media_output_counts_separate_motion_from_stills_with_shared_extensions()
+    -> anyhow::Result<()> {
+        use image::codecs::gif::GifEncoder;
+        let root = TempDir::new()?;
+        let gif = root.path().join("motion.gif");
+        {
+            let mut encoder = GifEncoder::new(std::fs::File::create(&gif)?);
+            for value in [0, 255] {
+                encoder.encode_frame(image::Frame::new(image::RgbaImage::from_pixel(
+                    4,
+                    4,
+                    image::Rgba([value, 0, 0, 255]),
+                )))?;
+            }
+        }
+        image::RgbImage::new(4, 4).save(root.path().join("still.webp"))?;
+        let verify = |domain| verify_output_count(1, root.path(), false, domain);
+        assert!(verify(VerifyDomain::VideosAndPassthrough).passed);
+        assert!(verify(VerifyDomain::ImagesAndPassthrough).passed);
+        std::fs::remove_file(gif)?;
+        assert!(!verify(VerifyDomain::VideosAndPassthrough).passed);
+        Ok(())
     }
 
     #[test]
@@ -1261,6 +1330,7 @@ mod tests {
         let root = TempDir::new().unwrap_or_else(|e| panic!("tempdir failed: {e}"));
         let missing_output = root.path().join("missing-output");
 
+        assert!(verify_output_count(0, &missing_output, false, VerifyDomain::All).passed);
         let verify = verify_output_count(1, &missing_output, false, VerifyDomain::All);
 
         assert!(!verify.passed);

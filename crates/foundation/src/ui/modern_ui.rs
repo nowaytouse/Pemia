@@ -850,12 +850,18 @@ pub fn init_enhanced_logging(
 
         tracing_subscriber::registry()
             .with(filter)
+            .with(tracing_subscriber::filter::filter_fn(
+                crate::logging::sql_driver_log_is_safe,
+            ))
             .with(fmt_layer)
             .with(file_layer)
             .init();
     } else {
         tracing_subscriber::registry()
             .with(filter)
+            .with(tracing_subscriber::filter::filter_fn(
+                crate::logging::sql_driver_log_is_safe,
+            ))
             .with(fmt_layer)
             .init();
     }

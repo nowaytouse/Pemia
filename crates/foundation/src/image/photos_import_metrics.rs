@@ -1,10 +1,47 @@
 //! Per-import measurements, not estimates derived from asset counts.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 thread_local! {
     static CURRENT: RefCell<Option<Data>> = const { RefCell::new(None) };
+    static MEDIA_REQUESTS: Cell<PhotosImportActivity> = const { Cell::new(PhotosImportActivity { submitted: 0, acknowledged: 0 }) };
+}
+
+/// Per-invocation media requests, independent of cumulative checkpoint receipts.
+/// Album preparation, lookup and verification never increment these counters.
+#[derive(Clone, Copy, Default, Debug, serde::Serialize, serde::Deserialize)]
+pub struct PhotosImportActivity {
+    pub submitted: usize,
+    pub acknowledged: usize,
+}
+
+impl PhotosImportActivity {
+    #[must_use]
+    pub fn snapshot() -> Self {
+        MEDIA_REQUESTS.get()
+    }
+
+    #[must_use]
+    pub fn since(self) -> Self {
+        let now = Self::snapshot();
+        Self {
+            submitted: now.submitted - self.submitted,
+            acknowledged: now.acknowledged - self.acknowledged,
+        }
+    }
+}
+
+pub(super) fn submitted_media(count: usize) {
+    let mut activity = MEDIA_REQUESTS.get();
+    activity.submitted += count;
+    MEDIA_REQUESTS.set(activity);
+}
+
+pub(super) fn acknowledged_media(count: usize) {
+    let mut activity = MEDIA_REQUESTS.get();
+    activity.acknowledged += count;
+    MEDIA_REQUESTS.set(activity);
 }
 
 #[derive(Default, serde::Serialize)]

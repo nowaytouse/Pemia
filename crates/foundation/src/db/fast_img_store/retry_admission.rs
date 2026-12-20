@@ -75,7 +75,7 @@ fn observe(root: &Path, rel: &str) -> Result<(String, String)> {
     let path = require_regular_path(root, relative(rel)?)?;
     let observed = DiscoveredSource::from_metadata(&path, &std::fs::symlink_metadata(&path)?)?;
     let hash = observed.content_blake3();
-    let claim = PlannedSource::encode(&observed)?;
+    let claim = PlannedSource::encode_for_storage(&observed)?;
     PlannedSource::validate_identity(&claim, &path, &hash)?;
     Ok((hash, claim))
 }
@@ -250,7 +250,7 @@ pub fn inspect_failed_retry_inputs(
         .iter()
         .map(|asset| &asset.rel_path)
         .collect();
-    let tier2_absent = super::validate_tier2_cleanup_resume(marker)?;
+    let tier2_absent = super::tier2_cleanup::inspect_tier2_cleanup_absence(marker)?;
     for (rel, admission) in context.admissions() {
         crate::batch_control::checkpoint()?;
         let source = marker.src_dir.join(relative(rel)?);

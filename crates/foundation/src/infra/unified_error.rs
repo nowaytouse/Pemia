@@ -157,6 +157,23 @@ pub use crate::types::{CrfError, IterationError, SsimError};
 
 // ─── Unified Error Types ─────────────────────────────────────────────────────
 
+/// A persisted Photos repair must be reconciled before another source can be removed.
+#[derive(Debug)]
+pub struct PendingPhotosRepairCleanup;
+
+impl PendingPhotosRepairCleanup {
+    pub const RECEIPT: &'static str = "PEMIA_WORKER_STOP=photos_repair_pending";
+    pub const REASON: &'static str = "photos_repair_pending";
+}
+
+impl fmt::Display for PendingPhotosRepairCleanup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Source cleanup cannot resume during an unresolved Photos repair")
+    }
+}
+
+impl std::error::Error for PendingPhotosRepairCleanup {}
+
 /// Temporary Photos target-proof failure; no new native import was submitted.
 #[derive(Debug)]
 pub struct PhotosDeliveryDeferred {
@@ -170,6 +187,53 @@ impl fmt::Display for PhotosDeliveryDeferred {
 }
 
 impl std::error::Error for PhotosDeliveryDeferred {}
+
+/// Which step of an approved Photos repair stopped. This is diagnostic only:
+/// a Photos identifier or receipt never independently authorizes source cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhotosRepairFailure {
+    Preparation,
+    Reconciliation,
+    ReceiptCommit,
+}
+
+impl fmt::Display for PhotosRepairFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Preparation => "prepare the missing Photos items for repair",
+            Self::Reconciliation => "reconcile the approved Photos repair",
+            Self::ReceiptCommit => "save the verified replacement Photos receipt",
+        })
+    }
+}
+
+impl std::error::Error for PhotosRepairFailure {}
+
+impl PhotosRepairFailure {
+    /// Recover typed context across both the worker and native import error boundaries.
+    #[must_use]
+    pub fn from_error(error: &anyhow::Error) -> Option<Self> {
+        error.downcast_ref::<Self>().copied().or_else(|| {
+            error
+                .chain()
+                .find_map(|cause| match cause.downcast_ref::<UnifiedError>() {
+                    Some(UnifiedError::Other(inner)) => inner.downcast_ref::<Self>().copied(),
+                    _ => cause.downcast_ref::<Self>().copied(),
+                })
+        })
+    }
+
+    /// Add the outer stage only if the worker has not identified a more precise one.
+    #[must_use]
+    pub fn annotate(self, error: anyhow::Error) -> anyhow::Error {
+        if Self::from_error(&error).is_some() {
+            error
+        } else {
+            error.context(self)
+        }
+    }
+}
 
 /// Master application error type - unified across all modules
 #[derive(Debug)]

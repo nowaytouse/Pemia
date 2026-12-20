@@ -32,7 +32,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import Protocol, Self, cast
 
-from fastmode_paths import default_mfb_state_root
+from fastmode_paths import default_mfb_state_root, managed_training_python
 from mfb_corpus_thresholds import (
     loop_corpus_is_mature,
     loop_corpus_samples_shortfall,
@@ -275,7 +275,7 @@ QUALITY_REGRESSION_MODEL_SCRIPT = (
 )
 NORMALIZE_STALE_EMBED_BIN = "normalize_stale_embed_measurement_slots"
 MULTI_SCENARIO_MIGRATION_SQL = ROOT / "migrations" / "001_multi_scenario_embedding.sql"
-STATE_VENV_PYTHON = default_mfb_state_root() / ".venv" / "bin" / "python"
+STATE_VENV_PYTHON = managed_training_python(ROOT)
 QUALITY_MODEL_PYTHON_ENV = "MFB_QUALITY_MODEL_PYTHON"
 IMAGE_QUALITY_MODEL_NAME = "lightgbm_model.txt"
 IMAGE_QUALITY_METADATA_NAME = "lightgbm_model.metadata.json"

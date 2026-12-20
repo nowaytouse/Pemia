@@ -280,10 +280,11 @@ pub fn convert_heic_with_gainmap_to_jxl(
     }
 
     let efforts = crate::jxl_effort_policy::pixel_effort_candidates();
-    let (status, _) = crate::jxl_effort_policy::run_effort_search(
+    let (status, _) = crate::jxl_effort_policy::run_effort_search_at_distance(
         &tmp_file,
         output,
         &efforts,
+        Some(actual_distance),
         |effort, candidate| {
             builder
                 .output(candidate)
@@ -466,10 +467,11 @@ pub fn convert_ultrahdr_jpeg_to_jxl(
     }
 
     let efforts = crate::jxl_effort_policy::pixel_effort_candidates();
-    let (status, _) = crate::jxl_effort_policy::run_effort_search(
+    let (status, _) = crate::jxl_effort_policy::run_effort_search_at_distance(
         &tmp_file,
         output,
         &efforts,
+        Some(actual_distance),
         |effort, candidate| {
             builder
                 .output(candidate)
@@ -566,10 +568,11 @@ pub fn convert_ultrahdr_jpeg_to_jxl_migration(
         crate::jxl_effort_policy::JxlEffortContext::JpegLosslessTranscode,
         selected,
     );
-    let (encode_status, _) = crate::jxl_effort_policy::run_effort_search(
+    let (encode_status, _) = crate::jxl_effort_policy::run_effort_search_at_distance(
         input,
         output,
         &efforts,
+        None,
         |effort, candidate| {
             CjxlBuilder::new()
                 .input(input)
@@ -1420,6 +1423,10 @@ pub fn extract_hevc_bitstream(input: &Path, temp_dir: &Path) -> Result<PathBuf> 
 /// Returns an error if the DV RPU extraction fails due to invalid input or
 /// processing errors.
 pub fn extract_dv_rpu(raw_hevc: &Path, temp_dir: &Path, dv_profile: Option<u8>) -> Result<PathBuf> {
+    anyhow::ensure!(
+        dv_profile != Some(7),
+        "Dolby Vision profile 7 requires its enhancement layer"
+    );
     let rpu_path = temp_dir.join("rpu.bin");
     let output = crate::tool_builders::DoviBuilder::new()
         .mode("extract-rpu")
@@ -1427,22 +1434,8 @@ pub fn extract_dv_rpu(raw_hevc: &Path, temp_dir: &Path, dv_profile: Option<u8>) 
         .output(&rpu_path)
         .build()
         .output()?;
-    if !output.status.success() {
-        anyhow::bail!("dovi_tool failed");
-    }
-    if dv_profile == Some(7) {
-        let converted_rpu = temp_dir.join("rpu_p81.bin");
-        let conv_output = crate::tool_builders::DoviBuilder::new()
-            .mode("convert")
-            .arg("--discard")
-            .input(&rpu_path)
-            .output(&converted_rpu)
-            .build()
-            .output()?;
-        if !conv_output.status.success() {
-            anyhow::bail!("dovi_tool convert failed");
-        }
-        return Ok(converted_rpu);
+    if !output.status.success() || std::fs::metadata(&rpu_path)?.len() == 0 {
+        anyhow::bail!("dovi_tool did not extract a non-empty Dolby Vision RPU");
     }
     Ok(rpu_path)
 }
@@ -1459,41 +1452,28 @@ pub fn extract_hdr10plus_metadata(raw_hevc: &Path, temp_dir: &Path) -> Result<Pa
         .build()
         .output()?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stderr_lower = stderr.to_lowercase();
-        if stderr_lower.contains("error:") && stderr_lower.contains("invalid") {
-            crate::media_conversion_gate::hdr_intensity_target_audit(
-                "hdr10plus_extract_validation_fallback",
-                "hdr10plus_tool exact extract validation failed, trying fallback with \
-                 --skip-validation",
-            );
-            let fb_output = crate::tool_builders::Hdr10PlusBuilder::new()
-                .mode("extract")
-                .skip_validation(true)
-                .input(raw_hevc)
-                .output(&json_path)
-                .build()
-                .output()?;
-            if !fb_output.status.success() {
-                anyhow::bail!("hdr10plus_tool extract fallback failed");
-            }
-        } else {
-            anyhow::bail!("hdr10plus_tool extract failed: {stderr}");
-        }
-    }
+    anyhow::ensure!(
+        output.status.success(),
+        "hdr10plus_tool failed to extract validated metadata"
+    );
+    let metadata: serde_json::Value =
+        serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(&json_path)?))?;
+    anyhow::ensure!(
+        metadata["SceneInfo"]
+            .as_array()
+            .is_some_and(|frames| !frames.is_empty()),
+        "HDR10+ extraction returned no frame metadata"
+    );
     Ok(json_path)
 }
 
 #[must_use]
 pub fn dv_x265_profile_string(dv_profile: Option<u8>, compat_id: Option<u8>) -> Option<String> {
     match dv_profile {
-        Some(5) => Some("5.0".to_string()),
-        Some(7) => Some("8.1".to_string()),
-        Some(8) => Some(format!(
-            "8.{}",
-            crate::media_conversion_gate::dv_profile8_compat_id_or_default(compat_id)
-        )),
+        Some(5) if compat_id == Some(0) => Some("5.0".to_string()),
+        Some(8) => compat_id
+            .filter(|id| matches!(id, 1 | 2 | 4))
+            .map(|id| format!("8.{id}")),
         _ => None,
     }
 }
@@ -1847,6 +1827,100 @@ pub fn is_dovi_tool_available() -> bool {
 #[must_use]
 pub fn is_hdr10plus_tool_available() -> bool {
     crate::tool_builders::Hdr10PlusBuilder::check_available()
+}
+
+/// Re-probe the published representation and compare dynamic payloads without caching.
+///
+/// # Errors
+/// Rejects missing or changed HDR declarations or unverifiable dynamic metadata.
+pub fn verify_hdr_video(
+    source: &Path,
+    candidate: &Path,
+    static_fallback: bool,
+) -> anyhow::Result<()> {
+    let _uncached = crate::common_utils::UncachedVerificationScope::new()?;
+    let (before, after) = crate::ffprobe::verified_video_pair(source, candidate, static_fallback)?;
+    verify_hdr_candidate(source, candidate, &before, &after, static_fallback)
+}
+
+pub(crate) fn verify_hdr_candidate(
+    source: &Path,
+    candidate: &Path,
+    before: &crate::ffprobe::FFprobeResult,
+    after: &crate::ffprobe::FFprobeResult,
+    static_fallback: bool,
+) -> Result<()> {
+    use anyhow::ensure;
+    if !before.is_hdr() {
+        ensure!(
+            !after.is_hdr()
+                && before.bit_depth == Some(10)
+                && after.bit_depth == before.bit_depth
+                && before.pix_fmt == after.pix_fmt
+                && before.color_transfer == after.color_transfer
+                && before.color_primaries == after.color_primaries
+                && before.color_space == after.color_space,
+            "Output rejected because SDR bit depth, chroma sampling or color signaling changed. Original retained"
+        );
+        return Ok(());
+    }
+    let dv = before.hdr.is_dolby_vision();
+    let plus = before.hdr.hdr10_plus && !static_fallback;
+    // A candidate may still carry PQ and a new static light-level record after
+    // losing every RPU. Report the dynamic loss first.
+    ensure!(
+        dv == after.hdr.is_dolby_vision()
+            && before.hdr.dv_profile() == after.hdr.dv_profile()
+            && before.hdr.dv_bl_signal_compatibility_id()
+                == after.hdr.dv_bl_signal_compatibility_id(),
+        "Output rejected because Dolby Vision signaling or compatibility changed. Original retained"
+    );
+    ensure!(
+        plus == after.hdr.hdr10_plus,
+        "Output rejected because HDR10+ dynamic metadata signaling did not match. Original retained"
+    );
+    ensure!(
+        before.is_hdr()
+            && after.is_hdr()
+            && before.color_transfer == after.color_transfer
+            && before.color_primaries == after.color_primaries
+            && before.color_space == after.color_space
+            && before
+                .bit_depth
+                .zip(after.bit_depth)
+                .is_some_and(|(a, b)| b >= a)
+            && before.hdr.mastering_display == after.hdr.mastering_display
+            && before.hdr.max_cll == after.hdr.max_cll,
+        "HDR transfer, primaries, matrix, bit depth or static light metadata changed, original retained"
+    );
+    if !dv && !plus {
+        return Ok(());
+    }
+    let dynamic = |file: &Path| -> anyhow::Result<_> {
+        let scratch = crate::media_conversion_gate::delivery_temp_dir_in_scratch_or_err(
+            "video_dynamic_hdr_proof",
+            "pemia-hdr-",
+        )?;
+        let raw = extract_hevc_bitstream(file, scratch.path())?;
+        let digest = |file: PathBuf| crate::common_utils::calculate_blake3_hash(&file);
+        let rpu = if dv {
+            // Compare the original payload, with no profile conversion.
+            Some(digest(extract_dv_rpu(&raw, scratch.path(), None)?)?)
+        } else {
+            None
+        };
+        let scenes = if plus {
+            Some(digest(extract_hdr10plus_metadata(&raw, scratch.path())?)?)
+        } else {
+            None
+        };
+        Ok((rpu, scenes))
+    };
+    ensure!(
+        dynamic(source)? == dynamic(candidate)?,
+        "Dolby Vision RPU or HDR10+ scene data changed, original retained"
+    );
+    Ok(())
 }
 
 #[cfg(test)]

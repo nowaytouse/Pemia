@@ -512,6 +512,69 @@ pub fn calculate_quality_score(
         .min(100)
 }
 
+/// Only skip known movies for which the requested policy has no conversion.
+/// Unknown streams and possible archival inputs still need the full detector.
+#[must_use]
+pub fn movie_blocked_by_exact_policy(path: &Path, deleting: bool) -> bool {
+    let Ok((probe, None)) = crate::ffprobe::probe_presentation(path) else {
+        return false;
+    };
+    let codec = DetectedCodec::from_ffprobe(&probe.video_codec);
+    if !matches!(
+        codec,
+        DetectedCodec::H264
+            | DetectedCodec::H265
+            | DetectedCodec::VP9
+            | DetectedCodec::VP8
+            | DetectedCodec::AV1
+            | DetectedCodec::MPEG4
+    ) || !probe
+        .format_name
+        .split(',')
+        .any(|v| matches!(v, "mov" | "mp4" | "webm" | "matroska"))
+        || probe.frame_count.is_none_or(|n| n <= 1)
+        || probe.width == 0
+        || probe.height == 0
+        || (!deleting
+            && crate::video_explorer::ssim_calculator::cambi_resolution_issue(
+                probe.width,
+                probe.height,
+            )
+            .is_some())
+    {
+        return false;
+    }
+    let precision = extract_video_precision(
+        &probe.tags,
+        probe.encoder_settings.as_deref(),
+        probe.max_b_frames,
+    );
+    determine_compression_type(
+        &codec,
+        probe.bit_rate,
+        probe.width,
+        probe.height,
+        probe.frame_rate,
+        &precision,
+    ) != CompressionType::Lossless
+}
+
+fn repair_cached_audio(
+    path: &Path,
+    cached: &mut Detection,
+) -> std::result::Result<(), FFprobeError> {
+    // The old silence probe cleared only the presence bit, leaving stream metadata intact.
+    if !cached.flags.streams.has_audio
+        && (cached.audio_codec.is_some() || cached.audio_duration_secs.is_some())
+    {
+        let (probe, _) = crate::ffprobe::probe_presentation(path)?;
+        cached.flags.streams.has_audio = probe.audio.present;
+        cached.audio_codec = probe.audio.codec;
+        cached.audio_duration_secs = probe.audio.duration;
+    }
+    Ok(())
+}
+
 /// Analyzes a video file with optional `SQLite` caching.
 ///
 /// # Errors
@@ -653,6 +716,8 @@ pub fn detect_video_with_cache(
                                 path.display()
                             ));
                         }
+                        // Older cache entries may have classified silent audio as absent.
+                        repair_cached_audio(path, &mut cached)?;
                         cached.file_path = path.display().to_string();
                         apply_video_quality_db_fusion(&mut cached, path);
                         return Ok(cached);
@@ -1731,20 +1796,6 @@ fn detect_video_impl(path: &Path) -> std::result::Result<Detection, FFprobeError
         }
     }
 
-    // ── Penetrating Content Verification ──
-    // Verify critical metadata claims by decoding actual content
-    if result.flags.streams.has_audio
-        && let crate::media_penetration::PenetrationResult::Verified(is_silent) =
-            crate::media_penetration::detect_audio_silence(path)
-        && is_silent
-    {
-        crate::progress_mode::emit_stderr(&format!(
-            "🔊 [{}] Audio penetration: SILENT track detected, treating as no audio",
-            crate::media_conversion_gate::path_file_name_for_log(path)
-        ));
-        result.flags.streams.has_audio = false;
-    }
-
     let has_transparency = result.pix_fmt.contains('a')
         || result.pix_fmt.contains("yuva")
         || result.pix_fmt.contains("gbrap");
@@ -1777,23 +1828,6 @@ fn detect_video_impl(path: &Path) -> std::result::Result<Detection, FFprobeError
             real_count
         ));
         result.frame_count = Some(real_count);
-    }
-
-    // Interlace detection is expensive, so we only run it for "gray zone" assets
-    // (4s to 18s) where loop intent might be ambiguous, and only if it's not a
-    // native gif/webp.
-    if result
-        .duration_secs
-        .is_some_and(|d| d >= crate::constants::INTERLACE_DETECTION_MIN_DURATION_SECS)
-        && result
-            .duration_secs
-            .is_some_and(|d| d <= crate::constants::INTERLACE_DETECTION_MAX_DURATION_SECS)
-        && result.format != "gif"
-        && result.format != "webp"
-        && let crate::media_penetration::PenetrationResult::Verified(is_interlaced) =
-            crate::media_penetration::detect_interlacing(path)
-    {
-        result.is_interlaced = Some(is_interlaced);
     }
 
     Ok(result)
@@ -2014,5 +2048,89 @@ fn recover_bitstream_on_probe_failure(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exact_policy_keeps_small_movie_fallback_when_original_is_retained() -> anyhow::Result<()> {
+        if !crate::ffprobe::is_ffprobe_available()
+            || std::process::Command::new("ffmpeg")
+                .arg("-version")
+                .output()
+                .is_err()
+        {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("small.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=64x64:rate=4:duration=1",
+                "-c:v",
+                "mpeg4",
+                "-threads",
+                "1",
+            ])
+            .arg(&path)
+            .status()?;
+        assert!(status.success());
+        assert!(super::movie_blocked_by_exact_policy(&path, true));
+        assert!(!super::movie_blocked_by_exact_policy(&path, false));
+        std::fs::write(&path, b"invalid")?;
+        assert!(!super::movie_blocked_by_exact_policy(&path, true));
+        Ok(())
+    }
+
+    #[test]
+    fn silent_audio_is_present_and_repairs_old_cache() {
+        use std::process::Command;
+        if !crate::ffprobe::is_ffprobe_available()
+            || Command::new("ffmpeg").arg("-version").output().is_err()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for has_audio in [false, true] {
+            let path = dir.path().join(if has_audio {
+                "silent.mkv"
+            } else {
+                "no-audio.mkv"
+            });
+            let mut cmd = Command::new("ffmpeg");
+            cmd.args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=32x32:rate=2",
+            ]);
+            if has_audio {
+                cmd.args(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]);
+            }
+            let output = cmd
+                .args(["-t", "1", "-c:v", "mpeg4", "-threads", "1", "-y"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                crate::ffprobe::probe_video(&path).unwrap().audio.present,
+                has_audio
+            );
+            let mut detection = super::detect_video(&path).unwrap();
+            assert_eq!(detection.flags.streams.has_audio, has_audio);
+            detection.flags.streams.has_audio = false;
+            super::repair_cached_audio(&path, &mut detection).unwrap();
+            assert_eq!(detection.flags.streams.has_audio, has_audio);
+        }
+    }
+
     include!("../../tests/internal/video_detection.rs");
 }

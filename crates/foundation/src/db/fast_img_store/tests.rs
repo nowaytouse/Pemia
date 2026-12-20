@@ -17,6 +17,219 @@ fn state_guard(root: &Path) -> crate::common_utils::EnvGuard {
 }
 
 #[test]
+fn photos_repair_preserves_receipts_and_rejects_stale_snapshots() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let _store = crate::mfb_sqlite_store::set_test_store_path_for_tests(root.join("state.sqlite"));
+    let mut marker = complete_marker(&root)?;
+    marker.photos_imported_assets[0].photos_uuid = Some("synthetic-primary-uuid/L0/001".into());
+    write_marker(&marker)?;
+    let original = marker.photos_imported_assets[0].clone();
+    let stale = marker.clone();
+    begin_photos_repair(&mut marker, &["synthetic-primary-uuid".into()])?;
+    assert!(photos_repair_active(&marker));
+    // A legacy marker may resume recovery with its sources present. The old
+    // gate alone cannot explain a missing file when there is no unlink journal.
+    let source_hashes = marker
+        .blake3_log
+        .iter()
+        .map(|(rel, entry)| (rel.clone(), entry.src.clone()))
+        .collect();
+    assert!(!inspect_primary_cleanup_evidence(&marker, &source_hashes)?);
+    let missing = inspect_primary_cleanup_evidence(&marker, &BTreeMap::new()).unwrap_err();
+    assert!(
+        missing
+            .to_string()
+            .contains("older checkpoint has no per-file cleanup journal")
+    );
+    let mut with_prior_cleanup_intent = marker.clone();
+    with_prior_cleanup_intent.primary_cleanup_journal = true;
+    with_prior_cleanup_intent.tier2_cleanup_journal = true;
+    assert!(validate_primary_cleanup_resume(&with_prior_cleanup_intent, &BTreeMap::new()).is_err());
+    assert!(validate_tier2_cleanup_resume(&with_prior_cleanup_intent).is_err());
+    assert_eq!(
+        read_marker(&marker.working_copy)?.photos_imported_assets[0],
+        original
+    );
+    assert!(write_marker(&stale).is_err());
+    let mut replacement = original.clone();
+    replacement.photos_uuid = Some("replacement/L0/001".into());
+    let mut bad = replacement.clone();
+    bad.blake3 = digest(b"wrong output");
+    assert!(repair_commit_verified(&mut marker, &original, &bad).is_err());
+    assert_eq!(
+        read_marker(&marker.working_copy)?.photos_imported_assets[0],
+        original
+    );
+    replacement.quarantined = true;
+    repair_commit_verified(&mut marker, &original, &replacement)?;
+    assert!(!photos_repair_active(&marker));
+    let saved = read_marker(&marker.working_copy)?;
+    assert_eq!(saved.photos_imported_assets[0], replacement);
+    assert_eq!(saved.photos_repair_history[0].old_receipt, original);
+    assert_eq!(saved.delete_source, stale.delete_source);
+    let mut refreshed = saved;
+    refreshed.photos_imported_assets[0].sync_status = "icloud".into();
+    write_marker(&refreshed)?;
+    let mut stale_uuid = refreshed.clone();
+    stale_uuid.photos_imported_assets[0].photos_uuid = original.photos_uuid.clone();
+    assert!(write_marker(&stale_uuid).is_err());
+    assert!(write_marker(&stale).is_err());
+    assert!(repair_commit_verified(&mut marker, &original, &replacement).is_err());
+    Ok(())
+}
+
+#[test]
+fn restored_photos_repair_keeps_old_receipt() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let _store = crate::mfb_sqlite_store::set_test_store_path_for_tests(root.join("state.sqlite"));
+    let mut marker = complete_marker(&root)?;
+    write_marker(&marker)?;
+    let old = marker.photos_imported_assets[0].clone();
+    begin_photos_repair(&mut marker, &[old.photos_uuid.clone().unwrap()])?;
+    repair_retire_restored(&mut marker, &old)?;
+    assert!(!photos_repair_active(&marker));
+    let saved = read_marker(&marker.working_copy)?;
+    assert_eq!(saved.photos_imported_assets[0], old);
+    assert!(saved.photos_repair_history[0].restored);
+    Ok(())
+}
+
+#[test]
+fn legacy_cleanup_authorization_requires_exact_unfinished_snapshot() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let _store = crate::mfb_sqlite_store::set_test_store_path_for_tests(root.join("state.sqlite"));
+    let source = root.join("source");
+    fs::create_dir(&source)?;
+    let mut marker = WorkingCopyMarker::new(source, root.join("output"), 203);
+    marker.stage = FastImgStageName::Gate3Passed;
+    assert!(!legacy_cleanup_authorization_available(&marker));
+    assert!(authorize_legacy_source_cleanup(&mut marker).is_err());
+    marker.photos_library_path = Some(root.join("synthetic.photoslibrary"));
+    assert!(legacy_cleanup_authorization_available(&marker));
+    let mut local = marker.clone();
+    local.local_delivery_requested = true;
+    assert!(!legacy_cleanup_authorization_available(&local));
+    let mut child = marker.clone();
+    child.failed_retry_manifest_blake3 = Some("a".repeat(64));
+    assert!(!legacy_cleanup_authorization_available(&child));
+    let mut completed = marker.clone();
+    completed.stage = FastImgStageName::CleanupComplete;
+    assert!(!legacy_cleanup_authorization_available(&completed));
+    for i in 0..203 {
+        marker.failed_sources.insert(
+            format!("source-{i}.jpg"),
+            crate::pipeline::verification::SkippedSourceEntry {
+                src: digest(b"synthetic"),
+                reason: "synthetic failure".into(),
+            },
+        );
+    }
+    assert!(!marker.is_delivery_complete());
+    write_marker(&marker)?;
+    let mut unauthorized = marker.clone();
+    unauthorized.delete_source = Some(true);
+    assert!(write_marker(&unauthorized).is_err());
+    let mut stale = marker.clone();
+    stale.started_at = "different".into();
+    assert!(authorize_legacy_source_cleanup(&mut stale).is_err());
+    assert_eq!(read_marker(&marker.working_copy)?.delete_source, None);
+    authorize_legacy_source_cleanup(&mut marker)?;
+    assert_eq!(read_marker(&marker.working_copy)?.delete_source, Some(true));
+    assert!(authorize_legacy_source_cleanup(&mut marker).is_err());
+    let mut changed = marker.clone();
+    changed.delete_source = Some(false);
+    assert!(write_marker(&changed).is_err());
+    Ok(())
+}
+
+#[test]
+#[serial_test::serial]
+fn legacy_cleanup_authorization_binds_an_unsubmitted_private_photos_task() -> Result<()> {
+    use crate::pipeline::verification::photos_working_copy_base;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let _store = crate::mfb_sqlite_store::set_test_store_path_for_tests(root.join("test.sqlite"));
+    let _state = state_guard(&root.join("state"));
+    let source = root.join("inputs/set");
+    fs::create_dir_all(&source)?;
+    let base = photos_working_copy_base(&source)?;
+    let mut marker = WorkingCopyMarker::new(source, base.clone(), 84);
+    marker.stage = FastImgStageName::Gate1Failed;
+    marker.photos_import_naming_policy =
+        Some(crate::fast_img::current_photos_import_naming_policy());
+    let name = base
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("private working-copy name")?;
+    let numbered = |suffix| base.with_file_name(format!("{name}{suffix}"));
+    for (path, eligible) in [
+        (base.clone(), true),
+        (numbered("_2"), true),
+        (numbered("_01"), false),
+        (root.join("adjacent_optimized"), false),
+    ] {
+        marker.working_copy = path;
+        assert_eq!(legacy_cleanup_authorization_available(&marker), eligible);
+    }
+    marker.working_copy = base;
+    for stage in [
+        FastImgStageName::Gate1Passed,
+        FastImgStageName::Importing,
+        FastImgStageName::CleanupComplete,
+    ] {
+        let mut late = marker.clone();
+        late.stage = stage;
+        assert!(!legacy_cleanup_authorization_available(&late));
+    }
+    let mut partial = serde_json::to_value(&marker)?;
+    partial
+        .as_object_mut()
+        .context("marker object")?
+        .remove("photos_submission_history");
+    assert!(!legacy_cleanup_authorization_available(
+        &serde_json::from_value(partial)?
+    ));
+    let mut inspected = marker.clone();
+    inspected
+        .photos_imported_assets
+        .push(LibraryAssetRecord::default());
+    assert!(!legacy_cleanup_authorization_available(&inspected));
+    let mut local = marker.clone();
+    local.local_delivery_requested = true;
+    assert!(!legacy_cleanup_authorization_available(&local));
+    write_marker(&marker)?;
+    let before = marker.clone();
+    let library = root.join("test.photoslibrary");
+    assert!(authorize_legacy_cleanup_with(&mut marker, |_| bail!("library unavailable")).is_err());
+    assert!(
+        authorize_legacy_cleanup_with(&mut marker, |next| {
+            next.photos_library_path = Some(library.clone());
+            bail!("selected library changed before verification")
+        })
+        .is_err()
+    );
+    assert_eq!(marker, before);
+    assert_eq!(read_marker(&marker.working_copy)?, before);
+    let bind = |next: &mut WorkingCopyMarker| {
+        next.photos_library_path = Some(library.clone());
+        Ok(())
+    };
+    let mut stale = marker.clone();
+    stale.started_at = "different".into();
+    assert!(authorize_legacy_cleanup_with(&mut stale, bind).is_err());
+    assert_eq!(read_marker(&marker.working_copy)?, before);
+    authorize_legacy_cleanup_with(&mut marker, bind)?;
+    assert_eq!(marker.delete_source, Some(true));
+    assert_eq!(marker.photos_library_path, Some(library));
+    assert_eq!(read_marker(&marker.working_copy)?, marker);
+    assert!(!legacy_cleanup_authorization_available(&marker));
+    Ok(())
+}
+
+#[test]
 fn historical_source_evidence_binds_exact_receipts_and_keeps_legacy_unknown() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().canonicalize()?;
@@ -135,6 +348,7 @@ fn complete_marker(root: &Path) -> Result<WorkingCopyMarker> {
         quarantined: false,
         photos_uuid: Some("synthetic-primary-uuid".into()),
         library_blake3: Some(digest(b"Photos resource bytes")),
+        mov_stream_copy: false,
         xmp_sidecar_blake3: None,
         gif_source_quarantine_blake3: None,
         gif_photos_quarantine_blake3: None,
@@ -146,11 +360,14 @@ fn complete_marker(root: &Path) -> Result<WorkingCopyMarker> {
         quarantined: true,
         photos_uuid: Some("synthetic-original-uuid".into()),
         library_blake3: Some(digest(b"original XMP-enriched delivery")),
+        mov_stream_copy: false,
         xmp_sidecar_blake3: Some(digest(b"external XMP")),
         gif_source_quarantine_blake3: None,
         gif_photos_quarantine_blake3: None,
     });
     marker.processing_contract = Some(FastImgProcessingContract {
+        keep_xmp_pairs: false,
+        special_media: false,
         schema: 1,
         size_tolerance_bytes: None,
         tool_policy: crate::runtime_config::ToolPolicy::Single,
@@ -198,6 +415,68 @@ fn complete_marker(root: &Path) -> Result<WorkingCopyMarker> {
         .map_err(anyhow::Error::msg)?;
     validate_marker_structure(&marker)?;
     Ok(marker)
+}
+
+#[test]
+fn mov_stream_copy_needs_matching_submission_after_reload() -> Result<()> {
+    if crate::common_utils::isolated_test_process() {
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    let _state = state_guard(root.path());
+    let mut full = complete_marker(root.path())?;
+    let mut marker = WorkingCopyMarker::new(full.src_dir.clone(), full.working_copy.clone(), 1);
+    marker.strategy = "apple-vid".into();
+    marker.photos_library_path = full.photos_library_path.take();
+    marker.photos_import_naming_policy = full.photos_import_naming_policy.take();
+    let mut contract = full.processing_contract.take().unwrap();
+    contract.schema = 2;
+    contract.encoding = FastImgEncodingParameters::AppleVid {
+        prefer_mov: true,
+        lossless_mov: false,
+        veryslow: false,
+    };
+    marker.processing_contract = Some(contract);
+    let mut intent = full.photos_submission_history().unwrap().intents[1].clone();
+    intent.source_rel = "clip.mp4".into();
+    intent.output_rel.clone_from(&intent.source_rel);
+    let mut receipt = full.tier2_imported_assets.pop().unwrap();
+    receipt.rel_path.clone_from(&intent.source_rel);
+    receipt.quarantined = false;
+    receipt.mov_stream_copy = true;
+    receipt.xmp_sidecar_blake3 = None;
+    marker.tier2_imported_assets.push(receipt);
+    assert!(marker.validate_library_asset_receipts_unique().is_err());
+    marker
+        .record_photos_submissions(&[intent])
+        .map_err(anyhow::Error::msg)?;
+    write_marker(&marker)?;
+    let mut restored = read_marker(&marker.working_copy)?;
+    assert_eq!(restored, marker);
+    restored.tier2_imported_assets[0].library_blake3 = Some(digest(b"wrong movie"));
+    assert!(restored.validate_library_asset_receipts_unique().is_err());
+    marker.processing_contract.as_mut().unwrap().encoding = FastImgEncodingParameters::AppleVid {
+        prefer_mov: false,
+        lossless_mov: false,
+        veryslow: false,
+    };
+    assert!(marker.validate_library_asset_receipts_unique().is_err());
+    marker.processing_contract.as_mut().unwrap().encoding = FastImgEncodingParameters::AppleVid {
+        prefer_mov: false,
+        lossless_mov: true,
+        veryslow: false,
+    };
+    let baseline = marker.processing_contract.as_ref().unwrap();
+    let mut extended = baseline.clone();
+    if let FastImgEncodingParameters::AppleVid { veryslow, .. } = &mut extended.encoding {
+        *veryslow = true;
+    }
+    assert!(!baseline.matches_current_settings(&extended));
+    assert!(!extended.matches_current_settings(baseline));
+    marker.processing_contract = Some(extended);
+    write_marker(&marker)?;
+    assert_eq!(read_marker(&marker.working_copy)?, marker);
+    Ok(())
 }
 
 fn table_count(conn: &Connection, table: &str) -> Result<i64> {
@@ -621,6 +900,8 @@ fn avif_execution_receipt_is_atomic_historical_and_rejects_corruption() -> Resul
     marker.strategy = "avif".into();
     marker.stage = FastImgStageName::OutputPrepared;
     marker.processing_contract = Some(FastImgProcessingContract {
+        keep_xmp_pairs: false,
+        special_media: false,
         schema: 1,
         size_tolerance_bytes: None,
         tool_policy: crate::runtime_config::ToolPolicy::Single,
@@ -1181,6 +1462,7 @@ fn receipt_reorder_removal_and_insertion_preserve_exact_other_collections() -> R
             quarantined: false,
             photos_uuid: Some(format!("synthetic-{name}-uuid")),
             library_blake3: None,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: None,
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,
@@ -1211,6 +1493,7 @@ fn receipt_reorder_removal_and_insertion_preserve_exact_other_collections() -> R
             quarantined: false,
             photos_uuid: Some("synthetic-new-original-uuid".into()),
             library_blake3: Some(digest(b"new delivered resource")),
+            mov_stream_copy: false,
             xmp_sidecar_blake3: Some(digest(b"new original XMP")),
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,

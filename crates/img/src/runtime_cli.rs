@@ -163,10 +163,10 @@ pub(super) struct RuntimeArgs {
     /// Ignore configuration files; explicit flags and legacy environment still apply.
     #[arg(long, global = true)]
     no_config: bool,
-    /// Permit optional image-quality database lookup (requires quality heuristic).
+    /// Legacy quality DB preference. Inactive while heuristics are frozen. Fixed off for regular IMG.
     #[arg(long, global = true, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     allow_database: Option<bool>,
-    /// Enable optional image-quality inference. Use =false to override a saved preference.
+    /// Accept a legacy quality inference setting. Inference stays disabled.
     #[arg(long, global = true, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     quality_heuristic: Option<bool>,
     /// Enable the configured pure-media growth budget; verification is unchanged.
@@ -184,10 +184,10 @@ pub(super) struct RuntimeArgs {
     /// Fast AVIF private policy: clear removable metadata; archival preservation is not supported by this route.
     #[arg(long, global = true, value_enum)]
     avif_metadata_policy: Option<runtime_config::AvifMetadataPolicy>,
-    /// Permit supported compatibility retries or repairs; separate from tool permission and batch continuation.
+    /// Advanced IMG compatibility retries or repairs. Regular IMG always uses strict mode.
     #[arg(long, global = true, value_enum)]
     fallback_policy: Option<FallbackPolicy>,
-    /// Permit alternate encoding/recovery tools, not repairs by itself; required analysis, decoding, metadata and verification tools remain available.
+    /// Advanced IMG encoder selection. Regular IMG uses primary encoders. Required verification tools stay available.
     #[arg(long, global = true, value_enum)]
     tool_policy: Option<ToolPolicy>,
     /// Upper effort (E2..E11) for adaptive JPEG-to-JXL exploration.
@@ -217,6 +217,12 @@ pub(super) struct RuntimeArgs {
     /// Pin and verify external IMG tools for this task (off by default).
     #[arg(long, global = true, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     external_tool_snapshot: Option<bool>,
+    #[arg(long, global = true, num_args = 1, require_equals = true, hide = true)]
+    merge_xmp: Option<bool>,
+    #[arg(long, global = true, num_args = 1, require_equals = true, hide = true)]
+    prefer_mov: Option<bool>,
+    #[arg(long, global = true, num_args = 1, require_equals = true, hide = true)]
+    special_media: Option<bool>,
     #[command(flatten)]
     cache: runtime_config::cache_args::CacheArgs,
     #[command(flatten)]
@@ -243,6 +249,19 @@ pub(super) enum ConfigCommand {
 
 impl RuntimeArgs {
     pub(crate) fn validate_fast_strategy(&self, strategy: &str) -> Result<()> {
+        anyhow::ensure!(
+            self.special_media.is_none() || matches!(strategy, "jxl" | "apple-vid"),
+            "Special media processing requires regular JXL or Apple VID"
+        );
+        anyhow::ensure!(
+            self.prefer_mov.is_none() || strategy == "apple-vid",
+            "MOV preference requires regular Apple VID"
+        );
+        anyhow::ensure!(
+            self.merge_xmp.is_none()
+                || matches!(strategy, "jxl" | "gif" | "hevc-mov" | "apple-vid"),
+            "XMP merging requires a regular archive strategy"
+        );
         anyhow::ensure!(
             self.jxl_distance.is_none(),
             "Fast IMG JXL uses reversible JPEG reconstruction or lossless pixels at distance zero"
@@ -357,6 +376,38 @@ impl RuntimeArgs {
             "size tolerance flags require IMG, an image Fast IMG strategy, or config"
         );
         Ok(())
+    }
+
+    pub(crate) fn resolve_for_processing(
+        &self,
+        command: &mut crate::Commands,
+    ) -> Result<LoadedConfig> {
+        use crate::Commands;
+        let expert = match command {
+            Commands::FastImg {
+                strategy,
+                allow_expert_options,
+                ..
+            } if matches!(strategy.as_str(), "jxl" | "avif") => {
+                let mut loaded = self.resolve(false)?;
+                loaded.enforce_regular_img();
+                *allow_expert_options = false;
+                return Ok(loaded);
+            }
+            Commands::Run {
+                allow_expert_options,
+                ..
+            }
+            | Commands::FastImg {
+                allow_expert_options,
+                ..
+            } => allow_expert_options,
+            _ => return self.resolve(false),
+        };
+        let loaded = self.resolve(*expert)?;
+        *expert = loaded.config.img.fallback_policy == FallbackPolicy::Repair
+            && loaded.config.tools.policy == ToolPolicy::Fallback;
+        Ok(loaded)
     }
 
     pub(crate) fn resolve(&self, legacy_expert: bool) -> Result<LoadedConfig> {
@@ -480,6 +531,27 @@ impl RuntimeArgs {
             "img.quality_search",
         );
         apply(
+            self.special_media,
+            &mut config.execution.special_media,
+            sources,
+            source_chain,
+            "execution.special_media",
+        );
+        apply(
+            self.prefer_mov,
+            &mut config.execution.prefer_mov,
+            sources,
+            source_chain,
+            "execution.prefer_mov",
+        );
+        apply(
+            self.merge_xmp,
+            &mut config.execution.merge_xmp,
+            sources,
+            source_chain,
+            "execution.merge_xmp",
+        );
+        apply(
             self.external_tool_snapshot,
             &mut config.execution.external_tool_snapshot,
             sources,
@@ -506,6 +578,82 @@ impl RuntimeArgs {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn regular_img_locks_advanced_options_after_loading_and_before_resume() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(), br#"{"config_version":1,"img":{"allow_database":true,"quality_heuristic":true,"fallback_policy":"repair","jpeg_effort":7,"jpeg_effort_search":"adaptive","allow_size_tolerance":true,"size_tolerance_bytes":512},"tools":{"policy":"fallback"}}"#)?;
+        let path = file.path().to_str().context("synthetic config path")?;
+        for strategy in ["jxl", "avif"] {
+            for extra in [
+                &["--dry-run"][..],
+                &["--retry"][..],
+                &["--retry-failed"][..],
+                &[
+                    "--allow_expert_options",
+                    "--tool-policy",
+                    "fallback",
+                    "--fallback-policy",
+                    "repair",
+                    "--allow-database=true",
+                    "--quality-heuristic=true",
+                ][..],
+            ] {
+                let mut cli = crate::Cli::try_parse_from(
+                    [
+                        "img",
+                        "fast-img",
+                        "/unused",
+                        "--strategy",
+                        strategy,
+                        "--config",
+                        path,
+                    ]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+                )?;
+                let loaded = cli.policy.resolve_for_processing(&mut cli.command)?;
+                let options = crate::FastImgRunOptions::for_command(&cli.command)
+                    .context("expected regular IMG processing options")?;
+                assert!(!options.allow_expert_options);
+                assert!(!loaded.config.img.allow_database);
+                assert!(!loaded.config.img.quality_heuristic);
+                for key in [
+                    "img.fallback_policy",
+                    "tools.policy",
+                    "img.allow_database",
+                    "img.quality_heuristic",
+                ] {
+                    assert_eq!(loaded.sources[key], "regular IMG policy");
+                }
+                let contract = crate::fast_img_processing_contract(
+                    &loaded.config,
+                    strategy,
+                    options.archive,
+                    options.allow_expert_options,
+                )?;
+                assert_eq!(contract.fallback_policy, FallbackPolicy::Strict);
+                assert_eq!(contract.tool_policy, ToolPolicy::Single);
+                assert_eq!(contract.size_tolerance_bytes, Some(512));
+                assert_eq!(loaded.config.img.jpeg_effort, 7);
+            }
+        }
+        let mut advanced = crate::Cli::try_parse_from(["img", "run", "/unused", "--config", path])?;
+        let loaded = advanced
+            .policy
+            .resolve_for_processing(&mut advanced.command)?;
+        assert_eq!(loaded.config.img.fallback_policy, FallbackPolicy::Repair);
+        assert_eq!(loaded.config.tools.policy, ToolPolicy::Fallback);
+        assert!(!loaded.config.img.quality_heuristic);
+        assert!(matches!(
+            advanced.command,
+            crate::Commands::Run {
+                allow_expert_options: true,
+                ..
+            }
+        ));
+        Ok(())
+    }
 
     #[test]
     fn default_run_preserves_the_private_mode_policy() -> Result<()> {

@@ -12,6 +12,131 @@ use std::time::{Duration, Instant};
 
 const MANAGED_PROCESS_CAPTURE_MAX_BYTES: usize = 8 * 1024 * 1024;
 const MANAGED_PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(35);
+static SESSION_ENCODER_RECEIPTS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn enable_session_encoder_receipts() {
+    SESSION_ENCODER_RECEIPTS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn numeric_encoder_key(key: &str) -> bool {
+    matches!(
+        key,
+        "-d" | "--distance"
+            | "-e"
+            | "--effort"
+            | "--num_threads"
+            | "--speed"
+            | "-j"
+            | "-q"
+            | "--qalpha"
+            | "--qcolor"
+            | "--depth"
+            | "-crf"
+            | "-threads"
+            | "--intensity_target"
+    )
+}
+
+fn enum_encoder_key(key: &str) -> bool {
+    matches!(key, "-c:v" | "-vcodec" | "-preset" | "--yuv")
+}
+
+/// Accept only bounded encoder settings with public values for processing reports.
+#[must_use]
+pub fn valid_encoder_switch(arg: &str) -> bool {
+    if matches!(
+        arg,
+        "--lossless_jpeg=1"
+            | "--lossless"
+            | "--progressive"
+            | "--container=1"
+            | "--allow_jpeg_reconstruction=0"
+            | "--allow_jpeg_reconstruction=1"
+            | "--allow_expert_options"
+            | "--progressive_dc=0"
+            | "--responsive=0"
+            | "--noise=0"
+            | "--photon_noise_iso=0"
+            | "--compress_boxes=0"
+            | "--ignore-exif"
+            | "--ignore-xmp"
+            | "--ignore-icc"
+    ) {
+        return true;
+    }
+    let Some((key, value)) = arg.split_once('=') else {
+        return false;
+    };
+    (numeric_encoder_key(key)
+        && value.len() <= 24
+        && value.parse::<f64>().is_ok_and(f64::is_finite))
+        || (enum_encoder_key(key)
+            && matches!(
+                value,
+                "libx265"
+                    | "libx264"
+                    | "libsvtav1"
+                    | "hevc_videotoolbox"
+                    | "h264_videotoolbox"
+                    | "copy"
+                    | "slow"
+                    | "slower"
+                    | "veryslow"
+                    | "medium"
+                    | "fast"
+                    | "444"
+                    | "422"
+                    | "420"
+                    | "400"
+            ))
+}
+
+/// Only report typed switches. Other arguments may contain media paths or arbitrary metadata.
+fn encoder_settings(cmd: &Command) -> Option<(&str, Vec<String>)> {
+    let tool = std::path::Path::new(cmd.get_program())
+        .file_name()?
+        .to_str()?;
+    if !matches!(tool, "cjxl" | "avifenc" | "ffmpeg") {
+        return None;
+    }
+    // FFmpeg can use the same codec switches to select an input decoder.
+    // Only describe output-side settings for an explicitly selected video encoder.
+    let first_output_arg = if tool == "ffmpeg" {
+        cmd.get_args()
+            .enumerate()
+            .filter(|(_, arg)| *arg == "-i")
+            .map(|(i, _)| i + 2)
+            .last()?
+    } else {
+        0
+    };
+    let mut settings = Vec::new();
+    let mut args = cmd.get_args().skip(first_output_arg);
+    while let Some(arg) = args.next() {
+        let Some(arg) = arg.to_str() else {
+            continue;
+        };
+        if numeric_encoder_key(arg) || enum_encoder_key(arg) {
+            if let Some(value) = args.next().and_then(|s| s.to_str()) {
+                let item = format!("{arg}={value}");
+                if valid_encoder_switch(&item) {
+                    settings.push(item);
+                }
+            }
+        } else if valid_encoder_switch(arg) {
+            settings.push(arg.to_owned());
+        }
+    }
+    if tool == "ffmpeg"
+        && !settings
+            .iter()
+            .any(|s| s.starts_with("-c:v=") || s.starts_with("-vcodec="))
+    {
+        return None;
+    }
+    (!settings.is_empty()).then_some((tool, settings))
+}
 
 fn capture_text_stream_bounded<R: Read>(
     stream: R,
@@ -405,6 +530,18 @@ impl ManagedProcess {
             .with_context(|| format!("Failed to spawn command: {command_line}"))?;
 
         let pid = child.id();
+        if let Some((tool, settings)) = encoder_settings(cmd) {
+            if SESSION_ENCODER_RECEIPTS.load(std::sync::atomic::Ordering::Relaxed) {
+                let receipt = serde_json::json!({"tool": tool, "switches": &settings});
+                // Diagnostics must not abort a launched encoder on a closed output pipe.
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stdout().lock(),
+                    format_args!("PEMIA_ENCODER_SETTINGS={receipt}\n"),
+                );
+            }
+            tracing::debug!(target: "mfb.encoder", pid, tool, switches = %settings.join(" "),
+                "Encoder process started with these selected parameters");
+        }
         let isolated_group = isolated.then_some(pid);
         let mut process = Self {
             child,
@@ -806,6 +943,43 @@ impl ProcessOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoder_receipt_excludes_paths_and_distinguishes_jpeg_from_d0() {
+        let mut jpeg = Command::new("/private/tools/cjxl");
+        jpeg.args([
+            "/private/in.jpg",
+            "out.jxl",
+            "--lossless_jpeg=1",
+            "-e",
+            "8",
+            "-x",
+            "icc_pathname=/private/profile",
+        ]);
+        assert_eq!(
+            super::encoder_settings(&jpeg).unwrap().1,
+            ["--lossless_jpeg=1", "-e=8"]
+        );
+        let mut pixel = Command::new("cjxl");
+        pixel.args(["input.png", "out.jxl", "-d", "0", "-e", "10"]);
+        assert_eq!(
+            super::encoder_settings(&pixel).unwrap().1,
+            ["-d=0", "-e=10"]
+        );
+        let mut probe = Command::new("ffmpeg");
+        probe.args([
+            "-c:v",
+            "hevc_videotoolbox",
+            "-i",
+            "private.mov",
+            "-threads",
+            "2",
+            "-f",
+            "null",
+            "-",
+        ]);
+        assert!(super::encoder_settings(&probe).is_none());
+    }
 
     #[test]
     fn test_managed_process_success() {

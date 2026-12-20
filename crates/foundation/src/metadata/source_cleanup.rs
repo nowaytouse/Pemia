@@ -57,7 +57,7 @@ impl NativeTime {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UnixIdentity {
-    device: u64,
+    device: crate::infra::volume::Volume,
     inode: u64,
     mode: u32,
     uid: u32,
@@ -88,7 +88,9 @@ impl NativeObservation {
         }
     }
 
-    fn capture(metadata: &Metadata) -> io::Result<Self> {
+    fn capture(path: &Path, metadata: &Metadata) -> io::Result<Self> {
+        #[cfg(not(unix))]
+        let _ = path;
         let kind = if metadata.is_dir() {
             FileKind::Directory
         } else if metadata.is_file() {
@@ -102,7 +104,11 @@ impl NativeObservation {
         let unix = {
             use std::os::unix::fs::MetadataExt;
             Some(UnixIdentity {
-                device: metadata.dev(),
+                device: crate::infra::volume::Volume::observe(
+                    path,
+                    metadata.dev(),
+                    metadata.ino(),
+                )?,
                 inode: metadata.ino(),
                 mode: metadata.mode(),
                 uid: metadata.uid(),
@@ -256,7 +262,7 @@ impl SourceDirectoryCleanupSnapshot {
                         "source cleanup snapshot refuses symlink/non-directory parents",
                     ));
                 }
-                let metadata = NativeObservation::capture(&metadata)?;
+                let metadata = NativeObservation::capture(&path, &metadata)?;
                 let entries = directory_entries(&path)?;
                 Ok((path, DirectorySnapshot { metadata, entries }))
             })
@@ -435,6 +441,10 @@ impl SourceDirectoryCleanupSnapshot {
         known_removed_files: &[PathBuf],
         before_apply: impl FnOnce(),
     ) -> io::Result<bool> {
+        let retain = |reason: &'static str| {
+            tracing::debug!(target: "ghost_mode", reason, "Retaining observed source directory timestamps");
+            Ok(false)
+        };
         if self.directories.values().any(|directory| {
             !directory.metadata.has_native_identity()
                 || directory
@@ -442,7 +452,7 @@ impl SourceDirectoryCleanupSnapshot {
                     .values()
                     .any(|entry| !entry.has_native_identity())
         }) {
-            return Ok(false);
+            return retain("native_identity_unavailable");
         }
         let known_removed_files = known_removed_files
             .iter()
@@ -456,9 +466,9 @@ impl SourceDirectoryCleanupSnapshot {
         for (path, before) in &self.directories {
             let (metadata, entries) = match fs::symlink_metadata(path) {
                 Ok(metadata) => {
-                    let metadata = NativeObservation::capture(&metadata)?;
+                    let metadata = NativeObservation::capture(path, &metadata)?;
                     if !same_node(&before.metadata, &metadata) {
-                        return Ok(false);
+                        return retain("directory_replaced");
                     }
                     (Some(metadata), directory_entries(path)?)
                 }
@@ -469,7 +479,7 @@ impl SourceDirectoryCleanupSnapshot {
                 .keys()
                 .any(|name| !before.entries.contains_key(name))
             {
-                return Ok(false);
+                return retain("entry_added");
             }
             let mut removed = false;
             for (name, original) in &before.entries {
@@ -480,24 +490,26 @@ impl SourceDirectoryCleanupSnapshot {
                             || (!self.directories.contains_key(&entry_path)
                                 && !same_file_observation(original, current))
                         {
-                            return Ok(false);
+                            return retain("entry_changed");
                         }
                     }
                     None if (original.kind == FileKind::File
                         && known_removed_files.contains(&entry_path))
                         || (self.directories.contains_key(&entry_path)
+                            // Path ordering groups descendants directly after their parent.
                             && known_removed_files
-                                .iter()
-                                .any(|removed| removed.starts_with(&entry_path))) =>
+                                .range::<PathBuf, _>(&entry_path..)
+                                .next()
+                                .is_some_and(|removed| removed.starts_with(&entry_path))) =>
                     {
                         removed = true;
                     }
-                    None => return Ok(false),
+                    None => return retain("removal_without_receipt"),
                 }
             }
             if let Some(metadata) = metadata {
                 if !removed && !same_file_observation(&before.metadata, &metadata) {
-                    return Ok(false);
+                    return retain("directory_changed_without_removal");
                 }
                 if removed {
                     surviving.push((path, before, metadata, entries));
@@ -508,15 +520,15 @@ impl SourceDirectoryCleanupSnapshot {
         // Recheck the observation, not just the inode: another process may edit it meanwhile.
         for (path, directory, observed, entries) in surviving {
             let handle = File::open(path)?;
-            let current = NativeObservation::capture(&fs::symlink_metadata(path)?)?;
-            let opened = NativeObservation::capture(&handle.metadata()?)?;
+            let current = NativeObservation::capture(path, &fs::symlink_metadata(path)?)?;
+            let opened = NativeObservation::capture(path, &handle.metadata()?)?;
             if !same_node(&observed, &current)
                 || !same_file_observation(&observed, &current)
                 || !same_node(&observed, &opened)
                 || !same_file_observation(&observed, &opened)
                 || !same_directory_entries(&entries, &directory_entries(path)?)
             {
-                return Ok(false);
+                return retain("changed_before_timestamp_write");
             }
             handle.set_times(
                 std::fs::FileTimes::new()
@@ -546,7 +558,7 @@ fn directory_entries(path: &Path) -> io::Result<BTreeMap<OsString, NativeObserva
             let entry = entry?;
             Ok((
                 entry.file_name(),
-                NativeObservation::capture(&fs::symlink_metadata(entry.path())?)?,
+                NativeObservation::capture(&entry.path(), &fs::symlink_metadata(entry.path())?)?,
             ))
         })
         .collect()
@@ -559,7 +571,7 @@ fn same_node(before: &NativeObservation, after: &NativeObservation) -> bool {
             (Some(before_id), Some(after_id)) => {
                 before.kind == after.kind
                     && before.created == after.created
-                    && before_id.device == after_id.device
+                    && before_id.device.matches(after_id.device)
                     && before_id.inode == after_id.inode
                     && before_id.mode == after_id.mode
                     && before_id.uid == after_id.uid
@@ -1010,7 +1022,7 @@ mod tests {
     #[test]
     fn unrelated_empty_directory_removal_does_not_restore_dates() -> io::Result<()> {
         let root = tempfile::tempdir()?;
-        let source = root.path().join("converted.jpg");
+        let source = root.path().join("empty-copy.jpg");
         let empty = root.path().join("empty");
         fs::write(&source, b"synthetic source")?;
         fs::create_dir(&empty)?;

@@ -27,6 +27,8 @@ In Pemia, the native host resolves the selected profile and settings and passes 
 
 ## Policy Fields
 
+`execution.special_media` defaults to `true`. It enables verified HDR JXL for regular IMG and compatible 10-bit PQ/HLG stream copies when regular Apple VID prefers MOV. Advanced processing has independent presentation checks. Older checkpoints without this field used conservative processing. Disable the option to continue them.
+
 Tool paths use a shared IMG/VID parser and typed resolver: repeated `--tool
 NAME=PATH` overrides only named keys in `tools.paths`, retaining inherited tools.
 The last duplicate name wins and the effective source chain records each CLI layer.
@@ -93,6 +95,16 @@ Existing JXL delivery prepares its reserved output's nested parent directory
 before atomic publication. Reconstruction, candidate, or metadata failures
 retain the original.
 
+For static AVIF input, IMG requires a successful strict decode. It follows
+the primary item and its grid references, ignoring unrelated thumbnails.
+Shared 4:2:0 or 4:2:2 color subsampling qualifies for original-format
+delivery. For grids without that evidence, IMG inspects AV1 quantization
+on up to 16 tiles per grid. One proven quantized tile establishes loss.
+Larger grids and grids with inconclusive evidence stay at source. Only a
+simple still with complete plane and color evidence can enter lossless
+JXL encoding. A rejected grid is a file failure, distinct from an
+undetermined compression type.
+
 Fast AVIF keeps its own Q search and locator/final Speed domains; JXL D/E does
 not substitute for Q/Speed. Its metadata policy is separate from archival JXL.
 
@@ -131,10 +143,12 @@ Use `--avif-speed` with `img fast-img --strategy avif` or configuration inspecti
 The launcher exposes the corresponding `--img-avif-speed`. This setting sets the
 final comparison domain. Each Q candidate still needs its normal proof.
 
-CLI flags and GUI preferences enter the same typed resolver. Existing
-`--explore`, `--match-quality`, `--ultimate` and `--archive` interfaces are not
-retired by this work. Explicit typed search preferences control their own
-algorithm; they do not remove source admission, size or delivery checks.
+The desktop launcher receives exploration and archival preferences from Settings.
+Turning exploration off is an explicit choice that reaches the worker. Internal
+worker switches still implement these preferences. Source admission, output
+size and delivery verification remain independent. The performance preference
+`PEMIA_GPU_SEARCH` selects `auto` or `cpu` for video coarse search. Exact
+verification and JPEG reconstruction use their existing backends.
 
 An older JSON file with fixed JPEG search resolves to full comparison. The
 retired pixel search choices resolve to adaptive comparison. The effective
@@ -173,7 +187,10 @@ conflicting `--apple-compat` request is rejected. HEVC keeps Apple compatibility
 by default; `--no-apple-compat` still disables it. Video quality and preset are not exposed by the current
 CLI and therefore are not editable controls.
 Video encoder settings apply to standard `vid run` processing.
-`vid fast-vid INPUT` checks GIF frames and retains the files in place.
+`vid fast-vid INPUT` checks the selected original-media strategy and retains
+eligible files in place. The desktop VID operation admits animated GIF and
+HEVC video with verified hvc1 sample entries in MOV or MP4. The filename
+extension alone cannot establish motion or codec compatibility.
 `vid fast-vid --shortest-path INPUT` selects Apple Photos delivery and
 uses the shared Photos checkpoint and original-resource verification. This
 is the GUI's **Import into Photos** checkbox. For a verified GIF, a new task
@@ -189,7 +206,11 @@ For a unique valid UTF-8 XMP sidecar, Fast VID prepares a GIF with the complete
 packet embedded or merges it with existing XMP using the Tier 2 field policy.
 Sidecar fields take precedence, and embedded-only fields are preserved. Fast VID
 verifies the metadata and the source, sidecar and delivered GIF hashes. Frames,
-timing and trailing padding are preserved. Ambiguous XMP packets, a signed GIF
+timing and trailing padding are preserved. A GIF may also end with a 16-byte
+MD5 checksum of all bytes through the GIF trailer. VID verifies that exact
+format, recalculates the checksum when embedding XMP and checks the result.
+The complete source and delivered files remain bound by BLAKE3. Unrecognized
+suffixes, ambiguous XMP packets, a signed GIF
 requiring a rewrite, or an AAE edit without custody retain the original and its companion. Cleanup requires fresh verification of the Photos resource.
 Use `--dry-run` to preview, or `--shortest-path --retry` to continue a saved import.
 For a committed native import, continuing reads the saved Photos resource IDs and
@@ -197,8 +218,9 @@ checks any outstanding receipts before submitting new files. If an original chan
 during the check, verification retries on the same open file and checks the full
 delivery hash. An unstable original stays pending while verified peers keep their
 receipts. Once all admitted GIFs have receipts, continuing can recheck their
-custody and finish cleanup. Additional GIFs recognized by
-the current decoder stay in place for a fresh import with `--shortest-path --no-resume`.
+custody and finish cleanup. A receipt-only resume does not recheck files
+outside the original admission list. Select just those files for a new task
+to avoid submitting previously imported material again.
 Fast IMG accepts the same typed `execution.error_mode` through its own GUI override
 and launcher `--img-error-mode`. The default is `log-and-continue` (record failures,
 preserve sources and continue independent work). Fail-fast drains and checkpoints
@@ -228,6 +250,14 @@ the runtime JSON. Invalid saved overrides and unreadable explicit files fail
 visibly instead of silently reverting to defaults. JSON schema validation
 remains owned by the shared Rust model. Tool executable paths remain available through JSON or
 the private worker’s tool overrides.
+
+Regular IMG (Fast IMG JXL and AVIF) always uses the primary encoder with
+strict recovery policy. Quality inference and quality database lookups are
+off. The launcher and worker enforce this after merging preferences and
+configuration files, before tool selection, preview and resume. A checkpoint
+with different recovery or tool permissions keeps its files and receipts
+and requires a separate task. Effort search, size limits, XMP handling,
+verification and failure handling keep their own settings.
 
 The launcher accepts `--img-config`, `--img-fallback-policy`,
 `--img-jpeg-effort`, `--img-jpeg-effort-search`, `--img-jxl-effort`, `--img-jxl-distance`,
@@ -314,6 +344,8 @@ flags, all losing overrides, tool versions, build IDs and the backend actually
 chosen after runtime fallback are not yet part of this record.
 
 ### Native Log Visibility
+
+Processing diagnostics use English independently of the interface locale. Original media names, metadata and external diagnostics keep their source text.
 
 The native live log is a bounded view, not a durable audit receipt. Ordinary text,
 diagnostic details, and result/control/safety records have independent bounded
@@ -633,10 +665,10 @@ remain subject to macOS behavior.
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `execution.error_mode` | `log-and-continue` | IMG/VID recoverable failure policy, including Fast IMG encoding waves and independently isolatable local verification failures. `fail-fast` stops after draining current work; shared safety failures always block and intentional skips remain skips. `--error-mode` overrides files. |
-| `img.allow_database` | `false` | Controls optional database access. Quality inference is frozen. Photos custody verification and explicit database maintenance retain their own settings. |
+| `img.allow_database` | `false` | Fixed off in regular IMG. The advanced preference is inactive while quality inference is frozen. Photos custody verification and explicit database maintenance retain their own settings. |
 | `img.quality_heuristic` | `false` | Frozen. The resolver converts previously saved `true` values to `false`. Delivery uses measured candidates and verification. |
 | `img.allow_size_tolerance` | `false` | Opt into per-image growth in IMG or Advanced IMG. Fast IMG checks the complete delivery size, and AVIF candidates also check the media payload. Advanced IMG measures the encoded media payload. |
-| `img.size_tolerance_bytes` | `524288` | Inclusive growth budget in bytes. Settings offers 512 KiB and 1 MiB presets and an exact byte field. Editing the budget alone does not enable it. A change to the active budget requires compatible checkpoint evidence. |
+| `img.size_tolerance_bytes` | `0` | Shared IMG/VID growth budget in bytes. Settings offers 512 KiB and 1 MiB presets and an exact byte field. Editing the budget alone does not enable it. A change to the active budget requires compatible checkpoint evidence. |
 | `img.jpeg_effort` | `11` | Upper E2–E11 bound for adaptive reversible JPEG comparison. |
 | `img.jxl_distance` | `null` | Optional maximum D for policy-eligible pixel exploration. |
 | `img.jxl_effort` | `null` | Optional E2–E10 ceiling for pixel effort exploration; default E10. |
@@ -645,9 +677,9 @@ remain subject to macOS behavior.
 | `img.quality_search` | `adaptive` | Guarded standard D or Fast AVIF Q exploration. |
 | `img.avif_speed` | `0` | Speed 0–10 for Fast AVIF final comparison. |
 | `img.avif_metadata_policy` | `clear` | Explicit private Fast AVIF removable-metadata policy; currently the only supported value. Does not change standard JXL preservation or authorize source/sidecar deletion. |
-| `img.fallback_policy` | `strict` | `strict`: no compatibility/repair retries for a requested encode. `same-semantics`: allows compatibility retries and e11 to e10 on original JPEG bytes. `repair`: also permits the existing guarded repair paths. Full JPEG comparison never changes candidate parameters or repairs input. All delivery and exact reconstruction checks remain mandatory. |
+| `img.fallback_policy` | `strict` | Fixed in regular IMG. Advanced IMG supports `strict`: no compatibility/repair retries for a requested encode. `same-semantics`: allows compatibility retries and e11 to e10 on original JPEG bytes. `repair`: also permits the existing guarded repair paths. Full JPEG comparison never changes candidate parameters or repairs input. All delivery and exact reconstruction checks remain mandatory. |
 | `vid.codec` | `hevc` | Standard video-run output codec, `hevc` or `av1`. VID `--codec` overrides the file and marks its source CLI. |
-| `tools.policy` | `single` | `single` forbids governed alternate image encoding/recovery tools. `fallback` permits alternatives only with the route's other required permissions; it does not itself authorize repair. Required detection, decoding, metadata and verification are unaffected. |
+| `tools.policy` | `single` | Fixed in regular IMG. In Advanced IMG, `single` forbids governed alternate image encoding/recovery tools. `fallback` permits alternatives only with the route's other required permissions; it does not itself authorize repair. Required detection, decoding, metadata and verification are unaffected. |
 | `tools.paths` | `{}` | Tool-name to absolute executable-path overrides, also accepted as repeated `--tool NAME=PATH` flags. Existing tool health checks still apply. |
 | `performance.mode` | `adaptive` | Shared IMG/VID memory-aware scheduling. `relaxed`, `balanced`, and `tight` request fixed tiers without removing memory safety caps. `--performance` overrides JSON; legacy `MFB_PERF_TIER` remains lower priority. |
 | `photos.backend` | `native` | Requires PhotoKit with a proven target library. `auto` opts into observable AppleScript fallback before import intent; `applescript` explicitly selects compatibility. `photokit` is an alias for `native`. |
@@ -664,13 +696,17 @@ remain subject to macOS behavior.
 
 ### Recovery Operations Versus Encoding Tools
 
-The GUI calls `img.fallback_policy` **Encoding retries and repair**, and
+Advanced IMG exposes `img.fallback_policy` as **Encoding retries and repair**, and
 `tools.policy` **Permitted encoding tools**. The defaults use the primary
 encoder directly. A library caller with no installed runtime configuration
 also needs an explicit configuration to authorize compatibility retries, repair
 or alternate encoders. A recorded permission describes the eligible attempts.
 The per-file receipt describes what actually ran.
 
+- For a single EXIF orientation entry missing only the next-directory offset,
+  Advanced IMG with `repair` can use a private reference to determine display
+  orientation. The published JXL must reconstruct the unchanged JPEG bytes
+  and prove its displayed orientation. Regular IMG retains mismatches.
 - JPEG compatibility retries use `same-semantics` or `repair`; a supported E11 to
   E10 retry still requires exact reconstruction from the original JPEG bytes.
 - The supported ICC D50 repair requires `repair` and its specific error trigger.
@@ -779,20 +815,18 @@ assuming 4096 bytes. Admission workers share a sample for at most 250 ms,
 including failed samples; expired samples are re-probed. This corrects a 4x
 underestimate on 16 KiB systems without removing memory-pressure limits.
 
-Gate 1 performs cheap count/size/hash checks before expensive proofs and records
-each executed check's duration. In record mode, explicitly file-local metadata,
-or orientation failures do not prevent the remaining required checks.
-The initial failed Gate never passes: exact, unique source/output mappings and
-unchanged hashes must authorize recording each rejected asset as failed and removing
-only its owned output. The remaining subset then runs all six checks again before
-delivery; no source is removed by isolation. Fail-fast and shared tool, protocol,
-inventory, identity, persistence or cancellation failures still block delivery.
-Missing or ambiguous scope is shared, never inferred from a nonempty path list.
-Local progress reports these recoverable checks as `file_failures`, not a passed
-Gate or a shared terminal failure. The human summary uses `FILE_FAILURES` only
-after all six checks complete with identified file-local faults. GUI confirmation
-still requires the final delivery/retention receipt and successful survivor
-verification; shared `failed` events remain sticky even after a later PASS.
+The initial Photos gate checks the planned count, unique source/output mappings
+and readable nonempty output files. It lets import proceed without repeating the
+final decode. The strict Photos gate reads current local and library evidence
+before source cleanup. Local delivery combines structure and metadata checks
+with its final per-file hash and media proof. The performance difference depends
+on the number, size and formats of the files.
+
+Record mode can isolate an identified file-specific failure when the remaining
+source/output mapping is complete. The remaining items must pass their checks.
+Shared tool, inventory, identity, permission and persistence failures block the
+operation. An unverified source and its recovery state are retained. Processing
+history distinguishes accepted imports, strict verification and cleanup.
 Gate 2/3 shared custody and asset-relationship failures remain blocking; record mode
 does not waive them or turn unchecked assets into successful deliveries.
 An external decoder's nonzero exit alone does not prove a file-local defect: resource,
@@ -816,8 +850,8 @@ pair comparison returned identical maps in 115 ms versus 238 ms separately.
 Sidecar precedence, wrong-source rejection and exact APP13/JXL reconstruction
 requirements remain covered by regression tests.
 
-The legacy `--allow_expert_options` flag maps to `repair`; an explicit
-`--fallback-policy` takes precedence. The default remains strict. Full JPEG
+Advanced IMG maps the legacy `--allow_expert_options` flag to `repair` unless
+`--fallback-policy` overrides it. Regular IMG ignores both flags. The default remains strict. Full JPEG
 comparison never silently changes a requested effort, even if recovery is enabled;
 adaptive comparison retains their explicitly permitted compatibility rules. No setting disables exact
 JPEG reconstruction, metadata preservation, source retention on failure or
@@ -1377,7 +1411,9 @@ checks the recorded hash and identity before carrying out either operation.
 New Fast IMG JPEG-to-JXL encodes record the winning `cjxl` command when the
 published output is committed to the task checkpoint. The receipt records the
 winning effort, including its actual arguments, executable BLAKE3 and process
-exit status. The receipt
+exit status. Once the receipt transaction commits, the diagnostic log reports the
+winning JPEG effort or AVIF quality and speed with an opaque receipt ID. An
+idempotent retry does not emit another winner event. The receipt
 binds the source and published output paths and full hashes, processing
 contract, and the available launcher attempt identifiers. It records neither
 the full environment nor the invocation of any unobserved encoder.
@@ -1554,7 +1590,13 @@ Fresh runs select an available `_optimized` or numbered `_optimized_N` output.
 Existing files, directories, symbolic links and saved reservations occupy their
 paths. Continuing a saved task uses its recorded working copy, including a
 numbered one.
-The latter applies to a completed checkpoint with recorded failures and complete
+When a log-and-continue run reached delivery with every primary input accounted
+for and at least one saved output, Continue rechecks those outputs and retains
+the recorded file failures. A missing or changed output before Photos submission
+can return to the processing queue. Use **Retry failed files** after delivery completes
+to run a new attempt for the retained files. An interrupted encoding stage or
+a run with no primary output can still retry its failures on Continue.
+**Retry failed files** applies to a completed checkpoint with recorded failures and complete
 source dispositions. It creates a child attempt without resetting the completed
 parent's outcomes, gates or receipts. Successful parent media are outside the
 child's work set, including when their sources and local outputs have already
@@ -2226,7 +2268,7 @@ xcrun swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
   crates/dev/native-qa/BackgroundBuildObserver.swift -o "$qa_root/observer"
 "$qa_root/observer" --self-test
 "$qa_root/observer" "$qa_root/report" /usr/bin/env \
-  cargo run --locked --release -p dev --bin smart_build -- --gui
+  smart-build --stage
 ```
 
 The command must actually run the private native self-test; a skipped GUI build
@@ -2242,20 +2284,17 @@ command completion cannot pass. Activation, visible windows and non-prohibited
 policy observations remain failures after termination. The original native
 presentation guard remains authoritative for activity between external samples.
 
-Smart Build's `--gui` asks Cargo to check all bundled Rust tools in one
-incremental build, including the cache tool and launcher. Cargo can reuse
-current outputs. An output timestamp can be newer than a source edit that
-occurred during linking, so timestamps alone cannot select the Rust targets
-for App publication. Before signing and publishing, Smart Build also checks
-for further source changes. On macOS it also compares the built and signed
-Rust tools' Mach-O UUIDs. A Rust-only update reuses the native host and
-refreshes the signed App resources.
+The [standalone CLI](../../../README.md#building-on-macos) reads
+`SmartBuild.toml` for both local and hosted builds. It asks Cargo for all
+bundled executables together and builds the dynamic library separately.
+It verifies signed Mach-O identities and rechecks the inputs and artifacts
+after the isolated background self-test. A Rust-only change can reuse
+the Swift host. The local receipt in `.smart-build/` binds the recipe,
+revision, declared source files and signed contents.
 
-The native host's completion record binds the Swift sources, bundle
-resources, localizations and application version used for its build. An
-older completion record triggers one native rebuild. Smart Build checks the
-inputs after the background self-test and compares the staged record again
-before publishing the GUI.
+Before replacing the app, Smart Build holds the production and native
+Photos locks and asks a running host to exit only when idle. A busy writer
+or helper defers publication. Use `"$SB" --check --installed "$PWD/Pemia.app"` with the CLI from the build guide to compare the installed app and declared inputs with the receipt. Missing intermediate products are reported separately.
 
 ## IMG Tool Runtime Lifetime
 
@@ -2386,8 +2425,9 @@ and files that disappear before size measurement cannot supply a clean inventory
 
 ## Large-batch Local Verification and Recovery
 
-Fast IMG saves successful per-file Gate 1 checks in the dedicated rebuildable
-SQLite cache.
+The reusable local verifier can save successful per-file checks in a rebuildable
+SQLite cache. The Photos readiness pass does not need those expensive checks.
+Strict verification for cleanup disables proof reuse.
 Recovery rehashes the complete source, output and adjacent XMP contents before
 reusing embedded-metadata, orientation/reconstruction or decode evidence.
 The proof also binds the exact task, explicit output mapping, processing
@@ -2449,6 +2489,29 @@ and preserves the remaining evidence. It can finish publishing an interrupted
 initial receipt only from the same database with its recorded identity.
 Unix also checks device and inode. Moving both the database and the receipt
 away removes the evidence available to distinguish this situation from first use.
+
+If the database still contains the origin record from the root receipt but its
+current file identity no longer matches, the normal open remains fail-closed.
+In the desktop app, open the database settings, run **Check database**, then
+choose **Back up and repair database identity**. Choose a private location for
+the snapshot. This action verifies database lineage before updating the
+identity and retains the snapshot. Recovery of a missing database is separate.
+On macOS or Linux, an operator can also repair that narrow case with
+these two explicit steps. First create a standalone snapshot with
+`cache_cleaner --snapshot-core-origin-repair NEW_PATH --json`. That operation
+requires the production lease, checks the existing origin record, validates the
+database, and writes a new verified snapshot outside managed storage. Then run
+`cache_cleaner --repair-core-origin SNAPSHOT --expected-origin-snapshot-blake3 DIGEST --yes --json`
+with its reported path and digest. Repair proves that the snapshot still matches
+the current committed database, including WAL contents. It takes SQLite's
+writer lock before comparing the backup and recording the repair, so a busy
+writer can finish without leaving a pending repair record. Repair rechecks schema,
+SQLite integrity, protected payloads and origin nonce. It updates only the
+file-bound origin marker and its root receipt; task rows and other database
+contents are retained. The snapshot is never modified. A durable preparation
+record lets the same command finish an interrupted metadata commit. If the
+snapshot is stale, unrelated, or any authority conflicts, repair refuses and
+retains the evidence.
 
 On macOS and Linux, run `cache_cleaner --migrate-core-state --yes --json` to relocate
 an existing Core database under the selected root. The operation requires the

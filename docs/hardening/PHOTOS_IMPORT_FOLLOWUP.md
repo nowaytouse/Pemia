@@ -8,6 +8,50 @@ All benchmark media is generated; no private originals belong in this repository
 
 ## Implemented Architecture
 
+- Checkpointed imports save each destination album's Photos identifier in the
+  task before submitting media. Both backends reuse the identifier after an
+  interruption, including after an album rename. A removed album or ambiguous
+  initial path stops the affected delivery. For older tasks, a fingerprinted
+  native request can establish the original destination. A historical name
+  alone cannot establish which of two same-named albums received a submission.
+- Before submitting encoded IMG files, Gate 1 checks the local delivery and
+  recovery proofs. A verified subset can proceed after individual failures are
+  recorded and the reduced inventory passes again. Advanced conversions with
+  source deletion enabled also run their local cleanup checks before import.
+  These checks never authorize deletion.
+- On resume with a bound library and no pending repair, Gate 2 first checks
+  the saved identifiers for items in Recently Deleted on supported schemas.
+  Restore those items in Photos and recheck, or keep the files and resume later.
+  Pemia never offers to reimport a trashed item. The inventory cannot authorize
+  cleanup. Gate 2 repeats local byte, metadata and recovery checks before
+  offering any missing-item repair and reads the actual library originals again.
+  A missing identifier pauses cleanup and prompts the GUI user to reimport
+  just the missing items, recheck the library after a manual restore, or keep
+  the files and end this run. Repair
+  targets the recorded library and album identifier and checks the working copy against
+  its saved digest before submission. On interruption, the same task reconciles its
+  saved repair journal before sending more media. Strict final verification still
+  covers the entire delivery before cleanup. Repair reconciles the returned asset
+  in the bound library using the same managed-original provenance rules as final
+  verification. Reports distinguish saved receipts, submissions in the current run,
+  and the final verification outcome. When a previous run already removed some
+  sources, resume checks their individual cleanup journal entries before handling
+  pending repairs. New deletions wait until repair and final verification succeed.
+  A worker that stops before reporting counts leaves them unset in the saved report.
+  For a primary source with a shared XMP, cleanup verifies the admitted sidecar and
+  retains it for the other media or output that uses it. Only files selected for
+  deletion receive unlink intents. A failed-only retry with an admission that
+  requires exclusive XMP custody retains both files when that XMP is shared.
+  A source cleanup error after a successful final Photos gate is reported
+  separately from a verification error.
+- An unfinished legacy Photos task can record a newly confirmed source-cleanup
+  choice on explicit resume. In 0.12, Photos import included cleanup after
+  verification. If a Photos task stopped before its first import, the preview
+  shows its recorded encoding count. Confirming cleanup binds the selected
+  library and saves the choice together. Each
+  deletion still requires current custody evidence. Completed tasks and
+  previously recorded cleanup choices retain their original contract.
+
 - One persistent, versioned Swift PhotoKit helper and one writer. File-backed
   resources are grouped into transactions; album membership is added once per
   album per transaction. Placeholder identifiers bind to manifest entry IDs,

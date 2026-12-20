@@ -355,6 +355,16 @@ fn backup_row_count(snapshot: &Transaction<'_>, query: &str) -> Result<u64> {
     u64::try_from(count).context("history storage row count or byte length is negative")
 }
 
+/// Validate the existing store under the same write lock used to clear its records.
+pub fn validate_history_reset_target(transaction: &Transaction<'_>) -> Result<()> {
+    let version = schema_version(transaction)?;
+    ensure!(
+        (1..=SCHEMA_VERSION).contains(&version),
+        "unrecognized history schema version"
+    );
+    validate_backup_schema(transaction, version)
+}
+
 fn validate_backup_schema(snapshot: &Transaction<'_>, version: i64) -> Result<()> {
     for table in ["history_sessions", "history_events"]
         .into_iter()
@@ -502,7 +512,14 @@ impl HistoryOutputWriter {
 
     /// Commit all buffered lines. Errors leave the buffer available for a retry.
     pub fn flush(&mut self) -> Result<()> {
-        if self.pending.is_empty() {
+        self.flush_with_candidates(None)
+    }
+
+    pub(crate) fn flush_with_candidates(
+        &mut self,
+        candidates: Option<CandidateRecord<'_>>,
+    ) -> Result<()> {
+        if self.pending.is_empty() && candidates.is_none() {
             return Ok(());
         }
         let committed_records = self
@@ -520,6 +537,22 @@ impl HistoryOutputWriter {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(record) = candidates {
+            transaction.execute_batch(
+                "CREATE TABLE IF NOT EXISTS history_candidates (
+                    sequence INTEGER PRIMARY KEY,
+                    session_id TEXT NOT NULL REFERENCES history_sessions(session_id) ON DELETE CASCADE,
+                    run_id TEXT NOT NULL, invocation_id TEXT NOT NULL, pipeline TEXT NOT NULL,
+                    queue_index INTEGER NOT NULL, trace TEXT NOT NULL,
+                    UNIQUE(session_id, run_id, queue_index)
+                );"
+            )?;
+            transaction.execute(
+                "INSERT INTO history_candidates(session_id,run_id,invocation_id,pipeline,queue_index,trace)
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                params![self.session_id, record.run, record.invocation, record.pipeline, record.queue_index, record.trace],
+            )?;
+        }
         {
             let mut insert = transaction.prepare_cached(
                 "INSERT INTO history_output(session_id, ts, pipeline, line) VALUES (?1, ?2, ?3, ?4)",
@@ -549,6 +582,14 @@ impl HistoryOutputWriter {
     }
 }
 
+pub(crate) struct CandidateRecord<'a> {
+    pub run: &'a str,
+    pub invocation: &'a str,
+    pub pipeline: &'a str,
+    pub queue_index: usize,
+    pub trace: &'a str,
+}
+
 /// Commit one structured history event. Never fall back to a second history store.
 pub fn append_history_event(log_dir: &Path, session_id: &str, event: &str) -> Result<()> {
     append_history_events(log_dir, session_id, std::iter::once(Ok(event)))
@@ -576,6 +617,7 @@ fn validate_history_event(event: &str) -> Result<()> {
                 | "MFB_HISTORY_OUTPUT_CLEANUP"
                 | "MFB_HISTORY_PHOTOS_CLEANUP_RECOVERY"
                 | "MFB_HISTORY_HISTORICAL_OUTPUT_CLEANUP"
+                | "PEMIA_ADVANCED_PHOTOS_DELIVERY"
                 | "MFB_HISTORY_FAST_IMG_RESULT"
                 | "MFB_HISTORY_FAST_IMG_FAILED_RETRY_REQUEST"
                 | "MFB_HISTORY_FAST_IMG_RETRY_REUSED"

@@ -2,6 +2,7 @@
 
 import re
 import subprocess
+import tomllib
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -48,7 +49,7 @@ TRAINING_OR_ML_PYTHON = {
 }
 
 
-def test_only_training_or_ml_python_remains_at_script_root() -> None:
+def test_only_training_and_version_check_python_remain_at_script_root() -> None:
     for legacy_python, rust_binary in RETIRED_OPERATIONAL_PYTHON.items():
         assert not (SCRIPT_ROOT / legacy_python).exists(), legacy_python
         assert (
@@ -60,16 +61,21 @@ def test_only_training_or_ml_python_remains_at_script_root() -> None:
     assert (SCRIPT_ROOT / "mfb_runtime_env.example.env").is_file()
 
     remaining = {path.name for path in SCRIPT_ROOT.glob("*.py")}
-    assert remaining == TRAINING_OR_ML_PYTHON
+    assert remaining == TRAINING_OR_ML_PYTHON | {"check_version.py"}
 
 
-def test_readmes_use_rust_training_entry_point() -> None:
+def test_readmes_link_local_builder_and_rust_training_guide() -> None:
     english = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     chinese = (REPO_ROOT / "docs" / "README_ZH.md").read_text(encoding="utf-8")
     rust_command = "cargo run --locked -p dev --bin run_training --"
 
-    assert rust_command in english
-    assert rust_command in chinese
+    for guide in (english, chinese):
+        assert (
+            'cargo install --git https://github.com/nowaytouse/smart-build.git smart-build'
+            in guide
+        )
+        assert "PYTHON_RUST_MIGRATION.md" in guide
+    assert rust_command in (REPO_ROOT / "docs/PYTHON_RUST_MIGRATION.md").read_text()
     assert "**Entry**: `python3 crates/dev/scripts/run_training.py`" not in english
     assert (
         "**唯一推荐入口**：`python3 crates/dev/scripts/run_training.py`" not in chinese
@@ -94,46 +100,97 @@ def test_migration_contract_documents_retained_python_categories() -> None:
         assert f"--bin {binary}" in migration
     for boundary in (
         "CI media dependency bootstrap is a standalone Rust binary",
-        "`kondo` cache cleanup belongs to",
+        "the standalone `smart-build` CLI",
     ):
         assert boundary in migration
 
 
-def test_github_workflows_do_not_invoke_script_files() -> None:
+def test_workflows_only_use_the_version_check_and_separate_router_build() -> None:
+    allowed = {
+        ("desktop-quality.yml", "run: python3 crates/dev/scripts/check_version.py"),
+        (
+            "desktop-release.yml",
+            'bash integrations/media-router/build-macos.sh "$RUNNER_TEMP/pemia-media-router"',
+        ),
+    }
     script_invocation = re.compile(r"(?:python3?|bash|sh)\s+[^\n]*\.(?:py|sh|bash)\b")
     violations = []
     for workflow in sorted((REPO_ROOT / ".github" / "workflows").glob("*.y*ml")):
         for line_number, line in enumerate(
             workflow.read_text(encoding="utf-8").splitlines(), start=1
         ):
-            if not line.lstrip().startswith("#") and script_invocation.search(line):
+            if (
+                not line.lstrip().startswith("#")
+                and script_invocation.search(line)
+                and (workflow.name, line.strip()) not in allowed
+            ):
                 violations.append(f"{workflow.name}:{line_number}: {line.strip()}")
 
     assert violations == []
 
 
-def test_release_packages_rust_tools_and_only_allowlisted_python_workers() -> None:
-    workflows = [
-        (REPO_ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
-        for name in ("desktop-nightly.yml", "desktop-release.yml")
-    ]
-    allowlisted_workers = {
-        "quality_regression_model.py",
-        "loop_intent_clustering.py",
-        "fastmode_paths.py",
-    }
-    for workflow in workflows:
-        assert "cp -r crates/dev/scripts" not in workflow
-        assert "MIGRATED_RUST_BINS:" in workflow
-        for worker in allowlisted_workers:
-            assert worker in workflow
+def test_router_worker_uses_the_same_builder_minimum() -> None:
+    root = REPO_ROOT / "integrations" / "media-router"
+    recipe = tomllib.loads((root / "SmartBuild.toml").read_text())
+    app_recipe = tomllib.loads((REPO_ROOT / "SmartBuild.toml").read_text())
+    assert recipe["minimum_smart_build"] == app_recipe["minimum_smart_build"]
+    assert recipe["bins"] == ["pemia-media-router"]
+    launcher = (root / "build-macos.sh").read_text()
+    assert 'smart-build "$HERE" --config "$HERE/SmartBuild.toml" --target "$triple"' in launcher
+    assert "cargo build" not in launcher
+    assert 'for triple in "${targets[@]}"' in launcher
+    assert launcher.index('--verify-binary "$candidate" --target "$triple"') < launcher.index(
+        'mv -f "$candidate" "$OUT"'
+    )
+    release = (REPO_ROOT / ".github/workflows/desktop-release.yml").read_text()
+    assert 'export PATH="$RUNNER_TEMP/smart-build/bin:$PATH"' in release
 
-        bins = re.search(r'MIGRATED_RUST_BINS: "([^"]+)"', workflow)
-        assert bins is not None
-        for binary in bins.group(1).split():
-            assert (
-                REPO_ROOT / "crates" / "dev" / "src" / "bin" / f"{binary}.rs"
-            ).is_file()
+
+def test_desktop_workflows_build_only_the_declared_native_app() -> None:
+    recipe = tomllib.loads((REPO_ROOT / "SmartBuild.toml").read_text())
+    assert "external" not in recipe
+    assert set(recipe["bins"]) == {
+        "img",
+        "vid",
+        "verify",
+        "drag_and_drop_processor",
+        "cache_cleaner",
+        "database_manager",
+        "collect_optimized",
+        "merge_xmp",
+        "icloud_import",
+    }
+    for binary in set(recipe["bins"]) - {"img", "vid"}:
+        assert (REPO_ROOT / "crates/dev/src/bin" / f"{binary}.rs").is_file()
+    assert recipe["cdylib"] == "foundation"
+    assert not (REPO_ROOT / "SmartBuild.lock").exists()
+    assert "SmartBuild.lock" not in recipe["inputs"]
+    assert ".github/smart-build-revision" not in recipe["inputs"]
+    assert recipe["minimum_smart_build"] == "0.10.0"
+    assert recipe["app"]["macos"]["helpers"][0]["self_test"] == ["--self-test"]
+    app = recipe["app"]
+    locks = app["coordination"]
+    runtime = (REPO_ROOT / "crates/foundation/src/infra/production_lock.rs").read_text()
+    assert locks["flock"] == ["production-task.lock"]
+    assert locks["record_locks"] == ["native-photos.lock"]
+    assert all(name in runtime for name in locks["flock"] + locks["record_locks"])
+    assert (
+        locks["quit_notification"]
+        in (REPO_ROOT / "crates/gui/src-macos/main.swift").read_text()
+    )
+    assert all(not p.endswith(".py") for p in app["resources"])
+    for folder in app["macos"]["resource_dirs"]:
+        assert not list((REPO_ROOT / folder).rglob("*.py"))
+    for name in ("desktop-nightly.yml", "desktop-release.yml"):
+        workflow = (REPO_ROOT / ".github/workflows" / name).read_text()
+        assert "cp -r crates/dev/scripts" not in workflow
+        assert "rev=$(cat .github/smart-build-revision)" in workflow
+        assert (
+            'cargo install --locked --git https://github.com/nowaytouse/smart-build.git --rev "$rev"'
+            in workflow
+        )
+        assert '"$RUNNER_TEMP/smart-build/bin/smart-build" --check' in workflow
+        assert "codesign --verify --deep --strict Pemia.app" in workflow
 
 
 def test_media_dependency_installer_compiles_without_cargo(tmp_path: Path) -> None:

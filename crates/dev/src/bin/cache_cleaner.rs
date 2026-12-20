@@ -59,10 +59,13 @@ const ANIMATION_CACHE_EXTENSIONS: &[&str] =
     group(clap::ArgGroup::new("inspection").args(["stats", "history_stats"])),
     group(clap::ArgGroup::new("history_operation").args(["history_stats", "history_backup", "history_cleanup_preview", "history_cleanup", "history_prepare_readonly"])),
     group(clap::ArgGroup::new("core_recovery").args(["preview_core_recovery", "export_core_recovery", "recover_core_state"])
-        .conflicts_with_all(["migrate_core_state", "local_backup", "history_operation", "stats", "pruning_action", "check_integrity", "path", "postgres", "purge_animation_cache", "purge_session_state", "config", "no_config"])),
+        .conflicts_with_all(["migrate_core_state", "snapshot_core_origin_repair", "repair_core_origin", "local_backup", "history_operation", "stats", "pruning_action", "check_integrity", "path", "postgres", "purge_animation_cache", "purge_session_state", "config", "no_config"])),
     group(clap::ArgGroup::new("pruning_action").args(["prune", "preview_prune"]))
 )]
 struct Args {
+    #[arg(long, requires_all = ["yes", "json"], conflicts_with_all = ["core_recovery", "migrate_core_state", "snapshot_core_origin_repair", "repair_core_origin", "check_core_backup", "local_backup", "history_operation", "stats", "pruning_action", "check_integrity", "path", "postgres", "purge_animation_cache", "purge_session_state", "config", "no_config"])]
+    reset_local_databases: bool,
+
     #[arg(long, requires_all = ["history_directory", "json"], conflicts_with_all = ["local_backup", "stats", "prune", "preview_prune", "check_integrity", "path", "postgres", "purge_animation_cache", "purge_session_state", "yes", "config", "no_config", "cache_max_bytes", "cache_ttl_seconds"], help = "Prepare existing History WAL access files for read-only readers without creating a database, migrating its schema or changing history rows")]
     history_prepare_readonly: bool,
 
@@ -96,6 +99,28 @@ struct Args {
 
     #[arg(long, requires_all = ["expected_snapshot_blake3", "yes"], help = "Restore the acknowledged historical snapshot to the missing active Core database; later changes will be lost")]
     recover_core_state: bool,
+
+    #[arg(long, value_name = "NEW_SNAPSHOT",
+        conflicts_with_all = ["core_recovery", "repair_core_origin", "migrate_core_state", "local_backup",
+            "history_operation", "stats", "pruning_action", "check_integrity", "path", "postgres",
+            "purge_animation_cache", "purge_session_state", "check_core_backup", "yes", "config", "no_config"],
+        help = "Create a standalone verified snapshot of the current Core database for identity repair; source data is not changed")]
+    snapshot_core_origin_repair: Option<PathBuf>,
+
+    #[arg(long, value_name = "SNAPSHOT", requires_all = ["expected_origin_snapshot_blake3", "yes"],
+        conflicts_with_all = ["core_recovery", "snapshot_core_origin_repair", "migrate_core_state", "local_backup", "history_operation",
+            "stats", "pruning_action", "check_integrity", "path", "postgres", "purge_animation_cache",
+            "purge_session_state", "check_core_backup", "config", "no_config"],
+        help = "Repair a mismatched Core file identity using the exact current database snapshot; requires its BLAKE3 and --yes")]
+    repair_core_origin: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_name = "DIGEST",
+        requires = "repair_core_origin",
+        help = "Expected BLAKE3 of the standalone Core snapshot used for identity repair"
+    )]
+    expected_origin_snapshot_blake3: Option<String>,
 
     #[arg(
         long,
@@ -1406,8 +1431,11 @@ fn cache_status_with_options(
             integrity.status = "error";
             if error.is::<foundation::mfb_sqlite_store::MissingCoreDatabase>() {
                 phase = "core_database_missing";
+            } else if error.is::<foundation::mfb_sqlite_store::CoreFileIdentityMismatch>() {
+                phase = "core_file_identity_mismatch";
             }
             integrity.issue(phase, match phase {
+                "core_file_identity_mismatch" => "The saved file identity disagrees with the current database. Verify origin and create a private snapshot before rebinding.",
                 "core_database_missing" => "The previously initialized Core database is missing. Restore the verified original database before continuing.",
                 "schema" => "The store schema is missing, unreadable, or unsupported; inspection could not complete.",
                 "store_open" => "The store could not be opened read-only; inspection could not complete.",
@@ -1457,6 +1485,110 @@ fn open_active_cache_for_maintenance(
     regular_file_size(&store)?
         .map(|_| open_cache_store(&store, false))
         .transpose()
+}
+
+/// Clear records in existing, recognized stores only. Keep each file and its identity.
+fn reset_local_databases(root: &Path) -> Result<serde_json::Value> {
+    use dev::infra::history_store::{HISTORY_DATABASE, inspect_history_store};
+    use foundation::mfb_sqlite_store::{CACHE_STORE_FILE_NAME, verify_formal_store_connection};
+
+    let cache = root.join("cache");
+    let history = root.join("logs");
+    let status = cache_status(&cache)?;
+    let history_exists = inspect_history_store(&history, false)?.exists;
+    let paths = [
+        core_store_for_cache(&cache)?,
+        history.join(HISTORY_DATABASE),
+        cache.join(CACHE_STORE_FILE_NAME),
+    ];
+    let tables: [&[&str]; 3] = [
+        &[
+            "fast_img_retry_sources",
+            "fast_img_retry_tasks",
+            "fast_img_photos_uncertain",
+            "fast_img_photos_entries",
+            "fast_img_photos_requests",
+            "fast_img_photos_receipts",
+            "fast_img_source_outcomes",
+            "fast_img_final_jpeg_decode",
+            "fast_img_migrations",
+            "fast_img_jpeg_execution",
+            "fast_img_avif_execution",
+            "fast_img_admission_aae",
+            "fast_img_admission_xmp",
+            "fast_img_admission",
+            "fast_img_pending_publications",
+            "fast_img_primary_results",
+            "fast_img_primary_cleanup",
+            "fast_img_tier2_cleanup",
+            "fast_img_tier2_failures",
+            "fast_img_tasks",
+            "blob_store",
+        ],
+        &[
+            "history_session_ownership_v1",
+            "history_output",
+            "history_events",
+            "history_sessions",
+            "history_removed_sessions_v1",
+        ],
+        &["blob_store"],
+    ];
+    let expected = [
+        status.database.is_some(),
+        history_exists,
+        status.rebuildable_database.is_some(),
+    ];
+    let mut stores = Vec::new();
+    for (index, path) in paths.iter().enumerate() {
+        managed_database_bytes(path)?;
+        anyhow::ensure!(
+            regular_file_size(path)?.is_some() == expected[index],
+            "database changed during reset"
+        );
+        if expected[index] {
+            let conn = open_cache_connection(path, false)?;
+            conn.execute_batch(
+                "PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA synchronous=FULL;",
+            )?;
+            stores.push((index, conn));
+        }
+    }
+    let mut transactions = Vec::new();
+    let mut counts = [0u64; 3];
+    for (index, conn) in &mut stores {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if *index == 0 {
+            verify_formal_store_connection(root, &paths[0], &tx)?;
+            validate_cache_schema(&tx)?;
+        } else if *index == 1 {
+            dev::infra::history_store::validate_history_reset_target(&tx)?;
+        } else if *index == 2 {
+            foundation::mfb_sqlite_store::validate_rebuildable_cache_schema(&tx)?;
+        }
+        let existing = tx.prepare("SELECT CASE WHEN type='table' THEN name ELSE 'unrecognized_schema_object' END FROM sqlite_schema WHERE type IN ('table','view','trigger') AND name NOT GLOB 'sqlite_*'")?
+            .query_map([], |row| row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        anyhow::ensure!(
+            existing
+                .iter()
+                .all(|name| tables[*index].contains(&name.as_str())
+                    || (*index == 0 && name == "store_metadata")
+                    || (*index == 2 && name == "cache_metadata")),
+            "database contains unrecognized objects; reset cancelled"
+        );
+        for table in tables[*index] {
+            if existing.iter().any(|name| name == table) {
+                counts[*index] += u64::try_from(tx.execute(&format!("DELETE FROM {table}"), [])?)?;
+            }
+        }
+        transactions.push((*index, tx));
+    }
+    for (index, tx) in transactions {
+        tx.commit().with_context(|| format!("reset commit failed for store {index}; earlier stores may already be empty, retry to finish"))?;
+    }
+    Ok(
+        serde_json::json!({"reset_local_databases":true, "core_rows":counts[0], "history_rows":counts[1], "cache_rows":counts[2]}),
+    )
 }
 
 fn purge_local_cache(cache_dir: &Path, target: Option<&Path>) -> Result<CacheStatus> {
@@ -1735,6 +1867,13 @@ fn run(args: Args) -> Result<()> {
             || args.history_prepare_readonly,
         "--history-directory requires an explicit History operation; no action taken"
     );
+    if args.reset_local_databases {
+        let _lease = foundation::production_lock::acquire_production_lease()
+            .context("finish the active media task before clearing local databases")?;
+        let receipt = reset_local_databases(&get_mfb_state_root()?)?;
+        println!("{}", serde_json::to_string(&receipt)?);
+        return Ok(());
+    }
     if args.history_prepare_readonly {
         let directory = args
             .history_directory
@@ -1876,6 +2015,44 @@ fn run(args: Args) -> Result<()> {
                 receipt.sessions,
                 receipt.events,
                 receipt.output_rows
+            );
+        }
+        io::stdout().flush()?;
+        return Ok(());
+    }
+    if let Some(destination) = &args.snapshot_core_origin_repair {
+        let receipt =
+            foundation::mfb_sqlite_store::snapshot_formal_state_for_origin_repair(destination)?;
+        if args.json {
+            println!("{}", serde_json::to_string(&receipt)?);
+        } else {
+            println!(
+                "Verified Core repair snapshot: {} -> {} ({} bytes, schema {}).\nSnapshot BLAKE3: {}",
+                receipt.database.display(),
+                receipt.snapshot.display(),
+                receipt.bytes,
+                receipt.store_schema_version,
+                receipt.snapshot_blake3,
+            );
+        }
+        io::stdout().flush()?;
+        return Ok(());
+    }
+    if let Some(snapshot) = &args.repair_core_origin {
+        let expected = args
+            .expected_origin_snapshot_blake3
+            .as_deref()
+            .context("Core identity repair requires the snapshot digest")?;
+        let receipt = foundation::mfb_sqlite_store::repair_formal_state_origin(snapshot, expected)?;
+        if args.json {
+            println!("{}", serde_json::to_string(&receipt)?);
+        } else {
+            println!(
+                "Core database identity repaired without replacing task data.\nDatabase: {}\nVerified snapshot: {} ({})\nSchema: {}",
+                receipt.database.display(),
+                receipt.backup.display(),
+                receipt.backup_blake3,
+                receipt.store_schema_version,
             );
         }
         io::stdout().flush()?;
@@ -2270,6 +2447,50 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         None
+    }
+
+    #[test]
+    fn reset_local_databases_requires_consent_and_clears_only_managed_rows() -> Result<()> {
+        assert!(Args::try_parse_from(["cache_cleaner", "--reset-local-databases"]).is_err());
+        assert!(
+            Args::try_parse_from([
+                "cache_cleaner",
+                "--reset-local-databases",
+                "--yes",
+                "--json",
+                "--stats"
+            ])
+            .is_err()
+        );
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let cache = healthy_cache_fixture(root);
+        let logs = root.join("logs");
+        fs::create_dir(&logs)?;
+        dev::infra::history_store::append_history_event(
+            &logs,
+            "synthetic",
+            r#"MFB_HISTORY_CONTEXT={"schema_version":1}"#,
+        )?;
+        let other = root.join("unmanaged.sqlite");
+        fs::write(&other, b"unrelated fixture")?;
+        let hist = Connection::open(logs.join(dev::infra::history_store::HISTORY_DATABASE))?;
+        hist.execute_batch("CREATE TABLE private_data (v TEXT)")?;
+        assert!(reset_local_databases(root).is_err());
+        let core = Connection::open(cache.join("mfb_store.sqlite"))?;
+        assert_eq!(
+            core.query_row("SELECT count(*) FROM blob_store", [], |r| r
+                .get::<_, i64>(0))?,
+            4
+        );
+        hist.execute_batch("DROP TABLE private_data")?;
+        let receipt = reset_local_databases(root)?;
+        assert_eq!(receipt["core_rows"], 4);
+        // One event creates a session, its ownership row, and the event itself.
+        assert_eq!(receipt["history_rows"], 3);
+        assert_eq!(reset_local_databases(root)?["history_rows"], 0);
+        assert_eq!(fs::read(other)?, b"unrelated fixture");
+        Ok(())
     }
 
     #[test]
@@ -2761,6 +2982,8 @@ mod tests {
         };
         let (cache, conn, mut marker) = fast_img_state_fixture(&root);
         marker.processing_contract = Some(FastImgProcessingContract {
+            keep_xmp_pairs: false,
+            special_media: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: ToolPolicy::Single,
@@ -3073,6 +3296,8 @@ mod tests {
         };
         marker.stage = FastImgStageName::CleanupComplete;
         marker.processing_contract = Some(FastImgProcessingContract {
+            keep_xmp_pairs: false,
+            special_media: false,
             schema: 1,
             size_tolerance_bytes: None,
             tool_policy: foundation::runtime_config::ToolPolicy::Single,
@@ -3737,6 +3962,55 @@ mod tests {
     }
 
     #[test]
+    fn core_origin_repair_requires_snapshot_digest_confirmation_and_is_exclusive() {
+        let snapshot = Args::try_parse_from([
+            "cache_cleaner",
+            "--snapshot-core-origin-repair",
+            "/synthetic/core-snapshot.sqlite",
+            "--json",
+        ])
+        .unwrap();
+        assert!(snapshot.snapshot_core_origin_repair.is_some());
+        for flag in ["--stats", "--yes", "--repair-core-origin"] {
+            assert!(
+                Args::try_parse_from([
+                    "cache_cleaner",
+                    "--snapshot-core-origin-repair",
+                    "/synthetic/core-snapshot.sqlite",
+                    flag,
+                    "/synthetic/other"
+                ])
+                .is_err()
+            );
+        }
+
+        let command = [
+            "cache_cleaner",
+            "--repair-core-origin",
+            "/synthetic/core.sqlite",
+            "--expected-origin-snapshot-blake3",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--yes",
+        ];
+        let args = Args::try_parse_from(command).unwrap();
+        assert!(args.repair_core_origin.is_some() && args.yes);
+        assert!(Args::try_parse_from(&command[..4]).is_err());
+        assert!(Args::try_parse_from(&command[..5]).is_err());
+        for flag in [
+            "--stats",
+            "--prune",
+            "--migrate-core-state",
+            "--local-backup",
+            "--check-core-backup",
+        ] {
+            assert!(
+                Args::try_parse_from(command.into_iter().chain([flag, "/synthetic/other"]))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn local_backup_cli_is_independent_of_cleanup_and_inspection() {
         let args = Args::try_parse_from([
             "cache_cleaner",
@@ -4226,7 +4500,8 @@ mod tests {
     }
 
     #[test]
-    fn integrity_identifies_a_missing_registered_core_without_disclosing_paths() -> Result<()> {
+    fn integrity_distinguishes_missing_core_from_changed_identity_without_disclosing_paths()
+    -> Result<()> {
         let Some(fixture) = fast_img_state_test_root() else {
             return Ok(());
         };
@@ -4244,6 +4519,18 @@ mod tests {
         assert_eq!(issue.code, "core_database_missing");
         assert!(!issue.message.contains(fixture.to_str().unwrap()));
         assert!(!database.exists() && held.is_file());
+        fs::copy(&held, &database)?;
+        let inspection = cache_status_with_integrity(&root.join("cache"), true)?
+            .integrity
+            .context("missing integrity report for changed file identity")?;
+        assert_eq!(inspection.status, "error");
+        assert_eq!(inspection.issues.len(), 1);
+        assert_eq!(inspection.issues[0].code, "core_file_identity_mismatch");
+        assert!(
+            !inspection.issues[0]
+                .message
+                .contains(fixture.to_str().unwrap())
+        );
         Ok(())
     }
 

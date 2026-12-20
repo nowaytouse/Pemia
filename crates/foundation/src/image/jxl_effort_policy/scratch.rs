@@ -32,7 +32,7 @@ struct Owner {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     output_path_blake3: Option<String>,
     directory_name: String,
-    device: u64,
+    device: crate::infra::volume::Volume,
     inode: u64,
 }
 
@@ -160,7 +160,7 @@ fn reserve(
                 .to_string(),
         ),
         directory_name: directory_name(directory)?.to_owned(),
-        device: identity.dev(),
+        device: crate::infra::volume::Volume::observe(directory, identity.dev(), identity.ino())?,
         inode: identity.ino(),
     };
     let payload = serde_json::to_vec(&owner)?;
@@ -240,7 +240,11 @@ fn read_owner(handle: &fs::File, directory: &Path) -> Result<(Owner, fs::Metadat
             _ => false,
         } && owner.role == "jpeg_full_effort"
             && owner.directory_name == directory_name(directory)?
-            && owner.device == before.dev()
+            && owner.device.matches(crate::infra::volume::Volume::observe(
+                directory,
+                before.dev(),
+                before.ino()
+            )?)
             && owner.inode == before.ino()
             && valid_id(&owner.invocation_id)
             && owner.run_id.as_deref().is_none_or(valid_id)
