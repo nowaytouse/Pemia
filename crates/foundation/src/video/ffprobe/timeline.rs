@@ -66,6 +66,8 @@ struct Track<'a> {
     min_step: i64,
     max_step: i64,
     layout: Option<String>,
+    aac_clock: Option<Box<blake3::Hasher>>,
+    uneven_aac: bool,
 }
 
 impl<'a> Track<'a> {
@@ -79,6 +81,8 @@ impl<'a> Track<'a> {
             min_step: i64::MAX,
             max_step: 0,
             layout: None,
+            aac_clock: (info["codec_name"] == "aac").then(Box::default),
+            uneven_aac: false,
         })
     }
 
@@ -156,19 +160,30 @@ impl<'a> Track<'a> {
             let samples = number(frame, "nb_samples")?;
             let hz = super::parse_u64_string_field(&self.info["sample_rate"])
                 .context("Missing audio sample rate")?;
-            ensure!(
-                samples > 0
-                    && hz > 0
-                    && self.clock.matches(
-                        duration,
-                        Clock {
-                            num: 1,
-                            den: i128::from(i32::try_from(hz)?)
-                        },
-                        samples
-                    ),
-                "Audio frame duration differs from sample count"
-            );
+            ensure!(samples > 0 && hz > 0, "Invalid audio sample count or rate");
+            let sample_clock = Clock {
+                num: 1,
+                den: i128::from(i32::try_from(hz)?),
+            };
+            if pts != self.end {
+                self.aac_clock = None;
+            }
+            if !self.clock.matches(duration, sample_clock, samples) {
+                ensure!(
+                    self.aac_clock.is_some()
+                        && self.clock.num == 1
+                        && self.clock.den == sample_clock.den
+                        && samples == 1024
+                        && duration.abs_diff(samples) == 1,
+                    "Audio frame duration differs from sample count"
+                );
+                self.uneven_aac = true;
+            }
+            if let Some(digest) = &mut self.aac_clock {
+                for tick in [pts, duration, samples] {
+                    digest.update(&tick.to_be_bytes());
+                }
+            }
             ensure!(
                 self.info["channels"].as_i64() == Some(number(frame, "channels")?),
                 "Audio channel count changed"
@@ -392,7 +407,7 @@ fn compare(
     mut dst: Movie<'_>,
     static_fallback: bool,
     progress: &AtomicU64,
-) -> Result<u64> {
+) -> Result<(u64, bool)> {
     let src_time = src.picture_track().clock;
     let dst_time = dst.picture_track().clock;
     let mut n = 0;
@@ -423,6 +438,7 @@ fn compare(
     }
     let audio = |t: &&Track<'_>| t.info["codec_type"] == "audio";
     let mut delivered = dst.tracks.iter().filter(audio);
+    let mut prove_aac = false;
     for track in src.tracks.iter().filter(audio) {
         let other = delivered
             .next()
@@ -431,9 +447,32 @@ fn compare(
             track.clock.matches(track.end, other.clock, other.end),
             "Audio track end time changed"
         );
+        if track.uneven_aac || other.uneven_aac {
+            // Do not give the encode a one-tick tolerance. Even compensated
+            // jitter must be identical at every frame, including the last one.
+            let complete = |t: &Track<'_>| {
+                t.uneven_aac
+                    && t.aac_clock.is_some()
+                    && t.info["duration_ts"].as_i64() == Some(t.end)
+                    && super::parse_u64_string_field(&t.info["nb_frames"]) == Some(t.count)
+            };
+            ensure!(
+                src.mov_container
+                    && dst.mov_container
+                    && src.tracks.iter().filter(audio).count() == 1
+                    && complete(track)
+                    && complete(other)
+                    && track.clock.den == other.clock.den
+                    && track.layout == other.layout
+                    && track.aac_clock.as_ref().map(|h| h.finalize())
+                        == other.aac_clock.as_ref().map(|h| h.finalize()),
+                "Uneven AAC timing is not an exact copy of the complete source timeline"
+            );
+            prove_aac = true;
+        }
     }
     ensure!(delivered.next().is_none(), "Unexpected output audio track");
-    Ok(n)
+    Ok((n, prove_aac))
 }
 
 // A blocked decoder cannot block the other forever. Reset the idle deadline as
@@ -531,7 +570,7 @@ pub(super) fn verify(
 ) -> Result<()> {
     let start = Instant::now();
     let progress = AtomicU64::new(0);
-    let total = decoded(source, &progress, |left| {
+    let (total, prove_aac) = decoded(source, &progress, |left| {
         decoded(candidate, &progress, |right| {
             compare(
                 Movie::new(left, original)?,
@@ -539,11 +578,34 @@ pub(super) fn verify(
                 static_fallback,
                 &progress,
             )
+            .map_err(|error| {
+                if error.is::<std::io::Error>() {
+                    error
+                } else {
+                    crate::UnifiedError::analysis_error(format!(
+                        "Full timeline verification failed. Original retained: {error:#}"
+                    ))
+                    .into()
+                }
+            })
         })
     })
     .map_err(|error| {
-        anyhow::anyhow!("Full timeline verification failed. Original retained: {error:#}")
+        if error.is::<crate::UnifiedError>() {
+            error
+        } else {
+            anyhow::anyhow!("Full timeline verification failed. Original retained: {error:#}")
+        }
     })?;
+    if prove_aac {
+        if super::track_hashes(source, 2, true)? != super::track_hashes(candidate, 2, true)? {
+            return Err(crate::UnifiedError::analysis_error(
+                "AAC packets or decoded samples changed. Original retained",
+            )
+            .into());
+        }
+        tracing::info!("Verified unchanged AAC timeline, compressed data and decoded samples");
+    }
     tracing::info!(
         frames = total,
         elapsed_ms = start.elapsed().as_millis(),
@@ -574,6 +636,7 @@ mod tests {
             false,
             &AtomicU64::new(0),
         )
+        .map(|(count, _)| count)
     }
     #[test]
     fn mov_edit_rounding_requires_exact_frames_and_millisecond_round_trip() -> Result<()> {
@@ -697,6 +760,91 @@ mod tests {
         let error = verify(&source, &gap).unwrap_err();
         assert!(error.to_string().contains("Full timeline"), "{error:#}");
         assert!(verify(&gap, &gap).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn uneven_aac_requires_unchanged_audio_not_only_matching_timestamps() -> Result<()> {
+        if !super::super::is_ffprobe_available()
+            || std::process::Command::new("ffmpeg")
+                .arg("-version")
+                .output()
+                .is_err()
+        {
+            eprintln!("ffmpeg/ffprobe unavailable; synthetic AAC test skipped");
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let render = |hz: u32| -> Result<_> {
+            let path = dir.path().join(format!("{hz}.mov"));
+            let status = std::process::Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=64x48:rate=24:duration=1",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("sine=frequency={hz}:sample_rate=44100:duration=1"),
+                    "-c:v",
+                    "mpeg4",
+                    "-c:a",
+                    "aac",
+                    "-bsf:a",
+                    r"setts=ts=TS+1024+mod(N\,2)",
+                    "-use_editlist",
+                    "0",
+                ])
+                .arg(&path)
+                .status()?;
+            ensure!(status.success(), "Synthetic AAC fixture generation failed");
+            let (_, _, info) = super::super::probe_inventory(&path)?;
+            Ok((path, info))
+        };
+        let (source, original) = render(440)?;
+        let (other, changed) = render(660)?;
+        verify(&source, &source, &original, &original, false)?;
+        let error = verify(&source, &other, &original, &changed, false).unwrap_err();
+        assert!(error.to_string().contains("AAC packets"), "{error:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn aac_sample_clock_requires_the_exact_original_variations() -> Result<()> {
+        use std::fmt::Write;
+        let mut json = inventory("1/24");
+        json["format"] = json!({"format_name":"mov,mp4"});
+        json["streams"].as_array_mut().unwrap().push(json!({
+            "codec_type":"audio","codec_name":"aac","index":1,"channels":2,
+            "time_base":"1/44100","sample_rate":"44100","nb_frames":"3","duration_ts":3072
+        }));
+        let render = |step: i64| {
+            let mut records = frames(2, 1, |_, s| s);
+            for (pts, duration) in [(0, step), (step, 2048 - step), (2048, 1024)] {
+                writeln!(records, "[FRAME]\nstream_index=1\npts={pts}\nduration={duration}\nsample_fmt=fltp\nnb_samples=1024\nchannels=2\nchannel_layout=stereo\n[/FRAME]").unwrap();
+            }
+            records
+        };
+        let a = render(1025);
+        let check = |left: &str, right: &str| {
+            compare(
+                Movie::new(&mut left.as_bytes(), &json)?,
+                Movie::new(&mut right.as_bytes(), &json)?,
+                false,
+                &AtomicU64::new(0),
+            )
+        };
+        assert_eq!(check(&a, &a)?, (2, true));
+        assert!(check(&a, &render(1023)).is_err());
+        assert!(check(&a, &render(1024)).is_err());
+        assert!(check(&render(1026), &render(1026)).is_err());
+        let gap = a.replace("pts=2048", "pts=2049");
+        assert!(check(&a, &gap).is_err());
+        assert!(check(&gap, &gap).is_err());
         Ok(())
     }
 

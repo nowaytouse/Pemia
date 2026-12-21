@@ -1780,26 +1780,29 @@ fn track_layout(inventory: &serde_json::Value) -> Vec<serde_json::Value> {
         .collect()
 }
 
-fn track_hashes(path: &Path, count: usize) -> anyhow::Result<String> {
+fn track_hashes(path: &Path, count: usize, aac_playback: bool) -> anyhow::Result<String> {
     let tool = crate::common_utils::resolve_tool_path("ffmpeg")
         .ok_or_else(|| anyhow::anyhow!("FFmpeg required to verify audio and timecode"))?;
     let mut command = Command::new(tool);
     command
         .args(["-nostdin", "-v", "error", "-xerror", "-i"])
-        .arg(path)
-        .args([
+        .arg(path);
+    if aac_playback {
+        // Hash the original AAC packets and the decoded samples independently.
+        command.args([
             "-map",
-            "0:a?",
+            "0:a:0",
             "-map",
-            "0:d?",
+            "0:a:0",
             "-c",
             "copy",
-            "-f",
-            "streamhash",
-            "-hash",
-            "sha256",
-            "-",
+            "-c:a:1",
+            "pcm_f32le",
         ]);
+    } else {
+        command.args(["-map", "0:a?", "-map", "0:d?", "-c", "copy"]);
+    }
+    command.args(["-f", "streamhash", "-hash", "sha256", "-"]);
     let output = crate::process_runner::run_command_with_liveness_timeout(
         &mut command,
         Duration::from_secs(120),
@@ -1933,7 +1936,7 @@ pub(crate) fn verified_video_pair(
             "Audio or timecode track mapping, order, language, role or duration changed. Original retained"
         );
         anyhow::ensure!(
-            track_hashes(source, src.len())? == track_hashes(candidate, dst.len())?,
+            track_hashes(source, src.len(), false)? == track_hashes(candidate, dst.len(), false)?,
             "Audio or timecode content changed. Original retained"
         );
     }
@@ -2453,10 +2456,22 @@ pub(crate) fn presentation_reason(json: &serde_json::Value) -> Option<&'static s
     for tags in [&video["tags"], &json["format"]["tags"]] {
         if let Some(fields) = tags.as_object() {
             for (key, value) in fields {
+                let tag = key.to_ascii_lowercase();
+                // A binary Photos signature can appear as an empty string in FFprobe.
+                if tag.strip_prefix("com.apple.photos.").is_some_and(|name| {
+                    matches!(
+                        name.replace(['.', '-', '_'], "").as_str(),
+                        "originatingsignature" | "renderoriginatingsignature"
+                    )
+                }) {
+                    return Some(
+                        "Apple Photos origin signature cannot be verified after conversion. Original retained",
+                    );
+                }
                 if value.as_str().is_none_or(|s| s.trim().is_empty()) {
                     continue;
                 }
-                match key.to_ascii_lowercase().as_str() {
+                match tag.as_str() {
                     tag if tag.starts_with("com.apple.quicktime.cinematic")
                         || tag.starts_with("com.apple.quicktime.portrait")
                         || tag.starts_with("com.apple.quicktime.disparity")
@@ -4199,6 +4214,19 @@ mod tests {
             stream["codec_type"] = json!("video");
             assert!(presentation_reason(&json!({"streams":[stream]})).is_some());
         }
+    }
+
+    #[test]
+    fn photos_origin_signature_blocks_conversion_even_if_binary() {
+        use serde_json::json;
+        let mut data = json!({"streams":[{"codec_type":"video"}],
+            "format":{"tags":{"title":"com.apple.photos.originating.signature"}}});
+        assert_eq!(presentation_reason(&data), None);
+        data["format"]["tags"]["com.apple.photos.originating.signature"] = json!("");
+        assert!(presentation_reason(&data).unwrap().contains("signature"));
+        data["format"] = json!({});
+        data["streams"][0]["tags"] = json!({"com.apple.photos.originatingSignature":"test"});
+        assert!(presentation_reason(&data).unwrap().contains("signature"));
     }
 
     #[test]
