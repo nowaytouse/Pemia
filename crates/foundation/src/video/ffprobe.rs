@@ -2546,7 +2546,10 @@ pub(crate) fn presentation_reason(json: &serde_json::Value) -> Option<&'static s
             let delta = pts.saturating_sub(previous);
             shortest = shortest.min(delta);
             longest = longest.max(delta);
-            if delta <= 0 || longest - shortest > 1 {
+            if delta <= 0
+                || (longest - shortest > 1
+                    && !timeline::comparable_movie_steps(json, video, shortest, longest))
+            {
                 return Some(
                     "Sampled frames have variable durations or invalid timestamps. Original retained",
                 );

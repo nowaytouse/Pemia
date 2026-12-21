@@ -19,13 +19,37 @@ const FIELDS: &str = concat!(
     "blue_x,blue_y,white_point_x,white_point_y,min_luminance,max_luminance,max_content,max_average"
 );
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Clock {
     num: i128,
     den: i128,
 }
 
+fn movie_container(json: &Value) -> bool {
+    json["format"]["format_name"]
+        .as_str()
+        .is_some_and(|formats| {
+            formats
+                .split(',')
+                .any(|format| matches!(format, "mov" | "mp4"))
+        })
+}
+
+// This only admits a sub-millisecond variation for exact comparison. It
+// grants no tolerance between the two timelines.
+pub(super) fn comparable_movie_steps(json: &Value, video: &Value, min: i64, max: i64) -> bool {
+    movie_container(json)
+        && super::parse_u64_string_field(&video["nb_frames"]).is_some_and(|n| n > 0)
+        && video["duration_ts"].as_i64().is_some_and(|n| n > 0)
+        && Clock::parse(&video["time_base"]).is_ok_and(|clock| clock.small_span(min, max))
+}
+
 impl Clock {
+    fn small_span(self, min: i64, max: i64) -> bool {
+        let span = i128::from(max) - i128::from(min);
+        span >= 0 && span * 2 < i128::from(min) && span * self.num * 1000 < self.den
+    }
+
     fn parse(value: &Value) -> Result<Self> {
         let (a, b) = value
             .as_str()
@@ -63,6 +87,7 @@ struct Track<'a> {
     count: u64,
     end: i64,
     last_pts: i64,
+    continuous: bool,
     min_step: i64,
     max_step: i64,
     layout: Option<String>,
@@ -78,6 +103,7 @@ impl<'a> Track<'a> {
             count: 0,
             end: 0,
             last_pts: 0,
+            continuous: true,
             min_step: i64::MAX,
             max_step: 0,
             layout: None,
@@ -86,10 +112,17 @@ impl<'a> Track<'a> {
         })
     }
 
+    fn complete_clock(&self) -> bool {
+        self.continuous
+            && self.info["duration_ts"].as_i64() == Some(self.end)
+            && super::parse_u64_string_field(&self.info["nb_frames"]) == Some(self.count)
+    }
+
     fn observe(&mut self, frame: &str) -> Result<Option<Picture>> {
         let video = self.info["codec_type"] == "video";
         let pts = number(frame, "pts")?;
         let duration = number(frame, "duration")?;
+        self.continuous &= pts == self.end;
         ensure!(
             pts >= 0 && duration > 0,
             "Invalid decoded timestamp or duration"
@@ -120,7 +153,8 @@ impl<'a> Track<'a> {
             self.min_step = self.min_step.min(duration);
             self.max_step = self.max_step.max(duration);
             ensure!(
-                self.max_step - self.min_step <= 1,
+                self.max_step - self.min_step <= 1
+                    || self.clock.small_span(self.min_step, self.max_step),
                 "Variable video frame duration"
             );
             for key in ["width", "height"] {
@@ -165,8 +199,8 @@ impl<'a> Track<'a> {
                 num: 1,
                 den: i128::from(i32::try_from(hz)?),
             };
-            if pts != self.end {
-                self.aac_clock = None;
+            if self.aac_clock.is_some() && self.clock == sample_clock {
+                ensure!(self.continuous, "Gap or overlap on the AAC sample clock");
             }
             if !self.clock.matches(duration, sample_clock, samples) {
                 ensure!(
@@ -338,13 +372,7 @@ impl<'a> Movie<'a> {
         let hdr = super::extract_hdr_side_data(json);
         Ok(Self {
             tracks,
-            mov_container: json["format"]["format_name"]
-                .as_str()
-                .is_some_and(|formats| {
-                    formats
-                        .split(',')
-                        .any(|format| matches!(format, "mov" | "mp4"))
-                }),
+            mov_container: movie_container(json),
             video,
             input: BufReader::with_capacity(65536, input),
             buffer: Vec::new(),
@@ -436,6 +464,19 @@ fn compare(
             _ => anyhow::bail!("Frame counts differ after {n} frames"),
         }
     }
+    let left = src.picture_track();
+    let right = dst.picture_track();
+    let uneven_video = left.max_step - left.min_step > 1 || right.max_step - right.min_step > 1;
+    if uneven_video {
+        ensure!(
+            src.mov_container
+                && dst.mov_container
+                && src_time == dst_time
+                && left.complete_clock()
+                && right.complete_clock(),
+            "Uneven video timing requires identical clocks and complete continuous frame records"
+        );
+    }
     let audio = |t: &&Track<'_>| t.info["codec_type"] == "audio";
     let mut delivered = dst.tracks.iter().filter(audio);
     let mut prove_aac = false;
@@ -447,26 +488,22 @@ fn compare(
             track.clock.matches(track.end, other.clock, other.end),
             "Audio track end time changed"
         );
-        if track.uneven_aac || other.uneven_aac {
+        if uneven_video || track.uneven_aac || other.uneven_aac {
             // Do not give the encode a one-tick tolerance. Even compensated
             // jitter must be identical at every frame, including the last one.
-            let complete = |t: &Track<'_>| {
-                t.uneven_aac
-                    && t.aac_clock.is_some()
-                    && t.info["duration_ts"].as_i64() == Some(t.end)
-                    && super::parse_u64_string_field(&t.info["nb_frames"]) == Some(t.count)
-            };
             ensure!(
                 src.mov_container
                     && dst.mov_container
                     && src.tracks.iter().filter(audio).count() == 1
-                    && complete(track)
-                    && complete(other)
-                    && track.clock.den == other.clock.den
+                    && track.aac_clock.is_some()
+                    && other.aac_clock.is_some()
+                    && track.complete_clock()
+                    && other.complete_clock()
+                    && track.clock == other.clock
                     && track.layout == other.layout
                     && track.aac_clock.as_ref().map(|h| h.finalize())
                         == other.aac_clock.as_ref().map(|h| h.finalize()),
-                "Uneven AAC timing is not an exact copy of the complete source timeline"
+                "Uneven timing requires an exact copy of a complete single AAC track"
             );
             prove_aac = true;
         }
@@ -660,6 +697,66 @@ mod tests {
     }
 
     #[test]
+    fn mov_clock_jitter_requires_exact_continuous_frames() -> Result<()> {
+        let mut meta = inventory("1/90000");
+        meta["format"] = json!({"format_name":"mov,mp4"});
+        let v = &mut meta["streams"][0];
+        v["nb_frames"] = json!("4");
+        v["duration_ts"] = json!(36011);
+        let render = |at, scale: usize| {
+            frames(4, 9000 * i64::try_from(scale).unwrap(), |i, mut row| {
+                if i == at {
+                    row = row.replace(
+                        &format!("duration={}", 9000 * scale),
+                        &format!("duration={}", 9011 * scale),
+                    );
+                } else if i > at {
+                    row = row.replace(
+                        &format!("pts={}", i * 9000 * scale),
+                        &format!("pts={}", (i * 9000 + 11) * scale),
+                    );
+                }
+                row
+            })
+        };
+        let original = render(1, 1);
+        let check = |a: &str, b: &str| verify_records(a.as_bytes(), b.as_bytes(), &meta, &meta);
+        assert_eq!(check(&original, &original)?, 4);
+        assert!(check(&original, &render(2, 1)).is_err());
+        let gap = original.replace("pts=18011", "pts=18012");
+        assert!(check(&gap, &gap).is_err());
+        let mut doubled = meta.clone();
+        doubled["streams"][0]["time_base"] = json!("1/180000");
+        doubled["streams"][0]["duration_ts"] = json!(72022);
+        let rescaled = render(1, 2);
+        assert_eq!(
+            verify_records(rescaled.as_bytes(), rescaled.as_bytes(), &doubled, &doubled)?,
+            4
+        );
+        assert!(verify_records(original.as_bytes(), rescaled.as_bytes(), &meta, &doubled).is_err());
+        let mut audio = meta.clone();
+        audio["streams"].as_array_mut().unwrap().push(json!({
+            "codec_type":"audio","codec_name":"aac","index":1,"channels":2,
+            "time_base":"1/44100","sample_rate":"44100","nb_frames":"1","duration_ts":1024
+        }));
+        let records = format!(
+            "{original}[FRAME]\nstream_index=1\npts=0\nduration=1024\nsample_fmt=fltp\nnb_samples=1024\nchannels=2\nchannel_layout=stereo\n[/FRAME]\n"
+        );
+        assert_eq!(
+            compare(
+                Movie::new(&mut records.as_bytes(), &audio)?,
+                Movie::new(&mut records.as_bytes(), &audio)?,
+                false,
+                &AtomicU64::new(0)
+            )?,
+            (4, true)
+        );
+        meta["streams"][0]["nb_frames"] = Value::Null;
+        assert!(verify_records(original.as_bytes(), original.as_bytes(), &meta, &meta).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn full_timeline_checks_late_frames_beyond_packet_budget_and_end_of_stream() -> Result<()> {
         let source = inventory("1/24000");
         let target = inventory("1/90000");
@@ -845,6 +942,8 @@ mod tests {
         let gap = a.replace("pts=2048", "pts=2049");
         assert!(check(&a, &gap).is_err());
         assert!(check(&gap, &gap).is_err());
+        let even = render(1024);
+        assert!(check(&even, &even.replace("pts=1024", "pts=1025")).is_err());
         Ok(())
     }
 

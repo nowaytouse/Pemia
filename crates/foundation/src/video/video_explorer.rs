@@ -5424,7 +5424,7 @@ mod tests {
                 "-f",
                 "lavfi",
                 "-i",
-                "testsrc2=size=64x64:r=10:d=15.6,settb=1/90000,setpts=round(N*8992.14)",
+                r"testsrc2=size=64x64:r=10:d=15.6,settb=1/90000,setpts=round(N*8992.14)+11*gte(N\,101)",
                 "-c:v",
                 "libx264",
                 "-preset",
