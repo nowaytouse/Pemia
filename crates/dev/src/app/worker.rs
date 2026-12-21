@@ -173,6 +173,7 @@ impl ToolSnapshotBindings {
                     | "jpeg_tail"
                     | "jpeg_reconstruction"
                     | "icc_d50"
+                    | "png_profile_crc"
                     | "imagemagick"
                     | "ffmpeg"
                     | "jpegtran"
@@ -1981,9 +1982,10 @@ mod tests {
         );
         assert!(bindings.observe_media_repair("img", "jpeg_tail")?);
         assert!(bindings.observe_media_repair("img", "jpeg_tail")?);
+        assert!(bindings.observe_media_repair("img", "png_profile_crc")?);
         assert_eq!(
             bindings.policy_summary()?["media_repair_attempts"],
-            serde_json::json!({"jpeg_tail": 2})
+            serde_json::json!({"jpeg_tail": 2, "png_profile_crc": 1})
         );
         Ok(())
     }

@@ -432,6 +432,7 @@ pub fn encode_fast_lossless_jxl(
             if options.flags.contains(ConvertFlags::IMAGE_PAYLOAD_ONLY)
                 && super::image_repair_allowed() =>
         {
+            super::record_media_repair("png_profile_crc");
             let copy = foundation::image::png_validation::repair_profile_crc(source)?;
             (
                 PixelInput::Original,

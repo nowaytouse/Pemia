@@ -114,7 +114,8 @@ struct HistoryFileFailure: Codable, Hashable {
         }
         if failure_phase == .admission, detected_format == .mp4 || detected_format == .mov {
             switch reason_code {
-            case "movie_audio_decode", "movie_aac_packet", "movie_aac_config_sample": return localized("history.file_failure.retry.movie_audio_decode")
+            case "movie_audio_decode", "movie_aac_packet": return localized("history.file_failure.retry.movie_audio_decode")
+            case "movie_aac_config_sample": return localized("history.file_failure.retry.movie_aac_config_sample")
             case "movie_video_decode", "movie_hevc_qp": return localized("history.file_failure.retry.movie_video_decode")
             case "movie_container": return localized("history.file_failure.retry.movie_container")
             default: break
@@ -12386,7 +12387,7 @@ func runProcessingHistorySelfTests() throws {
         var fields = markerValue.merging(["failure_phase": phase, "reason_code": code, "detected_format": format]) { _, new in new }
         let failure = try HistoryFileFailure.decode(payload("MFB_FILE_FAILURE", fields))
         try require(failure?.userReason == localized("history.file_failure.reason.\(code)")
-                    && failure?.retryGuidance == localized("history.file_failure.retry.\(code)"), "Missing media recovery guidance")
+                    && failure?.retryGuidance == localized("history.file_failure.retry.\(code)"), "Missing media recovery guidance for \(code)")
         fields["detected_format"] = "webp"
         try require(try HistoryFileFailure.decode(payload("MFB_FILE_FAILURE", fields))?.retryGuidance == localized("history.file_failure.retry.unknown"),
                     "Media recovery guidance requires matching format evidence")

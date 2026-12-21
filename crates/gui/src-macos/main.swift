@@ -7151,7 +7151,7 @@ private struct RunSettings {
     }
 
     private static let actions = ["jpeg_orientation", "jpeg_tail", "jpeg_reconstruction", "icc_d50",
-                                  "imagemagick", "ffmpeg", "jpegtran", "exiftool"]
+                                  "png_profile_crc", "imagemagick", "ffmpeg", "jpegtran", "exiftool"]
     var attemptCount: Int { attempts.values.reduce(0, +) }
     func text(request: ProcessorRequest?) -> String {
         var sections: [String] = []
@@ -17242,8 +17242,9 @@ private final class AppController: NSObject, NSWindowDelegate {
         }
         appendLog("PEMIA_MEDIA_REPAIR=ffmpeg")
         guard runSettings.attemptCount == 1 else { throw HostError(message: "Live repair evidence was lost") }
-        appendLog(#"PEMIA_MEDIA_REPAIR_SUMMARY={"ffmpeg":2}"#)
-        guard runSettingsButton.title.contains(localized("runSettings.attempts", "2")),
+        appendLog(#"PEMIA_MEDIA_REPAIR_SUMMARY={"ffmpeg":2,"png_profile_crc":1}"#)
+        guard runSettingsButton.title.contains(localized("runSettings.attempts", "3")),
+              runSettingsButton.toolTip?.contains(localized("runSettings.png_profile_crc") + " × 1") == true,
               runSettingsButton.toolTip?.contains("FFmpeg × 2") == true else {
             throw HostError(message: "Final repair counts omitted or duplicated live attempts")
         }
