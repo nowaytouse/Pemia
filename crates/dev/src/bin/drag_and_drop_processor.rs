@@ -714,7 +714,7 @@ fn validate_media_options(args: &Args) -> Result<()> {
             advanced
                 && processing_filter(args) == ProcessingFilter::VideosOnly
                 && (value == "0" || value == "1"),
-            "GIF recovery requires an explicit Advanced VID selection"
+            "Video recovery requires an explicit Advanced VID selection"
         );
     }
     for name in [
@@ -1846,6 +1846,50 @@ fn unchanged_movie_sidecars(command: &LaunchCommand, path: &Path) -> bool {
 }
 
 // Shared metadata does not authorize splitting a proven Live Photo into standalone files.
+// Keep both resources under a single IMG inventory item. Never pull a companion
+// from outside the observed selection, or take a single-file worker's deletion path.
+fn plan_live_photos(scan: &mut ContentScan, commands: &mut Vec<LaunchCommand>) {
+    let movies = scan
+        .entries
+        .iter()
+        .filter(|item| {
+            item.route == ScanRoute::Video
+                && !item.selected
+                && item
+                    .source
+                    .path()
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("mov"))
+        })
+        .map(|item| (item.source.path().with_extension(""), &item.source))
+        .collect::<std::collections::HashMap<_, _>>();
+    commands.retain(|command| {
+        let [still] = command.sources.as_slice() else {
+            return true;
+        };
+        if command.pipeline_label() != "IMG"
+            || !still
+                .path()
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("heic"))
+        {
+            return true;
+        }
+        let Some(&movie) = movies.get(&still.path().with_extension("")) else {
+            return true;
+        };
+        let pair = foundation::advanced_photos::LivePair {
+            still: still.clone(),
+            movie: movie.clone(),
+        };
+        if pair.verify().is_err() {
+            return true;
+        }
+        scan.live_photos.push(pair);
+        false
+    });
+}
+
 fn shared_live_photo(command: &LaunchCommand) -> bool {
     let ([source], [.., xmp, claim, aae, attachment]) =
         (command.sources.as_slice(), command.args.as_slice())
@@ -2219,7 +2263,7 @@ fn finish_in_place_repairs(scan: &ContentScan, removed: &mut usize) -> Result<()
     use foundation::pipeline::verification::FinalInputObservation;
 
     let sidecars = scanned_sidecars(scan);
-    for &index in &scan.recovered_gifs {
+    for &index in &scan.recovered_videos {
         foundation::batch_control::checkpoint()?;
         let source = &scan.entries[index].source;
         let input = source.path();
@@ -2282,7 +2326,7 @@ fn finish_standard_workers(
                 continue;
             }
             if plan.in_place {
-                if plan.delete_source && !scan.recovered_gifs.is_empty() {
+                if plan.delete_source && !scan.recovered_videos.is_empty() {
                     finish_in_place_repairs(scan, &mut repaired_deleted)?;
                 }
                 continue;
@@ -2305,6 +2349,15 @@ fn finish_standard_workers(
                     .run_id()
                     .context("missing advanced Photos run identity")?;
                 let activity = foundation::image::PhotosImportActivity::snapshot();
+                let joint = if excluded {
+                    0
+                } else {
+                    foundation::advanced_photos::finish_live_pairs(
+                        &source,
+                        output,
+                        &scan.live_photos,
+                    )?
+                };
                 let outcome = if excluded {
                     // No output lease or marker was created for this fresh, empty selection.
                     anyhow::ensure!(
@@ -2340,13 +2393,16 @@ fn finish_standard_workers(
                     "PEMIA_DELIVERY_MISMATCH: repaired GIFs do not match the verified Photos checkpoint"
                 );
                 anyhow::ensure!(
-                    receipt.photos_verified != 0 || (scan.img_count == 0 && scan.vid_count == 0),
+                    joint != 0
+                        || receipt.photos_verified != 0
+                        || (scan.img_count == 0 && scan.vid_count == 0),
                     "PEMIA_DELIVERY_MISMATCH: advanced Photos selection contained media but produced no verified delivery; originals retained"
                 );
                 let receipt = serde_json::json!({
                     "schema_version": 1, "selected_input": std::path::absolute(&plan.inputs[0])?,
                     "output_path": output, "run_id": run_id, "delete_requested": plan.delete_source,
-                    "photos_verified": receipt.photos_verified, "source_deleted": receipt.source_deleted,
+                    "photos_verified": receipt.photos_verified + joint, "source_deleted": receipt.source_deleted,
+                    "live_photos_verified": joint,
                     "repaired_verified": receipt.repaired_verified,
                     "photos_import_activity": activity,
                 });
@@ -2355,6 +2411,15 @@ fn finish_standard_workers(
                     "PEMIA_ADVANCED_PHOTOS_DELIVERY={}",
                     serde_json::to_string(&receipt)?
                 );
+                if joint > 0 {
+                    let stats = ProcessorStats {
+                        succeeded: joint,
+                        failed: 0,
+                        ..ProcessorStats::prelaunch_rejection()
+                    };
+                    println!("{}", batch_result_line("img", &stats));
+                    ResultMedia::Img.record(summary, &stats);
+                }
                 continue;
             }
             let reused = plan.delete_source
@@ -3983,18 +4048,18 @@ fn run_with_history(
     )
 }
 
-fn gif_candidates(
+fn recovery_candidates(
     scan: &ContentScan,
 ) -> impl Iterator<Item = (usize, &dev::infra::drag_drop::ScanEntry)> {
     scan.entries.iter().enumerate().filter(|(_, entry)| {
         entry
             .probe_failure
-            .is_some_and(|reason| reason.starts_with("gif_"))
+            .is_some_and(|reason| reason.starts_with("gif_") || reason == "movie_aac_config_sample")
     })
 }
 
 // Use the original scan for ownership and sidecars. Only proven copies join the delivery set.
-fn recover_rejected_gifs(
+fn recover_rejected_videos(
     plans: &[Args],
     scans: &mut [ContentScan],
     session: Option<&AppSession>,
@@ -4022,7 +4087,7 @@ fn recover_rejected_gifs(
         ..Default::default()
     };
     for (index, (plan, scan)) in plans.iter().zip(scans).enumerate() {
-        if gif_candidates(scan).next().is_none() {
+        if recovery_candidates(scan).next().is_none() {
             continue;
         }
         let scoped = input_audit_session(session, index, plans.len());
@@ -4032,7 +4097,7 @@ fn recover_rejected_gifs(
         } else {
             plan.output
                 .as_deref()
-                .context("missing GIF delivery destination")?
+                .context("missing video recovery destination")?
         };
         // Multiple extensions can resolve to the same .gif. Reject those claims before writing.
         let mut claims = std::collections::HashMap::new();
@@ -4041,7 +4106,7 @@ fn recover_rejected_gifs(
                 .entries
                 .iter()
                 .filter(|item| item.selected)
-                .chain(gif_candidates(scan).map(|(_, item)| item))
+                .chain(recovery_candidates(scan).map(|(_, item)| item))
             {
                 let key = dev::media::scope::integrity_stem_key(&entry.relative_path);
                 *claims.entry(key).or_insert(0usize) += 1;
@@ -4049,8 +4114,19 @@ fn recover_rejected_gifs(
         }
         let sidecars = scanned_sidecars(scan);
         let mut proven = Vec::new();
-        for (offset, entry) in gif_candidates(scan) {
+        for (offset, entry) in recovery_candidates(scan) {
             foundation::batch_control::checkpoint()?;
+            let aac = entry.probe_failure == Some("movie_aac_config_sample");
+            let kind = if aac { "AAC" } else { "GIF" };
+            if aac && (photos || plan.in_place || plan.delete_source) {
+                eprintln!(
+                    "[RECOVERY] AAC requires local output with source deletion off. Original retained."
+                );
+                if fail_fast {
+                    bail!("AAC repair cannot use this destination or cleanup policy");
+                }
+                continue;
+            }
             let source = &entry.source;
             let input = source.path();
             let ready = sidecars(input).and_then(|(xmp, aae)| {
@@ -4063,9 +4139,20 @@ fn recover_rejected_gifs(
             let result = if !plan.in_place
                 && claims[&dev::media::scope::integrity_stem_key(&entry.relative_path)] > 1
             {
-                Err("gif_recovery_collision")
+                Err(if aac {
+                    "aac_recovery_collision"
+                } else {
+                    "gif_recovery_collision"
+                })
             } else if ready.is_err() {
-                Err("gif_recovery_companion")
+                Err(if aac {
+                    "aac_recovery_companion"
+                } else {
+                    "gif_recovery_companion"
+                })
+            } else if aac {
+                foundation::aac_recovery::recover(source, output, &entry.relative_path)
+                    .map(|(_, size)| size)
             } else {
                 let snapshot = if photos || (plan.delete_source && !plan.in_place) {
                     Some(foundation::advanced_photos::SourceSnapshot::for_repair(
@@ -4115,7 +4202,11 @@ fn recover_rejected_gifs(
                             session.session_audit(),
                             &format!(
                                 "{}{}",
-                                dev::media::scope::GIF_RECOVERED_PREFIX,
+                                if aac {
+                                    dev::media::scope::AAC_RECOVERED_PREFIX
+                                } else {
+                                    dev::media::scope::GIF_RECOVERED_PREFIX
+                                },
                                 serde_json::to_string(&entry.relative_path)?
                             ),
                         )?;
@@ -4125,7 +4216,7 @@ fn recover_rejected_gifs(
                     receipt.output_bytes += size;
                     proven.push(offset);
                     println!(
-                        "[RECOVERY] GIF verified=true destination={} delete_requested={} input_bytes={} output_bytes={size} compression_gate=not_applicable",
+                        "[RECOVERY] {kind} verified=true destination={} delete_requested={} input_bytes={} output_bytes={size} compression_gate=not_applicable",
                         receipt.delivery,
                         receipt.delete_requested,
                         source.bytes()
@@ -4138,10 +4229,10 @@ fn recover_rejected_gifs(
                             .inventory_failures
                             .insert(input.display().to_string(), reason);
                     }
-                    eprintln!("[RECOVERY] GIF original_kept=true no_verified_copy={reason}");
+                    eprintln!("[RECOVERY] {kind} original_kept=true no_verified_copy={reason}");
                     if fail_fast {
                         bail!(
-                            "GIF recovery refused ({reason}). Stopped by fail-fast policy, originals retained"
+                            "{kind} recovery refused ({reason}). Stopped by fail-fast policy, originals retained"
                         );
                     }
                 }
@@ -4150,8 +4241,8 @@ fn recover_rejected_gifs(
         drop(sidecars);
         scan.vid_count += proven.len();
         scan.probe_failures -= proven.len();
-        scan.recovered_gifs = proven;
-        for &offset in &scan.recovered_gifs {
+        scan.recovered_videos = proven;
+        for &offset in &scan.recovered_videos {
             let entry = &mut scan.entries[offset];
             entry.route = ScanRoute::Video;
             entry.probe_failure = None;
@@ -4267,7 +4358,7 @@ fn run_drag_drop_inner(
         for (plan, scan) in plans.iter().zip(&scans) {
             if excluded_entire_input(plan, scan)
                 && !(foundation::runtime_config::advanced_vid_repair()
-                    && gif_candidates(scan).next().is_some())
+                    && recovery_candidates(scan).next().is_some())
             {
                 continue;
             }
@@ -4338,11 +4429,11 @@ fn run_drag_drop_inner(
             let input = &plan.inputs[0];
             let output = plan.output.as_deref().filter(|_| !plan.in_place);
             let repair_bytes = if foundation::runtime_config::advanced_vid_repair() {
-                gif_candidates(scan)
+                recovery_candidates(scan)
                     .try_fold(0u64, |sum, (_, entry)| {
                         sum.checked_add(entry.source.bytes())
                     })
-                    .context("GIF repair inventory size overflow")?
+                    .context("video repair inventory size overflow")?
             } else {
                 0
             };
@@ -4393,6 +4484,21 @@ fn run_drag_drop_inner(
     }
     let mut policy_skipped = 0usize;
     let mut live_photo_skipped = 0usize;
+    let mut live_photo_planned = 0;
+    if advanced_photos_requested()
+        && processing_filter(args) == ProcessingFilter::ImagesOnly
+        && args.inputs[0].is_dir()
+        && let [scan] = scans.as_mut_slice()
+        && let [commands] = command_groups.as_mut_slice()
+    {
+        plan_live_photos(scan, commands);
+        live_photo_planned = scan.live_photos.len();
+        if live_photo_planned > 0 {
+            println!(
+                "[POLICY] Live Photos: {live_photo_planned} paired originals. One native asset per pair. Both files and shared XMP retained."
+            );
+        }
+    }
     if exclusive
         && !lossy
         && args.in_place
@@ -4468,9 +4574,11 @@ fn run_drag_drop_inner(
     }
 
     let mut first_error: Option<anyhow::Error> = None;
-    recover_rejected_gifs(plans, &mut scans, session, fail_fast, &mut summary)?;
-    if exclusive {
+    recover_rejected_videos(plans, &mut scans, session, fail_fast, &mut summary)?;
+    if exclusive || live_photo_planned > 0 {
         let scope = serde_json::json!({
+            "live_photo_planned": live_photo_planned,
+            "live_run_id": (live_photo_planned > 0).then(|| session.and_then(WorkerSession::run_id)).flatten(),
             "excluded": scans.iter().map(|s| s.excluded_regular_count).sum::<usize>(),
             "failed": scans.iter().map(|s| s.probe_failures).sum::<usize>(),
             "selected": scans.iter().map(|s| s.img_count + s.vid_count).sum::<usize>(),
@@ -4480,7 +4588,7 @@ fn run_drag_drop_inner(
         println!("PEMIA_ADVANCED_SCOPE={scope}");
     }
     for (plan, scan) in plans.iter().zip(&scans) {
-        let succeeded = scan.recovered_gifs.len();
+        let succeeded = scan.recovered_videos.len();
         if succeeded > 0 || scan.excluded_regular_count > 0 || scan.probe_failures > 0 {
             let stats = ProcessorStats {
                 succeeded,
@@ -4860,7 +4968,7 @@ fn run_drag_drop_inner(
                 } else if reported_conversion
                     || scans
                         .get(index)
-                        .is_some_and(|scan| !scan.recovered_gifs.is_empty())
+                        .is_some_and(|scan| !scan.recovered_videos.is_empty())
                 {
                     InputWorkerOutcome::ReportedConversion
                 } else {
@@ -7920,14 +8028,14 @@ mod tests {
         let output = dir.path().join("visible");
         video.inputs = vec![input.clone()];
         video.output = Some(output.clone());
-        recover_rejected_gifs(
+        recover_rejected_videos(
             std::slice::from_ref(&video),
             std::slice::from_mut(&mut scan),
             None,
             false,
             &mut summary,
         )?;
-        assert_eq!(scan.recovered_gifs.len(), 1);
+        assert_eq!(scan.recovered_videos.len(), 1);
         assert!(!root.join("recovered-vid").exists());
         assert_eq!(fs::read(output.join("truncated.gif"))?, good);
         assert!(!output.join("unknown.gif").exists());
@@ -7962,14 +8070,14 @@ mod tests {
         let occupied = dir.path().join("collision");
         video.output = Some(occupied.clone());
         let mut result = PipelineSummary::default();
-        recover_rejected_gifs(
+        recover_rejected_videos(
             &[video],
             std::slice::from_mut(&mut collision),
             None,
             false,
             &mut result,
         )?;
-        assert!(collision.recovered_gifs.is_empty());
+        assert!(collision.recovered_videos.is_empty());
         assert!(!occupied.exists());
         assert_eq!(
             result
@@ -8004,16 +8112,16 @@ mod tests {
             let mut scan =
                 dev::infra::drag_drop::inspect_content(&input, processing_filter(&plan))?;
             let mut summary = PipelineSummary::default();
-            recover_rejected_gifs(
+            recover_rejected_videos(
                 std::slice::from_ref(&plan),
                 std::slice::from_mut(&mut scan),
                 None,
                 false,
                 &mut summary,
             )?;
-            assert_eq!(scan.recovered_gifs.len(), 2);
+            assert_eq!(scan.recovered_videos.len(), 2);
             let paths = scan
-                .recovered_gifs
+                .recovered_videos
                 .iter()
                 .map(|&i| scan.entries[i].source.path().to_owned())
                 .collect::<Vec<_>>();

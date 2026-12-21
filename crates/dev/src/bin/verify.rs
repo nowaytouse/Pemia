@@ -288,6 +288,23 @@ fn collect_source_media_files(
                         fs::canonicalize(&read_path)? == target,
                         "source link changed during verification"
                     );
+                } else if processing_mode == "videos_only"
+                    && !foundation::delivery_codec_strategy::exclude_regular()
+                    && let Some(relative) = path.strip_prefix(directory)?.to_str()
+                    && let Some(record) = rejected.get(relative)
+                    && record.reason == "movie_aac_config_sample"
+                {
+                    let original =
+                        foundation::pipeline::verification::FinalInputObservation::capture(
+                            &read_path,
+                        )?;
+                    anyhow::ensure!(
+                        original.blake3() == record.blake3
+                            && foundation::ffprobe::first_aac_is_config(&read_path),
+                        "rejected first AAC sample changed"
+                    );
+                    original.verify_unchanged()?;
+                    rejected.remove(relative);
                 } else if let Err(error) = record_media_candidate(
                     directory,
                     path,
@@ -308,7 +325,10 @@ fn collect_source_media_files(
                         }
                         return Err(error);
                     };
-                    if content_probe_failure_code(&error) != Some(record.reason.as_str()) {
+                    if content_probe_failure_code(&error)
+                        .or_else(|| foundation::ffprobe::movie_failure_code(&error))
+                        != Some(record.reason.as_str())
+                    {
                         return Err(error);
                     }
                     let observed =
@@ -2865,7 +2885,7 @@ fn run_integrity_check(
         .context(IntegrityUnavailableReason::UncachedVerification)?;
     let evidence = load_session_routing_evidence(session_audit_paths)
         .context("read selected session routing evidence")?;
-    let rejected_count = evidence.rejected.len() - evidence.recovered_gifs.len();
+    let rejected_count = evidence.rejected.len() - evidence.recovered_videos.len();
     let (mut source_files, source_directories) =
         collect_source_media_files(source_dir, processing_mode, evidence.rejected)?;
     if rejected_count != 0 {
@@ -2886,13 +2906,18 @@ fn run_integrity_check(
     anyhow::ensure!(!overlaps_source, IntegrityUnavailableReason::DirectoryPair);
 
     // The original still fails its scan. Only a fresh, exact repair proof can pair it.
-    for (relative, hash) in &evidence.recovered_gifs {
+    for (relative, rejected) in &evidence.recovered_videos {
         use foundation::pipeline::verification::{
             FinalInputObservation, validate_no_symlink_components,
         };
         foundation::batch_control::checkpoint()?;
         let relative = Path::new(relative);
-        let name = relative.with_extension("gif");
+        let aac = rejected.reason == "movie_aac_config_sample";
+        let name = if aac {
+            relative.to_path_buf()
+        } else {
+            relative.with_extension("gif")
+        };
         let key = integrity_stem_key(relative);
         let expected = output_root.join(&name);
         anyhow::ensure!(
@@ -2901,15 +2926,22 @@ fn run_integrity_check(
                 && optimized_files
                     .get(&key)
                     .is_some_and(|paths| paths.as_slice() == std::slice::from_ref(&expected)),
-            "missing or ambiguous recovered GIF output"
+            "missing or ambiguous recovered video output"
         );
         validate_no_symlink_components(source_dir, relative).map_err(anyhow::Error::msg)?;
         validate_no_symlink_components(output_root, &name).map_err(anyhow::Error::msg)?;
         let source = source_dir.join(relative);
         let original = FinalInputObservation::capture(&source)?;
-        anyhow::ensure!(original.blake3() == hash, "recovered GIF source changed");
-        foundation::gif_recovery::Destination::Local
-            .verify_recovered(&original, &FinalInputObservation::capture(&expected)?)?;
+        anyhow::ensure!(
+            original.blake3() == rejected.blake3,
+            "recovered video source changed"
+        );
+        let delivered = FinalInputObservation::capture(&expected)?;
+        if aac {
+            foundation::aac_recovery::verify_recovered(&original, &delivered)?;
+        } else {
+            foundation::gif_recovery::Destination::Local.verify_recovered(&original, &delivered)?;
+        }
         source_files.insert(key, vec![source]);
     }
 

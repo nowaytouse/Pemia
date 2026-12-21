@@ -63,8 +63,10 @@ pub struct ContentScan {
     pub routed_images: Vec<String>,
     pub routed_videos: Vec<String>,
     pub entries: Vec<ScanEntry>,
-    /// Entry indices admitted by verified GIF recovery after worker planning.
-    pub recovered_gifs: Vec<usize>,
+    /// Entry indices admitted by verified video recovery after worker planning.
+    pub recovered_videos: Vec<usize>,
+    /// Observed HEIC/MOV resources for one native Photos request per pair.
+    pub live_photos: Vec<foundation::advanced_photos::LivePair>,
     pub excluded_non_regular_count: usize,
     pub excluded_regular_count: usize,
     pub probe_failures: usize,
@@ -578,7 +580,7 @@ fn scan_content_with_options(
 
     let exclusive = foundation::delivery_codec_strategy::exclude_regular();
     // The launcher applies fail-fast to the repair outcome before dispatching workers.
-    let repair_gif =
+    let repair_video =
         filter == ProcessingFilter::VideosOnly && foundation::runtime_config::advanced_vid_repair();
     let mut live = foundation::live_photo::LivePhotoScan::default();
     scan.directories = visit_source_entries_with(target, check_link, |path, _, link, metadata| {
@@ -632,7 +634,7 @@ fn scan_content_with_options(
             Err(error) => {
                 foundation::batch_control::checkpoint()?;
                 let Some(code) =
-                    content_probe_failure_code(&error).filter(|_| !fail_fast || repair_gif)
+                    content_probe_failure_code(&error).filter(|_| !fail_fast || repair_video)
                 else {
                     return Err(error.context(incomplete()));
                 };
@@ -642,17 +644,27 @@ fn scan_content_with_options(
         let is_img = route.as_deref() == Some(PIPELINE_IMAGE);
         let is_vid = route.as_deref() == Some(PIPELINE_VIDEO);
         let in_scope = (filter.accepts_image() && is_img) || (filter.accepts_video() && is_vid);
+        // Without scope exclusion, only probe the first audio sample, not every frame.
+        if !exclusive
+            && repair_video
+            && is_vid
+            && ext == "mp4"
+            && foundation::ffprobe::first_aac_is_config(path)
+        {
+            probe_failure = Some("movie_aac_config_sample");
+        }
         let covered = if in_scope && exclusive {
             match foundation::delivery_codec_strategy::regular_coverage(path, &mut live) {
                 Ok(covered) => covered,
                 Err(error) => {
                     foundation::batch_control::checkpoint()?;
-                    if fail_fast {
-                        return Err(error);
-                    }
                     let code =
                         foundation::delivery_codec_strategy::regular_probe_failure_code(&error);
-                    if display_summary {
+                    let recoverable = repair_video && code == "movie_aac_config_sample";
+                    if fail_fast && !recoverable {
+                        return Err(error);
+                    }
+                    if display_summary && !recoverable {
                         eprintln!(
                             "[FAIL] Regular scope inspection failed, source retained: {code}"
                         );
@@ -802,7 +814,12 @@ fn scan_content_with_options(
         let rejected = scan
             .entries
             .iter()
-            .filter(|entry| entry.route == ScanRoute::Unclassified)
+            .filter(|entry| {
+                entry.route == ScanRoute::Unclassified
+                    || entry
+                        .probe_failure
+                        .is_some_and(|code| code.starts_with("movie_"))
+            })
             .map(|entry| -> Result<String> {
                 let record = InventoryRejection {
                     relative_path: entry.relative_path.display().to_string(),

@@ -460,6 +460,8 @@ private struct HistorySummary: Decodable, Equatable {
                          "gif_read_failed", "gif_source_changed", "gif_appended_stream", "gif_repeat_trailer",
                          "gif_ambiguous_lzw", "gif_repair_limit", "gif_signed", "gif_not_animated", "gif_recovery_storage",
                          "gif_recovery_companion", "gif_recovery_collision", "gif_recovery_metadata",
+                         "aac_recovery_storage", "aac_recovery_companion", "aac_recovery_metadata",
+                         "aac_recovery_collision", "aac_source_changed", "aac_config_unverified",
                          "gif_palette_index", "gif_unknown_block", "regular_scope_probe_failed", "xmp_ambiguous"] + movieProbeReasons + imageProbeReasons
             inventoryFailures = codes.filter { paths.contains(Data($0.key.utf8)) && known.contains($0.value) }
         }
@@ -787,6 +789,7 @@ struct AdvancedPhotosReceipt: Decodable {
     let run_id: String
     let photos_verified: Int
     let repaired_verified: Int?
+    let live_photos_verified: Int?
     let source_deleted: Int
     let delete_requested: Bool
     let photos_import_activity: PhotosImportActivity?
@@ -799,7 +802,9 @@ struct AdvancedPhotosReceipt: Decodable {
     var summary: String {
         let verified = photos_verified == 0 ? localized("home.delivery.photos_empty")
             : localized("home.delivery.photos_receipt", String(photos_verified), String(source_deleted))
-        return [verified, photos_import_activity?.summary(verified: photos_verified)].compactMap { $0 }.joined(separator: "\n")
+        let live = live_photos_verified ?? 0
+        return [verified, live > 0 ? localized("home.delivery.livePhotos", String(live)) : nil,
+                photos_import_activity?.summary(verified: photos_verified)].compactMap { $0 }.joined(separator: "\n")
     }
 
     static func decode(_ raw: String, input: String, deleteRequested: Bool, runID: String?) -> Self? {
@@ -807,7 +812,7 @@ struct AdvancedPhotosReceipt: Decodable {
         let data = Data(raw.dropFirst(prefix.count).utf8)
         guard data.count <= 4096,
               let fields = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              Set(fields.keys).subtracting(["photos_import_activity", "repaired_verified"]) == ["schema_version", "selected_input", "output_path", "run_id",
+              Set(fields.keys).subtracting(["photos_import_activity", "repaired_verified", "live_photos_verified"]) == ["schema_version", "selected_input", "output_path", "run_id",
                                    "photos_verified", "source_deleted", "delete_requested"],
               let receipt = try? JSONDecoder().decode(Self.self, from: data),
               receipt.schema_version == 1, validHistoryIdentity(receipt.run_id),
@@ -818,6 +823,8 @@ struct AdvancedPhotosReceipt: Decodable {
               receipt.delete_requested == deleteRequested, receipt.photos_verified >= 0,
               receipt.photos_import_activity?.valid != false,
               (0...receipt.photos_verified).contains(receipt.source_deleted),
+              (0...(receipt.photos_verified - receipt.source_deleted)).contains(receipt.live_photos_verified ?? 0),
+              (receipt.live_photos_verified ?? 0) == 0 || (receipt.repaired_verified ?? 0) == 0,
               (0...receipt.photos_verified).contains(receipt.repaired_verified ?? 0),
               receipt.delete_requested || receipt.source_deleted == 0,
               runID.map({ $0 == receipt.run_id }) ?? (receipt.photos_verified == 0) else { return nil }
@@ -2776,19 +2783,36 @@ private struct HistoryEntry {
 
     var advancedPhotosConsistent: Bool {
         guard !advancedPhotosInvalid, let photos = advancedPhotosReceipt else { return false }
+        if let live = photos.live_photos_verified, live > 0 {
+            guard let context, context.mode == "images", let summary, summary.valid, !summary.vid.active,
+                  summary.img.active, let succeeded = summary.img.succeeded, succeeded >= live,
+                  summary.img.complete || livePhotosOnly else { return false }
+            return photos.covers(successes: succeeded, resumed: context.resume == true || context.retry == true)
+        }
         guard let repair = summary?.videoRepair, repair.delivery != nil else { return (photos.repaired_verified ?? 0) == 0 }
         guard repair.agrees(with: photos), let succeeded = summary?.vid.succeeded else { return false }
         return photos.covers(successes: succeeded, resumed: context?.resume == true || context?.retry == true)
     }
 
-    // GIF recovery is performed by the launcher, so it has no encoder exit code.
-    var recoveryOnly: Bool {
+    // The launcher can verify original Live Photos or recover GIFs without starting an encoder.
+    private var inventoryOnly: Bool {
         guard let context, !context.dry_run, !context.checkpointedMedia,
               invocations.isEmpty, workerExecutions.isEmpty, !workerExecutionEvidenceInvalid,
               !invocationEvidenceInvalid, !historyRecordsIncomplete, contradictoryFields.isEmpty,
-              let summary, summary.valid, !summary.img.active, summary.vid.exit_code == nil,
-              summary.vid.ignored != nil, summary.vid.skipped != nil, summary.vid.failed != nil,
-              summary.vid.unprocessed == 0, let repair = summary.videoRepair, repair.recovered > 0 else { return false }
+              let summary, summary.valid, summary.img.active != summary.vid.active else { return false }
+        let media = summary.img.active ? summary.img : summary.vid
+        return media.exit_code == nil && media.ignored != nil && media.skipped != nil
+            && media.failed != nil && media.unprocessed == 0
+    }
+
+    var livePhotosOnly: Bool {
+        guard inventoryOnly, context?.mode == "images", !advancedPhotosInvalid,
+              let live = advancedPhotosReceipt?.live_photos_verified, live > 0 else { return false }
+        return summary?.img.succeeded == live
+    }
+
+    var recoveryOnly: Bool {
+        guard inventoryOnly, let context, let summary, let repair = summary.videoRepair, repair.recovered > 0 else { return false }
         if repair.delivery == nil {
             return context.advanced_photos != true && summary.vid.skipped == repair.recovered && summary.vid.succeeded == 0
         }
@@ -2796,7 +2820,7 @@ private struct HistoryEntry {
     }
 
     func exitLabel(for key: String, media: HistoryMedia?) -> String {
-        if key == "vid", recoveryOnly { return localized("vidRepair.noEncoder") }
+        if (key == "vid" && recoveryOnly) || (key == "img" && livePhotosOnly) { return localized("vidRepair.noEncoder") }
         return media?.exit_code.map(String.init) ?? localized("result.unknown")
     }
 
@@ -2858,8 +2882,9 @@ private struct HistoryEntry {
             if active.count == 1, let media = active.first, media.unprocessed == 0,
                media.failed == summary.inventoryFailures.count, let succeeded = media.succeeded {
                 if succeeded == 0 { return "history.status.file_failures" }
-                if (media.exit_code == 0 || recoveryOnly) && (context.advanced_photos == true
-                    ? (advancedPhotosConsistent && (summary.videoRepair?.delivery == .photos || advancedPhotosReceipt?.photos_verified == succeeded))
+                if (media.exit_code == 0 || recoveryOnly || livePhotosOnly) && (context.advanced_photos == true
+                    ? (advancedPhotosConsistent && (summary.videoRepair?.delivery == .photos
+                        || (advancedPhotosReceipt?.live_photos_verified ?? 0) > 0 || advancedPhotosReceipt?.photos_verified == succeeded))
                     : (summary.integrity.state == "CLEAN" && summary.integrity.issue_count == 0)
                         || (recoveryOnly && summary.videoRepair?.delivery != nil && !hasVerificationWarnings)) {
                     return "history.status.partial"
@@ -2874,9 +2899,9 @@ private struct HistoryEntry {
         if issues.isEmpty, context?.dry_run == true, finished?.outcome == "completed" {
             return hasVerificationWarnings ? "history.status.verification_warnings" : "history.status.preview"
         }
-        if issues.isEmpty, finished?.outcome == "completed", recoveryOnly {
+        if issues.isEmpty, finished?.outcome == "completed", recoveryOnly || livePhotosOnly {
             if hasVerificationWarnings { return "history.status.verification_warnings" }
-            return summary?.videoRepair?.delivery == nil ? "history.status.gif_recovered" : "history.status.completed"
+            return recoveryOnly && summary?.videoRepair?.delivery == nil ? "history.status.gif_recovered" : "history.status.completed"
         }
         guard issues.isEmpty, context != nil, let summary, summary.img.complete, summary.vid.complete,
               finished?.outcome == "completed" else { return "history.status.incomplete" }
@@ -3269,6 +3294,7 @@ private enum HistoryStore {
                           let deletion = context.delete_source, let runID = context.run_id,
                           let receipt = AdvancedPhotosReceipt.decode(event, input: context.inputs[0],
                               deleteRequested: deletion, runID: runID),
+                          (receipt.live_photos_verified ?? 0) == 0 || context.mode == "images",
                           context.output.map({ FastImgDeliveryReceipt.samePath($0, receipt.output_path) }) ?? true
                     else { throw HistoryParseError.invalid }
                     current.advancedPhotosReceipt = receipt
@@ -9470,6 +9496,23 @@ func runProcessingHistorySelfTests() throws {
         let duplicate = try parsed([advancedContext, advancedReceipt, advancedReceipt, advancedFinished]).entries[0]
         try require(duplicate.advancedPhotosInvalid && duplicate.statusKey == "result.unconfirmed",
                     "History accepted duplicate advanced Photos receipts")
+        let liveReceipt = try payload("PEMIA_ADVANCED_PHOTOS_DELIVERY", ["schema_version": 1, "run_id": run,
+            "selected_input": "/synthetic/input", "output_path": "/synthetic/output", "photos_verified": 2,
+            "live_photos_verified": 2, "source_deleted": 0, "delete_requested": false])
+        var liveSummary = summaryValue
+        liveSummary["run_id"] = run
+        liveSummary["img"] = media.merging(["skipped": 0, "exit_code": NSNull()]) { _, new in new }
+        let liveEvent = try payload("MFB_HISTORY_SUMMARY", liveSummary)
+        let live = try parsed([advancedContext, liveReceipt, liveEvent, advancedFinished]).entries[0]
+        let text = ProcessingHistoryPanel.render(live, privacy: true)
+        try require(live.livePhotosOnly && live.statusKey == "history.status.completed"
+            && text.contains(localized("home.delivery.livePhotos", "2")) && text.contains(localized("vidRepair.noEncoder"))
+            && !text.contains("/synthetic/"), "History lost a verified Live Photo pair or required an encoder")
+        let unbound = try parsed([advancedContext, liveReceipt, advancedFinished]).entries[0]
+        try require(unbound.statusKey == "result.unconfirmed", "Live Photo receipt was accepted without inventory counts")
+        liveSummary["img"] = media.merging(["succeeded": 1]) { _, new in new }
+        let conflict = try parsed([advancedContext, liveReceipt, payload("MFB_HISTORY_SUMMARY", liveSummary), advancedFinished]).entries[0]
+        try require(conflict.statusKey == "result.unconfirmed", "History accepted conflicting Live Photo counts")
     }
     var unstartedXMPEvents: [String] = []
     do {

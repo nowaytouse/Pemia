@@ -241,7 +241,7 @@ fn readonly_library_query_with_recovery(
     anyhow::bail!("Photos delivery deferred; witness recovery exhausted, outputs retained")
 }
 
-fn selected_library_witness(library: Option<&Path>) -> anyhow::Result<String> {
+pub(super) fn selected_library_witness(library: Option<&Path>) -> anyhow::Result<String> {
     selected_library_witness_with_recovery(query_photos_asset_witness, || {
         let active = discover_open_databases(library)?;
         if let Some(library) = library {
@@ -636,7 +636,7 @@ pub(super) fn try_import_originals(
     result.map_err(|error| native_import_error(error, "PhotoKit original import"))
 }
 
-fn resource(entry: &PhotosImportPendingEntry) -> anyhow::Result<serde_json::Value> {
+pub(super) fn resource(entry: &PhotosImportPendingEntry) -> anyhow::Result<serde_json::Value> {
     let kind = if matches!(
         entry
             .path
@@ -785,7 +785,7 @@ fn resource_matches(
     Ok(recorded == expected)
 }
 
-fn configured_backend() -> anyhow::Result<String> {
+pub(super) fn configured_backend() -> anyhow::Result<String> {
     let backend = if let Some(config) = crate::infra::runtime_config::active() {
         match config.photos.backend {
             crate::infra::runtime_config::PhotosBackend::Auto => "auto".to_string(),
@@ -814,7 +814,7 @@ pub(super) fn require_repair_backend() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn helper_app() -> anyhow::Result<Option<PathBuf>> {
+pub(super) fn helper_app() -> anyhow::Result<Option<PathBuf>> {
     if let Some(path) = std::env::var_os("MFB_PHOTOS_NATIVE_HELPER_APP") {
         return Ok(Some(PathBuf::from(path)));
     }

@@ -1023,8 +1023,9 @@ pub fn is_video_like(path: &Path) -> Result<bool> {
 
 pub const INVENTORY_REJECTED_PREFIX: &str = "INVENTORY_REJECTED ";
 pub const GIF_RECOVERED_PREFIX: &str = "GIF_RECOVERED ";
+pub const AAC_RECOVERED_PREFIX: &str = "AAC_RECOVERED ";
 
-#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InventoryRejection {
     pub relative_path: String,
@@ -1036,7 +1037,7 @@ pub struct InventoryRejection {
 pub struct SessionRoutingEvidence {
     pub routes: HashMap<String, String>,
     pub rejected: HashMap<String, InventoryRejection>,
-    pub recovered_gifs: HashMap<String, String>,
+    pub recovered_videos: HashMap<String, InventoryRejection>,
 }
 
 pub fn load_session_routing(audit_paths: &[PathBuf]) -> Result<HashMap<String, String>> {
@@ -1076,16 +1077,23 @@ pub fn load_session_routing_evidence(audit_paths: &[PathBuf]) -> Result<SessionR
             } else {
                 line.as_str()
             };
-            if let Some(record) = event.strip_prefix(GIF_RECOVERED_PREFIX) {
+            if let Some(record) = event
+                .strip_prefix(GIF_RECOVERED_PREFIX)
+                .or_else(|| event.strip_prefix(AAC_RECOVERED_PREFIX))
+            {
                 let relative: String = serde_json::from_str(record)?;
                 let rejected = evidence
                     .rejected
                     .get(&relative)
-                    .filter(|r| r.reason.starts_with("gif_"))
-                    .context("missing rejected GIF observation for recovery")?;
-                evidence
-                    .recovered_gifs
-                    .insert(relative, rejected.blake3.clone());
+                    .filter(|r| {
+                        if event.starts_with(GIF_RECOVERED_PREFIX) {
+                            r.reason.starts_with("gif_")
+                        } else {
+                            r.reason == "movie_aac_config_sample"
+                        }
+                    })
+                    .context("missing matching rejected video observation for recovery")?;
+                evidence.recovered_videos.insert(relative, rejected.clone());
                 continue;
             }
             if let Some(record) = event.strip_prefix(INVENTORY_REJECTED_PREFIX) {
@@ -1701,6 +1709,34 @@ mod tests {
                 "{event}\n{}",
                 event.replace("gif_invalid", "gif_trailing_data")
             ),
+        ] {
+            fs::write(&audit, invalid)?;
+            assert!(load().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recovered_movie_requires_matching_rejection_before_its_receipt() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let audit = dir.path().join("audit");
+        let load = || load_session_routing_evidence(std::slice::from_ref(&audit));
+        let rejected = InventoryRejection {
+            relative_path: "clip.mp4".into(),
+            blake3: "cd".repeat(32),
+            reason: "movie_aac_config_sample".into(),
+        };
+        let event = format!(
+            "{INVENTORY_REJECTED_PREFIX}{}",
+            serde_json::to_string(&rejected)?
+        );
+        let ack = format!("{AAC_RECOVERED_PREFIX}\"clip.mp4\"");
+        fs::write(&audit, format!("{event}\n{ack}"))?;
+        assert_eq!(load()?.recovered_videos.get("clip.mp4"), Some(&rejected));
+        for invalid in [
+            format!("{ack}\n{event}"),
+            format!("{event}\n{ack}").replace(AAC_RECOVERED_PREFIX, GIF_RECOVERED_PREFIX),
+            format!("{event}\n{ack}").replace("movie_aac_config_sample", "movie_hevc_qp"),
         ] {
             fs::write(&audit, invalid)?;
             assert!(load().is_err());

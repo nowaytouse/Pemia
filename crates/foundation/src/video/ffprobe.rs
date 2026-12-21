@@ -3,8 +3,11 @@
 //! Shared `FFprobe` functionality for video analysis.
 //! Used by the `vid` pipeline.
 
+mod aac;
 mod movie;
 mod timeline;
+
+pub use aac::{repair_aac_config_copy, verify_aac_config_copy};
 
 use crate::builder_base::ToolBuilder;
 use crate::media_precision::{BitDepthMetadata, MediaPrecision};
@@ -638,13 +641,18 @@ fn is_aac_config_sample(json: &serde_json::Value) -> bool {
     ) else {
         return false;
     };
+    let Some(rate) = parse_u64_string_field(&track["sample_rate"]).filter(|&rate| rate > 0) else {
+        return false;
+    };
     track["codec_name"] == "aac"
         && track["profile"] == "LC"
+        && track["time_base"] == format!("1/{rate}")
         && track["index"].is_u64()
         && sample["stream_index"] == track["index"]
         && track["extradata_size"] == 2
         && sample["size"] == "2"
         && sample["pts"] == 0
+        && sample["dts"] == 0
         && sample["duration"] == 1024
         && sample["flags"]
             .as_str()
@@ -656,8 +664,20 @@ fn is_aac_config_sample(json: &serde_json::Value) -> bool {
             .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-// Only refine a decode failure. Removing the first packet can shift audible playback.
-fn first_aac_is_config(path: &Path) -> bool {
+/// Identify a duplicated configuration packet. This alone cannot authorize repair.
+#[must_use]
+pub fn first_aac_is_config(path: &Path) -> bool {
+    first_aac_config_sample(path, true).is_some()
+}
+
+fn first_aac_config_sample(path: &Path, stored: bool) -> Option<serde_json::Value> {
+    let mut file = crate::io_utils::open_regular_nofollow(path).ok()?;
+    if !matches!(
+        crate::format_detect::movie_brand(&mut file).ok()?,
+        Some(crate::format_detect::FormatKind::Mp4 | crate::format_detect::FormatKind::Mov)
+    ) {
+        return None;
+    }
     let mut command = crate::ffmpeg_builder::FfprobeBuilder::new();
     command
         .input(path)
@@ -666,22 +686,28 @@ fn first_aac_is_config(path: &Path) -> bool {
         .select_streams_custom("a")
         .read_intervals("%+#1")
         .arg("-ignore_editlist")
-        .arg("1")
+        .arg(if stored { "1" } else { "0" })
         .arg("-show_data_hash")
         .arg("sha256")
         .show_entries(
-            "stream=index,codec_name,profile,extradata_size,extradata_hash:\
-             packet=stream_index,pts,duration,size,flags,data_hash",
+            "stream=index,codec_name,profile,sample_rate,time_base,channels,nb_frames,\
+             extradata_size,extradata_hash:packet=stream_index,pts,dts,duration,pos,size,flags,data_hash",
         );
-    let Ok(output) = run_ffprobe_command(&mut command.build(), path, "first AAC sample") else {
-        return false;
-    };
-    output.status.success()
-        && output
-            .stderr
-            .lines()
-            .all(|line| line.starts_with("[aac @ ") && line.trim_end().ends_with(AAC_EXHAUSTED))
-        && serde_json::from_str(&output.stdout).is_ok_and(|json| is_aac_config_sample(&json))
+    let output = crate::process_runner::ManagedProcess::spawn_captured(&mut command.build())
+        .ok()?
+        .wait_timeout(ffprobe_timeout(), "first AAC sample")
+        .ok()?;
+    let error = output.stderr.trim();
+    if !output.status.success()
+        || error.lines().count() != 1
+        || !error.starts_with("[aac @ ")
+        || !error.ends_with(AAC_EXHAUSTED)
+    {
+        return None;
+    }
+    serde_json::from_str(&output.stdout)
+        .ok()
+        .filter(is_aac_config_sample)
 }
 
 fn movie_probe_error(path: &Path, query: &'static str, stderr: &str) -> FFprobeError {
@@ -922,6 +948,10 @@ fn verified_edit_list(
 
 fn decode_movie_frames(path: &Path, pass: MoviePass) -> Result<bool, FFprobeError> {
     let json = movie_frame_inventory(path, pass)?;
+    decoded_movie_frames(path, &json)
+}
+
+fn decoded_movie_frames(path: &Path, json: &serde_json::Value) -> Result<bool, FFprobeError> {
     let streams = json["streams"]
         .as_array()
         .ok_or_else(|| FFprobeError::ParseError("missing decoded stream inventory".into()))?;
@@ -1704,7 +1734,7 @@ fn probe_inventory(
             .split(',')
             .any(|fmt| matches!(fmt, "mov" | "mp4" | "3gp" | "mj2"))
     {
-        reason = movie::inspect(path)?;
+        reason = movie::inspect(path, None)?;
     }
     Ok((result, reason, json))
 }
@@ -3041,15 +3071,24 @@ mod tests {
         let hash = format!("SHA256:{}", "ab".repeat(32));
         let input = serde_json::json!({
             "streams": [{"index":1, "codec_name":"aac", "profile":"LC",
+                         "sample_rate":"44100", "time_base":"1/44100",
                          "extradata_size":2, "extradata_hash":hash}],
-            "packets": [{"stream_index":1, "pts":0, "duration":1024,
+            "packets": [{"stream_index":1, "pts":0, "dts":0, "duration":1024,
                          "flags":"K__", "size":"2", "data_hash":hash}]
         });
         assert!(super::is_aac_config_sample(&input));
+        for (rate, time_base) in [("48000", "1/44100"), ("44100", "1/1000"), ("0", "1/0")] {
+            let mut changed = input.clone();
+            changed["streams"][0]["sample_rate"] = rate.into();
+            changed["streams"][0]["time_base"] = time_base.into();
+            assert!(!super::is_aac_config_sample(&changed));
+        }
         for (field, bad) in [
             ("data_hash", format!("SHA256:{}", "cd".repeat(32)).into()),
             ("stream_index", 2.into()),
             ("pts", 1024.into()),
+            ("dts", (-1024).into()),
+            ("duration", 960.into()),
             ("flags", "KD_".into()),
             ("size", "3".into()),
         ] {

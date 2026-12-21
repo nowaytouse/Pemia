@@ -11360,6 +11360,10 @@ pub(super) mod retry_checkpoint;
 #[path = "photos_native_checkpoint.rs"]
 mod native_checkpoint;
 
+#[cfg(target_os = "macos")]
+#[path = "photos_live.rs"]
+pub(super) mod live_delivery;
+
 #[cfg(test)]
 mod tests {
     use super::*;

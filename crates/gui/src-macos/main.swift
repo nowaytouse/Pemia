@@ -7075,8 +7075,9 @@ private struct RunSettings {
 
     struct Scope: Decodable {
         let selected, excluded, failed: UInt64
-        let policy_skipped, live_photo_skipped: UInt64?
-        var needsWorker: Bool { selected > (policy_skipped ?? 0) }
+        let policy_skipped, live_photo_skipped, live_photo_planned: UInt64?
+        let live_run_id: String?
+        var needsWorker: Bool { selected - (policy_skipped ?? 0) > (live_photo_planned ?? 0) }
     }
     var profile: DeliveryProfile?
     var scope: Scope?
@@ -7114,10 +7115,16 @@ private struct RunSettings {
             videoRepair = receipt
         } else if line.hasPrefix(Self.scopePrefix) {
             let payload = Data(line.dropFirst(Self.scopePrefix.count).utf8)
-            guard let counts = try? JSONDecoder().decode(Scope.self, from: payload),
+            guard scope?.live_run_id == nil, let counts = try? JSONDecoder().decode(Scope.self, from: payload),
                   (counts.policy_skipped ?? 0) <= counts.selected,
-                  (counts.live_photo_skipped ?? 0) <= (counts.policy_skipped ?? 0) else {
+                  (counts.live_photo_skipped ?? 0) <= (counts.policy_skipped ?? 0),
+                  (counts.live_photo_planned ?? 0) <= counts.selected - (counts.policy_skipped ?? 0),
+                  (counts.live_photo_planned ?? 0) == 0 ? counts.live_run_id == nil :
+                      (counts.live_run_id.map(validHistoryIdentity) == true && request?.processingMode == .imagesOnly
+                       && request?.operationMode == .adjacent && request?.advancedPhotos == true
+                       && request?.dryRun == false && request?.shortestPath == false && request?.inPlace == false) else {
                 incomplete = true
+                scope = nil
                 return true
             }
             scope = counts
@@ -7164,6 +7171,9 @@ private struct RunSettings {
         }
         if let scope {
             sections.append(localized("runSettings.scope", String(scope.excluded), String(scope.selected), String(scope.failed)))
+            if let planned = scope.live_photo_planned, planned > 0 {
+                sections.append(localized("runSettings.livePhotoPlanned", String(planned)))
+            }
             let paired = scope.live_photo_skipped ?? 0
             if paired > 0 {
                 sections.append(localized("runSettings.livePhotoSkipped", String(paired)))
@@ -8148,7 +8158,7 @@ private struct BatchResults {
         var inventoryOutcome: Bool {
             guard exitCode == nil, unprocessed == 0 else { return false }
             if admission == "inventory", let succeeded, let skipped, let failed, let ignored {
-                return succeeded > 0 ? media == "vid" : (skipped > 0 || failed > 0 || ignored > 0)
+                return succeeded > 0 || skipped > 0 || failed > 0 || ignored > 0
             }
             return admission == "rejected_before_spawn" && counts == [0, 0, 1, 0]
         }
@@ -8185,6 +8195,7 @@ private struct BatchResults {
     private(set) var advancedPhotosReceipt: AdvancedPhotosReceipt?
     private(set) var advancedPhotosInvalid = false
     private var inventoryRecovered = 0
+    private var inventoryLivePhotos = 0
     private(set) var outputCleanups: [OutputCleanupReceipt] = []
     private(set) var outputCleanupInvalid = false
     private var workerExitCodes: [Int] = []
@@ -8211,13 +8222,15 @@ private struct BatchResults {
     var hasFastDelivery: Bool { fastDeliveryInvalid || !fastDeliveries.isEmpty }
 
     mutating func ingestAdvancedPhotos(_ raw: String, request: ProcessorRequest?, runID: String?,
-                                       repair: VideoRepairReceipt? = nil) -> Bool {
+                                       repair: VideoRepairReceipt? = nil, scope: RunSettings.Scope? = nil) -> Bool {
         let prefix = AdvancedPhotosReceipt.prefix
         guard raw.hasPrefix(prefix) else { return false }
         guard !advancedPhotosInvalid, advancedPhotosReceipt == nil,
               let request, request.advancedPhotos, !request.dryRun,
               let receipt = AdvancedPhotosReceipt.decode(raw, input: request.targetPath,
-                  deleteRequested: request.deleteSource, runID: runID ?? repair?.run_id),
+                  deleteRequested: request.deleteSource, runID: runID ?? repair?.run_id ?? scope?.live_run_id),
+              UInt64(receipt.live_photos_verified ?? 0) == (scope?.live_photo_planned ?? 0),
+              scope?.live_run_id == nil || scope?.live_run_id == receipt.run_id,
               repair?.agrees(with: receipt) ?? ((receipt.repaired_verified ?? 0) == 0) else {
             advancedPhotosInvalid = true
             otherEvidenceConflict = true
@@ -8235,6 +8248,19 @@ private struct BatchResults {
               inventoryRecovered == repair.recovered, succeeded >= repair.recovered, failed >= repair.retained,
               workers.latest != nil || succeeded == inventoryRecovered,
               repair.delivery != .photos || succeeded == 0 || advancedPhotosReceipt?.covers(successes: succeeded, resumed: resumed) == true else {
+            otherEvidenceConflict = true
+            return
+        }
+    }
+
+    mutating func reconcileLivePhotos(_ scope: RunSettings.Scope?, workers: LiveWorkerExecution, resumed: Bool) {
+        guard let receipt = advancedPhotosReceipt, let live = receipt.live_photos_verified, live > 0 else { return }
+        guard scope?.live_run_id == receipt.run_id, inventoryLivePhotos == live,
+              hasCompleteCountReport, totals.count == 1, let succeeded = totals["img"]?[0],
+              !workers.invalid, workers.latest == nil
+                  ? (succeeded == live && workerExitCodes.isEmpty)
+                  : (workers.confirmedRunID == receipt.run_id && workers.latest?.pipeline == "img" && !workerExitCodes.isEmpty),
+              receipt.covers(successes: succeeded, resumed: resumed) else {
             otherEvidenceConflict = true
             return
         }
@@ -8720,8 +8746,11 @@ private struct BatchResults {
         if let code = event.exitCode { workerExitCodes.append(code) }
         if event.exitCode == nil && !event.inventoryOutcome { invalid = true }
         if event.inventoryOutcome, let copies = event.succeeded, copies > 0 {
-            // Only the launcher's verified repair count can justify success without a worker.
-            if !forFastVideo, let repair, repair.delivery != nil, copies <= repair.recovered - inventoryRecovered {
+            // Only verified launcher deliveries can justify success without a worker.
+            if !forFastVideo, event.media == "img", inventoryLivePhotos == 0,
+               advancedPhotosReceipt?.live_photos_verified == copies {
+                inventoryLivePhotos = copies
+            } else if !forFastVideo, event.media == "vid", let repair, repair.delivery != nil, copies <= repair.recovered - inventoryRecovered {
                 inventoryRecovered += copies
             } else {
                 invalid = true
@@ -12475,7 +12504,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                 continue
             }
             if batchResults.ingestAdvancedPhotos(control, request: lastRequest, runID: workerExecution.confirmedRunID,
-                                                  repair: runSettings.videoRepair) {
+                                                  repair: runSettings.videoRepair, scope: runSettings.scope) {
                 if developerMode { displayLines.append(line) }
                 continue
             }
@@ -14013,6 +14042,9 @@ private final class AppController: NSObject, NSWindowDelegate {
         if let repair = runSettings.videoRepair, host.controlState != "cancelled" {
             batchResults.reconcileVideoRepair(repair, workers: workerExecution, resumed: lastRequest?.resume == true || lastRequest?.retry == true)
         }
+        if host.controlState != "cancelled" {
+            batchResults.reconcileLivePhotos(runSettings.scope, workers: workerExecution, resumed: lastRequest?.resume == true || lastRequest?.retry == true)
+        }
         if lastRequest?.advancedPhotos == true, lastRequest?.dryRun == false, case .success = result {
             batchResults.requireAdvancedPhotosReceipt(runEvidenceValid: !workerExecution.invalid)
         }
@@ -14350,7 +14382,8 @@ private final class AppController: NSObject, NSWindowDelegate {
         guard let request = lastRequest, request.advancedPhotos, normal, code == 1,
               host.controlState != "cancelled", !workerExecution.invalid else { return false }
         return batchResults.partialAdvancedDelivery(
-            resumedRepair: (request.resume || request.retry) && runSettings.videoRepair?.delivery == .photos)
+            resumedRepair: (request.resume || request.retry) && (runSettings.videoRepair?.delivery == .photos
+                || (batchResults.advancedPhotosReceipt?.live_photos_verified ?? 0) > 0))
     }
 
     private func refreshBatchOverview(processExit: Int32? = nil, exitedNormally: Bool? = nil) {
@@ -14610,6 +14643,7 @@ private final class AppController: NSObject, NSWindowDelegate {
            !batchResults.advancedPhotosInvalid, normalExit, !batchResults.mandatoryEvidenceConflict,
            terminalExit == 0 || partialAdvancedPhotos {
             batchOverviewDelivery.stringValue = receipt.summary
+            if (receipt.live_photos_verified ?? 0) > 0 { batchOverviewDelivery.maximumNumberOfLines = 0 }
             batchOverviewDelivery.isHidden = emptyAdvancedPhotos
         }
         if photos, batchResults.fastDeliveries.count == 1, !batchResults.fastDeliveryInvalid,
@@ -17295,6 +17329,36 @@ private final class AppController: NSObject, NSWindowDelegate {
         }
     }
 
+    private func validateLivePhotoDeliveryForSelfTest() throws {
+        lastRequest = ProcessorRequest(targetPath: "/synthetic/input", processingMode: .imagesOnly,
+                                       operationMode: .adjacent, advancedPhotos: true, deleteSource: true)
+        let plan = #"PEMIA_ADVANCED_SCOPE={"selected":2,"excluded":0,"failed":0,"live_photo_planned":2,"live_run_id":"run-1"}"#
+        let photos = #"PEMIA_ADVANCED_PHOTOS_DELIVERY={"schema_version":1,"selected_input":"/synthetic/input","output_path":"/synthetic/output","run_id":"run-1","photos_verified":2,"live_photos_verified":2,"source_deleted":0,"delete_requested":true}"#
+        let batch = #"MFB_BATCH_RESULT={"schema_version":1,"media":"img","admission":"inventory","succeeded":2,"skipped":0,"failed":0,"ignored":0,"unprocessed":0,"exit_code":null}"#
+        clearBatchLog()
+        appendLog([plan, photos, batch].joined(separator: "\n"))
+        processingCompleted(.success(localized("status.completed")))
+        refreshBatchOverview(processExit: 0, exitedNormally: true)
+        guard !batchResults.mandatoryEvidenceConflict, batchResults.totals["img"] == [2, 0, 0, 0],
+              batchOverviewTitle.stringValue == localized("status.completed"),
+              batchOverviewDelivery.accessibilityLabel()?.contains(localized("home.delivery.livePhotos", "2")) == true,
+              runSettingsButton.toolTip?.contains(localized("runSettings.livePhotoPlanned", "2")) == true,
+              runSettingsButton.toolTip?.contains(localized("runSettings.incomplete")) == false else {
+            throw HostError(message: "Live Photo delivery counted files separately or required an encoder")
+        }
+        for invalid in [[plan, photos], [plan, batch], [photos, batch], [plan, photos, batch, batch],
+                        [plan, photos.replacingOccurrences(of: "run-1", with: "run-2"), batch],
+                        [plan, photos.replacingOccurrences(of: #""source_deleted":0"#, with: #""source_deleted":1"#), batch],
+                        [plan, photos, batch.replacingOccurrences(of: #""succeeded":2"#, with: #""succeeded":1"#)]] {
+            clearBatchLog()
+            appendLog(invalid.joined(separator: "\n"))
+            processingCompleted(.success(localized("status.completed")))
+            guard batchResults.mandatoryEvidenceConflict else {
+                throw HostError(message: "Unbound or conflicting Live Photo receipts were accepted")
+            }
+        }
+    }
+
     private func validateGIFRepairDeliveryForSelfTest() throws {
         var request = ProcessorRequest(targetPath: "/synthetic/input", processingMode: .videosOnly,
                                        operationMode: .adjacent, advancedPhotos: true, repairGIF: true)
@@ -17828,6 +17892,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         guard batchResults.mandatoryEvidenceConflict, statusLabel.stringValue == localized("result.unconfirmed") else {
             throw HostError(message: "Missing advanced Photos receipt reached the success presentation")
         }
+        try validateLivePhotoDeliveryForSelfTest()
         try validateGIFRepairDeliveryForSelfTest()
         lastRequest = priorRequest
         clearBatchLog()

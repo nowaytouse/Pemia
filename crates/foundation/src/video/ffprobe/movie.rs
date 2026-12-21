@@ -9,10 +9,13 @@ const VIEWS: &str = "Movie contains stereo views, projections or linked layers. 
 const INVALID: &str =
     "Movie container is incomplete or exceeds verification limits. Original retained";
 
-pub(super) fn inspect(path: &Path) -> io::Result<Option<&'static str>> {
+pub(super) fn inspect(
+    path: &Path,
+    sample: Option<std::ops::Range<u64>>,
+) -> io::Result<Option<&'static str>> {
     let mut file = crate::io_utils::open_regular_nofollow(path)?;
     let len = file.metadata()?.len();
-    walk(&mut file, 0, len, *b"root", &mut 32768)
+    walk(&mut file, 0, len, *b"root", &mut 32768, sample)
 }
 
 fn simple_edit(payload: &[u8]) -> bool {
@@ -38,6 +41,7 @@ fn walk<R: Read + Seek>(
     end: u64,
     parent: [u8; 4],
     budget: &mut u32,
+    mut sample: Option<std::ops::Range<u64>>,
 ) -> io::Result<Option<&'static str>> {
     let mut edit = false;
     while pos < end {
@@ -66,6 +70,15 @@ fn walk<R: Read + Seek>(
         pos += size;
         // Explicit parent-child pairs also bound recursion depth.
         let skip = match (&parent, &tag) {
+            (b"root", b"mdat") => {
+                if sample
+                    .as_ref()
+                    .is_some_and(|s| body <= s.start && s.end <= pos)
+                {
+                    sample = None;
+                }
+                continue;
+            }
             (b"root", b"moof" | b"sidx" | b"styp") | (b"moov", b"mvex") => {
                 return Ok(Some(FRAGMENT));
             }
@@ -112,9 +125,12 @@ fn walk<R: Read + Seek>(
         if pos - body < skip {
             return Ok(Some(INVALID));
         }
-        if let Some(reason) = walk(file, body + skip, pos, tag, budget)? {
+        if let Some(reason) = walk(file, body + skip, pos, tag, budget, None)? {
             return Ok(Some(reason));
         }
+    }
+    if sample.is_some() {
+        return Ok(Some(INVALID));
     }
     Ok((parent == *b"edts" && !edit).then_some(EDIT))
 }
@@ -140,8 +156,19 @@ mod tests {
             u64::try_from(bytes.len()).unwrap(),
             *b"root",
             &mut 128,
+            None,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn aac_correction_must_be_entirely_inside_media_data() -> io::Result<()> {
+        let mut file = tempfile::NamedTempFile::new()?;
+        io::Write::write_all(&mut file, &atom(b"mdat", &[0x12, 0x10]))?;
+        assert_eq!(inspect(file.path(), Some(8..10))?, None);
+        assert_eq!(inspect(file.path(), Some(7..9))?, Some(INVALID));
+        assert_eq!(inspect(file.path(), Some(9..11))?, Some(INVALID));
+        Ok(())
     }
 
     #[test]

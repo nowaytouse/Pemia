@@ -4,6 +4,7 @@ import Photos
 import Darwin
 import ImageIO
 import UniformTypeIdentifiers
+import AVFoundation
 
 private struct ImportResource: Codable {
     let path: String
@@ -61,6 +62,41 @@ private struct ImportAsset: Codable {
     let entryID: String
     let resources: [ImportResource]
     let albumIdentifier: String?
+
+    func preparedOptions() throws -> [PHAssetResourceCreationOptions] {
+        guard !resources.isEmpty, resources.count <= 4 else {
+            throw failure("Asset requires 1...4 explicit original resources")
+        }
+        let kinds = Set(resources.map(\.kind))
+        guard kinds.count == resources.count,
+              kinds == ["video"] || (kinds.contains("photo") && !kinds.contains("video")) else {
+            throw failure("Ambiguous or incomplete original resource composition")
+        }
+        let options = try resources.map { resource in
+            _ = try resource.photoType
+            guard resource.path.hasPrefix("/"), !resource.path.utf8.contains(0),
+                  !resource.originalFilename.isEmpty, !resource.originalFilename.utf8.contains(0),
+                  resource.blake3.utf8.count == 64,
+                  resource.blake3.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+                  try FileManager.default.attributesOfItem(atPath: resource.path)[.type] as? FileAttributeType == .typeRegular else {
+                throw failure("Invalid file-backed original resource")
+            }
+            return try resource.creationOptions()
+        }
+        if kinds.contains("pairedVideo") {
+            guard resources.count == 2, let albumIdentifier, !albumIdentifier.isEmpty,
+                  !albumIdentifier.utf8.contains(0),
+                  let photo = resources.first(where: { $0.kind == "photo" }),
+                  let movie = resources.first(where: { $0.kind == "pairedVideo" }),
+                  (photo.path as NSString).pathExtension.lowercased() == "heic",
+                  (photo.originalFilename as NSString).pathExtension.lowercased() == "heic",
+                  (movie.path as NSString).pathExtension.lowercased() == "mov" else {
+                throw failure("Live Photo requires one HEIC, one MOV and a destination album")
+            }
+            try checkLivePair(photo: URL(fileURLWithPath: photo.path), movie: URL(fileURLWithPath: movie.path))
+        }
+        return options
+    }
 }
 
 private struct ImportRequest: Codable {
@@ -75,6 +111,128 @@ private struct ImportRequest: Codable {
 
 private func failure(_ message: String) -> NSError {
     NSError(domain: "MFB.PhotoKit", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+}
+
+private func matchesLiveMovie(_ url: URL, identifier: UUID) async throws -> Bool {
+    let movie = AVURLAsset(url: url, options: [
+        AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue
+    ])
+    let ids = try await movie.load(.metadata).filter { $0.identifier == .quickTimeMetadataContentIdentifier }
+    guard ids.count == 1, let value = try await ids[0].load(.stringValue),
+          UUID(uuidString: value) == identifier, try await !movie.loadTracks(withMediaType: .video).isEmpty else {
+        return false
+    }
+    let duration = try await movie.load(.duration)
+    let stillTime = AVMetadataIdentifier(rawValue: "mdta/com.apple.quicktime.still-image-time")
+    for track in try await movie.loadTracks(withMediaType: .metadata) {
+        let reader = try AVAssetReader(asset: movie)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+        guard reader.canAdd(output) else { return false }
+        let groups = reader.outputMetadataProvider(for: output)
+        try reader.start()
+        while let group = try await groups.next() {
+            if let item = group.items.first(where: { $0.identifier == stillTime }) {
+                let start = group.timeRange.start
+                return try await item.load(.numberValue) != nil && start.isNumeric && duration.isNumeric
+                    && start >= .zero && start < duration
+            }
+        }
+    }
+    return false
+}
+
+private func checkLivePair(photo: URL, movie: URL) throws {
+    guard let image = CGImageSourceCreateWithURL(photo as CFURL, nil),
+          CGImageSourceGetType(image) as String? == UTType.heic.identifier,
+          let properties = CGImageSourceCopyPropertiesAtIndex(image, CGImageSourceGetPrimaryImageIndex(image), nil) as? [String: Any],
+          let maker = properties[kCGImagePropertyMakerAppleDictionary as String] as? [String: Any],
+          let value = maker["17"] as? String, let identifier = UUID(uuidString: value) else {
+        throw failure("Live Photo HEIC lacks a valid Apple content identifier")
+    }
+    let done = DispatchSemaphore(value: 0)
+    var matched = false
+    let task = Task.detached {
+        defer { done.signal() }
+        matched = (try? await matchesLiveMovie(movie, identifier: identifier)) == true
+    }
+    guard done.wait(timeout: .now() + 30) == .success else {
+        task.cancel()
+        throw failure("Live Photo metadata check timed out")
+    }
+    guard matched else { throw failure("Live Photo MOV lacks a matching identifier or timed still image") }
+}
+
+private struct LiveOriginal {
+    let owner: String
+    let type: PHAssetResourceType
+    let read: (@escaping (Data) -> Void, @escaping (Error?) -> Void) -> PHAssetResourceDataRequestID
+
+    func verifyBytes(at path: String) throws {
+        let file = try FileHandle(forReadingFrom: URL(fileURLWithPath: path))
+        let done = DispatchSemaphore(value: 0)
+        var matched = true
+        var received = false
+        // PhotoKit delivers ordered chunks and completion on one serial queue.
+        let token = read({ chunk in
+            guard matched, !chunk.isEmpty else { return }
+            received = true
+            matched = (try? file.read(upToCount: chunk.count)) == chunk
+        }, { error in
+            do { matched = try matched && received && error == nil && file.read(upToCount: 1) == nil }
+            catch { matched = false }
+            done.signal()
+        })
+        guard done.wait(timeout: .now() + 240) == .success else {
+            PHAssetResourceManager.default().cancelDataRequest(token)
+            throw failure("Live Photo original verification timed out")
+        }
+        guard matched else { throw failure("Live Photo original unavailable or changed") }
+    }
+}
+
+private func verifyLiveOriginals(_ originals: [LiveOriginal], identifier: String, sources: [ImportResource]) throws {
+    guard originals.count == 2, originals.allSatisfy({ $0.owner == identifier }),
+          sources.count == 2, Set(sources.map(\.kind)) == ["photo", "pairedVideo"] else {
+        throw failure("Live Photo originals must belong to one asset")
+    }
+    for source in sources {
+        let role = try source.photoType
+        guard let original = originals.first(where: { $0.type == role }) else {
+            throw failure("Live Photo original has the wrong resource type")
+        }
+        try original.verifyBytes(at: source.path)
+    }
+}
+
+private func verifyLivePhoto(_ request: ImportRequest) throws -> String {
+    guard let assets = request.assets, assets.count == 1, let expected = assets.first,
+          !expected.entryID.isEmpty, let album = expected.albumIdentifier,
+          expected.resources.contains(where: { $0.kind == "pairedVideo" }),
+          let identifiers = request.identifiers, identifiers.count == 1, let id = identifiers.first,
+          !id.isEmpty, !id.utf8.contains(0) else {
+        throw failure("Verify exactly one imported Live Photo and its album")
+    }
+    _ = try expected.preparedOptions()
+    try verifyWitness(request.witnessIdentifiers ?? [])
+    let fetched = PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: nil)
+    guard fetched.count == 1, let asset = fetched.firstObject, asset.localIdentifier == id,
+          asset.mediaType == .image, asset.mediaSubtypes.contains(.photoLive) else {
+        throw failure("Imported asset is not a visible Live Photo")
+    }
+    let albums = PHAssetCollection.fetchAssetCollectionsContaining(asset, with: .album, options: nil)
+    guard (0..<albums.count).contains(where: { albums.object(at: $0).localIdentifier == album }) else {
+        throw failure("Live Photo is missing from the requested album")
+    }
+    let options = PHAssetResourceRequestOptions()
+    options.isNetworkAccessAllowed = false
+    let originals = PHAssetResource.assetResources(for: asset).map { resource in
+        LiveOriginal(owner: resource.assetLocalIdentifier, type: resource.type) { receive, complete in
+            PHAssetResourceManager.default().requestData(for: resource, options: options,
+                                                         dataReceivedHandler: receive, completionHandler: complete)
+        }
+    }
+    try verifyLiveOriginals(originals, identifier: id, sources: expected.resources)
+    return id
 }
 
 // LaunchServices gives the helper its own PhotoKit/TCC identity. The parent
@@ -278,6 +436,41 @@ private func testMOVResource() throws {
     }
 }
 
+private func testLiveOriginals() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                            attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: directory) }
+    func source(_ name: String, _ kind: String, _ bytes: String) throws -> ImportResource {
+        let file = directory.appendingPathComponent(name)
+        try Data(bytes.utf8).write(to: file)
+        return ImportResource(path: file.path, kind: kind, originalFilename: name, blake3: String(repeating: "a", count: 64))
+    }
+    func stored(_ type: PHAssetResourceType, _ bytes: String, owner: String = "asset", error: Error? = nil) -> LiveOriginal {
+        LiveOriginal(owner: owner, type: type) { receive, complete in
+            receive(Data(bytes.utf8.prefix(2)))
+            receive(Data(bytes.utf8.dropFirst(2)))
+            complete(error)
+            return 0
+        }
+    }
+    let sources = try [source("test.heic", "photo", "still"), source("test.mov", "pairedVideo", "movie")]
+    let photo = stored(.photo, "still")
+    let video = stored(.pairedVideo, "movie")
+    try verifyLiveOriginals([video, photo], identifier: "asset", sources: sources)
+    for invalid in [[photo], [photo, photo], [photo, stored(.video, "movie")],
+                    [photo, stored(.pairedVideo, "movie", owner: "other")],
+                    [stored(.photo, "wrong"), video], [photo, stored(.pairedVideo, "movi")],
+                    [photo, stored(.pairedVideo, "movie!")], [photo, stored(.pairedVideo, "")],
+                    [photo, stored(.pairedVideo, "movie", error: failure("interrupted"))]] {
+        guard (try? verifyLiveOriginals(invalid, identifier: "asset", sources: sources)) == nil else {
+            throw failure("Invalid Live Photo originals passed verification")
+        }
+    }
+    let pair = ImportAsset(entryID: "entry", resources: sources, albumIdentifier: "album")
+    guard (try? pair.preparedOptions()) == nil else { throw failure("Unrelated bytes passed Live Photo preflight") }
+}
+
 private func importAssets(_ request: ImportRequest) throws -> [String: Any] {
     guard let assets = request.assets, !assets.isEmpty, assets.count <= 1000,
           Set(assets.map(\.entryID)).count == assets.count,
@@ -285,26 +478,7 @@ private func importAssets(_ request: ImportRequest) throws -> [String: Any] {
         throw failure("Import requires 1...1000 unique task entries and a durable journal")
     }
     // Validate all local inputs before creating any PhotoKit change request.
-    let preparedOptions = try assets.map { asset in
-        guard !asset.resources.isEmpty, asset.resources.count <= 4 else {
-            throw failure("Asset requires 1...4 explicit original resources")
-        }
-        let kinds = Set(asset.resources.map(\.kind))
-        guard kinds.count == asset.resources.count,
-              kinds == ["video"] || (kinds.contains("photo") && !kinds.contains("video")) else {
-            throw failure("Ambiguous or incomplete original resource composition")
-        }
-        return try asset.resources.map { resource in
-            _ = try resource.photoType
-            guard resource.path.hasPrefix("/"), !resource.originalFilename.isEmpty,
-                  resource.blake3.utf8.count == 64,
-                  resource.blake3.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
-                  try FileManager.default.attributesOfItem(atPath: resource.path)[.type] as? FileAttributeType == .typeRegular else {
-                throw failure("Invalid file-backed original resource")
-            }
-            return try resource.creationOptions()
-        }
-    }
+    let preparedOptions = try assets.map { try $0.preparedOptions() }
     try verifyWitness(request.witnessIdentifiers ?? [])
     let albums = try importAlbums(assets)
     let encoded = try JSONEncoder().encode(request)
@@ -383,6 +557,7 @@ private struct PhotosImportHelper {
                 try testAlbumTargets()
                 try testGIFResource()
                 try testMOVResource()
+                try testLiveOriginals()
             }
             catch { fputs("\(error.localizedDescription)\n", stderr); Darwin.exit(1) }
             return
@@ -420,6 +595,21 @@ private struct PhotosImportHelper {
                         case "reconcile":
                             try verifyWitness(request.witnessIdentifiers ?? [])
                             try emit(["version": 1, "batchID": batch, "state": "reconciled", "visibleIdentifiers": visibleIdentifiers(request.identifiers ?? [])])
+                        case "preflightLivePhoto":
+                            guard let assets = request.assets, assets.count == 1,
+                                  assets[0].resources.contains(where: { $0.kind == "pairedVideo" }) else {
+                                throw failure("Expected one Live Photo for preflight")
+                            }
+                            _ = try assets[0].preparedOptions()
+                            try verifyWitness(request.witnessIdentifiers ?? [])
+                            _ = try importAlbums(assets)
+                            try emit(["version": 1, "batchID": batch, "state": "readyLivePhoto"])
+                        case "verifyLivePhoto":
+                            guard PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized else {
+                                throw failure("Full PhotoKit authorization required for Live Photo verification")
+                            }
+                            let id = try verifyLivePhoto(request)
+                            try emit(["version": 1, "batchID": batch, "state": "verifiedLivePhoto", "identifiers": [id]])
                         default: throw failure("Unknown PhotoKit operation")
                         }
                     } catch {

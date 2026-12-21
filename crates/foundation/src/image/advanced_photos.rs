@@ -14,6 +14,66 @@ use crate::pipeline::verification::{
 
 const STRATEGY: &str = "advanced-photos";
 
+#[derive(Debug, Clone)]
+pub struct LivePair {
+    pub still: crate::batch::DiscoveredSource,
+    pub movie: crate::batch::DiscoveredSource,
+}
+
+impl LivePair {
+    /// Recheck both sides against the folder inventory, including edits and ambiguous extra companions.
+    pub fn verify(&self) -> Result<()> {
+        use crate::live_photo::{
+            LivePhotoIdentifierEvidence, find_live_companions, inspect_identifier_pair,
+        };
+        let still = self.still.path();
+        let movie = self.movie.path();
+        ensure!(
+            still
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("heic"))
+                && movie
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("mov"))
+                && find_live_companions(still)? == [movie]
+                && find_live_companions(movie)? == [still]
+                && inspect_identifier_pair(
+                    still,
+                    movie,
+                    std::time::Instant::now() + Duration::from_secs(5)
+                ) == LivePhotoIdentifierEvidence::Match,
+            "Live Photo requires one HEIC and one MOV with matching Apple identifiers"
+        );
+        let sidecars = crate::metadata::find_xmp_and_aae(still)?;
+        ensure!(
+            sidecars.aae.is_none() && sidecars == crate::metadata::find_xmp_and_aae(movie)?,
+            "Live Photo has separate edit or metadata files"
+        );
+        self.still.verify_unchanged()?;
+        self.movie.verify_unchanged()?;
+        Ok(())
+    }
+}
+
+/// Import paired originals independently of the single-output cleanup ledger.
+/// # Errors
+/// Refuses partial evidence or a changed task. Neither source nor its XMP is removed.
+pub fn finish_live_pairs(source: &Path, output: &Path, pairs: &[LivePair]) -> Result<usize> {
+    let (source, output) = canonical_roots(source, output)?;
+    let _lock = marker_lock(&output)?;
+    let mut marker = load(&source, &output)?;
+    if pairs.is_empty() && marker.advanced_live_intents.is_empty() {
+        return Ok(0);
+    }
+    #[cfg(target_os = "macos")]
+    return crate::fast_img::live_delivery::deliver(&mut marker, pairs);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = &mut marker;
+        bail!("Live Photos require the native macOS importer")
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct Receipt {
     pub photos_verified: usize,

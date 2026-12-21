@@ -2196,13 +2196,15 @@ mod tests {
         ]
         .concat();
         let capture = b"\0\0\x51\x0c\x14\0\0\0Samsung_Capture_InfoCapture testSEFH\x6a\0\0\0\x01\0\0\0\0\0\x51\x0c\x28\0\0\0\x28\0\0\0\x18\0\0\0SEFT";
+        let (plain_png, repeated) = crate::image::png_validation::png_with_repeated_block();
         for (stem, trailer) in [
             ("capture", capture.as_slice()),
             ("editor", framed.as_slice()),
+            ("padding", repeated.as_slice()),
         ] {
             let src = dir.path().join(format!("{stem}.png"));
             let dst = dir.path().join(format!("{stem}.jxl"));
-            image::RgbImage::new(16, 16).save(&src)?;
+            std::fs::write(&src, &plain_png)?;
             assert!(
                 crate::CjxlBuilder::new()
                     .input(&src)

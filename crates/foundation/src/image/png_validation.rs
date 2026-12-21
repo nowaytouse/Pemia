@@ -566,6 +566,8 @@ fn is_capture_json(json: &[u8], app_record: bool) -> bool {
                     "offset",
                     "byterange",
                     "attachment",
+                    "photoeditorreeditdata",
+                    "originalpathhashkey",
                 ]
                 .iter()
                 .any(|tag| key.contains(tag))
@@ -577,6 +579,92 @@ fn is_capture_json(json: &[u8], app_record: bool) -> bool {
 }
 
 const EMPTY_IEND: &[u8] = b"\0\0\0\0IEND\xaeB\x60\x82";
+
+// A partially filled 1 KiB output block can repeat bytes from the same
+// positions in the previous block. Archive them only if they came from a
+// complete, checksummed pixel stream, never from another chunk or attachment.
+fn repeated_idat_padding(data: &[u8], first_idat: usize, tail: &[u8]) -> bool {
+    use flate2::{Decompress, FlushDecompress, Status};
+
+    const BLOCK: usize = 1024;
+    // The previous block must contain the entire copy inside the final
+    // IDAT payload, excluding its Adler-32, chunk CRC and the IEND.
+    const BEFORE_END: usize = 4 + 4 + EMPTY_IEND.len();
+    if !(128..=BLOCK - BEFORE_END).contains(&tail.len())
+        || !data.len().is_multiple_of(BLOCK)
+        || data.len() < 2 * BLOCK
+        || !data[data.len() - 2 * BLOCK..data.len() - BLOCK].ends_with(tail)
+        || tail.iter().all(|&b| b == 0)
+        || tail.windows(6).any(|v| v.eq_ignore_ascii_case(b"offset"))
+        || tail.windows(4).any(|v| {
+            matches!(
+                v,
+                b"\x89PNG"
+                    | b"IEND"
+                    | b"IDAT"
+                    | b"SEFH"
+                    | b"SEFT"
+                    | b"ftyp"
+                    | b"RIFF"
+                    | b"PK\x03\x04"
+            )
+        })
+        || tail.windows(2).any(|v| matches!(v, b"\xff\xd8" | b"{\""))
+    {
+        return false;
+    }
+
+    // This proof covers only non-interlaced 8-bit RGB(A) scanlines.
+    let [8, color @ (2 | 6), 0, 0, 0] = data[24..29] else {
+        return false;
+    };
+    let word = |s: &[u8]| u32::from_be_bytes([s[0], s[1], s[2], s[3]]);
+    let stride = u64::from(word(&data[16..])) * if color == 2 { 3 } else { 4 } + 1;
+    let Some(size) = stride.checked_mul(u64::from(word(&data[20..]))) else {
+        return false;
+    };
+    if size > crate::constants::MAX_IMAGE_ANALYSIS_FILE_SIZE {
+        return false;
+    }
+    // inspect_png has already checked these chunk bounds and CRCs.
+    let mut chunks = &data[first_idat..data.len() - tail.len() - EMPTY_IEND.len()];
+    let mut zlib = Decompress::new(true);
+    let mut buffer = [0; 8192];
+    while !chunks.is_empty() {
+        if &chunks[4..8] != b"IDAT" {
+            return false;
+        }
+        let len = word(chunks) as usize;
+        let mut input = &chunks[8..8 + len];
+        chunks = &chunks[12 + len..];
+        if chunks.is_empty() && len < BLOCK - EMPTY_IEND.len() - 4 {
+            return false;
+        }
+        loop {
+            let before = (zlib.total_in(), zlib.total_out());
+            let Ok(status) = zlib.decompress(input, &mut buffer, FlushDecompress::None) else {
+                return false;
+            };
+            if zlib.total_out() > size {
+                return false;
+            }
+            let Ok(consumed) = usize::try_from(zlib.total_in() - before.0) else {
+                return false;
+            };
+            input = &input[consumed..];
+            if status == Status::StreamEnd {
+                return input.is_empty() && chunks.is_empty() && zlib.total_out() == size;
+            }
+            if input.is_empty() && zlib.total_out() - before.1 < buffer.len() as u64 {
+                break;
+            }
+            if consumed == 0 && zlib.total_out() == before.1 {
+                return false;
+            }
+        }
+    }
+    false
+}
 
 // Admission and delivery must agree, including when no tool warning is emitted.
 fn needs_trailer_packet(tail: &[u8]) -> Result<bool> {
@@ -938,7 +1026,10 @@ fn inspect_png(
                     if animation.is_some() {
                         return Err(invalid_png(PNG_TRAILING_DATA));
                     }
-                    info.metadata_trailer = needs_trailer_packet(tail)?;
+                    info.metadata_trailer = info
+                        .first_idat
+                        .is_some_and(|first| repeated_idat_padding(data, first, tail))
+                        || needs_trailer_packet(tail)?;
                     info.trailer_len = tail.len();
                 }
                 saw_iend = true;
@@ -1224,6 +1315,24 @@ fn png_libpng_decode_probe(path: &Path) -> Result<()> {
                 path.display()
             ))
         })
+}
+
+#[cfg(test)]
+pub(crate) fn png_with_repeated_block() -> (Vec<u8>, Vec<u8>) {
+    use image::ImageEncoder;
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    let pixels: Vec<u8> = (0..=255).cycle().take(32 * 27 * 3).collect();
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(
+        &mut png,
+        CompressionType::Uncompressed,
+        FilterType::NoFilter,
+    )
+    .write_image(&pixels, 32, 27, image::ExtendedColorType::Rgb8)
+    .unwrap();
+    let next = png.len().next_multiple_of(1024);
+    let tail = png[png.len() - 1024..next - 1024].to_vec();
+    (png, tail)
 }
 
 #[cfg(test)]
@@ -1574,12 +1683,63 @@ mod tests {
             frame(br#"{"gain_map":true}"#),
             frame(br#"{"live.Photo":true}"#),
             frame(br#"{"byte\u005frange":12}"#),
+            frame(br#"{"PhotoEditor_Re_Edit_Data":"history"}"#),
+            frame(br#"{"original.path\u005fhash-key":"reference"}"#),
             frame(br#"{"a":{}}"#),
             frame(br#"{"a":{"video":1},"\u0061":"ok"}"#),
             frame(b"{}"),
             frame(b"{bad}"),
         ] {
             assert!(!is_capture_metadata(&tail));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_idat_padding_requires_exact_blocks_and_a_complete_zlib_stream() -> Result<()> {
+        let file = NamedTempFile::with_suffix(".png")?;
+        let path = file.path();
+        let (png, tail) = png_with_repeated_block();
+        let input = [png.as_slice(), &tail].concat();
+        std::fs::write(path, &input)?;
+        let Some(super::super::modern_lossy_static::PixelInput::NormalizedPng(copy)) =
+            prepare_static_png(path)?
+        else {
+            panic!("expected a validated private copy");
+        };
+        assert_eq!(std::fs::read(copy.path())?, png);
+        assert_eq!(std::fs::read(path)?, input);
+        assert_eq!(archive_trailer(path)?.as_ref(), Some(&tail));
+        assert!(has_verified_static_trailer(path));
+        assert!(parse_apng_animation(&input).is_err());
+        assert!(repair_profile_crc(path).is_err());
+
+        let mut changed = input.clone();
+        changed[png.len()] ^= 1;
+        let mut crc_error = input.clone();
+        crc_error[png.len() - 13] ^= 1;
+        let start = png.windows(4).position(|k| k == b"IDAT").unwrap() + 4;
+        let end = png.len() - 16;
+        let mut bad_adler = png[start..end].to_vec();
+        *bad_adler.last_mut().unwrap() ^= 1;
+        let padded = |payload: &[u8]| {
+            let mut bytes = [&png[..start - 8], &chunk(*b"IDAT", payload), EMPTY_IEND].concat();
+            let next = bytes.len().next_multiple_of(1024);
+            bytes.extend_from_within(bytes.len() - 1024..next - 1024);
+            bytes
+        };
+        for rejected in [
+            changed,
+            crc_error,
+            input[..input.len() - 1].to_vec(),
+            padded(&bad_adler),
+            padded(&[&png[start..end], &[7]].concat()),
+        ] {
+            std::fs::write(path, &rejected)?;
+            assert!(prepare_static_png(path).is_err());
+            assert!(archive_trailer(path).is_err());
+            assert!(!has_verified_static_trailer(path));
+            assert_eq!(std::fs::read(path)?, rejected);
         }
         Ok(())
     }

@@ -5313,6 +5313,13 @@ pub struct WorkingCopyMarker {
     /// Rebuild these outputs from the observed source before allowing verified cleanup.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub advanced_gif_repairs: BTreeSet<String>,
+    /// Paired originals have one asset per still. An intent is never a deletion receipt.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_unique_marker_map"
+    )]
+    pub(crate) advanced_live_intents: BTreeMap<String, String>,
     /// File-scoped advanced tasks may place their private output beside this one file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advanced_single_source: Option<String>,
@@ -5502,6 +5509,20 @@ pub fn validate_no_symlink_components(root: &Path, rel: &Path) -> Result<(), Str
 
 impl WorkingCopyMarker {
     pub fn validate_advanced_source_scope(&self) -> Result<(), String> {
+        if !self.advanced_live_intents.is_empty() {
+            if self.strategy != "advanced-photos"
+                || self.advanced_single_source.is_some()
+                || self.photos_library_path.is_none()
+            {
+                return Err("Live Photo intent outside a bound advanced folder task".into());
+            }
+            for (still, digest) in &self.advanced_live_intents {
+                validate_marker_relative_path("Live Photo still", still)?;
+                if self.blake3_log.contains_key(still) || blake3::Hash::from_hex(digest).is_err() {
+                    return Err("invalid or conflicting Live Photo intent".into());
+                }
+            }
+        }
         if !self.advanced_gif_repairs.is_empty()
             && (!self.advanced_policy.is_some_and(|policy| policy.vid_repair)
                 || self.advanced_gif_repairs.iter().any(|relative| {
@@ -5587,6 +5608,7 @@ impl WorkingCopyMarker {
             retained_delivery_complete: false,
             advanced_source_inputs: BTreeMap::new(),
             advanced_gif_repairs: BTreeSet::new(),
+            advanced_live_intents: BTreeMap::new(),
             advanced_single_source: None,
             advanced_exclude_regular: false,
             advanced_policy: None,
