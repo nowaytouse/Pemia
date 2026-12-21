@@ -26,6 +26,7 @@ mod gif_xmp;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+mod mov_copyright;
 mod mov_xmp;
 #[cfg(target_os = "macos")]
 mod network;
@@ -107,6 +108,7 @@ pub use delivery_policy::{
     preserve_filesystem_for_delivery, preserve_for_delivery,
 };
 pub use exif::preserve_internal;
+pub(crate) use mov_copyright::MovieCopyright;
 
 // Preserve atom IDs that FFmpeg recognizes and short dates such as a year alone.
 pub(crate) const QUICKTIME_TEXT_COPY: &[&str] = &[

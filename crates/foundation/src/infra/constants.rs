@@ -3104,7 +3104,7 @@ pub const FFPROBE_ARG_PRINT_FORMAT: &str = "-print_format";
 pub const FFPROBE_ARG_READ_INTERVALS: &str = "-read_intervals";
 /// CONTRACT: `run_ffprobe_json` frame entries — must include `side_data_list`
 /// for HDR10+.
-pub const FFPROBE_FRAME_SHOW_ENTRIES: &str = "frame=stream_index,pict_type,pts,pkt_pts_time,pkt_size,pix_fmt,color_transfer,color_range,color_primaries,color_space,chroma_location,interlaced_frame,repeat_pict,side_data_list";
+pub const FFPROBE_FRAME_SHOW_ENTRIES: &str = "frame=stream_index,pict_type,pts,duration,nb_samples,pkt_pts_time,pkt_size,pix_fmt,color_transfer,color_range,color_primaries,color_space,chroma_location,interlaced_frame,repeat_pict,side_data_list";
 pub const FFPROBE_ARG_COUNT_FRAMES: &str = "-count_frames";
 pub const FFPROBE_ARG_PATTERN_TYPE: &str = "-pattern_type";
 

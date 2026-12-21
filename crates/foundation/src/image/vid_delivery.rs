@@ -713,12 +713,22 @@ fn remux_hvc1(source: &Path, staged: &Path, sidecar: Option<&Path>) -> Result<St
 }
 
 fn restore_mov_metadata(source: &Path, staged: &Path) -> Result<()> {
+    let copyright = crate::metadata::MovieCopyright::prepare(source)?;
+    let config = copyright
+        .schema
+        .as_ref()
+        .map_or_else(|| Path::new(""), tempfile::NamedTempFile::path);
     run(
         tool("exiftool")?
-            .args(["-config", "", "-overwrite_original", "-tagsfromfile"])
+            .arg("-config")
+            .arg(config)
+            .arg("-overwrite_original")
+            .args(copyright.clear_mirror())
+            .arg("-tagsfromfile")
             .arg(crate::path_safety::exiftool_source_path(source).as_ref())
             .args(["-ItemList:all", "-Keys:all", "-UserData:all"])
             .args(crate::metadata::QUICKTIME_TEXT_COPY)
+            .args(&copyright.args)
             .args([
                 "-QuickTime:CreateDate",
                 "-QuickTime:ModifyDate",

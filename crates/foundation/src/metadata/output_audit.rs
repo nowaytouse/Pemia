@@ -320,6 +320,12 @@ pub(super) fn verify_output_embedded_metadata_with_discovery(
             } else {
                 preserve_source_mismatches(&src_tags, &dst_tags)
             };
+            if matches!(source_format, FormatKind::Mov | FormatKind::Mp4)
+                && matches!(output_format, FormatKind::Mov | FormatKind::Mp4)
+                && !super::mov_copyright::preserved(src, dst)?
+            {
+                mismatches.push("movie UserData copyright atoms or languages differ".into());
+            }
             if dst_sidecar.is_some() {
                 mismatches.extend(
                     preserve_mismatches(&source_xmp, &output_xmp)

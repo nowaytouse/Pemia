@@ -2588,7 +2588,7 @@ pub(crate) fn presentation_reason(json: &serde_json::Value) -> Option<&'static s
             }
         }
     }
-    None
+    timeline::sampled_audio_retention(json)
 }
 
 /// Recursively scan all `side_data` arrays in a ffprobe JSON value to detect:

@@ -770,7 +770,13 @@ fn preserve_internal_core(src: &Path, dst: &Path) -> io::Result<()> {
     } else {
         Vec::new()
     };
+    let mut copyright = super::MovieCopyright::default();
     if packets.is_empty() {
+        if matches!(ext.as_str(), "mp4" | "mov") {
+            copyright = super::MovieCopyright::prepare(src)?;
+            builder.schema = copyright.schema.take();
+            builder.args(copyright.clear_mirror());
+        }
         append_source_metadata_copy_args(&mut builder, src, &ext)?;
         if matches!(ext.as_str(), "mp4" | "mov") {
             // ftyp is owned by the destination muxer. Copying it as text also
@@ -779,9 +785,9 @@ fn preserve_internal_core(src: &Path, dst: &Path) -> io::Result<()> {
                 .arg("--1QuickTime:MajorBrand")
                 .arg("--1QuickTime:MinorVersion")
                 .arg("--1QuickTime:CompatibleBrands");
-            for arg in super::QUICKTIME_TEXT_COPY {
-                builder.arg(*arg);
-            }
+            builder
+                .args(super::QUICKTIME_TEXT_COPY)
+                .args(&copyright.args);
         }
     } else {
         builder

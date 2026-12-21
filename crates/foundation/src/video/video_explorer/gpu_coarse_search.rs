@@ -1761,6 +1761,12 @@ impl ExploreQualityVerifier<'_> {
         evaluation: UltimateQualityEvaluation,
     ) {
         match (vmaf_y, evaluation.vmaf_floor) {
+            (Some(v), _) if !super::precision::is_valid_vmaf_y(v) => {
+                crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
+                    "explore_gpu_quality",
+                    format!("Invalid VMAF-Y measurement: {v}"),
+                );
+            }
             (Some(v), Some(floor)) => {
                 crate::log_info!(
                     crate::infra::static_logs::messages::LABEL_PHASE_3,
@@ -1788,11 +1794,18 @@ impl ExploreQualityVerifier<'_> {
         }
 
         match (cambi, evaluation.cambi_ceiling, baselines.source_cambi) {
+            (Some(c), _, _) if !super::precision::is_valid_cambi(c) => {
+                crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
+                    "explore_gpu_crf",
+                    format!("Invalid CAMBI measurement: {c}"),
+                );
+            }
             (Some(c), Some(ceiling), Some(base)) => {
+                let comparison = if evaluation.cambi_ok { "≤" } else { ">" };
                 crate::log_info!(
                     crate::infra::static_logs::messages::LABEL_PHASE_3,
                     &format!(
-                        "CAMBI:  {c:6.2} ≤ {ceiling:.1} {} (source baseline: {base:.2}, \
+                        "CAMBI:  {c:6.2} {comparison} {ceiling:.1} {} (source baseline: {base:.2}, \
                          lower=better)",
                         crate::modern_ui::symbols::ok_fail_icon(evaluation.cambi_ok),
                     )
@@ -1827,6 +1840,12 @@ impl ExploreQualityVerifier<'_> {
         }
 
         match (psnr_uv, evaluation.psnr_uv_floor) {
+            (Some((u, v)), _) if !u.is_finite() || !v.is_finite() || u < 0.0 || v < 0.0 => {
+                crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
+                    "explore_gpu_quality",
+                    format!("Invalid PSNR-UV measurement: U={u}/V={v} dB"),
+                );
+            }
             (Some((pu, pv)), Some((f1, f2))) => {
                 let u_pass = pu >= f1;
                 let v_pass = pv >= f2;
@@ -1868,10 +1887,6 @@ impl ExploreQualityVerifier<'_> {
             crate::modern_ui::symbols::SUCCESS,
             crate::modern_ui::symbols::plain::SUCCESS,
         );
-        let err = crate::media_conversion_gate::ui_icon_pick(
-            crate::modern_ui::symbols::ERROR,
-            crate::modern_ui::symbols::plain::ERROR,
-        );
         if evaluation.all_passed() {
             crate::log_info!(
                 crate::infra::static_logs::messages::LABEL_PHASE_3,
@@ -1882,11 +1897,10 @@ impl ExploreQualityVerifier<'_> {
                 result.quality_passed = CheckResult::Passed;
             }
         } else {
-            crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
-                "explore_gpu_coarse",
-                format!("{err} 3D QUALITY GATE: FAILED"),
+            crate::log_info!(
+                crate::infra::static_logs::messages::LABEL_PHASE_3,
+                "Candidate rejected by the 3D quality gate."
             );
-            Self::log_ultimate_quality_failures(vmaf_y, psnr_uv, cambi, evaluation);
             result.ultimate_quality_passed = CheckResult::Failed("3D quality gate failed".into());
             result.quality_passed = CheckResult::Failed("3D quality gate failed".into());
         }
@@ -1894,100 +1908,6 @@ impl ExploreQualityVerifier<'_> {
         result.vmaf_y_score = vmaf_y;
         result.cambi_score = cambi;
         result.psnr_uv_score = psnr_uv;
-    }
-
-    fn log_ultimate_quality_failures(
-        vmaf_y: Option<f64>,
-        psnr_uv: Option<(f64, f64)>,
-        cambi: Option<f64>,
-        evaluation: UltimateQualityEvaluation,
-    ) {
-        if !evaluation.vmaf_ok {
-            match (vmaf_y, evaluation.vmaf_floor) {
-                (Some(v), Some(floor)) => {
-                    crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
-                        "explore_gpu_quality",
-                        format!("FAILED VMAF-Y {v:.2} < {floor:.1} (fresh final-product metric)"),
-                    );
-                }
-                (Some(v), None) => {
-                    crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
-                        "explore_gpu_quality",
-                        format!("FAILED VMAF-Y gate: measured {v:.2} but final floor is absent"),
-                    );
-                }
-                (None, _) => {
-                    crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
-                        "explore_gpu_quality",
-                        "FAILED VMAF-Y gate: metric absent (calculation failed)",
-                    );
-                }
-            }
-        }
-
-        if !evaluation.cambi_ok {
-            match (cambi, evaluation.cambi_ceiling) {
-                (Some(c), Some(ceiling)) => {
-                    crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
-                        "explore_gpu_coarse",
-                        format!(
-                            "FAILED CAMBI {c:.2} > {ceiling:.1} (above adaptive ceiling from \
-                             source baseline)"
-                        ),
-                    );
-                }
-                (Some(c), None) => {
-                    crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
-                        "explore_gpu_coarse",
-                        format!(
-                            "FAILED CAMBI gate: measured {c:.2} but adaptive ceiling refused \
-                             (source baseline absent)"
-                        ),
-                    );
-                }
-                (None, _) => {
-                    crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
-                        "explore_gpu_coarse",
-                        "FAILED CAMBI gate: metric absent (calculation failed)",
-                    );
-                }
-            }
-        }
-
-        if !evaluation.chroma_ok {
-            match (psnr_uv, evaluation.psnr_uv_floor) {
-                (Some((u, v)), Some((f1, f2))) if u.is_finite() && v.is_finite() => {
-                    crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
-                        "explore_gpu_quality",
-                        format!(
-                            "FAILED PSNR-UV U={u:.2}/V={v:.2} dB below final floors \
-                             {f1:.1}/{f2:.1} dB"
-                        ),
-                    );
-                }
-                (Some((u, v)), None) => {
-                    crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
-                        "explore_gpu_quality",
-                        format!(
-                            "FAILED PSNR-UV gate: measured U={u:.2}/V={v:.2} dB but final \
-                             floors are absent"
-                        ),
-                    );
-                }
-                (None, _) => {
-                    crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
-                        "explore_gpu_quality",
-                        "FAILED PSNR-UV gate: metric absent (calculation failed)",
-                    );
-                }
-                _ => {
-                    crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
-                        "explore_gpu_quality",
-                        "FAILED PSNR-UV gate: non-finite chroma metrics",
-                    );
-                }
-            }
-        }
     }
 
     // A measurement error must leave exploration before the size-only or
@@ -3801,14 +3721,9 @@ impl<'a> CpuFineTuneSession<'a> {
         };
 
         if !self.candidate_fits(gpu_size) {
-            crate::media_conversion_gate::explore_gpu_coarse_audit(
-                "explore_gpu_crf",
-                self.input,
-                format!(
-                    "{} [CPU] CRF {gpu_boundary_crf:<5.2} {gpu_pct:6.1}% {} (TOO LARGE)",
-                    crf_fail_prefix(),
-                    crf_fail_tag()
-                ),
+            crate::log_info!(
+                crate::infra::static_logs::messages::LABEL_PHASE_1,
+                &format!("[CPU] CRF {gpu_boundary_crf:<5.2} {gpu_pct:6.1}% (size target missed)")
             );
             crate::log_info!(
                 crate::infra::static_logs::messages::LABEL_PHASE_2,
@@ -4405,12 +4320,8 @@ impl<'a> CpuFineTuneSession<'a> {
             let ceiling_pct = self.pure_media_size_pct(ceiling_size);
 
             if ceiling_pct >= 0.0_f64 {
-                crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
-                    "explore_gpu_crf",
-                    format!(
-                        "Media is incompressible even at max quality (CRF {max_crf:.1}). Bailing \
-                         out."
-                    ),
+                crate::log_detail!(
+                    "No size reduction at maximum CRF {max_crf:.2} ({ceiling_pct:+.1}%)."
                 );
                 self.best_crf = Some(max_crf);
                 self.best_size = Some(ceiling_size);
@@ -4496,12 +4407,8 @@ impl<'a> CpuFineTuneSession<'a> {
                     self.best_crf = Some(max_crf);
                     self.best_size = Some(ceiling_size);
                 } else {
-                    crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
-                        "explore_gpu_crf",
-                        format!(
-                            "Direction switch ceiling probe at CRF {max_crf:.2} remained larger \
-                             than the input; no compression point confirmed."
-                        ),
+                    crate::log_detail!(
+                        "Direction switch probe at CRF {max_crf:.2} did not reduce size."
                     );
                 }
                 break;
@@ -4536,10 +4443,7 @@ impl<'a> CpuFineTuneSession<'a> {
                     }
 
                     if stagnation_count >= 6 && pure_media_size_pct > 110.0_f64 && test_crf > 30.0 {
-                        crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
-                            "explore_gpu_size",
-                            "Quality/Size Plateau detected: bailing out early.",
-                        );
+                        crate::log_detail!("Size plateau reached. Stopping search.");
                         if self.best_crf.is_none() {
                             self.best_crf = Some(best_tested_crf);
                             self.best_size = Some(best_tested_size);
@@ -4723,13 +4627,9 @@ impl<'a> CpuFineTuneSession<'a> {
         }
 
         if !found_compress_point {
-            crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
-                "explore_gpu_crf",
-                format!(
-                    "FAILED: No compression point found below input size (up to max CRF \
-                     {max_crf:.2}). File may be already optimally compressed. Aborting \
-                     fine-tuning."
-                ),
+            crate::log_info!(
+                crate::infra::static_logs::messages::LABEL_PHASE_2,
+                &format!("No compression point found below input size (CRF limit {max_crf:.2}).")
             );
             if self.best_crf.is_none() {
                 self.best_crf = Some(best_tested_crf);
@@ -5022,10 +4922,9 @@ impl<'a> CpuFineTuneSession<'a> {
                     if !vmaf_improved && !psnr_improved {
                         failure_credibility += 1.0_f64;
                         if failure_credibility >= 3.0_f64 {
-                            crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
-                                "explore_gpu_coarse",
-                                "FAILURE CREDIBILITY REACHED (3/3): Sustained quality collapse. \
-                                 Stopping.",
+                            crate::log_info!(
+                                crate::infra::static_logs::messages::LABEL_PHASE_3,
+                                "Stopping after three oversized candidates without a quality gain."
                             );
                             self.early_insight_triggered = true;
                             break;
@@ -5036,9 +4935,11 @@ impl<'a> CpuFineTuneSession<'a> {
                 }
 
                 if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
-                    crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
-                        "explore_gpu_coarse",
-                        format!("Max consecutive failures ({MAX_CONSECUTIVE_FAILURES}) → STOP"),
+                    crate::log_info!(
+                        crate::infra::static_logs::messages::LABEL_PHASE_3,
+                        &format!(
+                            "Stopping after {MAX_CONSECUTIVE_FAILURES} consecutive size rejections."
+                        )
                     );
                     break;
                 }
@@ -5421,13 +5322,10 @@ impl<'a> CpuFineTuneSession<'a> {
                         &format!("Best CRF {crf:.2} selected from search history")
                     );
                 } else {
-                    crate::media_conversion_gate::explore_gpu_coarse_audit(
-                        "explore_gpu_crf",
-                        self.input,
-                        format!(
-                            "Best tested CRF {crf:.2} yielded larger file (+{pct:+.1}%)",
-                            pct = self.pure_media_size_pct(size)
-                        ),
+                    crate::log_info!(
+                        crate::infra::static_logs::messages::LABEL_PHASE_3,
+                        "Best tested CRF {crf:.2} missed the size target ({pct:+.1}%)",
+                        pct = self.pure_media_size_pct(size)
                     );
                 }
                 (crf, size)
@@ -7016,6 +6914,64 @@ mod tests {
         assert_eq!(reason(95.0, 40.0, Some(20.0), false), "banding");
         assert_eq!(reason(60.0, 40.0, Some(0.3), false), "vmaf_low");
         assert_eq!(reason(95.0, 20.0, Some(0.3), false), "chroma_low");
+    }
+
+    #[test]
+    fn quality_rejections_audit_only_missing_or_invalid_metrics() -> anyhow::Result<()> {
+        let source = UltimateQualityBaselines {
+            source_cambi: Some(1.0),
+        };
+        for cambi in [Some(8.0), None, Some(-1.0)] {
+            let metrics = UltimateQualityMetrics {
+                vmaf_y: Some(60.0),
+                psnr_uv: Some((15.0, 16.0)),
+                cambi,
+            };
+            let evaluation = evaluate_ultimate_quality_gate(metrics, source);
+            let mut result = ExploreResult::default();
+            let log = tempfile::NamedTempFile::new()?;
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(log.reopen()?))
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                super::ExploreQualityVerifier::log_ultimate_quality_metrics(
+                    metrics.vmaf_y,
+                    metrics.psnr_uv,
+                    cambi,
+                    source,
+                    evaluation,
+                );
+                super::ExploreQualityVerifier::apply_ultimate_quality_gate(
+                    &mut result,
+                    metrics.vmaf_y,
+                    metrics.psnr_uv,
+                    cambi,
+                    evaluation,
+                );
+            });
+            assert!(result.ultimate_quality_passed.is_failed());
+            assert_eq!(
+                result.quality_passed.failure_reason(),
+                Some("3D quality gate failed")
+            );
+            assert_eq!(result.vmaf_y_score, metrics.vmaf_y);
+            assert_eq!(result.psnr_uv_score, metrics.psnr_uv);
+            assert_eq!(result.cambi_score, cambi);
+            let output = std::fs::read_to_string(log.path())?;
+            assert!(output.contains("Candidate rejected by the 3D quality gate"));
+            if cambi == Some(8.0) {
+                assert!(output.contains("8.00 > 2.0"));
+                assert!(!output.contains("WARN") && !output.contains("mfb.audit"));
+            } else {
+                assert!(output.contains("explore_gpu_crf"));
+                if crate::algorithm_runtime::strict_media_conversion_delivery_enabled() {
+                    assert!(output.contains("WARN"));
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

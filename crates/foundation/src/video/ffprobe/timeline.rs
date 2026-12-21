@@ -44,6 +44,46 @@ pub(super) fn comparable_movie_steps(json: &Value, video: &Value, min: i64, max:
         && Clock::parse(&video["time_base"]).is_ok_and(|clock| clock.small_span(min, max))
 }
 
+const AAC_JITTER_TICKS: u64 = 1;
+
+pub(super) fn sampled_audio_retention(json: &Value) -> Option<&'static str> {
+    let frames = json["frames"].as_array()?;
+    for audio in json["streams"]
+        .as_array()?
+        .iter()
+        .filter(|s| s["codec_type"] == "audio")
+    {
+        let (Some(index), Some(rate), Ok(clock)) = (
+            audio["index"].as_u64(),
+            super::parse_u64_string_field(&audio["sample_rate"]),
+            Clock::parse(&audio["time_base"]),
+        ) else {
+            continue;
+        };
+        if clock.num != 1 || clock.den != i128::from(rate) {
+            continue;
+        }
+        // Leave priming, final padding and a truncated probe tail to the full decoder.
+        let mut track = frames
+            .iter()
+            .filter(|f| f["stream_index"].as_u64() == Some(index));
+        track.next();
+        track.next_back();
+        if track.any(|frame| {
+            matches!(
+                (frame["duration"].as_i64(), frame["nb_samples"].as_i64()),
+                (Some(duration), Some(samples)) if samples > 0 && duration > samples
+                    && duration.abs_diff(samples) > AAC_JITTER_TICKS
+            )
+        }) {
+            return Some(
+                "An interior audio frame lasts longer than its decoded samples. Original retained",
+            );
+        }
+    }
+    None
+}
+
 impl Clock {
     fn small_span(self, min: i64, max: i64) -> bool {
         let span = i128::from(max) - i128::from(min);
@@ -208,7 +248,7 @@ impl<'a> Track<'a> {
                         && self.clock.num == 1
                         && self.clock.den == sample_clock.den
                         && samples == 1024
-                        && duration.abs_diff(samples) == 1,
+                        && duration.abs_diff(samples) == AAC_JITTER_TICKS,
                     "Audio frame duration differs from sample count"
                 );
                 self.uneven_aac = true;
@@ -908,6 +948,37 @@ mod tests {
         let error = verify(&source, &other, &original, &changed, false).unwrap_err();
         assert!(error.to_string().contains("AAC packets"), "{error:#}");
         Ok(())
+    }
+
+    #[test]
+    fn sampled_audio_retention_checks_interior_decoded_frames_on_the_sample_clock() {
+        let mut movie = json!({
+            "streams": [
+                {"codec_type":"video","index":0,"pix_fmt":"yuv420p"},
+                {"codec_type":"audio","codec_name":"aac","index":1,
+                 "time_base":"1/44100","sample_rate":"44100"}
+            ],
+            "frames": [
+                {"stream_index":0,"pts":0},
+                {"stream_index":1,"pts":0,"duration":1092,"nb_samples":1024},
+                {"stream_index":1,"pts":1092,"duration":1029,"nb_samples":1024},
+                {"stream_index":1,"pts":2121,"duration":1024,"nb_samples":512},
+                {"stream_index":0,"pts":1}
+            ]
+        });
+        let reason = super::super::presentation_reason;
+        assert!(reason(&movie).is_some_and(|s| s.contains("interior audio frame")));
+        for duration in [1024, 1025] {
+            movie["frames"][2]["duration"] = json!(duration);
+            movie["frames"][3]["pts"] = json!(1092 + duration);
+            assert_eq!(reason(&movie), None);
+        }
+        movie["frames"][2]["duration"] = json!(1029);
+        movie["streams"][1]["time_base"] = json!("1/90000");
+        assert_eq!(reason(&movie), None);
+        movie["streams"][1]["time_base"] = json!("1/44100");
+        movie["frames"][2]["nb_samples"] = Value::Null;
+        assert_eq!(reason(&movie), None);
     }
 
     #[test]

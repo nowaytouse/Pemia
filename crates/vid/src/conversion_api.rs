@@ -128,6 +128,7 @@ fn task_result_to_conversion_output(
         // A carried-over original can have a nonempty output path and size.
         let strategy = ConversionStrategy {
             target: TargetVideoFormat::Skip,
+            reason: result.message.clone(),
             ..strategy
         };
         let output_path = result.output_path.unwrap_or_else(|| {
@@ -160,6 +161,7 @@ fn task_result_to_conversion_output(
             );
             (0, 1.0_f64)
         };
+        foundation::progress_mode::video_skipped(input, &result.message);
         return Ok(ConversionOutput {
             input_path: input.display().to_string(),
             output_path,
@@ -1550,30 +1552,7 @@ pub fn auto_convert_with_cache(
         return keep_original(reason);
     }
     if strategy.target == TargetVideoFormat::Skip {
-        foundation::progress_mode::video_skipped(input, &strategy.reason);
-
-        foundation::copy_on_skip_or_fail(
-            input,
-            config.output_dir.as_deref(),
-            config.base_dir.as_deref(),
-            false,
-        )
-        .map_err(|e| VidQualityError::GeneralError(e.to_string()))?;
-
-        return Ok(ConversionOutput {
-input_path: input.display().to_string(),
-output_path: String::new(),
-strategy,
-input_size: detection.file_size,
-output_size: 0,
-size_ratio: 0.0,
-success: true,
-message: "Generation Loss Guard: Skipping modern format conversion to preserve source bitstream integrity".to_string(),
-final_crf: 0.0,
-exploration_attempts: 0,
-blake3: None,
-ignored: false,
-});
+        return keep_original(&strategy.reason);
     }
 
     let removal_input = config
@@ -3997,6 +3976,8 @@ mod tests {
         .expect("retained original");
         assert_eq!(output.outcome(), foundation::conversion::Outcome::Skipped);
         assert_eq!(output.strategy.target, TargetVideoFormat::Skip);
+        assert_eq!(output.strategy.reason, "quality");
+        assert_eq!(output.message, output.strategy.reason);
     }
 
     #[test]
