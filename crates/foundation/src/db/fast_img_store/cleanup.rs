@@ -520,6 +520,9 @@ impl<'a> PrimaryCleanupJournal<'a> {
                             "Primary cleanup repeated an entry intent"
                         );
                     }
+                    SourceUnlinkEvent::RetainUnprovenXmp => {
+                        bail!("Unexpected Tier-2 XMP outcome during primary cleanup")
+                    }
                     SourceUnlinkEvent::RetainSharedXmp => {
                         ensure!(
                             matches!(scope, PrimaryCleanupScope::MediaAndCompanion)

@@ -6,6 +6,32 @@ use std::path::Path;
 
 const XMP_UUID: [u8; 16] = 0xbe7a_cfcb_97a9_42e8_9c71_9994_91e3_afac_u128.to_be_bytes();
 
+pub(super) fn has_exact_packet(
+    path: &Path,
+    packet: &crate::pipeline::verification::FinalInputObservation,
+) -> io::Result<bool> {
+    use io::{Seek, SeekFrom};
+    // A matching suffix inside mdat or an open-ended box is not an XMP atom.
+    let mut payload = None;
+    let ambiguous =
+        crate::xmp_merger::isobmff_has_top_level_marker(path, |kind, id, open, span| {
+            open || kind == *b"XMP_" || (id == Some(XMP_UUID) && payload.replace(span).is_some())
+        })
+        .map_err(io::Error::other)?;
+    let Some(span) = payload else {
+        return Ok(false);
+    };
+    let len = packet.metadata().len();
+    if ambiguous || span.end - span.start != len {
+        return Ok(false);
+    }
+    let mut file = crate::io_utils::open_regular_nofollow(path)?;
+    file.seek(SeekFrom::Start(span.start))?;
+    let mut hash = blake3::Hasher::new();
+    hash.update_reader(file.take(len))?;
+    Ok(hash.finalize().to_hex().as_str() == packet.blake3())
+}
+
 impl crate::XmpMerger {
     pub(crate) fn write_mov_delivery(
         source: &Path,
@@ -74,5 +100,41 @@ impl crate::XmpMerger {
         }
         expected.update(atom);
         Ok(expected.finalize())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn mov_xmp_cleanup_requires_one_complete_top_level_packet() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let xmp = dir.path().join("fixture.xmp");
+        let movie = dir.path().join("fixture.mp4");
+        let xml = b"<xmp>\r\n</xmp>";
+        fs::write(&xmp, xml)?;
+        let packet = crate::pipeline::verification::FinalInputObservation::capture(&xmp)?;
+        let mut atom = u32::try_from(xml.len() + 24)
+            .unwrap()
+            .to_be_bytes()
+            .to_vec();
+        atom.extend_from_slice(b"uuid");
+        atom.extend_from_slice(&XMP_UUID);
+        atom.extend_from_slice(xml);
+        let closed = b"\0\0\0\x08mdat";
+        fs::write(&movie, [closed.as_slice(), &atom].concat())?;
+        assert!(has_exact_packet(&movie, &packet)?);
+        fs::write(&movie, [b"\0\0\0\0mdat".as_slice(), &atom].concat())?;
+        assert!(!has_exact_packet(&movie, &packet)?);
+        fs::write(&movie, [&atom[..], &atom].concat())?;
+        assert!(!has_exact_packet(&movie, &packet)?);
+        atom[24 + 5] = b' ';
+        fs::write(&movie, &atom)?;
+        assert!(!has_exact_packet(&movie, &packet)?);
+        fs::write(&movie, &atom[..atom.len() - 1])?;
+        assert!(has_exact_packet(&movie, &packet).is_err());
+        Ok(())
     }
 }

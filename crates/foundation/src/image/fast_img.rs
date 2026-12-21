@@ -26,8 +26,8 @@ pub use photos_original_lookup::{MissingPhotosIdentifiers, PhotosItemsInTrash};
 use crate::infra::runtime_config::AvifMetadataPolicy;
 use crate::infra::static_logs::{FileFailurePhase, log_file_failure_with_source_hash};
 use crate::pipeline::verification::{
-    Blake3Entry, FailedSourceLog, FinalVerificationInputs, LibraryAssetRecord, LibraryHandle,
-    SkippedSourceEntry, WorkingCopyMarker, write_marker_atomic,
+    Blake3Entry, FailedSourceLog, FinalInputObservation, FinalVerificationInputs,
+    LibraryAssetRecord, LibraryHandle, SkippedSourceEntry, WorkingCopyMarker, write_marker_atomic,
 };
 use crate::unified_error::{BatchErrorMode, ImgQualityError, Result};
 use serde::Deserialize;
@@ -724,6 +724,8 @@ pub enum SourceUnlinkEvent {
     Intent,
     /// The verified XMP is shared and must remain available to its other owner.
     RetainSharedXmp,
+    /// Tier-2 media was delivered, but the complete sidecar packet was not recoverable.
+    RetainUnprovenXmp,
     /// All intents for this operation have been emitted. A durable observer must
     /// commit them before returning success.
     Ready,
@@ -751,7 +753,7 @@ pub trait Tier2CleanupObserver {
     ) -> Result<()>;
 
     /// Validate an absent source and its exact companion against saved intents.
-    /// Returns whether the media unlink was recorded and whether its saved XMP is still present.
+    /// Returns whether the media unlink was recorded and whether the saved XMP still needs cleanup.
     fn observed_absent(
         &mut self,
         asset: &LibraryAssetRecord,
@@ -1389,6 +1391,7 @@ fn safe_delete_modern_lossy_static_source_after_reverify(
         import_proof,
         &mut Vec::new(),
         &targets,
+        None,
     )
 }
 
@@ -1397,12 +1400,14 @@ fn safe_delete_modern_lossy_static_source_after_reverify_recorded(
     import_proof: &crate::pipeline::verification::LibraryAssetRecord,
     removed_files: &mut Vec<PathBuf>,
     deletion_targets: &BTreeSet<PathBuf>,
+    original: Option<&FinalInputObservation>,
 ) -> Result<()> {
     safe_delete_modern_lossy_static_source_after_reverify_observed(
         source,
         import_proof,
         removed_files,
         deletion_targets,
+        original,
         &mut |_, _, _, _| Ok(()),
     )
 }
@@ -1412,10 +1417,9 @@ fn safe_delete_modern_lossy_static_source_after_reverify_observed(
     import_proof: &LibraryAssetRecord,
     removed_files: &mut Vec<PathBuf>,
     deletion_targets: &BTreeSet<PathBuf>,
+    original: Option<&FinalInputObservation>,
     observer: &mut impl FnMut(SourceUnlinkEvent, SourceUnlinkKind, &Path, &str) -> Result<()>,
 ) -> Result<()> {
-    use crate::pipeline::verification::FinalInputObservation;
-
     let claimed_blake3 = import_proof.blake3.as_str();
     let photos_uuid = import_proof
         .photos_uuid
@@ -1518,6 +1522,8 @@ fn safe_delete_modern_lossy_static_source_after_reverify_observed(
     verify_tier2_rewrite(source, import_proof)?;
     let matching_xmp_sidecar =
         verified_tier2_sidecar_for_cleanup(source, import_proof.xmp_sidecar_blake3.as_deref())?;
+    // Complete fallible packet extraction before either source unlink.
+    let exact = tier2_xmp_custody(original, matching_xmp_sidecar.as_ref())?;
     if let Some(sidecar) = &matching_xmp_sidecar {
         if !deletion_targets.contains(&sidecar.path.canonicalize()?) {
             return Err(ImgQualityError::AnalysisError(
@@ -1543,6 +1549,9 @@ fn safe_delete_modern_lossy_static_source_after_reverify_observed(
         source,
         current_source_hash,
     )?;
+    if let Some(original) = original {
+        original.verify_unchanged()?;
+    }
     let current_sidecar = crate::metadata::standalone_delivery_xmp(source)?;
     if current_sidecar.as_ref() != matching_xmp_sidecar.as_ref().map(|sidecar| &sidecar.path) {
         return Err(ImgQualityError::AnalysisError(
@@ -1576,9 +1585,9 @@ fn safe_delete_modern_lossy_static_source_after_reverify_observed(
         current_source_hash,
     )?;
     if let Some(sidecar) = &matching_xmp_sidecar {
-        delete_matching_xmp_sidecar_path(source, source, sidecar, removed_files)?;
+        let outcome = finish_tier2_xmp(source, exact, sidecar, removed_files)?;
         observer(
-            SourceUnlinkEvent::Removed,
+            outcome,
             SourceUnlinkKind::Xmp,
             &sidecar.path,
             sidecar.observation.blake3(),
@@ -1595,6 +1604,7 @@ pub fn reverify_modern_lossy_static_photos_custody(
     library_handle: &crate::pipeline::verification::LibraryHandle,
 ) -> Result<()> {
     reverify_modern_lossy_static_photos_custody_excluding(library_handle, &BTreeSet::new())
+        .map(drop)
 }
 
 /// Refresh legacy Tier-2 quarantine evidence against the bound Photos library.
@@ -1767,7 +1777,7 @@ fn refresh_tier2_quarantine_receipts_with(
 fn reverify_modern_lossy_static_photos_custody_excluding(
     library_handle: &LibraryHandle,
     deletion_targets: &BTreeSet<PathBuf>,
-) -> Result<()> {
+) -> Result<Option<FinalInputObservation>> {
     reverify_tier2_photos_custody_excluding(
         library_handle,
         deletion_targets,
@@ -1780,7 +1790,7 @@ pub fn reverify_tier2_photos_custody(
     library_handle: &LibraryHandle,
     mode: Tier2CleanupMode,
 ) -> Result<()> {
-    reverify_tier2_photos_custody_excluding(library_handle, &BTreeSet::new(), mode, None)
+    reverify_tier2_photos_custody_excluding(library_handle, &BTreeSet::new(), mode, None).map(drop)
 }
 
 fn reverify_tier2_photos_custody_excluding(
@@ -1788,7 +1798,7 @@ fn reverify_tier2_photos_custody_excluding(
     deletion_targets: &BTreeSet<PathBuf>,
     mode: Tier2CleanupMode,
     cleanup_root: Option<&Path>,
-) -> Result<()> {
+) -> Result<Option<FinalInputObservation>> {
     use crate::ui::progress::{GateActivity, GateActivityKind, GateActivityState, LogPhase};
     crate::ui::progress::emit_log_phase(LogPhase::Verification);
     let activity = GateActivity::new(GateActivityKind::PhotosCustody);
@@ -1954,7 +1964,7 @@ fn reverify_modern_lossy_static_photos_custody_with(
         crate::ui::progress::GateActivityState,
         Option<crate::ui::progress::GateFileProgress>,
     ),
-) -> Result<()> {
+) -> Result<Option<FinalInputObservation>> {
     use crate::ui::progress::{GateActivityState, GateFileProgress};
     let mut verified = 0;
     let mut inventory_ready = false;
@@ -1997,7 +2007,7 @@ fn reverify_modern_lossy_static_photos_custody_with(
             }),
         );
         if library_handle.imported_assets.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
 
         println!(
@@ -2014,6 +2024,7 @@ fn reverify_modern_lossy_static_photos_custody_with(
         let probe_by_uuid = index_photos_probes_by_uuid(&uuids, probes)?;
 
         let mut last_emit = std::time::Instant::now();
+        let mut xmp_original = None;
         for (index, asset) in library_handle.imported_assets.iter().enumerate() {
             let Some(uuid) = asset.photos_uuid.as_deref() else {
                 return Err(ImgQualityError::AnalysisError(format!(
@@ -2065,6 +2076,16 @@ fn reverify_modern_lossy_static_photos_custody_with(
                     "Expected verified hvc1 MOV in Photos".into(),
                 ));
             }
+            // Only the per-item check can bind an unlink to this exact Photos original.
+            if total == 1 && asset.xmp_sidecar_blake3.is_some() {
+                let observed = FinalInputObservation::capture(&probe.path)?;
+                if observed.blake3() != expected_library_blake3 {
+                    return Err(ImgQualityError::AnalysisError(
+                        "tier-2 delete gate Photos BLAKE3 drift for sidecar delivery".into(),
+                    ));
+                }
+                xmp_original = Some(observed);
+            }
             if matches!(mode, Tier2CleanupMode::AnimatedGif)
                 || (mixed && crate::media_meta_utils::is_verified_gif(&probe.path)?)
             {
@@ -2085,18 +2106,20 @@ fn reverify_modern_lossy_static_photos_custody_with(
                         ))
                     })?;
                 }
-                let library_blake3 = crate::common_utils::calculate_blake3_hash(&probe.path)
-                    .map_err(|err| {
-                        ImgQualityError::AnalysisError(format!(
-                            "tier-2 delete gate Photos BLAKE3 failed for {}: {err}",
-                            probe.path.display()
-                        ))
-                    })?;
-                if library_blake3 != expected_library_blake3 {
-                    return Err(ImgQualityError::AnalysisError(format!(
-                        "tier-2 delete gate Photos BLAKE3 drift for {} (uuid={uuid}): expected={expected_library_blake3} library={library_blake3}",
-                        asset.rel_path
-                    )));
+                if xmp_original.is_none() {
+                    let library_blake3 = crate::common_utils::calculate_blake3_hash(&probe.path)
+                        .map_err(|err| {
+                            ImgQualityError::AnalysisError(format!(
+                                "tier-2 delete gate Photos BLAKE3 failed for {}: {err}",
+                                probe.path.display()
+                            ))
+                        })?;
+                    if library_blake3 != expected_library_blake3 {
+                        return Err(ImgQualityError::AnalysisError(format!(
+                            "tier-2 delete gate Photos BLAKE3 drift for {} (uuid={uuid}): expected={expected_library_blake3} library={library_blake3}",
+                            asset.rel_path
+                        )));
+                    }
                 }
             }
             if is_quarantined(asset, &probe.path)? {
@@ -2119,7 +2142,7 @@ fn reverify_modern_lossy_static_photos_custody_with(
                 last_emit = now;
             }
         }
-        Ok(())
+        Ok(xmp_original)
     })();
     emit(
         if inventory_ready {
@@ -2163,12 +2186,14 @@ pub fn safe_delete_modern_lossy_static_source(
     };
     let targets = tier2_cleanup_targets(&[source.to_path_buf()])?;
     tier2_cleanup_source_present(source, &targets)?;
-    reverify_modern_lossy_static_photos_custody_excluding(&library_handle, &targets)?;
+    let original =
+        reverify_modern_lossy_static_photos_custody_excluding(&library_handle, &targets)?;
     safe_delete_modern_lossy_static_source_after_reverify_recorded(
         source,
         import_proof,
         &mut Vec::new(),
         &targets,
+        original.as_ref(),
     )
 }
 
@@ -2425,7 +2450,10 @@ fn delete_verified_modern_lossy_static_sources_with(
     library_handle: &LibraryHandle,
     removed_files: &mut Vec<PathBuf>,
     mut observer: Option<&mut dyn Tier2CleanupObserver>,
-    mut reverify: impl FnMut(&LibraryHandle, &BTreeSet<PathBuf>) -> Result<()>,
+    mut reverify: impl FnMut(
+        &LibraryHandle,
+        &BTreeSet<PathBuf>,
+    ) -> Result<Option<FinalInputObservation>>,
 ) -> Result<(usize, usize)> {
     if library_handle.imported_assets.is_empty() {
         return Ok((0, 0));
@@ -2508,7 +2536,7 @@ fn delete_verified_modern_lossy_static_sources_with(
             import_error_count: 0,
             photos_library_path: library_handle.photos_library_path.clone(),
         };
-        reverify(&current, &targets).inspect_err(|error| {
+        let original = reverify(&current, &targets).inspect_err(|error| {
             log_file_failure_with_source_hash(
                 "img",
                 &source,
@@ -2551,10 +2579,9 @@ fn delete_verified_modern_lossy_static_sources_with(
                             asset,
                             removed_files,
                             &targets,
+                            original.as_ref(),
                             observer,
                         )?;
-                    } else {
-                        check_absent_tier2_source_xmp(&source)?;
                     }
                     Ok(recorded_unlink)
                 } else {
@@ -2586,6 +2613,7 @@ fn delete_verified_modern_lossy_static_sources_with(
             asset,
             removed_files,
             &targets,
+            original.as_ref(),
             &mut |event, kind, path, hash| match observer.as_deref_mut() {
                 Some(observer) => observer.observe(asset, event, kind, path, hash),
                 None => Ok(()),
@@ -2612,11 +2640,41 @@ fn delete_verified_modern_lossy_static_sources_with(
     Ok((deleted, already_deleted))
 }
 
+fn tier2_xmp_custody<'a>(
+    original: Option<&'a FinalInputObservation>,
+    sidecar: Option<&VerifiedXmpCleanup>,
+) -> Result<Option<&'a FinalInputObservation>> {
+    if let (Some(original), Some(sidecar)) = (original, sidecar)
+        && crate::metadata::has_exact_embedded_xmp(original.path(), &sidecar.observation)?
+    {
+        return Ok(Some(original));
+    }
+    Ok(None)
+}
+
+fn finish_tier2_xmp(
+    source: &Path,
+    exact: Option<&FinalInputObservation>,
+    sidecar: &VerifiedXmpCleanup,
+    removed_files: &mut Vec<PathBuf>,
+) -> Result<SourceUnlinkEvent> {
+    sidecar.verify_unchanged()?;
+    if let Some(original) = exact {
+        original.verify_unchanged()?;
+        delete_matching_xmp_sidecar_path(source, source, sidecar, removed_files)?;
+        return Ok(SourceUnlinkEvent::Removed);
+    }
+    tracing::warn!(target: "fast_img_delete",
+        "Photos original lacks byte-exact XMP custody, retaining sidecar");
+    Ok(SourceUnlinkEvent::RetainUnprovenXmp)
+}
+
 fn delete_tier2_remaining_companion(
     source: &Path,
     asset: &LibraryAssetRecord,
     removed_files: &mut Vec<PathBuf>,
     targets: &BTreeSet<PathBuf>,
+    original: Option<&FinalInputObservation>,
     observer: &mut dyn Tier2CleanupObserver,
 ) -> Result<()> {
     let sidecar = verified_tier2_sidecar_for_cleanup(source, asset.xmp_sidecar_blake3.as_deref())?
@@ -2638,14 +2696,9 @@ fn delete_tier2_remaining_companion(
                 .into(),
         ));
     }
-    delete_matching_xmp_sidecar_path(source, source, &sidecar, removed_files)?;
-    observer.observe(
-        asset,
-        SourceUnlinkEvent::Removed,
-        SourceUnlinkKind::Xmp,
-        &sidecar.path,
-        hash,
-    )
+    let exact = tier2_xmp_custody(original, Some(&sidecar))?;
+    let outcome = finish_tier2_xmp(source, exact, &sidecar, removed_files)?;
+    observer.observe(asset, outcome, SourceUnlinkKind::Xmp, &sidecar.path, hash)
 }
 
 /// Persist tier-2 Photos import proof on the working-copy marker for resume/delete.
@@ -12884,6 +12937,21 @@ mod tests {
         cursor.into_inner()
     }
 
+    fn synthetic_webp_with_xmp(packet: &[u8]) -> Vec<u8> {
+        let mut bytes = synthetic_webp();
+        // Declare the XMP feature and the 4x4 canvas before the existing VP8L image.
+        bytes.splice(12..12, *b"VP8X\x0a\0\0\0\x02\0\0\0\x03\0\0\x03\0\0");
+        bytes.extend_from_slice(b"XMP ");
+        bytes.extend_from_slice(&u32::try_from(packet.len()).unwrap().to_le_bytes());
+        bytes.extend_from_slice(packet);
+        if bytes.len() % 2 != 0 {
+            bytes.push(0);
+        }
+        let size = u32::try_from(bytes.len() - 8).unwrap();
+        bytes[4..8].copy_from_slice(&size.to_le_bytes());
+        bytes
+    }
+
     #[test]
     fn generic_media_import_handle_records_library_blake3_after_pixel_proof() -> Result<()> {
         let temp_dir = tempfile::TempDir::new().unwrap();
@@ -13974,7 +14042,7 @@ mod tests {
         handle: &LibraryHandle,
         targets: &BTreeSet<PathBuf>,
         probes: &[FastImgLibraryAssetProbe],
-    ) -> Result<()> {
+    ) -> Result<Option<FinalInputObservation>> {
         reverify_modern_lossy_static_photos_custody_with(
             Tier2CleanupMode::Original,
             handle,
@@ -14477,7 +14545,7 @@ mod tests {
         let webp = synthetic_webp();
         let raw = webp.as_slice();
         let packet = b"<x:xmpmeta/>";
-        let delivered = [raw, packet.as_slice()].concat();
+        let delivered = synthetic_webp_with_xmp(packet);
         std::fs::write(&source, raw)?;
         std::fs::write(&xmp, packet)?;
         std::fs::write(&staged, &delivered)?;
@@ -14566,11 +14634,28 @@ mod tests {
         );
         xattr::remove(&original, key)?;
         let targets = tier2_cleanup_targets(std::slice::from_ref(&source))?;
+        let observed = FinalInputObservation::capture(&original)?;
         let changed = safe_delete_modern_lossy_static_source_after_reverify_observed(
             &source,
             &receipt,
             &mut removed,
             &targets,
+            Some(&observed),
+            &mut |event, kind, _, _| {
+                if (event, kind) == (SourceUnlinkEvent::Ready, SourceUnlinkKind::Media) {
+                    std::fs::write(&original, raw)?;
+                }
+                Ok(())
+            },
+        );
+        assert!(changed.is_err() && removed.is_empty() && source.is_file() && xmp.is_file());
+        std::fs::write(&original, &delivered)?;
+        let changed = safe_delete_modern_lossy_static_source_after_reverify_observed(
+            &source,
+            &receipt,
+            &mut removed,
+            &targets,
+            None,
             &mut |event, kind, path, _| {
                 if (event, kind) == (SourceUnlinkEvent::Ready, SourceUnlinkKind::Media) {
                     xattr::set(path, key, b"0083;6af525b5;Browser;new-event")?;
@@ -19301,7 +19386,7 @@ end mfbResolveAlbumComponent
                     }
                     SourceUnlinkEvent::Removed => panic!("companion must remain"),
                     SourceUnlinkEvent::Intent => {}
-                    SourceUnlinkEvent::RetainSharedXmp => {
+                    SourceUnlinkEvent::RetainSharedXmp | SourceUnlinkEvent::RetainUnprovenXmp => {
                         panic!("remaining companion must be exclusive")
                     }
                 }
@@ -19705,6 +19790,9 @@ end mfbResolveAlbumComponent
         let retained = root.path().join("retained.heic");
         let retained_xmp = root.path().join("retained.xmp");
         let xmp_bytes = b"<x:xmpmeta/>";
+        let original = root.path().join("library.webp");
+        std::fs::write(&original, synthetic_webp_with_xmp(xmp_bytes))?;
+        let original = FinalInputObservation::capture(&original)?;
         std::fs::write(&source, b"synthetic source")?;
         std::fs::write(&xmp, xmp_bytes)?;
         #[cfg(target_os = "macos")]
@@ -19732,11 +19820,7 @@ end mfbResolveAlbumComponent
                     sync_status: "local".into(),
                     quarantined: false,
                     photos_uuid: Some("synthetic-uuid".into()),
-                    library_blake3: Some(
-                        blake3::hash(b"synthetic Photos output")
-                            .to_hex()
-                            .to_string(),
-                    ),
+                    library_blake3: Some(original.blake3().to_owned()),
                     gif_source_quarantine_blake3: None,
                     gif_photos_quarantine_blake3: None,
                     mov_stream_copy: false,
@@ -19759,7 +19843,7 @@ end mfbResolveAlbumComponent
                     assert!(targets.contains(&canonical_retained));
                     assert!(targets.contains(&canonical_retained_xmp));
                     custody_checks += 1;
-                    Ok(())
+                    Ok(Some(original.clone()))
                 },
             )
         };
@@ -19917,6 +20001,7 @@ end mfbResolveAlbumComponent
             &proof,
             &mut removed,
             &targets,
+            None,
         )
         .unwrap_err();
         assert!(
@@ -20053,6 +20138,7 @@ end mfbResolveAlbumComponent
             &proof,
             &mut removed,
             &targets,
+            None,
             &mut late,
         )
         .expect_err("a new pairing after the journal intent must stop unlink");
@@ -20100,28 +20186,97 @@ end mfbResolveAlbumComponent
     }
 
     #[test]
-    fn tier2_delete_gate_removes_source_and_proven_sidecar_when_all_pass() {
-        let temp = tempfile::tempdir().unwrap();
-        let source = temp.path().join("photo.webp");
-        let sidecar = temp.path().join("photo.xmp");
-        std::fs::write(&source, b"lossy-webp-bytes").unwrap();
-        std::fs::write(&sidecar, b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"/>").unwrap();
-        let proof = crate::pipeline::verification::LibraryAssetRecord {
-            rel_path: "photo.webp".to_string(),
-            blake3: crate::common_utils::calculate_blake3_hash(&source).unwrap(),
-            sync_status: "uploaded".to_string(),
-            quarantined: false,
-            photos_uuid: Some("uuid".to_string()),
-            library_blake3: Some("verified-photos-delivery".to_string()),
-            gif_source_quarantine_blake3: None,
-            gif_photos_quarantine_blake3: None,
-            mov_stream_copy: false,
-            xmp_sidecar_blake3: Some(crate::common_utils::calculate_blake3_hash(&sidecar).unwrap()),
+    fn tier2_delete_gate_removes_source_and_proven_sidecar_when_all_pass() -> anyhow::Result<()> {
+        use crate::fast_img_store::{
+            Tier2CleanupJournal, read_source_evidence, verify_tier2_cleanup_completion_count,
+            write_marker,
         };
-
-        safe_delete_modern_lossy_static_source_after_reverify(&source, &proof).unwrap();
-        assert!(!source.exists());
-        assert!(!sidecar.exists());
+        let packet = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><label>same</label></x:xmpmeta>"#;
+        for exact in [true, false] {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path().canonicalize()?;
+            let _store =
+                crate::mfb_sqlite_store::set_test_store_path_for_tests(root.join("state.sqlite"));
+            let mut marker = WorkingCopyMarker::new(root.join("input"), root.join("output"), 0);
+            std::fs::create_dir(&marker.src_dir)?;
+            std::fs::create_dir(&marker.working_copy)?;
+            let source = marker.src_dir.join("photo.webp");
+            let sidecar = marker.src_dir.join("photo.xmp");
+            let library = root.join("Synthetic.photoslibrary");
+            let original = library.join("originals/A/photo.webp");
+            std::fs::create_dir_all(original.parent().unwrap())?;
+            std::fs::write(&source, synthetic_webp())?;
+            std::fs::write(&sidecar, packet)?;
+            // Identical XML fields with different serialization do not preserve the original bytes.
+            let mut delivered = packet.to_vec();
+            if !exact {
+                delivered.push(b'\n');
+            }
+            std::fs::write(&original, synthetic_webp_with_xmp(&delivered))?;
+            marker.tier2_cleanup_journal = true;
+            marker.tier2_in_progress = true;
+            marker.stage = crate::pipeline::verification::FastImgStageName::CleanupComplete;
+            marker.photos_library_path = Some(library);
+            marker.tier2_imported_assets = vec![LibraryAssetRecord {
+                rel_path: "photo.webp".into(),
+                blake3: crate::common_utils::calculate_blake3_hash(&source)?,
+                sync_status: "uploaded".into(),
+                photos_uuid: Some("uuid".into()),
+                library_blake3: Some(crate::common_utils::calculate_blake3_hash(&original)?),
+                xmp_sidecar_blake3: Some(crate::common_utils::calculate_blake3_hash(&sidecar)?),
+                ..Default::default()
+            }];
+            write_marker(&marker)?;
+            let handle = library_handle_from_marker_tier2_proof(&marker).unwrap();
+            let mut removed = Vec::new();
+            for expected in [(1, 0), (0, 1)] {
+                let mut journal = Tier2CleanupJournal::open(&marker)?;
+                let counts = delete_verified_modern_lossy_static_sources_with(
+                    &marker.src_dir,
+                    &handle,
+                    &mut removed,
+                    Some(&mut journal),
+                    |assets, _| {
+                        reverify_modern_lossy_static_photos_custody_with(
+                            Tier2CleanupMode::Original,
+                            assets,
+                            &mut |_| {
+                                Ok(vec![FastImgLibraryAssetProbe {
+                                    uuid: "uuid".into(),
+                                    path: original.clone(),
+                                    ismissing: false,
+                                    iscloudasset: true,
+                                    incloud: Some(true),
+                                }])
+                            },
+                            &mut |_, _| Ok(false),
+                            &mut |_, _, _, _| (),
+                        )
+                    },
+                )?;
+                assert_eq!(counts, expected);
+            }
+            assert!(!source.exists());
+            assert_eq!(removed.contains(&sidecar), exact);
+            assert_eq!(sidecar.exists(), !exact);
+            marker.tier2_in_progress = false;
+            write_marker(&marker)?;
+            assert_eq!(verify_tier2_cleanup_completion_count(&marker)?, 1);
+            if !exact {
+                assert_eq!(std::fs::read(&sidecar)?, packet);
+                let evidence = read_source_evidence(&marker.working_copy, "photo.webp")?;
+                assert!(
+                    serde_json::to_value(evidence.cleanup)?
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|row| row["kind"] == "xmp" && row["unlink_state"] == "retained")
+                );
+                std::fs::write(&sidecar, b"unexpected edit")?;
+                assert!(verify_tier2_cleanup_completion_count(&marker).is_err());
+            }
+        }
+        Ok(())
     }
 
     #[test]

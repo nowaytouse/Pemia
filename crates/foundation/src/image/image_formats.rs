@@ -209,6 +209,18 @@ pub mod webp {
         any_chunk(data, |chunk| chunk.id == wanted)
     }
 
+    pub(crate) fn has_exact_xmp(data: &[u8], digest: &str) -> Result<bool> {
+        let mut found = false;
+        let conflict = any_chunk(data, |chunk| {
+            if chunk.id != *b"XMP " {
+                return false;
+            }
+            let duplicate = std::mem::replace(&mut found, true);
+            duplicate || blake3::hash(chunk.payload).to_hex().as_str() != digest
+        })?;
+        Ok(found && !conflict)
+    }
+
     pub(crate) fn xmp_reason(data: &[u8]) -> Result<Option<&'static str>> {
         let mut reason = None;
         any_chunk(data, |chunk| {

@@ -74,6 +74,7 @@ enum UnlinkState {
     /// Only an intent was recorded. The unlink outcome is unknown.
     Planned,
     Removed,
+    Retained,
 }
 
 // checked_marker already validated these rows and their hashes in this transaction.
@@ -90,7 +91,7 @@ fn cleanup_rows(
         Some(_) => bail!("Unknown Fast IMG cleanup journal"),
     };
     let mut statement = conn.prepare(&format!(
-        "SELECT kind,entry_rel,entry_blake3,state FROM {table}
+        "SELECT kind,entry_rel,entry_blake3,state,entry_claim FROM {table}
          WHERE task_key=?1 AND source_rel=?2 ORDER BY entry_rel"
     ))?;
     let rows = statement.query_map(params![key, source], |row| {
@@ -99,6 +100,14 @@ fn cleanup_rows(
             relative_path: row.get(1)?,
             blake3: row.get(2)?,
             unlink_state: match row.get_ref(3)?.as_str()? {
+                "planned"
+                    if row
+                        .get_ref(4)?
+                        .as_str()?
+                        .starts_with(super::tier2_cleanup::RETAINED_XMP) =>
+                {
+                    UnlinkState::Retained
+                }
                 "planned" => UnlinkState::Planned,
                 "removed" => UnlinkState::Removed,
                 _ => return Err(rusqlite::Error::InvalidQuery),

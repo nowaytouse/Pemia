@@ -13939,6 +13939,25 @@ fn print_gate_result(name: &str, result: &foundation::pipeline::verification::Ga
     }
 }
 
+fn fast_img_apply_final_photos_proof(
+    marker: &mut WorkingCopyMarker,
+    library: &LibraryHandle,
+) -> anyhow::Result<()> {
+    if marker.delete_source == Some(true) {
+        for asset in &library.imported_assets {
+            anyhow::ensure!(
+                asset
+                    .library_blake3
+                    .as_ref()
+                    .is_none_or(|hash| hash == &asset.blake3),
+                "Gate 2 requires byte-identical Photos delivery before source cleanup. Sources retained."
+            );
+        }
+    }
+    apply_library_assets_to_marker(marker, library)
+        .map_err(|error| anyhow::anyhow!("Gate 2 marker/library verifier mismatch: {error}"))
+}
+
 fn print_photos_verifier_proof_summary(library: &LibraryHandle, expected_count: usize) {
     let uploaded = library
         .imported_assets
@@ -16529,8 +16548,7 @@ fn fast_img_run_verification_and_delivery_pipeline_inner(
             fast_img_check_primary_delivery_admission(marker, source_jpegs, Some(report))
         })
         .context("Gate 2 fresh sidecar custody verification failed; sources retained")?;
-        apply_library_assets_to_marker(marker, &fresh_library)
-            .map_err(|error| anyhow::anyhow!("Gate 2 marker/library verifier mismatch: {error}"))?;
+        fast_img_apply_final_photos_proof(marker, &fresh_library)?;
         print_photos_verifier_proof_summary(&fresh_library, expected_count);
         let gate2 = Gate2Final.run(&fast_img_pipeline_ctx(
             marker,
@@ -25854,7 +25872,19 @@ mod fast_img_hardening_tests {
             },
             |_path| Ok(false),
         )?;
-        apply_library_assets_to_marker(&mut marker, &handle)?;
+        let mut mapped = handle.clone();
+        mapped.imported_assets[0].library_blake3 = Some("0".repeat(64));
+        marker.delete_source = Some(true);
+        assert!(super::fast_img_apply_final_photos_proof(&mut marker, &mapped).is_err());
+        assert_eq!(marker.photos_imported_assets.len(), 0);
+        marker.delete_source = Some(false);
+        super::fast_img_apply_final_photos_proof(&mut marker, &mapped)?;
+        assert_eq!(marker.photos_imported_assets, mapped.imported_assets);
+
+        marker.delete_source = Some(true);
+        mapped.imported_assets[0].library_blake3 = Some(handle.imported_assets[0].blake3.clone());
+        super::fast_img_apply_final_photos_proof(&mut marker, &mapped)?;
+        super::fast_img_apply_final_photos_proof(&mut marker, &handle)?;
 
         let ctx = fast_img_pipeline_ctx(&marker, marker.src_jpeg_count, Some(handle), None);
 

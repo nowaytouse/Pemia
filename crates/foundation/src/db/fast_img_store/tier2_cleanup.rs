@@ -26,6 +26,19 @@ struct Entry {
     removed: bool,
 }
 
+// Tag the hash-bound claim so older readers cannot treat a retained XMP as an unlink intent.
+pub(super) const RETAINED_XMP: &str = "retained-xmp-v1:";
+
+impl Entry {
+    fn retained(&self) -> bool {
+        self.claim.starts_with(RETAINED_XMP)
+    }
+
+    fn file_claim(&self) -> &str {
+        self.claim.strip_prefix(RETAINED_XMP).unwrap_or(&self.claim)
+    }
+}
+
 type SourceEntries = BTreeMap<String, Entry>;
 type Entries = BTreeMap<String, SourceEntries>;
 
@@ -154,7 +167,7 @@ fn validate_entries(
                 ensure!(
                     relative_path == rel
                         && blake3 == &entry.hash
-                        && PlannedSource::same_receipt(claim, &entry.claim)?,
+                        && PlannedSource::same_receipt(claim, entry.file_claim())?,
                     "Tier-2 XMP intent differs from immutable failed-only admission"
                 );
             }
@@ -167,7 +180,15 @@ fn validate_entries(
             entry.source == asset.blake3 && entry.asset == digest && entry.library == library,
             "Tier-2 cleanup entry no longer matches its Photos custody receipt"
         );
-        PlannedSource::validate_identity(&entry.claim, &marker.src_dir.join(rel), &entry.hash)?;
+        ensure!(
+            !entry.retained() || (entry.kind == "xmp" && !entry.removed),
+            "Only an unremoved Tier-2 XMP may be marked retained"
+        );
+        PlannedSource::validate_identity(
+            entry.file_claim(),
+            &marker.src_dir.join(rel),
+            &entry.hash,
+        )?;
     }
     Ok(())
 }
@@ -341,7 +362,12 @@ pub(super) fn finish_digest(
     }
     Ok(Some((
         digest.finalize().to_hex().to_string(),
-        complete(marker, &entries),
+        // Missing-root recovery cannot account for a sidecar kept only at the source.
+        complete(marker, &entries)
+            && !entries
+                .values()
+                .flat_map(SourceEntries::values)
+                .any(Entry::retained),
     )))
 }
 
@@ -369,11 +395,12 @@ fn inspect_absence(root: &Path, source: &str, entries: &SourceEntries) -> Result
             current.as_os_str() == root.join(rel).as_os_str() && !entry.removed,
             "Tier-2 XMP changed or reappeared after removal; retained"
         );
-        PlannedSource::verify(&entry.claim, &current)
+        PlannedSource::verify(entry.file_claim(), &current)
             .context("Tier-2 XMP identity changed; retained")?;
-        true
+        !entry.retained()
     } else {
-        if let Some((rel, _)) = expected_xmp {
+        if let Some((rel, entry)) = expected_xmp {
+            ensure!(!entry.retained(), "Retained Tier-2 XMP is missing");
             ensure!(
                 !cleanup::exists(root, rel)?,
                 "Recorded Tier-2 XMP no longer matches the current companion selection"
@@ -436,7 +463,7 @@ pub fn tier2_cleanup_has_intents(marker: &WorkingCopyMarker) -> Result<bool> {
     })
 }
 
-/// Count Tier-2 media whose unlink and any companion unlink were recorded.
+/// Count Tier-2 media with a recorded unlink and a settled companion outcome.
 ///
 /// # Errors
 /// Rejects a changed marker, invalid journal, or inaccessible or reappeared cleanup paths.
@@ -447,10 +474,10 @@ pub fn count_recorded_tier2_unlinks(marker: &WorkingCopyMarker) -> Result<usize>
     inspect_tier2_cleanup(marker, false)
 }
 
-/// Recheck source and companion absence for completed original delivery.
+/// Recheck source absence and the recorded companion outcome for completed original delivery.
 ///
 /// # Errors
-/// Rejects changed checkpoints, missing intents, remaining originals or `XMP`, and inspection errors.
+/// Rejects changed checkpoints, missing intents, pending cleanup and changed retained companions.
 pub fn verify_tier2_cleanup_complete(marker: &WorkingCopyMarker) -> Result<()> {
     verify_tier2_cleanup_completion_count(marker).map(|_| ())
 }
@@ -508,7 +535,9 @@ fn inspect_tier2_cleanup(marker: &WorkingCopyMarker, require_complete: bool) -> 
                 );
                 continue;
             };
-            let recorded = intent.values().all(|entry| entry.removed);
+            let recorded = intent
+                .values()
+                .all(|entry| entry.removed || entry.retained());
             if require_complete || recorded {
                 let (_, xmp_remaining) = inspect_absence(&marker.src_dir, rel, intent)?;
                 ensure!(!xmp_remaining, "Tier-2 XMP still awaits cleanup: {rel}");
@@ -694,7 +723,14 @@ impl<'a> Tier2CleanupJournal<'a> {
         Ok(())
     }
 
-    fn record_unlink(&mut self, source: &str, rel: &str, kind: &str, hash: &str) -> Result<()> {
+    fn record_outcome(
+        &mut self,
+        source: &str,
+        rel: &str,
+        kind: &str,
+        hash: &str,
+        retained: bool,
+    ) -> Result<()> {
         let entry = self
             .entries
             .get_mut(source)
@@ -707,29 +743,40 @@ impl<'a> Tier2CleanupJournal<'a> {
                 && ready_entries.contains(rel)
                 && entry.kind == kind
                 && !entry.removed
+                && !entry.retained()
                 && entry.hash == hash,
             "Tier-2 unlink differs from its committed intent"
         );
-        ensure!(
-            !cleanup::exists(&self.marker.src_dir, rel)?,
-            "Tier-2 unlink path reappeared before recording its outcome"
-        );
-        crate::io_utils::sync_parent_directory(&self.marker.src_dir.join(rel))?;
+        let path = self.marker.src_dir.join(rel);
+        let mut outcome = entry.clone();
+        if retained {
+            ensure!(
+                kind == "xmp" && cleanup::exists(&self.marker.src_dir, rel)?,
+                "Tier-2 retention requires a current XMP"
+            );
+            PlannedSource::verify(&entry.claim, &path)?;
+            outcome.claim.insert_str(0, RETAINED_XMP);
+        } else {
+            ensure!(
+                !cleanup::exists(&self.marker.src_dir, rel)?,
+                "Tier-2 unlink path reappeared before recording its outcome"
+            );
+            crate::io_utils::sync_parent_directory(&path)?;
+            outcome.removed = true;
+        }
         let prior = entry_digest(&self.key, source, rel, entry)?;
-        let mut removed = entry.clone();
-        removed.removed = true;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         cleanup::require_revision(&tx, &self.key, self.revision)?;
         ensure!(tx.execute(
-            "UPDATE fast_img_tier2_cleanup SET state='removed', evidence_blake3=?4
+            "UPDATE fast_img_tier2_cleanup SET state=?6, entry_claim=?7, evidence_blake3=?4
              WHERE task_key=?1 AND source_rel=?2 AND entry_rel=?3 AND state='planned' AND evidence_blake3=?5",
-            params![self.key, source, rel, entry_digest(&self.key, source, rel, &removed)?.as_bytes().as_slice(),
-                prior.as_bytes().as_slice()],
-        )? == 1, "Committed Tier-2 cleanup intent changed before recording unlink");
-        tx.commit().context("Commit observed Tier-2 unlink")?;
-        *entry = removed;
+            params![self.key, source, rel, entry_digest(&self.key, source, rel, &outcome)?.as_bytes().as_slice(),
+                prior.as_bytes().as_slice(), if retained { "planned" } else { "removed" }, outcome.claim],
+        )? == 1, "Committed Tier-2 cleanup intent changed before recording outcome");
+        tx.commit().context("Commit Tier-2 cleanup outcome")?;
+        *entry = outcome;
         ready_entries.remove(rel);
         Ok(())
     }
@@ -776,7 +823,8 @@ impl Tier2CleanupObserver for Tier2CleanupJournal<'_> {
                     self.begin(asset, kind)?;
                 }
                 SourceUnlinkEvent::RetainSharedXmp => bail!("Tier-2 cleanup requires an exclusive XMP"),
-                SourceUnlinkEvent::Removed => self.record_unlink(source, &rel, entry_kind, hash)?,
+                SourceUnlinkEvent::Removed | SourceUnlinkEvent::RetainUnprovenXmp =>
+                    self.record_outcome(source, &rel, entry_kind, hash, event == SourceUnlinkEvent::RetainUnprovenXmp)?,
             }
             Ok(())
         })().map_err(|error| to_img_error(&error))
@@ -860,6 +908,11 @@ mod tests {
     #[test]
     fn tier2_journal_cold_resume_retains_replacements_and_distinguishes_unknown_unlinks()
     -> Result<()> {
+        resume_after_media_unlink(false)?;
+        resume_after_media_unlink(true)
+    }
+
+    fn resume_after_media_unlink(retain_xmp: bool) -> Result<()> {
         let temp = tempfile::tempdir()?;
         let _store = set_test_store_path_for_tests(temp.path().join("state.sqlite"));
         let root = temp.path().canonicalize()?;
@@ -935,6 +988,24 @@ mod tests {
             assert_eq!(journal.observed_absent(&asset, &media)?, (false, true));
             journal.observe(&asset, Intent, Xmp, &sidecar, &xmp_hash)?;
             journal.observe(&asset, Ready, Xmp, &sidecar, &xmp_hash)?;
+            if retain_xmp {
+                journal.observe(
+                    &asset,
+                    SourceUnlinkEvent::RetainUnprovenXmp,
+                    Xmp,
+                    &sidecar,
+                    &xmp_hash,
+                )?;
+                drop(journal);
+                let mut resumed = Tier2CleanupJournal::open(&saved)?;
+                assert_eq!(resumed.observed_absent(&asset, &media)?, (false, false));
+                assert!(!finish_digest(&conn, &key, &saved)?.unwrap().1);
+                write_marker(&terminal)?;
+                assert_eq!(verify_tier2_cleanup_completion_count(&terminal)?, 0);
+                fs::remove_file(&sidecar)?;
+                assert!(verify_tier2_cleanup_complete(&terminal).is_err());
+                return Ok(());
+            }
             fs::remove_file(&sidecar)?;
             journal.observe(&asset, Removed, Xmp, &sidecar, &xmp_hash)?;
         }

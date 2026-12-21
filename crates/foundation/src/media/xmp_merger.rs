@@ -206,12 +206,12 @@ const C2PA_BMFF_UUID: [u8; 16] = [
     0xD8, 0xFE, 0xC3, 0xD6, 0x1B, 0x0E, 0x48, 0x3C, 0x92, 0x97, 0x58, 0x28, 0x87, 0x7E, 0xC4, 0x81,
 ];
 
-fn isobmff_has_top_level_marker(
+pub(crate) fn isobmff_has_top_level_marker(
     path: &Path,
-    matches_marker: impl Fn([u8; 4], Option<[u8; 16]>, bool) -> bool,
+    mut matches_marker: impl FnMut([u8; 4], Option<[u8; 16]>, bool, std::ops::Range<u64>) -> bool,
 ) -> Result<bool> {
-    let total_len = std::fs::metadata(path)?.len();
-    let mut file = std::fs::File::open(path)?;
+    let mut file = crate::io_utils::open_regular_nofollow(path)?;
+    let total_len = file.metadata()?.len();
     let mut pos = 0_u64;
     while pos < total_len {
         let remaining = total_len - pos;
@@ -253,7 +253,7 @@ fn isobmff_has_top_level_marker(
             .ok_or_else(|| {
                 anyhow::anyhow!("truncated ISO BMFF box while probing protected provenance")
             })?;
-        if matches_marker(box_type, user_type, size32 == 0) {
+        if matches_marker(box_type, user_type, size32 == 0, pos + header_len..next) {
             return Ok(true);
         }
         pos = next;
@@ -264,7 +264,7 @@ fn isobmff_has_top_level_marker(
 /// Append only after a closed movie. A size-zero box extends to EOF, and
 /// existing UUID boxes may already carry XMP or signed provenance.
 pub(crate) fn check_mov_xmp_append(path: &Path) -> Result<()> {
-    if isobmff_has_top_level_marker(path, |kind, _, open| {
+    if isobmff_has_top_level_marker(path, |kind, _, open, _| {
         open || matches!(
             &kind,
             b"uuid" | b"jumb" | b"XMP_" | b"moof" | b"mfra" | b"sidx" | b"styp"
@@ -289,12 +289,12 @@ pub(crate) fn protected_container_reason(
         FormatKind::Png if png_has_c2pa_chunk(path)? => Ok(Some("PNG caBX provenance chunk")),
         FormatKind::Jxl
             if is_jxl_container(path)?
-                && isobmff_has_top_level_marker(path, |kind, _, _| kind == *b"jumb")? =>
+                && isobmff_has_top_level_marker(path, |kind, _, _, _| kind == *b"jumb")? =>
         {
             Ok(Some("JPEG XL JUMBF provenance-capable box"))
         }
         FormatKind::Avif | FormatKind::Heic | FormatKind::Heif
-            if isobmff_has_top_level_marker(path, |_, id, _| id == Some(C2PA_BMFF_UUID))? =>
+            if isobmff_has_top_level_marker(path, |_, id, _, _| id == Some(C2PA_BMFF_UUID))? =>
         {
             Ok(Some("C2PA ISO BMFF provenance UUID box"))
         }
@@ -2074,6 +2074,16 @@ mod tests {
         merger.merge_xmp(&xmp, &media)?;
         let after_hash = crate::common_utils::calculate_blake3_hash(&media)?;
         assert_ne!(before_hash, after_hash, "native merge must add XMP bytes");
+        let sidecar = crate::pipeline::verification::FinalInputObservation::capture(&xmp)?;
+        assert!(!crate::metadata::has_exact_embedded_xmp(&media, &sidecar)?);
+        let clean = temp_dir.path().join("clean.avif");
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/metadata_clear_baseline.avif.fixture"),
+            &clean,
+        )?;
+        merger.merge_xmp(&xmp, &clean)?;
+        assert!(crate::metadata::has_exact_embedded_xmp(&clean, &sidecar)?);
 
         let mut builder = ExiftoolBuilder::new();
         builder.arg("-j").arg("-XMP-dc:Description").input(&media);

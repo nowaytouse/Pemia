@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- Advanced VID can repair a duplicated two-byte AAC configuration sample in an eligible MP4. Like recovered GIFs, repaired MP4s follow the home screen destination and deletion choice. Beside source writes a separate `.repaired.mp4`. Deletion requires fresh proof of decoded audio, timing, video packets and the delivered copy. Photos also requires a byte match with the library original. If a sidecar exists, Photos requires XMP merging and keeps the source XMP. Local delivery checks a separate XMP copy. Repairs do not count as compression savings.
+- IMG and VID archive cleanup now checks the full XMP packet. A verified Photos original can replace a unique source sidecar. A private staging file, a field-only merge or a shared sidecar cannot authorize removal.
+- Advanced VID can repair a duplicated two-byte AAC configuration sample in an eligible MP4. Like recovered GIFs, repaired MP4s follow the home screen destination and deletion choice. Beside source writes a separate `.repaired.mp4`. Deletion requires fresh proof of decoded audio, timing, video packets and the delivered copy. Photos also requires a byte match with the library original. If a sidecar exists, Photos requires XMP merging. Local delivery checks a separate XMP copy. Repairs do not count as compression savings.
 - Advanced IMG can import one matching HEIC and MOV together as a Live Photo from a folder through the native Photos importer. It checks album membership and reads back both resources from the same asset. Both originals and any shared XMP stay on disk. Resume checks the saved transaction before another submission.
 - PNG archiving recognizes a repeated block after the end marker only when the bytes match the final compressed pixel stream. The archive must preserve those bytes. Vendor editing data and unresolved references still block conversion.
 

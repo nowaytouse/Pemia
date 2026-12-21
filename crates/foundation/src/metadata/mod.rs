@@ -2269,6 +2269,63 @@ pub fn validate_xmp_sidecar(path: &Path) -> io::Result<()> {
     validate_xmp_document(&mut file, path).map(|_| ())
 }
 
+/// Only a complete packet in the verified media can replace a separate source XMP.
+/// Callers bind the media to the verified delivery and recheck both files before removal.
+pub(crate) fn has_exact_embedded_xmp(
+    output: &Path,
+    packet: &crate::pipeline::verification::FinalInputObservation,
+) -> io::Result<bool> {
+    use crate::format_detect::FormatKind;
+    let length = packet.metadata().len();
+    if length == 0 {
+        return Ok(false);
+    }
+    match crate::format_detect::detect_regular_file_format(output).map_err(io::Error::other)? {
+        FormatKind::Jxl => {
+            verify_jxl_xmp_sidecar_custody(packet.path(), output)?;
+            Ok(true)
+        }
+        FormatKind::Mov | FormatKind::Mp4 => mov_xmp::has_exact_packet(output, packet),
+        FormatKind::Gif => gif_xmp::has_exact_packet(output, packet),
+        FormatKind::WebP => {
+            let mut data = Vec::new();
+            crate::io_utils::open_regular_nofollow(output)?.read_to_end(&mut data)?;
+            crate::image_formats::webp::has_exact_xmp(&data, packet.blake3())
+                .map_err(io::Error::other)
+        }
+        FormatKind::Avif
+        | FormatKind::Heic
+        | FormatKind::Heif
+        | FormatKind::Psd
+        | FormatKind::Jpeg
+        | FormatKind::Png
+        | FormatKind::Tiff
+            if length <= MAX_XMP_PREVIEW_BYTES =>
+        {
+            // Read one primary packet. Concatenating duplicate tags could manufacture a match.
+            let mut command = crate::ExiftoolBuilder::new()
+                .arg("-b")
+                .arg("-XMP")
+                .input(output)
+                .build();
+            let bytes = read_binary_xmp(&mut command, MAX_XMP_PREVIEW_BYTES + 128)?;
+            // ExifTool wraps bare XML. Accept only this complete, reversible framing.
+            let matches = |data: &[u8]| {
+                crate::numeric_cast::usize_to_u64(data.len()) == length
+                    && blake3::hash(data).to_hex().as_str() == packet.blake3()
+            };
+            Ok(matches(&bytes)
+                || bytes
+                    .strip_prefix(
+                        "<?xpacket begin='\u{feff}' id='W5M0MpCehiHzreSzNTczkc9d'?>\n".as_bytes(),
+                    )
+                    .and_then(|data| data.strip_suffix(b"<?xpacket end='w'?>"))
+                    .is_some_and(matches))
+        }
+        _ => Ok(false),
+    }
+}
+
 /// Prove that deleting this sidecar cannot discard a newer JXL XMP edit.
 /// The final overlay must contain the complete current sidecar, including
 /// properties that a metadata reader does not recognize.
@@ -4025,6 +4082,33 @@ fn copy_supplemental_xattrs(src: &Path, dst: &Path) -> io::Result<()> {
     })
 }
 
+// Diagnostic capture normalizes line endings. Keep binary evidence out of logs.
+fn read_binary_xmp(command: &mut std::process::Command, length: u64) -> io::Result<Vec<u8>> {
+    let (process, stdout) =
+        crate::process_runner::ManagedProcess::spawn_captured_binary_stdout(command)
+            .map_err(io::Error::other)?;
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.take(length + 1).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        });
+        let output = process
+            .wait_liveness_timeout(
+                std::time::Duration::from_secs(15),
+                std::time::Duration::from_secs(90),
+                "XMP packet",
+            )
+            .map_err(io::Error::other)?;
+        if !output.status.success() || !output.stderr.trim().is_empty() {
+            return Err(io::Error::other("XMP packet command failed"));
+        }
+        reader
+            .join()
+            .map_err(|_| io::Error::other("XMP reader stopped"))?
+    })
+}
+
 // Never borrow the destination's .xmp name, even for a temporary file.
 fn try_merge_xmp_exiv2(xmp_path: &Path, dst: &Path) -> io::Result<()> {
     let mut packet = crate::io_utils::open_regular_nofollow(xmp_path)?;
@@ -4042,30 +4126,7 @@ fn try_merge_xmp_exiv2(xmp_path: &Path, dst: &Path) -> io::Result<()> {
         if let Some(file) = input {
             command.stdin(file);
         }
-        // Diagnostic capture normalizes line endings. Compare the actual packet bytes.
-        let (process, stdout) =
-            crate::process_runner::ManagedProcess::spawn_captured_binary_stdout(&mut command)
-                .map_err(io::Error::other)?;
-        std::thread::scope(|scope| {
-            let reader = scope.spawn(move || {
-                let mut bytes = Vec::new();
-                stdout.take(length + 1).read_to_end(&mut bytes)?;
-                Ok(bytes)
-            });
-            let output = process
-                .wait_liveness_timeout(
-                    std::time::Duration::from_secs(15),
-                    std::time::Duration::from_secs(90),
-                    "XMP fallback",
-                )
-                .map_err(io::Error::other)?;
-            if !output.status.success() || !output.stderr.trim().is_empty() {
-                return Err(io::Error::other("Exiv2 XMP command failed"));
-            }
-            reader
-                .join()
-                .map_err(|_| io::Error::other("XMP reader stopped"))?
-        })
+        read_binary_xmp(&mut command, length)
     };
     let existing = run("-pX", None)?;
     if existing == expected {

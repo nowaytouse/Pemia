@@ -7,6 +7,23 @@ use std::path::Path;
 
 const XMP_HEADER: &[u8] = b"\x21\xff\x0bXMP DataXMP";
 
+pub(super) fn has_exact_packet(
+    path: &Path,
+    packet: &crate::pipeline::verification::FinalInputObservation,
+) -> io::Result<bool> {
+    // Reproduce the writer's framing, including any required packet terminator.
+    let block = application_block(packet.path(), Some(packet.blake3()))?;
+    let mut media = Vec::new();
+    crate::io_utils::open_regular_nofollow(path)?.read_to_end(&mut media)?;
+    let mut found = false;
+    let mut exact = true;
+    crate::media_meta_utils::scan_gif_headers_from_bytes(&media, |span| {
+        found = true;
+        exact &= media[span] == block;
+    })?;
+    Ok(found && exact)
+}
+
 // The GIF application extension embeds the UTF-8 XMP packet, followed by
 // Adobe's landing zone for readers that consume the packet as GIF sub-blocks.
 fn application_block(path: &Path, expected: Option<&str>) -> io::Result<Vec<u8>> {
@@ -170,6 +187,8 @@ mod tests {
 
     #[test]
     fn gif_xmp_merges_fields_and_preserves_both_frames_and_padding() -> anyhow::Result<()> {
+        use crate::pipeline::verification::FinalInputObservation;
+
         if !crate::ExiftoolBuilder::check_available() {
             return Ok(());
         }
@@ -206,8 +225,32 @@ mod tests {
           </rdf:RDF>
         </x:xmpmeta>"#;
         embed(&source, &first, original)?;
+        assert!(has_exact_packet(
+            &first,
+            &FinalInputObservation::capture(&sidecar)?
+        )?);
         let overlay = packet(r#"xmp:Rating="4" xmp:Label="overlay""#);
         embed(&first, &merged, &overlay)?;
+        // The merged fields are present, but the submitted XML cannot be recovered.
+        let input = FinalInputObservation::capture(&sidecar)?;
+        assert!(!has_exact_packet(&merged, &input)?);
+        let copy = merged.with_extension("xmp");
+        fs::copy(&sidecar, &copy)?;
+        let adjacent = FinalInputObservation::capture(&copy)?;
+        assert!(crate::checkpoint::verify_cleanup_xmp(
+            &first,
+            &merged,
+            &input,
+            Some(&adjacent),
+            false
+        )?);
+        assert!(!crate::checkpoint::verify_cleanup_xmp(
+            &first,
+            &merged,
+            &input,
+            Some(&adjacent),
+            true
+        )?);
         assert!(crate::media_meta_utils::gif_has_displayed_motion(&merged)?);
         let merged_bytes = fs::read(&merged)?;
         let mut spans = Vec::new();

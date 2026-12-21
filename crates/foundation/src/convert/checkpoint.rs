@@ -1573,7 +1573,7 @@ pub fn verify_output_integrity(output: &Path, min_size: u64) -> Result<(), Strin
 /// Returns an error if the source file does not exist, is not a regular file,
 /// or is protected.
 pub fn safe_delete_original(input: &Path, output: &Path, min_output_size: u64) -> io::Result<()> {
-    safe_delete_original_checked(input, output, min_output_size, None, || Ok(()))
+    safe_delete_original_checked(input, output, min_output_size, None, false, || Ok(()))
 }
 
 /// Delete only while the caller's already verified source and output observations remain current.
@@ -1594,6 +1594,7 @@ pub fn safe_delete_original_observed(
         output,
         min_output_size,
         Some((source, delivery)),
+        false,
         || Ok(()),
     )
 }
@@ -1602,6 +1603,7 @@ pub fn safe_delete_original_observed(
 pub(crate) fn delete_after_custody_check(
     source: &crate::pipeline::verification::FinalInputObservation,
     delivery: &crate::pipeline::verification::FinalInputObservation,
+    photos: bool,
     check: impl FnOnce() -> anyhow::Result<()>,
 ) -> io::Result<()> {
     safe_delete_original_checked(
@@ -1609,6 +1611,7 @@ pub(crate) fn delete_after_custody_check(
         delivery.path(),
         1,
         Some((source, delivery)),
+        photos,
         || check().map_err(io::Error::other),
     )
 }
@@ -1622,17 +1625,10 @@ pub(crate) fn verify_cleanup_xmp(
     destination: Option<&crate::pipeline::verification::FinalInputObservation>,
     require_embedded: bool,
 ) -> io::Result<bool> {
-    let embedded_jxl = crate::image::format_detect::detect_true_format(output)
-        .map_err(io::Error::other)?
-        == crate::image::format_detect::FormatKind::Jxl;
-    if embedded_jxl {
+    let jxl = crate::format_detect::detect_regular_file_format(output).map_err(io::Error::other)?
+        == crate::format_detect::FormatKind::Jxl;
+    if jxl {
         crate::metadata::verify_jxl_xmp_sidecar_custody(packet.path(), output)?;
-    } else if require_embedded || destination.is_none() {
-        crate::metadata::verify_output_embedded_metadata_with_explicit_xmp(
-            input,
-            packet.path(),
-            output,
-        )?;
     }
     if let Some(copy) = destination {
         if packet.blake3() != copy.blake3() {
@@ -1640,10 +1636,20 @@ pub(crate) fn verify_cleanup_xmp(
                 "output has a conflicting adjacent XMP; originals retained",
             ));
         }
-        return Ok(!files_alias_same_inode(packet.path(), copy.path())?);
+        // Only a local delivery keeps its adjacent files after the job ends.
+        if !require_embedded {
+            return Ok(!files_alias_same_inode(packet.path(), copy.path())?);
+        }
     }
-    // A field-level merge does not prove recovery of the original XML packet.
-    Ok(embedded_jxl)
+    if jxl {
+        return Ok(true);
+    }
+    crate::metadata::verify_output_embedded_metadata_with_explicit_xmp(
+        input,
+        packet.path(),
+        output,
+    )?;
+    crate::metadata::has_exact_embedded_xmp(output, packet)
 }
 
 fn safe_delete_original_checked(
@@ -1654,6 +1660,7 @@ fn safe_delete_original_checked(
         &crate::pipeline::verification::FinalInputObservation,
         &crate::pipeline::verification::FinalInputObservation,
     )>,
+    photos: bool,
     check_custody: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     use crate::pipeline::verification::FinalInputObservation;
@@ -1744,7 +1751,7 @@ fn safe_delete_original_checked(
         .map(FinalInputObservation::capture)
         .transpose()?;
     let remove_xmp = if let Some(packet) = &xmp {
-        verify_cleanup_xmp(input, output, packet, destination.as_ref(), false)?
+        verify_cleanup_xmp(input, output, packet, destination.as_ref(), photos)?
             && !crate::metadata::xmp_has_other_source(input, packet.path())?
     } else {
         false

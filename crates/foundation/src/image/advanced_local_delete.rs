@@ -338,7 +338,7 @@ pub(crate) fn finish_locked(
             ensure!(before.matches_observation(&crate::checkpoint::DeliveryInputs::capture(source, &input, &index)?), "source or companion changed before cleanup");
             source_proof.verify_unchanged()?;
             output_proof.verify_unchanged()?;
-            crate::checkpoint::delete_after_custody_check(&source_proof, &output_proof, || {
+            crate::checkpoint::delete_after_custody_check(&source_proof, &output_proof, marker.photos_library_path.is_some(), || {
                 crate::batch_control::checkpoint()?;
                 before_delete(&input, &delivered)?;
                 ensure!(crate::live_photo::find_live_companions(&input)?.is_empty(),"Live Photo companion found before cleanup. Original retained");
@@ -399,7 +399,7 @@ mod tests {
         std::fs::write(&output, bytes)?;
         let source = FinalInputObservation::capture(&input)?;
         let copy = FinalInputObservation::capture(&output)?;
-        let result = crate::checkpoint::delete_after_custody_check(&source, &copy, || {
+        let result = crate::checkpoint::delete_after_custody_check(&source, &copy, true, || {
             std::fs::write(&output, b"replaced during library lookup")?;
             Ok(())
         });

@@ -1025,9 +1025,7 @@ mod tests {
         }
         assert!(!input.exists());
         assert!(delivered.is_file());
-        if merge {
-            assert_eq!(fs::read_to_string(&xmp)?, xml);
-        }
+        assert!(!xmp.try_exists()?);
         Ok(())
     }
 
@@ -1102,7 +1100,7 @@ mod tests {
         fs::remove_file(stale)?;
         check_mock_photos_cleanup(marker, &input, &delivered)?;
         assert!(!input.exists());
-        assert_eq!(fs::read_to_string(xmp)?, xml);
+        assert!(!xmp.try_exists()?);
         Ok(())
     }
 
