@@ -2570,14 +2570,29 @@ impl EncodeMediaProfile {
         }
     }
 
-    const fn fps_mode(self) -> &'static str {
-        if matches!(
-            self.pts_integrity,
-            crate::ffprobe_json::PtsIntegrity::Broken
-        ) {
+    fn configure_timeline(
+        self,
+        builder: &mut crate::ffmpeg_builder::FfmpegBuilder,
+        vf_args: &[String],
+    ) {
+        use crate::ffprobe_json::PtsIntegrity;
+
+        let mode = if self.pts_integrity == PtsIntegrity::Broken {
             "vfr"
         } else {
             "passthrough"
+        };
+        builder.arg("-fps_mode").arg(mode);
+        if self.is_animated {
+            builder.arg("-video_track_timescale").arg("1000");
+        } else if self.pts_integrity == PtsIntegrity::Healthy
+            && (vf_args.is_empty()
+                || matches!(vf_args, [flag, graph] if flag == "-vf" && graph == "format=yuv420p"))
+        {
+            // Passthrough alone lets the encoder round timestamps to nominal FPS.
+            // Preserve the input clock for unretimed movies so VMAF and PSNR
+            // see the same frames as the independent full-timeline check.
+            builder.arg("-enc_time_base:v").arg("demux");
         }
     }
 }
@@ -2588,54 +2603,59 @@ struct FfmpegEncodePlan {
     cmd: std::process::Command,
 }
 
+/// `FFmpeg` reports N/A before its first output timestamp. Signed preroll is
+/// valid, but neither case is an elapsed duration for progress or ETA.
+pub(crate) fn ffmpeg_progress_time_us(value: &str) -> Result<Option<u64>, std::num::ParseIntError> {
+    match value.trim() {
+        "N/A" => Ok(None),
+        token => token.parse::<i64>().map(|us| u64::try_from(us).ok()),
+    }
+}
+
 #[derive(Debug, Default)]
 struct FfmpegProgressState {
-    time_us: u64,
+    time_us: Option<u64>,
     fps: f64,
     speed: String,
 }
 
 impl FfmpegProgressState {
-    fn update_from_line(&mut self, line: &str) -> bool {
+    fn update_from_line(&mut self, line: &str) -> Option<u64> {
         if let Some(val) = line.strip_prefix("out_time_us=") {
-            match val.parse::<u64>() {
-                Ok(time_us) => self.time_us = time_us,
-                Err(err) => crate::media_conversion_gate::delivery_progress_batch_audit(
+            self.time_us = ffmpeg_progress_time_us(val).unwrap_or_else(|err| {
+                crate::media_conversion_gate::delivery_progress_batch_audit(
                     "video_explorer_progress_time_parse_failed",
-                    format!("failed to parse ffmpeg out_time_us token {val:?}: {err}"),
-                ),
-            }
-            return false;
+                    format!("failed to parse ffmpeg out_time_us: {err}"),
+                );
+                None
+            });
+            return None;
         }
         if let Some(val) = line.strip_prefix("fps=") {
+            let val = val.trim();
+            if val == "N/A" {
+                return None;
+            }
             match val.parse::<f64>() {
                 Ok(fps) => self.fps = fps,
                 Err(err) => crate::media_conversion_gate::delivery_progress_batch_audit(
                     "video_explorer_progress_fps_parse_failed",
-                    format!("failed to parse ffmpeg fps token {val:?}: {err}"),
+                    format!("failed to parse ffmpeg fps: {err}"),
                 ),
             }
-            return false;
+            return None;
         }
         if let Some(val) = line.strip_prefix("speed=") {
-            self.speed = val.to_string();
-            return false;
+            val.trim().clone_into(&mut self.speed);
+            return None;
         }
-        line == "progress=continue" || line == "progress=end"
+        match line {
+            "progress=continue" | "progress=end" => self.time_us.take(),
+            _ => None,
+        }
     }
 
-    fn current_secs(&self) -> f64 {
-        let Some(millis) =
-            crate::media_conversion_gate::explore_progress_time_millis_optional(self.time_us)
-        else {
-            return f64::NAN;
-        };
-        let secs = f64::from(millis) / 1_000.0;
-        if secs.is_finite() { secs } else { f64::NAN }
-    }
-
-    fn render(&self, accel_type: &str, duration_secs: Option<f64>) -> String {
-        let current_secs = self.current_secs();
+    fn render(&self, accel_type: &str, duration_secs: Option<f64>, current_secs: f64) -> String {
         match duration_secs.filter(|d| *d > 0.0_f64) {
             None => format!(
                 "\r      {} {} {:.1}s | {:.0}fps | {}   ",
@@ -2714,8 +2734,14 @@ fn stream_ffmpeg_progress(
             }
         };
 
-        if progress.update_from_line(&line) {
-            eprint!("{}", progress.render(accel_type, duration_secs));
+        if let Some(time_us) = progress.update_from_line(&line)
+            && let Some(millis) =
+                crate::media_conversion_gate::explore_progress_time_millis_optional(time_us)
+        {
+            eprint!(
+                "{}",
+                progress.render(accel_type, duration_secs, f64::from(millis) / 1_000.0)
+            );
             let _ = std::io::stderr().flush();
         }
     }
@@ -4075,13 +4101,7 @@ impl VideoExplorer {
             .arg("-stats_period")
             .arg("0.5");
 
-        // Globally enforce passthrough for ALL media (videos + animations)
-        // unless PTS is severely broken, in which case we fallback to VFR for recovery.
-        builder.arg("-fps_mode").arg(media_profile.fps_mode());
-
-        if media_profile.is_animated {
-            builder.arg("-video_track_timescale").arg("1000");
-        }
+        media_profile.configure_timeline(&mut builder, &self.vf_args);
 
         if !self.use_gpu {
             let mut args = self.encoder.extra_args_with_preset(
@@ -5337,6 +5357,160 @@ pub use gpu_coarse_search::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn movie_clock_preserved_only_for_unretimed_healthy_video() {
+        use crate::ffprobe_json::PtsIntegrity::{Broken, Duplicate, Healthy};
+
+        let args = |pts_integrity, is_animated, filters: &[String]| {
+            let mut builder = crate::ffmpeg_builder::FfmpegBuilder::new();
+            EncodeMediaProfile {
+                pts_integrity,
+                is_animated,
+            }
+            .configure_timeline(&mut builder, filters);
+            builder
+                .output_pipe()
+                .build()
+                .get_args()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        let keeps_clock = |opts: &[String]| {
+            opts.windows(2)
+                .any(|pair| pair == ["-enc_time_base:v", "demux"])
+        };
+        let dimensions = crate::get_ffmpeg_dimension_args(64, 64, false);
+        assert!(keeps_clock(&args(Healthy, false, &dimensions)));
+        assert!(keeps_clock(&args(Healthy, false, &[])));
+        for graph in [
+            "setpts=PTS/2",
+            "format=yuv420p,fps=30",
+            "select=1,setpts=N/TB",
+        ] {
+            assert!(!keeps_clock(&args(
+                Healthy,
+                false,
+                &["-vf".into(), graph.into()]
+            )));
+        }
+        assert!(!keeps_clock(&args(Duplicate, false, &dimensions)));
+        let broken = args(Broken, false, &dimensions);
+        assert!(!keeps_clock(&broken));
+        assert!(broken.windows(2).any(|pair| pair == ["-fps_mode", "vfr"]));
+        let animated = args(Healthy, true, &dimensions);
+        assert!(!keeps_clock(&animated));
+        assert!(
+            animated
+                .windows(2)
+                .any(|pair| pair == ["-video_track_timescale", "1000"])
+        );
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libx264, libx265 and libvmaf"]
+    fn movie_clock_preserves_irregular_pts_and_full_vmaf_coverage() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source.mp4");
+        let output = dir.path().join("candidate.mov");
+        // Small frame intervals that do not land on the nominal 10 fps grid.
+        let generated = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-filter_threads",
+                "1",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=64x64:r=10:d=15.6,settb=1/90000,setpts=round(N*8992.14)",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-threads",
+                "1",
+                "-fps_mode",
+                "passthrough",
+                "-enc_time_base:v",
+                "filter",
+                "-video_track_timescale",
+                "90000",
+                "-bsf:v",
+                "setts=duration=8992",
+            ])
+            .arg(&source)
+            .status()?;
+        anyhow::ensure!(generated.success(), "Synthetic clock fixture failed");
+        let mut builder = crate::ffmpeg_builder::FfmpegBuilder::new();
+        let filters = crate::get_ffmpeg_dimension_args(64, 64, false);
+        builder.threads(1).input(&source).args(&filters).args([
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-threads",
+            "1",
+            "-crf",
+            "27",
+            "-x265-params",
+            "log-level=error:pools=none:frame-threads=1:bframes=3",
+        ]);
+        EncodeMediaProfile::inspect(&source)?.configure_timeline(&mut builder, &filters);
+        let encoded = builder.output(&output).build().status()?;
+        anyhow::ensure!(encoded.success(), "Synthetic HEVC encoding failed");
+        let pair = ssim_calculator::final_quality_pair(&source, &output, 1)?;
+        assert_eq!(pair.checked_frames, Some(156.0));
+        assert!(pair.chroma.is_some() && pair.mean.is_some());
+        crate::ffprobe::verified_video_pair(&source, &output, false)?;
+        Ok(())
+    }
+
+    #[test]
+    fn ffmpeg_progress_distinguishes_preroll_and_unavailable_from_bad_tokens() {
+        for missing in ["N/A", " N/A ", "-1000", "-9223372036854775808"] {
+            assert_eq!(ffmpeg_progress_time_us(missing), Ok(None));
+        }
+        assert_eq!(ffmpeg_progress_time_us("0"), Ok(Some(0)));
+        assert_eq!(ffmpeg_progress_time_us(" 1250000 "), Ok(Some(1_250_000)));
+        for invalid in ["", "N/A0", "1.25", "100us", "9223372036854775808"] {
+            assert!(ffmpeg_progress_time_us(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn ffmpeg_progress_emits_only_current_report_timestamps() {
+        let mut state = FfmpegProgressState::default();
+        let reports: Vec<_> = [
+            "out_time_us=N/A",
+            "fps=N/A",
+            "speed=N/A",
+            "progress=continue",
+            "out_time_us=-33333",
+            "progress=continue",
+            "out_time_us=0",
+            "progress=continue",
+            "out_time_us=1250000",
+            "progress=continue",
+            "out_time_us=N/A",
+            "progress=continue",
+            "progress=continue",
+            "fps= 25.0",
+            "speed= 1.5x",
+            "out_time_us=2000000",
+            "progress=end",
+        ]
+        .into_iter()
+        .filter_map(|line| state.update_from_line(line))
+        .collect();
+        assert_eq!(reports, [0, 1_250_000, 2_000_000]);
+        assert!(crate::float_compare::approx_eq_f64(state.fps, 25.0));
+        assert_eq!(state.speed, "1.5x");
+    }
 
     #[test]
     fn test_precision_crf_search_range_hevc() {

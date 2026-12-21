@@ -3031,15 +3031,13 @@ fn encode_gpu_sample(
             match line {
                 Ok(line) => {
                     if let Some(val) = line.strip_prefix("out_time_us=") {
-                        let time_us = match val.parse::<u64>() {
-                            Ok(time_us) => time_us,
+                        let time_us = match crate::video_explorer::ffmpeg_progress_time_us(val) {
+                            Ok(Some(time_us)) => time_us,
+                            Ok(None) => continue,
                             Err(err) => {
                                 crate::media_conversion_gate::delivery_gpu_batch_audit(
                                     "gpu_progress_time_parse_failed",
-                                    format!(
-                                        "failed to parse GPU ffmpeg out_time_us token {val:?}: \
-                                         {err}"
-                                    ),
+                                    format!("failed to parse GPU ffmpeg out_time_us: {err}"),
                                 );
                                 continue;
                             }

@@ -265,49 +265,10 @@ pub(super) fn verify_output_embedded_metadata_with_discovery(
                 exclude_proven_primary_tiff_strip(src, &mut src_tags)?;
             }
             let png_to_jxl = source_format == FormatKind::Png && output_format == FormatKind::Jxl;
-            if png_to_jxl {
-                let extra = super::additional_png_text_fields(src)?;
-                for (png, xmp) in super::PNG_TO_XMP
-                    .iter()
-                    .copied()
-                    .chain(extra.iter().map(|(png, xmp)| (png.as_str(), xmp.as_str())))
-                {
-                    let literal;
-                    let xmp = if !xmp.starts_with("XMP-pemiaPNG:")
-                        && (src_tags
-                            .keys()
-                            .any(|key| metadata_comparison_key(key) == xmp)
-                            || (png == "PNG:CreationTime"
-                                && src_tags
-                                    .get(png)
-                                    .is_some_and(|v| super::exif::png_date_is_literal(v))))
-                    {
-                        literal =
-                            format!("XMP-pemiaPNG:Text{}Value", png.trim_start_matches("PNG:"));
-                        literal.as_str()
-                    } else {
-                        xmp
-                    };
-                    // Two independent source fields cannot be proved by a single destination field.
-                    // ExifTool copies tags case-insensitively, but preserves the keyword's
-                    // spelling in JSON (for example EXIFDateTime vs ExifDateTime).
-                    if let Some(keyword) = src_tags
-                        .keys()
-                        .find(|key| key.eq_ignore_ascii_case(png))
-                        .cloned()
-                        && !src_tags
-                            .keys()
-                            .any(|key| metadata_comparison_key(key) == xmp)
-                        && let Some(value) = src_tags.remove(&keyword)
-                    {
-                        let value = if png == "PNG:CreationTime" && xmp == "XMP-xmp:CreateDate" {
-                            png_date_in_xmp_format(value)
-                        } else {
-                            value
-                        };
-                        src_tags.insert(xmp.to_owned(), value);
-                    }
-                }
+            if source_format == FormatKind::Png
+                && matches!(output_format, FormatKind::Jxl | FormatKind::Gif)
+            {
+                map_png_text_to_xmp(src, &mut src_tags)?;
             }
             if let Some(sidecar) = src_sidecar.as_deref() {
                 if png_to_jxl || (paired_jxl_custody && source_format == FormatKind::Jxl) {
@@ -699,6 +660,51 @@ fn exclude_proven_primary_tiff_strip(
         Ok(None) => {}
         Err(error) => {
             tracing::debug!(%error, "TIFF preview role unproven; retaining ordinary metadata comparison");
+        }
+    }
+    Ok(())
+}
+
+fn map_png_text_to_xmp(src: &Path, src_tags: &mut BTreeMap<String, String>) -> io::Result<()> {
+    let extra = super::additional_png_text_fields(src)?;
+    for (png, xmp) in super::PNG_TO_XMP
+        .iter()
+        .copied()
+        .chain(extra.iter().map(|(png, xmp)| (png.as_str(), xmp.as_str())))
+    {
+        let literal;
+        let xmp = if !xmp.starts_with("XMP-pemiaPNG:")
+            && (src_tags
+                .keys()
+                .any(|key| metadata_comparison_key(key) == xmp)
+                || (png == "PNG:CreationTime"
+                    && src_tags
+                        .get(png)
+                        .is_some_and(|v| super::exif::png_date_is_literal(v))))
+        {
+            literal = format!("XMP-pemiaPNG:Text{}Value", png.trim_start_matches("PNG:"));
+            literal.as_str()
+        } else {
+            xmp
+        };
+        // Two independent source fields cannot be proved by a single destination field.
+        // ExifTool copies tags case-insensitively, but preserves the keyword's
+        // spelling in JSON (for example EXIFDateTime vs ExifDateTime).
+        if let Some(keyword) = src_tags
+            .keys()
+            .find(|key| key.eq_ignore_ascii_case(png))
+            .cloned()
+            && !src_tags
+                .keys()
+                .any(|key| metadata_comparison_key(key) == xmp)
+            && let Some(value) = src_tags.remove(&keyword)
+        {
+            let value = if png == "PNG:CreationTime" && xmp == "XMP-xmp:CreateDate" {
+                png_date_in_xmp_format(value)
+            } else {
+                value
+            };
+            src_tags.insert(xmp.to_owned(), value);
         }
     }
     Ok(())
@@ -1164,6 +1170,11 @@ pub(super) fn verify_output_embedded_metadata_with_explicit_xmp(
     }
 
     let [mut expected, sidecar, actual] = preservable_tag_maps([src, xmp, dst])?;
+    if detect_true_format(src).map_err(io::Error::other)? == FormatKind::Png
+        && detect_true_format(dst).map_err(io::Error::other)? == FormatKind::Gif
+    {
+        map_png_text_to_xmp(src, &mut expected)?;
+    }
     // The native merge applies the explicit sidecar after embedded metadata.
     overlay_metadata(&mut expected, &sidecar);
     let mismatches = preserve_source_mismatches(&expected, &actual);
@@ -1190,7 +1201,10 @@ pub(super) fn verify_output_embedded_metadata_with_explicit_xmp(
         dst,
         detail.clone(),
     );
-    Err(io::Error::other(detail))
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        crate::UnifiedError::analysis_error(detail),
+    ))
 }
 
 fn clearable_tag_map(path: &Path) -> io::Result<BTreeMap<String, String>> {
@@ -2596,6 +2610,52 @@ mod tests {
             verify_output_embedded_metadata(&src, &dst, MetadataOutputPolicy::PreserveSource)
                 .unwrap_err();
         assert!(error.to_string().contains("Description"));
+        Ok(())
+    }
+
+    #[test]
+    fn apng_text_and_sidecar_survive_gif_delivery() -> anyhow::Result<()> {
+        if !crate::ExiftoolBuilder::check_available() {
+            return Ok(());
+        }
+        let temp = TempDir::new()?;
+        let src = temp.path().join("animation.png");
+        let sidecar = src.with_extension("xmp");
+        let dst = temp.path().join("result.gif");
+        std::fs::write(
+            &src,
+            crate::image_detection::synthetic_two_frame_apng_for_test(),
+        )?;
+        assert!(
+            crate::ExiftoolBuilder::new()
+                .arg("-overwrite_original")
+                .arg("-PNG:Comment=Synthetic animation")
+                .arg("-PNG:Software=Synthetic editor")
+                .arg(exiftool_path_arg(&src).as_ref())
+                .build()
+                .output()?
+                .status
+                .success()
+        );
+        std::fs::write(&sidecar, br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Label="Label"/></rdf:RDF></x:xmpmeta>"#)?;
+        let mut gif = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff".to_vec();
+        for index in [0x44, 0x4c] {
+            gif.extend_from_slice(b"\x21\xf9\x04\0\x0a\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02");
+            gif.extend_from_slice(&[index, 1, 0]);
+        }
+        gif.push(b';');
+        std::fs::write(&dst, gif)?;
+        crate::metadata::preserve_for_delivery(&src, &dst)?;
+        assert!(crate::metadata::merge_xmp_sidecar_into_dest(&src, &dst)?);
+        verify_output_embedded_metadata(&src, &dst, MetadataOutputPolicy::PreserveSource)?;
+        let [tags] = preservable_tag_maps([dst.as_path()])?;
+        assert_eq!(tags["XMP-exif:UserComment"], "Synthetic animation");
+        assert_eq!(tags["XMP-xmp:CreatorTool"], "Synthetic editor");
+        assert_eq!(tags["XMP-xmp:Label"], "Label");
+        write_metadata_tag(&dst, "-XMP-xmp:CreatorTool=Changed");
+        let error =
+            verify_output_embedded_metadata_with_explicit_xmp(&src, &sidecar, &dst).unwrap_err();
+        assert!(crate::UnifiedError::from(error).is_recoverable());
         Ok(())
     }
 

@@ -15,7 +15,85 @@ pub(super) fn inspect(
 ) -> io::Result<Option<&'static str>> {
     let mut file = crate::io_utils::open_regular_nofollow(path)?;
     let len = file.metadata()?.len();
-    walk(&mut file, 0, len, *b"root", &mut 32768, sample)
+    walk(&mut file, 0, len, *b"root", &mut 32768, sample, &mut None)
+}
+
+// Some MOV muxers write matrix 6 even when the HEVC picture explicitly uses 5.
+// Only touch a private encode. The normal full timeline check still runs afterwards.
+#[cfg(unix)]
+pub(super) fn align_staged_matrix(source: &Path, candidate: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+    let mut file = crate::io_utils::open_regular_nofollow(candidate)?;
+    let meta = file.metadata()?;
+    if meta.nlink() != 1
+        || crate::format_detect::movie_brand(&mut file)?
+            != Some(crate::format_detect::FormatKind::Mov)
+    {
+        return Ok(());
+    }
+    let mut color = None;
+    if walk(
+        &mut file,
+        0,
+        meta.len(),
+        *b"root",
+        &mut 32768,
+        None,
+        &mut color,
+    )?
+    .is_some()
+    {
+        return Ok(());
+    }
+    let Some((offset, 10)) = color else {
+        return Ok(());
+    };
+    let mut atom = [0; 10];
+    file.read_exact_at(&mut atom, offset)?;
+    if &atom[..4] != b"nclc"
+        || atom[8..] != [0, 6]
+        || !matrix_evidence(candidate, "smpte170m")
+        || !matrix_evidence(source, "bt470bg")
+    {
+        return Ok(());
+    }
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(candidate)?;
+    let current = writer.metadata()?;
+    crate::io_utils::check_open_file_identity(&meta, &current)?;
+    if current.nlink() != 1 || current.len() != meta.len() {
+        return Err(io::Error::other(
+            "Staged movie changed during matrix verification",
+        ));
+    }
+    writer.write_all_at(&[5], offset + 9)?;
+    tracing::info!("Aligned MOV matrix with the original and HEVC frames (bt470bg)");
+    Ok(())
+}
+
+#[cfg(unix)]
+fn matrix_evidence(path: &Path, expected: &str) -> bool {
+    let Ok(json) = super::run_ffprobe_json(path) else {
+        return false;
+    };
+    let (Some(streams), Some(frames)) = (json["streams"].as_array(), json["frames"].as_array())
+    else {
+        return false;
+    };
+    let mut video = streams.iter().filter(|s| s["codec_type"] == "video");
+    let (Some(track), None) = (video.next(), video.next()) else {
+        return false;
+    };
+    if track["color_space"] != expected || !track["index"].is_u64() {
+        return false;
+    }
+    let mut pictures = frames
+        .iter()
+        .filter(|f| f["stream_index"] == track["index"])
+        .peekable();
+    pictures.peek().is_some() && pictures.all(|f| f["color_space"] == "bt470bg")
 }
 
 fn simple_edit(payload: &[u8]) -> bool {
@@ -42,9 +120,18 @@ fn walk<R: Read + Seek>(
     parent: [u8; 4],
     budget: &mut u32,
     mut sample: Option<std::ops::Range<u64>>,
+    color: &mut Option<(u64, u64)>,
 ) -> io::Result<Option<&'static str>> {
     let mut edit = false;
+    let mut decoder_config = false;
     while pos < end {
+        // A QuickTime sample description may end in a single zero longword.
+        if decoder_config && end - pos == 4 {
+            file.seek(SeekFrom::Start(pos))?;
+            let mut padding = [0; 4];
+            file.read_exact(&mut padding)?;
+            return Ok((padding != [0; 4]).then_some(INVALID));
+        }
         if end - pos < 8 || *budget == 0 {
             return Ok(Some(INVALID));
         }
@@ -112,6 +199,15 @@ fn walk<R: Read + Seek>(
             }
             (b"tref", b"auxl" | b"vdep" | b"dpnd" | b"cdsc" | b"scal") => return Ok(Some(VIEWS)),
             (b"stbl", b"stsd") => 8,
+            (b"avc1", b"avcC") | (b"hvc1", b"hvcC") if pos > body => {
+                decoder_config = true;
+                continue;
+            }
+            (b"hvc1" | b"hev1", b"colr") => {
+                // Multiple descriptions are ambiguous. Never edit any of them.
+                *color = Some((body, if color.is_none() { pos - body } else { 0 }));
+                continue;
+            }
             (
                 b"stsd",
                 b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"dvh1" | b"dvhe" | b"av01" | b"vp09"
@@ -125,7 +221,7 @@ fn walk<R: Read + Seek>(
         if pos - body < skip {
             return Ok(Some(INVALID));
         }
-        if let Some(reason) = walk(file, body + skip, pos, tag, budget, None)? {
+        if let Some(reason) = walk(file, body + skip, pos, tag, budget, None, color)? {
             return Ok(Some(reason));
         }
     }
@@ -157,8 +253,76 @@ mod tests {
             *b"root",
             &mut 128,
             None,
+            &mut None,
         )
         .unwrap()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn staged_mov_matrix_requires_matching_frame_and_source_evidence() -> anyhow::Result<()> {
+        let Some(ffmpeg) = crate::common_utils::resolve_tool_path("ffmpeg") else {
+            return Ok(());
+        };
+        if !super::super::is_ffprobe_available()
+            || !String::from_utf8_lossy(
+                &std::process::Command::new(&ffmpeg)
+                    .args(["-hide_banner", "-encoders"])
+                    .output()?
+                    .stdout,
+            )
+            .contains("libx265")
+        {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("reference.mp4");
+        let staged = dir.path().join("candidate.mov");
+        for path in [&source, &staged] {
+            let out = std::process::Command::new(&ffmpeg)
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=160x96:rate=12:d=1",
+                    "-an",
+                    "-c:v",
+                    "libx265",
+                    "-tag:v",
+                    "hvc1",
+                    "-x265-params",
+                    "pools=2:frame-threads=1",
+                    "-color_primaries",
+                    "smpte170m",
+                    "-color_trc",
+                    "bt709",
+                    "-colorspace",
+                    "bt470bg",
+                    "-color_range",
+                    "tv",
+                ])
+                .arg(path)
+                .output()?;
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let mut bytes = std::fs::read(&staged)?;
+        let matrix = bytes.windows(8).position(|b| b == b"colrnclc").unwrap() + 13;
+        bytes[matrix] = 6;
+        std::fs::write(&staged, &bytes)?;
+        assert!(super::super::verified_video_pair(&source, &staged, false).is_err());
+        align_staged_matrix(&staged, &staged)?;
+        assert_eq!(std::fs::read(&staged)?, bytes);
+        align_staged_matrix(&source, &staged)?;
+        bytes[matrix] = 5;
+        assert_eq!(std::fs::read(&staged)?, bytes);
+        super::super::verified_video_pair(&source, &staged, false)?;
+        Ok(())
     }
 
     #[test]
@@ -193,6 +357,33 @@ mod tests {
         assert_eq!(check(&atom(b"moof", &[])), Some(FRAGMENT));
         assert_eq!(check(&atom(b"mdat", &atom(b"moof", &[]))), None);
         assert_eq!(check(&[0, 0, 0, 1, 1, 1, 1, 1]), Some(INVALID));
+    }
+
+    #[test]
+    fn sample_description_only_accepts_one_zero_word_after_decoder_config() {
+        for (tag, config) in [(b"avc1", b"avcC"), (b"hvc1", b"hvcC")] {
+            let mut entry = vec![0; 78];
+            entry.extend(atom(config, &[1; 24]));
+            let inspect = |payload: &[u8]| {
+                walk(
+                    &mut io::Cursor::new(payload),
+                    0,
+                    payload.len() as u64,
+                    *b"stsd",
+                    &mut 16,
+                    None,
+                    &mut None,
+                )
+                .unwrap()
+            };
+            let padded = |suffix: &[u8]| atom(tag, &[entry.as_slice(), suffix].concat());
+            assert_eq!(inspect(&padded(&[0; 4])), None);
+            assert_eq!(inspect(&padded(&[0; 3])), Some(INVALID));
+            assert_eq!(inspect(&padded(&[0, 0, 0, 1])), Some(INVALID));
+            assert_eq!(inspect(&atom(tag, &[0; 82])), Some(INVALID));
+            assert_eq!(check(&[0; 4]), Some(INVALID));
+            assert_eq!(inspect(&padded(&atom(b"vexu", &[]))), Some(VIEWS));
+        }
     }
 
     #[test]

@@ -8,45 +8,226 @@ use std::path::Path;
 const XMP_HEADER: &[u8] = b"\x21\xff\x0bXMP DataXMP";
 const TERMINATOR: &[u8] = b"<?xpacket end=\"w\"?>";
 
+// GIF89a application extension. One copy before the trailer covers every identical
+// primary XMP block. Other readers keep seeing only the standard visible packet.
+const RECOVERY_HEADER: &[u8] = b"\x21\xff\x0bPEMIAXMP001";
+
+fn invalid() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        crate::UnifiedError::analysis_error(
+            "Invalid or conflicting GIF XMP recovery data. Original retained",
+        ),
+    )
+}
+
+fn validate_xml(mut bytes: &[u8], path: &Path) -> io::Result<()> {
+    if bytes.is_empty() || bytes.len() as u64 > super::MAX_XMP_PREVIEW_BYTES || bytes.contains(&0) {
+        return Err(invalid());
+    }
+    super::xmp_preview::validate(&mut bytes, path).map_err(|_| io::Error::other(DamagedGif))
+}
+
+fn visible_xml<'a>(block: &'a [u8], path: &Path) -> io::Result<&'a [u8]> {
+    let mut zone = Vec::with_capacity(258);
+    append_landing_zone(&mut zone);
+    let bytes = block
+        .strip_prefix(XMP_HEADER)
+        .and_then(|payload| payload.strip_suffix(zone.as_slice()))
+        .ok_or_else(|| io::Error::other(DamagedGif))?;
+    validate_xml(bytes, path)?;
+    Ok(bytes)
+}
+
+fn matching_xml<'a>(visible: &'a [u8], digest: &str, path: &Path) -> io::Result<Option<&'a [u8]>> {
+    for bytes in [Some(visible), visible.strip_suffix(TERMINATOR)]
+        .into_iter()
+        .flatten()
+    {
+        if blake3::hash(bytes).to_hex().as_str() == digest {
+            validate_xml(bytes, path)?;
+            return Ok(Some(bytes));
+        }
+    }
+    Ok(None)
+}
+
+// Each entry is a big-endian length and bytes. Zero references the visible XML,
+// MAX references it without the writer's optional terminal instruction.
+fn archive_payload(visible: &[u8], primary: &[u8], sidecar: &[u8]) -> io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    for xml in [primary, sidecar] {
+        let len = if visible == xml {
+            0
+        } else if visible.strip_suffix(TERMINATOR) == Some(xml) {
+            u32::MAX
+        } else {
+            u32::try_from(xml.len()).map_err(|_| invalid())?
+        };
+        body.extend(len.to_be_bytes());
+        if !matches!(len, 0 | u32::MAX) {
+            body.extend_from_slice(xml);
+        }
+    }
+    Ok(body)
+}
+
+fn recovery_block(mut prefix: blake3::Hasher, body: &[u8]) -> io::Result<Vec<u8>> {
+    let mut block = RECOVERY_HEADER.to_vec();
+    block.push(32);
+    block.extend_from_slice(prefix.update(body).finalize().as_bytes());
+    for chunk in body.chunks(255) {
+        block.push(u8::try_from(chunk.len()).map_err(|_| invalid())?);
+        block.extend_from_slice(chunk);
+    }
+    block.push(0);
+    Ok(block)
+}
+
+struct Archive {
+    primary: Vec<u8>,
+    sidecar: Vec<u8>,
+}
+
+fn read_recovery(
+    media: &[u8],
+    span: std::ops::Range<usize>,
+    visible: &[u8],
+    path: &Path,
+) -> io::Result<Archive> {
+    let mut input = media[span.clone()]
+        .strip_prefix(RECOVERY_HEADER)
+        .and_then(|data| data.strip_prefix(&[32]))
+        .ok_or_else(invalid)?;
+    let digest = input.split_off(..32).ok_or_else(invalid)?;
+    let mut body = Vec::new();
+    while let Some((&length, rest)) = input.split_first() {
+        input = rest;
+        if length == 0 {
+            break;
+        }
+        if body.len() as u64 + u64::from(length) > super::MAX_XMP_PREVIEW_BYTES * 2 + 8 {
+            return Err(invalid());
+        }
+        body.extend_from_slice(input.split_off(..usize::from(length)).ok_or_else(invalid)?);
+        if length != 255 && input != [0] {
+            return Err(invalid());
+        }
+    }
+    let binding = blake3::Hasher::new()
+        .update(&media[..span.start])
+        .update(&body)
+        .finalize();
+    if !input.is_empty() || binding.as_bytes() != digest {
+        return Err(invalid());
+    }
+    let mut bytes = body.as_slice();
+    let mut unpack = || -> io::Result<Vec<u8>> {
+        let len = u32::from_be_bytes(
+            bytes
+                .split_off(..4)
+                .ok_or_else(invalid)?
+                .try_into()
+                .map_err(|_| invalid())?,
+        );
+        let xml = match len {
+            0 => visible,
+            u32::MAX => visible.strip_suffix(TERMINATOR).ok_or_else(invalid)?,
+            _ => bytes
+                .split_off(..usize::try_from(len).map_err(|_| invalid())?)
+                .ok_or_else(invalid)?,
+        };
+        validate_xml(xml, path)?;
+        Ok(xml.to_vec())
+    };
+    let primary = unpack()?;
+    let sidecar = unpack()?;
+    if !bytes.is_empty() || body != archive_payload(visible, &primary, &sidecar)? {
+        return Err(invalid());
+    }
+    Ok(Archive { primary, sidecar })
+}
+
+struct Packets {
+    spans: Vec<std::ops::Range<usize>>,
+    archive: Option<Archive>,
+}
+
+fn packets(media: &[u8], path: &Path, trailer: usize) -> io::Result<Packets> {
+    let mut spans = Vec::new();
+    let mut recovery = None;
+    let mut duplicate = false;
+    let mut total = 0u64;
+    crate::media_meta_utils::scan_gif_applications(media, |vendor, span| {
+        if vendor != b"XMP DataXMP" && !vendor.starts_with(b"PEMIAXMP") {
+            return;
+        }
+        total = total.saturating_add(span.len() as u64);
+        if total > super::XMP_OVERLAY_MAX_BYTES {
+            return;
+        }
+        if vendor == b"XMP DataXMP" {
+            spans.push(span);
+        } else {
+            duplicate |= recovery.replace(span).is_some();
+        }
+    })?;
+    if total > super::XMP_OVERLAY_MAX_BYTES {
+        return Err(invalid());
+    }
+    let first = spans.first().map(|span| &media[span.clone()]);
+    if spans
+        .iter()
+        .skip(1)
+        .any(|span| Some(&media[span.clone()]) != first)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            crate::UnifiedError::analysis_error(
+                "conflicting embedded GIF XMP packets; originals retained",
+            ),
+        ));
+    }
+    let visible = first.map(|block| visible_xml(block, path)).transpose()?;
+    let archive = if let Some(span) = recovery {
+        if duplicate || span.end != trailer {
+            return Err(invalid());
+        }
+        Some(read_recovery(
+            media,
+            span,
+            visible.ok_or_else(invalid)?,
+            path,
+        )?)
+    } else {
+        None
+    };
+    Ok(Packets { spans, archive })
+}
+
+fn read_packets(path: &Path) -> io::Result<(Vec<u8>, Packets)> {
+    let mut media = Vec::new();
+    crate::io_utils::open_regular_nofollow(path)?.read_to_end(&mut media)?;
+    let layout = crate::media_meta_utils::verified_gif_layout(io::Cursor::new(&media), true)?;
+    let trailer = media
+        .len()
+        .checked_sub(layout.suffix_len + 1)
+        .filter(|&index| layout.frames > 0 && media[index] == b';')
+        .ok_or_else(invalid)?;
+    let parsed = packets(&media, path, trailer)?;
+    Ok((media, parsed))
+}
+
 pub(super) fn has_exact_packet(
     path: &Path,
     packet: &crate::pipeline::verification::FinalInputObservation,
 ) -> io::Result<bool> {
-    // Reproduce the writer's framing, including any required packet terminator.
-    let block = application_block(packet.path(), Some(packet.blake3()))?;
-    matches_block(path, |actual| actual == block)
-}
-
-fn matches_block(path: &Path, check: impl FnOnce(&[u8]) -> bool) -> io::Result<bool> {
-    let mut media = Vec::new();
-    crate::io_utils::open_regular_nofollow(path)?.read_to_end(&mut media)?;
-    let mut first = None;
-    let mut exact = true;
-    crate::media_meta_utils::scan_gif_headers_from_bytes(&media, |span| {
-        let current = &media[span];
-        exact &= *first.get_or_insert(current) == current;
-    })?;
-    Ok(exact && first.is_some_and(check))
+    packet.verify_unchanged()?;
+    has_packet_digest(path, packet.blake3())
 }
 
 pub(super) fn has_packet_digest(path: &Path, digest: &str) -> io::Result<bool> {
-    let mut zone = Vec::with_capacity(258);
-    append_landing_zone(&mut zone);
-    matches_block(path, |block| {
-        let Some(packet) = block
-            .strip_prefix(XMP_HEADER)
-            .and_then(|bytes| bytes.strip_suffix(zone.as_slice()))
-        else {
-            return false;
-        };
-        let matches = |mut bytes: &[u8]| {
-            crate::numeric_cast::usize_to_u64(bytes.len()) <= super::MAX_XMP_PREVIEW_BYTES
-                && blake3::hash(bytes).to_hex().as_str() == digest
-                && super::xmp_preview::validate(&mut bytes, path).is_ok()
-        };
-        // Only the writer's exact terminator may be absent from the source digest.
-        matches(packet) || packet.strip_suffix(TERMINATOR).is_some_and(matches)
-    })
+    Ok(crate::XmpMerger::recover_gif_sidecar(path, digest)?.is_some())
 }
 
 fn append_landing_zone(block: &mut Vec<u8>) {
@@ -79,11 +260,48 @@ fn application_block(path: &Path, expected: Option<&str>) -> io::Result<Vec<u8>>
     {
         block.extend_from_slice(TERMINATOR);
     }
+    if (block.len() - start) as u64 > super::MAX_XMP_PREVIEW_BYTES {
+        return Err(invalid());
+    }
     append_landing_zone(&mut block);
     Ok(block)
 }
 
 impl crate::XmpMerger {
+    /// Read a GIF sidecar by independent digest. A merged primary packet alone
+    /// cannot prove the presence of the submitted XML.
+    /// # Errors
+    /// Invalid or ambiguous framing, damaged packets and read failures are rejected.
+    pub fn recover_gif_sidecar(path: &Path, expected_digest: &str) -> io::Result<Option<Vec<u8>>> {
+        let (media, parsed) = read_packets(path)?;
+        if let Some(archive) = parsed.archive {
+            return Ok(
+                (blake3::hash(&archive.sidecar).to_hex().as_str() == expected_digest)
+                    .then_some(archive.sidecar),
+            );
+        }
+        let Some(span) = parsed.spans.first() else {
+            return Ok(None);
+        };
+        let visible = visible_xml(&media[span.clone()], path)?;
+        Ok(matching_xml(visible, expected_digest, path)?.map(<[u8]>::to_vec))
+    }
+
+    /// Extract the recovery extension's sidecar, if any. Its internal checksum
+    /// validates integrity only. Historical attribution needs an independent digest.
+    /// # Errors
+    /// Returns an error on invalid data or an incomplete read.
+    pub fn embedded_gif_sidecar(path: &Path) -> io::Result<Option<Vec<u8>>> {
+        Ok(read_packets(path)?.1.archive.map(|a| a.sidecar))
+    }
+
+    /// Recover the pre-merge primary XML, if recorded in the recovery extension.
+    /// # Errors
+    /// Returns an error on invalid data or an incomplete read.
+    pub fn original_gif_xmp(path: &Path) -> io::Result<Option<Vec<u8>>> {
+        Ok(read_packets(path)?.1.archive.map(|a| a.primary))
+    }
+
     pub(crate) fn write_gif_delivery(
         source: &Path,
         xmp: &Path,
@@ -111,7 +329,40 @@ impl crate::XmpMerger {
         let hash = blake3::Hasher::new()
             .update_reader(staged.reopen()?)?
             .finalize();
-        Ok(hash.to_hex().as_str() == output.blake3())
+        if hash.to_hex().as_str() == output.blake3() {
+            return Ok(true);
+        }
+
+        // Historical field-only overlays predate recovery data. Compare that exact
+        // representation for the report only. It cannot prove sidecar custody.
+        if output.metadata().len() >= staged.as_file().metadata()?.len() {
+            return Ok(false);
+        }
+        let mut data = Vec::new();
+        staged.reopen()?.read_to_end(&mut data)?;
+        let mut extension = None;
+        crate::media_meta_utils::scan_gif_applications(&data, |vendor, span| {
+            if vendor == b"PEMIAXMP001" {
+                extension = Some(span);
+            }
+        })?;
+        let Some(span) = extension else {
+            return Ok(false);
+        };
+        if Self::embedded_gif_sidecar(original.path())?.is_some() {
+            return Ok(false);
+        }
+        let layout = crate::media_meta_utils::verified_gif_layout(io::Cursor::new(&data), true)?;
+        data.drain(span);
+        if layout.checksums != 0 {
+            data.truncate(data.len() - layout.suffix_len);
+            let mut md5 = Md5::new();
+            md5.update(&data);
+            for record in crate::media_meta_utils::gif_checksums(md5, layout.checksums) {
+                data.extend(record);
+            }
+        }
+        Ok(blake3::hash(&data).to_hex().as_str() == output.blake3())
     }
 
     pub(crate) fn stage_gif_copy(
@@ -160,37 +411,18 @@ impl crate::XmpMerger {
         if layout.checksums != 0 {
             media.truncate(trailer + 1);
         }
-        let mut spans = Vec::new();
-        crate::media_meta_utils::scan_gif_headers_from_bytes(&media, |span| spans.push(span))?;
+        let Packets { mut spans, archive } = packets(&media, source, trailer)?;
         let mut block = application_block(xmp, Some(xmp_digest))?;
         if spans.is_empty() {
             spans.push(trailer..trailer);
         }
         let original = &media[spans[0].clone()];
-        if spans
-            .iter()
-            .skip(1)
-            .any(|span| &media[span.clone()] != original)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                crate::UnifiedError::analysis_error(
-                    "conflicting embedded GIF XMP packets; originals retained",
-                ),
-            ));
-        }
-        // Repacked GIF sub-block lengths can overwrite XML anywhere in a packet.
-        if !original.is_empty() {
-            let landing_zone = &block[block.len() - 258..];
-            let mut packet = original
-                .strip_prefix(XMP_HEADER)
-                .and_then(|payload| payload.strip_suffix(landing_zone))
-                .ok_or_else(|| io::Error::other(DamagedGif))?;
-            if packet.len() as u64 > super::MAX_XMP_PREVIEW_BYTES {
-                return Err(io::Error::other("GIF XMP exceeds the XML size limit"));
+        if let Some(existing) = archive {
+            // Never overwrite an earlier recovery packet to accommodate a new sidecar.
+            if blake3::hash(&existing.sidecar).to_hex().as_str() != xmp_digest {
+                return Err(invalid());
             }
-            super::xmp_preview::validate(&mut packet, source)
-                .map_err(|_| io::Error::other(DamagedGif))?;
+            block = original.to_vec();
         }
         let changes = original != block;
         if changes
@@ -201,14 +433,29 @@ impl crate::XmpMerger {
                 "GIF has signed provenance; original and XMP retained",
             ));
         }
+        let mut recovery = None;
         if changes && !original.is_empty() {
             let merged =
                 Self::combined_xmp_packet(xmp, source, xmp_digest).map_err(io::Error::other)?;
-            block = application_block(&merged, None)?;
+            let visible = application_block(&merged, None)?;
+            let sidecar =
+                matching_xml(visible_xml(&block, xmp)?, xmp_digest, xmp)?.ok_or_else(invalid)?;
+            recovery = Some(archive_payload(
+                visible_xml(&visible, &merged)?,
+                visible_xml(original, source)?,
+                sidecar,
+            )?);
+            block = visible;
         }
 
+        let extra = recovery.as_ref().map_or(0, |payload| {
+            let len = payload.len() as u64;
+            len + len.div_ceil(255) + RECOVERY_HEADER.len() as u64 + 34
+        });
         if changes
-            && (block.len() as u64).saturating_mul(spans.len() as u64)
+            && (block.len() as u64)
+                .saturating_mul(spans.len() as u64)
+                .saturating_add(extra)
                 > super::XMP_OVERLAY_MAX_BYTES
         {
             return Err(io::Error::other(
@@ -220,7 +467,7 @@ impl crate::XmpMerger {
         {
             let mut output = open_stage()?;
             let mut checksum = (layout.checksums > 0).then(Md5::new);
-            let mut write = |part: &[u8]| -> io::Result<()> {
+            let mut write = |expected: &mut blake3::Hasher, part: &[u8]| -> io::Result<()> {
                 output.write_all(part)?;
                 expected.update(part);
                 if let Some(md5) = &mut checksum {
@@ -228,14 +475,20 @@ impl crate::XmpMerger {
                 }
                 Ok(())
             };
-            write(if changes { b"GIF89a" } else { &media[..6] })?;
+            write(&mut expected, if changes { b"GIF89a" } else { &media[..6] })?;
             let mut cursor = 6;
             for span in spans {
-                write(&media[cursor..span.start])?;
-                write(&block)?;
+                write(&mut expected, &media[cursor..span.start])?;
+                write(&mut expected, &block)?;
                 cursor = span.end;
             }
-            write(&media[cursor..])?;
+            if let Some(body) = &recovery {
+                write(&mut expected, &media[cursor..trailer])?;
+                let extension = recovery_block(expected.clone(), body)?;
+                write(&mut expected, &extension)?;
+                cursor = trailer;
+            }
+            write(&mut expected, &media[cursor..])?;
             if let Some(md5) = checksum {
                 for suffix in crate::media_meta_utils::gif_checksums(md5, layout.checksums) {
                     output.write_all(&suffix)?;
@@ -243,10 +496,29 @@ impl crate::XmpMerger {
                 }
             }
         }
-        let actual = blake3::Hasher::new()
-            .update_reader(File::open(staged)?)?
-            .finalize();
-        if actual != expected.finalize() || !crate::media_meta_utils::is_verified_gif(staged)? {
+        let actual = if recovery.is_some() {
+            // Readback failures indicate a broken delivery, never a bad input to skip.
+            let (delivered, parsed) = read_packets(staged).map_err(io::Error::other)?;
+            let stored = parsed
+                .archive
+                .ok_or_else(|| io::Error::other("Missing staged GIF XMP recovery data"))?;
+            if stored.primary != visible_xml(original, source)?
+                || blake3::hash(&stored.sidecar).to_hex().as_str() != xmp_digest
+            {
+                return Err(io::Error::other(
+                    "Staged GIF XMP recovery data differs from the input",
+                ));
+            }
+            blake3::hash(&delivered)
+        } else {
+            if !crate::media_meta_utils::is_verified_gif(staged)? {
+                return Err(io::Error::other("Unverified staged GIF"));
+            }
+            blake3::Hasher::new()
+                .update_reader(File::open(staged)?)?
+                .finalize()
+        };
+        if actual != expected.finalize() {
             return Err(io::Error::other(
                 "staged GIF differs from the verified delivery",
             ));
@@ -267,6 +539,78 @@ mod tests {
         format!(
             r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" {fields}/></rdf:RDF></x:xmpmeta>"#
         )
+    }
+
+    #[test]
+    fn gif_xmp_recovery_binds_packets_and_refuses_tampering() -> io::Result<()> {
+        use crate::XmpMerger;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("still.gif");
+        let xmp = dir.path().join("still.xmp");
+        let xml = packet(r#"xmp:Rating="4""#);
+        fs::write(&xmp, &xml)?;
+        let block = application_block(&xmp, None)?;
+        let visible = visible_xml(&block, &xmp)?;
+        let prefix = [HEADER, FRAME, &block].concat();
+        let mut binding = blake3::Hasher::new();
+        binding.update(&prefix);
+        // A reference to a complete or exactly unframed visible packet costs four bytes.
+        assert_eq!(archive_payload(visible, visible, xml.as_bytes())?.len(), 8);
+        let raw = packet(r#"xmp:Label="original""#);
+        let digest = blake3::hash(raw.as_bytes()).to_hex();
+        let body = archive_payload(visible, visible, raw.as_bytes())?;
+        let extension = recovery_block(binding.clone(), &body)?;
+        let gif = [&prefix[..], &extension, b";"].concat();
+        fs::write(&path, &gif)?;
+        assert_eq!(
+            XmpMerger::recover_gif_sidecar(&path, &digest)?.as_deref(),
+            Some(raw.as_bytes())
+        );
+        assert_eq!(
+            XmpMerger::original_gif_xmp(&path)?.as_deref(),
+            Some(visible)
+        );
+        assert!(!has_packet_digest(
+            &path,
+            &blake3::hash(xml.as_bytes()).to_hex()
+        )?);
+        assert!(super::super::archive_xmp_matches(
+            &path,
+            &blake3::hash(&gif).to_hex(),
+            &digest
+        )?);
+        let check_rejected = |media: &[u8]| -> io::Result<()> {
+            fs::write(&path, media)?;
+            assert!(XmpMerger::recover_gif_sidecar(&path, &digest).is_err());
+            Ok(())
+        };
+        for offset in [13, prefix.len() + RECOVERY_HEADER.len() + 1, gif.len() - 4] {
+            let mut changed = gif.clone();
+            changed[offset] ^= 1;
+            check_rejected(&changed)?;
+        }
+        check_rejected(&[&prefix[..], &extension, &extension, b";"].concat())?;
+        check_rejected(&[&prefix[..], &extension, FRAME, b";"].concat())?;
+        check_rejected(&gif[..gif.len() - 2])?;
+        let mut malformed = body;
+        malformed[4..8].copy_from_slice(&u32::MAX.wrapping_sub(1).to_be_bytes());
+        check_rejected(
+            &[
+                &prefix[..],
+                &recovery_block(binding.clone(), &malformed)?,
+                b";",
+            ]
+            .concat(),
+        )?;
+        let substituted =
+            archive_payload(visible, visible, packet(r#"xmp:Rating="1""#).as_bytes())?;
+        fs::write(
+            &path,
+            [&prefix[..], &recovery_block(binding, &substituted)?, b";"].concat(),
+        )?;
+        assert!(!has_packet_digest(&path, &digest)?);
+        Ok(())
     }
 
     #[test]
@@ -372,9 +716,21 @@ mod tests {
         )?);
         let overlay = packet(r#"xmp:Rating="4" xmp:Label="overlay""#);
         embed(&first, &merged, &overlay)?;
-        // The merged fields are present, but the submitted XML cannot be recovered.
         let input = FinalInputObservation::capture(&sidecar)?;
-        assert!(!has_exact_packet(&merged, &input)?);
+        assert!(has_exact_packet(&merged, &input)?);
+        assert!(crate::XmpMerger::embedded_gif_sidecar(&first)?.is_none());
+        assert_eq!(
+            crate::XmpMerger::recover_gif_sidecar(&merged, input.blake3())?.as_deref(),
+            Some(overlay.as_bytes())
+        );
+        assert_eq!(
+            crate::XmpMerger::original_gif_xmp(&merged)?,
+            Some([original.as_bytes(), TERMINATOR].concat())
+        );
+        assert_eq!(
+            crate::XmpMerger::embedded_gif_sidecar(&merged)?.as_deref(),
+            Some(overlay.as_bytes())
+        );
         let copy = merged.with_extension("xmp");
         fs::copy(&sidecar, &copy)?;
         let adjacent = FinalInputObservation::capture(&copy)?;
@@ -385,7 +741,7 @@ mod tests {
             Some(&adjacent),
             false
         )?);
-        assert!(!crate::checkpoint::verify_cleanup_xmp(
+        assert!(crate::checkpoint::verify_cleanup_xmp(
             &first,
             &merged,
             &input,
@@ -400,10 +756,31 @@ mod tests {
         assert_eq!(scan.frame_count, 2);
         assert_eq!(spans.len(), 1);
         let xmp = &spans[0];
+        assert!(merged_bytes[xmp.end..].starts_with(RECOVERY_HEADER));
         assert_eq!(
-            [&merged_bytes[..xmp.start], &merged_bytes[xmp.end..]].concat(),
+            [
+                &merged_bytes[..xmp.start],
+                &merged_bytes[merged_bytes.len() - 4..]
+            ]
+            .concat(),
             raw
         );
+        let legacy = base.join("legacy.gif");
+        fs::write(&legacy, [&merged_bytes[..xmp.end], b";\0\r\n"].concat())?;
+        let paired = first.with_extension("xmp");
+        fs::copy(&sidecar, &paired)?;
+        let stored = FinalInputObservation::capture(&paired)?;
+        assert!(crate::XmpMerger::matches_gif_overlay(
+            &FinalInputObservation::capture(&first)?,
+            &stored,
+            &FinalInputObservation::capture(&legacy)?
+        )?);
+        assert!(!has_exact_packet(&legacy, &stored)?);
+        let repeated = base.join("repeat.gif");
+        embed(&merged, &repeated, &overlay)?;
+        assert_eq!(fs::read(&repeated)?, merged_bytes);
+        assert!(embed(&merged, &base.join("conflict.gif"), original).is_err());
+        fs::write(&sidecar, &overlay)?;
         let readback = Command::new("exiftool")
             .args([
                 "-s3",
@@ -470,7 +847,18 @@ mod tests {
         crate::media_meta_utils::scan_gif_headers_from_bytes(&data, |span| spans.push(span))?;
         assert_eq!(spans.len(), 2);
         let merged = &data[spans[0].clone()];
-        assert_eq!(data, gif(merged, merged));
+        let mut recovery = Vec::new();
+        crate::media_meta_utils::scan_gif_applications(&data, |vendor, span| {
+            if vendor == b"PEMIAXMP001" {
+                recovery.push(span);
+            }
+        })?;
+        assert_eq!(recovery.len(), 1);
+        let range = &recovery[0];
+        assert_eq!(
+            [&data[..range.start], &data[range.end..]].concat(),
+            gif(merged, merged)
+        );
         assert_ne!(merged, original);
         assert_ne!(merged, other);
         assert!(crate::media_meta_utils::gif_has_displayed_motion(&staged)?);
@@ -580,6 +968,10 @@ mod tests {
                 &blake3::hash(&output).to_hex(),
                 &blake3::hash(extra.as_bytes()).to_hex(),
             )?;
+            assert_eq!(
+                crate::XmpMerger::embedded_gif_sidecar(&merged)?.as_deref(),
+                Some(extra.as_bytes())
+            );
             let second = fs::read(merged)?;
             let (updated, suffix) = second.split_at(second.len() - 16);
             assert_ne!(body, updated);

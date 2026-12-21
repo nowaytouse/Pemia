@@ -472,8 +472,7 @@ fn skipped_with_fallback(
     message: &str,
     reason_id: &str,
 ) -> Result<TaskResult> {
-    TaskResult::skipped_with_fallback(input, options, message, reason_id)
-        .map_err(|e| VidQualityError::ConversionError(e.to_string()))
+    skipped_with_fallback_owned(input, options, message.to_owned(), reason_id.to_owned())
 }
 
 fn skipped_with_fallback_owned(
@@ -482,8 +481,9 @@ fn skipped_with_fallback_owned(
     message: String,
     reason_id: String,
 ) -> Result<TaskResult> {
+    // Failure to preserve a skipped original must not be classified as a codec refusal.
     TaskResult::skipped_with_fallback_owned(input, options, message, reason_id)
-        .map_err(|e| VidQualityError::ConversionError(e.to_string()))
+        .map_err(VidQualityError::from)
 }
 
 fn failed_with_fallback(
@@ -885,13 +885,7 @@ pub fn is_high_quality_animated(width: u32, height: u32) -> bool {
 }
 
 fn skipped_already_processed(input: &Path, options: &ConvertOptions) -> Result<TaskResult> {
-    foundation::TaskResult::skipped_with_fallback(
-        input,
-        options,
-        "Skipped: Already processed",
-        "duplicate",
-    )
-    .map_err(|e| VidQualityError::ConversionError(e.to_string()))
+    skipped_with_fallback(input, options, "Skipped: Already processed", "duplicate")
 }
 
 fn skipped_output_exists(input: &Path, output: &Path) -> Result<TaskResult> {

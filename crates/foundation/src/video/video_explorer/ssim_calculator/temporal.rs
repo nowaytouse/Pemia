@@ -277,7 +277,11 @@ fn measure(
     let report =
         std::fs::File::open(dir.path().join("vmaf.json")).context("Missing final VMAF report")?;
     let (mean, harmonic, n) = super::vmaf_scores(BufReader::new(report))?;
-    ensure!(count.div_ceil(step) == n, "Incomplete VMAF frame coverage");
+    let expected = count.div_ceil(step);
+    ensure!(
+        expected == n,
+        "Incomplete VMAF frame coverage: measured {n}, expected {expected} from {count} frame pairs at step {step}"
+    );
     result.mean = Some(mean);
     result.harmonic = Some(harmonic);
     result.chroma = chroma;

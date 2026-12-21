@@ -25,6 +25,8 @@ In **Advanced VID**, enable **Try GIF recovery** to repair rejected animations, 
 
 History keeps repair size changes separate from compression savings. A repair can add bytes. With **Delete source files** enabled, Pemia rebuilds the GIF from the current source and checks the delivered bytes, metadata and companions before removing the source. Photos also requires a fresh match against the original in the selected library. Failed checks keep the source. A field merge alone never authorizes removal of an XMP sidecar.
 
+When a GIF already has XMP, Pemia merges the visible fields and stores the two original packets in a GIF application extension when needed. Archive Health can compare the embedded sidecar with a separate reference. Older field-only merges cannot recover missing bytes. Other editors may discard the extension when resaving a GIF.
+
 **Meme mode (AVIF)** creates stills for sharing and clears removable EXIF, XMP and IPTC metadata. Keep the originals for archiving.
 
 ## Check the result

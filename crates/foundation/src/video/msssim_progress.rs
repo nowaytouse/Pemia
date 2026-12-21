@@ -35,12 +35,12 @@ impl Monitor {
 
     pub fn update_from_line(&self, line: &str) -> Option<u32> {
         let val = line.strip_prefix("out_time_us=")?;
-        let time_us = match val.parse::<u64>() {
-            Ok(time_us) => time_us,
+        let time_us = match crate::video_explorer::ffmpeg_progress_time_us(val) {
+            Ok(time_us) => time_us?,
             Err(err) => {
                 crate::media_conversion_gate::delivery_progress_batch_audit(
                     "msssim_progress_time_parse_failed",
-                    format!("failed to parse MS-SSIM progress out_time_us {val:?}: {err}"),
+                    format!("failed to parse MS-SSIM progress out_time_us: {err}"),
                 );
                 return None;
             }
@@ -247,6 +247,18 @@ mod tests {
 
         let progress = monitor.update_from_line("frame=100");
         assert_eq!(progress, None);
+    }
+
+    #[test]
+    fn ffmpeg_progress_missing_timestamp_preserves_last_metric_position() {
+        let monitor = Monitor::new(4.0, 100);
+        assert_eq!(monitor.update_from_line("out_time_us=N/A"), None);
+        assert_eq!(monitor.update_from_line("out_time_us=1000000"), Some(25));
+        for line in ["out_time_us=N/A", "out_time_us=-33333"] {
+            assert_eq!(monitor.update_from_line(line), None);
+            assert_eq!(monitor.current_progress(), Some(25));
+        }
+        assert_eq!(monitor.update_from_line("out_time_us=4000000"), Some(100));
     }
 
     #[test]

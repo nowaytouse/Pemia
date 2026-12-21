@@ -147,6 +147,9 @@ fn task_result_to_conversion_output(
                 1.0_f64
             };
             (size, ratio)
+        } else if Path::new(&output_path) == input {
+            // In-place retention and Photos-incompatible skips create no output.
+            (0, 1.0)
         } else {
             foundation::media_conversion_gate::delivery_pipeline_batch_audit(
                 "animated_task_skip_missing_output_size",
@@ -411,7 +414,7 @@ fn commit_video_candidate(
     source: &Path,
     static_fallback: bool,
     strategy: &ConversionStrategy,
-) -> std::io::Result<VideoCommit> {
+) -> Result<VideoCommit> {
     let policy = foundation::exploration_policy::SizePolicy::strict_or_allow_growth(
         config.allow_size_tolerance(),
         foundation::exploration_policy::configured_size_tolerance_bytes(),
@@ -424,7 +427,10 @@ fn commit_video_candidate(
         policy,
         |candidate| {
             foundation::image::special_media::verify_delivery(source, candidate, static_fallback)
-                .map_err(std::io::Error::other)?;
+                .map_err(|error| match error.downcast::<VidQualityError>() {
+                Ok(rejected) => std::io::Error::new(std::io::ErrorKind::InvalidData, rejected),
+                Err(other) => std::io::Error::other(other),
+            })?;
             if strategy.lossless && strategy.target != TargetVideoFormat::Gif {
                 foundation::image::vid_delivery::advanced::verify_lossless_samples(
                     source, candidate,
@@ -434,6 +440,9 @@ fn commit_video_candidate(
             Ok(())
         },
     )
+    // Only typed, pre-publication rejections are file-local. A write or sync
+    // failure may leave publication uncertain and must stop the batch.
+    .map_err(VidQualityError::from)
 }
 
 fn video_payload_fits(
@@ -447,7 +456,9 @@ fn video_payload_fits(
     {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "Missing video payload or changed audio presence. Original retained",
+            VidQualityError::analysis_error(
+                "Missing video payload or changed audio presence. Original retained",
+            ),
         ));
     }
     Ok(policy.fits(delivered.pure_media_size(), original.pure_media_size()))
@@ -2163,7 +2174,7 @@ ignored: false,
     };
 
     // Verify temp file exists before commit
-    if !temp_path.exists() {
+    if !temp_path.try_exists()? {
         foundation::media_conversion_gate::delivery_api_path_fallback_audit(
             "temp_missing_before_commit",
             input,
@@ -2185,15 +2196,7 @@ ignored: false,
         input,
         static_fallback,
         &strategy,
-    )
-    .map_err(|e| {
-        VidQualityError::ConversionError(format!(
-            "Commit failed: {} (temp: {}, output: {})",
-            e,
-            temp_path.display(),
-            output_path.display()
-        ))
-    })? {
+    )? {
         VideoCommit::Published(size) => size,
         VideoCommit::SizeRejected(reason) => return keep_original(&reason),
         VideoCommit::Existing => {
@@ -2595,8 +2598,41 @@ mod tests {
         assert!(!video_payload_fits(source, larger, strict).unwrap());
         let allowance = SizePolicy::AllowGrowth { max_extra_bytes: 1 };
         assert!(video_payload_fits(source, larger, allowance).unwrap());
-        assert!(video_payload_fits(source, media(800, 0, 1200), allowance).is_err());
-        assert!(video_payload_fits(source, media(0, 100, 1200), allowance).is_err());
+        for invalid in [media(800, 0, 1200), media(0, 100, 1200)] {
+            let error = video_payload_fits(source, invalid, allowance).unwrap_err();
+            assert!(matches!(
+                VidQualityError::from(error),
+                VidQualityError::AnalysisError(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn video_commit_keeps_unclassified_io_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("empty.mov");
+        let output = dir.path().join("output.mov");
+        std::fs::write(&staged, []).unwrap();
+        let result = commit_video_candidate(
+            &staged,
+            &output,
+            &ConversionConfig::default(),
+            &dir.path().join("source.mov"),
+            false,
+            &ConversionStrategy {
+                target: TargetVideoFormat::HevcMov,
+                reason: String::new(),
+                command: String::new(),
+                preserve_audio: true,
+                crf: 18.0,
+                lossless: false,
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(VidQualityError::IoError(err)) if err.kind() == std::io::ErrorKind::InvalidData
+        ));
+        assert!(!output.exists());
     }
 
     const MINIMAL_TRANSPARENT_LOOP_GIF: &[u8] = &[

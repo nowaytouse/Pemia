@@ -125,7 +125,7 @@ fn contract_nuclear_repair_exiftool_argv_locked() {
 #[test]
 fn contract_jxl_source_metadata_copy_excludes_orientation() {
     let mut builder = crate::ExiftoolBuilder::new();
-    append_source_metadata_copy_args(&mut builder, Path::new("src.jpg"), true).unwrap();
+    append_source_metadata_copy_args(&mut builder, Path::new("src.jpg"), "jxl").unwrap();
     builder.input(Path::new("dst.jxl"));
     let args: Vec<String> = builder
         .build()

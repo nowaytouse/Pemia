@@ -163,7 +163,7 @@ fn additional_png_text_fields(path: &std::path::Path) -> std::io::Result<Vec<(St
     Ok(fields.into_iter().collect())
 }
 
-// JXL has no PNG text chunks. Use writable XMP properties for equivalent data.
+// JXL and GIF have no PNG text chunks. Use writable XMP properties for equivalent data.
 const PNG_TO_XMP: &[(&str, &str)] = &[
     ("PNG:CreationTime", "XMP-xmp:CreateDate"),
     ("PNG:Software", "XMP-xmp:CreatorTool"),

@@ -415,10 +415,21 @@ pub fn scan_gif_headers(path: &Path) -> std::io::Result<GifHeaderScan> {
     scan_gif_headers_from_bytes(&std::fs::read(path)?, |_| {})
 }
 
-#[allow(clippy::too_many_lines, reason = "Sequential GIF block reader")]
 pub(crate) fn scan_gif_headers_from_bytes(
     buf: &[u8],
     mut on_xmp: impl FnMut(std::ops::Range<usize>),
+) -> std::io::Result<GifHeaderScan> {
+    scan_gif_applications(buf, |vendor, span| {
+        if vendor == b"XMP DataXMP" {
+            on_xmp(span);
+        }
+    })
+}
+
+#[allow(clippy::too_many_lines, reason = "Sequential GIF block reader")]
+pub(crate) fn scan_gif_applications(
+    buf: &[u8],
+    mut on_application: impl FnMut(&[u8], std::ops::Range<usize>),
 ) -> std::io::Result<GifHeaderScan> {
     let n = buf.len();
 
@@ -523,9 +534,7 @@ pub(crate) fn scan_gif_headers_from_bytes(
                                 }
                             }
                         }
-                        if vendor_bytes == b"XMP DataXMP" {
-                            on_xmp(start..pos);
-                        }
+                        on_application(vendor_bytes, start..pos);
                     }
                     crate::constants::GIF_BLOCK_GRAPHICS_CONTROL_EXTENSION => {
                         if size != 4 || buf.get(pos + 7) != Some(&0) {

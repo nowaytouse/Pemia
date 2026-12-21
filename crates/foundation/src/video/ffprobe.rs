@@ -386,6 +386,17 @@ fn validate_probe_target(path: &Path) -> Result<(), FFprobeError> {
     Ok(())
 }
 
+#[cfg(unix)]
+pub(crate) fn align_staged_matrix(source: &Path, candidate: &Path) -> io::Result<()> {
+    if candidate
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mov"))
+    {
+        movie::align_staged_matrix(source, candidate)?;
+    }
+    Ok(())
+}
+
 /// Runs `FFprobe` with `JSON` output for detailed media analysis.
 ///
 /// Executes `FFprobe` with comprehensive options to extract format,
@@ -1901,9 +1912,13 @@ pub(crate) fn verified_video_pair(
     let (after, reason, delivered) =
         dst_inventory.map_err(|_| anyhow::anyhow!("Output stream probe failed"))??;
     if let Some(reason) = reason {
-        anyhow::bail!("Invalid output presentation or track structure: {reason}");
+        return Err(crate::UnifiedError::analysis_error(format!(
+            "Invalid output presentation or track structure: {reason}"
+        ))
+        .into());
     }
-    verify_declared_video_color(&original, &delivered)?;
+    verify_declared_video_color(&original, &delivered)
+        .map_err(|error| crate::UnifiedError::analysis_error(error.to_string()))?;
     let src = track_layout(&original);
     let dst = track_layout(&delivered);
     anyhow::ensure!(

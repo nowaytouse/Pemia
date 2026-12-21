@@ -414,10 +414,11 @@ pub(super) fn png_text_schema(extra: &[(String, String)]) -> io::Result<tempfile
 fn append_source_metadata_copy_args(
     builder: &mut crate::ExiftoolBuilder,
     src: &Path,
-    is_jxl_output: bool,
+    dst_ext: &str,
 ) -> io::Result<()> {
     builder.tags_from_file(src);
-    if is_jxl_output {
+    let is_jxl_output = dst_ext.eq_ignore_ascii_case("jxl");
+    if is_jxl_output || dst_ext.eq_ignore_ascii_case("gif") {
         use crate::image::format_detect::{FormatKind, detect_true_format};
         if let Ok(
             format @ (FormatKind::Png
@@ -426,6 +427,7 @@ fn append_source_metadata_copy_args(
             | FormatKind::Bmp
             | FormatKind::Tiff),
         ) = detect_true_format(src)
+            && (is_jxl_output || format == FormatKind::Png)
         {
             // Rebuilding a sparse ExifIFD must not invent version, components or color tags.
             builder.arg("-api").arg("NoMandatory=1");
@@ -481,7 +483,7 @@ fn append_jxl_metadata_rehydrate_without_orientation_args(
         .arg("-api")
         .arg("LargeFileSupport=1")
         .overwrite_original();
-    append_source_metadata_copy_args(builder, src, true)?;
+    append_source_metadata_copy_args(builder, src, "jxl")?;
     if copy_icc_profile {
         builder.arg("-ICC_Profile<ICC_Profile");
     }
@@ -512,7 +514,7 @@ fn append_nuclear_repair_exiftool(
         .arg("-all:all")
         .arg(crate::constants::EXIFTOOL_ARG_UNSAFE)
         .arg(crate::constants::EXIFTOOL_ARG_ICC_PROFILE);
-    append_source_metadata_copy_args(builder, src, dst_ext.eq_ignore_ascii_case("jxl"))?;
+    append_source_metadata_copy_args(builder, src, dst_ext)?;
     builder.arg(crate::constants::EXIFTOOL_ARG_ICC_PROFILE);
     Ok(())
 }
@@ -769,7 +771,7 @@ fn preserve_internal_core(src: &Path, dst: &Path) -> io::Result<()> {
         Vec::new()
     };
     if packets.is_empty() {
-        append_source_metadata_copy_args(&mut builder, src, is_jxl_output)?;
+        append_source_metadata_copy_args(&mut builder, src, &ext)?;
         if matches!(ext.as_str(), "mp4" | "mov") {
             // ftyp is owned by the destination muxer. Copying it as text also
             // creates three synthetic Keys tags unrelated to the real brand.

@@ -2821,7 +2821,11 @@ impl FineTuneEncoder<'_> {
         self.configure_video(builder, crf, encode_preset);
         self.configure_probe_metadata(builder);
         Self::append_filter_args(builder, vf_for_encode);
-        self.configure_timeline(builder);
+        super::EncodeMediaProfile {
+            pts_integrity: self.pts_integrity,
+            is_animated: self.animated_input.is_animated_like(),
+        }
+        .configure_timeline(builder, vf_for_encode);
         self.configure_audio(builder);
         self.configure_subtitles(builder);
     }
@@ -2938,18 +2942,6 @@ impl FineTuneEncoder<'_> {
         }
     }
 
-    fn configure_timeline(&self, builder: &mut crate::ffmpeg_builder::FfmpegBuilder) {
-        if self.pts_integrity == crate::ffprobe_json::PtsIntegrity::Broken {
-            builder.arg("-fps_mode").arg("vfr");
-        } else {
-            builder.arg("-fps_mode").arg("passthrough");
-        }
-
-        if self.animated_input.is_animated_like() {
-            builder.arg("-video_track_timescale").arg("1000");
-        }
-    }
-
     fn configure_audio(&self, builder: &mut crate::ffmpeg_builder::FfmpegBuilder) {
         if self.stream_mapping == StreamMappingMode::ImageOnly {
             builder.codec_audio("none");
@@ -3014,9 +3006,7 @@ impl FineTuneEncoder<'_> {
         };
 
         let reader = BufReader::new(stdout);
-        let mut last_fps = 0.0_f64;
-        let mut last_speed = String::new();
-        let mut last_time_us = 0_i64;
+        let mut progress = super::FfmpegProgressState::default();
         let progress_duration_secs = self.progress_duration_secs(apply_segment_vf);
 
         for line in reader.lines() {
@@ -3031,37 +3021,13 @@ impl FineTuneEncoder<'_> {
                 }
             };
 
-            if let Some(val) = line.strip_prefix("out_time_us=") {
-                match val.parse::<i64>() {
-                    Ok(time_us) => last_time_us = time_us,
-                    Err(err) => crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
-                        "explore_gpu_crf",
-                        format!("failed to parse ffmpeg out_time_us token {val:?}: {err}"),
-                    ),
-                }
-                continue;
-            }
-            if let Some(val) = line.strip_prefix("fps=") {
-                match val.parse::<f64>() {
-                    Ok(fps) => last_fps = fps,
-                    Err(err) => crate::media_conversion_gate::explore_gpu_coarse_explore_audit(
-                        "explore_gpu_crf",
-                        format!("failed to parse ffmpeg fps token {val:?}: {err}"),
-                    ),
-                }
-                continue;
-            }
-            if let Some(val) = line.strip_prefix("speed=") {
-                last_speed = val.trim().to_string();
-                continue;
-            }
-            if line == "progress=continue" || line == "progress=end" {
+            if let Some(time_us) = progress.update_from_line(&line) {
                 self.print_progress_line(
                     crf,
                     progress_duration_secs,
-                    last_time_us,
-                    last_fps,
-                    &last_speed,
+                    time_us,
+                    progress.fps,
+                    &progress.speed,
                 );
             }
         }
@@ -3084,11 +3050,12 @@ impl FineTuneEncoder<'_> {
         &self,
         crf: f32,
         progress_duration_secs: f64,
-        last_time_us: i64,
+        last_time_us: u64,
         last_fps: f64,
         last_speed: &str,
     ) {
-        let current_secs = crate::numeric_cast::i64_to_f64(last_time_us) / 1_000_000.0_f64;
+        let current_secs = crate::numeric_cast::u64_to_f64(last_time_us)
+            / crate::constants::MICROSECONDS_PER_SECOND;
         if progress_duration_secs > 0.0_f64 {
             let pct = (current_secs / progress_duration_secs * 100.0).min(100.0);
             let stage = format!(

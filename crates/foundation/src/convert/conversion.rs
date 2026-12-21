@@ -551,7 +551,7 @@ impl TaskResult {
     fn copy_original_for_fallback(
         input: &Path,
         options: &ConvertOptions,
-        _phase: &str,
+        outcome: Outcome,
     ) -> anyhow::Result<Option<PathBuf>> {
         if options.should_copy_original_on_skip(input) {
             crate::smart_file_copier::copy_on_skip_or_fail(
@@ -564,18 +564,24 @@ impl TaskResult {
                 crate::infra::static_logs::messages::MSG_CONVERSION_FALLBACK_FAIL
                     .replace("{}", &input.display().to_string())
             })
+        } else if outcome == Outcome::Skipped
+            && options.output_dir.is_some()
+            && !options.in_place()
+            && std::env::var_os("PEMIA_ADVANCED_PHOTOS").is_none()
+        {
+            // Apple compatibility restricts conversion and Photos admission. A local
+            // output tree still needs the rejected original and its exact sidecars.
+            crate::smart_file_copier::copy_original_on_skip(
+                input,
+                options.output_dir.as_deref(),
+                options.base_dir.as_deref(),
+            )
         } else {
             crate::media_conversion_gate::apple_compat_fallback_audit(
                 "apple_compat_no_copy_on_skip",
                 input,
-                "not copying original on skip; using slower re-encode",
+                "incompatible original retained at source",
             );
-            if options.verbose() {
-                crate::log_hint!(
-                    crate::infra::static_logs::messages::LABEL_CONVERSION,
-                    crate::infra::static_logs::messages::APPLE_COMPAT_NOT_COPYING_DETAILED
-                );
-            }
             Ok(None)
         }
     }
@@ -824,7 +830,7 @@ impl TaskResult {
                     .replace("{}", &input.display().to_string())
             })?
             .len();
-        let copied_dest = Self::copy_original_for_fallback(input, options, "skip")?;
+        let copied_dest = Self::copy_original_for_fallback(input, options, Outcome::Skipped)?;
         let copied_size = copied_dest
             .as_ref()
             .map(|p| {
@@ -895,7 +901,7 @@ impl TaskResult {
                     .replace("{}", &input.display().to_string())
             })?
             .len();
-        let copied_dest = Self::copy_original_for_fallback(input, options, "failure")?;
+        let copied_dest = Self::copy_original_for_fallback(input, options, Outcome::Failed)?;
         let copied_size = copied_dest
             .as_ref()
             .map(|p| {
@@ -2015,6 +2021,12 @@ pub fn commit_temp_to_output_with_metadata_checked(
         if preserve_codec_embedded_metadata && let Some(source) = original {
             prepare_reconstructible_jxl_candidate(source, candidate)?;
         } else {
+            #[cfg(unix)]
+            if let Some(source) = original
+                && temp != output
+            {
+                crate::ffprobe::align_staged_matrix(source, candidate)?;
+            }
             prepare_output_metadata(candidate, original, pixel_audit_already_done, false)?;
             if let Some(source) = original {
                 audit_lossless_jxl_samples_for_delivery(source, candidate)?;
@@ -5247,6 +5259,56 @@ mod tests {
             result.optimization_outcome,
             Some(crate::exploration_policy::ExplorationOutcome::PreservedSource)
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn apple_webp_skip_copies_original_and_xmp_only_locally() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let base = root.path().join("source");
+        let input = base.join("nested/loop.webp");
+        let sidecar = input.with_added_extension("xmp");
+        let media = crate::image_formats::webp::synthetic_two_frame_animated_webp_for_test();
+        let packet = b"<x:xmpmeta xmlns:x='adobe:ns:meta/'/>";
+        fs::create_dir_all(input.parent().unwrap())?;
+        fs::write(&input, &media)?;
+        fs::write(&sidecar, packet)?;
+        let output = root.path().join("output");
+        let dest = output.join("nested/loop.webp");
+        let options = ConvertOptions {
+            flags: ConvertFlags::APPLE_COMPAT,
+            base_dir: Some(base),
+            output_dir: Some(output),
+            ..Default::default()
+        };
+        let skip = || {
+            TaskResult::skipped_with_fallback(
+                &input,
+                &options,
+                "No smaller GIF",
+                "size_increase_beyond_tolerance",
+            )
+        };
+        {
+            let _photos = crate::common_utils::EnvGuard::set("PEMIA_ADVANCED_PHOTOS", "1");
+            let result = skip()?;
+            assert_eq!(result.outcome(), Outcome::Skipped);
+            assert_eq!(result.output_size, None);
+            assert!(!dest.exists());
+            assert!(!dest.with_added_extension("xmp").exists());
+        }
+        let result = skip()?;
+        assert_eq!(result.outcome(), Outcome::Skipped);
+        assert_eq!(result.output_path, Some(dest.display().to_string()));
+        assert_eq!(result.output_size, Some(fs::metadata(&input)?.len()));
+        assert_eq!(fs::read(&dest)?, media);
+        assert_eq!(fs::read(dest.with_added_extension("xmp"))?, packet);
+        fs::write(&dest, b"other")?;
+        assert!(skip().is_err());
+        assert_eq!(fs::read(&dest)?, b"other");
+        assert_eq!(fs::read(input)?, media);
+        assert_eq!(fs::read(sidecar)?, packet);
+        Ok(())
     }
 
     #[test]
