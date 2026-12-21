@@ -941,6 +941,11 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
     }
 
     private func reasonText(_ value: String) -> String {
+        if value == "movie_aac_config_sample" {
+            return text("Duplicate AAC configuration. Preview skips repair. Run Advanced VID with “Try GIF or AAC repair” to check this MP4.",
+                        "首个 AAC 样本重复音轨配置。预览不执行修复。请在高级 VID 勾选「尝试修复 GIF 或 AAC」后运行，核验此 MP4 能否修复。",
+                        "先頭の AAC サンプルが音声設定と重複しています。プレビューでは修復しません。詳細 VID で「GIF または AAC の修復を試す」を選び、実行時にこの MP4 を検証してください。")
+        }
         if movieProbeReasons.contains(value) || imageProbeReasons.contains(value) || value == "gif_unknown_block" {
             return localized("history.file_failure.reason." + value)
         }

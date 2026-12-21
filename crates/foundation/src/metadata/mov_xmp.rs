@@ -42,7 +42,7 @@ impl crate::XmpMerger {
         Self::mov_delivery_digest(movie, source_digest, &atom)
     }
 
-    fn mov_xmp_atom(source: &Path, xmp: &Path, xmp_digest: &str) -> io::Result<Vec<u8>> {
+    pub(crate) fn mov_xmp_atom(source: &Path, xmp: &Path, xmp_digest: &str) -> io::Result<Vec<u8>> {
         crate::xmp_merger::check_mov_xmp_append(source).map_err(io::Error::other)?;
         if let Some(reason) =
             crate::image::special_media::sidecar_reason(xmp).map_err(io::Error::other)?

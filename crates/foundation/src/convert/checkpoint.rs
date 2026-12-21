@@ -1573,7 +1573,7 @@ pub fn verify_output_integrity(output: &Path, min_size: u64) -> Result<(), Strin
 /// Returns an error if the source file does not exist, is not a regular file,
 /// or is protected.
 pub fn safe_delete_original(input: &Path, output: &Path, min_output_size: u64) -> io::Result<()> {
-    safe_delete_original_checked(input, output, min_output_size, None)
+    safe_delete_original_checked(input, output, min_output_size, None, || Ok(()))
 }
 
 /// Delete only while the caller's already verified source and output observations remain current.
@@ -1589,7 +1589,28 @@ pub fn safe_delete_original_observed(
             "delete proof paths differ from the observed files",
         ));
     }
-    safe_delete_original_checked(input, output, min_output_size, Some((source, delivery)))
+    safe_delete_original_checked(
+        input,
+        output,
+        min_output_size,
+        Some((source, delivery)),
+        || Ok(()),
+    )
+}
+
+/// Complete the library check after slow local decoding, before the final file rechecks.
+pub(crate) fn delete_after_custody_check(
+    source: &crate::pipeline::verification::FinalInputObservation,
+    delivery: &crate::pipeline::verification::FinalInputObservation,
+    check: impl FnOnce() -> anyhow::Result<()>,
+) -> io::Result<()> {
+    safe_delete_original_checked(
+        source.path(),
+        delivery.path(),
+        1,
+        Some((source, delivery)),
+        || check().map_err(io::Error::other),
+    )
 }
 
 /// Verify that the delivery preserves a source XMP packet before import and
@@ -1633,6 +1654,7 @@ fn safe_delete_original_checked(
         &crate::pipeline::verification::FinalInputObservation,
         &crate::pipeline::verification::FinalInputObservation,
     )>,
+    check_custody: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     use crate::pipeline::verification::FinalInputObservation;
 
@@ -1679,6 +1701,7 @@ fn safe_delete_original_checked(
         expected_delivery.verify_unchanged()?;
     }
     if let Some(proof) = verify_strict_delete_proof(input, output)? {
+        check_custody()?;
         source.verify_unchanged()?;
         delivery.verify_unchanged()?;
         if let Some((expected_source, expected_delivery)) = expected {
@@ -1744,6 +1767,7 @@ fn safe_delete_original_checked(
     } else {
         None
     };
+    check_custody()?;
     source.verify_unchanged()?;
     delivery.verify_unchanged()?;
     if crate::metadata::find_xmp_and_aae(input)? != companions

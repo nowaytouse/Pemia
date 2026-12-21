@@ -12,6 +12,8 @@ const CONFIG: [u8; 2] = [0x12, 0x10];
 const END: [u8; 2] = [0xe0, 0];
 
 fn evidence(source: &Path) -> Result<(u64, u64)> {
+    // A byte repair must never invalidate a provenance signature or an unbounded box.
+    crate::xmp_merger::check_mov_xmp_append(source)?;
     let info =
         first_aac_config_sample(source, true).context("No redundant AAC configuration sample")?;
     let track = &info["streams"][0];
@@ -30,13 +32,17 @@ fn evidence(source: &Path) -> Result<(u64, u64)> {
     Ok((offset, count))
 }
 
-fn expected_digest(mut file: std::fs::File, offset: u64) -> Result<blake3::Hash> {
+fn expected_digest(mut file: std::fs::File, offset: u64, trailer: &[u8]) -> Result<blake3::Hash> {
     let mut hash = blake3::Hasher::new();
     hash.update_reader(Read::by_ref(&mut file).take(offset))?;
     let mut bytes = [0; 2];
     file.read_exact(&mut bytes)?;
     ensure!(bytes == CONFIG, "Unexpected AAC configuration bytes");
-    Ok(hash.update(&END).update_reader(file)?.finalize())
+    Ok(hash
+        .update(&END)
+        .update_reader(file)?
+        .update(trailer)
+        .finalize())
 }
 
 fn playback(path: &Path, decoder: &str, strict: bool, count: u64) -> Result<blake3::Hash> {
@@ -103,14 +109,14 @@ fn playback(path: &Path, decoder: &str, strict: bool, count: u64) -> Result<blak
     Ok(blake3::hash(output.stdout.as_bytes()))
 }
 
-fn verify(source: &Path, copy: &Path, offset: u64, count: u64) -> Result<()> {
-    let expected = expected_digest(open_regular_nofollow(source)?, offset)?;
+fn verify(source: &Path, copy: &Path, offset: u64, count: u64, trailer: &[u8]) -> Result<()> {
+    let expected = expected_digest(open_regular_nofollow(source)?, offset, trailer)?;
     let actual = blake3::Hasher::new()
         .update_reader(open_regular_nofollow(copy)?)?
         .finalize();
     ensure!(
         expected == actual,
-        "Movie bytes differ beyond the AAC correction"
+        "Movie bytes differ beyond the AAC correction and verified XMP"
     );
     ensure!(
         super::hvc1_container(copy)?.is_some(),
@@ -143,8 +149,33 @@ fn verify(source: &Path, copy: &Path, offset: u64, count: u64) -> Result<()> {
 /// # Errors
 /// Rejects missing decoder evidence, changes to other bytes, or a different timeline.
 pub fn verify_aac_config_copy(source: &Path, copy: &Path) -> Result<()> {
+    verify_aac_delivery(source, copy, None)
+}
+
+/// Verify the complete playback timeline and an optional byte-exact XMP append.
+///
+/// # Errors
+/// Refuses any other change, unreadable media, or incomplete decoder evidence.
+pub fn verify_aac_delivery(
+    source: &Path,
+    copy: &Path,
+    embedded: Option<&crate::pipeline::verification::FinalInputObservation>,
+) -> Result<()> {
     let (offset, count) = evidence(source)?;
-    verify(source, copy, offset, count)
+    let trailer = embedded
+        .map(|packet| crate::XmpMerger::mov_xmp_atom(source, packet.path(), packet.blake3()))
+        .transpose()?
+        .unwrap_or_default();
+    verify(source, copy, offset, count, &trailer)?;
+    if let Some(packet) = embedded {
+        crate::metadata::verify_output_embedded_metadata_with_explicit_xmp(
+            source,
+            packet.path(),
+            copy,
+        )?;
+        packet.verify_unchanged()?;
+    }
+    Ok(())
 }
 
 /// Create a verified, independent copy without overwriting any existing file.
@@ -161,7 +192,7 @@ pub fn repair_aac_config_copy(source: &Path, copy: &Path) -> Result<()> {
     staged.seek(SeekFrom::Start(offset))?;
     staged.write_all(&END)?;
     staged.as_file().sync_all()?;
-    verify(source, staged.path(), offset, count)?;
+    verify(source, staged.path(), offset, count, &[])?;
     staged.persist_noclobber(copy)?;
     Ok(())
 }
@@ -174,12 +205,16 @@ mod tests {
     fn aac_copy_proof_covers_every_byte_and_rejects_wrong_offsets() -> Result<()> {
         let mut source = tempfile::NamedTempFile::new()?;
         source.write_all(b"prefix\x12\x10suffix")?;
-        let digest = |offset| expected_digest(source.reopen()?, offset);
+        let digest = |offset| expected_digest(source.reopen()?, offset, &[]);
         let expected = digest(6)?;
         assert_eq!(expected, blake3::hash(b"prefix\xe0\0suffix"));
         assert_ne!(expected, blake3::hash(b"prefix\xe0\0suffiX"));
         assert!(digest(5).is_err());
         assert!(digest(u64::MAX).is_err());
+        assert_eq!(
+            expected_digest(source.reopen()?, 6, b"packet")?,
+            blake3::hash(b"prefix\xe0\0suffixpacket")
+        );
         Ok(())
     }
 }

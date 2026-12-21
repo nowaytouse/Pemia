@@ -142,7 +142,7 @@ impl SourceSnapshot {
     ) -> Result<Self> {
         ensure!(
             crate::runtime_config::advanced_vid_repair(),
-            "advanced GIF recovery disabled"
+            "advanced VID recovery disabled"
         );
         Self::capture(source, source_root, output_root, run_id, resume, None, true)
     }
@@ -203,8 +203,21 @@ impl SourceSnapshot {
         let hash =
             crate::batch::DiscoveredSource::from_metadata(source, &metadata)?.content_blake3();
         crate::pipeline::verification::verify_regular_file_blake3(source, &hash)?;
+        let repair_output = if repair {
+            // A GIF can arrive with a .mp4 name. Only genuine movies keep their name.
+            let path = output_root.join(relative);
+            Some(
+                match crate::format_detect::detect_regular_file_format(source)? {
+                    crate::format_detect::FormatKind::Mov
+                    | crate::format_detect::FormatKind::Mp4 => path,
+                    _ => path.with_extension("gif"),
+                },
+            )
+        } else {
+            None
+        };
         Ok(Self {
-            repair_output: repair.then(|| output_root.join(relative).with_extension("gif")),
+            repair_output,
             source_root,
             output_root,
             source: source.to_path_buf(),
@@ -253,12 +266,12 @@ impl SourceSnapshot {
         Ok(self.resume_recorded)
     }
 
-    /// Returns the absolute, revalidated output path only for a saved GIF repair.
+    /// Returns the absolute, revalidated output path only for a saved VID repair.
     pub fn reuse_repair(&self) -> Result<Option<PathBuf>> {
         let output = self
             .repair_output
             .as_ref()
-            .context("not a GIF repair snapshot")?;
+            .context("not a VID repair snapshot")?;
         Ok(self.reuse_recorded()?.then(|| output.clone()))
     }
 
@@ -275,8 +288,8 @@ impl SourceSnapshot {
             .get(relative)
             .context("reused conversion has no advanced Photos record")?;
         ensure!(
-            marker.advanced_gif_repairs.contains(relative) == self.repair_output.is_some(),
-            "reused conversion changed its GIF recovery policy"
+            marker.advanced_vid_repairs.contains(relative) == self.repair_output.is_some(),
+            "reused conversion changed its VID recovery policy"
         );
         let (recorded_run, saved) = marker
             .advanced_source_inputs
@@ -302,7 +315,7 @@ impl SourceSnapshot {
         if let Some(expected) = &self.repair_output {
             ensure!(
                 self.output_root.join(output) == *expected,
-                "reused GIF recovery path changed"
+                "reused VID recovery path changed"
             );
             verify_repair(
                 &source,
@@ -333,9 +346,9 @@ fn verify_repair(source: &Path, output: &Path, entry: &Blake3Entry, photos: bool
     let repaired = FinalInputObservation::capture(output)?;
     ensure!(
         original.blake3() == entry.src && repaired.blake3() == entry.out && entry.src != entry.out,
-        "GIF recovery bytes changed"
+        "VID recovery bytes changed"
     );
-    crate::gif_recovery::Destination::for_photos(photos).verify_recovered(&original, &repaired)
+    crate::gif_recovery::Destination::for_photos(photos).verify_video_repair(&original, &repaired)
 }
 
 fn canonical_roots(source: &Path, output: &Path) -> Result<(PathBuf, PathBuf)> {
@@ -494,7 +507,7 @@ fn record(snapshot: &SourceSnapshot, output: &Path) -> Result<()> {
     let _lock = marker_lock(&output_root)?;
     let mut marker = load(&source_root, &output_root)?;
     if let Some(expected) = &snapshot.repair_output {
-        ensure!(output == *expected, "unexpected GIF recovery output path");
+        ensure!(output == *expected, "unexpected VID recovery output path");
         verify_repair(
             &source,
             &output,
@@ -519,7 +532,7 @@ fn record(snapshot: &SourceSnapshot, output: &Path) -> Result<()> {
     if let Some(existing) = marker.blake3_log.get(&source_rel) {
         ensure!(
             existing == &entry
-                && marker.advanced_gif_repairs.contains(&source_rel)
+                && marker.advanced_vid_repairs.contains(&source_rel)
                     == snapshot.repair_output.is_some(),
             "advanced source or output differs from the saved checkpoint"
         );
@@ -547,7 +560,7 @@ fn record(snapshot: &SourceSnapshot, output: &Path) -> Result<()> {
         .advanced_source_inputs
         .insert(source_rel.clone(), (run_id.to_owned(), inputs.clone()));
     if snapshot.repair_output.is_some() {
-        marker.advanced_gif_repairs.insert(source_rel.clone());
+        marker.advanced_vid_repairs.insert(source_rel.clone());
     }
     marker.blake3_log.insert(source_rel, entry);
     marker.src_jpeg_count = marker.blake3_log.len();
@@ -597,10 +610,10 @@ fn verify_sources(
                         .is_some_and(|id| !id.trim().is_empty()),
                 "previous Photos receipt is incomplete"
             );
-            if marker.advanced_gif_repairs.contains(relative) {
+            if marker.advanced_vid_repairs.contains(relative) {
                 ensure!(
                     library_digest(asset) == asset.blake3,
-                    "GIF recovery requires an exact Photos original, not a mapped pixel proof"
+                    "VID recovery requires an exact Photos original"
                 );
                 if recorded_run != run_id {
                     // A previous run may already have removed the authorized source.
@@ -617,7 +630,7 @@ fn verify_sources(
                             && marker.photos_library_path.is_some()
                             && accepts_custody(asset, true)
                             && !marker.src_dir.join(relative).try_exists()?,
-                        "previous GIF repair requires fresh source admission or an exact saved Photos receipt after authorized cleanup"
+                        "previous VID repair requires fresh source admission or an exact saved Photos receipt after authorized cleanup"
                     );
                     crate::pipeline::verification::validate_no_symlink_components(
                         &marker.working_copy,
@@ -636,6 +649,10 @@ fn verify_sources(
         }
         // The importer enumerates the whole checkpoint. Unsubmitted outputs
         // need fresh admission, even when their source bytes are unchanged.
+        ensure!(
+            recorded_run == run_id || !marker.advanced_vid_repairs.contains(relative),
+            "A saved VID repair was not reverified in this run. No new import or cleanup was started."
+        );
         ensure!(
             resume_sources.is_none_or(|selected| selected.contains(OsStr::new(relative))),
             "A saved Photos output is outside this run's selection. No new import or source cleanup was started. Check the input and regular-scope exclusions before resuming."
@@ -668,22 +685,29 @@ fn verify_sources(
             "advanced source or companion changed after conversion"
         );
         crate::pipeline::verification::verify_regular_file_blake3(&source, &entry.src)?;
-        if marker.advanced_gif_repairs.contains(relative) {
+        if marker.advanced_vid_repairs.contains(relative) {
             let output = entry
                 .out_rel
                 .as_deref()
-                .context("GIF recovery output missing")?;
+                .context("VID recovery output missing")?;
             crate::pipeline::verification::validate_no_symlink_components(
                 &marker.working_copy,
                 Path::new(output),
             )
             .map_err(anyhow::Error::msg)?;
-            verify_repair(
-                &source,
-                &marker.working_copy.join(output),
-                entry,
-                marker.photos_library_path.is_some(),
-            )?;
+            let delivered = marker.working_copy.join(output);
+            if marker.delete_source == Some(true) {
+                // Both gates run prepare_locked for cleanup. It replays the entire
+                // repair on fresh inputs, so only re-read the output digest here.
+                crate::pipeline::verification::verify_regular_file_blake3(&delivered, &entry.out)?;
+            } else {
+                verify_repair(
+                    &source,
+                    &delivered,
+                    entry,
+                    marker.photos_library_path.is_some(),
+                )?;
+            }
         } else if entry.src != entry.out {
             let output = entry
                 .out_rel
@@ -712,7 +736,7 @@ fn accepts_custody(asset: &LibraryAssetRecord, exact_bytes: bool) -> bool {
 }
 
 /// Match fresh library observations to the saved identities. A mapped hash can
-/// prove pixels for some conversions, but cannot prove the repaired GIF stream.
+/// prove pixels for some conversions, but cannot prove a repaired media stream.
 fn verify_custody<'a>(
     library: Option<&Path>,
     verified: &LibraryHandle,
@@ -792,6 +816,12 @@ pub fn finish(
         && (converted_this_run > 0
             || (resume_sources.is_some()
                 && super::advanced_local_delete::has_run_entries(&marker, run_id)));
+    ensure!(
+        !delete_source
+            || cleanup_requested
+            || !super::advanced_local_delete::has_run_entries(&marker, run_id),
+        "missing cleanup verification for current advanced delivery"
+    );
     if cleanup_requested {
         // Discard local proofs before import. Only a fresh check with Photos custody can delete.
         super::advanced_local_delete::prepare_locked(&marker, run_id, extra)
@@ -809,14 +839,14 @@ pub fn finish(
         marker.photos_library_path.as_deref(),
     )?;
     let repaired_outputs = marker
-        .advanced_gif_repairs
+        .advanced_vid_repairs
         .iter()
         .map(|relative| {
             marker
                 .blake3_log
                 .get(relative)
                 .and_then(|entry| entry.out_rel.as_deref())
-                .context("missing GIF recovery output")
+                .context("missing VID recovery output")
         })
         .collect::<Result<BTreeSet<_>>>()?;
     verify_custody(
@@ -873,7 +903,7 @@ pub fn finish(
         0
     };
     let repaired_verified = marker
-        .advanced_gif_repairs
+        .advanced_vid_repairs
         .iter()
         .filter(|relative| {
             marker
@@ -884,7 +914,7 @@ pub fn finish(
         .count();
     ensure!(
         !cleanup_requested || removed_repairs == repaired_verified,
-        "Photos cleanup did not confirm every repaired GIF source removal"
+        "Photos cleanup did not confirm every repaired VID source removal"
     );
     Ok(Receipt {
         photos_verified: candidates.len(),
@@ -957,7 +987,7 @@ mod tests {
         let resume = snapshot("resume", true)?;
         assert_eq!(resume.reuse_repair()?, Some(output.join("fixture.gif")));
         let marker = read_marker(&output)?;
-        assert!(marker.advanced_gif_repairs.contains("fixture.mp4"));
+        assert!(marker.advanced_vid_repairs.contains("fixture.mp4"));
         assert!(crate::advanced_local_delete::resume_output(&source, &output, "IMG").is_err());
         let candidates = crate::fast_img::build_fast_img_output_import_candidates(&marker)?;
         assert_eq!(candidates.len(), 1);
@@ -1001,6 +1031,81 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires FFmpeg with libx265, aac_fixed and AudioToolbox plus ExifTool"]
+    fn aac_recovery_requires_cleanup_consent_and_exact_custody() -> Result<()> {
+        use crate::common_utils::EnvGuard;
+        use crate::gif_recovery::Destination;
+        use std::fs;
+        if crate::common_utils::isolated_test_process() {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let _env = [
+            EnvGuard::set(crate::constants::ENV_MFB_HOME_ROOT, root.to_str().unwrap()),
+            EnvGuard::set("PEMIA_ADVANCED_VID_REPAIR", "1"),
+            EnvGuard::set("PEMIA_ADVANCED_MERGE_XMP", "1"),
+        ];
+        let source = root.join("source");
+        let output = root.join("work");
+        fs::create_dir(&source)?;
+        fs::create_dir(&output)?;
+        let relative = Path::new("fixture.mp4");
+        let input = source.join(relative);
+        crate::aac_recovery::write_test_movie(&input)?;
+        let xml = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4"/></rdf:RDF></x:xmpmeta>"#;
+        let xmp = input.with_added_extension("XMP");
+        fs::write(&xmp, xml)?;
+        // Exercise the Photos policy without opening the active library.
+        crate::advanced_local_delete::open(&source, &output, &source, true)?;
+        let mut marker = read_marker(&output)?;
+        marker.photos_library_path = Some(root.join("Synthetic.photoslibrary"));
+        write_marker_atomic(&marker)?;
+        let snapshot =
+            |run, resume| SourceSnapshot::for_repair(&input, &source, &output, run, resume);
+        let first = snapshot("first", false)?;
+        let file = crate::batch::DiscoveredSource::from_metadata(&input, &fs::metadata(&input)?)?;
+        {
+            let _disabled = EnvGuard::set("PEMIA_ADVANCED_MERGE_XMP", "0");
+            assert_eq!(
+                crate::aac_recovery::recover(&file, &output, relative, Destination::Photos),
+                Err("aac_recovery_xmp_required")
+            );
+            assert!(!output.join(relative).exists());
+        }
+        let (delivered, _) =
+            crate::aac_recovery::recover(&file, &output, relative, Destination::Photos)
+                .map_err(anyhow::Error::msg)?;
+        first.record(&delivered)?;
+        assert_eq!(delivered, output.join(relative));
+        assert!(crate::metadata::find_xmp_sidecar(&delivered)?.is_none());
+        let old = read_marker(&output)?;
+        assert!(
+            verify_sources(
+                &old,
+                "resume",
+                Some(&BTreeSet::from([relative.as_os_str()]))
+            )
+            .is_err()
+        );
+        assert_eq!(
+            snapshot("resume", true)?.reuse_repair()?.as_ref(),
+            Some(&delivered)
+        );
+        let marker = read_marker(&output)?;
+        let extra = |_: &Path, _: &Path| anyhow::bail!("unexpected conversion");
+        let stale = output.join("fixture.XMP");
+        fs::write(&stale, xml)?;
+        assert!(crate::advanced_local_delete::prepare_locked(&marker, "resume", &extra).is_err());
+        fs::remove_file(stale)?;
+        check_mock_photos_cleanup(marker, &input, &delivered)?;
+        assert!(!input.exists());
+        assert_eq!(fs::read_to_string(xmp)?, xml);
+        Ok(())
+    }
+
     fn check_mock_photos_cleanup(
         mut marker: WorkingCopyMarker,
         input: &Path,
@@ -1012,12 +1117,12 @@ mod tests {
         let fake = tempfile::tempdir()?;
         let library = fake.path().join("synthetic.photoslibrary");
         fs::create_dir(&library)?;
-        let original = library.join("original.gif");
+        let original = library.join(delivered.file_name().unwrap());
         marker.photos_library_path = Some(library.clone());
         let entry = marker.blake3_log.get_mut("fixture.mp4").unwrap();
         entry.library_asset = Some(entry.out.clone());
         let saved = LibraryAssetRecord {
-            rel_path: "fixture.gif".into(),
+            rel_path: entry.out_rel.clone().unwrap(),
             blake3: entry.out.clone(),
             photos_uuid: Some("synthetic-uuid/L0/001".into()),
             sync_status: "photos_local".into(),

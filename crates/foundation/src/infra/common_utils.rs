@@ -1874,7 +1874,13 @@ pub(crate) fn isolated_test_process() -> bool {
     }
     let mut command = std::process::Command::new(std::env::current_exe().expect("test executable"));
     command
-        .args([name, "--exact", "--nocapture", "--test-threads=1"])
+        .args([
+            name,
+            "--exact",
+            "--include-ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
         .env(CHILD_TEST, name);
     #[cfg(target_os = "macos")]
     let child_temp = tempfile::tempdir().expect("create isolated test temporary directory");
@@ -1889,7 +1895,7 @@ pub(crate) fn isolated_test_process() -> bool {
     let output = command.output().expect("spawn isolated environment test");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        output.status.success() && stdout.contains("running 1 test"),
+        output.status.success() && stdout.contains("running 1 test") && stdout.contains("1 passed"),
         "isolated test {name} failed: {stdout}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );

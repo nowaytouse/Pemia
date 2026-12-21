@@ -111,7 +111,7 @@ impl Destination {
         }
     }
 
-    fn preserve(self, input: &Path, file: &tempfile::NamedTempFile) -> io::Result<()> {
+    pub(super) fn preserve(self, input: &Path, file: &tempfile::NamedTempFile) -> io::Result<()> {
         let staged = file.path();
         #[cfg(target_os = "macos")]
         {
@@ -130,13 +130,13 @@ impl Destination {
         Ok(())
     }
 
-    fn check_metadata(self, input: &Path, output: &Path) -> io::Result<()> {
+    pub(super) fn check_metadata(self, input: &Path, output: &Path) -> io::Result<()> {
         metadata::verify_exact_metadata_copy(input, output)?;
         #[cfg(target_os = "macos")]
         if self.expected_mark(input)?
             != metadata::quarantine::read_quarantine(&open_regular_nofollow(output)?)?
         {
-            return Err(io::Error::other("GIF recovery quarantine changed"));
+            return Err(io::Error::other("Video recovery quarantine changed"));
         }
         Ok(())
     }
@@ -204,6 +204,23 @@ impl Destination {
         source.verify_unchanged().map_err(|_| CHANGED)?;
         delivered.verify_unchanged().map_err(|_| STORAGE)?;
         Ok((output, delivered.metadata().len()))
+    }
+
+    /// Verify the exact repaired stream from current evidence, including on resume.
+    ///
+    /// # Errors
+    /// Rejects unrecognized outputs, changed originals, and missing companion evidence.
+    pub fn verify_video_repair(
+        self,
+        source: &FinalInputObservation,
+        output: &FinalInputObservation,
+    ) -> anyhow::Result<()> {
+        use crate::format_detect::{FormatKind, detect_true_format};
+        match detect_true_format(output.path())? {
+            FormatKind::Gif => self.verify_recovered(source, output),
+            FormatKind::Mp4 => crate::aac_recovery::verify_recovered(source, output, self),
+            _ => anyhow::bail!("Unsupported recovered video format"),
+        }
     }
 
     /// Independently verify that the current source and XMP reproduce this delivery.

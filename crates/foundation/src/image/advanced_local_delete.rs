@@ -36,7 +36,7 @@ pub fn resume_output(selected: &Path, base: &Path, worker: &str) -> Result<PathB
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| allocated_working_copy_name(name, n))
             && m.advanced_single_source == single
-            && (m.advanced_gif_repairs.is_empty() || worker == "VID")
+            && (m.advanced_vid_repairs.is_empty() || worker == "VID")
             && (m.advanced_worker_settings.is_empty()
                 || m.advanced_worker_settings.contains_key(worker))
             && m.advanced_policy == Some(policy)
@@ -231,6 +231,7 @@ pub(super) fn prepare_locked<'a>(
             "source or output changed since delivery"
         );
         crate::metadata::verify_exact_metadata_copy(&input, &delivered)?;
+        let repair = marker.advanced_vid_repairs.contains(relative);
         if let Some(xmp) = index.find(&input)? {
             let packet = FinalInputObservation::capture(&xmp)?;
             let destination = crate::metadata::find_xmp_sidecar(&delivered)?
@@ -238,6 +239,10 @@ pub(super) fn prepare_locked<'a>(
                 .map(FinalInputObservation::capture)
                 .transpose()?;
             // Photos only imports the media, not an adjacent XML file.
+            ensure!(
+                !repair || marker.photos_library_path.is_none() || destination.is_none(),
+                "private Photos staging cannot authorize source XMP cleanup"
+            );
             crate::checkpoint::verify_cleanup_xmp(
                 &input,
                 &delivered,
@@ -248,17 +253,31 @@ pub(super) fn prepare_locked<'a>(
             .context("source XMP preservation could not be verified before cleanup")?;
             packet.verify_unchanged()?;
         }
-        let repair = marker.advanced_gif_repairs.contains(relative);
         ensure!(
             !repair || entry.src != entry.out,
-            "a GIF repair cannot be a byte copy"
+            "a VID repair cannot be a byte copy"
         );
         if source_proof.blake3() != output_proof.blake3() {
             use crate::image::format_detect::FormatKind;
-            super::special_media::verify_indexed_replacement(&input, &delivered, &index)?;
+            if repair
+                && matches!(
+                    crate::format_detect::detect_regular_file_format(&delivered)?,
+                    FormatKind::Mov | FormatKind::Mp4
+                )
+            {
+                // The damaged audio packet cannot pass a generic decode. The repair proof
+                // below compares the exact bitstream change and all decoded samples.
+                if let Some(packet) = index.find(&input)?
+                    && let Some(reason) = super::special_media::sidecar_reason(&packet)?
+                {
+                    bail!("XMP sidecar declares special media: {reason}");
+                }
+            } else {
+                super::special_media::verify_indexed_replacement(&input, &delivered, &index)?;
+            }
             if repair {
                 crate::gif_recovery::Destination::for_photos(marker.photos_library_path.is_some())
-                    .verify_recovered(&source_proof, &output_proof)?;
+                    .verify_video_repair(&source_proof, &output_proof)?;
             } else if crate::image::format_detect::detect_true_format(&input)? == FormatKind::Jpeg
                 && crate::image::format_detect::detect_true_format(&delivered)? == FormatKind::Jxl
             {
@@ -319,17 +338,21 @@ pub(crate) fn finish_locked(
             ensure!(before.matches_observation(&crate::checkpoint::DeliveryInputs::capture(source, &input, &index)?), "source or companion changed before cleanup");
             source_proof.verify_unchanged()?;
             output_proof.verify_unchanged()?;
-            before_delete(&input, &delivered)?;
-            ensure!(crate::live_photo::find_live_companions(&input)?.is_empty(),"Live Photo companion found before cleanup. Original retained");
-            let index = crate::metadata::XmpSidecarIndex::capture_xmp_and_aae(std::slice::from_ref(&input))?;
-            ensure!(before.matches_observation(&crate::checkpoint::DeliveryInputs::capture(source, &input, &index)?), "source or companion changed during final custody verification");
-            source_proof.verify_unchanged()?;
-            output_proof.verify_unchanged()?;
-            crate::checkpoint::safe_delete_original_observed(&input, &delivered, 1, &source_proof, &output_proof)?;
+            crate::checkpoint::delete_after_custody_check(&source_proof, &output_proof, || {
+                crate::batch_control::checkpoint()?;
+                before_delete(&input, &delivered)?;
+                ensure!(crate::live_photo::find_live_companions(&input)?.is_empty(),"Live Photo companion found before cleanup. Original retained");
+                let index = crate::metadata::XmpSidecarIndex::capture_xmp_and_aae(std::slice::from_ref(&input))?;
+                ensure!(before.matches_observation(&crate::checkpoint::DeliveryInputs::capture(source, &input, &index)?), "source or companion changed during final custody verification");
+                if marker.photos_library_path.is_some() && marker.advanced_vid_repairs.contains(relative) {
+                    ensure!(crate::metadata::standalone_delivery_xmp(&delivered)?.is_none(), "unexpected private repair companion");
+                }
+                Ok(())
+            })?;
             Ok(())
         })().with_context(|| format!("source cleanup stopped after {deleted} confirmed deletion(s), relative path {relative:?}"))?;
         deleted += 1;
-        if marker.advanced_gif_repairs.contains(relative) {
+        if marker.advanced_vid_repairs.contains(relative) {
             *repaired_deleted += 1;
         }
     }
@@ -362,6 +385,27 @@ mod tests {
             .is_err()
         );
         assert_eq!(std::fs::read(&source)?, b"changed source");
+        Ok(())
+    }
+
+    #[test]
+    fn observed_delete_rechecks_output_after_library_query() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("source.gif");
+        let output = dir.path().join("copy.gif");
+        let bytes =
+            b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+        std::fs::write(&input, bytes)?;
+        std::fs::write(&output, bytes)?;
+        let source = FinalInputObservation::capture(&input)?;
+        let copy = FinalInputObservation::capture(&output)?;
+        let result = crate::checkpoint::delete_after_custody_check(&source, &copy, || {
+            std::fs::write(&output, b"replaced during library lookup")?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&output)?, b"replaced during library lookup");
+        source.verify_unchanged()?;
         Ok(())
     }
 

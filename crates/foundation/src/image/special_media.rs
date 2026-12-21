@@ -281,6 +281,29 @@ pub fn video_retention(
 
 // Old receipts predate the encoder's final presentation check.
 pub(crate) fn verify_advanced_replacement(source: &Path, output: &Path) -> Result<()> {
+    // The ordinary timeline reader rejects the damaged first AAC packet by design.
+    // Reconstruct the permitted byte change and compare decoded audio on every clock.
+    if crate::runtime_config::advanced_vid_repair()
+        && detect_true_format(source)? == FormatKind::Mp4
+        && crate::ffprobe::first_aac_is_config(source)
+    {
+        let _fresh = crate::common_utils::UncachedVerificationScope::new()?;
+        let xmp = crate::metadata::standalone_delivery_xmp(source)?
+            .as_deref()
+            .map(crate::pipeline::verification::FinalInputObservation::capture)
+            .transpose()?;
+        if let Some(packet) = &xmp
+            && let Some(reason) = sidecar_reason(packet.path())?
+        {
+            anyhow::bail!("XMP sidecar declares special media: {reason}");
+        }
+        let embedded = std::fs::metadata(source)?.len() != std::fs::metadata(output)?.len();
+        return crate::ffprobe::verify_aac_delivery(
+            source,
+            output,
+            xmp.as_ref().filter(|_| embedded),
+        );
+    }
     verify_delivery(source, output, false)
 }
 

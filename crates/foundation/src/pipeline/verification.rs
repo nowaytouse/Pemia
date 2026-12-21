@@ -5310,9 +5310,13 @@ pub struct WorkingCopyMarker {
     /// Conversion-time source and companion observations, scoped to one launcher run.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub advanced_source_inputs: BTreeMap<String, (String, crate::checkpoint::DeliveryInputs)>,
-    /// Rebuild these outputs from the observed source before allowing verified cleanup.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub advanced_gif_repairs: BTreeSet<String>,
+    /// Keep the old wire key so older readers reject unfamiliar repair paths.
+    #[serde(
+        default,
+        rename = "advanced_gif_repairs",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    pub advanced_vid_repairs: BTreeSet<String>,
     /// Paired originals have one asset per still. An intent is never a deletion receipt.
     #[serde(
         default,
@@ -5523,18 +5527,24 @@ impl WorkingCopyMarker {
                 }
             }
         }
-        if !self.advanced_gif_repairs.is_empty()
+        if !self.advanced_vid_repairs.is_empty()
             && (!self.advanced_policy.is_some_and(|policy| policy.vid_repair)
-                || self.advanced_gif_repairs.iter().any(|relative| {
+                || self.advanced_vid_repairs.iter().any(|relative| {
                     !self.advanced_source_inputs.contains_key(relative)
                         || !self.blake3_log.get(relative).is_some_and(|entry| {
                             entry.src != entry.out
-                                && entry.out_rel.as_deref().map(Path::new)
-                                    == Some(Path::new(relative).with_extension("gif").as_path())
+                                && entry.out_rel.as_ref().is_some_and(|out| {
+                                    (out == relative
+                                        && Path::new(relative)
+                                            .extension()
+                                            .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")))
+                                        || Path::new(out)
+                                            == Path::new(relative).with_extension("gif")
+                                })
                         })
                 }))
         {
-            return Err("invalid advanced GIF recovery evidence".into());
+            return Err("invalid advanced VID recovery evidence".into());
         }
         if (self.advanced_exclude_regular
             || self.advanced_policy.is_some()
@@ -5607,7 +5617,7 @@ impl WorkingCopyMarker {
             in_source_directory: false,
             retained_delivery_complete: false,
             advanced_source_inputs: BTreeMap::new(),
-            advanced_gif_repairs: BTreeSet::new(),
+            advanced_vid_repairs: BTreeSet::new(),
             advanced_live_intents: BTreeMap::new(),
             advanced_single_source: None,
             advanced_exclude_regular: false,

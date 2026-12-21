@@ -11184,6 +11184,16 @@ fn verified_managed_quarantine<T>(
                     file.rewind()?;
                     crate::media_meta_utils::verify_gif_reader(&mut *file)?
                 }
+                ManagedOriginalKind::ConvertedOutput
+                    if path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")) =>
+                {
+                    super::format_detect::detect_open_format(path, file)?
+                        == super::format_detect::FormatKind::Mp4
+                        && crate::ffprobe::hvc1_container(path).map_err(std::io::Error::other)?
+                            == Some(super::format_detect::FormatKind::Mp4)
+                }
                 ManagedOriginalKind::ConvertedOutput => path
                     .extension()
                     .and_then(|extension| extension.to_str())
@@ -16403,8 +16413,21 @@ end mfbResolveAlbumComponent
     #[test]
     fn gif_recovery_submits_the_verified_copy_once_and_rechecks_library_bytes() -> anyhow::Result<()>
     {
+        check_repaired_media_submission(false)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires FFmpeg with libx265, aac_fixed and AudioToolbox"]
+    fn aac_recovery_submits_the_verified_copy_once_and_rechecks_library_bytes() -> anyhow::Result<()>
+    {
+        check_repaired_media_submission(true)
+    }
+
+    fn check_repaired_media_submission(aac: bool) -> anyhow::Result<()> {
         use crate::advanced_photos::SourceSnapshot;
         use crate::common_utils::EnvGuard;
+        use crate::gif_recovery::Destination;
         use std::fs;
         if crate::common_utils::isolated_test_process() {
             return Ok(());
@@ -16415,21 +16438,32 @@ end mfbResolveAlbumComponent
         let _repair = EnvGuard::set("PEMIA_ADVANCED_VID_REPAIR", "1");
         let source = root.join("source");
         let output = root.join("work");
-        let asset = root.join("Synthetic.photoslibrary/originals/A/asset.gif");
+        let asset = root
+            .join("Synthetic.photoslibrary/originals/A/asset")
+            .with_extension(if aac { "mp4" } else { "gif" });
         fs::create_dir_all(asset.parent().unwrap())?;
         fs::create_dir(&source)?;
         fs::create_dir(&output)?;
         let input = source.join("clip.mp4");
-        let bytes = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0,\0\0\0\0\x01\0\x01\0\0\x02\x01\x0c\0;";
-        fs::write(&input, bytes)?;
+        if aac {
+            #[cfg(target_os = "macos")]
+            crate::aac_recovery::write_test_movie(&input)?;
+        } else {
+            fs::write(&input, b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0,\0\0\0\0\x01\0\x01\0\0\x02\x01\x0c\0;")?;
+        }
+        let bytes = fs::read(&input)?;
         // Use a local checkpoint so this test never discovers or opens the user's library.
         crate::advanced_local_delete::open(&source, &output, &source, true)?;
         let snapshot = SourceSnapshot::for_repair(&input, &source, &output, "repair", false)?;
         let file = crate::batch::DiscoveredSource::from_metadata(&input, &fs::metadata(&input)?)?;
-        let (gif, _) = crate::gif_recovery::Destination::Local
-            .recover(&file, &output, Path::new("clip.mp4"))
-            .map_err(anyhow::Error::msg)?;
-        snapshot.record(&gif)?;
+        let relative = Path::new("clip.mp4");
+        let (repaired, _) = if aac {
+            crate::aac_recovery::recover(&file, &output, relative, Destination::Photos)
+        } else {
+            Destination::Local.recover(&file, &output, relative)
+        }
+        .map_err(anyhow::Error::msg)?;
+        snapshot.record(&repaired)?;
         let mut marker = crate::pipeline::verification::read_marker(&output)?;
         let plan = photos_import_checkpoint_plan(&marker, |_| Ok(false))?;
         let mut query = |ids: &[String]| -> Result<Vec<FastImgLibraryAssetProbe>> {
@@ -16455,8 +16489,8 @@ end mfbResolveAlbumComponent
             &mut |entries: &[(PathBuf, String)], before_spawn: &mut dyn FnMut() -> Result<()>| {
                 before_spawn()?;
                 assert_eq!(entries.len(), 1);
-                assert_eq!(entries[0].0, gif);
-                fs::copy(&gif, &asset)?;
+                assert_eq!(entries[0].0, repaired);
+                fs::copy(&repaired, &asset)?;
                 sends += 1;
                 Ok("SYNTHETIC\n".into())
             },
@@ -16509,18 +16543,18 @@ end mfbResolveAlbumComponent
                     cleanup_source,
                     on_verified: &mut |_| {},
                 }),
-                |_, _, _, _| panic!("repaired GIF requires exact bytes"),
+                |_, _, _, _| panic!("repaired video requires exact bytes"),
             )
         };
         verify(&asset, Some(&input))?;
-        verify(&gif, None)?;
-        let referenced = verify(&gif, Some(&input)).unwrap_err().to_string();
+        verify(&repaired, None)?;
+        let referenced = verify(&repaired, Some(&input)).unwrap_err().to_string();
         assert!(referenced.contains("independent managed original"));
         #[cfg(unix)]
         {
-            std::fs::hard_link(&asset, library.join("originals/duplicate.gif"))?;
+            std::fs::hard_link(&asset, library.join("originals/duplicate"))?;
             verify(&asset, Some(&input))?;
-            for (name, original) in [("work", &gif), ("source", &input)] {
+            for (name, original) in [("work", &repaired), ("source", &input)] {
                 let alias = library.join("originals").join(name);
                 std::fs::hard_link(original, &alias)?;
                 assert!(
@@ -16532,7 +16566,13 @@ end mfbResolveAlbumComponent
             }
             let redirected = library.join("originals/redirected");
             std::os::unix::fs::symlink(&output, &redirected)?;
-            assert!(verify(&redirected.join(gif.file_name().unwrap()), Some(&input)).is_err());
+            assert!(
+                verify(
+                    &redirected.join(repaired.file_name().unwrap()),
+                    Some(&input)
+                )
+                .is_err()
+            );
         }
         fs::write(&asset, b"changed")?;
         assert!(

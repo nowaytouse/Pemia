@@ -7,7 +7,7 @@ mod aac;
 mod movie;
 mod timeline;
 
-pub use aac::{repair_aac_config_copy, verify_aac_config_copy};
+pub use aac::{repair_aac_config_copy, verify_aac_config_copy, verify_aac_delivery};
 
 use crate::builder_base::ToolBuilder;
 use crate::media_precision::{BitDepthMetadata, MediaPrecision};

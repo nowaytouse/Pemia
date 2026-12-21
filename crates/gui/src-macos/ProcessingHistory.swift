@@ -460,7 +460,7 @@ private struct HistorySummary: Decodable, Equatable {
                          "gif_read_failed", "gif_source_changed", "gif_appended_stream", "gif_repeat_trailer",
                          "gif_ambiguous_lzw", "gif_repair_limit", "gif_signed", "gif_not_animated", "gif_recovery_storage",
                          "gif_recovery_companion", "gif_recovery_collision", "gif_recovery_metadata",
-                         "aac_recovery_storage", "aac_recovery_companion", "aac_recovery_metadata",
+                         "aac_recovery_storage", "aac_recovery_companion", "aac_recovery_metadata", "aac_recovery_xmp_required",
                          "aac_recovery_collision", "aac_source_changed", "aac_config_unverified",
                          "gif_palette_index", "gif_unknown_block", "regular_scope_probe_failed", "xmp_ambiguous"] + movieProbeReasons + imageProbeReasons
             inventoryFailures = codes.filter { paths.contains(Data($0.key.utf8)) && known.contains($0.value) }
@@ -2794,7 +2794,7 @@ private struct HistoryEntry {
         return photos.covers(successes: succeeded, resumed: context?.resume == true || context?.retry == true)
     }
 
-    // The launcher can verify original Live Photos or recover GIFs without starting an encoder.
+    // The launcher can verify Live Photos or repair GIF and AAC files without an encoder.
     private var inventoryOnly: Bool {
         guard let context, !context.dry_run, !context.checkpointedMedia,
               invocations.isEmpty, workerExecutions.isEmpty, !workerExecutionEvidenceInvalid,
@@ -10264,9 +10264,10 @@ func runProcessingHistorySelfTests() throws {
     }
     do {
         let run = "run-gif-repair"
-        func repairHistory(_ destination: String, verified: Int? = nil, deleted: Int = 0, failures: Int = 0,
+        func repairHistory(_ destination: String, verified: Int? = nil, deleted: Int = 0, failed: [String: String] = [:],
                            receiptDestination: String? = nil, deleteRequested: Bool? = nil,
                            repairedDeleted: Int? = nil) throws -> HistoryEntry {
+            let failures = failed.count
             let header = try payload("MFB_HISTORY_CONTEXT", ["schema_version": 1, "run_id": run,
                 "inputs": ["/synthetic/input"], "output": "/synthetic/output", "mode": "videos",
                 "dry_run": false, "in_place": destination == "in_place", "shortest_path": false,
@@ -10281,8 +10282,8 @@ func runProcessingHistorySelfTests() throws {
             gif["repaired_deleted"] = repairedDeleted
             value["vid_repair"] = gif
             if failures > 0 {
-                value["failed_files"] = ["/synthetic/input/other.gif"]
-                value["inventory_failures"] = ["/synthetic/input/other.gif": "gif_recovery_companion"]
+                value["failed_files"] = failed.keys.sorted()
+                value["inventory_failures"] = failed
             }
             var events = [header, try payload("MFB_HISTORY_SUMMARY", value)]
             if let verified {
@@ -10317,10 +10318,18 @@ func runProcessingHistorySelfTests() throws {
                 && ProcessingHistoryPanel.render(kept, privacy: true).contains(localized("vidRepair.kept"))
                 && pending.statusKey == "vidRepair.cleanupIncomplete", "Local GIF cleanup lost its receipt or assumed deletion")
         }
-        let partial = try repairHistory("photos", verified: 2, failures: 1)
-        try require(partial.statusKey == "history.status.partial"
-            && ProcessingHistoryPanel.render(partial, privacy: true).contains(localized("history.file_failure.reason.gif_recovery_companion")),
+        let gifFailure = ["/synthetic/input/other.gif": "gif_recovery_companion"]
+        let legacy = try repairHistory("photos", verified: 2, failed: gifFailure)
+        try require(legacy.statusKey == "history.status.partial"
+            && ProcessingHistoryPanel.render(legacy, privacy: true).contains(localized("history.file_failure.reason.gif_recovery_companion")),
                     "A retained companion failure obscured verified GIF deliveries")
+        let partial = try repairHistory("photos", verified: 2, deleted: 2,
+            failed: ["/synthetic/input/private.mp4": "aac_recovery_xmp_required"], deleteRequested: true)
+        let masked = ProcessingHistoryPanel.render(partial, privacy: true)
+        try require(partial.statusKey == "history.status.partial"
+            && masked.contains(localized("history.file_failure.reason.aac_recovery_xmp_required"))
+            && !masked.contains("private.mp4") && masked.contains(localized("home.delivery.photos_receipt", "2", "2")),
+                    "An AAC sidecar failure obscured verified deliveries or exposed filenames")
         for invalid in [try repairHistory("photos"), try repairHistory("photos", verified: 1),
                         try repairHistory("photos", verified: 2, deleted: 1),
                         try repairHistory("photos", verified: 2, deleted: 1, deleteRequested: false),

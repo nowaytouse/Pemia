@@ -2267,7 +2267,12 @@ fn finish_in_place_repairs(scan: &ContentScan, removed: &mut usize) -> Result<()
         foundation::batch_control::checkpoint()?;
         let source = &scan.entries[index].source;
         let input = source.path();
-        let output = input.with_added_extension("repaired.gif");
+        let output = match foundation::format_detect::detect_regular_file_format(input)? {
+            foundation::format_detect::FormatKind::Mp4 => {
+                input.with_added_extension("repaired.mp4")
+            }
+            _ => input.with_added_extension("repaired.gif"),
+        };
         let (xmp, aae) = sidecars(input)?;
         let recheck = || -> Result<()> {
             source.verify_unchanged()?;
@@ -2283,13 +2288,13 @@ fn finish_in_place_repairs(scan: &ContentScan, removed: &mut usize) -> Result<()
         let delivered = FinalInputObservation::capture(&output)?;
         anyhow::ensure!(
             original.blake3() == source.content_blake3(),
-            "GIF changed after discovery"
+            "Video repair source changed after discovery"
         );
-        foundation::gif_recovery::Destination::Local.verify_recovered(&original, &delivered)?;
+        foundation::gif_recovery::Destination::Local.verify_video_repair(&original, &delivered)?;
         recheck()?;
         anyhow::ensure!(
             foundation::image::live_photo::find_live_companions(input)?.is_empty(),
-            "Live Photo companion found before GIF cleanup"
+            "Live Photo companion found before video repair cleanup"
         );
         foundation::batch_control::checkpoint()?;
         foundation::checkpoint::safe_delete_original_observed(
@@ -2390,7 +2395,7 @@ fn finish_standard_workers(
                 anyhow::ensure!(
                     receipt.repaired_verified
                         == summary.vid_repair.as_ref().map_or(0, |r| r.recovered),
-                    "PEMIA_DELIVERY_MISMATCH: repaired GIFs do not match the verified Photos checkpoint"
+                    "PEMIA_DELIVERY_MISMATCH: repaired videos do not match the verified Photos checkpoint"
                 );
                 anyhow::ensure!(
                     joint != 0
@@ -2515,7 +2520,7 @@ fn finish_standard_workers(
         if !incomplete && outcome.is_ok() {
             anyhow::ensure!(
                 repaired_deleted == repair.recovered,
-                "GIF delivery cleanup did not confirm every requested source removal"
+                "Video repair cleanup did not confirm every requested source removal"
             );
         }
     }
@@ -4118,15 +4123,6 @@ fn recover_rejected_videos(
             foundation::batch_control::checkpoint()?;
             let aac = entry.probe_failure == Some("movie_aac_config_sample");
             let kind = if aac { "AAC" } else { "GIF" };
-            if aac && (photos || plan.in_place || plan.delete_source) {
-                eprintln!(
-                    "[RECOVERY] AAC requires local output with source deletion off. Original retained."
-                );
-                if fail_fast {
-                    bail!("AAC repair cannot use this destination or cleanup policy");
-                }
-                continue;
-            }
             let source = &entry.source;
             let input = source.path();
             let ready = sidecars(input).and_then(|(xmp, aae)| {
@@ -4150,9 +4146,6 @@ fn recover_rejected_videos(
                 } else {
                     "gif_recovery_companion"
                 })
-            } else if aac {
-                foundation::aac_recovery::recover(source, output, &entry.relative_path)
-                    .map(|(_, size)| size)
             } else {
                 let snapshot = if photos || (plan.delete_source && !plan.in_place) {
                     Some(foundation::advanced_photos::SourceSnapshot::for_repair(
@@ -4162,7 +4155,7 @@ fn recover_rejected_videos(
                         receipt
                             .run_id
                             .as_deref()
-                            .context("missing GIF delivery run identity")?,
+                            .context("missing video repair run identity")?,
                         plan.resume || plan.retry,
                     )?)
                 } else {
@@ -4177,11 +4170,18 @@ fn recover_rejected_videos(
                     source.verify_unchanged()?;
                     Ok(fs::metadata(saved)?.len())
                 } else {
-                    match foundation::gif_recovery::Destination::for_photos(photos).recover(
-                        source,
-                        output,
-                        &entry.relative_path,
-                    ) {
+                    let destination = foundation::gif_recovery::Destination::for_photos(photos);
+                    let recovered = if aac {
+                        foundation::aac_recovery::recover(
+                            source,
+                            output,
+                            &entry.relative_path,
+                            destination,
+                        )
+                    } else {
+                        destination.recover(source, output, &entry.relative_path)
+                    };
+                    match recovered {
                         Ok((path, size)) => {
                             if let Some(snapshot) = &snapshot {
                                 snapshot.record(&path)?;

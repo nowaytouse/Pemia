@@ -17359,7 +17359,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         }
     }
 
-    private func validateGIFRepairDeliveryForSelfTest() throws {
+    private func validateVideoRepairDeliveryForSelfTest() throws {
         var request = ProcessorRequest(targetPath: "/synthetic/input", processingMode: .videosOnly,
                                        operationMode: .adjacent, advancedPhotos: true, repairGIF: true)
         let repair = #"PEMIA_VID_REPAIR={"delivery":"photos","run_id":"run-1","recovered":2,"retained":0,"input_bytes":98,"output_bytes":100}"#
@@ -17444,6 +17444,21 @@ private final class AppController: NSObject, NSWindowDelegate {
               batchOverviewDelivery.accessibilityLabel()?.contains(localized("vidRepair.deleted", "2", "2")) == true else {
             throw HostError(message: "Confirmed local GIF deletion was lost")
         }
+        request.inPlace = true
+        lastRequest = request
+        clearBatchLog()
+        let beside = local.replacingOccurrences(of: "local", with: "in_place")
+            .replacingOccurrences(of: #""input_bytes":98"#, with: #""input_bytes":100"#)
+        appendLog([beside, batch, cleanup.replacingOccurrences(of: "local", with: "in_place")].joined(separator: "\n"))
+        processingCompleted(.success(localized("status.completed")))
+        refreshBatchOverview(processExit: 0, exitedNormally: true)
+        guard !batchResults.mandatoryEvidenceConflict,
+              batchOverviewDelivery.stringValue.contains(".repaired.mp4"),
+              batchOverviewDelivery.stringValue.contains(localized("vidRepair.deleted", "2", "2")) else {
+            throw HostError(message: "Same-size AAC repairs lost their destination or confirmed source deletions")
+        }
+        request.inPlace = false
+        lastRequest = request
         for bad in ["", cleanup.replacingOccurrences(of: "run-1", with: "run-2"),
                     cleanup.replacingOccurrences(of: "local", with: "in_place"), cleanup + "\n" + cleanup] {
             clearBatchLog()
@@ -17893,7 +17908,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             throw HostError(message: "Missing advanced Photos receipt reached the success presentation")
         }
         try validateLivePhotoDeliveryForSelfTest()
-        try validateGIFRepairDeliveryForSelfTest()
+        try validateVideoRepairDeliveryForSelfTest()
         lastRequest = priorRequest
         clearBatchLog()
         let attribution = try bundledLicenseText()

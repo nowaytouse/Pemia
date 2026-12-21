@@ -2938,7 +2938,11 @@ fn run_integrity_check(
         );
         let delivered = FinalInputObservation::capture(&expected)?;
         if aac {
-            foundation::aac_recovery::verify_recovered(&original, &delivered)?;
+            foundation::aac_recovery::verify_recovered(
+                &original,
+                &delivered,
+                foundation::gif_recovery::Destination::Local,
+            )?;
         } else {
             foundation::gif_recovery::Destination::Local.verify_recovered(&original, &delivered)?;
         }
