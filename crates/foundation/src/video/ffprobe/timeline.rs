@@ -64,8 +64,23 @@ pub(super) fn sampled_audio_retention(json: &Value) -> Option<&'static str> {
         .iter()
         .filter(|s| s["codec_type"] == "audio")
     {
-        let (Some(index), Some(rate), Ok(clock)) = (
-            audio["index"].as_u64(),
+        let Some(index) = audio["index"].as_u64() else {
+            continue;
+        };
+        let mut track = frames
+            .iter()
+            .filter(|f| f["stream_index"].as_u64() == Some(index));
+        // The first decoded PTS can precede a zero stream start, even on a different clock.
+        if track
+            .next()
+            .and_then(|f| f["pts"].as_i64())
+            .is_some_and(|pts| pts < 0)
+        {
+            return Some(
+                "Decoded audio preroll starts before zero. Exact timing cannot be verified. Original retained",
+            );
+        }
+        let (Some(rate), Ok(clock)) = (
             super::parse_u64_string_field(&audio["sample_rate"]),
             Clock::parse(&audio["time_base"]),
         ) else {
@@ -75,10 +90,6 @@ pub(super) fn sampled_audio_retention(json: &Value) -> Option<&'static str> {
             continue;
         }
         // Leave priming, final padding and a truncated probe tail to the full decoder.
-        let mut track = frames
-            .iter()
-            .filter(|f| f["stream_index"].as_u64() == Some(index));
-        track.next();
         track.next_back();
         if track.any(|frame| {
             matches!(
@@ -1041,6 +1052,45 @@ mod tests {
         let error = verify(&source, &other, &original, &changed, false).unwrap_err();
         assert!(error.to_string().contains("AAC packets"), "{error:#}");
         Ok(())
+    }
+
+    #[test]
+    fn preflight_rejects_decoded_preroll_even_on_a_different_audio_clock() {
+        let mut movie = inventory("1/90000");
+        movie["streams"].as_array_mut().unwrap().push(json!({
+            "codec_type":"audio","codec_name":"aac","index":1,
+            "time_base":"1/24000","sample_rate":"48000","start_pts":0
+        }));
+        movie["frames"] = json!([
+            {"stream_index":0,"pts":0},
+            {"stream_index":1,"pts":-512,"duration":512,"nb_samples":1024},
+            {"stream_index":1,"pts":0,"duration":1024,"nb_samples":2048}
+        ]);
+        let reason = super::super::presentation_reason;
+        assert!(reason(&movie).is_some_and(|s| s.contains("audio preroll")));
+        movie["frames"].as_array_mut().unwrap().remove(1);
+        assert_eq!(reason(&movie), None);
+    }
+
+    #[test]
+    fn preflight_only_compares_variable_track_end_when_all_pictures_are_present() {
+        let mut movie = inventory("1/1000");
+        movie["format"] = json!({"format_name":"mov,mp4"});
+        movie["streams"][0]["nb_frames"] = json!("4");
+        movie["streams"][0]["duration_ts"] = json!(120);
+        movie["streams"][0]["has_b_frames"] = json!(2);
+        movie["frames"] = json!([
+            {"stream_index":0,"pts":0,"duration":40},
+            {"stream_index":0,"pts":40,"duration":36},
+            {"stream_index":0,"pts":76,"duration":44},
+            {"stream_index":0,"pts":120,"duration":20}
+        ]);
+        let reason = super::super::presentation_reason;
+        assert!(reason(&movie).is_some_and(|s| s.contains("track end")));
+        movie["streams"][0]["duration_ts"] = json!(140);
+        assert_eq!(reason(&movie), None);
+        movie["frames"].as_array_mut().unwrap().pop();
+        assert_eq!(reason(&movie), None);
     }
 
     #[test]

@@ -2548,6 +2548,8 @@ fn presentation_reason_with_display(
         .flatten()
         .filter(|f| f["stream_index"] == video["index"])
         .count();
+    let complete = parse_u64_string_field(&video["nb_frames"])
+        == Some(crate::numeric_cast::usize_to_u64(remaining));
     let reorder = video["has_b_frames"].as_u64().unwrap_or_default();
     let mut previous_pts: Option<i64> = None;
     let mut shortest = i64::MAX;
@@ -2565,7 +2567,7 @@ fn presentation_reason_with_display(
         if !std::ptr::eq(item, video) {
             remaining = remaining.saturating_sub(1);
         }
-        if crate::numeric_cast::usize_to_u64(remaining) >= reorder
+        if (complete || crate::numeric_cast::usize_to_u64(remaining) >= reorder)
             && let Some(pts) = item["pts"].as_i64()
             && let Some(previous) = previous_pts.replace(pts)
         {
@@ -2578,6 +2580,18 @@ fn presentation_reason_with_display(
             {
                 return Some(
                     "Sampled frames have variable durations or invalid timestamps. Original retained",
+                );
+            }
+            // Uneven playback requires a complete clock in timeline::compare.
+            if complete
+                && remaining == 0
+                && longest - shortest > 1
+                && let (Some(duration), Some(end)) =
+                    (item["duration"].as_i64(), video["duration_ts"].as_i64())
+                && pts.checked_add(duration) != Some(end)
+            {
+                return Some(
+                    "Variable frame timing disagrees with the declared track end. Original retained",
                 );
             }
         }
