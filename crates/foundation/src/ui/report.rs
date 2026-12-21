@@ -29,6 +29,9 @@ pub fn print_single_file_outcome(outcome: crate::conversion::Outcome) {
     );
 }
 
+/// Count this refusal only alongside a complete single-file outcome and a normal exit.
+pub const FILE_REJECTION_RECEIPT: &str = "PEMIA_WORKER_STOP=recoverable_file";
+
 /// Unknown and fatal errors deliberately have no recoverable-file summary.
 pub fn report_recoverable_single_file_error(
     error: &anyhow::Error,
@@ -47,6 +50,7 @@ pub fn report_recoverable_single_file_error(
             phase,
             source_blake3,
         );
+        println!("{FILE_REJECTION_RECEIPT}");
         print_single_file_outcome(crate::conversion::Outcome::Failed);
     }
 }

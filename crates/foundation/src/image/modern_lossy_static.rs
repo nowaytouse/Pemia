@@ -106,6 +106,8 @@ pub fn probe_fast_img_lossless_static(path: &Path) -> Result<bool> {
 /// Only replace the encoder's input. All proofs and metadata use the original path.
 pub enum PixelInput {
     Original,
+    /// Advanced IMG can independently verify the unused zero byte in a BGRX bitmap.
+    BmpBgrx,
     /// Windows bitmap sRGB color space with an explicit rendering intent.
     BmpSrgb(u32),
     NormalizedPng(tempfile::NamedTempFile),
@@ -148,6 +150,19 @@ pub enum ModernRetention {
 pub fn inspect_regular_static(path: &Path, format: FormatKind) -> Result<StaticProbe> {
     let mut live = crate::live_photo::LivePhotoScan::default();
     let decision = probe_static(path, format, true, &mut live)?;
+    live.verify_unchanged()?;
+    Ok(decision)
+}
+
+/// Include layouts with an additional advanced-only pixel proof.
+/// # Errors
+/// Rejects unreadable inputs and changes during the probe.
+pub fn inspect_advanced_static(path: &Path, format: FormatKind) -> Result<StaticProbe> {
+    if format != FormatKind::Bmp {
+        return inspect_regular_static(path, format);
+    }
+    let mut live = crate::live_photo::LivePhotoScan::default();
+    let decision = classify_static(path, format, true, &mut live)?;
     live.verify_unchanged()?;
     Ok(decision)
 }
@@ -205,6 +220,20 @@ pub(crate) fn regular_scope(
 }
 
 fn probe_static(
+    path: &Path,
+    format: FormatKind,
+    include_lossless: bool,
+    live_photos: &mut crate::live_photo::LivePhotoScan,
+) -> Result<StaticProbe> {
+    match classify_static(path, format, include_lossless, live_photos)? {
+        StaticProbe::Admitted(_, Some(PixelInput::BmpBgrx)) => {
+            Ok(StaticProbe::Retained(ModernRetention::ProtectedContainer))
+        }
+        other => Ok(other),
+    }
+}
+
+fn classify_static(
     path: &Path,
     format: FormatKind,
     include_lossless: bool,

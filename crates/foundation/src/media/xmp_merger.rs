@@ -145,6 +145,15 @@ pub(crate) const fn xmp_rewrite_requires_immutable_container(
     )
 }
 
+// Only a definite pre-write refusal can end this file without stopping the batch.
+fn rejected_xmp_rewrite(reason: impl Into<String>) -> anyhow::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        crate::UnifiedError::analysis_error(reason),
+    )
+    .into()
+}
+
 fn jpeg_has_protected_app11(path: &Path) -> Result<bool> {
     let total_len = std::fs::metadata(path)?.len();
     let mut file = std::fs::File::open(path)?;
@@ -1140,10 +1149,9 @@ $mm->{Pantry}{Struct}{History} //= { %{$mm->{History}}, Namespace => 'xmpMM' };
             )
         })?;
         if let Some(reason) = protected_container_reason(media_path, format)? {
-            bail!(
-                "refusing destructive XMP rewrite for {} because it contains a protected {reason}; media and sidecar retained so protected container structure is not invalidated or discarded",
-                media_path.display()
-            );
+            return Err(rejected_xmp_rewrite(format!(
+                "Refusing XMP rewrite of protected {reason}. Media and sidecar retained"
+            )));
         }
         if Self::merge_jxl_xmp_overlay(xmp_path, media_path)? {
             return Ok(());
@@ -1160,10 +1168,12 @@ $mm->{Pantry}{Struct}{History} //= { %{$mm->{History}}, Namespace => 'xmpMM' };
             return Self::merge_modern_xmp_with_proof(xmp_path, media_path, format);
         }
         if xmp_rewrite_requires_immutable_container(format) {
-            bail!(
-                "refusing destructive XMP rewrite for {format:?} {}; media and sidecar retained because a generic metadata writer cannot prove preservation of HDR/auxiliary relationships, provenance data, unknown container structures, and codec bytes",
-                media_path.display()
-            );
+            if format == crate::format_detect::FormatKind::Unknown {
+                bail!("XMP destination format could not be proved");
+            }
+            return Err(rejected_xmp_rewrite(format!(
+                "No verified XMP writer for {format:?}. Media and sidecar retained"
+            )));
         }
         crate::metadata::validate_xmp_sidecar(xmp_path)?;
         Self::check_exiftool()?;
@@ -1200,10 +1210,9 @@ $mm->{Pantry}{Struct}{History} //= { %{$mm->{History}}, Namespace => 'xmpMM' };
             return Ok(false);
         }
         if !is_jxl_container(media_path)? {
-            bail!(
-                "refusing XMP merge for raw JPEG XL codestream {}; append-only metadata overlays require a JPEG XL container so codec and JBRD bytes remain immutable",
-                media_path.display()
-            );
+            return Err(rejected_xmp_rewrite(
+                "Refusing XMP merge for raw JPEG XL codestream. Append-only metadata overlays require a JPEG XL container",
+            ));
         }
 
         let eligibility = crate::image::jxl_utils::probe_jpeg_reconstruction_eligibility(
@@ -1751,7 +1760,11 @@ pub fn merge_xmp_for_copied_file(input: &Path, dest: &Path) -> Result<bool> {
     let Some(xmp_path) = crate::metadata::find_xmp_sidecar(input)? else {
         return Ok(false);
     };
-    crate::metadata::validate_xmp_sidecar(&xmp_path)?;
+    merge_selected_xmp(input, dest, &xmp_path)
+}
+
+pub(crate) fn merge_selected_xmp(input: &Path, dest: &Path, xmp_path: &Path) -> Result<bool> {
+    crate::metadata::validate_xmp_sidecar(xmp_path)?;
     ensure!(
         !crate::checkpoint::files_alias_same_inode(input, dest)?,
         "refusing copied-file XMP merge into its source or an alias: {}",
@@ -1759,16 +1772,16 @@ pub fn merge_xmp_for_copied_file(input: &Path, dest: &Path) -> Result<bool> {
     );
     // The writer already refuses Unknown containers. Check that same admission
     // before hashing/copying a possibly large passthrough file into staging.
+    let format = crate::format_detect::detect_regular_file_format(dest)?;
     ensure!(
-        crate::image::format_detect::detect_true_format(dest)?
-            != crate::image::format_detect::FormatKind::Unknown,
+        format != crate::format_detect::FormatKind::Unknown,
         "copied-file XMP embedding requires a proved container; preserve the valid packet as a sidecar instead"
     );
     let input_identity = source_file_identity(input)?;
     let input_hash = crate::common_utils::calculate_blake3_hash(input)?;
     let destination_identity = source_file_identity(dest)?;
     let destination_hash = crate::common_utils::calculate_blake3_hash(dest)?;
-    let xmp_hash = crate::common_utils::calculate_blake3_hash(&xmp_path)?;
+    let xmp_hash = crate::common_utils::calculate_blake3_hash(xmp_path)?;
     if crate::progress_mode::is_verbose_mode() {
         crate::log_info!(
             crate::infra::static_logs::messages::LABEL_XMP,
@@ -1797,16 +1810,39 @@ pub fn merge_xmp_for_copied_file(input: &Path, dest: &Path) -> Result<bool> {
             parent,
             ".mfb-copy-xmp-",
             &suffix,
-        )?
-        .into_temp_path();
-        std::fs::copy(dest, &staged)?;
-        ensure!(
-            crate::common_utils::calculate_blake3_hash(&staged)? == destination_hash,
-            "copied-file destination changed while staging XMP merge"
-        );
-        merger.merge_xmp(&xmp_path, &staged)?;
+        )?;
+        let staged = if format == crate::format_detect::FormatKind::Gif {
+            if crate::image::special_media::sidecar_reason(xmp_path)?.is_some()
+                || crate::image::special_media::original_only(dest)?.is_some()
+            {
+                return Err(rejected_xmp_rewrite(
+                    "Protected GIF or XMP. Original retained",
+                ));
+            }
+            if crate::metadata::xmp_has_other_source(input, xmp_path)? {
+                return Err(rejected_xmp_rewrite("Ambiguous XMP. Original retained"));
+            }
+            XmpMerger::write_gif_overlay(
+                dest,
+                xmp_path,
+                staged.path(),
+                &destination_hash,
+                &xmp_hash,
+                || staged.reopen(),
+            )?;
+            staged.into_temp_path()
+        } else {
+            let staged = staged.into_temp_path();
+            std::fs::copy(dest, &staged)?;
+            ensure!(
+                crate::common_utils::calculate_blake3_hash(&staged)? == destination_hash,
+                "copied-file destination changed while staging XMP merge"
+            );
+            merger.merge_xmp(xmp_path, &staged)?;
+            staged
+        };
         crate::metadata::verify_output_embedded_metadata_with_explicit_xmp(
-            input, &xmp_path, &staged,
+            input, xmp_path, &staged,
         )?;
         let report = crate::metadata::preserve_filesystem_for_delivery(dest, &staged)?;
         ensure!(
@@ -1816,8 +1852,8 @@ pub fn merge_xmp_for_copied_file(input: &Path, dest: &Path) -> Result<bool> {
         );
         crate::metadata::verify_exact_metadata_copy(dest, &staged)?;
         ensure!(
-            crate::metadata::find_xmp_sidecar(input)?.as_deref() == Some(xmp_path.as_path())
-                && crate::common_utils::calculate_blake3_hash(&xmp_path)? == xmp_hash,
+            crate::metadata::find_xmp_sidecar(input)?.as_deref() == Some(xmp_path)
+                && crate::common_utils::calculate_blake3_hash(xmp_path)? == xmp_hash,
             "source XMP changed during copied-file merge"
         );
         ensure!(
@@ -1842,7 +1878,7 @@ pub fn merge_xmp_for_copied_file(input: &Path, dest: &Path) -> Result<bool> {
         }
         Err(error) => {
             crate::progress_mode::xmp_merge_failure(&error.to_string());
-            bail!("Failed to merge XMP: {error}");
+            Err(error)
         }
     }
 }
@@ -2477,6 +2513,34 @@ mod tests {
                 "{format:?} C2PA/JUMBF marker must block metadata rewriting"
             );
         }
+    }
+
+    #[test]
+    fn xmp_policy_refusal_is_file_local_but_io_and_unverified_probes_stay_fatal() -> Result<()> {
+        use crate::{BatchErrorMode, UnifiedError, metadata::merge_xmp_sidecar_into_dest};
+        let dir = TempDir::new()?;
+        let source = dir.path().join("source.jpg");
+        let sidecar = source.with_extension("xmp");
+        let staged = dir.path().join("candidate.jpg");
+        let protected = [0xff, 0xd8, 0xff, 0xeb, 0, 2, 0xff, 0xd9];
+        fs::write(&source, protected)?;
+        fs::write(&sidecar, b"<x:xmpmeta xmlns:x='adobe:ns:meta/'/>")?;
+        let refusal = || -> anyhow::Error {
+            let error = merge_xmp_sidecar_into_dest(&source, &staged)
+                .expect_err("unsafe rewrite must not proceed");
+            UnifiedError::from(error).into()
+        };
+        assert!(BatchErrorMode::LogAndContinue.should_abort_error(&refusal()));
+        fs::write(&staged, [0xff, 0xd8, 0xff, 0xeb, 0, 1])?;
+        assert!(BatchErrorMode::LogAndContinue.should_abort_error(&refusal()));
+        fs::write(&staged, protected)?;
+        let err = refusal();
+        assert!(!BatchErrorMode::LogAndContinue.should_abort_error(&err));
+        assert!(BatchErrorMode::FailFast.should_abort_error(&err));
+        assert_eq!(fs::read(staged)?, protected);
+        assert_eq!(fs::read(source)?, protected);
+        assert!(sidecar.is_file());
+        Ok(())
     }
 
     #[test]

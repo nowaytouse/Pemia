@@ -42,7 +42,6 @@ use foundation::batch::history_source_set::HISTORY_SOURCE_SET_EVENT;
 use foundation::infra::runtime_config::{FallbackPolicy, ToolPolicy, VidCodec};
 use foundation::process_lock::DirLock;
 use std::collections::BTreeSet;
-use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -1124,6 +1123,20 @@ fn run_scheduled_workers(
                     media.is_some() && stats.counts_complete() && stats.succeeded > 0;
                 let child_counts_complete = stats.counts_complete();
                 let child_pending = stats.unprocessed;
+                let isolated_failure = stats.stop
+                    == dev::infra::process_stream::WorkerStop::RecoverableFile
+                    && child_exit_code == 1
+                    && child_failed == 1
+                    && child_pending == Some(0)
+                    && command.sources.len() == 1
+                    && command.args.first().is_some_and(|a| a == "run")
+                    && media.is_some()
+                    && !dry_run
+                    && advanced_photos_requested()
+                    && mode_uses_standard_pipeline(&args.mode)
+                    && !args.resume
+                    && !args.retry
+                    && !args.retry_failed;
                 // Local GIF counts are emitted only after every file and the input directory
                 // have been rechecked. A crash or early return has no complete terminal counts.
                 let completed_gif_inspection = !dry_run
@@ -1174,6 +1187,22 @@ fn run_scheduled_workers(
                         )
                     {
                         return Err(err);
+                    }
+                    // Only after exact inventory reconciliation and the fail-fast check.
+                    // The Photos manifest also excludes these sources before import.
+                    if isolated_failure {
+                        let source = &command.sources[0];
+                        source.verify_unchanged()?;
+                        let path = source
+                            .path()
+                            .to_str()
+                            .context("non-UTF-8 rejected input")?
+                            .to_owned();
+                        summary.failed_file_names.push(path.clone());
+                        summary
+                            .inventory_failures
+                            .insert(path, "worker_file_rejected");
+                        continue;
                     }
                     if first_error.is_none() {
                         first_error = Some(err);
@@ -2266,15 +2295,23 @@ fn only_preflight_movie_skips(
         && summary.vid.failed == scan.probe_failures
 }
 
-// An empty resumed selection must not fall back to the previous task's inventory.
-fn resumed_photos_selection<'a>(plan: &Args, scan: &'a ContentScan) -> Option<BTreeSet<&'a OsStr>> {
-    (plan.resume || plan.retry).then(|| {
-        let filter = processing_filter(plan);
-        scan.entries
+fn photos_selection<'a>(
+    plan: &Args,
+    scan: &'a ContentScan,
+    summary: &PipelineSummary,
+) -> foundation::advanced_photos::Selection<'a> {
+    let filter = processing_filter(plan);
+    foundation::advanced_photos::Selection {
+        resume: plan.resume || plan.retry,
+        sources: scan
+            .entries
             .iter()
             .filter(|entry| {
                 entry.selected
                     && entry.probe_failure.is_none()
+                    && !summary
+                        .inventory_failures
+                        .contains_key(entry.source.path().to_string_lossy().as_ref())
                     && match entry.route {
                         ScanRoute::Image => filter.accepts_image(),
                         ScanRoute::Video => filter.accepts_video(),
@@ -2282,8 +2319,8 @@ fn resumed_photos_selection<'a>(plan: &Args, scan: &'a ContentScan) -> Option<BT
                     }
             })
             .map(|entry| entry.relative_path.as_os_str())
-            .collect()
-    })
+            .collect(),
+    }
 }
 
 fn finish_in_place_repairs(scan: &ContentScan, removed: &mut usize) -> Result<()> {
@@ -2408,7 +2445,7 @@ fn finish_standard_workers(
                         output,
                         plan.delete_source,
                         summary.total_succeeded(),
-                        resumed_photos_selection(plan, scan).as_ref(),
+                        &photos_selection(plan, scan, summary),
                         run_id,
                         &img::lossless_converter::verify_advanced_lossless_output,
                     )
@@ -5180,13 +5217,6 @@ fn finalize_handoff_preservation(
         session.session_audit(),
         &format!("HANDOFF_PRESERVE_SCAN candidates={}", candidates.len()),
     )?;
-
-    println!(
-        "\n{} Handoff preserve (optional — post img/vid only)",
-        pick_symbol("⚠️", "[WARN]")
-    );
-    println!("   Source:    {}", source_root.display());
-    println!("   Optimized: {}", optimized_root.display());
 
     if candidates.is_empty() {
         println!("   {} No handoff gaps detected", pick_symbol("✓", "[OK]"));
@@ -8080,8 +8110,8 @@ mod tests {
         assert!(!excluded_entire_input(&video, &scan));
         video.resume = true;
         assert_eq!(
-            resumed_photos_selection(&video, &scan),
-            Some(BTreeSet::from([OsStr::new("truncated.gif")]))
+            photos_selection(&video, &scan, &summary).sources,
+            BTreeSet::from([std::ffi::OsStr::new("truncated.gif")])
         );
         assert_eq!(
             summary.inventory_failures[unknown.to_str().unwrap()],
@@ -8208,12 +8238,12 @@ mod tests {
             assert!(
                 plan_routed_pipeline_commands(&args, Path::new("/repo"), &scan, false)?.is_empty()
             );
-            assert!(resumed_photos_selection(&args, &scan).is_none());
+            let summary = PipelineSummary::default();
+            let fresh = photos_selection(&args, &scan, &summary);
+            assert!(!fresh.resume && fresh.sources.is_empty());
             args.resume = true;
-            assert_eq!(
-                resumed_photos_selection(&args, &scan),
-                Some(BTreeSet::new())
-            );
+            let resumed = photos_selection(&args, &scan, &summary);
+            assert!(resumed.resume && resumed.sources.is_empty());
             args.resume = false;
         }
         let destination = tempfile::tempdir()?;
@@ -12908,6 +12938,68 @@ mod tests {
             assert_eq!(counts["exit_code"], 0);
             assert!(mismatched.converted_bytes.is_none());
             assert!(mismatched.converted_bytes_invalid);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scheduled_workers_isolate_only_a_confirmed_photos_file_rejection() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        if isolated_state_test() {
+            return Ok(());
+        }
+        let _photos = foundation::common_utils::EnvGuard::set("PEMIA_ADVANCED_PHOTOS", "1");
+        let fixture = tempfile::tempdir()?;
+        let worker = fixture.path().join("img");
+        let path = fixture.path().join("synthetic.jpg");
+        fs::write(&path, b"synthetic media bytes")?;
+        let observed =
+            foundation::batch::DiscoveredSource::from_metadata(&path, &fs::metadata(&path)?)?;
+        let command = LaunchCommand::from_argv(vec![
+            worker.to_string_lossy().into_owned(),
+            "run".into(),
+            path.to_string_lossy().into_owned(),
+        ])?
+        .with_sources(vec![observed]);
+        let mut args = Args::try_parse_from(["ddp", "--mode", "images", "synthetic.jpg"])?;
+        let receipt = foundation::report::FILE_REJECTION_RECEIPT;
+        let mode = BatchErrorMode::LogAndContinue;
+        for (marker, resume, isolated) in [
+            (receipt, false, true),
+            ("", false, false),
+            (receipt, true, false),
+            ("PEMIA_WORKER_STOP=invalid", false, false),
+        ] {
+            fs::write(
+                &worker,
+                format!(
+                    "#!/bin/sh\necho '{marker}'\nprintf 'Succeeded: 0\\nSkipped: 0\\nIgnored: 0\\nFailed: 1\\nUnprocessed: 0\\n'\nexit 1\n"
+                ),
+            )?;
+            fs::set_permissions(&worker, fs::Permissions::from_mode(0o700))?;
+            args.resume = resume;
+            let mut summary = PipelineSummary::default();
+            let session = AppSession::start_in(fixture.path())?.for_run()?;
+            let (failure, converted) = run_scheduled_workers(
+                [command.clone()],
+                &args,
+                Some(&session),
+                Instant::now(),
+                mode,
+                (mode, mode),
+                &mut summary,
+                None,
+            )?;
+            assert_eq!(failure.is_none(), isolated);
+            assert!(!converted);
+            assert_eq!(
+                summary
+                    .inventory_failures
+                    .contains_key(path.to_str().unwrap()),
+                isolated
+            );
+            assert_eq!(summary.img.failed, 1);
         }
         Ok(())
     }

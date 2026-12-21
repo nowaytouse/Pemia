@@ -20,6 +20,7 @@ pub enum WorkerStop {
     #[default]
     NotReported,
     PhotosRepairPending,
+    RecoverableFile,
     Ambiguous,
 }
 
@@ -264,12 +265,15 @@ pub fn ingest_stats_line(stats: &mut ProcessorStats, line: &str) {
     let clean = strip_ansi_escapes(line);
     let mut text = clean.trim();
     if text.starts_with("PEMIA_WORKER_STOP=") {
-        stats.stop = if stats.stop == WorkerStop::NotReported
-            && text == foundation::unified_error::PendingPhotosRepairCleanup::RECEIPT
-        {
-            WorkerStop::PhotosRepairPending
-        } else {
-            WorkerStop::Ambiguous
+        stats.stop = match (stats.stop, text) {
+            (
+                WorkerStop::NotReported,
+                foundation::unified_error::PendingPhotosRepairCleanup::RECEIPT,
+            ) => WorkerStop::PhotosRepairPending,
+            (WorkerStop::NotReported, foundation::report::FILE_REJECTION_RECEIPT) => {
+                WorkerStop::RecoverableFile
+            }
+            _ => WorkerStop::Ambiguous,
         };
         return;
     }

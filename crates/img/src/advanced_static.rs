@@ -11,8 +11,8 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use foundation::common_utils::calculate_blake3_hash;
 use foundation::image::modern_lossy_static::{
-    ModernLossyStaticCandidate, StaticProbe, inspect_regular_static, supports_original_delivery,
-    supports_pixel_encoding,
+    ModernLossyStaticCandidate, PixelInput, StaticProbe, inspect_advanced_static,
+    inspect_regular_static, supports_original_delivery, supports_pixel_encoding,
 };
 use img::lossless_converter::{get_output_path, verify_advanced_lossless_output};
 use std::path::Path;
@@ -119,13 +119,23 @@ pub(super) fn lossless_pixels(
 ) -> Result<Option<ConversionOutput>> {
     let format = foundation::format_detect::detect_true_format(input)?;
     let exclusive = super::exclude_regular();
-    if !supports_pixel_encoding(format) || (exclusive && format != FormatKind::Png) {
+    if !supports_pixel_encoding(format)
+        || (exclusive && !matches!(format, FormatKind::Png | FormatKind::Bmp))
+    {
         return Ok(None);
     }
-    let candidate = match inspect_regular_static(input, format)? {
+    let candidate = match inspect_advanced_static(input, format)? {
+        StaticProbe::Admitted(candidate, Some(PixelInput::BmpBgrx)) => candidate,
         StaticProbe::Admitted(candidate, Some(_)) if !exclusive => candidate,
         StaticProbe::ProfileRepair(candidate) => {
             if !img::lossless_converter::image_repair_allowed() {
+                // Repair is disabled. Preserve even the original checksum and
+                // keep the XMP separate, without invoking a metadata rewriter.
+                foundation::copy_original_on_skip(
+                    input,
+                    config.output_dir.as_deref(),
+                    config.base_dir.as_deref(),
+                )?;
                 return Ok(Some(convert_result_to_output(
                     foundation::TaskResult::skipped_custom(
                         input,

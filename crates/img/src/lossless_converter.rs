@@ -2417,10 +2417,10 @@ pub fn verify_advanced_lossless_output(source: &Path, output: &Path) -> anyhow::
         );
         verify_existing_jxl_replacement(source, output)?;
     } else {
-        use foundation::image::modern_lossy_static::{StaticProbe, inspect_regular_static};
+        use foundation::image::modern_lossy_static::{StaticProbe, inspect_advanced_static};
         anyhow::ensure!(
             matches!(
-                inspect_regular_static(source, format)?,
+                inspect_advanced_static(source, format)?,
                 StaticProbe::Admitted(_, Some(_)) | StaticProbe::ProfileRepair(_)
             ),
             foundation::UnifiedError::analysis_error("source is not a proven lossless still")

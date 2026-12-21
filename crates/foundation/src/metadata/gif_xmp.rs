@@ -135,7 +135,7 @@ impl crate::XmpMerger {
         packet.verify_unchanged()
     }
 
-    fn write_gif_overlay(
+    pub(crate) fn write_gif_overlay(
         source: &Path,
         xmp: &Path,
         staged: &Path,
@@ -172,8 +172,11 @@ impl crate::XmpMerger {
             .skip(1)
             .any(|span| &media[span.clone()] != original)
         {
-            return Err(io::Error::other(
-                "conflicting embedded GIF XMP packets; originals retained",
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                crate::UnifiedError::analysis_error(
+                    "conflicting embedded GIF XMP packets; originals retained",
+                ),
             ));
         }
         // Repacked GIF sub-block lengths can overwrite XML anywhere in a packet.
@@ -283,6 +286,43 @@ mod tests {
         let framed = blake3::hash(&[bare.as_bytes(), TERMINATOR].concat()).to_hex();
         assert!(has_packet_digest(&path, &framed)?);
         assert!(!has_packet_digest(&path, &media)?);
+        Ok(())
+    }
+
+    #[test]
+    fn gif_xmp_apng_delivery_preserves_animation_and_rejects_conflicting_packets()
+    -> anyhow::Result<()> {
+        if !crate::ExiftoolBuilder::check_available() {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("animation.png");
+        let xmp = dir.path().join("animation.xmp");
+        let dst = dir.path().join("candidate.gif");
+        let apng = crate::image_detection::synthetic_two_frame_apng_for_test();
+        let white = b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00";
+        let frames = [HEADER, GCE, FRAME, GCE, white].concat();
+        fs::write(&src, &apng)?;
+        fs::write(&xmp, packet(r#"xmp:Rating="2""#))?;
+        let other = application_block(&xmp, None)?;
+        let xml = packet(r#"xmp:Rating="4""#);
+        fs::write(&xmp, &xml)?;
+        let block = application_block(&xmp, None)?;
+        fs::write(&dst, [&frames[..], b";"].concat())?;
+        assert!(super::super::merge_xmp_sidecar_into_dest(&src, &dst)?);
+        assert_eq!(fs::read(&dst)?, [&frames[..], &block, b";"].concat());
+        assert!(crate::media_meta_utils::gif_has_displayed_motion(&dst)?);
+
+        let conflict = [&frames[..], &other, &block, b";"].concat();
+        fs::write(&dst, &conflict)?;
+        let refusal = super::super::merge_xmp_sidecar_into_dest(&src, &dst)
+            .expect_err("conflicting embedded packets must block publication");
+        let error = anyhow::Error::new(crate::UnifiedError::from(refusal));
+        assert!(!crate::BatchErrorMode::LogAndContinue.should_abort_error(&error));
+        assert!(crate::BatchErrorMode::FailFast.should_abort_error(&error));
+        assert_eq!(fs::read(dst)?, conflict);
+        assert_eq!(fs::read(xmp)?, xml.as_bytes());
+        assert_eq!(fs::read(src)?, apng);
         Ok(())
     }
 

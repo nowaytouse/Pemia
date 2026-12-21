@@ -6,12 +6,12 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use foundation::ToolBuilder;
 use foundation::image::format_detect::{FormatKind, detect_regular_file_format};
-use foundation::image::modern_lossy_static::{PixelInput, prepare_lossless_pixel_input};
+use foundation::image::modern_lossy_static::{PixelInput, StaticProbe, inspect_advanced_static};
 use foundation::image::orientation::{
     PixelDiffResult, read_exif_orientation, verify_lossless_png_rasters,
 };
 use std::fs::{self, File};
-use std::io::{BufReader, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
@@ -161,6 +161,38 @@ struct SourceRaster {
     recovered_icc: bool,
 }
 
+// Some readers treat a reserved byte as alpha. Compare the decoder's RGB
+// samples with the packed rows before using them as a deletion witness.
+fn verify_bgrx(source: &Path, pixels: &image::DynamicImage) -> Result<()> {
+    let mut file = BufReader::new(foundation::io_utils::open_regular_nofollow(source)?);
+    let mut header = [0u8; 54];
+    file.read_exact(&mut header)?;
+    let width = u32::from_le_bytes(header[18..22].try_into()?);
+    let height = i32::from_le_bytes(header[22..26].try_into()?);
+    let rgb = pixels.as_rgb8().context("BGRX must decode as opaque RGB")?;
+    ensure!(
+        rgb.dimensions() == (width, height.unsigned_abs()),
+        "BGRX geometry changed"
+    );
+    let width = usize::try_from(width)?;
+    let mut row = vec![0; width.checked_mul(4).context("BGRX row too wide")?];
+    for y in 0..rgb.height() {
+        file.read_exact(&mut row)?;
+        let line = if height > 0 { rgb.height() - 1 - y } else { y };
+        let start = line as usize * width * 3;
+        ensure!(
+            row.as_chunks::<4>()
+                .0
+                .iter()
+                .zip(rgb.as_raw()[start..].as_chunks::<3>().0)
+                .all(|(bgrx, pixel)| *bgrx == [pixel[2], pixel[1], pixel[0], 0]),
+            "BGRX samples or reserved bytes changed"
+        );
+    }
+    ensure!(file.read(&mut [0])? == 0, "Unexpected trailing BGRX data");
+    Ok(())
+}
+
 impl SourceRaster {
     fn read(source: &Path) -> Result<Self> {
         let format = detect_regular_file_format(source)?;
@@ -169,9 +201,13 @@ impl SourceRaster {
             FormatKind::Png => (source.to_owned(), None),
             FormatKind::Gif | FormatKind::Bmp | FormatKind::Pnm | FormatKind::Tiff => {
                 // Never use a decoder's first frame alone as evidence of a still.
-                let evidence = prepare_lossless_pixel_input(source)?.with_context(|| {
-                    format!("{format:?} requires one complete lossless raster without protected extensions")
-                })?;
+                let StaticProbe::Admitted(_, Some(evidence)) =
+                    inspect_advanced_static(source, format)?
+                else {
+                    anyhow::bail!(
+                        "{format:?} requires one complete lossless raster without protected extensions"
+                    );
+                };
                 if let PixelInput::BmpSrgb(intent) = evidence {
                     bmp_intent = Some(match intent {
                         1 => png::SrgbRenderingIntent::Saturation,
@@ -188,6 +224,9 @@ impl SourceRaster {
                 } else {
                     foundation::image_detection::open_image_with_limits(source)?
                 };
+                if matches!(evidence, PixelInput::BmpBgrx) {
+                    verify_bgrx(source, &pixels)?;
+                }
                 pixels.write_to(&mut png, image::ImageFormat::Png)?;
                 (png.path().to_owned(), Some(png))
             }
@@ -423,10 +462,9 @@ pub fn encode_fast_lossless_jxl(
     staged_output: &Path,
     options: &ConvertOptions,
 ) -> Result<(String, String)> {
-    use foundation::image::modern_lossy_static::{StaticProbe, inspect_regular_static};
     let before = foundation::common_utils::calculate_blake3_hash(source)?;
     let format = detect_regular_file_format(source)?;
-    let (prepared, raster) = match inspect_regular_static(source, format)? {
+    let (prepared, raster) = match inspect_advanced_static(source, format)? {
         StaticProbe::Admitted(_, Some(input)) => (input, SourceRaster::read(source)?),
         StaticProbe::ProfileRepair(_)
             if options.flags.contains(ConvertFlags::IMAGE_PAYLOAD_ONLY)
@@ -508,7 +546,9 @@ pub fn encode_fast_lossless_jxl(
     }
     let input = match (&pam, &prepared) {
         (Some(file), _) | (None, PixelInput::NormalizedPng(file)) => file.path(),
-        (None, PixelInput::Original | PixelInput::BmpSrgb(_)) => raster.path.as_path(),
+        (None, PixelInput::Original | PixelInput::BmpBgrx | PixelInput::BmpSrgb(_)) => {
+            raster.path.as_path()
+        }
     };
     let efforts = foundation::jxl_effort_policy::pixel_effort_candidates();
     let basis = foundation::jxl_effort_policy::JxlSizeBasis::for_conversion(options);
@@ -570,6 +610,41 @@ pub fn encode_fast_lossless_jxl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn advanced_bgrx_proves_reserved_bytes_and_both_row_orders() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("sample.bmp");
+        let mut data = vec![0; 54];
+        data[..2].copy_from_slice(b"BM");
+        data[10] = 54;
+        data[14] = 40;
+        data[18] = 64;
+        data[26] = 1;
+        data[28] = 32;
+        for y in 0..32u8 {
+            data.extend([0, y, 127, 0].repeat(64));
+        }
+        let len = u32::try_from(data.len())?;
+        data[2..6].copy_from_slice(&len.to_le_bytes());
+        for height in [32i32, -32] {
+            data[22..26].copy_from_slice(&height.to_le_bytes());
+            fs::write(&path, &data)?;
+            assert!(!foundation::probe_fast_img_lossless_static(&path)?);
+            assert!(!foundation::delivery_codec_strategy::covered_by_regular(
+                &path
+            )?);
+            let raster = SourceRaster::read(&path)?;
+            let mut pixels = image::open(raster.path)?;
+            verify_bgrx(&path, &pixels)?;
+            pixels.as_mut_rgb8().unwrap().get_pixel_mut(63, 31)[1] ^= 1;
+            assert!(verify_bgrx(&path, &pixels).is_err());
+        }
+        *data.last_mut().unwrap() = 255;
+        fs::write(&path, data)?;
+        assert!(SourceRaster::read(&path).is_err());
+        Ok(())
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

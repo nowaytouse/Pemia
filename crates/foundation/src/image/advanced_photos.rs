@@ -779,13 +779,19 @@ fn verify_custody<'a>(
     Ok(())
 }
 
+/// Only the current admitted sources may produce new Photos assets.
+pub struct Selection<'a> {
+    pub resume: bool,
+    pub sources: BTreeSet<&'a OsStr>,
+}
+
 /// Import recorded outputs and freshly verify the persisted UUIDs and bytes.
 pub fn finish(
     source: &Path,
     output: &Path,
     delete_source: bool,
     converted_this_run: usize,
-    resume_sources: Option<&BTreeSet<&OsStr>>,
+    selection: &Selection<'_>,
     run_id: &str,
     extra: &impl Fn(&Path, &Path) -> Result<()>,
 ) -> Result<Receipt> {
@@ -797,7 +803,7 @@ pub fn finish(
         "advanced Photos cleanup intent changed"
     );
     ensure!(
-        if resume_sources.is_some() {
+        if selection.resume {
             marker.blake3_log.len() >= converted_this_run
         } else {
             marker.blake3_log.len() == converted_this_run
@@ -811,10 +817,10 @@ pub fn finish(
             source_deleted: 0,
         });
     }
-    verify_sources(&marker, run_id, resume_sources)?;
+    verify_sources(&marker, run_id, Some(&selection.sources))?;
     let cleanup_requested = delete_source
         && (converted_this_run > 0
-            || (resume_sources.is_some()
+            || (selection.resume
                 && super::advanced_local_delete::has_run_entries(&marker, run_id)));
     ensure!(
         !delete_source
@@ -857,7 +863,7 @@ pub fn finish(
             .iter()
             .map(|asset| (asset, repaired_outputs.contains(asset.rel_path.as_str()))),
     )?;
-    verify_sources(&marker, run_id, resume_sources)?;
+    verify_sources(&marker, run_id, Some(&selection.sources))?;
     let mut removed_repairs = 0;
     let source_deleted = if cleanup_requested {
         let candidates_by_path: std::collections::HashMap<_, _> = candidates

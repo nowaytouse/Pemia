@@ -4241,6 +4241,17 @@ fn merge_xmp_sidecar(src: &Path, dst: &Path) -> io::Result<bool> {
             ));
         }
 
+        // A converted animation can have a different container than its input.
+        if crate::format_detect::detect_regular_file_format(dst).map_err(io::Error::other)?
+            == crate::format_detect::FormatKind::Gif
+        {
+            return crate::xmp_merger::merge_selected_xmp(src, dst, &xmp).map_err(|error| {
+                error
+                    .downcast::<io::Error>()
+                    .unwrap_or_else(io::Error::other)
+            });
+        }
+
         if crate::progress_mode::is_verbose_mode() {
             log_detail!(format!(
                 "Metadata Audit: XMP sidecar or embedded block discovered ({label}) at {xmp_path}",
@@ -4263,6 +4274,11 @@ fn merge_xmp_sidecar(src: &Path, dst: &Path) -> io::Result<bool> {
             let err_str = e.to_string();
             let fallback_allowed = exiv2_xmp_fallback_allowed(dst)?;
             if !fallback_allowed {
+                // Preserve typed pre-write rejections for IMG and VID. Ordinary I/O
+                // failures still stop the batch, even for a protected destination.
+                if let Ok(error) = e.downcast::<io::Error>() {
+                    return Err(error);
+                }
                 return Err(io::Error::other(format!(
                     "Failed to merge XMP sidecar {} into {}: {err_str}; refusing Exiv2 fallback because it cannot prove preservation of protected modern-container bytes and relationships",
                     xmp.display(),

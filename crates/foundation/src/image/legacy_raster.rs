@@ -24,20 +24,35 @@ pub(super) fn single_lossless_raster(
             Ok((input, _)) => {
                 // BI_RGB's unused fourth byte is also interpreted as alpha by some readers.
                 if prefix[28] == 32 && prefix[30] == 0 {
-                    let offset = u64::from(u32::from_le_bytes([
-                        prefix[10], prefix[11], prefix[12], prefix[13],
-                    ]));
-                    file.seek(SeekFrom::Start(offset))?;
-                    let mut remaining = usize::try_from(size - offset)
+                    let offset =
+                        u32::from_le_bytes([prefix[10], prefix[11], prefix[12], prefix[13]]);
+                    // A 40-byte BITMAPINFOHEADER has no alpha mask. Only accept a
+                    // uniform reserved byte, including across buffer boundaries.
+                    let Some(&reserved) = prefix.get(offset as usize + 3) else {
+                        return Ok(None);
+                    };
+                    if reserved != 255 && !(reserved == 0 && prefix[14] == 40) {
+                        return Ok(None);
+                    }
+                    file.seek(SeekFrom::Start(u64::from(offset)))?;
+                    let mut remaining = usize::try_from(size - u64::from(offset))
                         .map_err(|_| io::Error::other("BMP raster exceeds address space"))?;
                     while remaining != 0 {
                         let n = remaining.min(prefix.len());
                         file.read_exact(&mut prefix[..n])?;
-                        if prefix[..n].iter().skip(3).step_by(4).any(|&a| a != 255) {
+                        if prefix[..n]
+                            .iter()
+                            .skip(3)
+                            .step_by(4)
+                            .any(|&a| a != reserved)
+                        {
                             tracing::info!("BMP retained: ambiguous BI_RGB alpha bytes");
                             return Ok(None);
                         }
                         remaining -= n;
+                    }
+                    if reserved == 0 {
+                        return Ok(Some(PixelInput::BmpBgrx));
                     }
                 }
                 Ok(Some(input))
