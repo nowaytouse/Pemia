@@ -3149,8 +3149,7 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_cleanup_protects_the_original_packet_after_a_field_level_merge()
-    -> anyhow::Result<()> {
+    fn ordinary_cleanup_requires_the_complete_embedded_packet() -> anyhow::Result<()> {
         let temp = TempDir::new()?;
         let input = temp.path().join("source.jpg");
         let output = temp.path().join("output.jpg");
@@ -3163,16 +3162,25 @@ mod tests {
         assert!(input.exists() && xmp.exists());
         let exiftool = crate::common_utils::resolve_tool_path("exiftool")
             .ok_or_else(|| anyhow::anyhow!("exiftool is required for the embedded XMP fixture"))?;
-        let result = std::process::Command::new(exiftool)
-            .args(["-config", "", "-overwrite_original"])
-            .arg("-XMP<=source.xmp")
-            .arg("output.jpg")
-            .current_dir(temp.path())
-            .output()?;
-        anyhow::ensure!(result.status.success(), "write synthetic XMP fixture");
-        safe_delete_original(&input, &output, 1)?;
-        assert!(!input.exists() && output.exists());
-        assert_eq!(fs::read(&xmp)?, packet);
+        let base = fs::read(&input)?;
+        for (arg, exact) in [
+            ("-XMP-xmp:Label=synthetic", false),
+            ("-XMP<=source.xmp", true),
+        ] {
+            fs::write(&input, &base)?;
+            let result = std::process::Command::new(&exiftool)
+                .args(["-config", "", "-overwrite_original", arg, "output.jpg"])
+                .current_dir(temp.path())
+                .output()?;
+            anyhow::ensure!(result.status.success(), "write synthetic XMP fixture");
+            safe_delete_original(&input, &output, 1)?;
+            assert!(!input.exists() && output.exists());
+            if exact {
+                assert!(!xmp.try_exists()?);
+            } else {
+                assert_eq!(fs::read(&xmp)?, packet);
+            }
+        }
         Ok(())
     }
 
