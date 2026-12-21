@@ -275,7 +275,8 @@ impl FinalInputObservation {
         &self.content.path
     }
 
-    pub(crate) const fn metadata(&self) -> &std::fs::Metadata {
+    #[must_use]
+    pub const fn metadata(&self) -> &std::fs::Metadata {
         &self.metadata
     }
 

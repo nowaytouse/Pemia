@@ -40,6 +40,8 @@ For Photos, Gate 1 checks readiness before import. Gate 2 independently checks d
 
 Use **Krokiet → Organize Files → Media recovery** to extract original JPEGs from reversible JXL files. The Photos recovery audit in Pemia only reports recoverability.
 
+Choose **Pemia → Archive Health Check…** to inspect a folder or the local originals in a Photos library. You can select a separate reference folder for comparison. The check reads local files and available receipts without importing, repairing or deleting anything. It never requests iCloud downloads. A matching name alone cannot establish loss. The report separates confirmed missing data, differences, current errors, inaccessible items, limited evidence and successful checks. It hides names by default and lists up to 500 items, with problems first.
+
 ## Build on macOS
 
 Install Rust, the macOS development tools and required media libraries including x264, vvenc, vvdec and libheif. Media operations use tools such as cjxl, djxl, [FFmpeg](docs/FFMPEG_SETUP.md) and ExifTool. The optional Photos helper can live at `~/.local/share/pemia/tools/bin/osxphotos`, outside the task data directory.

@@ -889,6 +889,10 @@ mod tests {
         conn.execute_batch("DROP TRIGGER refuse_decode")?;
         try_ready("first")?;
         try_ready("second")?;
+        let archive = super::super::archive_receipts()?;
+        let saved = &archive[&receipt.output_blake3];
+        assert_eq!(saved.jpeg.as_ref(), Some(&hash));
+        assert!(saved.xmp.is_none() && !saved.rewritten);
         let report = evidence()?;
         assert_eq!(report["cleanup"][0]["unlink_state"], "planned");
         assert_eq!(
@@ -905,6 +909,7 @@ mod tests {
             2
         );
         conn.execute("UPDATE fast_img_final_jpeg_decode SET payload=x'01'", [])?;
+        assert!(super::super::archive_receipts().is_err());
         assert!(evidence().is_err() && super::super::inspect_integrity(&conn).is_err());
         assert_eq!(std::fs::read(&source)?, b"source");
         Ok(())

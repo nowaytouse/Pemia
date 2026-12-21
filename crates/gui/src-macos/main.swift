@@ -1988,15 +1988,15 @@ private final class PreflightQuery: @unchecked Sendable {
         }
     }
 
-    func run(_ binary: URL, arguments: [String], environment: [String: String] = [:], timeout: TimeInterval = 30,
-             acceptedExitCodes: Set<Int32> = [0]) throws -> Data {
+    func run(_ binary: URL, arguments: [String], environment: [String: String] = [:], timeout: TimeInterval? = 30,
+             acceptedExitCodes: Set<Int32> = [0], jsonOnly: Bool = false) throws -> Data {
         let child = Process()
         child.executableURL = binary
         child.arguments = arguments
         child.environment = nativeChildEnvironment().merging(environment) { _, selected in selected }
         let pipe = Pipe()
         child.standardOutput = pipe
-        child.standardError = pipe
+        if jsonOnly { child.standardError = FileHandle.nullDevice } else { child.standardError = pipe }
         defer { try? pipe.fileHandleForReading.close(); try? pipe.fileHandleForWriting.close() }
         lock.lock()
         guard !cancelled else {
@@ -2007,7 +2007,7 @@ private final class PreflightQuery: @unchecked Sendable {
         process = child
         lock.unlock()
         let watchdog = DispatchWorkItem { self.cancel(child) }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: watchdog)
+        if let timeout { DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: watchdog) }
         defer {
             watchdog.cancel()
             lock.lock()
@@ -2016,7 +2016,7 @@ private final class PreflightQuery: @unchecked Sendable {
         }
         let capture: (data: Data, exceeded: Bool)
         do {
-            capture = try readBoundedProcessOutput(pipe.fileHandleForReading, limit: 1024 * 1024)
+            capture = try readBoundedProcessOutput(pipe.fileHandleForReading, limit: jsonOnly ? 8 * 1024 * 1024 : 1024 * 1024)
         } catch {
             cancel()
             child.waitUntilExit()
@@ -2033,6 +2033,85 @@ private final class PreflightQuery: @unchecked Sendable {
             throw HostError(message: detail.isEmpty ? localized("settings.backend_failed", child.terminationStatus) : detail)
         }
         return capture.data
+    }
+}
+
+private struct ArchiveHealthReport: Decodable {
+    enum Status: String, CaseIterable, Decodable {
+        case loss, mismatch, issue, unavailable, insufficient, verified
+        var title: String { localized("health." + rawValue) }
+    }
+    struct Item: Decodable {
+        let index: Int
+        let status: Status
+        let kind: String
+        let reasons: [String]
+        let label: String?
+
+        func line(showNames: Bool) -> String {
+            let name = showNames ? label.map {
+                ($0 as NSString).lastPathComponent.components(separatedBy: .controlCharacters).joined(separator: " ")
+            } ?? "" : ""
+            let detail = reasons.map { reason in
+                let key = "health.reason." + reason
+                let text = localized(key)
+                return key == text ? localized("health.reason.evidence_incomplete") : text
+            }.joined(separator: " · ")
+            return ["#\(index)", kind.uppercased(), name, status.title, detail]
+                .filter { !$0.isEmpty }.joined(separator: "   ")
+        }
+    }
+    let version, total, omitted: Int
+    let counts: [String: Int]
+    let items: [Item]
+
+    static func run(_ query: PreflightQuery, binary: URL, arguments: [String]) throws -> Self {
+        let manager = FileManager.default
+        let temp = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try manager.createDirectory(at: temp, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? manager.removeItem(at: temp) }
+        let env = ["TMPDIR": temp.path, "TMP": temp.path, "TEMP": temp.path]
+        return try decode(query.run(binary, arguments: arguments, environment: env, timeout: nil, jsonOnly: true))
+    }
+
+    static func decode(_ data: Data) throws -> Self {
+        let report = try JSONDecoder().decode(Self.self, from: data)
+        guard report.version == 1, (0...Int(Int32.max)).contains(report.total),
+              report.items.count <= 500, report.omitted >= 0,
+              report.total - report.items.count == report.omitted,
+              report.counts.allSatisfy({ Status(rawValue: $0.key) != nil && $0.value >= 0 && $0.value <= report.total }),
+              report.counts.values.reduce(0, +) == report.total,
+              Set(report.items.map(\.index)).count == report.items.count,
+              report.items.allSatisfy({ item in
+                  item.index > 0 && item.index <= report.total && item.kind.count <= 48
+                      && (item.status == .loss) == item.reasons.contains("confirmed_loss")
+                      && item.kind.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "_-+".contains($0)) })
+              }),
+              Status.allCases.allSatisfy({ status in
+                  report.items.filter { $0.status == status }.count <= report.counts[status.rawValue, default: 0]
+              })
+        else { throw HostError(message: localized("health.error")) }
+        return report
+    }
+
+    var summary: String {
+        Status.allCases.map { "\($0.title) \(counts[$0.rawValue, default: 0])" }.joined(separator: " · ")
+    }
+
+    static func selfTest() throws {
+        let sample = #"{"version":1,"total":1,"counts":{"insufficient":1},"omitted":0,"items":[{"index":1,"status":"insufficient","kind":"jxl","reasons":["no_reference"],"label":"synthetic.jpg"}]}"#
+        let report = try decode(Data(sample.utf8))
+        let loss = sample.replacingOccurrences(of: "insufficient", with: "loss")
+            .replacingOccurrences(of: "no_reference", with: "confirmed_loss")
+        let difference = loss.replacingOccurrences(of: "confirmed_loss", with: "jpeg_difference")
+        guard try decode(Data(loss.utf8)).items.first?.status == .loss,
+              (try? decode(Data(difference.utf8))) == nil,
+              try decode(Data(difference.replacingOccurrences(of: "loss", with: "mismatch").utf8)).items.first?.status == .mismatch
+        else { throw HostError(message: "A difference cannot establish archive loss") }
+        guard report.items.first?.line(showNames: false).contains("synthetic") == false,
+              report.items.first?.line(showNames: true).contains("synthetic") == true,
+              (try? decode(Data(sample.replacingOccurrences(of: #""total":1"#, with: #""total":0"#).utf8))) == nil
+        else { throw HostError(message: "Invalid archive health totals or privacy handling") }
     }
 }
 
@@ -10432,6 +10511,7 @@ private final class AppController: NSObject, NSWindowDelegate {
     private let preflightButton = NSButton(title: "", target: nil, action: nil)
     private var preflightPanel: PreflightInspectorPanel?
     private var preflightQuery: PreflightQuery?
+    private var archiveHealthQuery: PreflightQuery?
     private var preflightGeneration = UUID()
     private let diagnosticsButton = NSButton(title: "", target: nil, action: nil)
     private let diagnosticsTextView = NSTextView()
@@ -10558,9 +10638,14 @@ private final class AppController: NSObject, NSWindowDelegate {
         if deliveryFixture || photosProgressFixture, notification.object as? NSWindow === window { NSApp.terminate(nil) }
     }
 
-    var canExitForBuild: Bool { configurationControlsEnabled && !host.isRunning && !historyRemovalInProgress }
+    var canExitForBuild: Bool { configurationControlsEnabled && !host.isRunning && !historyRemovalInProgress && archiveHealthQuery == nil }
 
     func requestClose() -> Bool {
+        if let archiveHealthQuery {
+            closeWhenFinished = true
+            archiveHealthQuery.cancel()
+            return false
+        }
         guard !historyRemovalInProgress else {
             historyPanel?.show()
             return false
@@ -11457,6 +11542,126 @@ private final class AppController: NSObject, NSWindowDelegate {
     func configureResultNotifications() { resultNotifier.configurePermission(openSettings: true) }
 
     func reviewResultNotifications() { openHistory() }
+
+    func showArchiveHealth() {
+        activate()
+        guard window.attachedSheet == nil else { return }
+        guard canExitForBuild else {
+            let busy = NSAlert()
+            busy.messageText = localized("error.task_running")
+            busy.beginSheetModal(for: window)
+            return
+        }
+        let target = NSOpenPanel()
+        target.canChooseDirectories = true
+        target.canChooseFiles = true
+        target.treatsFilePackagesAsDirectories = false
+        target.allowsMultipleSelection = false
+        target.canCreateDirectories = false
+        target.message = localized("health.target")
+        target.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let self, let url = target.url else { return }
+            guard url.hasDirectoryPath || isPhotosLibraryPackagePath(url.path) else {
+                let alert = NSAlert()
+                alert.messageText = localized("health.target")
+                alert.beginSheetModal(for: self.window)
+                return
+            }
+            self.chooseArchiveReference(for: url)
+        }
+    }
+
+    private func chooseArchiveReference(for target: URL) {
+        let options = NSAlert()
+        options.messageText = localized("health.title")
+        options.informativeText = localized("health.scope") + "\n\n" + localized("health.privacy")
+        options.addButton(withTitle: localized("health.start"))
+        options.addButton(withTitle: localized("health.compare"))
+        options.addButton(withTitle: localized("alert.cancel")).keyEquivalent = "\u{1B}"
+        if !privacyEnabled {
+            options.showsSuppressionButton = true
+            options.suppressionButton?.title = localized("health.names")
+            options.suppressionButton?.state = .off
+        }
+        options.beginSheetModal(for: window) { [weak self] response in
+            guard let self else { return }
+            let names = !self.privacyEnabled && options.suppressionButton?.state == .on
+            if response == .alertFirstButtonReturn {
+                self.checkArchive(target, reference: nil, showNames: names)
+            } else if response == .alertSecondButtonReturn {
+                let reference = NSOpenPanel()
+                reference.canChooseDirectories = true
+                reference.canChooseFiles = false
+                reference.canCreateDirectories = false
+                reference.message = localized("health.reference")
+                reference.beginSheetModal(for: self.window) { [weak self] choice in
+                    guard choice == .OK, let url = reference.url else { return }
+                    self?.checkArchive(target, reference: url, showNames: names)
+                }
+            }
+        }
+    }
+
+    private func checkArchive(_ target: URL, reference: URL?, showNames: Bool) {
+        guard canExitForBuild, let binary = Bundle.main.url(forResource: "verify", withExtension: nil),
+              reference?.resolvingSymlinksInPath() != target.resolvingSymlinksInPath() else {
+            return presentArchiveReport(nil, showNames: false)
+        }
+        let query = PreflightQuery()
+        archiveHealthQuery = query
+        let progress = NSAlert()
+        progress.messageText = localized("health.running")
+        progress.informativeText = localized("health.wait")
+        let bar = NSProgressIndicator(frame: NSRect(x: 0, y: 0, width: 360, height: 16))
+        bar.isIndeterminate = true
+        bar.startAnimation(nil)
+        progress.accessoryView = bar
+        progress.addButton(withTitle: localized("alert.cancel")).keyEquivalent = "\u{1B}"
+        progress.beginSheetModal(for: window) { response in
+            if response != .OK { query.cancel() }
+        }
+        let arguments = ["--archive-health", target.path]
+            + (reference.map { ["--archive-reference", $0.path] } ?? [])
+            + (showNames ? ["--archive-show-names"] : [])
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let result = try? ArchiveHealthReport.run(query, binary: binary, arguments: arguments)
+            DispatchQueue.main.async {
+                guard let self, self.archiveHealthQuery === query else { return }
+                self.archiveHealthQuery = nil
+                if self.closeWhenFinished { NSApp.terminate(nil); return }
+                guard self.window.attachedSheet === progress.window else { return }
+                self.window.endSheet(progress.window, returnCode: .OK)
+                self.presentArchiveReport(result, showNames: showNames && !self.privacyEnabled)
+            }
+        }
+    }
+
+    private func presentArchiveReport(_ report: ArchiveHealthReport?, showNames: Bool) {
+        let result = NSAlert()
+        result.messageText = localized("health.title")
+        result.informativeText = localized("health.error")
+        if let report {
+            result.messageText = localized("health.total", String(report.total))
+            result.informativeText = report.total == 0 ? localized("health.empty")
+                : report.summary + "\n\n" + localized("health.limits")
+            if report.omitted > 0 { result.informativeText += "\n" + localized("health.omitted", String(report.omitted)) }
+            if !report.items.isEmpty {
+                let scroll = NSTextView.scrollableTextView()
+                scroll.frame = NSRect(x: 0, y: 0, width: 540, height: 260)
+                if let text = scroll.documentView as? NSTextView {
+                    text.isEditable = false
+                    text.isSelectable = true
+                    text.font = .systemFont(ofSize: NSFont.systemFontSize)
+                    text.textContainerInset = NSSize(width: 6, height: 6)
+                    text.setAccessibilityLabel(localized("health.details"))
+                    text.string = report.items.map { $0.line(showNames: showNames) }.joined(separator: "\n\n")
+                }
+                result.accessoryView = scroll
+            }
+        }
+        result.addButton(withTitle: localized("alert.ok"))
+        result.beginSheetModal(for: window)
+    }
 
     private func refreshUnreadResults() {
         historyButton.title = resultNotifier.unreadCount == 0 ? localized("button.history")
@@ -18540,6 +18745,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func showProcessingGuide() { controller?.showProcessingGuide() }
     @objc private func configureNotifications() { controller?.configureResultNotifications() }
     @objc private func reviewResults() { controller?.reviewResultNotifications() }
+    @objc private func showArchiveHealth() { controller?.showArchiveHealth() }
 
     func configureMenus() {
         let main = NSMenu()
@@ -18555,6 +18761,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         let history = appMenu.addItem(withTitle: localized("button.history"), action: #selector(reviewResults), keyEquivalent: "r")
         history.keyEquivalentModifierMask = [.command, .shift]
         history.target = self
+        let health = appMenu.addItem(withTitle: localized("health.menu"), action: #selector(showArchiveHealth), keyEquivalent: "")
+        health.target = self
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: localized("menu.quit"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
@@ -18673,10 +18881,14 @@ private func runSelfTest() -> Int32 {
         try ProcessingResultNotifier.selfTest()
         try PhotosImportProgress.selfTest()
         try ProcessingGuideController.selfTest()
+        try ArchiveHealthReport.selfTest()
         try ToolInspectionPanel.selfTest()
         measured("startup")
         let menuDelegate = AppDelegate()
         menuDelegate.configureMenus()
+        guard NSApp.mainMenu?.items.first?.submenu?.items.contains(where: {
+            $0.target === menuDelegate && $0.title == localized("health.menu") && $0.action != nil
+        }) == true else { throw HostError(message: "Archive Health Check menu is unavailable") }
         guard NSApp.helpMenu?.items.contains(where: {
             $0.target === menuDelegate && $0.keyEquivalent == "?" && $0.action != nil
         }) == true else { throw HostError(message: "Processing guide shortcut is unavailable") }

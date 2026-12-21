@@ -2271,7 +2271,10 @@ pub fn validate_xmp_sidecar(path: &Path) -> io::Result<()> {
 
 /// Only a complete packet in the verified media can replace a separate source XMP.
 /// Callers bind the media to the verified delivery and recheck both files before removal.
-pub(crate) fn has_exact_embedded_xmp(
+///
+/// # Errors
+/// Returns an error if the embedded packet cannot be read or verified.
+pub fn has_exact_embedded_xmp(
     output: &Path,
     packet: &crate::pipeline::verification::FinalInputObservation,
 ) -> io::Result<bool> {
@@ -2285,13 +2288,53 @@ pub(crate) fn has_exact_embedded_xmp(
             verify_jxl_xmp_sidecar_custody(packet.path(), output)?;
             Ok(true)
         }
-        FormatKind::Mov | FormatKind::Mp4 => mov_xmp::has_exact_packet(output, packet),
         FormatKind::Gif => gif_xmp::has_exact_packet(output, packet),
+        kind => packet_digest_matches(output, kind, packet.blake3(), Some(length)),
+    }
+}
+
+/// Read-only historical evidence for an archived output and a missing sidecar.
+/// This check cannot authorize removal of a current sidecar.
+///
+/// # Errors
+/// Returns an error when the output changed or the packet cannot be verified.
+pub fn archive_xmp_matches(
+    output: &Path,
+    output_digest: &str,
+    expected_packet_digest: &str,
+) -> io::Result<bool> {
+    use crate::format_detect::FormatKind;
+    if expected_packet_digest == blake3::hash(b"").to_hex().as_str() {
+        return Ok(false);
+    }
+    let before = jxl_file_identity(output)?;
+    let matches =
+        match crate::format_detect::detect_regular_file_format(output).map_err(io::Error::other)? {
+            FormatKind::Jxl => {
+                verify_jxl_xmp_digest_custody(output, output_digest, expected_packet_digest)?;
+                return Ok(true);
+            }
+            FormatKind::Gif => gif_xmp::has_packet_digest(output, expected_packet_digest)?,
+            kind => packet_digest_matches(output, kind, expected_packet_digest, None)?,
+        };
+    Ok(matches
+        && blake3_file_hash(output)? == output_digest
+        && jxl_file_identity(output)? == before)
+}
+
+fn packet_digest_matches(
+    output: &Path,
+    kind: crate::format_detect::FormatKind,
+    digest: &str,
+    length: Option<u64>,
+) -> io::Result<bool> {
+    use crate::format_detect::FormatKind;
+    match kind {
+        FormatKind::Mov | FormatKind::Mp4 => mov_xmp::has_exact_packet(output, digest, length),
         FormatKind::WebP => {
             let mut data = Vec::new();
             crate::io_utils::open_regular_nofollow(output)?.read_to_end(&mut data)?;
-            crate::image_formats::webp::has_exact_xmp(&data, packet.blake3())
-                .map_err(io::Error::other)
+            crate::image_formats::webp::has_exact_xmp(&data, digest).map_err(io::Error::other)
         }
         FormatKind::Avif
         | FormatKind::Heic
@@ -2300,7 +2343,7 @@ pub(crate) fn has_exact_embedded_xmp(
         | FormatKind::Jpeg
         | FormatKind::Png
         | FormatKind::Tiff
-            if length <= MAX_XMP_PREVIEW_BYTES =>
+            if length.is_none_or(|len| len <= MAX_XMP_PREVIEW_BYTES) =>
         {
             // Read one primary packet. Concatenating duplicate tags could manufacture a match.
             let mut command = crate::ExiftoolBuilder::new()
@@ -2311,8 +2354,10 @@ pub(crate) fn has_exact_embedded_xmp(
             let bytes = read_binary_xmp(&mut command, MAX_XMP_PREVIEW_BYTES + 128)?;
             // ExifTool wraps bare XML. Accept only this complete, reversible framing.
             let matches = |data: &[u8]| {
-                crate::numeric_cast::usize_to_u64(data.len()) == length
-                    && blake3::hash(data).to_hex().as_str() == packet.blake3()
+                let len = crate::numeric_cast::usize_to_u64(data.len());
+                len <= MAX_XMP_PREVIEW_BYTES
+                    && length.is_none_or(|expected| len == expected)
+                    && blake3::hash(data).to_hex().as_str() == digest
             };
             Ok(matches(&bytes)
                 || bytes
@@ -2345,7 +2390,10 @@ pub(crate) fn verify_jxl_xmp_sidecar_custody(xmp_path: &Path, dst: &Path) -> io:
 
 /// Recheck a recorded final JXL and the complete last XMP packet when the
 /// original sidecar is no longer present. This is not permission to delete media.
-pub(crate) fn verify_jxl_xmp_digest_custody(
+///
+/// # Errors
+/// Rejects missing, changed or unverifiable packets.
+pub fn verify_jxl_xmp_digest_custody(
     dst: &Path,
     expected_output: &str,
     expected_packet: &str,

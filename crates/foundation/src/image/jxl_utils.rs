@@ -388,6 +388,15 @@ pub fn verify_reconstructed_jpeg_bytes(input: &Path, output: &Path) -> Result<St
 pub fn probe_jpeg_reconstruction_eligibility(
     path: &Path,
 ) -> Result<JpegReconstructionEligibility, String> {
+    probe_jpeg_reconstruction_digest(path).map(|(status, _)| status)
+}
+
+/// Return the independently verified JPEG digest from the same decoder pass.
+/// # Errors
+/// Requires the same complete evidence as [`probe_jpeg_reconstruction_eligibility`].
+pub fn probe_jpeg_reconstruction_digest(
+    path: &Path,
+) -> Result<(JpegReconstructionEligibility, Option<String>), String> {
     use crate::{DjxlBuilder, tool_builders::JxlinfoBuilder};
 
     if !JxlinfoBuilder::new().check_available() || !DjxlBuilder::new().check_available() {
@@ -411,7 +420,7 @@ pub fn probe_jpeg_reconstruction_eligibility(
         .map_err(|error| format!("JXL reconstruction box scan failed: {error}"))?;
     if !has_jbrd && !advertises_reconstruction {
         verify_jxl_pixel_health(path)?;
-        return Ok(JpegReconstructionEligibility::PixelOnly);
+        return Ok((JpegReconstructionEligibility::PixelOnly, None));
     }
 
     let strict_output = crate::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
@@ -444,8 +453,8 @@ pub fn probe_jpeg_reconstruction_eligibility(
             })?
             .len();
         if strict_output_len > 0 {
-            verify_reconstructed_jpeg_bytes(path, strict_output.path())?;
-            return Ok(JpegReconstructionEligibility::Exact);
+            let digest = verify_reconstructed_jpeg_bytes(path, strict_output.path())?;
+            return Ok((JpegReconstructionEligibility::Exact, Some(digest)));
         }
     }
     let diagnostic = djxl_diagnostic(&strict);
@@ -469,9 +478,12 @@ pub fn probe_jpeg_reconstruction_eligibility(
 
     verify_jxl_pixel_health(path)
         .map_err(|error| format!("exact reconstruction failed ({strict_diagnostic}); {error}"))?;
-    Ok(JpegReconstructionEligibility::AdvertisedButRejected {
-        diagnostic: strict_diagnostic,
-    })
+    Ok((
+        JpegReconstructionEligibility::AdvertisedButRejected {
+            diagnostic: strict_diagnostic,
+        },
+        None,
+    ))
 }
 
 fn verify_jxl_pixel_health(path: &Path) -> Result<(), String> {

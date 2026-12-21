@@ -1202,8 +1202,9 @@ fn run_scheduled_workers(
                     print_batch_result(Some(media), &stats, dry_run);
                     media.record(summary, &stats);
                     let input = command.sources[0].path();
-                    if args.in_place
-                        && !command_error_mode.is_fail_fast()
+                    // A known ambiguous inventory entry never spawned a worker or
+                    // contributed an output. Keep it out of other files' delivery.
+                    if !command_error_mode.is_fail_fast()
                         && err
                             .downcast_ref::<foundation::UnifiedError>()
                             .is_some_and(foundation::UnifiedError::is_recoverable)
@@ -1932,8 +1933,7 @@ fn shared_packet_only(still: &Path, movie: &Path) -> bool {
         (Ok(a), Ok(b)) if a.xmp.is_some() && a.aae.is_none() && a == b)
 }
 
-// Only fresh in-place runs can finish a skip without staging a copy or
-// reconciling an existing worker receipt.
+// Fresh Photos and in-place runs do not need an adjacent copy for a skip.
 fn retain_policy_blocked_movies(
     commands: &mut Vec<LaunchCommand>,
     deleting: bool,
@@ -2239,6 +2239,33 @@ fn excluded_entire_input(plan: &Args, scan: &ContentScan) -> bool {
         && scan.vid_count == 0
 }
 
+// Advanced Photos accepts one input. A fresh VID scan can account for every
+// selected movie before dispatch, while unrelated probe failures stay visible.
+fn only_preflight_movie_skips(
+    plan: &Args,
+    scan: &ContentScan,
+    outcome: InputWorkerOutcome,
+    summary: &PipelineSummary,
+) -> bool {
+    !plan.resume
+        && !plan.retry
+        && !plan.retry_failed
+        && processing_filter(plan) == ProcessingFilter::VideosOnly
+        && outcome == InputWorkerOutcome::NoConversion
+        && scan.img_count == 0
+        && scan.vid_count > 0
+        && scan.recovered_videos.is_empty()
+        && scan.live_photos.is_empty()
+        && !summary.has_image_stats()
+        && summary.vid.only_prelaunch_rejections
+        && summary.vid.counts_complete()
+        && summary.vid.unprocessed == Some(0)
+        && summary.vid.succeeded == 0
+        && summary.vid.skipped == scan.vid_count
+        && summary.vid.ignored == scan.excluded_regular_count
+        && summary.vid.failed == scan.probe_failures
+}
+
 // An empty resumed selection must not fall back to the previous task's inventory.
 fn resumed_photos_selection<'a>(plan: &Args, scan: &'a ContentScan) -> Option<BTreeSet<&'a OsStr>> {
     (plan.resume || plan.retry).then(|| {
@@ -2400,7 +2427,16 @@ fn finish_standard_workers(
                 anyhow::ensure!(
                     joint != 0
                         || receipt.photos_verified != 0
-                        || (scan.img_count == 0 && scan.vid_count == 0),
+                        || (scan.img_count == 0 && scan.vid_count == 0)
+                        || (activity.submitted == 0
+                            && activity.acknowledged == 0
+                            && receipt.source_deleted == 0
+                            && only_preflight_movie_skips(
+                                plan,
+                                scan,
+                                completed_workers[index],
+                                summary
+                            )),
                     "PEMIA_DELIVERY_MISMATCH: advanced Photos selection contained media but produced no verified delivery; originals retained"
                 );
                 let receipt = serde_json::json!({
@@ -4501,18 +4537,19 @@ fn run_drag_drop_inner(
     }
     if exclusive
         && !lossy
-        && args.in_place
+        && (args.in_place || advanced_photos_requested())
         && !scans.is_empty()
         && !args.retry
         && !args.resume
         && !args.retry_failed
         && !args.watch
-        && !advanced_photos_requested()
     {
         let mut protected = [0usize; 2];
         for commands in &mut command_groups {
             commands.retain(|command| {
-                if !shared_live_photo(command) {
+                if (!args.in_place && command.pipeline_label() != "VID")
+                    || !shared_live_photo(command)
+                {
                     return true;
                 }
                 protected[usize::from(command.pipeline_label() == "VID")] += 1;
@@ -8336,6 +8373,55 @@ mod tests {
     }
 
     #[test]
+    fn policy_blocked_movie_requires_current_sidecar_claim() -> Result<()> {
+        if !foundation::ffprobe::is_ffprobe_available()
+            || std::process::Command::new("ffmpeg")
+                .arg("-version")
+                .output()
+                .is_err()
+        {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let video = temp.path().join("small.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=64x64:rate=4:duration=1",
+                "-c:v",
+                "mpeg4",
+                "-threads",
+                "1",
+            ])
+            .arg(&video)
+            .status()?;
+        assert!(status.success());
+        let xmp = video.with_extension("xmp");
+        fs::write(&xmp, b"<xmp/>")?;
+        let scan =
+            dev::infra::drag_drop::inspect_content(temp.path(), ProcessingFilter::VideosOnly)?;
+        let command = LaunchCommand::from_argv(vec![
+            "vid".into(),
+            "run".into(),
+            video.to_str().context("synthetic video path")?.into(),
+        ])?;
+        let mut bound = bind_scanned_sources(vec![command], &scan)?;
+        assert_eq!(retain_policy_blocked_movies(&mut bound.clone(), false)?, 0);
+        let mut deleting = bound.clone();
+        assert_eq!(retain_policy_blocked_movies(&mut deleting, true)?, 1);
+        assert!(deleting.is_empty());
+        fs::write(&xmp, b"<changed/>")?;
+        assert_eq!(retain_policy_blocked_movies(&mut bound, true)?, 0);
+        assert_eq!(bound.len(), 1);
+        assert!(video.exists() && xmp.exists());
+        Ok(())
+    }
+
+    #[test]
     fn video_plan_binds_xmp_presence_and_absence_from_the_inventory() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let video = temp.path().join("synthetic.mp4");
@@ -8906,6 +8992,7 @@ mod tests {
         for (mode, rejected, changed, history_writable) in [
             (BatchErrorMode::LogAndContinue, "a", false, true),
             (BatchErrorMode::LogAndContinue, "b", true, true),
+            (BatchErrorMode::FailFast, "a", false, true),
             (BatchErrorMode::FailFast, "a", true, true),
             (BatchErrorMode::LogAndContinue, "a", false, false),
         ] {
@@ -8925,6 +9012,8 @@ mod tests {
             }
             let mut args = Args::try_parse_from(["mfb", "--mode", "images"])?;
             args.inputs = vec![input.clone()];
+            args.delete_source = true;
+            assert!(!args.in_place);
             args.output = Some(temp.path().join("out"));
             let session = AppSession::start_in(&temp.path().join("logs"))?.for_run()?;
             let scan =
@@ -8985,15 +9074,29 @@ mod tests {
                 );
                 continue;
             }
-            let error = if mode.is_fail_fast() {
-                result.unwrap_err()
+            if !changed && !mode.is_fail_fast() {
+                let (error, converted) = result?;
+                assert!(error.is_none() && converted);
+                let path = input.join(format!("{rejected}.jpg"));
+                assert_eq!(summary.inventory_failures.len(), 1);
+                assert_eq!(
+                    summary.inventory_failures[path.to_str().unwrap()],
+                    "xmp_ambiguous"
+                );
+                assert_eq!(fs::read(&path)?, b"\xff\xd8\xff\xe0synthetic");
+                assert_eq!(fs::read(&sidecar)?, b"<xmp/>");
+                assert_eq!(fs::read(path.with_added_extension("xmp"))?, b"<xmp/>");
             } else {
-                result?.0.unwrap()
-            };
-            assert!(
-                error.is::<dev::app::worker::FileAdmissionRejected>(),
-                "{error:#}"
-            );
+                let error = if mode.is_fail_fast() {
+                    result.unwrap_err()
+                } else {
+                    result?.0.unwrap()
+                };
+                assert!(
+                    error.is::<dev::app::worker::FileAdmissionRejected>(),
+                    "{error:#}"
+                );
+            }
             record_undispatched_file_plans(pending, &session, None)?;
             let refused = history_payloads(&session, "MFB_HISTORY_FILE_ADMISSION");
             assert_eq!(refused.len(), 1);
@@ -9356,6 +9459,47 @@ mod tests {
             history_payloads(&session, "MFB_HISTORY_FAST_IMG_RESULT").len(),
             1
         );
+    }
+
+    #[test]
+    fn photos_empty_delivery_requires_complete_preflight_skips() -> Result<()> {
+        let mut plan = Args::try_parse_from(["pemia", "--mode", "videos"])?;
+        plan.delete_source = true;
+        let mut scan = ContentScan {
+            vid_count: 2,
+            excluded_regular_count: 3,
+            probe_failures: 1,
+            ..Default::default()
+        };
+        let mut summary = PipelineSummary::default();
+        summary.add_video_stats(&ProcessorStats {
+            skipped: 2,
+            failed: 0,
+            ..ProcessorStats::prelaunch_rejection()
+        });
+        let outcome = InputWorkerOutcome::NoConversion;
+        assert!(!only_preflight_movie_skips(&plan, &scan, outcome, &summary));
+        summary.add_video_stats(&ProcessorStats {
+            ignored: 3,
+            failed: 1,
+            ..ProcessorStats::prelaunch_rejection()
+        });
+        assert!(only_preflight_movie_skips(&plan, &scan, outcome, &summary));
+        assert!(!only_preflight_movie_skips(
+            &plan,
+            &scan,
+            InputWorkerOutcome::ReportedConversion,
+            &summary
+        ));
+        plan.resume = true;
+        assert!(!only_preflight_movie_skips(&plan, &scan, outcome, &summary));
+        plan.resume = false;
+        scan.vid_count += 1;
+        assert!(!only_preflight_movie_skips(&plan, &scan, outcome, &summary));
+        scan.vid_count -= 1;
+        summary.vid.only_prelaunch_rejections = false;
+        assert!(!only_preflight_movie_skips(&plan, &scan, outcome, &summary));
+        Ok(())
     }
 
     #[test]

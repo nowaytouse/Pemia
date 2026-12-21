@@ -6919,10 +6919,53 @@ pub fn delivery_temp_mfb_root_ssot() -> PathBuf {
 /// Formal scratch for operations that must retain the recorded storage location.
 pub use crate::process_lock::get_mfb_tmp_dir as delivery_managed_scratch_dir;
 
+static ARCHIVE_HEALTH_SCRATCH: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Route decoder scratch in a dedicated archive-health process to a private
+/// child of TMPDIR. The host removes TMPDIR even after forced cancellation.
+#[must_use]
+pub struct ArchiveHealthScratch {
+    _directory: tempfile::TempDir,
+}
+
+impl ArchiveHealthScratch {
+    /// # Errors
+    /// Rejects overlapping audits or an unavailable private temp directory.
+    pub fn new() -> std::io::Result<Self> {
+        let directory = private_media_tempdir("pemia-health-")?;
+        let mut active = ARCHIVE_HEALTH_SCRATCH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active.is_some() {
+            return Err(std::io::Error::other("Archive audit already active"));
+        }
+        *active = Some(directory.path().to_owned());
+        drop(active);
+        Ok(Self {
+            _directory: directory,
+        })
+    }
+}
+
+impl Drop for ArchiveHealthScratch {
+    fn drop(&mut self) {
+        *ARCHIVE_HEALTH_SCRATCH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
 /// Scratch/temp directory for delivery artifacts (`get_mfb_tmp_dir` → audited
 /// system temp).
 #[must_use]
 pub fn delivery_scratch_temp_dir_or_system_temp(context: &str) -> PathBuf {
+    if let Some(directory) = ARCHIVE_HEALTH_SCRATCH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+    {
+        return directory.clone();
+    }
     delivery_managed_scratch_dir().unwrap_or_else(|err| {
         delivery_runtime_batch_audit(
             "scratch_temp_dir",

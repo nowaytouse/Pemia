@@ -230,6 +230,8 @@ fn smart_copy_with_policy(
         crate::metadata::find_xmp_sidecar(source)?
     };
     let immutable = force_immutable
+        || (sidecar.is_some()
+            && !crate::delivery_codec_strategy::advanced_regular_policy().merge_xmp)
         || source_format == crate::image::format_detect::FormatKind::Unknown
         || (if let Some(xmp) = &sidecar {
             crate::image::special_media::sidecar_reason(xmp)?.is_some()
@@ -252,31 +254,37 @@ fn smart_copy_with_policy(
         ".mfb-copy-",
         &suffix,
     )?;
-    let copied = fs::copy(source, staged.path()).with_context(|| {
-        format!(
-            "Failed to stage copy {} for {}",
-            source.display(),
-            dest.display()
-        )
-    })?;
-    let source_size = fs::metadata(source)
-        .with_context(|| format!("Failed to inspect copy source: {}", source.display()))?
-        .len();
-    if copied != source_size {
-        return Err(anyhow::anyhow!(
+    let merged = if !immutable
+        && source_format == crate::format_detect::FormatKind::Gif
+        && let Some(packet) = &sidecar
+    {
+        // Static GIFs need the same frame-preserving overlay as VID, without requiring motion.
+        crate::XmpMerger::stage_gif_copy(source, packet, &staged, &original_hash)?;
+        true
+    } else {
+        let copied = fs::copy(source, staged.path()).with_context(|| {
+            format!(
+                "Failed to stage copy {} for {}",
+                source.display(),
+                dest.display()
+            )
+        })?;
+        let source_size = fs::metadata(source)
+            .with_context(|| format!("Failed to inspect copy source: {}", source.display()))?
+            .len();
+        anyhow::ensure!(
+            copied == source_size,
             "Staged copy length mismatch for {}: expected {source_size}, copied {copied}",
             source.display()
-        ));
-    }
-
-    // The staged bytes already carry all embedded tags. Apply a discovered
-    // external overlay once, before restoring metadata on the final file.
-    if !immutable && crate::common_utils::calculate_blake3_hash(staged.path())? != original_hash {
-        anyhow::bail!("Archive payload changed while copying {}", source.display());
-    }
-    let merged = !immutable
-        && sidecar.is_some()
-        && crate::metadata::merge_xmp_sidecar_into_dest(source, staged.path())?;
+        );
+        if !immutable && crate::common_utils::calculate_blake3_hash(staged.path())? != original_hash
+        {
+            anyhow::bail!("Archive payload changed while copying {}", source.display());
+        }
+        !immutable
+            && sidecar.is_some()
+            && crate::metadata::merge_xmp_sidecar_into_dest(source, staged.path())?
+    };
     let report = crate::metadata::preserve_filesystem_for_delivery(source, staged.path())?;
     if matches!(report.xattr, PartialAudit) || matches!(report.timestamps, PartialAudit) {
         anyhow::bail!(
@@ -948,6 +956,37 @@ mod tests {
         assert_eq!(
             smart_copy_with_structure(&source, &output, None, false)?,
             dest
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn static_gif_copy_preserves_pixels_and_embeds_only_in_the_copy() -> Result<()> {
+        use crate::pipeline::verification::FinalInputObservation as Proof;
+
+        let root = TempDir::new()?;
+        let source = root.path().join("still.gif");
+        let sidecar = source.with_extension("xmp");
+        let output = root.path().join("archive");
+        let gif = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0;";
+        let xml = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="3"/></rdf:RDF></x:xmpmeta>"#;
+        fs::write(&source, gif)?;
+        fs::write(&sidecar, xml)?;
+        let copy = copy_on_skip_or_fail(&source, Some(&output), None, false)?.unwrap();
+        assert_eq!(fs::read(&source)?, gif);
+        assert_eq!(fs::read(&sidecar)?, xml);
+        assert!(!crate::media_meta_utils::gif_has_displayed_motion(&copy)?);
+        assert!(crate::XmpMerger::matches_gif_overlay(
+            &Proof::capture(&source)?,
+            &Proof::capture(&sidecar)?,
+            &Proof::capture(&copy)?
+        )?);
+        assert!(fs::read(&copy)?.starts_with(&gif[..gif.len() - 1]));
+        let packet = crate::pipeline::verification::FinalInputObservation::capture(&sidecar)?;
+        assert!(crate::metadata::has_exact_embedded_xmp(&copy, &packet)?);
+        assert_eq!(
+            smart_copy_with_structure(&source, &output, None, false)?,
+            copy
         );
         Ok(())
     }

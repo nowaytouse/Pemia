@@ -6,6 +6,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 const XMP_HEADER: &[u8] = b"\x21\xff\x0bXMP DataXMP";
+const TERMINATOR: &[u8] = b"<?xpacket end=\"w\"?>";
 
 pub(super) fn has_exact_packet(
     path: &Path,
@@ -13,15 +14,45 @@ pub(super) fn has_exact_packet(
 ) -> io::Result<bool> {
     // Reproduce the writer's framing, including any required packet terminator.
     let block = application_block(packet.path(), Some(packet.blake3()))?;
+    matches_block(path, |actual| actual == block)
+}
+
+fn matches_block(path: &Path, check: impl FnOnce(&[u8]) -> bool) -> io::Result<bool> {
     let mut media = Vec::new();
     crate::io_utils::open_regular_nofollow(path)?.read_to_end(&mut media)?;
-    let mut found = false;
+    let mut first = None;
     let mut exact = true;
     crate::media_meta_utils::scan_gif_headers_from_bytes(&media, |span| {
-        found = true;
-        exact &= media[span] == block;
+        let current = &media[span];
+        exact &= *first.get_or_insert(current) == current;
     })?;
-    Ok(found && exact)
+    Ok(exact && first.is_some_and(check))
+}
+
+pub(super) fn has_packet_digest(path: &Path, digest: &str) -> io::Result<bool> {
+    let mut zone = Vec::with_capacity(258);
+    append_landing_zone(&mut zone);
+    matches_block(path, |block| {
+        let Some(packet) = block
+            .strip_prefix(XMP_HEADER)
+            .and_then(|bytes| bytes.strip_suffix(zone.as_slice()))
+        else {
+            return false;
+        };
+        let matches = |mut bytes: &[u8]| {
+            crate::numeric_cast::usize_to_u64(bytes.len()) <= super::MAX_XMP_PREVIEW_BYTES
+                && blake3::hash(bytes).to_hex().as_str() == digest
+                && super::xmp_preview::validate(&mut bytes, path).is_ok()
+        };
+        // Only the writer's exact terminator may be absent from the source digest.
+        matches(packet) || packet.strip_suffix(TERMINATOR).is_some_and(matches)
+    })
+}
+
+fn append_landing_zone(block: &mut Vec<u8>) {
+    block.push(1);
+    block.extend((0..=255_u8).rev());
+    block.push(0);
 }
 
 // The GIF application extension embeds the UTF-8 XMP packet, followed by
@@ -46,11 +77,9 @@ fn application_block(path: &Path, expected: Option<&str>) -> io::Result<Vec<u8>>
         .rsplit_once("<?")
         .is_some_and(|(_, last)| last.starts_with("xpacket end=") && last.ends_with("?>"))
     {
-        block.extend_from_slice(b"<?xpacket end=\"w\"?>");
+        block.extend_from_slice(TERMINATOR);
     }
-    block.push(1);
-    block.extend((0..=255_u8).rev());
-    block.push(0);
+    append_landing_zone(&mut block);
     Ok(block)
 }
 
@@ -61,6 +90,58 @@ impl crate::XmpMerger {
         staged: &Path,
         source_digest: &str,
         xmp_digest: &str,
+    ) -> io::Result<()> {
+        Self::write_gif_overlay(source, xmp, staged, source_digest, xmp_digest, || {
+            File::create_new(staged)
+        })
+    }
+
+    /// Reproduce a GIF overlay in scratch and compare the entire result. A merged
+    /// packet still needs its own byte proof before a sidecar may be removed.
+    /// # Errors
+    /// Fails if the GIF, packet or their association cannot be verified.
+    pub fn matches_gif_overlay(
+        original: &crate::pipeline::verification::FinalInputObservation,
+        packet: &crate::pipeline::verification::FinalInputObservation,
+        output: &crate::pipeline::verification::FinalInputObservation,
+    ) -> io::Result<bool> {
+        let staged = tempfile::Builder::new().suffix(".gif").tempfile()?;
+        Self::stage_gif_copy(original.path(), packet.path(), &staged, original.blake3())?;
+        packet.verify_unchanged()?;
+        let hash = blake3::Hasher::new()
+            .update_reader(staged.reopen()?)?
+            .finalize();
+        Ok(hash.to_hex().as_str() == output.blake3())
+    }
+
+    pub(crate) fn stage_gif_copy(
+        source: &Path,
+        xmp: &Path,
+        staged: &tempfile::NamedTempFile,
+        source_digest: &str,
+    ) -> io::Result<()> {
+        let packet = crate::pipeline::verification::FinalInputObservation::capture(xmp)?;
+        Self::write_gif_overlay(
+            source,
+            xmp,
+            staged.path(),
+            source_digest,
+            packet.blake3(),
+            || staged.reopen(),
+        )?;
+        if super::find_xmp_sidecar(source)?.as_deref() != Some(xmp) {
+            return Err(io::Error::other("GIF companion changed during staging"));
+        }
+        packet.verify_unchanged()
+    }
+
+    fn write_gif_overlay(
+        source: &Path,
+        xmp: &Path,
+        staged: &Path,
+        source_digest: &str,
+        xmp_digest: &str,
+        open_stage: impl FnOnce() -> io::Result<File>,
     ) -> io::Result<()> {
         let mut media = Vec::new();
         crate::io_utils::open_regular_nofollow(source)?.read_to_end(&mut media)?;
@@ -134,7 +215,7 @@ impl crate::XmpMerger {
 
         let mut expected = blake3::Hasher::new();
         {
-            let mut output = File::create_new(staged)?;
+            let mut output = open_stage()?;
             let mut checksum = (layout.checksums > 0).then(Md5::new);
             let mut write = |part: &[u8]| -> io::Result<()> {
                 output.write_all(part)?;
@@ -183,6 +264,26 @@ mod tests {
         format!(
             r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" {fields}/></rdf:RDF></x:xmpmeta>"#
         )
+    }
+
+    #[test]
+    fn archive_xmp_recognizes_only_complete_gif_delivery_framing() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("sample.gif");
+        let sidecar = dir.path().join("sample.xmp");
+        let bare = packet(r#"xmp:Rating="3""#);
+        let digest = blake3::hash(bare.as_bytes()).to_hex();
+        fs::write(&sidecar, &bare)?;
+        let block = application_block(&sidecar, None)?;
+        fs::remove_file(sidecar)?;
+        let bytes = [HEADER, FRAME, FRAME, &block, b";"].concat();
+        fs::write(&path, &bytes)?;
+        let media = blake3::hash(&bytes).to_hex();
+        assert!(super::super::archive_xmp_matches(&path, &media, &digest)?);
+        let framed = blake3::hash(&[bare.as_bytes(), TERMINATOR].concat()).to_hex();
+        assert!(has_packet_digest(&path, &framed)?);
+        assert!(!has_packet_digest(&path, &media)?);
+        Ok(())
     }
 
     #[test]

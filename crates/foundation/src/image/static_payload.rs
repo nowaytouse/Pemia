@@ -421,7 +421,10 @@ pub fn verify_jxl_recompression_boxes(source: &Path, candidate: &Path) -> anyhow
 }
 
 /// Read box headers, including compressed box types. Require valid boundaries through EOF.
-pub(super) fn has_jxl_box(path: &Path, target: [u8; 4]) -> anyhow::Result<bool> {
+/// Check for an actual box, including a compressed box of the requested kind.
+/// # Errors
+/// Returns an error for unreadable or incomplete container structure.
+pub fn has_jxl_box(path: &Path, target: [u8; 4]) -> anyhow::Result<bool> {
     let mut found = false;
     inspect_jxl_boxes(path, |mut kind, file, size| {
         if kind == *b"brob" {

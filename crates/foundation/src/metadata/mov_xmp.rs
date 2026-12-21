@@ -8,7 +8,8 @@ const XMP_UUID: [u8; 16] = 0xbe7a_cfcb_97a9_42e8_9c71_9994_91e3_afac_u128.to_be_
 
 pub(super) fn has_exact_packet(
     path: &Path,
-    packet: &crate::pipeline::verification::FinalInputObservation,
+    digest: &str,
+    expected_length: Option<u64>,
 ) -> io::Result<bool> {
     use io::{Seek, SeekFrom};
     // A matching suffix inside mdat or an open-ended box is not an XMP atom.
@@ -21,15 +22,15 @@ pub(super) fn has_exact_packet(
     let Some(span) = payload else {
         return Ok(false);
     };
-    let len = packet.metadata().len();
-    if ambiguous || span.end - span.start != len {
+    let len = span.end - span.start;
+    if ambiguous || len == 0 || expected_length.is_some_and(|expected| expected != len) {
         return Ok(false);
     }
     let mut file = crate::io_utils::open_regular_nofollow(path)?;
     file.seek(SeekFrom::Start(span.start))?;
     let mut hash = blake3::Hasher::new();
     hash.update_reader(file.take(len))?;
-    Ok(hash.finalize().to_hex().as_str() == packet.blake3())
+    Ok(hash.count() == len && hash.finalize().to_hex().as_str() == digest)
 }
 
 impl crate::XmpMerger {
@@ -109,6 +110,27 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn archive_xmp_requires_both_movie_and_packet_digests() -> io::Result<()> {
+        use super::super::archive_xmp_matches;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("fixture.mov");
+        let xml = b"<xmp/>";
+        let bytes = [
+            b"\0\0\0\x10ftypqt  \0\0\0\0\0\0\0\x1euuid".as_slice(),
+            &XMP_UUID,
+            xml,
+        ]
+        .concat();
+        fs::write(&path, &bytes)?;
+        let media = blake3::hash(&bytes).to_hex();
+        let packet = blake3::hash(xml).to_hex();
+        assert!(archive_xmp_matches(&path, &media, &packet)?);
+        assert!(!archive_xmp_matches(&path, &packet, &packet)?);
+        assert!(!archive_xmp_matches(&path, &media, &media)?);
+        Ok(())
+    }
+
+    #[test]
     fn mov_xmp_cleanup_requires_one_complete_top_level_packet() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let xmp = dir.path().join("fixture.xmp");
@@ -116,6 +138,7 @@ mod tests {
         let xml = b"<xmp>\r\n</xmp>";
         fs::write(&xmp, xml)?;
         let packet = crate::pipeline::verification::FinalInputObservation::capture(&xmp)?;
+        let matches = || has_exact_packet(&movie, packet.blake3(), Some(packet.metadata().len()));
         let mut atom = u32::try_from(xml.len() + 24)
             .unwrap()
             .to_be_bytes()
@@ -125,16 +148,16 @@ mod tests {
         atom.extend_from_slice(xml);
         let closed = b"\0\0\0\x08mdat";
         fs::write(&movie, [closed.as_slice(), &atom].concat())?;
-        assert!(has_exact_packet(&movie, &packet)?);
+        assert!(matches()?);
         fs::write(&movie, [b"\0\0\0\0mdat".as_slice(), &atom].concat())?;
-        assert!(!has_exact_packet(&movie, &packet)?);
+        assert!(!matches()?);
         fs::write(&movie, [&atom[..], &atom].concat())?;
-        assert!(!has_exact_packet(&movie, &packet)?);
+        assert!(!matches()?);
         atom[24 + 5] = b' ';
         fs::write(&movie, &atom)?;
-        assert!(!has_exact_packet(&movie, &packet)?);
+        assert!(!matches()?);
         fs::write(&movie, &atom[..atom.len() - 1])?;
-        assert!(has_exact_packet(&movie, &packet).is_err());
+        assert!(matches().is_err());
         Ok(())
     }
 }

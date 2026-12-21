@@ -999,6 +999,7 @@ mod tests {
                 drop(journal);
                 let mut resumed = Tier2CleanupJournal::open(&saved)?;
                 assert_eq!(resumed.observed_absent(&asset, &media)?, (false, false));
+                assert!(super::super::archive_receipts()?.is_empty());
                 assert!(!finish_digest(&conn, &key, &saved)?.unwrap().1);
                 write_marker(&terminal)?;
                 assert_eq!(verify_tier2_cleanup_completion_count(&terminal)?, 0);
@@ -1009,6 +1010,10 @@ mod tests {
             fs::remove_file(&sidecar)?;
             journal.observe(&asset, Removed, Xmp, &sidecar, &xmp_hash)?;
         }
+        let receipts = super::super::archive_receipts()?;
+        let receipt = &receipts[tier2_library_hash(&asset)?];
+        assert_eq!(receipt.xmp.as_ref(), Some(&xmp_hash));
+        assert!(receipt.jpeg.is_none() && !receipt.rewritten);
         let entries = read_entries(&conn, &key, &saved)?;
         let rows = &entries[rel];
         assert!(!rows[rel].removed);

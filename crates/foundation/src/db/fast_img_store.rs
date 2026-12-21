@@ -49,6 +49,7 @@ pub use cleanup::{
     PrimaryCleanupJournal, PrimaryCleanupScope, exists as cleanup_entry_exists,
     has_started_local_cleanup, inspect_primary_cleanup_evidence, validate_primary_cleanup_resume,
 };
+pub use final_decode::{ArchiveReceipt, archive_receipts};
 pub use finish::{
     FailedRetryFinishSnapshot, finalize_failed_retry_finish, inspect_failed_retry_finish,
     resolve_failed_retry_child_for_source,

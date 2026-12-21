@@ -22,6 +22,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
+#[path = "verify/health.rs"]
+mod health;
+#[path = "verify/health_photos.rs"]
+mod health_photos;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "verify",
@@ -29,6 +34,13 @@ use walkdir::WalkDir;
     about = "MFB Conversion Analyzer & Integrity Verifier"
 )]
 struct Args {
+    #[arg(long, hide = true)]
+    archive_health: Option<PathBuf>,
+    #[arg(long, hide = true, requires = "archive_health")]
+    archive_reference: Option<PathBuf>,
+    #[arg(long, hide = true, requires = "archive_health")]
+    archive_show_names: bool,
+
     #[arg(help = "Log files or directories to scan.")]
     logs: Vec<PathBuf>,
 
@@ -3627,6 +3639,19 @@ fn report_integrity_unavailable<T>(result: Result<T>, requested: bool) -> Result
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if let Some(target) = &args.archive_health {
+        let report = health::inspect(
+            target,
+            args.archive_reference.as_deref(),
+            args.archive_show_names,
+        )
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "Archive unavailable or incomplete. Check read access and library state."
+            )
+        })?;
+        return serde_json::to_writer(std::io::stdout().lock(), &report).map_err(Into::into);
+    }
     anyhow::ensure!(
         FastVidOriginal::from_strategy(&args.strategy).is_none() || args.fast_img_delivery,
         "Fast VID originals use Photos delivery verification (--fast-img-delivery)"

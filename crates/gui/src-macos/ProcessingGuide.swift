@@ -4,7 +4,7 @@ import AppKit
 final class ProcessingGuideController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate {
     private static let sections: [(String, Int)] = [
         ("policy", 4), ("routes", 4), ("video", 4), ("firstRun", 4), ("advancedImg", 4), ("advancedVid", 5),
-        ("search", 8), ("metadata", 5), ("safety", 4), ("results", 5), ("tools", 5), ("history", 4),
+        ("search", 8), ("metadata", 6), ("safety", 4), ("results", 5), ("tools", 5), ("history", 4),
     ]
     private let text: (String) -> String
     private let navigation = NSTableView()
@@ -299,7 +299,7 @@ final class ProcessingGuideController: NSWindowController, NSTableViewDataSource
                 "Processing guide did not explain native import source attribution")
             controller.show(relativeTo: nil, topic: "metadata")
             try require(controller.textView.string.hasPrefix(translate("helpguide.metadata.title"))
-                && (1...5).allSatisfy { controller.textView.string.contains(translate("helpguide.metadata.\($0).body")) },
+                && (1...6).allSatisfy { controller.textView.string.contains(translate("helpguide.metadata.\($0).body")) },
                 "Metadata guide did not explain reconstruction, XMP, policy exceptions and delivery boundaries")
             controller.show(relativeTo: nil, topic: "results")
             try require(controller.textView.string.contains(translate("helpguide.results.5.body")),

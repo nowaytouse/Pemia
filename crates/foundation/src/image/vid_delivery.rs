@@ -733,7 +733,11 @@ fn restore_mov_metadata(source: &Path, staged: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn reverify_mov(source: &Path, output: &Path) -> Result<()> {
+/// Check an existing MOV against its original without changing either file.
+///
+/// # Errors
+/// Rejects unsupported inputs and unverifiable stream or timeline changes.
+pub fn reverify_mov(source: &Path, output: &Path) -> Result<()> {
     if lossless_mov::source_format(source)?.is_some() {
         return lossless_mov::verify(source, output);
     }
