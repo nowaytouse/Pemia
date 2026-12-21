@@ -1447,6 +1447,7 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
         }
         var mixed = xmpReport(["clip.mov"], ["clip.xmp"], [["clip.mov", "clip.gif"]], ["ambiguous"])
         if var mixedPlan = (mixed["plans"] as? [[String: Any]])?.first,
+           let sidecars = mixedPlan["relationships"] as? [[String: Any]],
            let items = mixedPlan["entries"] as? [[String: Any]], var retained = items.first {
             mixedPlan["files_discovered"] = 4
             mixedPlan["filtered_media"] = 1
@@ -1458,12 +1459,18 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
             retained["reason"] = "non_media_source_retained_in_place"
             var failed = retained
             failed["relative_path"] = "clip.gif"
+            let live: [String: Any] = ["kind": "live_photo_filename", "source_relative_path": "clip.gif",
+                "match_basis": "same_directory_stem", "status": "candidate", "candidate_relative_paths": ["clip.mov"],
+                "candidate_count": 1, "candidates_truncated": false, "verified": false]
             for (route, reason) in [("unclassified", "gif_trailing_data"), ("unclassified", "gif_invalid"),
                                     ("unclassified", "gif_unknown_block"), ("video", "movie_aac_packet"),
+                                    ("video", "movie_aac_config_sample"),
                                     ("image", "png_crc_mismatch"), ("image", "avif_grid_dimensions"),
                                     ("video", "regular_scope_probe_failed"), ("video", "covered_by_regular_processing")] {
                 failed["route"] = route
                 failed["reason"] = reason
+                // Even a filtered image shares its stem with the movie in this fixture.
+                mixedPlan["relationships"] = route == "image" ? sidecars + [live] : sidecars
                 mixedPlan["entries"] = items + [failed, retained]
                 mixed["plans"] = [mixedPlan]
                 check(reason, mixed, accepted: true)
