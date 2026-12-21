@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Regular VID recognizes validated Samsung GIF trailers and nested checksum records. Advanced VID can correct an unambiguous final comment length while preserving all frame data and timing.
+- Advanced IMG can repair a PNG profile checksum calculated over the payload alone. This requires repair permission, intact profile data, and a verified lossless JPEG XL round trip.
+- Identify broken AVIF grids and misplaced AAC configuration packets. On fresh in-place, exclusive lossless runs, keep matched Live Photo pairs with shared XMP together and report them as protected.
+
 - Advanced VID can recover a missing GIF end code after a full zero pad byte when every pixel is accounted for. It compares the rendered frames and timing before delivery. Advanced IMG excludes damaged GIFs with proven motion.
 - In-place repair writes a separate sibling copy. Source removal follows the home screen selection after fresh verification. Photos cleanup requires an independent original inside the bound library. Resumed runs distinguish cumulative verification from this run’s removals.
 - Routine skip summaries are informational. The audit retains the reason for each skip, and separate warnings and failures keep their severity.

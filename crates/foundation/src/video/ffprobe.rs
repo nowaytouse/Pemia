@@ -613,12 +613,15 @@ pub fn hvc1_container(
 }
 
 const AAC_PACKET_END: &str = "AAC packet ended before its END element";
+const AAC_EXHAUSTED: &str = "Input buffer exhausted before END element found";
+const AAC_CONFIG_SAMPLE: &str = "First AAC sample repeats the track configuration instead of audio";
 const HEVC_QP_RANGE: &str = "HEVC cu_qp_delta is outside the valid range";
 
 /// Classify only typed probe evidence. Paths and outer error messages are untrusted.
 #[must_use]
 pub fn movie_failure_code(error: &anyhow::Error) -> Option<&'static str> {
     match error.downcast_ref::<FFprobeError>()? {
+        FFprobeError::AudioDecode(AAC_CONFIG_SAMPLE) => Some("movie_aac_config_sample"),
         FFprobeError::AudioDecode(AAC_PACKET_END) => Some("movie_aac_packet"),
         FFprobeError::VideoDecode(HEVC_QP_RANGE) => Some("movie_hevc_qp"),
         FFprobeError::AudioDecode(_) => Some("movie_audio_decode"),
@@ -628,12 +631,68 @@ pub fn movie_failure_code(error: &anyhow::Error) -> Option<&'static str> {
     }
 }
 
+fn is_aac_config_sample(json: &serde_json::Value) -> bool {
+    let (Some([track]), Some([sample])) = (
+        json["streams"].as_array().map(Vec::as_slice),
+        json["packets"].as_array().map(Vec::as_slice),
+    ) else {
+        return false;
+    };
+    track["codec_name"] == "aac"
+        && track["profile"] == "LC"
+        && track["index"].is_u64()
+        && sample["stream_index"] == track["index"]
+        && track["extradata_size"] == 2
+        && sample["size"] == "2"
+        && sample["pts"] == 0
+        && sample["duration"] == 1024
+        && sample["flags"]
+            .as_str()
+            .is_some_and(|s| s.trim_end_matches('_') == "K")
+        && track["extradata_hash"] == sample["data_hash"]
+        && track["extradata_hash"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("SHA256:"))
+            .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+// Only refine a decode failure. Removing the first packet can shift audible playback.
+fn first_aac_is_config(path: &Path) -> bool {
+    let mut command = crate::ffmpeg_builder::FfprobeBuilder::new();
+    command
+        .input(path)
+        .loglevel("error")
+        .print_format("json")
+        .select_streams_custom("a")
+        .read_intervals("%+#1")
+        .arg("-ignore_editlist")
+        .arg("1")
+        .arg("-show_data_hash")
+        .arg("sha256")
+        .show_entries(
+            "stream=index,codec_name,profile,extradata_size,extradata_hash:\
+             packet=stream_index,pts,duration,size,flags,data_hash",
+        );
+    let Ok(output) = run_ffprobe_command(&mut command.build(), path, "first AAC sample") else {
+        return false;
+    };
+    output.status.success()
+        && output
+            .stderr
+            .lines()
+            .all(|line| line.starts_with("[aac @ ") && line.trim_end().ends_with(AAC_EXHAUSTED))
+        && serde_json::from_str(&output.stdout).is_ok_and(|json| is_aac_config_sample(&json))
+}
+
 fn movie_probe_error(path: &Path, query: &'static str, stderr: &str) -> FFprobeError {
     // Classify decoder diagnostics before adding a possibly user-controlled path.
     let mut fallback = None;
     for line in stderr.lines().map(str::trim) {
         if line.starts_with("[aac @ ") {
-            if line.contains("Input buffer exhausted before END element found") {
+            if line.contains(AAC_EXHAUSTED) {
+                if stderr.trim() == line && first_aac_is_config(path) {
+                    return FFprobeError::AudioDecode(AAC_CONFIG_SAMPLE);
+                }
                 return FFprobeError::AudioDecode(AAC_PACKET_END);
             }
             fallback.get_or_insert(FFprobeError::AudioDecode("AAC decoder reported an error"));
@@ -2977,6 +3036,38 @@ mod single_frame_video_still_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn aac_config_sample_requires_one_matching_track_and_packet() {
+        let hash = format!("SHA256:{}", "ab".repeat(32));
+        let input = serde_json::json!({
+            "streams": [{"index":1, "codec_name":"aac", "profile":"LC",
+                         "extradata_size":2, "extradata_hash":hash}],
+            "packets": [{"stream_index":1, "pts":0, "duration":1024,
+                         "flags":"K__", "size":"2", "data_hash":hash}]
+        });
+        assert!(super::is_aac_config_sample(&input));
+        for (field, bad) in [
+            ("data_hash", format!("SHA256:{}", "cd".repeat(32)).into()),
+            ("stream_index", 2.into()),
+            ("pts", 1024.into()),
+            ("flags", "KD_".into()),
+            ("size", "3".into()),
+        ] {
+            let mut changed = input.clone();
+            changed["packets"][0][field] = bad;
+            assert!(!super::is_aac_config_sample(&changed));
+        }
+        let mut ambiguous = input.clone();
+        ambiguous["streams"] = serde_json::json!([input["streams"][0], input["streams"][0]]);
+        assert!(!super::is_aac_config_sample(&ambiguous));
+        for bad in [serde_json::Value::Null, "SHA256:ab".into()] {
+            let mut changed = input.clone();
+            changed["streams"][0]["extradata_hash"] = bad.clone();
+            changed["packets"][0]["data_hash"] = bad;
+            assert!(!super::is_aac_config_sample(&changed));
+        }
+    }
+
     #[test]
     fn movie_probe_reasons_distinguish_track_and_container_without_matching_paths() {
         let path =

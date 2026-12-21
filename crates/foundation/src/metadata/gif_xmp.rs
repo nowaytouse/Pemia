@@ -54,18 +54,18 @@ impl crate::XmpMerger {
         if layout.frames == 0 {
             return Err(io::Error::other("GIF changed since admission"));
         }
-        if layout.has_md5 {
-            media.truncate(media.len() - 16);
+        let trailer = media
+            .len()
+            .checked_sub(layout.suffix_len + 1)
+            .filter(|&i| media[i] == b';')
+            .ok_or_else(|| io::Error::other("verified GIF trailer unavailable"))?;
+        if layout.checksums != 0 {
+            media.truncate(trailer + 1);
         }
         let mut spans = Vec::new();
         crate::media_meta_utils::scan_gif_headers_from_bytes(&media, |span| spans.push(span))?;
         let mut block = application_block(xmp, Some(xmp_digest))?;
         if spans.is_empty() {
-            let trailer = media
-                .iter()
-                .rposition(|&b| b != 0 && !b.is_ascii_whitespace())
-                .filter(|&i| media[i] == b';')
-                .ok_or_else(|| io::Error::other("verified GIF trailer unavailable"))?;
             spans.push(trailer..trailer);
         }
         let original = &media[spans[0].clone()];
@@ -118,7 +118,7 @@ impl crate::XmpMerger {
         let mut expected = blake3::Hasher::new();
         {
             let mut output = File::create_new(staged)?;
-            let mut checksum = layout.has_md5.then(Md5::new);
+            let mut checksum = (layout.checksums > 0).then(Md5::new);
             let mut write = |part: &[u8]| -> io::Result<()> {
                 output.write_all(part)?;
                 expected.update(part);
@@ -136,9 +136,10 @@ impl crate::XmpMerger {
             }
             write(&media[cursor..])?;
             if let Some(md5) = checksum {
-                let suffix = md5.finalize();
-                output.write_all(&suffix)?;
-                expected.update(&suffix);
+                for suffix in crate::media_meta_utils::gif_checksums(md5, layout.checksums) {
+                    output.write_all(&suffix)?;
+                    expected.update(&suffix);
+                }
             }
         }
         let actual = blake3::Hasher::new()
@@ -399,6 +400,97 @@ mod tests {
             let (updated, suffix) = second.split_at(second.len() - 16);
             assert_ne!(body, updated);
             assert_eq!(suffix, &Md5::digest(updated)[..]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gif_xmp_preserves_verified_capture_records_and_checksum_depth() -> anyhow::Result<()> {
+        use crate::image::png_validation::{SCREEN, sef};
+        use base64::Engine;
+        let white = b",\0\0\0\0\x01\0\x01\0\0\x02\x02\x4c\x01\0";
+        let raw = [HEADER, GCE, FRAME, GCE, white, b";"].concat();
+        let layout =
+            |data: &[u8]| crate::media_meta_utils::verified_gif_layout(io::Cursor::new(data), true);
+        let mut app = b"\0\0\xa1\x0d\x11\0\0\0Captured_App_Info".to_vec();
+        app.extend(
+            base64::engine::general_purpose::STANDARD
+                .encode(br#"{"comp":"org.example.fixture"}"#)
+                .as_bytes(),
+        );
+        let capture = sef(&[SCREEN, &app]);
+        let rects = |second: u8, width: u8| {
+            let mut record = b"\0\0\xd2\x04\x13\0\0\0Original_Thumb_Rect".to_vec();
+            record.extend(format!(r#"[{{"index":0,"top":0,"left":0,"width":1,"height":1}},{{"index":{second},"top":0,"left":0,"width":{width},"height":1}}]"#).as_bytes());
+            sef(&[&record])
+        };
+        let with_tail = |tail: &[u8]| [raw.as_slice(), tail].concat();
+        let mut corrupt = capture.clone();
+        let end = corrupt.len();
+        corrupt[end - 16] ^= 1;
+        let mut wrong_tag = rects(1, 1);
+        let dir = wrong_tag.len() - 20;
+        wrong_tag[2] ^= 1;
+        wrong_tag[dir + 2] ^= 1;
+        for tail in [
+            wrong_tag,
+            corrupt,
+            rects(0, 1),
+            rects(1, 2),
+            sef(&[b"\0\0\xd2\x04\x13\0\0\0Original_Thumb_Rect[[0,0,0,1,1],[1,0,0,1,1]]"]),
+            sef(&[&app]),
+            sef(&[SCREEN, SCREEN]),
+        ] {
+            assert!(layout(&with_tail(&tail)).is_err());
+        }
+        let mut nested = raw.clone();
+        for _ in 0..3 {
+            nested.extend(Md5::digest(&nested));
+        }
+        let mut invalid = nested.clone();
+        invalid[raw.len() + 16] ^= 1;
+        invalid.truncate(raw.len() + 32);
+        invalid.extend(Md5::digest(&invalid));
+        assert!(layout(&invalid).is_err());
+        let tmp = tempfile::tempdir()?;
+        let source = tmp.path().join("sample.gif");
+        let sidecar = tmp.path().join("sample.xmp");
+        let xml = packet(r#"xmp:Rating="3""#);
+        fs::write(&sidecar, &xml)?;
+        for (data, count) in [
+            (with_tail(&capture), 0),
+            (with_tail(&rects(1, 1)), 0),
+            (nested, 3),
+        ] {
+            assert_eq!(layout(&data)?.checksums, count);
+            if !crate::ExiftoolBuilder::check_available() {
+                continue;
+            }
+            let staged = tmp.path().join("staged.gif");
+            fs::write(&source, &data)?;
+            crate::XmpMerger::write_gif_delivery(
+                &source,
+                &sidecar,
+                &staged,
+                &blake3::hash(&data).to_hex(),
+                &blake3::hash(xml.as_bytes()).to_hex(),
+            )?;
+            let output = fs::read(&staged)?;
+            assert_eq!(layout(&output)?.checksums, count);
+            let mut expected = [
+                &raw[..raw.len() - 1],
+                &application_block(&sidecar, None)?,
+                b";",
+            ]
+            .concat();
+            if count == 0 {
+                expected.extend(&data[raw.len()..]);
+            }
+            for _ in 0..count {
+                expected.extend(Md5::digest(&expected));
+            }
+            assert_eq!(output, expected);
+            fs::remove_file(staged)?;
         }
         Ok(())
     }

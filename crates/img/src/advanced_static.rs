@@ -118,11 +118,29 @@ pub(super) fn lossless_pixels(
     config: &AutoConvertConfig,
 ) -> Result<Option<ConversionOutput>> {
     let format = foundation::format_detect::detect_true_format(input)?;
-    if !supports_pixel_encoding(format) {
+    let exclusive = super::exclude_regular();
+    if !supports_pixel_encoding(format) || (exclusive && format != FormatKind::Png) {
         return Ok(None);
     }
-    let StaticProbe::Admitted(candidate, Some(_)) = inspect_regular_static(input, format)? else {
-        return Ok(None);
+    let candidate = match inspect_regular_static(input, format)? {
+        StaticProbe::Admitted(candidate, Some(_)) if !exclusive => candidate,
+        StaticProbe::ProfileRepair(candidate) => {
+            if !img::lossless_converter::image_repair_allowed() {
+                return Ok(Some(convert_result_to_output(
+                    foundation::TaskResult::skipped_custom(
+                        input,
+                        input.metadata()?.len(),
+                        "PNG iCCP payload is intact. Enable Advanced IMG repair to correct its checksum.",
+                        "source_proof_unavailable",
+                    ),
+                )?));
+            }
+            foundation::log_detail!(
+                "Advanced IMG: verifying payload-only PNG iCCP checksum for private repair"
+            );
+            candidate
+        }
+        _ => return Ok(None),
     };
     if !config.force() && img::lossless_converter::is_already_processed(input) {
         return Ok(Some(convert_result_to_output(

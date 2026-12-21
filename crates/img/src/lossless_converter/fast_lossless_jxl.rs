@@ -212,7 +212,15 @@ impl SourceRaster {
             }
             _ => anyhow::bail!("unsupported lossless pixel source: {format:?}"),
         };
-        let (mut color, recovered_icc) = png_header(&path, format == FormatKind::Png)?;
+        let (mut color, recovered_icc) = match png_header(&path, format == FormatKind::Png) {
+            Err(error) if format == FormatKind::Png => {
+                let Ok(copy) = foundation::image::png_validation::repair_profile_crc(source) else {
+                    return Err(error);
+                };
+                return Self::with_repaired_profile(copy);
+            }
+            result => result?,
+        };
         if let Some(intent) = bmp_intent {
             color.srgb = Some(intent);
         } else if format == FormatKind::WebP {
@@ -251,6 +259,17 @@ impl SourceRaster {
             _temp_png: temp,
             color,
             recovered_icc,
+        })
+    }
+
+    fn with_repaired_profile(copy: NamedTempFile) -> Result<Self> {
+        let (color, _) = png_header(copy.path(), false)?;
+        ensure!(color.icc_profile.is_some(), "Missing repaired PNG profile");
+        Ok(Self {
+            path: copy.path().to_owned(),
+            _temp_png: Some(copy),
+            color,
+            recovered_icc: true,
         })
     }
 
@@ -404,9 +423,23 @@ pub fn encode_fast_lossless_jxl(
     staged_output: &Path,
     options: &ConvertOptions,
 ) -> Result<(String, String)> {
+    use foundation::image::modern_lossy_static::{StaticProbe, inspect_regular_static};
     let before = foundation::common_utils::calculate_blake3_hash(source)?;
-    let prepared =
-        prepare_lossless_pixel_input(source)?.context("source lacks static lossless evidence")?;
+    let format = detect_regular_file_format(source)?;
+    let (prepared, raster) = match inspect_regular_static(source, format)? {
+        StaticProbe::Admitted(_, Some(input)) => (input, SourceRaster::read(source)?),
+        StaticProbe::ProfileRepair(_)
+            if options.flags.contains(ConvertFlags::IMAGE_PAYLOAD_ONLY)
+                && super::image_repair_allowed() =>
+        {
+            let copy = foundation::image::png_validation::repair_profile_crc(source)?;
+            (
+                PixelInput::Original,
+                SourceRaster::with_repaired_profile(copy)?,
+            )
+        }
+        _ => anyhow::bail!("source lacks static lossless evidence"),
+    };
     if staged_output.try_exists()? {
         ensure!(
             fs::symlink_metadata(staged_output)?.file_type().is_file()
@@ -414,7 +447,6 @@ pub fn encode_fast_lossless_jxl(
             "lossless JXL staging must be empty"
         );
     }
-    let raster = SourceRaster::read(source)?;
     let orientation = read_exif_orientation(source)?;
     let mut icc = raster
         .color

@@ -3615,9 +3615,7 @@ fn auto_convert_single_file_inner(
         });
     }
 
-    if !exclude_regular()
-        && let Some(result) = advanced_static::lossless_pixels(input, config)?
-    {
+    if let Some(result) = advanced_static::lossless_pixels(input, config)? {
         return Ok(result);
     }
 
@@ -6477,32 +6475,9 @@ fn scan_fast_img_sources_unchecked(
                                 error.to_string().replace(char::is_control, " ")
                             ),
                         }
-                        let code = match *reason {
-                            foundation::image::format_detect::AVIF_GRID_DIMENSIONS => {
-                                Some("avif_grid_dimensions")
-                            }
-                            foundation::image::png_validation::PNG_EDIT_DATA => {
-                                Some("png_edit_data")
-                            }
-                            foundation::image::png_validation::PNG_EXTRA_IEND => {
-                                Some("png_extra_iend")
-                            }
-                            foundation::image::png_validation::PNG_RANGE_HINTS => {
-                                Some("png_range_hints")
-                            }
-                            text if text.starts_with("PNG ")
-                                && text.ends_with(" chunk CRC mismatch") =>
-                            {
-                                Some("png_crc_mismatch")
-                            }
-                            text if text.starts_with(
-                                foundation::image::png_validation::PNG_TRAILING_DATA,
-                            ) =>
-                            {
-                                Some("png_trailing_data")
-                            }
-                            other => fast_vid_original::gif_failure_code(other),
-                        };
+                        let code =
+                            foundation::image::modern_lossy_static::static_failure_code(reason)
+                                .or_else(|| fast_vid_original::gif_failure_code(reason));
                         log_file_failure_with_source_hash(
                             "img",
                             path,

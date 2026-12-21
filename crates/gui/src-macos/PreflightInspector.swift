@@ -441,6 +441,7 @@ private struct PreflightSnapshot: Decodable {
                     action = "retain"
                     let scopeReason = ["covered_by_regular_processing", "regular_scope_probe_failed"].contains(entry.reason)
                         || (entry.route == "video" && movieProbeReasons.contains(entry.reason))
+                        || (entry.route == "image" && imageProbeReasons.contains(entry.reason))
                     reason = schema >= 9 && scopeReason
                         ? entry.reason : "excluded_by_selected_media_filter"
                 }
@@ -940,7 +941,7 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
     }
 
     private func reasonText(_ value: String) -> String {
-        if movieProbeReasons.contains(value) || value == "gif_unknown_block" {
+        if movieProbeReasons.contains(value) || imageProbeReasons.contains(value) || value == "gif_unknown_block" {
             return localized("history.file_failure.reason." + value)
         }
         switch value {
@@ -1459,6 +1460,7 @@ final class PreflightInspectorPanel: NSWindowController, NSTableViewDataSource, 
             failed["relative_path"] = "clip.gif"
             for (route, reason) in [("unclassified", "gif_trailing_data"), ("unclassified", "gif_invalid"),
                                     ("unclassified", "gif_unknown_block"), ("video", "movie_aac_packet"),
+                                    ("image", "png_crc_mismatch"), ("image", "avif_grid_dimensions"),
                                     ("video", "regular_scope_probe_failed"), ("video", "covered_by_regular_processing")] {
                 failed["route"] = route
                 failed["reason"] = reason

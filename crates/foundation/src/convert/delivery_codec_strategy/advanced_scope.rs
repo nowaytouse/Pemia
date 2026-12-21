@@ -150,6 +150,17 @@ pub fn covered_by_regular(path: &Path) -> Result<bool> {
     Ok(covered)
 }
 
+/// Keep the original validation diagnosis when advanced-only admission runs first.
+#[must_use]
+pub fn regular_probe_failure_code(error: &anyhow::Error) -> &'static str {
+    if let Some(crate::UnifiedError::AnalysisError(reason)) = error.downcast_ref()
+        && let Some(code) = crate::image::modern_lossy_static::static_failure_code(reason)
+    {
+        return code;
+    }
+    crate::ffprobe::movie_failure_code(error).unwrap_or("regular_scope_probe_failed")
+}
+
 impl RegularScope {
     /// Filter the admitted snapshot and return outcomes for the entries removed from the queue.
     ///
@@ -194,8 +205,7 @@ impl RegularScope {
                 }
                 Ok(false) => files.push(file),
                 Err(error) => {
-                    let code = crate::ffprobe::movie_failure_code(&error)
-                        .unwrap_or("regular_scope_probe_failed");
+                    let code = regular_probe_failure_code(&error);
                     let reason = format!("Regular scope check failed, source retained: {code}");
                     crate::infra::static_logs::log_file_failure_with_source_hash(
                         pipeline,
@@ -245,6 +255,31 @@ mod tests {
     const HEADER: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff";
     const FIRST: &[u8] = b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00";
     const SECOND: &[u8] = b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00";
+
+    #[test]
+    fn regular_probe_failure_preserves_only_recognized_validation_reasons() {
+        use crate::image::{format_detect, png_validation};
+        for (reason, expected) in [
+            (format_detect::AVIF_GRID_DIMENSIONS, "avif_grid_dimensions"),
+            (png_validation::PNG_EDIT_DATA, "png_edit_data"),
+            (png_validation::PNG_EXTRA_IEND, "png_extra_iend"),
+            (png_validation::PNG_RANGE_HINTS, "png_range_hints"),
+            ("PNG IDAT chunk CRC mismatch", "png_crc_mismatch"),
+            (png_validation::PNG_TRAILING_DATA, "png_trailing_data"),
+            (
+                "failed to read PNG IDAT chunk CRC mismatch",
+                "regular_scope_probe_failed",
+            ),
+        ] {
+            let error = anyhow::Error::new(crate::UnifiedError::AnalysisError(reason.into()));
+            assert_eq!(regular_probe_failure_code(&error), expected);
+        }
+        let error = anyhow::anyhow!(png_validation::PNG_EDIT_DATA);
+        assert_eq!(
+            regular_probe_failure_code(&error),
+            "regular_scope_probe_failed"
+        );
+    }
 
     fn admit(path: &Path) -> Result<AdmittedMediaFile> {
         Ok(AdmittedMediaFile::from_metadata(

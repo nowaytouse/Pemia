@@ -38,6 +38,10 @@ pub fn has_matching_chunk(path: &Path, mut matches: impl FnMut(&[u8]) -> bool) -
 // A few writers omit the entire Adler-32 footer. Never accept a partial
 // DEFLATE stream or discard bytes from an existing checksum.
 fn icc_without_adler(payload: &[u8]) -> Option<Vec<u8>> {
+    rgb_profile(payload, false)
+}
+
+fn rgb_profile(payload: &[u8], with_adler: bool) -> Option<Vec<u8>> {
     use flate2::{Decompress, FlushDecompress, Status};
     let name = payload.iter().position(|&b| b == 0)?;
     if !(1..=79).contains(&name) {
@@ -54,13 +58,18 @@ fn icc_without_adler(payload: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut profile = vec![0; crate::constants::ICC_SEARCH_LIMIT_BYTES + 1];
-    let mut decoder = Decompress::new(false);
+    let stream = if with_adler {
+        &payload[name + 2..]
+    } else {
+        raw
+    };
+    let mut decoder = Decompress::new(with_adler);
     let status = decoder
-        .decompress(raw, &mut profile, FlushDecompress::Finish)
+        .decompress(stream, &mut profile, FlushDecompress::Finish)
         .ok()?;
     let size = usize::try_from(decoder.total_out()).ok()?;
     if status != Status::StreamEnd
-        || usize::try_from(decoder.total_in()).ok()? != raw.len()
+        || usize::try_from(decoder.total_in()).ok()? != stream.len()
         || !(132..profile.len()).contains(&size)
         || profile[..4] != u32::try_from(size).ok()?.to_be_bytes()
         || &profile[16..20] != b"RGB "
@@ -417,13 +426,11 @@ const MAX_ARCHIVE_TRAILER: usize = 4096;
 
 // Only accept a self-contained SEF directory. Each reverse offset must point
 // to the next record with no gaps, aliases or unaccounted bytes.
-pub(crate) fn samsung_capture_info(tail: &[u8]) -> Option<&[u8]> {
+pub(crate) fn visit_samsung_records<'a>(
+    tail: &'a [u8],
+    mut visit: impl FnMut(&[u8], &[u8], &'a [u8]) -> Option<()>,
+) -> Option<()> {
     let word = |bytes: &[u8]| usize::try_from(u32::from_le_bytes(bytes.try_into().ok()?)).ok();
-    if tail.len() > MAX_ARCHIVE_TRAILER {
-        return None;
-    }
-    // A repeated IEND may precede the entire SEF block. Keep it in the archive packet.
-    let tail = tail.strip_prefix(EMPTY_IEND).unwrap_or(tail);
     let (body, footer) = tail.split_at_checked(tail.len().checked_sub(8)?)?;
     let size = word(&footer[..4])?;
     if &footer[4..] != b"SEFT" || !matches!(size, 24 | 36 | 48) {
@@ -436,9 +443,6 @@ pub(crate) fn samsung_capture_info(tail: &[u8]) -> Option<&[u8]> {
     {
         return None;
     }
-    let mut capture = None;
-    let mut app = false;
-    let mut mode = false;
     for entry in dir[12..].as_chunks::<12>().0 {
         if word(&entry[4..8])? != records.len() {
             return None;
@@ -451,7 +455,22 @@ pub(crate) fn samsung_capture_info(tail: &[u8]) -> Option<&[u8]> {
         let (name, value) = record
             .get(8..)?
             .split_at_checked(word(record.get(4..8)?)?)?;
-        match (&entry[..4], name) {
+        visit(&entry[..4], name, value)?;
+    }
+    records.is_empty().then_some(())
+}
+
+pub(crate) fn samsung_capture_info(tail: &[u8]) -> Option<&[u8]> {
+    if tail.len() > MAX_ARCHIVE_TRAILER {
+        return None;
+    }
+    // A repeated IEND may precede the entire SEF block. Keep it in the archive packet.
+    let tail = tail.strip_prefix(EMPTY_IEND).unwrap_or(tail);
+    let mut capture = None;
+    let mut app = false;
+    let mut mode = false;
+    visit_samsung_records(tail, |tag, name, value| {
+        match (tag, name) {
             (b"\0\0\x51\x0c", b"Samsung_Capture_Info")
                 if capture.is_none()
                     && (1..=64).contains(&value.len())
@@ -471,10 +490,8 @@ pub(crate) fn samsung_capture_info(tail: &[u8]) -> Option<&[u8]> {
             }
             _ => return None,
         }
-    }
-    if !records.is_empty() {
-        return None;
-    }
+        Some(())
+    })?;
     capture
 }
 
@@ -652,6 +669,7 @@ pub(crate) fn archive_trailer(path: &Path) -> Result<Option<Vec<u8>>> {
 
 #[derive(Default)]
 struct StaticLayout {
+    profile_crc: Option<(usize, [u8; 4])>,
     first_idat: Option<usize>,
     exif: Option<std::ops::Range<usize>>,
     trailer_len: usize,
@@ -682,6 +700,7 @@ fn inspect_png(
     let mut frame_has_data = false;
     let mut first_frame_uses_idat = false;
     let mut saw_iend = false;
+    let mut competing_profile = false;
 
     while pos < data.len() {
         let header = data
@@ -724,11 +743,37 @@ fn inspect_png(
         let mut hasher = crc32fast::Hasher::new();
         hasher.update(&chunk_type);
         hasher.update(payload);
-        if hasher.finalize() != expected_crc {
+        let actual_crc = hasher.finalize();
+        if actual_crc != expected_crc
+            && let Some(info) = layout.as_deref_mut()
+            && chunk_type == *b"iCCP"
+            && !saw_idat
+            && !competing_profile
+            && matches!(data.get(25), Some(2 | 6))
+            && length <= crate::constants::ICC_SEARCH_LIMIT_BYTES
+            && crc32fast::hash(payload) == expected_crc
+            && rgb_profile(payload, true).is_some()
+        {
+            // A writer hashed the payload alone. The independent zlib checksum must also match.
+            info.profile_crc = Some((crc_start, actual_crc.to_be_bytes()));
+        } else if actual_crc != expected_crc {
             return Err(invalid_png(format!(
                 "PNG {} chunk CRC mismatch",
                 String::from_utf8_lossy(&chunk_type)
             )));
+        }
+        if matches!(
+            &chunk_type,
+            b"iCCP" | b"sRGB" | b"cICP" | b"gAMA" | b"cHRM" | b"PLTE" | b"acTL"
+        ) {
+            if layout.as_ref().is_some_and(|l| l.profile_crc.is_some())
+                && (competing_profile || chunk_type != *b"iCCP")
+            {
+                return Err(invalid_png(
+                    "Conflicting color or animation data in damaged PNG",
+                ));
+            }
+            competing_profile = true;
         }
 
         if canvas.is_none() {
@@ -916,6 +961,19 @@ fn inspect_png(
     if !saw_iend {
         return Err(invalid_png("PNG ended before IEND"));
     }
+    if layout.as_ref().is_some_and(|info| {
+        info.profile_crc.is_some()
+            && (info.trailer_len != 0
+                || info.duplicate_exif.is_some()
+                || info
+                    .exif
+                    .as_ref()
+                    .is_some_and(|r| info.first_idat.is_some_and(|p| r.start > p)))
+    }) {
+        return Err(invalid_png(
+            "PNG profile repair requires an otherwise intact layout",
+        ));
+    }
     let Some((declared_frames, num_plays)) = animation else {
         return Ok(None);
     };
@@ -959,7 +1017,7 @@ pub(crate) fn single_exif_copy(path: &Path) -> Result<Option<tempfile::NamedTemp
     })? {
         return Ok(None);
     }
-    match static_png_input(path, true)? {
+    match static_png_input(path, true, false)? {
         Some(super::modern_lossy_static::PixelInput::NormalizedPng(copy)) => Ok(Some(copy)),
         _ => Err(invalid_png("could not verify duplicate static PNG EXIF")),
     }
@@ -968,12 +1026,26 @@ pub(crate) fn single_exif_copy(path: &Path) -> Result<Option<tempfile::NamedTemp
 pub(super) fn prepare_static_png(
     path: &Path,
 ) -> Result<Option<super::modern_lossy_static::PixelInput>> {
-    static_png_input(path, false)
+    static_png_input(path, false, false)
+}
+
+pub(crate) const PROFILE_CRC_REPAIR: &str =
+    "PNG iCCP payload-only checksum requires Advanced IMG repair";
+
+/// Rebuild only the CRC of a complete profile using a proven payload-only checksum.
+/// # Errors
+/// Refuses unrelated corruption, conflicting profiles and non-static inputs.
+pub fn repair_profile_crc(path: &Path) -> Result<tempfile::NamedTempFile> {
+    match static_png_input(path, false, true)? {
+        Some(super::modern_lossy_static::PixelInput::NormalizedPng(copy)) => Ok(copy),
+        _ => Err(invalid_png("No repairable PNG profile checksum")),
+    }
 }
 
 fn static_png_input(
     path: &Path,
     for_metadata: bool,
+    repair_profile: bool,
 ) -> Result<Option<super::modern_lossy_static::PixelInput>> {
     use super::modern_lossy_static::PixelInput;
     use std::io::Write;
@@ -982,11 +1054,23 @@ fn static_png_input(
     if inspect_png(&data, Some(&mut layout))?.is_some() {
         return Ok(None);
     }
+    if let Some((offset, crc)) = layout.profile_crc {
+        if !repair_profile {
+            return Err(invalid_png(PROFILE_CRC_REPAIR));
+        }
+        data[offset..offset + 4].copy_from_slice(&crc);
+    } else if repair_profile {
+        return Err(invalid_png("No repairable PNG profile checksum"));
+    }
     let idat = layout
         .first_idat
         .ok_or_else(|| invalid_png("missing PNG IDAT"))?;
     let late_exif = layout.exif.filter(|range| range.start > idat);
-    if late_exif.is_none() && layout.trailer_len == 0 && layout.duplicate_exif.is_none() {
+    if !repair_profile
+        && late_exif.is_none()
+        && layout.trailer_len == 0
+        && layout.duplicate_exif.is_none()
+    {
         drop(data);
         validate_png_content(path)?;
         return Ok(Some(PixelInput::Original));
@@ -1018,6 +1102,7 @@ fn static_png_input(
         copy.flush()?;
     }
     tracing::info!(
+        repaired_profile_crc = repair_profile,
         late_exif = late_exif.is_some(),
         duplicate_exif = layout.duplicate_exif.is_some(),
         trailer_bytes = layout.trailer_len,
@@ -1142,6 +1227,27 @@ fn png_libpng_decode_probe(path: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
+pub(crate) fn sef(records: &[&[u8]]) -> Vec<u8> {
+    let le = |n| u32::try_from(n).unwrap().to_le_bytes();
+    let mut bytes = records.concat();
+    let mut remaining = bytes.len();
+    bytes.extend(b"SEFH\x65\0\0\0");
+    bytes.extend(le(records.len()));
+    for record in records {
+        bytes.extend(&record[..4]);
+        bytes.extend(le(remaining));
+        bytes.extend(le(record.len()));
+        remaining -= record.len();
+    }
+    bytes.extend(le(12 + 12 * records.len()));
+    bytes.extend(b"SEFT");
+    bytes
+}
+
+#[cfg(test)]
+pub(crate) const SCREEN: &[u8] = b"\0\0\x51\x0c\x14\0\0\0Samsung_Capture_InfoScreenshot";
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serial_test::serial;
@@ -1232,6 +1338,64 @@ mod tests {
     }
 
     #[test]
+    fn png_profile_crc_repair_needs_both_checksums_and_is_advanced_only() -> anyhow::Result<()> {
+        use crate::image::modern_lossy_static::{StaticProbe, inspect_regular_static};
+        let file = NamedTempFile::with_suffix(".png")?;
+        let path = file.path();
+        let (header, pixels) = ONE_BY_ONE_RGBA_PNG.split_at(33);
+        let mut profile = [0; 160];
+        profile[..4].copy_from_slice(&160_u32.to_be_bytes());
+        profile[16..20].copy_from_slice(b"RGB ");
+        profile[36..40].copy_from_slice(b"acsp");
+        let mut zlib =
+            flate2::write::ZlibEncoder::new(b"test\0\0".to_vec(), flate2::Compression::fast());
+        zlib.write_all(&profile)?;
+        let mut bytes = zlib.finish()?;
+        let good = chunk(*b"iCCP", &bytes);
+        let payload_only = |payload: &[u8]| {
+            let mut body = chunk(*b"iCCP", payload);
+            body[8 + payload.len()..].copy_from_slice(&crc32fast::hash(payload).to_be_bytes());
+            body
+        };
+        let mut damaged = payload_only(&bytes);
+        let data = [header, &damaged, pixels].concat();
+        std::fs::write(path, &data)?;
+        assert!(parse_apng_animation(&data).is_err());
+        assert!(crate::probe_fast_img_lossless_static(path).is_err());
+        assert!(!crate::delivery_codec_strategy::covered_by_regular(path)?);
+        assert!(matches!(
+            inspect_regular_static(path, FormatKind::Png)?,
+            StaticProbe::ProfileRepair(_)
+        ));
+        let copy = repair_profile_crc(path)?;
+        assert_eq!(
+            std::fs::read(copy.path())?,
+            [header, &good, pixels].concat()
+        );
+        assert_eq!(std::fs::read(path)?, data);
+        *bytes.last_mut().unwrap() ^= 1;
+        for invalid in [
+            payload_only(&bytes),
+            [damaged.as_slice(), &good].concat(),
+            [damaged.as_slice(), &chunk(*b"sRGB", &[0])].concat(),
+            [
+                damaged.as_slice(),
+                &chunk(*b"acTL", &[0, 0, 0, 1, 0, 0, 0, 0]),
+            ]
+            .concat(),
+            {
+                *damaged.last_mut().unwrap() ^= 1;
+                damaged
+            },
+        ] {
+            std::fs::write(path, [header, &invalid, pixels].concat())?;
+            assert!(repair_profile_crc(path).is_err());
+            assert!(crate::delivery_codec_strategy::covered_by_regular(path).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn png_xmp_has_one_budget_for_both_compression_modes() -> Result<()> {
         let raw = b"<x>saved</x>";
         let mut writer =
@@ -1310,24 +1474,6 @@ mod tests {
         Ok(())
     }
 
-    fn sef(records: &[&[u8]]) -> Vec<u8> {
-        let le = |n| u32::try_from(n).unwrap().to_le_bytes();
-        let mut bytes = records.concat();
-        let mut remaining = bytes.len();
-        bytes.extend(b"SEFH\x65\0\0\0");
-        bytes.extend(le(records.len()));
-        for record in records {
-            bytes.extend(&record[..4]);
-            bytes.extend(le(remaining));
-            bytes.extend(le(record.len()));
-            remaining -= record.len();
-        }
-        bytes.extend(le(12 + 12 * records.len()));
-        bytes.extend(b"SEFT");
-        bytes
-    }
-
-    const SCREEN: &[u8] = b"\0\0\x51\x0c\x14\0\0\0Samsung_Capture_InfoScreenshot";
     const APP: &[u8] =
         b"\0\0\xa1\x0d\x11\0\0\0Captured_App_Info{\"packageName\":\"org.example.synthetic\"}";
     const MODE: &[u8] = b"\0\0\x61\x0c\x18\0\0\0Camera_Capture_Mode_Info1";

@@ -7075,7 +7075,7 @@ private struct RunSettings {
 
     struct Scope: Decodable {
         let selected, excluded, failed: UInt64
-        let policy_skipped: UInt64?
+        let policy_skipped, live_photo_skipped: UInt64?
         var needsWorker: Bool { selected > (policy_skipped ?? 0) }
     }
     var profile: DeliveryProfile?
@@ -7115,7 +7115,8 @@ private struct RunSettings {
         } else if line.hasPrefix(Self.scopePrefix) {
             let payload = Data(line.dropFirst(Self.scopePrefix.count).utf8)
             guard let counts = try? JSONDecoder().decode(Scope.self, from: payload),
-                  (counts.policy_skipped ?? 0) <= counts.selected else {
+                  (counts.policy_skipped ?? 0) <= counts.selected,
+                  (counts.live_photo_skipped ?? 0) <= (counts.policy_skipped ?? 0) else {
                 incomplete = true
                 return true
             }
@@ -7163,8 +7164,12 @@ private struct RunSettings {
         }
         if let scope {
             sections.append(localized("runSettings.scope", String(scope.excluded), String(scope.selected), String(scope.failed)))
-            if let kept = scope.policy_skipped, kept > 0 {
-                sections.append(localized("runSettings.policySkipped", String(kept)))
+            let paired = scope.live_photo_skipped ?? 0
+            if paired > 0 {
+                sections.append(localized("runSettings.livePhotoSkipped", String(paired)))
+            }
+            if let kept = scope.policy_skipped, kept > paired {
+                sections.append(localized("runSettings.policySkipped", String(kept - paired)))
             }
             if scope.selected == 0 && features.isEmpty && videoRepair == nil {
                 sections.append(localized("runSettings.noSelection"))
@@ -17273,6 +17278,12 @@ private final class AppController: NSObject, NSWindowDelegate {
               retained.contains(localized("runSettings.policySkipped", "4")),
               !retained.contains(localized("runSettings.incomplete")) else {
             throw HostError(message: "A policy-only run must explain why no worker ran")
+        }
+        appendLog(#"PEMIA_ADVANCED_SCOPE={"selected":4,"excluded":0,"failed":0,"policy_skipped":4,"live_photo_skipped":2}"#)
+        guard let paired = runSettingsButton.toolTip,
+              paired.contains(localized("runSettings.livePhotoSkipped", "2")),
+              paired.contains(localized("runSettings.policySkipped", "2")) else {
+            throw HostError(message: "Paired resources counted as ineligible movies")
         }
         clearBatchLog()
         appendLog(#"PEMIA_RUNTIME_FEATURES={"operation":"regular_vid","exclude_regular":false,"repair":"not_applicable","extra_tools":false,"merge_xmp":true,"special_media":true,"allow_lossy":false,"extended_search":false,"size_tolerance_bytes":0}"#)

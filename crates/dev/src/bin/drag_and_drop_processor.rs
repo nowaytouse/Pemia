@@ -1845,6 +1845,49 @@ fn unchanged_movie_sidecars(command: &LaunchCommand, path: &Path) -> bool {
         )
 }
 
+// Shared metadata does not authorize splitting a proven Live Photo into standalone files.
+fn shared_live_photo(command: &LaunchCommand) -> bool {
+    let ([source], [.., xmp, claim, aae, attachment]) =
+        (command.sources.as_slice(), command.args.as_slice())
+    else {
+        return false;
+    };
+    if xmp != "--planned-xmp"
+        || claim != r#""ambiguous""#
+        || aae != "--planned-aae"
+        || attachment != r#""absent""#
+    {
+        return false;
+    }
+    let path = source.path();
+    let Ok(companions) = foundation::live_photo::find_live_companions(path) else {
+        return false;
+    };
+    let [other] = companions.as_slice() else {
+        return false;
+    };
+    let (still, movie) = match command.pipeline_label() {
+        "IMG" => (path, other.as_path()),
+        "VID" => (other.as_path(), path),
+        _ => return false,
+    };
+    matches!(
+        foundation::live_photo::inspect_identifier_pair(
+            still,
+            movie,
+            Instant::now() + std::time::Duration::from_secs(5)
+        ),
+        foundation::live_photo::LivePhotoIdentifierEvidence::Match
+    ) && shared_packet_only(still, movie)
+        && source.verify_unchanged().is_ok()
+}
+
+fn shared_packet_only(still: &Path, movie: &Path) -> bool {
+    use foundation::metadata::find_xmp_and_aae;
+    matches!((find_xmp_and_aae(still), find_xmp_and_aae(movie)),
+        (Ok(a), Ok(b)) if a.xmp.is_some() && a.aae.is_none() && a == b)
+}
+
 // Only fresh in-place runs can finish a skip without staging a copy or
 // reconciling an existing worker receipt.
 fn retain_policy_blocked_movies(
@@ -4349,6 +4392,7 @@ fn run_drag_drop_inner(
         );
     }
     let mut policy_skipped = 0usize;
+    let mut live_photo_skipped = 0usize;
     if exclusive
         && !lossy
         && args.in_place
@@ -4359,8 +4403,35 @@ fn run_drag_drop_inner(
         && !args.watch
         && !advanced_photos_requested()
     {
+        let mut protected = [0usize; 2];
         for commands in &mut command_groups {
+            commands.retain(|command| {
+                if !shared_live_photo(command) {
+                    return true;
+                }
+                protected[usize::from(command.pipeline_label() == "VID")] += 1;
+                false
+            });
             policy_skipped += retain_policy_blocked_movies(commands, args.delete_source)?;
+        }
+        for (media, skipped) in [ResultMedia::Img, ResultMedia::Vid]
+            .into_iter()
+            .zip(protected)
+        {
+            if skipped > 0 {
+                let stats = ProcessorStats {
+                    skipped,
+                    failed: 0,
+                    ..ProcessorStats::prelaunch_rejection()
+                };
+                println!(
+                    "[POLICY] {}: {skipped} Live Photo members share XMP. Matched Apple identifiers, both resources and sidecar retained.",
+                    media.key()
+                );
+                println!("{}", batch_result_line(media.key(), &stats));
+                media.record(&mut summary, &stats);
+                live_photo_skipped += skipped;
+            }
         }
         if policy_skipped > 0 {
             let stats = ProcessorStats {
@@ -4403,7 +4474,8 @@ fn run_drag_drop_inner(
             "excluded": scans.iter().map(|s| s.excluded_regular_count).sum::<usize>(),
             "failed": scans.iter().map(|s| s.probe_failures).sum::<usize>(),
             "selected": scans.iter().map(|s| s.img_count + s.vid_count).sum::<usize>(),
-            "policy_skipped": policy_skipped,
+            "policy_skipped": policy_skipped + live_photo_skipped,
+            "live_photo_skipped": live_photo_skipped,
         });
         println!("PEMIA_ADVANCED_SCOPE={scope}");
     }
@@ -8102,6 +8174,25 @@ mod tests {
                 .flat_map(|command| &command.sources)
                 .any(|source| source.verify_unchanged().is_err())
         );
+    }
+
+    #[test]
+    fn live_pair_policy_requires_one_shared_packet_without_edits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let still = dir.path().join("sample.heic");
+        let movie = dir.path().join("sample.mov");
+        fs::write(&still, b"still")?;
+        fs::write(&movie, b"motion")?;
+        assert!(!shared_packet_only(&still, &movie));
+        fs::write(still.with_extension("xmp"), b"shared")?;
+        assert!(shared_packet_only(&still, &movie));
+        let edit = movie.with_extension("aae");
+        fs::write(&edit, b"recipe")?;
+        assert!(!shared_packet_only(&still, &movie));
+        fs::remove_file(&edit)?;
+        fs::write(still.with_added_extension("xmp"), b"separate")?;
+        assert!(!shared_packet_only(&still, &movie));
+        Ok(())
     }
 
     #[test]

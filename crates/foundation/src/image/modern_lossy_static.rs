@@ -125,6 +125,9 @@ pub fn prepare_lossless_pixel_input(path: &Path) -> Result<Option<PixelInput>> {
         &mut crate::live_photo::LivePhotoScan::default(),
     )? {
         StaticProbe::Admitted(_, input) => Ok(input),
+        StaticProbe::ProfileRepair(_) => Err(ImgQualityError::AnalysisError(
+            super::png_validation::PROFILE_CRC_REPAIR.to_owned(),
+        )),
         _ => Ok(None),
     }
 }
@@ -152,8 +155,30 @@ pub fn inspect_regular_static(path: &Path, format: FormatKind) -> Result<StaticP
 pub enum StaticProbe {
     OutsideScope,
     Retained(ModernRetention),
+    /// An independently checksummed PNG profile. Only advanced IMG may opt into fixing the CRC.
+    ProfileRepair(ModernLossyStaticCandidate),
     // Only the pixel route has an encoder input. An original need not be lossy.
     Admitted(ModernLossyStaticCandidate, Option<PixelInput>),
+}
+
+/// Use only path-free validation reasons, never a rendered error chain or a filename.
+#[must_use]
+pub fn static_failure_code(reason: &str) -> Option<&'static str> {
+    use super::png_validation::{
+        PNG_EDIT_DATA, PNG_EXTRA_IEND, PNG_RANGE_HINTS, PNG_TRAILING_DATA,
+    };
+    match reason {
+        super::format_detect::AVIF_GRID_DIMENSIONS => Some("avif_grid_dimensions"),
+        super::png_validation::PROFILE_CRC_REPAIR => Some("png_profile_crc_repair"),
+        PNG_EDIT_DATA => Some("png_edit_data"),
+        PNG_EXTRA_IEND => Some("png_extra_iend"),
+        PNG_RANGE_HINTS => Some("png_range_hints"),
+        text if text.starts_with("PNG ") && text.ends_with(" chunk CRC mismatch") => {
+            Some("png_crc_mismatch")
+        }
+        text if text.starts_with(PNG_TRAILING_DATA) => Some("png_trailing_data"),
+        _ => None,
+    }
 }
 
 /// The regular JXL route owns both pixel encodes and original-format Photos deliveries.
@@ -222,6 +247,7 @@ fn probe_static(
     })?;
 
     let mut input = PixelInput::Original;
+    let mut profile_repair = false;
     let compression = if format == FormatKind::Gif {
         // VID owns motion and diagnoses malformed GIF streams. Never flatten them in IMG.
         let data = read_static_probe_input(path)?;
@@ -246,10 +272,16 @@ fn probe_static(
         input = raster;
         CompressionType::Lossless
     } else if format == FormatKind::Png {
-        let Some(png) = super::png_validation::prepare_static_png(path)? else {
-            return Ok(StaticProbe::Retained(ModernRetention::StaticNotConfirmed));
-        };
-        input = png;
+        match super::png_validation::prepare_static_png(path) {
+            Ok(Some(png)) => input = png,
+            Ok(None) => return Ok(StaticProbe::Retained(ModernRetention::StaticNotConfirmed)),
+            Err(ImgQualityError::AnalysisError(reason))
+                if reason == super::png_validation::PROFILE_CRC_REPAIR =>
+            {
+                profile_repair = true;
+            }
+            Err(error) => return Err(error),
+        }
         if crate::image::png_validation::png_heuristic_enabled() {
             detect_compression(&detected, path)?
         } else {
@@ -291,12 +323,18 @@ fn probe_static(
         return Ok(StaticProbe::Retained(ModernRetention::ProtectedContainer));
     }
 
-    admit_unchanged(
+    let decision = admit_unchanged(
         path,
         format,
         &before_blake3,
         (compression == CompressionType::Lossless).then_some(input),
-    )
+    )?;
+    Ok(match decision {
+        StaticProbe::Admitted(candidate, Some(_)) if profile_repair => {
+            StaticProbe::ProfileRepair(candidate)
+        }
+        other => other,
+    })
 }
 
 fn admit_unchanged(
@@ -426,6 +464,10 @@ fn scan_static_sources(
             Ok(StaticProbe::Retained(reason)) => {
                 scan.retained.insert(path.clone(), reason);
             }
+            Ok(StaticProbe::ProfileRepair(_)) => scan.probe_failures.push((
+                path.clone(),
+                super::png_validation::PROFILE_CRC_REPAIR.to_owned(),
+            )),
             Ok(StaticProbe::OutsideScope) => {}
             Err(err) => {
                 tracing::warn!(

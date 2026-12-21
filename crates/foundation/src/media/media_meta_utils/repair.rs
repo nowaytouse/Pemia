@@ -209,6 +209,22 @@ fn verify_animation(before: &[u8], after: &[u8], count: usize) -> Recovery<()> {
     Ok(())
 }
 
+// Some writers put a zero length before a final URI comment. Restore only its length.
+fn comment_length(data: &[u8]) -> Option<u8> {
+    let text = data.strip_prefix(b"!\xfe\0")?.strip_suffix(b"\0;")?;
+    let length = u8::try_from(text.len()).ok()?;
+    let (scheme, body) = std::str::from_utf8(text).ok()?.split_once("://")?;
+    (scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+.-".contains(&b))
+        && !body.is_empty()
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"./%_~-".contains(&b)))
+    .then_some(length)
+}
+
 /// Recover a separate animated GIF copy. Cleanup requires independent delivery proof.
 ///
 /// # Errors
@@ -238,6 +254,16 @@ pub fn repair_gif(bytes: &[u8]) -> Recovery<Vec<u8>> {
         match id {
             b'!' => {
                 let label = *bytes.get(pos + 1).ok_or(SHORT)?;
+                if label == 0xfe
+                    && frames >= 2
+                    && control.is_none()
+                    && let Some(length) = comment_length(&bytes[pos..])
+                {
+                    out.extend_from_slice(&[b'!', label, length]);
+                    out.extend_from_slice(&bytes[pos + 3..bytes.len() - 1]);
+                    pos = bytes.len() - 1;
+                    break;
+                }
                 let finish = super::skip_sub_blocks(bytes, pos + 2).map_err(|_| SHORT)?;
                 if label == 0xf9 {
                     if control.is_some() || finish != pos + 8 || bytes[pos + 2] != 4 {
@@ -275,8 +301,12 @@ pub fn repair_gif(bytes: &[u8]) -> Recovery<Vec<u8>> {
     out.push(b';');
     if pos < bytes.len() {
         let tail = &bytes[pos + 1..];
-        if tail.len() == 16 && &Md5::digest(&bytes[..=pos])[..] == tail {
-            out.extend_from_slice(&Md5::digest(&out));
+        if super::is_checksum_length(tail.len())
+            && super::gif_checksums(Md5::new_with_prefix(&bytes[..=pos]), tail.len() / 16)
+                .flatten()
+                .eq(tail.iter().copied())
+        {
+            out.extend(super::gif_checksums(Md5::new_with_prefix(&out), tail.len() / 16).flatten());
         } else if tail.iter().all(|&b| b == 0 || b.is_ascii_whitespace()) {
             out.extend_from_slice(tail);
         } else {
@@ -341,6 +371,22 @@ mod tests {
             sample(WHITE, b";\n")
         );
         assert_eq!(repair_gif(&sample(BLACK, b"")), Err("gif_not_animated"));
+    }
+
+    #[test]
+    fn gif_repair_restores_only_a_complete_terminal_uri_comment() {
+        let damaged = sample(WHITE, b"!\xfe\0x://a.b\0;");
+        let good = sample(WHITE, b"!\xfe\x07x://a.b\0;");
+        assert_eq!(repair_gif(&damaged), Ok(good));
+        for tail in [
+            b"!\xfe\0x://a.b;".as_slice(),
+            b"!\xfe\0x://a.b\0;extra",
+            b"!\xfe\0x://a.b\0,;",
+            b"!\xfe\0x://\0;",
+            b"!\xfe\0payload\0;",
+        ] {
+            assert!(repair_gif(&sample(WHITE, tail)).is_err());
+        }
     }
 
     #[test]

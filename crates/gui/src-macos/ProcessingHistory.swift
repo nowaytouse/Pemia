@@ -114,7 +114,7 @@ struct HistoryFileFailure: Codable, Hashable {
         }
         if failure_phase == .admission, detected_format == .mp4 || detected_format == .mov {
             switch reason_code {
-            case "movie_audio_decode", "movie_aac_packet": return localized("history.file_failure.retry.movie_audio_decode")
+            case "movie_audio_decode", "movie_aac_packet", "movie_aac_config_sample": return localized("history.file_failure.retry.movie_audio_decode")
             case "movie_video_decode", "movie_hevc_qp": return localized("history.file_failure.retry.movie_video_decode")
             case "movie_container": return localized("history.file_failure.retry.movie_container")
             default: break
@@ -146,6 +146,7 @@ struct HistoryFileFailure: Codable, Hashable {
             case "png_trailing_data", "png_extra_iend", "png_range_hints": return localized("history.file_failure.retry.png_trailing_data")
             case "png_edit_data": return localized("history.file_failure.retry.png_edit_data")
             case "png_crc_mismatch": return localized("history.file_failure.retry.png_crc_mismatch")
+            case "png_profile_crc_repair": return localized("history.file_failure.retry.png_profile_crc_repair")
             default: break
             }
         }
@@ -189,6 +190,8 @@ struct HistoryFileFailure: Codable, Hashable {
             localized("history.file_failure.reason.png_edit_data")
         case "png_crc_mismatch" where failure_phase == .admission && detected_format == .png:
             localized("history.file_failure.reason.png_crc_mismatch")
+        case "png_profile_crc_repair" where failure_phase == .admission && detected_format == .png:
+            localized("history.file_failure.reason.png_profile_crc_repair")
         case "png_extra_iend" where failure_phase == .admission && detected_format == .png:
             localized("history.file_failure.reason.png_extra_iend")
         case "png_range_hints" where failure_phase == .admission && detected_format == .png:
@@ -309,7 +312,9 @@ private struct HistoryMedia: Decodable, Equatable {
     var complete: Bool { !active || [succeeded, skipped, ignored, failed, unprocessed, exit_code].allSatisfy { $0 != nil } }
 }
 
-let movieProbeReasons = ["movie_audio_decode", "movie_video_decode", "movie_aac_packet", "movie_hevc_qp", "movie_container"]
+let movieProbeReasons = ["movie_audio_decode", "movie_video_decode", "movie_aac_packet", "movie_aac_config_sample", "movie_hevc_qp", "movie_container"]
+let imageProbeReasons = ["png_edit_data", "png_crc_mismatch", "png_extra_iend", "png_range_hints",
+                         "png_trailing_data", "png_profile_crc_repair", "avif_grid_dimensions"]
 
 struct VideoRepairReceipt: Decodable, Equatable {
     static let prefix = "PEMIA_VID_REPAIR="
@@ -454,7 +459,7 @@ private struct HistorySummary: Decodable, Equatable {
                          "gif_read_failed", "gif_source_changed", "gif_appended_stream", "gif_repeat_trailer",
                          "gif_ambiguous_lzw", "gif_repair_limit", "gif_signed", "gif_not_animated", "gif_recovery_storage",
                          "gif_recovery_companion", "gif_recovery_collision", "gif_recovery_metadata",
-                         "gif_palette_index", "gif_unknown_block", "regular_scope_probe_failed", "xmp_ambiguous"] + movieProbeReasons
+                         "gif_palette_index", "gif_unknown_block", "regular_scope_probe_failed", "xmp_ambiguous"] + movieProbeReasons + imageProbeReasons
             inventoryFailures = codes.filter { paths.contains(Data($0.key.utf8)) && known.contains($0.value) }
         }
         size = nil
@@ -9424,6 +9429,14 @@ func runProcessingHistorySelfTests() throws {
             && current.summary?.img.failed == 2 && current.invocations.isEmpty
             && ProcessingHistoryPanel.render(current).contains(localized("history.file_failure.reason.gif_trailing_data")),
                     "Inventory reasons changed counts, lost their path binding or implied worker evidence")
+        var images = value
+        let paths = ["/synthetic/one.png", "/synthetic/two.avif"]
+        images["failed_files"] = paths
+        images["inventory_failures"] = [paths[0]: "png_crc_mismatch", paths[1]: "avif_grid_dimensions"]
+        let inspected = try parsed([ctx, payload("MFB_HISTORY_SUMMARY", images), failed]).entries[0]
+        try require(inspected.summary?.inventoryReason(for: paths[0]) == localized("history.file_failure.reason.png_crc_mismatch")
+            && inspected.summary?.inventoryReason(for: paths[1]) == localized("history.file_failure.reason.avif_grid_dimensions"),
+                    "Advanced image inventory lost the original validation reasons")
         let retained = try payload("MFB_HISTORY_FINISHED", ["schema_version": 1, "outcome": "failed",
             "error": "synthetic retained inputs", "completed_with_file_errors": true])
         value["integrity"] = ["state": "CLEAN", "issue_count": 0]
@@ -12364,10 +12377,12 @@ func runProcessingHistorySelfTests() throws {
                                  ("jpeg_exif_not_preserved", "jpeg", "encode_or_publish"),
                                  ("png_cicp_unverified", "png", "encode_or_publish"),
                                  ("movie_audio_decode", "mp4", "admission"),
+                                 ("movie_aac_config_sample", "mp4", "admission"),
                                  ("movie_video_decode", "mov", "admission"),
                                  ("gif_xmp_damaged", "gif", "metadata_preparation"),
                                  ("psd_xmp_conflict", "psd", "metadata_preparation"),
-                                 ("png_edit_data", "png", "admission"), ("png_crc_mismatch", "png", "admission")] {
+                                 ("png_edit_data", "png", "admission"), ("png_crc_mismatch", "png", "admission"),
+                                 ("png_profile_crc_repair", "png", "admission")] {
         var fields = markerValue.merging(["failure_phase": phase, "reason_code": code, "detected_format": format]) { _, new in new }
         let failure = try HistoryFileFailure.decode(payload("MFB_FILE_FAILURE", fields))
         try require(failure?.userReason == localized("history.file_failure.reason.\(code)")

@@ -151,7 +151,8 @@ fn displayed_motion(
 #[derive(Default)]
 pub(crate) struct GifLayout {
     pub(crate) frames: u64,
-    pub(crate) has_md5: bool,
+    pub(crate) suffix_len: usize,
+    pub(crate) checksums: usize,
 }
 
 pub(crate) fn verified_gif_layout(
@@ -186,8 +187,11 @@ fn inspect_gif_layout(
     file.rewind()?;
     let mut decoder = options.read_info(file).map_err(io::Error::other)?;
     let global_colors = decoder.global_palette().map(|palette| palette.len() / 3);
+    let (width, height) = (decoder.width(), decoder.height());
+    let mut full_canvas = true;
     let mut frame_count = 0u64;
     while let Some(frame) = decoder.read_next_frame().map_err(io::Error::other)? {
+        full_canvas &= (frame.left, frame.top, frame.width, frame.height) == (0, 0, width, height);
         if frame.width == 0 || frame.height == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -232,10 +236,8 @@ fn inspect_gif_layout(
             "GIF contains no image frames",
         ));
     }
-    // Only a raw checksum directly after the decoded trailer qualifies.
-    // MD5 identifies the suffix format. BLAKE3 still binds the entire file.
     let mut tail = decoder.into_inner();
-    let mut suffix = [0u8; 16];
+    let mut suffix = [0u8; 4096];
     let mut len = 0usize;
     let mut padding = true;
     loop {
@@ -257,8 +259,16 @@ fn inspect_gif_layout(
         let used = chunk.len();
         tail.consume(used);
     }
-    let has_md5 = len == suffix.len() && gif_md5_matches(tail, &suffix)?;
-    if !has_md5 && !padding {
+    let data = suffix.get(..len).unwrap_or_default();
+    let checksums = if is_checksum_length(len) && gif_md5_matches(tail, data)? {
+        len / 16
+    } else {
+        0
+    };
+    if checksums == 0
+        && !padding
+        && !gif_capture_trailer(data, frame_count, width, height, full_canvas)
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             GIF_TRAILING_DATA,
@@ -266,19 +276,102 @@ fn inspect_gif_layout(
     }
     Ok(GifLayout {
         frames: frame_count,
-        has_md5,
+        suffix_len: len,
+        checksums,
+    })
+}
+
+// Each capture record is relative to the SEF directory. Never relocate image offsets.
+fn gif_capture_trailer(
+    data: &[u8],
+    frames: u64,
+    width: u16,
+    height: u16,
+    full_canvas: bool,
+) -> bool {
+    use crate::image::png_validation::visit_samsung_records;
+    use base64::Engine;
+    use std::collections::BTreeMap;
+    if frames < 2 || !data.ends_with(b"SEFT") {
+        return false;
+    }
+    let mut capture = false;
+    let mut app = false;
+    let mut rects = false;
+    visit_samsung_records(data, |tag, name, value| {
+        match (tag, name) {
+            (b"\0\0\x51\x0c", b"Samsung_Capture_Info")
+                if !capture
+                    && !rects
+                    && (1..=64).contains(&value.len())
+                    && value.iter().all(|b| matches!(b, 32..=126)) =>
+            {
+                capture = true;
+            }
+            (b"\0\0\xa1\x0d", b"Captured_App_Info") if !app && !rects => {
+                let json = base64::engine::general_purpose::STANDARD
+                    .decode(value)
+                    .ok()?;
+                crate::common_utils::validate_unique_json_members(&json).ok()?;
+                let fields: BTreeMap<String, String> = serde_json::from_slice(&json).ok()?;
+                app = fields.len() == 1
+                    && fields.get("comp").is_some_and(|v| {
+                        v.contains('.')
+                            && v.bytes().any(|b| b.is_ascii_alphabetic())
+                            && v.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"_:.-/".contains(&b))
+                    });
+                app.then_some(())?;
+            }
+            (b"\0\0\xd2\x04", b"Original_Thumb_Rect")
+                if !capture && !app && !rects && full_canvas =>
+            {
+                crate::common_utils::validate_unique_json_members(value).ok()?;
+                let mut list: Vec<BTreeMap<String, usize>> = serde_json::from_slice(value).ok()?;
+                list.sort_unstable_by_key(|r| r.get("index").copied());
+                rects = usize::try_from(frames) == Ok(list.len())
+                    && list.iter().enumerate().all(|(i, r)| {
+                        r.len() == 5
+                            && r.get("index") == Some(&i)
+                            && r.get("top") == Some(&0)
+                            && r.get("left") == Some(&0)
+                            && r.get("width") == Some(&usize::from(width))
+                            && r.get("height") == Some(&usize::from(height))
+                    });
+                rects.then_some(())?;
+            }
+            _ => return None,
+        }
+        Some(())
+    })
+    .is_some()
+        && (capture || rects)
+}
+
+const fn is_checksum_length(len: usize) -> bool {
+    matches!(len, 16 | 32 | 48)
+}
+
+// Legacy writers append a digest of the entire previous stream at each save.
+// This identifies the container suffix only. BLAKE3 still binds the delivered file.
+pub(crate) fn gif_checksums(mut hash: md5::Md5, count: usize) -> impl Iterator<Item = [u8; 16]> {
+    use md5::Digest;
+    (0..count).map(move |_| {
+        let record = hash.clone().finalize();
+        hash.update(record);
+        record.into()
     })
 }
 
 fn gif_md5_matches(
     mut file: impl std::io::BufRead + std::io::Seek,
-    suffix: &[u8; 16],
+    suffix: &[u8],
 ) -> std::io::Result<bool> {
     use md5::{Digest, Md5};
     use std::io::BufRead;
     let length = file
         .stream_position()?
-        .checked_sub(16)
+        .checked_sub(u64::try_from(suffix.len()).map_err(std::io::Error::other)?)
         .ok_or(std::io::ErrorKind::UnexpectedEof)?;
     file.rewind()?;
     let mut body = file.take(length);
@@ -286,7 +379,10 @@ fn gif_md5_matches(
     loop {
         let buf = body.fill_buf()?;
         if buf.is_empty() {
-            return Ok(body.limit() == 0 && &md5.finalize()[..] == suffix);
+            return Ok(body.limit() == 0
+                && gif_checksums(md5, suffix.len() / 16)
+                    .flatten()
+                    .eq(suffix.iter().copied()));
         }
         md5.update(buf);
         let used = buf.len();

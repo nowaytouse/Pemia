@@ -650,8 +650,8 @@ fn scan_content_with_options(
                     if fail_fast {
                         return Err(error);
                     }
-                    let code = foundation::ffprobe::movie_failure_code(&error)
-                        .unwrap_or("regular_scope_probe_failed");
+                    let code =
+                        foundation::delivery_codec_strategy::regular_probe_failure_code(&error);
                     if display_summary {
                         eprintln!(
                             "[FAIL] Regular scope inspection failed, source retained: {code}"

@@ -672,7 +672,7 @@ fn perform_icc_d50_retry(
 ) -> std::result::Result<std::process::Output, JxlDirectEncodeError> {
     use console::style;
 
-    if !jpeg_repair_allowed() {
+    if !image_repair_allowed() {
         return original_result;
     }
     // Robustness: cjxl rejected the ICC profile (likely Capture One D50 rounding
@@ -774,7 +774,7 @@ fn try_pipeline_recovery_fallbacks(context: JxlRecoveryFallbackContext<'_>) -> F
         stderr,
         original_result,
     } = context;
-    if !options.allow_expert_options() || !jpeg_repair_allowed() || !alternate_tools_allowed() {
+    if !options.allow_expert_options() || !image_repair_allowed() || !alternate_tools_allowed() {
         foundation::media_conversion_gate::delivery_jxl_path_fallback_audit(
             "cjxl_external_recovery_disabled",
             input,
@@ -1899,7 +1899,8 @@ fn same_semantics_retry_allowed() -> bool {
     )
 }
 
-fn jpeg_repair_allowed() -> bool {
+#[must_use]
+pub fn image_repair_allowed() -> bool {
     fallback_allows_repair(runtime_config::active().map(|config| config.img.fallback_policy))
 }
 
@@ -2416,8 +2417,12 @@ pub fn verify_advanced_lossless_output(source: &Path, output: &Path) -> anyhow::
         );
         verify_existing_jxl_replacement(source, output)?;
     } else {
+        use foundation::image::modern_lossy_static::{StaticProbe, inspect_regular_static};
         anyhow::ensure!(
-            foundation::probe_fast_img_lossless_static(source)?,
+            matches!(
+                inspect_regular_static(source, format)?,
+                StaticProbe::Admitted(_, Some(_)) | StaticProbe::ProfileRepair(_)
+            ),
             foundation::UnifiedError::analysis_error("source is not a proven lossless still")
         );
         verify_fast_lossless_jxl_pixels(source, output)?;
@@ -3008,7 +3013,7 @@ fn run_standard_jpeg_lossless_fallback(
     }
     cleanup_temp_output(temp_output, input);
 
-    if !jpeg_repair_allowed() {
+    if !image_repair_allowed() {
         return None;
     }
 
@@ -3391,7 +3396,7 @@ pub fn convert_jpeg_to_jxl(
     options: &ConvertOptions,
     _color_context: Option<&ConversionColorContext>,
 ) -> Result<TaskResult> {
-    convert_jpeg_to_jxl_inner(input, options, None, None, jpeg_repair_allowed())
+    convert_jpeg_to_jxl_inner(input, options, None, None, image_repair_allowed())
 }
 
 pub fn convert_jpeg_to_jxl_at(
@@ -3598,7 +3603,7 @@ fn convert_jpeg_to_jxl_inner(
     let primary_failure = cjxl_failure_summary("primary JPEG lossless", &output_cmd);
     cleanup_temp_output(&temp_output, input);
 
-    if !jpeg_repair_allowed() {
+    if !image_repair_allowed() {
         if aggressive_e11
             && same_semantics_retry_allowed()
             && let Some(fallback) = run_standard_jpeg_lossless_fallback(
