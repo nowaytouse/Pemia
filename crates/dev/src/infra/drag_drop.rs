@@ -7,8 +7,8 @@ use crate::infra::ui_tokens::{colors_enabled, pick_symbol};
 use crate::media::scope::format_bytes;
 use crate::media::scope::{
     INVENTORY_REJECTED_PREFIX, InventoryRejection, PIPELINE_IMAGE, PIPELINE_VIDEO,
-    content_probe_failure_code, format_audit_event, format_session_audit_routed,
-    observe_scanned_media,
+    content_probe_failure_code, damaged_animation_outside_img, format_audit_event,
+    format_session_audit_routed, observe_scanned_media,
 };
 use anyhow::{Context, Result, bail};
 use foundation::io_utils::remove_verified_fast_img_output_from_root;
@@ -581,7 +581,7 @@ fn scan_content_with_options(
     let repair_gif =
         filter == ProcessingFilter::VideosOnly && foundation::runtime_config::advanced_vid_repair();
     let mut live = foundation::live_photo::LivePhotoScan::default();
-    scan.directories = visit_source_entries_with(target, check_link, |path, _, _, metadata| {
+    scan.directories = visit_source_entries_with(target, check_link, |path, _, link, metadata| {
         path.file_name().and_then(|n| n.to_str()).with_context(|| {
             format!(
                 "Cannot represent content scan path {}; inventory is incomplete",
@@ -622,6 +622,13 @@ fn scan_content_with_options(
         let (observed, owner) = observe_scanned_media(path, metadata).with_context(incomplete)?;
         let (route, mut probe_failure) = match owner {
             Ok(route) => (route, None),
+            Err(error)
+                if filter == ProcessingFilter::ImagesOnly
+                    && link.is_none()
+                    && damaged_animation_outside_img(observed.resolved_path(), &error) =>
+            {
+                (Some(PIPELINE_VIDEO.to_owned()), None)
+            }
             Err(error) => {
                 foundation::batch_control::checkpoint()?;
                 let Some(code) =

@@ -114,8 +114,10 @@ fn complete_raster(
     if count < pixels {
         return Err(SHORT);
     }
-    // A final zero literal wholly inside the last byte could be alignment fill.
-    let zero_fill = bits == 0 && available < 8 && !possible_padding;
+    // Some 8-bit writers flush a zero byte on an exact byte boundary. After
+    // all pixels, that byte alone cannot encode a 9–12 bit literal.
+    let zero_fill =
+        bits == 0 && !possible_padding && (available < 8 || (min == 8 && available == 8));
     let partial_end = bits != 0 && bits == end & ((1 << available) - 1);
     if previous == 0 || !(zero_fill || partial_end) {
         return Err(AMBIGUOUS);
@@ -357,6 +359,38 @@ mod tests {
             repair_gif(&make(&[1, 0x0c, 1, 0x62, 0])).unwrap(),
             make(&split)
         );
+    }
+
+    #[test]
+    fn gif_repair_accepts_a_zero_pad_byte_only_after_a_complete_wide_raster() {
+        // Seven indices after CLEAR occupy exactly nine bytes at nine bits per code.
+        let mut header = HEADER.to_vec();
+        header[6] = 7;
+        let mut descriptor = FRAME.to_vec();
+        descriptor[5] = 7;
+        descriptor[10] = 8;
+        let codes: [u8; 9] = [0, 3, 4, 8, 16, 32, 64, 128, 0];
+        let make = |last: &[u8]| {
+            [
+                header.as_slice(),
+                FRAME,
+                BLACK,
+                &descriptor,
+                &[9],
+                &codes,
+                last,
+                b";",
+            ]
+            .concat()
+        };
+        let good = make(&[2, 1, 1, 0]);
+        assert_eq!(repair_gif(&make(&[1, 0, 0])), Ok(good));
+        assert!(repair_gif(&make(&[1, 2, 0])).is_err());
+        assert!(repair_gif(&make(&[2, 0, 0, 0])).is_err());
+        let mut short = vec![10];
+        short.extend(codes);
+        short.extend([0, 0]);
+        assert_eq!(complete_raster(&mut short, 8, 8, 2, None), Err(SHORT));
     }
 
     #[test]

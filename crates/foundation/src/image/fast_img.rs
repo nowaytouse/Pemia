@@ -3741,6 +3741,30 @@ pub fn reverify_media_outputs_in_library_with_quarantine(
     persisted_assets: &[LibraryAssetRecord],
     bound_library: Option<&Path>,
 ) -> Result<(LibraryHandle, PhotosQuarantineLocations)> {
+    reverify_saved_media_outputs(candidates, persisted_assets, bound_library, None)
+}
+
+pub(super) fn reverify_media_output_for_cleanup(
+    source: &Path,
+    candidate: &PhotosImportCandidate,
+    asset: &LibraryAssetRecord,
+    library: &Path,
+) -> Result<LibraryHandle> {
+    reverify_saved_media_outputs(
+        std::slice::from_ref(candidate),
+        std::slice::from_ref(asset),
+        Some(library),
+        Some(source),
+    )
+    .map(|(handle, _)| handle)
+}
+
+fn reverify_saved_media_outputs(
+    candidates: &[PhotosImportCandidate],
+    persisted_assets: &[LibraryAssetRecord],
+    bound_library: Option<&Path>,
+    cleanup_source: Option<&Path>,
+) -> Result<(LibraryHandle, PhotosQuarantineLocations)> {
     use crate::ui::progress::{
         GateActivity, GateActivityKind, GateActivityState, GateFileProgress,
     };
@@ -3770,6 +3794,7 @@ pub fn reverify_media_outputs_in_library_with_quarantine(
                 .map(|library| (library, ManagedOriginalKind::ConvertedOutput)),
             Some(SavedPhotosVerification {
                 assets: persisted_assets,
+                cleanup_source,
                 on_verified: &mut |processed| {
                     verified = Some(processed);
                     let now = std::time::Instant::now();
@@ -6770,6 +6795,7 @@ where
         None,
         Some(SavedPhotosVerification {
             assets: persisted_assets,
+            cleanup_source: None,
             on_verified: &mut |_| {},
         }),
         crate::image::orientation::verify_orientation_pixel_diff,
@@ -9404,6 +9430,7 @@ pub fn library_handle_from_media_output_probes(
 
 struct SavedPhotosVerification<'a> {
     assets: &'a [LibraryAssetRecord],
+    cleanup_source: Option<&'a Path>,
     on_verified: &'a mut dyn FnMut(usize),
 }
 
@@ -9514,6 +9541,21 @@ fn library_handle_from_media_output_probes_with_pixel_verifier(
         }
         let library_blake3 = if persisted_index.is_some() {
             let metadata = std::fs::symlink_metadata(&probe.path)?;
+            // osxphotos can resolve a referenced asset to the working copy itself.
+            // Matching bytes and a clean quarantine state alone cannot authorize deletion.
+            if let Some(source) = saved.as_ref().and_then(|proof| proof.cleanup_source) {
+                let (library, _) = managed_exact_library.ok_or_else(|| {
+                    ImgQualityError::AnalysisError("Photos cleanup requires a bound library".into())
+                })?;
+                if !managed_original_path(&probe.path, library)?
+                    || crate::checkpoint::files_alias_same_inode(source, &probe.path)?
+                    || crate::checkpoint::files_alias_same_inode(&candidate.path, &probe.path)?
+                {
+                    return Err(ImgQualityError::AnalysisError(
+                        "Photos cleanup requires an independent managed original in the bound library; source retained".into(),
+                    ));
+                }
+            }
             if !metadata.is_file() || metadata.len() == 0 {
                 return Err(ImgQualityError::AnalysisError(format!(
                     "Photos original is not a nonempty regular file for {}; sources retained",
@@ -11103,6 +11145,10 @@ fn inspect_managed_photos_quarantine(
     )
 }
 
+fn managed_original_path(path: &Path, library: &Path) -> std::io::Result<bool> {
+    Ok(path.starts_with(library.join("originals")) && path.canonicalize()? == path)
+}
+
 #[cfg(target_os = "macos")]
 fn verified_managed_quarantine<T>(
     path: &Path,
@@ -11126,10 +11172,7 @@ fn verified_managed_quarantine<T>(
             if mark.is_none() && !verify_clean && attempt == 1 {
                 return Ok(Some(proof));
             }
-            if !path.starts_with(library.join("originals"))
-                || metadata.nlink() != 1
-                || path.canonicalize()? != path
-            {
+            if metadata.nlink() != 1 || !managed_original_path(path, library)? {
                 return Ok(None);
             }
             let supported_format = match kind {
@@ -12917,6 +12960,7 @@ mod tests {
                 None,
                 Some(SavedPhotosVerification {
                     assets: saved,
+                    cleanup_source: None,
                     on_verified: &mut |count| verified.push(count),
                 }),
                 |_, _, _, _| panic!("fresh custody cannot replace previously recorded bytes"),
@@ -16442,6 +16486,50 @@ end mfbResolveAlbumComponent
             &mut query,
             &mut |_| Ok(false),
         )?;
+        let library = root.join("Synthetic.photoslibrary");
+        let candidates = build_fast_img_output_import_candidates(&saved)?;
+        let pairs = photos_import_report_pairs_from_persisted_assets(&resume.proven_assets)?;
+        let verify = |path: &Path, cleanup_source: Option<&Path>| {
+            library_handle_from_media_output_probes_with_pixel_verifier(
+                &candidates,
+                &pairs,
+                |ids| {
+                    let mut probes = query(ids)?;
+                    probes[0].path = path.to_owned();
+                    Ok(probes)
+                },
+                |_| Ok(false),
+                Some((&library, ManagedOriginalKind::ConvertedOutput)),
+                Some(SavedPhotosVerification {
+                    assets: &resume.proven_assets,
+                    cleanup_source,
+                    on_verified: &mut |_| {},
+                }),
+                |_, _, _, _| panic!("repaired GIF requires exact bytes"),
+            )
+        };
+        verify(&asset, Some(&input))?;
+        verify(&gif, None)?;
+        let referenced = verify(&gif, Some(&input)).unwrap_err().to_string();
+        assert!(referenced.contains("independent managed original"));
+        #[cfg(unix)]
+        {
+            std::fs::hard_link(&asset, library.join("originals/duplicate.gif"))?;
+            verify(&asset, Some(&input))?;
+            for (name, original) in [("work", &gif), ("source", &input)] {
+                let alias = library.join("originals").join(name);
+                std::fs::hard_link(original, &alias)?;
+                assert!(
+                    verify(&alias, Some(&input))
+                        .unwrap_err()
+                        .to_string()
+                        .contains("independent managed original")
+                );
+            }
+            let redirected = library.join("originals/redirected");
+            std::os::unix::fs::symlink(&output, &redirected)?;
+            assert!(verify(&redirected.join(gif.file_name().unwrap()), Some(&input)).is_err());
+        }
         fs::write(&asset, b"changed")?;
         assert!(
             reverify_checkpointed_photos_assets(

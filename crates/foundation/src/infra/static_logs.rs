@@ -1000,51 +1000,17 @@ pub fn log_batch_complete_audit(
     );
 }
 
-#[derive(Clone, Copy)]
-enum StaticLogLevel {
-    Info,
-    Warn,
-}
-
+// Outcome summaries include routine policy skips. Diagnostics have their own severity.
 fn emit_static_outcome_log(
-    level: StaticLogLevel,
     path: Option<&std::path::Path>,
     outcome: &str,
     reason: &str,
     rendered: &str,
 ) {
     if let Some(p) = path {
-        match level {
-            StaticLogLevel::Info => tracing::info!(
-                target: "static_log",
-                path = %p.display(),
-                outcome = outcome,
-                reason = %reason,
-                "{rendered}"
-            ),
-            StaticLogLevel::Warn => tracing::warn!(
-                target: "static_log",
-                path = %p.display(),
-                outcome = outcome,
-                reason = %reason,
-                "{rendered}"
-            ),
-        }
+        tracing::info!(target: "static_log", path = %p.display(), outcome, reason, "{rendered}");
     } else {
-        match level {
-            StaticLogLevel::Info => tracing::info!(
-                target: "static_log",
-                outcome = outcome,
-                reason = %reason,
-                "{rendered}"
-            ),
-            StaticLogLevel::Warn => tracing::warn!(
-                target: "static_log",
-                outcome = outcome,
-                reason = %reason,
-                "{rendered}"
-            ),
-        }
+        tracing::info!(target: "static_log", outcome, reason, "{rendered}");
     }
 }
 
@@ -1070,7 +1036,7 @@ pub fn log_success_at_with_pipeline(
     let layout = DiagnosticLayout::new(colored_label, msg);
     let rendered = layout.render();
     emit_mfb_audit("converted", pipeline, path, reason, None);
-    emit_static_outcome_log(StaticLogLevel::Info, path, "converted", reason, &rendered);
+    emit_static_outcome_log(path, "converted", reason, &rendered);
 }
 
 /// File-aware success log: always writes structured fields to the log file
@@ -1092,7 +1058,7 @@ pub fn log_skip_at_with_pipeline(
     reason: &str,
 ) {
     let detail = format_path_reason(path, reason);
-    let colored_label = TerminalColor::warning(&format!("[{label}]"));
+    let colored_label = TerminalColor::ignore(&format!("[{label}]"));
     let msg = format!(
         "{} SKIP: {}",
         crate::media_conversion_gate::ui_icon_pick(symbols::SKIP, symbols::plain::SKIP),
@@ -1101,7 +1067,7 @@ pub fn log_skip_at_with_pipeline(
     let layout = DiagnosticLayout::new(colored_label, msg);
     let rendered = layout.render();
     emit_mfb_audit("skipped", pipeline, path, reason, None);
-    emit_static_outcome_log(StaticLogLevel::Warn, path, "skipped", reason, &rendered);
+    emit_static_outcome_log(path, "skipped", reason, &rendered);
 }
 
 /// File-aware skip log: always writes structured fields to the log file
@@ -1133,7 +1099,7 @@ pub fn log_ignore_at_with_pipeline(
     let layout = DiagnosticLayout::new(colored_label, msg);
     let rendered = layout.render();
     emit_mfb_audit("ignored", pipeline, path, reason, ignore_class);
-    emit_static_outcome_log(StaticLogLevel::Info, path, "ignored", reason, &rendered);
+    emit_static_outcome_log(path, "ignored", reason, &rendered);
 }
 
 /// File-aware ignore log: always writes structured fields to the log file
@@ -2358,6 +2324,39 @@ mod ui_contract_tests {
     use std::sync::Mutex;
 
     static PLAIN_MODE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn skip_audit_preserves_reason_without_a_spurious_warning() -> std::io::Result<()> {
+        let log = tempfile::NamedTempFile::new()?;
+        let sink = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(Mutex::new(log.reopen()?))
+            .finish();
+        tracing::subscriber::with_default(sink, || {
+            super::log_skip_at_with_pipeline("Skip", "vid", Some("sample.mp4".as_ref()), "policy");
+            super::log_enhanced_warn("Warning", "synthetic failure");
+        });
+        let lines = std::fs::read_to_string(log.path())?;
+        assert!(
+            lines
+                .lines()
+                .any(|s| s.contains("MFB_AUDIT") && s.contains("skipped") && s.contains("policy"))
+        );
+        assert!(
+            lines
+                .lines()
+                .any(|s| s.contains("INFO") && s.contains("SKIP:"))
+        );
+        let mut warnings = lines.lines().filter(|s| s.contains("WARN "));
+        assert!(
+            warnings
+                .next()
+                .is_some_and(|s| s.contains("synthetic failure"))
+        );
+        assert_eq!(warnings.next(), None);
+        Ok(())
+    }
 
     #[test]
     fn error_severity_plain_label_colored() {

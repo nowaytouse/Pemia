@@ -10,8 +10,8 @@ use dev::infra::drag_drop::{
 use dev::infra::ui_tokens::pick_symbol;
 use dev::media::scope::{
     InventoryRejection, SKIP_EXTS, classify_missing_entry, content_probe_failure_code,
-    detect_regular_media_format, detect_true_format, integrity_stem_key,
-    load_rust_outcomes_from_logs, load_session_routing_evidence,
+    damaged_animation_outside_img, detect_regular_media_format, detect_true_format,
+    integrity_stem_key, load_rust_outcomes_from_logs, load_session_routing_evidence,
     true_format_matches_processing_mode,
 };
 use foundation::common_utils::calculate_blake3_hash;
@@ -301,6 +301,11 @@ fn collect_source_media_files(
                         .to_str()
                         .and_then(|relative| rejected.remove(relative))
                     else {
+                        if processing_mode == "images_only"
+                            && damaged_animation_outside_img(&read_path, &error)
+                        {
+                            return Ok(());
+                        }
                         return Err(error);
                     };
                     if content_probe_failure_code(&error) != Some(record.reason.as_str()) {
@@ -5231,6 +5236,51 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
         assert!(verify().is_err());
         fs::remove_file(gif)?;
         assert!(verify().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn image_scope_excludes_only_damaged_gifs_with_proven_motion() -> Result<()> {
+        use dev::infra::drag_drop::{ProcessingFilter, ScanRoute, scan_content_with_progress};
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("misnamed.mp4");
+        let header = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff";
+        let black = b",\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0";
+        let white = b",\0\0\0\0\x01\0\x01\0\0\x02\x02\x4c\x01\0";
+        let no_end = b",\0\0\0\0\x01\0\x01\0\0\x02\x01\x0c\0;";
+        let scan =
+            |filter, strict| scan_content_with_progress(temp.path(), filter, None, strict, || {});
+        for tail in [
+            no_end.as_slice(),
+            &[white.as_slice(), b";extra"].concat(),
+            &[white.as_slice(), b"?;"].concat(),
+            white,
+        ] {
+            let data = [header.as_slice(), black, black, tail].concat();
+            fs::write(&source, &data)?;
+            let img = scan(ProcessingFilter::ImagesOnly, true)?;
+            assert_eq!(
+                (img.img_count, img.probe_failures, img.other_count),
+                (0, 0, 0)
+            );
+            assert_eq!(img.entries[0].route, ScanRoute::Video);
+            assert!(!img.entries[0].selected);
+            assert!(
+                collect_source_media_files(temp.path(), "images_only", HashMap::new())?
+                    .0
+                    .is_empty()
+            );
+            assert!(collect_media_files(temp.path(), "images_only").is_err());
+            assert_eq!(scan(ProcessingFilter::VideosOnly, false)?.probe_failures, 1);
+            assert_eq!(fs::read(&source)?, data);
+        }
+        for last in [black.as_slice(), &white[..8]] {
+            fs::write(
+                &source,
+                [header.as_slice(), black, last, b";extra"].concat(),
+            )?;
+            assert_eq!(scan(ProcessingFilter::ImagesOnly, false)?.probe_failures, 1);
+        }
         Ok(())
     }
 

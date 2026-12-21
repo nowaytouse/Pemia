@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- Advanced VID delivers verified GIF repairs to the selected folder or Photos in the same run. In-place processing writes a separate sibling copy. Source removal follows the home screen selection only after fresh, exact delivery checks. History separates repair size changes, library verification and confirmed removals.
+- Advanced VID can recover a missing GIF end code after a full zero pad byte when every pixel is accounted for. It compares the rendered frames and timing before delivery. Advanced IMG excludes damaged GIFs with proven motion.
+- In-place repair writes a separate sibling copy. Source removal follows the home screen selection after fresh verification. Photos cleanup requires an independent original inside the bound library. Resumed runs distinguish cumulative verification from this run’s removals.
+- Routine skip summaries are informational. The audit retains the reason for each skip, and separate warnings and failures keep their severity.
 - Distinguish movie container, AAC packet and HEVC decoding errors. Review ambiguous XMP candidates in Finder from the inspector.
 
 - Advanced batches show attempted tasks, elapsed time and an estimate for the worker stage. An exclusive, lossless-only video run warns before starting.

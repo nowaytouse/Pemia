@@ -779,7 +779,7 @@ pub fn finish(
             .iter()
             .map(|asset| (asset.rel_path.as_str(), asset))
             .collect();
-        let verify_photos = |_: &Path, delivered: &Path| -> Result<()> {
+        let verify_photos = |input: &Path, delivered: &Path| -> Result<()> {
             crate::fast_img::verify_marker_active_photos_library(&marker)?;
             let candidate = *candidates_by_path
                 .get(delivered)
@@ -787,10 +787,14 @@ pub fn finish(
             let asset = *assets_by_path
                 .get(candidate.rel_path.as_str())
                 .context("Photos cleanup output has no persisted UUID")?;
-            let checked = crate::fast_img::reverify_media_outputs_in_library(
-                std::slice::from_ref(candidate),
-                std::slice::from_ref(asset),
-                marker.photos_library_path.as_deref(),
+            let checked = crate::fast_img::reverify_media_output_for_cleanup(
+                input,
+                candidate,
+                asset,
+                marker
+                    .photos_library_path
+                    .as_deref()
+                    .context("Photos cleanup requires a bound library")?,
             )?;
             verify_custody(
                 marker.photos_library_path.as_deref(),

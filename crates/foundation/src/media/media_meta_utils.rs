@@ -89,9 +89,34 @@ const GIF_TRAILING_DATA: &str = "additional non-padding data follows the GIF tra
 pub(crate) fn gif_motion_reader(
     mut file: impl std::io::Read + std::io::Seek,
 ) -> std::io::Result<GifMotion> {
+    let frame_count = verified_gif_layout(&mut file, true)?.frames;
+    displayed_motion(file, frame_count)
+}
+
+/// Only for excluding damaged animations from a still-image scan. Never admits a GIF.
+///
+/// Compare complete, palette-checked rasters before a structural fault, including
+/// legacy frames that delivered every pixel but lack an LZW end code.
+#[must_use]
+pub fn gif_prefix_shows_motion(path: &Path) -> bool {
+    let Ok(mut file) = crate::io_utils::open_regular_nofollow(path) else {
+        return false;
+    };
+    let mut complete = 0;
+    if let Err(error) = inspect_gif_layout(&mut file, true, Some(&mut complete))
+        && gif_content_failure(&error).is_none()
+    {
+        return false;
+    }
+    matches!(displayed_motion(file, complete), Ok(GifMotion::Animated))
+}
+
+fn displayed_motion(
+    mut file: impl std::io::Read + std::io::Seek,
+    frame_count: u64,
+) -> std::io::Result<GifMotion> {
     use std::io::{self, BufReader};
 
-    let frame_count = verified_gif_layout(&mut file, true)?.frames;
     match frame_count {
         0 => return Ok(GifMotion::NotGif),
         1 => return Ok(GifMotion::Still),
@@ -130,8 +155,16 @@ pub(crate) struct GifLayout {
 }
 
 pub(crate) fn verified_gif_layout(
+    file: impl std::io::Read + std::io::Seek,
+    strict: bool,
+) -> std::io::Result<GifLayout> {
+    inspect_gif_layout(file, strict, None)
+}
+
+fn inspect_gif_layout(
     mut file: impl std::io::Read + std::io::Seek,
     strict: bool,
+    mut prefix_frames: Option<&mut u64>,
 ) -> std::io::Result<GifLayout> {
     use std::io::{self, BufRead};
     let mut signature = [0; 6];
@@ -149,7 +182,7 @@ pub(crate) fn verified_gif_layout(
     options.check_frame_consistency(true);
     // Generic byte-preservation checks also support complete legacy rasters lacking an
     // LZW end code. New motion-based admissions require the frame terminator.
-    options.check_lzw_end_code(strict);
+    options.check_lzw_end_code(strict && prefix_frames.is_none());
     file.rewind()?;
     let mut decoder = options.read_info(file).map_err(io::Error::other)?;
     let global_colors = decoder.global_palette().map(|palette| palette.len() / 3);
@@ -189,6 +222,9 @@ pub(crate) fn verified_gif_layout(
             ));
         }
         frame_count += 1;
+        if let Some(complete) = prefix_frames.as_deref_mut() {
+            *complete = frame_count;
+        }
     }
     if frame_count == 0 {
         return Err(io::Error::new(

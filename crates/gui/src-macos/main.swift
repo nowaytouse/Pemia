@@ -8229,8 +8229,7 @@ private struct BatchResults {
               hasCompleteCountReport, let counts = totals["vid"], let succeeded = counts[0], let failed = counts[2],
               inventoryRecovered == repair.recovered, succeeded >= repair.recovered, failed >= repair.retained,
               workers.latest != nil || succeeded == inventoryRecovered,
-              repair.delivery != .photos || succeeded == 0 || advancedPhotosReceipt?.photos_verified == succeeded
-                || (resumed && (advancedPhotosReceipt?.photos_verified ?? 0) > succeeded) else {
+              repair.delivery != .photos || succeeded == 0 || advancedPhotosReceipt?.covers(successes: succeeded, resumed: resumed) == true else {
             otherEvidenceConflict = true
             return
         }
@@ -8248,10 +8247,11 @@ private struct BatchResults {
         return totals.isEmpty || (hasCompleteCountReport && totals.values.allSatisfy { $0[0] == 0 })
     }
 
-    var partialAdvancedDelivery: Bool {
+    func partialAdvancedDelivery(resumedRepair: Bool) -> Bool {
         guard !mandatoryEvidenceConflict, !advancedPhotosInvalid, hasCompleteCountReport,
-              hasPartialSuccess, let receipt = advancedPhotosReceipt else { return false }
-        return receipt.photos_verified == processingCountTotal(totals.values.map { $0[0] })
+              hasPartialSuccess, let receipt = advancedPhotosReceipt,
+              let successes = processingCountTotal(totals.values.map { $0[0] }) else { return false }
+        return receipt.covers(successes: successes, resumed: resumedRepair)
     }
 
     mutating func ingestRetryReference(_ line: String, requested: Bool, source: String?, parent: String?, strategy: String?, photos: Bool?, runID: String?) -> Bool {
@@ -14342,8 +14342,10 @@ private final class AppController: NSObject, NSWindowDelegate {
     }
 
     private func confirmedAdvancedPhotosPartial(code: Int32?, normal: Bool) -> Bool {
-        lastRequest?.advancedPhotos == true && normal && code == 1 && host.controlState != "cancelled"
-            && !workerExecution.invalid && batchResults.partialAdvancedDelivery
+        guard let request = lastRequest, request.advancedPhotos, normal, code == 1,
+              host.controlState != "cancelled", !workerExecution.invalid else { return false }
+        return batchResults.partialAdvancedDelivery(
+            resumedRepair: (request.resume || request.retry) && runSettings.videoRepair?.delivery == .photos)
     }
 
     private func refreshBatchOverview(processExit: Int32? = nil, exitedNormally: Bool? = nil) {
@@ -17307,7 +17309,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                    photos.replacingOccurrences(of: #""photos_verified":2"#, with: #""photos_verified":3"#)].joined(separator: "\n"))
         processingCompleted(.failure(HostError(message: "synthetic retained input")))
         refreshBatchOverview(processExit: 1, exitedNormally: true)
-        guard batchResults.partialAdvancedDelivery, batchResults.totals["vid"] == [3, 0, 1, 0],
+        guard batchResults.partialAdvancedDelivery(resumedRepair: false), batchResults.totals["vid"] == [3, 0, 1, 0],
               batchOverviewDelivery.stringValue.contains(localized("home.delivery.photos_receipt", "3", "0")),
               batchOverviewTitle.stringValue == localized("result.attention_count", "1") else {
             throw HostError(message: "A retained failure obscured mixed GIF and video delivery")
@@ -17333,6 +17335,22 @@ private final class AppController: NSObject, NSWindowDelegate {
               batchOverviewDelivery.stringValue.contains(localized("home.delivery.photos_receipt", "2", "2")),
               !batchOverviewDelivery.stringValue.contains(localized("vidRepair.outcomes", "2", "0")) else {
             throw HostError(message: "Verified GIF deletion in Photos was rejected or shown as retention")
+        }
+        let retained = batch.replacingOccurrences(of: #""failed":0"#, with: #""failed":1"#)
+        let cumulative = removed.replacingOccurrences(of: #""photos_verified":2"#, with: #""photos_verified":3"#)
+        for (resume, retry) in [(false, false), (true, false), (false, true)] {
+            var attempt = request
+            attempt.resume = resume
+            attempt.retry = retry
+            lastRequest = attempt
+            clearBatchLog()
+            appendLog([deleting, retained, cumulative].joined(separator: "\n"))
+            processingCompleted(.failure(HostError(message: "synthetic retained input")))
+            refreshBatchOverview(processExit: 1, exitedNormally: true)
+            let shown = batchOverviewDelivery.stringValue.contains(localized("home.delivery.photos_receipt", "3", "2"))
+            guard shown == (resume || retry), batchResults.mandatoryEvidenceConflict == !shown else {
+                throw HostError(message: "Partial GIF delivery confused cumulative Photos verification with this run's removals")
+            }
         }
         request.advancedPhotos = false
         lastRequest = request
@@ -18718,11 +18736,11 @@ private func runSelfTest() -> Int32 {
         _ = mixedAdvanced.ingest(#"MFB_BATCH_RESULT={"schema_version":1,"media":"img","admission":"inventory","succeeded":0,"skipped":0,"failed":1,"ignored":1,"unprocessed":0,"exit_code":null}"#)
         let verifiedPeers = #"MFB_BATCH_RESULT={"schema_version":1,"media":"img","succeeded":3,"skipped":0,"failed":0,"ignored":0,"unprocessed":0,"exit_code":0}"#
         _ = mixedAdvanced.ingest(verifiedPeers)
-        guard mixedAdvanced.partialAdvancedDelivery, !mixedAdvanced.emptyAdvancedDelivery else {
+        guard mixedAdvanced.partialAdvancedDelivery(resumedRepair: false), !mixedAdvanced.emptyAdvancedDelivery else {
             throw HostError(message: "An inventory failure hid verified deliveries")
         }
         _ = mixedAdvanced.ingest(verifiedPeers)
-        guard !mixedAdvanced.partialAdvancedDelivery else { throw HostError(message: "Conflicting Photos totals were accepted") }
+        guard !mixedAdvanced.partialAdvancedDelivery(resumedRepair: false) else { throw HostError(message: "Conflicting Photos totals were accepted") }
         let standard = ProcessorRequest(
             targetPath: "/tmp", processingMode: .imagesOnly, operationMode: .adjacent,
             archive: true, force: true, dryRun: true, plain: true, inPlace: true, watch: true

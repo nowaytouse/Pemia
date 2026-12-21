@@ -244,6 +244,13 @@ pub fn content_probe_failure_code(error: &anyhow::Error) -> Option<&'static str>
     foundation::media_meta_utils::gif_content_failure(error.downcast_ref::<std::io::Error>()?)
 }
 
+/// Positive motion can exclude an input from IMG even if VID must still reject or repair it.
+#[must_use]
+pub fn damaged_animation_outside_img(path: &Path, error: &anyhow::Error) -> bool {
+    content_probe_failure_code(error).is_some()
+        && foundation::media_meta_utils::gif_prefix_shows_motion(path)
+}
+
 pub fn is_animated_gif(path: &Path) -> Result<bool> {
     foundation::media_meta_utils::gif_has_displayed_motion(path)
         .with_context(|| GifProbeFailure(path.display().to_string()))

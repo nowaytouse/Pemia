@@ -785,6 +785,11 @@ struct AdvancedPhotosReceipt: Decodable {
     let delete_requested: Bool
     let photos_import_activity: PhotosImportActivity?
 
+    // Resuming rechecks the entire saved Photos set, including earlier deliveries.
+    func covers(successes: Int, resumed: Bool) -> Bool {
+        photos_verified == successes || (resumed && photos_verified > successes)
+    }
+
     var summary: String {
         let verified = photos_verified == 0 ? localized("home.delivery.photos_empty")
             : localized("home.delivery.photos_receipt", String(photos_verified), String(source_deleted))
@@ -2767,8 +2772,7 @@ private struct HistoryEntry {
         guard !advancedPhotosInvalid, let photos = advancedPhotosReceipt else { return false }
         guard let repair = summary?.videoRepair, repair.delivery != nil else { return (photos.repaired_verified ?? 0) == 0 }
         guard repair.agrees(with: photos), let succeeded = summary?.vid.succeeded else { return false }
-        return photos.photos_verified == succeeded ||
-            ((context?.resume == true || context?.retry == true) && photos.photos_verified > succeeded)
+        return photos.covers(successes: succeeded, resumed: context?.resume == true || context?.retry == true)
     }
 
     // GIF recovery is performed by the launcher, so it has no encoder exit code.
