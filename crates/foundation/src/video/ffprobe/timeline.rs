@@ -35,13 +35,24 @@ fn movie_container(json: &Value) -> bool {
         })
 }
 
-// This only admits a sub-millisecond variation for exact comparison. It
-// grants no tolerance between the two timelines.
 pub(super) fn comparable_movie_steps(json: &Value, video: &Value, min: i64, max: i64) -> bool {
+    let (Some(frames), Some(duration), Ok(clock)) = (
+        super::parse_u64_string_field(&video["nb_frames"]),
+        video["duration_ts"].as_i64(),
+        Clock::parse(&video["time_base"]),
+    ) else {
+        return false;
+    };
+    // For silent movies allow short variable steps, but retain a possible
+    // missing frame when one step spans two or more nominal intervals.
     movie_container(json)
-        && super::parse_u64_string_field(&video["nb_frames"]).is_some_and(|n| n > 0)
-        && video["duration_ts"].as_i64().is_some_and(|n| n > 0)
-        && Clock::parse(&video["time_base"]).is_ok_and(|clock| clock.small_span(min, max))
+        && frames > 0
+        && duration > 0
+        && min > 0
+        && max >= min
+        && (clock.small_span(min, max)
+            || (json["streams"].as_array().is_some_and(|s| s.len() == 1)
+                && i128::from(max) * (i128::from(frames) + 1) < i128::from(duration) * 2))
 }
 
 const AAC_JITTER_TICKS: u64 = 1;
@@ -192,11 +203,6 @@ impl<'a> Track<'a> {
             }
             self.min_step = self.min_step.min(duration);
             self.max_step = self.max_step.max(duration);
-            ensure!(
-                self.max_step - self.min_step <= 1
-                    || self.clock.small_span(self.min_step, self.max_step),
-                "Variable video frame duration"
-            );
             for key in ["width", "height"] {
                 ensure!(
                     self.info[key].as_i64() == Some(number(frame, key)?),
@@ -390,6 +396,7 @@ fn side_data(frame: &str) -> Result<(u8, Option<blake3::Hash>)> {
 struct Movie<'a> {
     tracks: Vec<Track<'a>>,
     mov_container: bool,
+    inventory: &'a Value,
     video: usize,
     input: BufReader<&'a mut dyn Read>,
     buffer: Vec<u8>,
@@ -413,6 +420,7 @@ impl<'a> Movie<'a> {
         Ok(Self {
             tracks,
             mov_container: movie_container(json),
+            inventory: json,
             video,
             input: BufReader::with_capacity(65536, input),
             buffer: Vec::new(),
@@ -509,8 +517,13 @@ fn compare(
     let uneven_video = left.max_step - left.min_step > 1 || right.max_step - right.min_step > 1;
     if uneven_video {
         ensure!(
-            src.mov_container
-                && dst.mov_container
+            comparable_movie_steps(src.inventory, left.info, left.min_step, left.max_step)
+                && comparable_movie_steps(
+                    dst.inventory,
+                    right.info,
+                    right.min_step,
+                    right.max_step
+                )
                 && src_time == dst_time
                 && left.complete_clock()
                 && right.complete_clock(),
@@ -793,6 +806,47 @@ mod tests {
         );
         meta["streams"][0]["nb_frames"] = Value::Null;
         assert!(verify_records(original.as_bytes(), original.as_bytes(), &meta, &meta).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn variable_silent_movie_requires_every_boundary_and_the_complete_clock() -> Result<()> {
+        let render = |delay: i64| {
+            frames(320, 60, |i, row| {
+                if i < 317 {
+                    return row;
+                }
+                let (pts, duration) = match i {
+                    317 => (19020, delay),
+                    318 => (19020 + delay, 59 - delay),
+                    _ => (19079, 29),
+                };
+                row.replace(&format!("pts={}", i * 60), &format!("pts={pts}"))
+                    .replace("duration=60", &format!("duration={duration}"))
+            })
+        };
+        let mut meta = inventory("1/1000");
+        meta["format"] = json!({"format_name":"mov,mp4"});
+        meta["streams"][0]["nb_frames"] = json!("320");
+        meta["streams"][0]["duration_ts"] = json!(19108);
+        let original = render(30);
+        let check = |data: &str, other: &Value| {
+            verify_records(original.as_bytes(), data.as_bytes(), &meta, other)
+        };
+        assert_eq!(check(&original, &meta)?, 320);
+        assert!(check(&render(31), &meta).is_err());
+        for field in ["nb_frames", "duration_ts"] {
+            let mut incomplete = meta.clone();
+            incomplete["streams"][0][field] = Value::Null;
+            assert!(check(&original, &incomplete).is_err());
+        }
+        meta["frames"] = json!([{"stream_index":0,"pts":0},{"stream_index":0,"pts":60},{"stream_index":0,"pts":90}]);
+        assert_eq!(super::super::presentation_reason(&meta), None);
+        let mut duplicate = meta.clone();
+        duplicate["frames"][2]["pts"] = json!(60);
+        assert!(super::super::presentation_reason(&duplicate).is_some());
+        meta["streams"].as_array_mut().unwrap().push(json!({"codec_type":"audio","index":1,"codec_name":"aac","time_base":"1/44100","sample_rate":"44100","channels":2}));
+        assert!(super::super::presentation_reason(&meta).is_some());
         Ok(())
     }
 

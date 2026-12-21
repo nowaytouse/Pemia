@@ -1189,6 +1189,22 @@ pub enum PtsIntegrity {
 }
 
 pub fn check_pts_integrity(input: &Path) -> anyhow::Result<PtsIntegrity> {
+    probe_frame_clock(input).map(|(integrity, _)| integrity)
+}
+
+pub(crate) fn track_timescale(base: &str) -> Option<i32> {
+    base.strip_prefix("1/")?.parse().ok().filter(|n| *n > 0)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MovieClock {
+    pub scale: i32,
+    pub variable_duration: bool,
+}
+
+pub(crate) fn probe_frame_clock(
+    input: &Path,
+) -> anyhow::Result<(PtsIntegrity, Option<MovieClock>)> {
     let output = match crate::ffmpeg_builder::FfprobeBuilder::new()
         .input(input)
         .loglevel("error")
@@ -1198,7 +1214,7 @@ pub fn check_pts_integrity(input: &Path) -> anyhow::Result<PtsIntegrity> {
         .arg("-threads")
         .arg("1")
         .show_frames()
-        .show_entries("frame=pts:frame_side_data=")
+        .show_entries("frame=pts,duration:frame_side_data=:stream=time_base:format=format_name")
         .print_format("default=nw=1")
         .read_intervals("%+#100")
         .build()
@@ -1233,7 +1249,29 @@ pub fn check_pts_integrity(input: &Path) -> anyhow::Result<PtsIntegrity> {
         }
     };
 
-    classify_frame_pts(std::str::from_utf8(&output.stdout)?)
+    let records = std::str::from_utf8(&output.stdout)?;
+    let movie = records.lines().any(|s| {
+        s.strip_prefix("format_name=")
+            .is_some_and(|names| names.split(',').any(|name| matches!(name, "mov" | "mp4")))
+    });
+    let scale = records
+        .lines()
+        .find_map(|s| s.strip_prefix("time_base="))
+        .filter(|_| movie)
+        .and_then(track_timescale);
+    let clock = scale.map(|scale| {
+        let mut steps = records
+            .lines()
+            .filter_map(|line| line.strip_prefix("duration=")?.parse::<i64>().ok());
+        let variable_duration = steps
+            .next()
+            .is_some_and(|first| steps.any(|step| step != first));
+        MovieClock {
+            scale,
+            variable_duration,
+        }
+    });
+    Ok((classify_frame_pts(records)?, clock))
 }
 
 fn classify_frame_pts(records: &str) -> anyhow::Result<PtsIntegrity> {

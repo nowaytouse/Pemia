@@ -2497,18 +2497,6 @@ enum StreamMappingMode {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum AnimatedInputProfile {
-    AnimatedLike,
-    Regular,
-}
-
-impl AnimatedInputProfile {
-    const fn is_animated_like(self) -> bool {
-        matches!(self, Self::AnimatedLike)
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum GifSourceProfile {
     GifMagic,
     Other,
@@ -2629,11 +2617,10 @@ struct FineTuneEncoder<'a> {
     duration: f32,
     quality_mode: FineTuneQualityMode,
     stream_mapping: StreamMappingMode,
-    animated_input: AnimatedInputProfile,
+    media_profile: super::EncodeMediaProfile,
     gif_source: GifSourceProfile,
     sampling_profile: ExplorationSamplingProfile,
     audio_strategy: AudioTranscodeStrategy,
-    pts_integrity: crate::ffprobe_json::PtsIntegrity,
     progress_host: Option<std::sync::Arc<crate::UnifiedProgressBar>>,
 }
 
@@ -2741,11 +2728,8 @@ impl FineTuneEncoder<'_> {
         self.configure_video(builder, crf, encode_preset);
         self.configure_probe_metadata(builder);
         Self::append_filter_args(builder, vf_for_encode);
-        super::EncodeMediaProfile {
-            pts_integrity: self.pts_integrity,
-            is_animated: self.animated_input.is_animated_like(),
-        }
-        .configure_timeline(builder, vf_for_encode);
+        self.media_profile
+            .configure_timeline(builder, vf_for_encode, self.output);
         self.configure_audio(builder);
         self.configure_subtitles(builder);
     }
@@ -2826,7 +2810,7 @@ impl FineTuneEncoder<'_> {
         let vfr_or_unknown = self
             .probe_info
             .is_none_or(|probe| probe.is_variable_frame_rate);
-        self.gif_source.is_gif_magic() || (self.animated_input.is_animated_like() && vfr_or_unknown)
+        self.gif_source.is_gif_magic() || (self.media_profile.is_animated && vfr_or_unknown)
     }
 
     fn inject_hdr_metadata(&self, params: Option<String>) -> Option<String> {
@@ -3254,7 +3238,7 @@ impl<'a> CpuFineTuneSession<'a> {
         let gpu_boundary_crf = encoder_crf(encoder, gpu_boundary_crf).min(max_crf);
         let input_is_animated_image_like = is_animated_image_like_input(input, probe_info);
 
-        let pts_integrity = crate::ffprobe_json::check_pts_integrity(input)?;
+        let (pts_integrity, movie_clock) = crate::ffprobe_json::probe_frame_clock(input)?;
         if pts_integrity != crate::ffprobe_json::PtsIntegrity::Healthy {
             let msg = if pts_integrity == crate::ffprobe_json::PtsIntegrity::Broken {
                 "Broken PTS input"
@@ -3330,10 +3314,10 @@ impl<'a> CpuFineTuneSession<'a> {
             } else {
                 StreamMappingMode::AllStreams
             },
-            animated_input: if input_is_animated_image_like {
-                AnimatedInputProfile::AnimatedLike
-            } else {
-                AnimatedInputProfile::Regular
+            media_profile: super::EncodeMediaProfile {
+                is_animated: input_is_animated_image_like,
+                pts_integrity,
+                movie_clock,
             },
             gif_source: if is_gif_magic {
                 GifSourceProfile::GifMagic
@@ -3346,7 +3330,6 @@ impl<'a> CpuFineTuneSession<'a> {
                 ExplorationSamplingProfile::FullTimeline
             },
             audio_strategy,
-            pts_integrity,
             progress_host: Some(cpu_progress.clone()),
         };
 
@@ -6471,11 +6454,10 @@ pub fn explore_av1_with_gpu(req: &GpuSearchRequest) -> Result<ExploreResult> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AnimatedInputProfile, ExplorationSamplingProfile, FineTuneEncoder, FineTuneQualityMode,
-        GifSourceProfile, StreamMappingMode, UltimateQualityBaselines, UltimateQualityMetrics,
-        av1_preset_plan, build_color_args_from_probe, evaluate_ultimate_quality_gate,
-        format_quality_check_line, hevc_preset_plan, pick_pix_fmt, search_anchor_crf,
-        should_probe_crf_zero_from_phase4,
+        ExplorationSamplingProfile, FineTuneEncoder, FineTuneQualityMode, GifSourceProfile,
+        StreamMappingMode, UltimateQualityBaselines, UltimateQualityMetrics, av1_preset_plan,
+        build_color_args_from_probe, evaluate_ultimate_quality_gate, format_quality_check_line,
+        hevc_preset_plan, pick_pix_fmt, search_anchor_crf, should_probe_crf_zero_from_phase4,
     };
     use crate::ffprobe::{FFprobeAudioInfo, FFprobeHdrInfo, FFprobeResult, FFprobeSubtitleInfo};
     use crate::types::CheckResult;
@@ -6745,11 +6727,14 @@ mod tests {
             duration: 1.0,
             quality_mode: FineTuneQualityMode::Standard,
             stream_mapping: StreamMappingMode::AllStreams,
-            animated_input: AnimatedInputProfile::Regular,
+            media_profile: super::super::EncodeMediaProfile {
+                is_animated: false,
+                pts_integrity: crate::ffprobe_json::PtsIntegrity::Healthy,
+                movie_clock: None,
+            },
             gif_source: GifSourceProfile::Other,
             sampling_profile: ExplorationSamplingProfile::FullTimeline,
             audio_strategy: super::AudioTranscodeStrategy::Copy,
-            pts_integrity: crate::ffprobe_json::PtsIntegrity::Healthy,
             progress_host: None,
         };
 
@@ -6783,11 +6768,14 @@ mod tests {
             duration: 1.0,
             quality_mode: FineTuneQualityMode::Standard,
             stream_mapping: StreamMappingMode::AllStreams,
-            animated_input: AnimatedInputProfile::Regular,
+            media_profile: super::super::EncodeMediaProfile {
+                is_animated: false,
+                pts_integrity: crate::ffprobe_json::PtsIntegrity::Healthy,
+                movie_clock: None,
+            },
             gif_source: GifSourceProfile::Other,
             sampling_profile: ExplorationSamplingProfile::FullTimeline,
             audio_strategy: super::AudioTranscodeStrategy::Copy,
-            pts_integrity: crate::ffprobe_json::PtsIntegrity::Healthy,
             progress_host: None,
         };
 
@@ -6820,11 +6808,14 @@ mod tests {
             duration: 1.0,
             quality_mode: FineTuneQualityMode::Standard,
             stream_mapping: StreamMappingMode::AllStreams,
-            animated_input: AnimatedInputProfile::Regular,
+            media_profile: super::super::EncodeMediaProfile {
+                is_animated: false,
+                pts_integrity: crate::ffprobe_json::PtsIntegrity::Healthy,
+                movie_clock: None,
+            },
             gif_source: GifSourceProfile::Other,
             sampling_profile: ExplorationSamplingProfile::FullTimeline,
             audio_strategy: super::AudioTranscodeStrategy::Copy,
-            pts_integrity: crate::ffprobe_json::PtsIntegrity::Healthy,
             progress_host: None,
         };
 

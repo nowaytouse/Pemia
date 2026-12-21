@@ -667,9 +667,7 @@ fn remux_hvc1(source: &Path, staged: &Path, sidecar: Option<&Path>) -> Result<St
         .iter()
         .find(|track| track["codec_type"] == "video")
         .and_then(|track| track["time_base"].as_str())
-        .and_then(|base| base.strip_prefix("1/"))
-        .and_then(|den| den.parse::<i32>().ok())
-        .filter(|den| *den > 0)
+        .and_then(crate::ffprobe_json::track_timescale)
         .context("Invalid MP4 video time base")?;
     run(
         tool("ffmpeg")?

@@ -2536,11 +2536,12 @@ struct VideoExplorerBuildArgs<'a> {
 struct EncodeMediaProfile {
     pts_integrity: crate::ffprobe_json::PtsIntegrity,
     is_animated: bool,
+    movie_clock: Option<crate::ffprobe_json::MovieClock>,
 }
 
 impl EncodeMediaProfile {
     fn inspect(input_path: &Path) -> Result<Self> {
-        let pts_integrity = crate::ffprobe_json::check_pts_integrity(input_path)?;
+        let (pts_integrity, movie_clock) = crate::ffprobe_json::probe_frame_clock(input_path)?;
         let ext = crate::media_conversion_gate::path_extension_lowercase_or_empty(
             input_path,
             "encode_media_profile",
@@ -2552,6 +2553,7 @@ impl EncodeMediaProfile {
         Ok(Self {
             pts_integrity,
             is_animated,
+            movie_clock,
         })
     }
 
@@ -2574,6 +2576,7 @@ impl EncodeMediaProfile {
         self,
         builder: &mut crate::ffmpeg_builder::FfmpegBuilder,
         vf_args: &[String],
+        output: &Path,
     ) {
         use crate::ffprobe_json::PtsIntegrity;
 
@@ -2593,6 +2596,20 @@ impl EncodeMediaProfile {
             // Preserve the input clock for unretimed movies so VMAF and PSNR
             // see the same frames as the independent full-timeline check.
             builder.arg("-enc_time_base:v").arg("demux");
+            // The MOV muxer can rescale a single tick of rounding into hundreds.
+            if let Some(clock) = self.movie_clock
+                && output.extension().is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("mov") || ext.eq_ignore_ascii_case("mp4")
+                })
+            {
+                builder
+                    .arg("-video_track_timescale")
+                    .arg(clock.scale.to_string());
+                // Reordering can change the last sample's duration by one tick.
+                if clock.variable_duration {
+                    builder.arg("-bf:v").arg("0");
+                }
+            }
         }
     }
 }
@@ -4101,7 +4118,7 @@ impl VideoExplorer {
             .arg("-stats_period")
             .arg("0.5");
 
-        media_profile.configure_timeline(&mut builder, &self.vf_args);
+        media_profile.configure_timeline(&mut builder, &self.vf_args, &self.output_path);
 
         if !self.use_gpu {
             let mut args = self.encoder.extra_args_with_preset(
@@ -5367,8 +5384,12 @@ mod tests {
             EncodeMediaProfile {
                 pts_integrity,
                 is_animated,
+                movie_clock: Some(crate::ffprobe_json::MovieClock {
+                    scale: 100,
+                    variable_duration: true,
+                }),
             }
-            .configure_timeline(&mut builder, filters);
+            .configure_timeline(&mut builder, filters, Path::new("candidate.MOV"));
             builder
                 .output_pipe()
                 .build()
@@ -5382,6 +5403,16 @@ mod tests {
         };
         let dimensions = crate::get_ffmpeg_dimension_args(64, 64, false);
         assert!(keeps_clock(&args(Healthy, false, &dimensions)));
+        assert!(
+            args(Healthy, false, &dimensions)
+                .windows(2)
+                .any(|pair| pair == ["-bf:v", "0"])
+        );
+        assert!(
+            args(Healthy, false, &dimensions)
+                .windows(2)
+                .any(|pair| pair == ["-video_track_timescale", "100"])
+        );
         assert!(keeps_clock(&args(Healthy, false, &[])));
         for graph in [
             "setpts=PTS/2",
@@ -5460,7 +5491,7 @@ mod tests {
             "-x265-params",
             "log-level=error:pools=none:frame-threads=1:bframes=3",
         ]);
-        EncodeMediaProfile::inspect(&source)?.configure_timeline(&mut builder, &filters);
+        EncodeMediaProfile::inspect(&source)?.configure_timeline(&mut builder, &filters, &output);
         let encoded = builder.output(&output).build().status()?;
         anyhow::ensure!(encoded.success(), "Synthetic HEVC encoding failed");
         let pair = ssim_calculator::final_quality_pair(&source, &output, 1)?;
