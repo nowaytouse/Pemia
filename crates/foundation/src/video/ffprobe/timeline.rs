@@ -214,11 +214,13 @@ impl<'a> Track<'a> {
                     && field(frame, "pix_fmt").is_some(),
                 "Video pixel format changed"
             );
+            let aspect = field(frame, "sample_aspect_ratio");
             ensure!(
-                matches!(
-                    field(frame, "sample_aspect_ratio"),
-                    Some("1:1" | "N/A" | "0:1")
-                ),
+                if super::non_square(self.info) {
+                    aspect == self.info["sample_aspect_ratio"].as_str()
+                } else {
+                    matches!(aspect, Some("1:1" | "N/A" | "0:1"))
+                },
                 "Frame pixel aspect ratio changed"
             );
             for key in [
@@ -486,6 +488,21 @@ fn compare(
 ) -> Result<(u64, bool)> {
     let src_time = src.picture_track().clock;
     let dst_time = dst.picture_track().clock;
+    let before = src.picture_track().info;
+    let after = dst.picture_track().info;
+    if super::non_square(before) || super::non_square(after) {
+        ensure!(
+            [
+                "sample_aspect_ratio",
+                "display_aspect_ratio",
+                "width",
+                "height"
+            ]
+            .iter()
+            .all(|key| before[*key] == after[*key]),
+            "Movie pixel or display aspect ratio changed"
+        );
+    }
     let mut n = 0;
     loop {
         let left = src.next_picture(progress).context("Full source decode")?;
@@ -728,6 +745,28 @@ mod tests {
         )
         .map(|(count, _)| count)
     }
+    #[test]
+    fn non_square_display_must_match_the_track_and_every_frame() -> Result<()> {
+        let mut meta = inventory("1/24");
+        meta["streams"][0]["sample_aspect_ratio"] = json!("8:9");
+        meta["streams"][0]["display_aspect_ratio"] = json!("32:27");
+        let original = frames(4, 1, |_, s| s.replace("1:1", "8:9"));
+        let check = |other: &str, stream: &Value| {
+            verify_records(original.as_bytes(), other.as_bytes(), &meta, stream)
+        };
+        assert_eq!(check(&original, &meta)?, 4);
+        let changed = frames(
+            4,
+            1,
+            |i, s| if i == 3 { s } else { s.replace("1:1", "8:9") },
+        );
+        assert!(check(&changed, &meta).is_err());
+        let mut altered = meta.clone();
+        altered["streams"][0]["display_aspect_ratio"] = json!("4:3");
+        assert!(check(&original, &altered).is_err());
+        Ok(())
+    }
+
     #[test]
     fn mov_edit_rounding_requires_exact_frames_and_millisecond_round_trip() -> Result<()> {
         let bytes = frames(4, 1024, |_, s| s);

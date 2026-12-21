@@ -313,7 +313,12 @@ pub(crate) fn verify_advanced_replacement(source: &Path, output: &Path) -> Resul
 /// Rejects a derivative that cannot replace the source presentation.
 pub fn verify_delivery(source: &Path, output: &Path, static_fallback: bool) -> Result<()> {
     let xmp = crate::metadata::standalone_delivery_xmp(source)?;
-    verify_with_companion(source, output, static_fallback, xmp.as_deref())
+    verify_with_companion(source, output, static_fallback, xmp.as_deref()).map(|_| ())
+}
+
+pub(crate) enum ReplacementProof {
+    Presentation,
+    ExactAnimation,
 }
 
 // Reuse only the directory inventory made for this final verification pass.
@@ -322,7 +327,7 @@ pub(crate) fn verify_indexed_replacement(
     source: &Path,
     output: &Path,
     index: &crate::metadata::XmpSidecarIndex,
-) -> Result<()> {
+) -> Result<ReplacementProof> {
     ensure!(
         index.find_aae(source)?.is_none(),
         "Standalone delivery cannot preserve edit history. Original retained"
@@ -336,7 +341,7 @@ fn verify_with_companion(
     output: &Path,
     static_fallback: bool,
     xmp: Option<&Path>,
-) -> Result<()> {
+) -> Result<ReplacementProof> {
     let video = |kind| {
         matches!(
             kind,
@@ -349,6 +354,17 @@ fn verify_with_companion(
         anyhow::bail!("XMP sidecar declares special media: {reason}");
     }
     let format = detect_true_format(source)?;
+    if matches!(format, FormatKind::Png | FormatKind::WebP)
+        && detect_true_format(output)? == format
+        && super::vid_delivery::is_animation(source, format)?
+    {
+        ensure!(
+            original_only(source)?.is_none(),
+            "Protected animation. Original retained"
+        );
+        super::vid_delivery::repack::verify(format, source, output, xmp)?;
+        return Ok(ReplacementProof::ExactAnimation);
+    }
     if format == FormatKind::Psd
         && detect_true_format(output)? == FormatKind::Psd
         && let Some(sidecar) = xmp
@@ -363,7 +379,7 @@ fn verify_with_companion(
             expected.to_hex().as_str() == digest(output)?,
             "PSD document or XMP differs from the exact delivery"
         );
-        return Ok(());
+        return Ok(ReplacementProof::Presentation);
     }
     if video(format) || (format == FormatKind::Unknown && video(detect_true_format(output)?)) {
         let _uncached = crate::common_utils::UncachedVerificationScope::new()?;
@@ -390,7 +406,7 @@ fn verify_with_companion(
             animation.verify_gif(output)?;
         }
     }
-    Ok(())
+    Ok(ReplacementProof::Presentation)
 }
 
 /// Re-prove HDR from current files even when resuming an already verified batch.

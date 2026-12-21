@@ -858,10 +858,16 @@ pub fn finish(
     verify_custody(
         marker.photos_library_path.as_deref(),
         &verified,
-        marker
-            .photos_imported_assets
-            .iter()
-            .map(|asset| (asset, repaired_outputs.contains(asset.rel_path.as_str()))),
+        marker.photos_imported_assets.iter().map(|asset| {
+            // A still-frame match cannot prove the animation, timing or embedded XMP.
+            let animation = Path::new(&asset.rel_path)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("png") || e.eq_ignore_ascii_case("webp"));
+            (
+                asset,
+                animation || repaired_outputs.contains(asset.rel_path.as_str()),
+            )
+        }),
     )?;
     verify_sources(&marker, run_id, Some(&selection.sources))?;
     let mut removed_repairs = 0;

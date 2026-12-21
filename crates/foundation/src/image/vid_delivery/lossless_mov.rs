@@ -36,7 +36,7 @@ fn presets(veryslow: bool) -> &'static [&'static str] {
 }
 
 fn supported(info: &Value) -> bool {
-    simple_tracks(info, true)
+    simple_tracks(info, true) && crate::ffprobe::presentation_reason(info).is_none()
 }
 
 fn simple_tracks(info: &Value, require_lossless_source: bool) -> bool {
@@ -66,7 +66,6 @@ fn simple_tracks(info: &Value, require_lossless_source: bool) -> bool {
         })
         && tracks.iter().filter(|s| s["codec_type"] == "audio").count() <= 1
         && info["chapters"].as_array().is_some_and(Vec::is_empty)
-        && crate::ffprobe::presentation_reason(info).is_none()
 }
 
 pub(crate) fn source_format(path: &Path) -> Result<Option<FormatKind>> {
@@ -294,7 +293,13 @@ pub fn encode_exact_movie(
     archive: bool,
 ) -> Result<bool> {
     let info = simple_movie(source)?;
-    if !simple_tracks(&info, false) {
+    if !simple_tracks(&info, false)
+        || if target == TargetVideoFormat::HevcMov {
+            crate::ffprobe::movie_presentation_reason(source, &info)?.is_some()
+        } else {
+            crate::ffprobe::presentation_reason(&info).is_some()
+        }
+    {
         return Ok(false);
     }
     let work = tempfile::tempdir_in(

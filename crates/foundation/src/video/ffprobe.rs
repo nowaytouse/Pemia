@@ -387,12 +387,12 @@ fn validate_probe_target(path: &Path) -> Result<(), FFprobeError> {
 }
 
 #[cfg(unix)]
-pub(crate) fn align_staged_matrix(source: &Path, candidate: &Path) -> io::Result<()> {
+pub(crate) fn align_staged_presentation(source: &Path, candidate: &Path) -> io::Result<()> {
     if candidate
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("mov"))
     {
-        movie::align_staged_matrix(source, candidate)?;
+        movie::align_staged_presentation(source, candidate)?;
     }
     Ok(())
 }
@@ -1721,7 +1721,8 @@ fn probe_inventory(
         mv_magnitudes: Vec::new(),
     };
 
-    let mut reason = presentation_reason(&json).or_else(|| {
+    let confirmed_display = non_square(video_stream) && movie::display_matches(path, video_stream)?;
+    let mut reason = presentation_reason_with_display(&json, confirmed_display).or_else(|| {
         let hdr = &result.hdr;
         if let Some(reason) = video_precision_retention(
             &result.pix_fmt,
@@ -1740,6 +1741,7 @@ fn probe_inventory(
         .then_some("Incomplete Dolby Vision configuration or conversion would require a downgrade. Original retained")
     });
     if reason.is_none()
+        && !confirmed_display
         && result
             .format_name
             .split(',')
@@ -1883,6 +1885,18 @@ fn verify_declared_video_color(
     Ok(())
 }
 
+pub(crate) fn movie_presentation_reason(
+    path: &Path,
+    inventory: &serde_json::Value,
+) -> anyhow::Result<Option<&'static str>> {
+    let video = inventory["streams"]
+        .as_array()
+        .and_then(|streams| streams.iter().find(|s| s["codec_type"] == "video"))
+        .ok_or_else(|| anyhow::anyhow!("Missing video stream for timeline verification"))?;
+    let confirmed = non_square(video) && movie::display_matches(path, video)?;
+    Ok(presentation_reason_with_display(inventory, confirmed))
+}
+
 // The sample-preserving AV1 path already captured both stream inventories.
 // Use them directly and forbid any dynamic HDR downgrade on that route.
 pub(crate) fn verify_movie_timeline(
@@ -1891,8 +1905,10 @@ pub(crate) fn verify_movie_timeline(
     original: &serde_json::Value,
     delivered: &serde_json::Value,
 ) -> anyhow::Result<()> {
-    if let Some(reason) = presentation_reason(original).or_else(|| presentation_reason(delivered)) {
-        anyhow::bail!("{reason}");
+    for (path, inventory) in [(source, original), (candidate, delivered)] {
+        if let Some(reason) = movie_presentation_reason(path, inventory)? {
+            anyhow::bail!("{reason}");
+        }
     }
     timeline::verify(source, candidate, original, delivered, false)
 }
@@ -2123,9 +2139,19 @@ fn has_multiple_views(value: &serde_json::Value) -> bool {
         })
 }
 
+fn non_square(video: &serde_json::Value) -> bool {
+    !matches!(
+        video["sample_aspect_ratio"].as_str(),
+        None | Some("1:1" | "0:1" | "N/A")
+    )
+}
+
 // The normal encoder produces one progressive 4:2:0 view. No filename,
 // title or nominal frame rate is sufficient evidence for these exclusions.
-fn protected_video_layout(video: &serde_json::Value) -> Option<&'static str> {
+fn protected_video_layout(
+    video: &serde_json::Value,
+    confirmed_display: bool,
+) -> Option<&'static str> {
     if let Some(fmt) = video["pix_fmt"].as_str() {
         if fmt.strip_prefix("yuv").is_some_and(|suffix| {
             let layout = suffix.strip_prefix('j').unwrap_or(suffix);
@@ -2154,14 +2180,7 @@ fn protected_video_layout(video: &serde_json::Value) -> Option<&'static str> {
     ) {
         return Some("Interlaced video or field ordering metadata. Original retained");
     }
-    if let Some((x, y)) = video["sample_aspect_ratio"]
-        .as_str()
-        .and_then(|s| s.split_once(':'))
-        && let (Ok(x), Ok(y)) = (x.parse::<u32>(), y.parse::<u32>())
-        && x != 0
-        && y != 0
-        && x != y
-    {
+    if non_square(video) && !confirmed_display {
         return Some("Non-square pixels prevent display ratio verification. Original retained");
     }
     if matches!(
@@ -2410,6 +2429,13 @@ fn unsupported_side_data(label: &str, enhancement: bool) -> Option<&'static str>
 }
 
 pub(crate) fn presentation_reason(json: &serde_json::Value) -> Option<&'static str> {
+    presentation_reason_with_display(json, false)
+}
+
+fn presentation_reason_with_display(
+    json: &serde_json::Value,
+    confirmed_display: bool,
+) -> Option<&'static str> {
     let streams = json["streams"].as_array()?;
     if has_motion_identifier(json) {
         return Some("Video contains Live Photo pairing metadata. Original retained");
@@ -2419,7 +2445,7 @@ pub(crate) fn presentation_reason(json: &serde_json::Value) -> Option<&'static s
     }
     let mut videos = streams.iter().filter(|s| s["codec_type"] == "video");
     let video = videos.next()?;
-    if let Some(reason) = protected_video_layout(video) {
+    if let Some(reason) = protected_video_layout(video, confirmed_display) {
         return Some(reason);
     }
     if video["pix_fmt"] == "unknown" {

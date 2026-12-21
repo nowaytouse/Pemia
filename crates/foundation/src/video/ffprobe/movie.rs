@@ -9,19 +9,168 @@ const VIEWS: &str = "Movie contains stereo views, projections or linked layers. 
 const INVALID: &str =
     "Movie container is incomplete or exceeds verification limits. Original retained";
 
+#[derive(Default)]
+struct TrackAtoms {
+    color: Option<(u64, u64)>,
+    movie_matrix: Option<u64>,
+    header: Option<u64>,
+    aperture: Option<u64>,
+    raster: Option<u64>,
+    aspect: Option<u64>,
+    ambiguous: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Geometry {
+    width: u16,
+    height: u16,
+    x: u32,
+    y: u32,
+}
+
+impl Geometry {
+    fn display_width(self) -> Option<u32> {
+        let scaled = (u64::from(self.width) << 16) * u64::from(self.x);
+        u32::try_from((scaled + u64::from(self.y / 2)) / u64::from(self.y)).ok()
+    }
+
+    fn matches(self, video: &serde_json::Value) -> bool {
+        let Some((a, b)) = video["display_aspect_ratio"]
+            .as_str()
+            .and_then(|s| s.split_once(':'))
+        else {
+            return false;
+        };
+        let (Ok(a), Ok(b)) = (a.parse::<u32>(), b.parse::<u32>()) else {
+            return false;
+        };
+        video["width"] == self.width
+            && video["height"] == self.height
+            && video["sample_aspect_ratio"] == format!("{}:{}", self.x, self.y)
+            && a > 0
+            && b > 0
+            && u128::from(a) * u128::from(self.height) * u128::from(self.y)
+                == u128::from(b) * u128::from(self.width) * u128::from(self.x)
+    }
+}
+
+fn read_at<const N: usize>(file: &mut std::fs::File, offset: u64) -> io::Result<[u8; N]> {
+    file.seek(SeekFrom::Start(offset))?;
+    let mut data = [0; N];
+    file.read_exact(&mut data)?;
+    Ok(data)
+}
+
+impl TrackAtoms {
+    fn geometry(&self, file: &mut std::fs::File, staged: bool) -> io::Result<Option<Geometry>> {
+        let (Some(matrix), Some(header), Some(raster), Some(aspect)) =
+            (self.movie_matrix, self.header, self.raster, self.aspect)
+        else {
+            return Ok(None);
+        };
+        let x = u32::from_be_bytes(read_at(file, aspect)?);
+        let y = u32::from_be_bytes(read_at(file, aspect + 4)?);
+        if self.ambiguous || x == 0 || y == 0 || x == y {
+            return Ok(None);
+        }
+        let width = u16::from_be_bytes(read_at(file, raster)?);
+        let height = u16::from_be_bytes(read_at(file, raster + 2)?);
+        let shape = Geometry {
+            width,
+            height,
+            x,
+            y,
+        };
+        let Some(display) = shape.display_width() else {
+            return Ok(None);
+        };
+        // Both movie and track transforms must be identity in QuickTime fixed point.
+        let mut identity = [0; 36];
+        identity[1] = 1;
+        identity[17] = 1;
+        identity[32] = 64;
+        let raw = u32::from(width) << 16;
+        let h = u32::from(height) << 16;
+        if width == 0
+            || height == 0
+            || display == 0
+            || read_at::<36>(file, matrix)? != identity
+            || read_at::<36>(file, header - 36)? != identity
+            || u32::from_be_bytes(read_at(file, header)?) != if staged { raw } else { display }
+            || u32::from_be_bytes(read_at(file, header + 4)?) != h
+        {
+            return Ok(None);
+        }
+        // QuickTime readers may take the clean aperture instead of the track header.
+        if let Some(start) = self.aperture {
+            let rounded = ((u64::from(display) + 32768) >> 16) << 16;
+            for (offset, name) in [(0, b"clef"), (20, b"prof"), (40, b"enof")] {
+                let atom = read_at::<20>(file, start + offset)?;
+                let expected = if name == b"enof" {
+                    raw
+                } else if staged {
+                    let Ok(value) = u32::try_from(rounded) else {
+                        return Ok(None);
+                    };
+                    value
+                } else {
+                    display
+                };
+                if atom[..4] != 20u32.to_be_bytes()
+                    || &atom[4..8] != name
+                    || atom[8..12] != [0; 4]
+                    || atom[12..16] != expected.to_be_bytes()
+                    || atom[16..] != h.to_be_bytes()
+                {
+                    return Ok(None);
+                }
+            }
+        } else if staged {
+            return Ok(None);
+        }
+        Ok(Some(shape))
+    }
+}
+
+fn original_geometry(path: &Path) -> io::Result<Option<Geometry>> {
+    let mut file = crate::io_utils::open_regular_nofollow(path)?;
+    let mut track = TrackAtoms::default();
+    let len = file.metadata()?.len();
+    if !matches!(
+        crate::format_detect::movie_brand(&mut file)?,
+        Some(crate::format_detect::FormatKind::Mov | crate::format_detect::FormatKind::Mp4)
+    ) || walk(&mut file, 0, len, *b"root", &mut 32768, None, &mut track)?.is_some()
+    {
+        return Ok(None);
+    }
+    track.geometry(&mut file, false)
+}
+
+pub(super) fn display_matches(path: &Path, video: &serde_json::Value) -> io::Result<bool> {
+    Ok(original_geometry(path)?.is_some_and(|shape| shape.matches(video)))
+}
+
 pub(super) fn inspect(
     path: &Path,
     sample: Option<std::ops::Range<u64>>,
 ) -> io::Result<Option<&'static str>> {
     let mut file = crate::io_utils::open_regular_nofollow(path)?;
     let len = file.metadata()?.len();
-    walk(&mut file, 0, len, *b"root", &mut 32768, sample, &mut None)
+    walk(
+        &mut file,
+        0,
+        len,
+        *b"root",
+        &mut 32768,
+        sample,
+        &mut TrackAtoms::default(),
+    )
 }
 
-// Some MOV muxers write matrix 6 even when the HEVC picture explicitly uses 5.
+// MOV muxers can relabel color or round a fractional aperture to whole pixels.
 // Only touch a private encode. The normal full timeline check still runs afterwards.
 #[cfg(unix)]
-pub(super) fn align_staged_matrix(source: &Path, candidate: &Path) -> io::Result<()> {
+pub(super) fn align_staged_presentation(source: &Path, candidate: &Path) -> io::Result<()> {
     use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
     let mut file = crate::io_utils::open_regular_nofollow(candidate)?;
     let meta = file.metadata()?;
@@ -31,7 +180,7 @@ pub(super) fn align_staged_matrix(source: &Path, candidate: &Path) -> io::Result
     {
         return Ok(());
     }
-    let mut color = None;
+    let mut track = TrackAtoms::default();
     if walk(
         &mut file,
         0,
@@ -39,22 +188,30 @@ pub(super) fn align_staged_matrix(source: &Path, candidate: &Path) -> io::Result
         *b"root",
         &mut 32768,
         None,
-        &mut color,
+        &mut track,
     )?
     .is_some()
     {
         return Ok(());
     }
-    let Some((offset, 10)) = color else {
-        return Ok(());
+    let color = if let Some((offset, 10)) = track.color {
+        let atom = read_at::<10>(&mut file, offset)?;
+        corrected_color(source, candidate, atom).map(|values| (offset + 6, values))
+    } else {
+        None
     };
-    let mut atom = [0; 10];
-    file.read_exact_at(&mut atom, offset)?;
-    if &atom[..4] != b"nclc"
-        || atom[8..] != [0, 6]
-        || !matrix_evidence(candidate, "smpte170m")
-        || !matrix_evidence(source, "bt470bg")
+    let display = if let (Some(header), Some(aperture), Some(shape)) = (
+        track.header,
+        track.aperture,
+        track.geometry(&mut file, true)?,
+    ) && original_geometry(source)? == Some(shape)
+        && let Some(width) = shape.display_width()
     {
+        Some((header, aperture, width))
+    } else {
+        None
+    };
+    if color.is_none() && display.is_none() {
         return Ok(());
     }
     let writer = std::fs::OpenOptions::new()
@@ -65,19 +222,59 @@ pub(super) fn align_staged_matrix(source: &Path, candidate: &Path) -> io::Result
     crate::io_utils::check_open_file_identity(&meta, &current)?;
     if current.nlink() != 1 || current.len() != meta.len() {
         return Err(io::Error::other(
-            "Staged movie changed during matrix verification",
+            "Staged movie changed during presentation verification",
         ));
     }
-    writer.write_all_at(&[5], offset + 9)?;
-    tracing::info!("Aligned MOV matrix with the original and HEVC frames (bt470bg)");
+    if let Some((offset, values)) = color {
+        writer.write_all_at(&values, offset)?;
+        tracing::info!(
+            transfer = values[1],
+            matrix = values[3],
+            "Aligned MOV color with the source and encoded frames"
+        );
+    }
+    if let Some((header, aperture, width)) = display {
+        for offset in [header, aperture + 12, aperture + 32] {
+            writer.write_all_at(&width.to_be_bytes(), offset)?;
+        }
+        tracing::info!(
+            "Preserved original MOV display width and clean aperture for non-square pixels"
+        );
+    }
     Ok(())
 }
 
 #[cfg(unix)]
-fn matrix_evidence(path: &Path, expected: &str) -> bool {
-    let Ok(json) = super::run_ffprobe_json(path) else {
-        return false;
-    };
+fn corrected_color(source: &Path, candidate: &Path, atom: [u8; 10]) -> Option<[u8; 4]> {
+    if &atom[..4] != b"nclc" || (atom[6..8] != [0, 1] && atom[8..] != [0, 6]) {
+        return None;
+    }
+    let after = super::run_ffprobe_json(candidate).ok()?;
+    let transfer =
+        atom[6..8] == [0, 1] && color_evidence(&after, "color_transfer", "bt709", "smpte170m");
+    let matrix =
+        atom[8..] == [0, 6] && color_evidence(&after, "color_space", "smpte170m", "bt470bg");
+    if !transfer && !matrix {
+        return None;
+    }
+    let before = super::run_ffprobe_json(source).ok()?;
+    let mut fields: [u8; 4] = atom[6..].try_into().ok()?;
+    if transfer && color_evidence(&before, "color_transfer", "smpte170m", "smpte170m") {
+        fields[1] = 6;
+    }
+    if matrix && color_evidence(&before, "color_space", "bt470bg", "bt470bg") {
+        fields[3] = 5;
+    }
+    (fields != atom[6..]).then_some(fields)
+}
+
+#[cfg(unix)]
+fn color_evidence(
+    json: &serde_json::Value,
+    key: &str,
+    expected_track: &str,
+    expected_frame: &str,
+) -> bool {
     let (Some(streams), Some(frames)) = (json["streams"].as_array(), json["frames"].as_array())
     else {
         return false;
@@ -86,14 +283,14 @@ fn matrix_evidence(path: &Path, expected: &str) -> bool {
     let (Some(track), None) = (video.next(), video.next()) else {
         return false;
     };
-    if track["color_space"] != expected || !track["index"].is_u64() {
+    if track[key] != expected_track || !track["index"].is_u64() {
         return false;
     }
     let mut pictures = frames
         .iter()
         .filter(|f| f["stream_index"] == track["index"])
         .peekable();
-    pictures.peek().is_some() && pictures.all(|f| f["color_space"] == "bt470bg")
+    pictures.peek().is_some() && pictures.all(|f| f[key] == expected_frame)
 }
 
 fn simple_edit(payload: &[u8]) -> bool {
@@ -120,7 +317,7 @@ fn walk<R: Read + Seek>(
     parent: [u8; 4],
     budget: &mut u32,
     mut sample: Option<std::ops::Range<u64>>,
-    color: &mut Option<(u64, u64)>,
+    track: &mut TrackAtoms,
 ) -> io::Result<Option<&'static str>> {
     let mut edit = false;
     let mut decoder_config = false;
@@ -198,21 +395,57 @@ fn walk<R: Read + Seek>(
                 continue;
             }
             (b"tref", b"auxl" | b"vdep" | b"dpnd" | b"cdsc" | b"scal") => return Ok(Some(VIEWS)),
-            (b"stbl", b"stsd") => 8,
+            (b"moov", b"mvhd") => {
+                track.ambiguous |= !matches!(pos - body, 100 | 112)
+                    || track.movie_matrix.replace(pos - 64).is_some();
+                continue;
+            }
+            (b"trak", b"tkhd") => {
+                let mut version = [0];
+                if pos > body {
+                    file.read_exact(&mut version)?;
+                }
+                track.ambiguous |= !matches!((pos - body, version), (84, [0]) | (96, [1]))
+                    || track.header.replace(pos - 8).is_some();
+                continue;
+            }
+            (b"trak", b"tapt") => {
+                track.ambiguous |= pos - body != 60 || track.aperture.replace(body).is_some();
+                continue;
+            }
+            (_, b"clap") => {
+                track.ambiguous = true;
+                continue;
+            }
+            (b"avc1" | b"hvc1", b"pasp") => {
+                track.ambiguous |= pos - body != 8 || track.aspect.replace(body).is_some();
+                continue;
+            }
+            (b"stbl", b"stsd") => {
+                if pos - body >= 8 {
+                    let mut count = [0; 8];
+                    file.read_exact(&mut count)?;
+                    track.ambiguous |= count != 1u64.to_be_bytes();
+                }
+                8
+            }
             (b"avc1", b"avcC") | (b"hvc1", b"hvcC") if pos > body => {
                 decoder_config = true;
                 continue;
             }
             (b"hvc1" | b"hev1", b"colr") => {
                 // Multiple descriptions are ambiguous. Never edit any of them.
-                *color = Some((body, if color.is_none() { pos - body } else { 0 }));
+                track.color = Some((body, if track.color.is_none() { pos - body } else { 0 }));
                 continue;
             }
             (
                 b"stsd",
                 b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"dvh1" | b"dvhe" | b"av01" | b"vp09"
                 | b"mp4v",
-            ) => 78,
+            ) => {
+                track.ambiguous |= pos - body < 78 || track.raster.replace(body + 24).is_some();
+                78
+            }
             (_, b"vexu" | b"sv3d" | b"st3d" | b"povd" | b"proj" | b"lhvC" | b"mvcC" | b"auxi") => {
                 return Ok(Some(VIEWS));
             }
@@ -221,8 +454,24 @@ fn walk<R: Read + Seek>(
         if pos - body < skip {
             return Ok(Some(INVALID));
         }
-        if let Some(reason) = walk(file, body + skip, pos, tag, budget, None, color)? {
+        let mut child = TrackAtoms::default();
+        let fields = if tag == *b"trak" {
+            &mut child
+        } else {
+            &mut *track
+        };
+        if let Some(reason) = walk(file, body + skip, pos, tag, budget, None, fields)? {
             return Ok(Some(reason));
+        }
+        if child.raster.is_some() {
+            if track.raster.is_some() {
+                track.ambiguous = true;
+                track.color = None;
+            } else {
+                child.movie_matrix = track.movie_matrix;
+                child.ambiguous |= track.ambiguous;
+                *track = child;
+            }
         }
     }
     if sample.is_some() {
@@ -253,16 +502,15 @@ mod tests {
             *b"root",
             &mut 128,
             None,
-            &mut None,
+            &mut TrackAtoms::default(),
         )
         .unwrap()
     }
 
-    #[test]
     #[cfg(unix)]
-    fn staged_mov_matrix_requires_matching_frame_and_source_evidence() -> anyhow::Result<()> {
+    fn synthetic_movies(source: &Path, staged: &Path, options: &[&str]) -> anyhow::Result<bool> {
         let Some(ffmpeg) = crate::common_utils::resolve_tool_path("ffmpeg") else {
-            return Ok(());
+            return Ok(false);
         };
         if !super::super::is_ffprobe_available()
             || !String::from_utf8_lossy(
@@ -273,36 +521,30 @@ mod tests {
             )
             .contains("libx265")
         {
-            return Ok(());
+            return Ok(false);
         }
-        let dir = tempfile::tempdir()?;
-        let source = dir.path().join("reference.mp4");
-        let staged = dir.path().join("candidate.mov");
-        for path in [&source, &staged] {
+        for path in [source, staged] {
             let out = std::process::Command::new(&ffmpeg)
                 .args([
+                    "-y",
                     "-v",
                     "error",
                     "-f",
                     "lavfi",
                     "-i",
                     "testsrc2=size=160x96:rate=12:d=1",
+                ])
+                .args([
                     "-an",
                     "-c:v",
                     "libx265",
                     "-tag:v",
                     "hvc1",
-                    "-x265-params",
-                    "pools=2:frame-threads=1",
-                    "-color_primaries",
-                    "smpte170m",
-                    "-color_trc",
-                    "bt709",
-                    "-colorspace",
-                    "bt470bg",
                     "-color_range",
                     "tv",
                 ])
+                .args(["-x265-params", "pools=none:frame-threads=1:log-level=error"])
+                .args(options)
                 .arg(path)
                 .output()?;
             assert!(
@@ -311,17 +553,114 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+        Ok(true)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn staged_mov_preserves_non_square_track_and_apertures() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("original.mp4");
+        let staged = dir.path().join("candidate.mov");
+        for ratio in ["490/489", "444/445"] {
+            if !synthetic_movies(
+                &source,
+                &staged,
+                &["-vf", &format!("setsar={ratio}:max=65535")],
+            )? {
+                return Ok(());
+            }
+            let bytes = std::fs::read(&source)?;
+            let original = original_geometry(&source)?;
+            assert!(original.is_some());
+            align_staged_presentation(&source, &staged)?;
+            assert!(original_geometry(&staged)? == original);
+            assert_eq!(std::fs::read(&source)?, bytes);
+            super::super::verified_video_pair(&source, &staged, false)?;
+            let encoded = std::fs::read(&staged)?;
+            for (name, offset) in [(b"clef", 11), (b"pasp", 7), (b"mvhd", 40)] {
+                let mut edited = encoded.clone();
+                let at = edited.windows(4).position(|b| b == name).unwrap() + offset;
+                edited[at] ^= 1;
+                std::fs::write(&staged, &edited)?;
+                assert!(original_geometry(&staged)?.is_none());
+                align_staged_presentation(&source, &staged)?;
+                assert_eq!(std::fs::read(&staged)?, edited);
+            }
+            assert!(super::super::verified_video_pair(&source, &staged, false).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn staged_mov_matrix_requires_matching_frame_and_source_evidence() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("reference.mp4");
+        let staged = dir.path().join("candidate.mov");
+        if !synthetic_movies(
+            &source,
+            &staged,
+            &[
+                "-color_primaries",
+                "smpte170m",
+                "-color_trc",
+                "bt709",
+                "-colorspace",
+                "bt470bg",
+            ],
+        )? {
+            return Ok(());
+        }
         let mut bytes = std::fs::read(&staged)?;
         let matrix = bytes.windows(8).position(|b| b == b"colrnclc").unwrap() + 13;
         bytes[matrix] = 6;
         std::fs::write(&staged, &bytes)?;
         assert!(super::super::verified_video_pair(&source, &staged, false).is_err());
-        align_staged_matrix(&staged, &staged)?;
+        align_staged_presentation(&staged, &staged)?;
         assert_eq!(std::fs::read(&staged)?, bytes);
-        align_staged_matrix(&source, &staged)?;
+        align_staged_presentation(&source, &staged)?;
         bytes[matrix] = 5;
         assert_eq!(std::fs::read(&staged)?, bytes);
         super::super::verified_video_pair(&source, &staged, false)?;
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn staged_mov_corrects_transfer_only_with_matching_source_and_frames() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        for (matrix, code) in [("bt470bg", 5), ("bt709", 1)] {
+            let source = dir.path().join(format!("{matrix}.mp4"));
+            let staged = dir.path().join(format!("{matrix}.mov"));
+            if !synthetic_movies(
+                &source,
+                &staged,
+                &[
+                    "-color_primaries",
+                    "bt470bg",
+                    "-color_trc",
+                    "smpte170m",
+                    "-colorspace",
+                    matrix,
+                ],
+            )? {
+                return Ok(());
+            }
+            let mut bytes = std::fs::read(&staged)?;
+            let offset = bytes.windows(8).position(|b| b == b"colrnclc").unwrap() + 11;
+            bytes[offset] = 1;
+            bytes[offset + 2] = if code == 5 { 6 } else { code };
+            std::fs::write(&staged, &bytes)?;
+            assert!(super::super::verified_video_pair(&source, &staged, false).is_err());
+            align_staged_presentation(&staged, &staged)?;
+            assert_eq!(std::fs::read(&staged)?, bytes);
+            align_staged_presentation(&source, &staged)?;
+            bytes[offset] = 6;
+            bytes[offset + 2] = code;
+            assert_eq!(std::fs::read(&staged)?, bytes);
+            super::super::verified_video_pair(&source, &staged, false)?;
+        }
         Ok(())
     }
 
@@ -372,7 +711,7 @@ mod tests {
                     *b"stsd",
                     &mut 16,
                     None,
-                    &mut None,
+                    &mut TrackAtoms::default(),
                 )
                 .unwrap()
             };

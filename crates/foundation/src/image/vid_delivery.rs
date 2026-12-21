@@ -9,7 +9,10 @@ use std::process::Command;
 use std::time::Duration;
 
 pub mod advanced;
+mod apng;
 pub mod lossless_mov;
+pub(super) mod repack;
+mod webp;
 
 /// A single eligible animation or movie. An existing target format is retained in place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +31,14 @@ impl Target {
             Self::Avif | Self::ExistingAvif => "avif",
             Self::Av1 => "mp4",
         }
+    }
+}
+
+pub(crate) fn is_animation(path: &Path, kind: FormatKind) -> Result<bool> {
+    match kind {
+        FormatKind::Png => Ok(super::png_validation::is_apng_file(path)?),
+        FormatKind::WebP => Ok(crate::image_formats::webp::is_animated(path)?),
+        _ => Ok(false),
     }
 }
 
@@ -83,12 +94,48 @@ fn run(command: &mut Command, action: &str) -> Result<String> {
     Ok(String::from_utf8(out.stdout)?)
 }
 
+// Keep times as reduced fractions of a second through both decode passes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrameTime {
+    ticks: u64,
+    scale: u64,
+}
+
+const fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+impl FrameTime {
+    fn new(ticks: u64, scale: u64) -> Result<Self> {
+        if ticks == 0 || scale == 0 {
+            return Err(
+                KeepSource("Animation contains a zero frame duration. Original retained").into(),
+            );
+        }
+        let factor = gcd(ticks, scale);
+        Ok(Self {
+            ticks: ticks / factor,
+            scale: scale / factor,
+        })
+    }
+
+    fn at(self, scale: u64) -> Option<u32> {
+        if !scale.is_multiple_of(self.scale) {
+            return None;
+        }
+        u32::try_from(self.ticks.checked_mul(scale / self.scale)?).ok()
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct DisplayFrame {
     digest: blake3::Hash,
     width: u32,
     height: u32,
-    milliseconds: u32,
+    delay: FrameTime,
 }
 
 struct Timeline {
@@ -96,12 +143,12 @@ struct Timeline {
     frames: Vec<DisplayFrame>,
 }
 
-fn display_frame(pixels: &image::RgbaImage, milliseconds: u32) -> DisplayFrame {
+fn display_frame(pixels: &image::RgbaImage, delay: FrameTime) -> DisplayFrame {
     DisplayFrame {
         digest: blake3::hash(pixels.as_raw()),
         width: pixels.width(),
         height: pixels.height(),
-        milliseconds,
+        delay,
     }
 }
 
@@ -174,10 +221,8 @@ fn animation(
             "animation exceeds bounded verification workspace"
         );
         let (n, d) = frame.delay().numer_denom_ms();
-        if n == 0 || d == 0 || !n.is_multiple_of(d) {
-            return Err(KeepSource("Animation frame durations cannot be expressed as whole milliseconds. Original retained").into());
-        }
-        frames.push(display_frame(frame.buffer(), n / d));
+        let delay = FrameTime::new(u64::from(n), u64::from(d) * 1000)?;
+        frames.push(display_frame(frame.buffer(), delay));
         visit(frames.len() - 1, frame)?;
     }
     ensure!(
@@ -237,7 +282,10 @@ impl FlatAnimation {
         ensure!(
             actual.repeats.is_none()
                 && actual.frames.len() == frames
-                && actual.frames.iter().all(|f| f.milliseconds == milliseconds),
+                && actual
+                    .frames
+                    .iter()
+                    .all(|f| f.delay.at(1000) == Some(milliseconds)),
             "GIF frame count, timing or repetitions differ from source"
         );
         Ok(())
@@ -291,24 +339,21 @@ pub fn flat_animation_playback(path: &Path) -> Result<FlatAnimation> {
             "Ordinary video cannot preserve a finite loop count. Original retained",
         ));
     }
-    let milliseconds = timeline
-        .frames
-        .first()
-        .context("empty animation")?
-        .milliseconds;
-    if timeline
-        .frames
-        .iter()
-        .any(|f| f.milliseconds != milliseconds)
-    {
+    let delay = timeline.frames.first().context("empty animation")?.delay;
+    if delay.at(1000).is_none() {
+        return Ok(FlatAnimation::Retain(
+            "Animation frame durations cannot be expressed as whole milliseconds. Original retained",
+        ));
+    }
+    if timeline.frames.iter().any(|f| f.delay != delay) {
         return Ok(FlatAnimation::Retain(
             "Animation has variable frame durations. Original retained",
         ));
     }
     Ok(FlatAnimation::Infinite {
         frames: timeline.frames.len(),
-        frame_ticks: u64::from(milliseconds),
-        timescale: 1000,
+        frame_ticks: delay.ticks,
+        timescale: delay.scale,
     })
 }
 
@@ -341,9 +386,9 @@ fn encode_animation(source: &Path, output: &Path, target: Target, work: &Path) -
             Some(n) => writer.set_repeat(Repeat::Finite(u16::try_from(n)?))?,
         }
         for (i, f) in expected.frames.iter().enumerate() {
-            if f.milliseconds % 10 != 0 || u16::try_from(f.milliseconds / 10).is_err() {
+            let Some(ticks) = f.delay.at(100).and_then(|v| u16::try_from(v).ok()) else {
                 return Err(KeepSource("GIF cannot represent this frame delay").into());
-            }
+            };
             let pixels = image::open(png_frame(work, i))?.to_rgba8();
             let mut palette = std::collections::BTreeSet::new();
             if pixels.pixels().iter().any(|pixel| {
@@ -359,11 +404,20 @@ fn encode_animation(source: &Path, output: &Path, target: Target, work: &Path) -
                 pixels,
                 0,
                 0,
-                image::Delay::from_millis(f.milliseconds),
+                image::Delay::from_millis(u32::from(ticks) * 10),
             ))?;
         }
     } else {
         // Both inter-frame prediction and independently coded frames can win losslessly.
+        let scale = expected.frames.iter().try_fold(1_u64, |scale, f| {
+            let d = f.delay.scale;
+            (scale / gcd(scale, d))
+                .checked_mul(d)
+                .filter(|v| i32::try_from(*v).is_ok())
+                .ok_or(KeepSource(
+                    "AVIF cannot represent the complete animation time base",
+                ))
+        })?;
         let independent = work.join("all-keyframes.avif");
         for (interval, path) in [("0", output), ("1", independent.as_path())] {
             let mut cmd = tool("avifenc")?;
@@ -373,7 +427,7 @@ fn encode_animation(source: &Path, output: &Path, target: Target, work: &Path) -
                 "2",
                 "--lossless",
                 "--timescale",
-                "1000",
+                &scale.to_string(),
                 "--cicp",
                 "1/13/0",
                 "--repetition-count",
@@ -385,7 +439,13 @@ fn encode_animation(source: &Path, output: &Path, target: Target, work: &Path) -
             );
             for (i, f) in expected.frames.iter().enumerate() {
                 cmd.arg("--duration")
-                    .arg(f.milliseconds.to_string())
+                    .arg(
+                        f.delay
+                            .at(scale)
+                            .filter(|v| i32::try_from(*v).is_ok())
+                            .ok_or(KeepSource("AVIF cannot represent this frame duration"))?
+                            .to_string(),
+                    )
                     .arg(png_frame(work, i));
             }
             run(cmd.arg("-o").arg(path), "lossless AVIF sequence encoding")?;
@@ -553,16 +613,9 @@ fn avif_timeline(path: &Path, work: &Path, source: bool) -> Result<Timeline> {
         next_pts = pts
             .checked_add(duration)
             .context("AVIF timestamp overflow")?;
-        let ms = duration
-            .checked_mul(1000)
-            .context("AVIF frame duration overflow")?;
-        ensure!(
-            ms % timescale == 0,
-            "AVIF frame delay is not representable in milliseconds"
-        );
         let decoded = work.join(format!("decoded-{i:010}.png"));
         let pixels = image::open(&decoded)?.into_rgba8();
-        frames.push(display_frame(&pixels, u32::try_from(ms / timescale)?));
+        frames.push(display_frame(&pixels, FrameTime::new(duration, timescale)?));
         if source {
             fs::rename(decoded, png_frame(work, i))?;
         }
@@ -1364,7 +1417,7 @@ mod tests {
         apng_at_depth(alpha, 8)
     }
 
-    fn apng_at_depth(alpha: u8, depth: u8) -> Result<Vec<u8>> {
+    pub(super) fn apng_at_depth(alpha: u8, depth: u8) -> Result<Vec<u8>> {
         use flate2::write::ZlibEncoder;
         use std::io::Write as _;
         let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
@@ -1485,6 +1538,52 @@ mod tests {
     }
 
     #[test]
+    fn fractional_animation_preserves_transparency_timing_and_sidecar() -> Result<()> {
+        use crate::conversion_types::{ConversionConfig, TargetVideoFormat};
+        let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)?;
+        let input = dir.path().join("input.png");
+        let mut bytes = synthetic_apng(128)?;
+        bytes[81..85].copy_from_slice(&[0, 1, 0, 24]);
+        let crc = crc32fast::hash(&bytes[57..87]);
+        bytes[87..91].copy_from_slice(&crc.to_be_bytes());
+        fs::write(&input, &bytes)?;
+        let expected = animation(&input, ImageFormat::Png, |_, _| Ok(()))?;
+        assert_eq!(expected.frames[0].delay, FrameTime::new(1, 24)?);
+        assert_eq!(expected.frames[0].delay.at(1000), None);
+        assert_eq!(expected.frames[1].delay.at(1000), Some(70));
+        if ["avifenc", "avifdec"]
+            .iter()
+            .all(|name| crate::common_utils::resolve_tool_path(name).is_some())
+        {
+            let work = tempfile::tempdir_in(dir.path())?;
+            let avif = work.path().join("animated.avif");
+            encode_animation(&input, &avif, Target::Avif, work.path())?;
+            verify_animation(&expected, &avif, Target::Avif, work.path())?;
+        }
+        if crate::common_utils::resolve_tool_path("exiftool").is_none() {
+            return Ok(());
+        }
+        let packet = input.with_extension("xmp");
+        let xml = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Label="Synthetic"/></rdf:RDF></x:xmpmeta>"#;
+        fs::write(&packet, xml)?;
+        let config = ConversionConfig {
+            output_dir: Some(dir.path().join("delivered")),
+            ..Default::default()
+        };
+        let result =
+            advanced::repack_animation(&input, &config)?.context("Missing APNG delivery")?;
+        assert_eq!(result.strategy.target, TargetVideoFormat::Apng);
+        let output = Path::new(&result.output_path);
+        super::super::special_media::verify_delivery(&input, output, false)?;
+        let actual = animation(output, ImageFormat::Png, |_, _| Ok(()))?;
+        assert!(expected.frames == actual.frames && expected.repeats == actual.repeats);
+        fs::write(&packet, [xml.as_slice(), b" "].concat())?;
+        assert!(super::super::special_media::verify_delivery(&input, output, false).is_err());
+        assert_eq!(fs::read(input)?, bytes);
+        Ok(())
+    }
+
+    #[test]
     fn archive_verifies_finite_apng_loops_and_refuses_unrepresentable_alpha() -> Result<()> {
         if crate::common_utils::resolve_tool_path("exiftool").is_none() {
             return Ok(());
@@ -1498,7 +1597,7 @@ mod tests {
         let actual = animation(&output, ImageFormat::Gif, |_, _| Ok(()))?;
         assert_eq!(actual.repeats, Some(2));
         assert_eq!(actual.frames.len(), 2);
-        assert_eq!(actual.frames[1].milliseconds, 70);
+        assert_eq!(actual.frames[1].delay.at(1000), Some(70));
         fs::write(&input, synthetic_apng(128)?)?;
         let rejected = dir.path().join("invalid.gif");
         assert!(!deliver_local(&input, &rejected, Target::Gif)?);

@@ -10,6 +10,8 @@ use std::{fs, path::Path};
 pub const ORIGINAL: &str = "Verified VID original delivered without transcoding";
 pub const REMUX: &str = "Verified hvc1 stream copy to MOV";
 pub const LOSSLESS: &str = "Sample-exact lossless HEVC MOV";
+const ANIMATION: &str =
+    "Lossless animation repack with original color, alpha, timing and loop controls";
 
 /// Compare decoded video samples, audio and timestamps, independent of encoder flags.
 /// # Errors
@@ -121,14 +123,43 @@ pub(crate) fn merge_gif(
 pub fn deliver(
     input: &Path,
     config: &ConversionConfig,
-    mut kind: FormatKind,
+    kind: FormatKind,
     lossless: bool,
 ) -> Result<Option<ConversionOutput>> {
     ensure!(
         !crate::delivery_codec_strategy::exclude_regular(),
         "Regular VID route excluded"
     );
+    deliver_kind(input, config, kind, lossless)
+}
+
+/// Optimize the existing animation only when flat conversion cannot prove playback.
+/// # Errors
+/// Rejects ambiguous metadata, changed inputs and incomplete publication.
+pub fn repack_animation(
+    input: &Path,
+    config: &ConversionConfig,
+) -> Result<Option<ConversionOutput>> {
+    let kind = super::detect_regular_file_format(input)?;
+    if !super::is_animation(input, kind)?
+        || super::super::special_media::advanced_original_only(input)?.is_some()
+    {
+        return Ok(None);
+    }
+    deliver_kind(input, config, kind, false)
+}
+
+fn deliver_kind(
+    input: &Path,
+    config: &ConversionConfig,
+    mut kind: FormatKind,
+    lossless: bool,
+) -> Result<Option<ConversionOutput>> {
+    let animation = matches!(kind, FormatKind::Png | FormatKind::WebP);
     let policy = crate::delivery_codec_strategy::advanced_regular_policy();
+    if animation && !policy.special_media {
+        return Ok(None);
+    }
     let root = if let Some(root) = config.output_dir.as_deref() {
         root
     } else if config.in_place() || lossless {
@@ -165,12 +196,34 @@ pub fn deliver(
         && kind == FormatKind::Mp4
         && !root.join(relative.with_extension("mov")).try_exists()?
         && (policy.special_media || !crate::ffprobe::probe_presentation(input)?.0.is_hdr());
-    let work = (lossless || remux || xmp.is_some())
+    let work = (animation || lossless || remux || xmp.is_some())
         .then(tempfile::tempdir)
         .transpose()?;
     let mut prepared = None;
     let mut reason = ORIGINAL;
-    if let Some(work) = &work {
+    if let Some(work) = &work
+        && animation
+    {
+        let path = work.path().join(if kind == FormatKind::Png {
+            "candidate.png"
+        } else {
+            "candidate.webp"
+        });
+        if !super::repack::prepare(kind, input, &path, xmp.as_ref())? {
+            return Ok(None);
+        }
+        lossless_mov::preserve_filesystem(input, &path)?;
+        let candidate = FinalInputObservation::capture(&path)?;
+        tracing::info!(
+            ?kind,
+            source_bytes = source.metadata().len(),
+            output_bytes = candidate.metadata().len(),
+            embedded_xmp = xmp.is_some(),
+            "Verified original animation controls and lossless frame data"
+        );
+        prepared = Some(candidate);
+        reason = ANIMATION;
+    } else if let Some(work) = &work {
         let path = work.path().join("candidate.mov");
         let hash = if lossless {
             let Some(hash) =
@@ -225,6 +278,8 @@ pub fn deliver(
         }
     }
     let (target, ext) = match kind {
+        FormatKind::Png => (TargetVideoFormat::Apng, "png"),
+        FormatKind::WebP => (TargetVideoFormat::AnimatedWebP, "webp"),
         FormatKind::Gif => (TargetVideoFormat::Gif, "gif"),
         FormatKind::Mov => (TargetVideoFormat::HevcMov, "mov"),
         FormatKind::Mp4 => (TargetVideoFormat::HevcMp4, "mp4"),
@@ -261,7 +316,9 @@ pub fn deliver(
     }
     source.verify_unchanged()?;
     if config.should_delete_original() {
-        if source.blake3() != delivered.blake3() {
+        if animation {
+            super::super::special_media::verify_delivery(input, &output, false)?;
+        } else if source.blake3() != delivered.blake3() {
             verify(&source, &delivered)?;
         }
         ensure!(
@@ -279,7 +336,7 @@ pub fn deliver(
             target,
             reason: reason.into(),
             command: String::new(),
-            preserve_audio: kind != FormatKind::Gif,
+            preserve_audio: !animation && kind != FormatKind::Gif,
             crf: 0.0,
             lossless: true,
         },

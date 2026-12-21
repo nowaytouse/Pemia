@@ -1010,6 +1010,7 @@ fn delivery_filename(
             TargetVideoFormat::VvcMp4 => "_vvc",
             TargetVideoFormat::Ffv1Mkv => "_ffv1",
             TargetVideoFormat::Gif => "_gif",
+            TargetVideoFormat::Apng | TargetVideoFormat::AnimatedWebP => "_pemia",
             TargetVideoFormat::Ignored | TargetVideoFormat::Skip => "",
         }
     } else {
@@ -1356,7 +1357,12 @@ pub fn auto_convert_with_cache(
 
     // Short clips may over-report frame_count on first pass; refresh sparse structural signals
     // before static isolation.
-    if detection.pkt_sizes.len() < 3 || detection.pts_deltas.len() < 3 {
+    // Sparse video probes must not overwrite a native animation frame count.
+    if !matches!(
+        detected_input_format,
+        DetectedFormat::PNG | DetectedFormat::WebP
+    ) && (detection.pkt_sizes.len() < 3 || detection.pts_deltas.len() < 3)
+    {
         detection = crate::detection_api::detect_video_with_cache(input, cache).map_err(|err| {
             let message = format!(
                 "static isolation structural refresh failed for {}: {err}",
@@ -1407,6 +1413,28 @@ pub fn auto_convert_with_cache(
 
     let playback = flat_animation_playback(input)
         .map_err(|e| VidQualityError::ConversionError(e.to_string()))?;
+    if matches!(
+        detected_input_format,
+        DetectedFormat::PNG | DetectedFormat::WebP
+    ) && !matches!(playback, FlatAnimation::Other)
+        && (playback.retention().is_some()
+            || (config.apple_compat() && playback.gif_delay_ms().is_none()))
+    {
+        if !foundation::delivery_codec_strategy::advanced_regular_policy().special_media {
+            return keep_original("Special media processing disabled. Animation retained");
+        }
+        if let Some(result) =
+            foundation::image::vid_delivery::advanced::repack_animation(input, config)?
+        {
+            return Ok(result);
+        }
+        let reason = playback
+            .retention()
+            .unwrap_or("GIF cannot represent this frame delay");
+        return keep_original(&format!(
+            "{reason}. No smaller verified animation in the original format"
+        ));
+    }
     if let Some(reason) = playback.retention() {
         return keep_original(reason);
     }
@@ -1644,9 +1672,9 @@ pub fn auto_convert_with_cache(
             }
             (std::fs::metadata(&temp_path)?.len(), 0.0, 0, None)
         }
-        TargetVideoFormat::Ignored => {
+        TargetVideoFormat::Ignored | TargetVideoFormat::Apng | TargetVideoFormat::AnimatedWebP => {
             return Err(VidQualityError::GeneralError(
-                "Unexpected Ignored target reached in conversion flow".to_string(),
+                "Unexpected non-video target reached in video encoding".to_string(),
             ));
         }
         TargetVideoFormat::HevcLosslessMkv => {

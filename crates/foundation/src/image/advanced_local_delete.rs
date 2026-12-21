@@ -258,13 +258,13 @@ pub(super) fn prepare_locked<'a>(
             "a VID repair cannot be a byte copy"
         );
         if source_proof.blake3() != output_proof.blake3() {
+            use super::special_media::ReplacementProof;
             use crate::image::format_detect::FormatKind;
-            if repair
+            let proof = if repair
                 && matches!(
                     crate::format_detect::detect_regular_file_format(&delivered)?,
                     FormatKind::Mov | FormatKind::Mp4
-                )
-            {
+                ) {
                 // The damaged audio packet cannot pass a generic decode. The repair proof
                 // below compares the exact bitstream change and all decoded samples.
                 if let Some(packet) = index.find(&input)?
@@ -272,9 +272,10 @@ pub(super) fn prepare_locked<'a>(
                 {
                     bail!("XMP sidecar declares special media: {reason}");
                 }
+                ReplacementProof::Presentation
             } else {
-                super::special_media::verify_indexed_replacement(&input, &delivered, &index)?;
-            }
+                super::special_media::verify_indexed_replacement(&input, &delivered, &index)?
+            };
             if repair {
                 crate::gif_recovery::Destination::for_photos(marker.photos_library_path.is_some())
                     .verify_video_repair(&source_proof, &output_proof)?;
@@ -292,7 +293,7 @@ pub(super) fn prepare_locked<'a>(
                 FormatKind::Mov | FormatKind::Mp4 | FormatKind::Gif | FormatKind::Mkv
             ) {
                 super::vid_delivery::advanced::verify(&source_proof, &output_proof)?;
-            } else {
+            } else if !matches!(proof, ReplacementProof::ExactAnimation) {
                 verify_extra(&input, &delivered).context(
                     "no strict source deletion proof for this conversion; source retained",
                 )?;

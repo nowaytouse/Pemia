@@ -18,6 +18,8 @@ pub enum TargetVideoFormat {
     /// domain.
     Ignored,
     Skip,
+    Apng,
+    AnimatedWebP,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -85,6 +87,8 @@ impl TargetVideoFormat {
             Self::HevcMov => "MOV",
             Self::Av1Mp4 | Self::Av2Mp4 | Self::VvcMp4 | Self::HevcMp4 => "MP4",
             Self::Gif => "GIF",
+            Self::Apng => "PNG",
+            Self::AnimatedWebP => "WEBP",
             Self::Ignored | Self::Skip => "",
         }
     }
@@ -97,6 +101,8 @@ impl TargetVideoFormat {
             Self::Av2Mp4 => "AV2 MP4 (Experimental)",
             Self::VvcMp4 => "VVC MP4 (H.266)",
             Self::Gif => "GIF (Loop Asset)",
+            Self::Apng => "APNG (lossless repack)",
+            Self::AnimatedWebP => "Animated WebP (lossless repack)",
             Self::HevcLosslessMkv => "HEVC Lossless MKV (Archival)",
             Self::HevcMov => "HEVC MOV (Apple Compatible)",
             Self::HevcMp4 => "HEVC MP4 (High Quality)",

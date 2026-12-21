@@ -2025,7 +2025,7 @@ pub fn commit_temp_to_output_with_metadata_checked(
             if let Some(source) = original
                 && temp != output
             {
-                crate::ffprobe::align_staged_matrix(source, candidate)?;
+                crate::ffprobe::align_staged_presentation(source, candidate)?;
             }
             prepare_output_metadata(candidate, original, pixel_audit_already_done, false)?;
             if let Some(source) = original {

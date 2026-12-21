@@ -65,9 +65,10 @@ pub mod webp {
     use std::path::Path;
 
     #[derive(Clone, Copy)]
-    struct RiffChunk<'a> {
-        id: [u8; 4],
-        payload: &'a [u8],
+    pub(crate) struct RiffChunk<'a> {
+        pub(crate) id: [u8; 4],
+        pub(crate) payload: &'a [u8],
+        encoded: &'a [u8],
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -79,8 +80,13 @@ pub mod webp {
     impl FrameCodec {
         // Check the payload independently of the enclosing FourCC. A mislabeled
         // frame or a nested RIFF cannot prove a lossless animation.
-        fn matches_frame(self, data: &[u8], width: u32, height: u32) -> bool {
-            let Some(features) = ::webp::BitstreamFeatures::new(data) else {
+        fn matches_frame(self, chunk: RiffChunk<'_>, width: u32, height: u32) -> bool {
+            let data = chunk.payload;
+            // Libwebp needs 12 probe bytes even for an 8-byte transparent VP8L frame.
+            let short = self == Self::Lossless && data.len() < 12;
+            let Some(features) =
+                ::webp::BitstreamFeatures::new(if short { chunk.encoded } else { data })
+            else {
                 return false;
             };
             if features.has_animation() || (features.width(), features.height()) != (width, height)
@@ -92,14 +98,18 @@ pub mod webp {
                     data.len() > 10 && data[3..6] == [0x9d, 1, 0x2a]
                 }
                 (Self::Lossless, Some(::webp::BitstreamFormat::Lossless)) => {
-                    data.len() > 5 && data[0] == 0x2f
+                    data.len() > 5
+                        && data[0] == 0x2f
+                        && (!short
+                            || (u64::from(width) * u64::from(height) <= 16 * 1024 * 1024
+                                && ::webp::Decoder::new(chunk.encoded).decode().is_some()))
                 }
                 _ => false,
             }
         }
     }
 
-    fn parse_chunk<'a>(
+    pub(crate) fn parse_chunk<'a>(
         data: &'a [u8],
         pos: usize,
         end: usize,
@@ -157,6 +167,7 @@ pub mod webp {
             RiffChunk {
                 id,
                 payload: &data[payload_start..payload_end],
+                encoded: &data[pos..next],
             },
             next,
         ))
@@ -294,7 +305,7 @@ pub mod webp {
                         "WebP ANMF: conflicting frame bitstreams",
                     ));
                 }
-                if canvas.is_some() && !candidate.matches_frame(chunk.payload, width, height) {
+                if canvas.is_some() && !candidate.matches_frame(chunk, width, height) {
                     return Err(ImgQualityError::analysis_error(
                         "WebP ANMF: codec or geometry does not match the compressed frame",
                     ));
@@ -554,7 +565,7 @@ pub mod webp {
                 b"ANIM" | b"ANMF" => return detect_webp_animation_is_lossless(data),
                 _ => continue,
             };
-            if canvas.is_some_and(|(w, h)| !frame_codec.matches_frame(chunk.payload, w, h)) {
+            if canvas.is_some_and(|(w, h)| !frame_codec.matches_frame(chunk, w, h)) {
                 return Err(ImgQualityError::analysis_error(
                     "WebP: image payload disagrees with canvas",
                 ));
@@ -2365,6 +2376,20 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn transparent_webp_fragment_shorter_than_native_probe_still_requires_decoding() {
+        let tiny = ::webp::Encoder::from_rgba(&[0; 48 * 48 * 4], 48, 48).encode_lossless();
+        let mut data = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\x10\0\0\0\x2f\0\0\x2f\0\0".to_vec();
+        data.extend_from_slice(&tiny[12..]);
+        let size = u32::try_from(data.len() - 8).unwrap();
+        data[4..8].copy_from_slice(&size.to_le_bytes());
+        assert!(webp::is_lossless_from_bytes(&data).unwrap());
+        data.truncate(44);
+        data[4..8].copy_from_slice(&36_u32.to_le_bytes());
+        data[34..38].copy_from_slice(&6_u32.to_le_bytes());
+        assert!(webp::is_lossless_from_bytes(&data).is_err());
+    }
 
     #[test]
     fn webp_compression_requires_matching_native_codec() -> crate::unified_error::Result<()> {

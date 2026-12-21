@@ -67,6 +67,7 @@ struct PipelineToolSnapshot {
 }
 
 fn parse_file_route(payload: &str) -> Option<serde_json::Value> {
+    use foundation::conversion_types::TargetVideoFormat;
     if payload.len() > 1024 {
         return None;
     }
@@ -85,19 +86,11 @@ fn parse_file_route(payload: &str) -> Option<serde_json::Value> {
     let target = fields.get("target")?;
     if !target.is_null()
         && (route != "encoded"
-            || !target.as_str().is_some_and(|name| {
-                matches!(
-                    name,
-                    "Ffv1Mkv"
-                        | "Av1Mp4"
-                        | "Av2Mp4"
-                        | "VvcMp4"
-                        | "Gif"
-                        | "HevcLosslessMkv"
-                        | "HevcMov"
-                        | "HevcMp4"
-                )
-            }))
+            || !target.is_string()
+            || matches!(
+                TargetVideoFormat::deserialize(target),
+                Err(_) | Ok(TargetVideoFormat::Ignored | TargetVideoFormat::Skip)
+            ))
     {
         return None;
     }
@@ -1945,6 +1938,15 @@ mod tests {
             parse_file_route(r#"{"route":"encoded","target":"HevcMov","final_crf":19.0}"#)
                 .is_some()
         );
+        for (name, valid) in [
+            ("Apng", true),
+            ("AnimatedWebP", true),
+            ("Skip", false),
+            ("Ignored", false),
+        ] {
+            let payload = serde_json::json!({"route":"encoded","target":name,"final_crf":null});
+            assert_eq!(parse_file_route(&payload.to_string()).is_some(), valid);
+        }
         assert!(
             parse_file_route(r#"{"route":"encoded","target":"/private/name","final_crf":19.0}"#)
                 .is_none()
