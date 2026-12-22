@@ -1,4 +1,8 @@
 fn main() -> Result<(), Box<dyn core::error::Error>> {
+    // Test generators and their outputs are not inputs to the linker setup.
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=MFB_HOME_ROOT");
+    println!("cargo:rerun-if-env-changed=HOME");
     // macOS Homebrew and Linker Workarounds
     if cfg!(target_os = "macos") {
         let manifest_dir = match std::env::var("CARGO_MANIFEST_DIR") {
