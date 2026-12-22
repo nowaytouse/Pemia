@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[4]
 # Each selector must reach at least one Rust test. Renames must not silently
 # drop coverage. Use only fixtures with local storage and simulated Photos.
 CUSTODY = [
+    "png_profile_crc_repair_needs_both_checksums",
     "gif_repair_",
     "gif_recovery_submits",
     "aac_recovery_submits",
@@ -40,6 +41,8 @@ PLAYBACK = [
     "video_explorer::precheck::tests",
     "vp8_needs_the_entire_track",
     "measured_finalists",
+    "oversize_probe_does_not_force",
+    "standalone_features_match_default",
     "apng_repack_",
     "vp8_decoded_color_survives",
     "synthetic_native_ramp",

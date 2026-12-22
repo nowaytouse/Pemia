@@ -12,6 +12,9 @@ mod temporal;
 
 pub(super) use temporal::{final_quality_pair, spatial_check};
 
+// An empty model avoids computing the default VMAF score alongside a standalone feature.
+const LIBVMAF_FEATURE_ONLY: &str = "libvmaf=model=:feature=name=";
+
 fn common_even_metric_dimensions(
     input_width: u32,
     input_height: u32,
@@ -228,8 +231,8 @@ fn calculate_ms_ssim_channel_sampled(
     let filter = format!(
         "[0:v]{sample_filter}scale={target_width}:{target_height}:flags=bicubic,format=yuv420p,\
          extractplanes={channel}[c0];[1:v]{sample_filter}scale={target_width}:{target_height}:\
-         flags=bicubic,format=yuv420p,extractplanes={channel}[c1];[c0][c1]libvmaf=feature='\
-         name=float_ms_ssim':log_fmt=json:log_path=/dev/stdout",
+         flags=bicubic,format=yuv420p,extractplanes={channel}[c1];\
+         [c0][c1]{LIBVMAF_FEATURE_ONLY}float_ms_ssim:log_fmt=json:log_path=/dev/stdout",
     );
 
     let result = crate::ffmpeg_builder::FfmpegBuilder::new()
@@ -328,7 +331,7 @@ pub fn calculate_ms_ssim(input: &Path, output: &Path) -> anyhow::Result<Option<f
         .arg(format!(
             "[0:v]scale={target_width}:{target_height}:flags=bicubic,format=yuv420p[ref];[1:\
              v]scale={target_width}:{target_height}:flags=bicubic,format=yuv420p[dis];\
-             [ref][dis]libvmaf=log_path=/dev/stdout:log_fmt=json:feature='name=float_ms_ssim'",
+             [ref][dis]{LIBVMAF_FEATURE_ONLY}float_ms_ssim:log_fmt=json:log_path=/dev/stdout",
         ))
         .arg("-f")
         .arg("null")
@@ -853,7 +856,7 @@ fn measure_cambi(
     // CAMBI needs no reference. Split one native decode for libvmaf's two
     // inputs without resizing or quantizing high-bit-depth video to 8 bits.
     let filter_complex = format!(
-        "{prefix}split[ref][dist];[dist][ref]libvmaf=feature=name=cambi:n_threads={nt}:\
+        "{prefix}split[ref][dist];[dist][ref]{LIBVMAF_FEATURE_ONLY}cambi:n_threads={nt}:\
          n_subsample={ns}:log_fmt=json:log_path=/dev/stdout",
         nt = num_cpus_capped(),
         ns = sample_rate.max(1),
@@ -1284,6 +1287,54 @@ mod tests {
         assert!(parse_cambi_observation(shifted, Some(1)).is_err());
         assert!(positive_change(&[], &[]).is_err());
         assert!(positive_change(&[0.0, 0.0], &[0.0]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libvmaf CAMBI and MS-SSIM"]
+    fn standalone_features_match_default_model_samples() -> anyhow::Result<()> {
+        for (feature, format, rate) in
+            [("cambi", "yuv420p10le", 3), ("float_ms_ssim", "yuv420p", 1)]
+        {
+            let measure = |filter: &str| -> anyhow::Result<serde_json::Value> {
+                let out = std::process::Command::new("ffmpeg")
+                    .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"])
+                    .arg(format!("testsrc2=s=320x180:r=7:d=1,format={format}"))
+                    .arg("-filter_complex")
+                    .arg(format!(
+                        "[0:v]split[r][d];[d]boxblur=1:1[dis];[dis][r]{filter}{feature}:\
+                         n_subsample={rate}:log_fmt=json:log_path=/dev/stdout"
+                    ))
+                    .args(["-f", "null", "-"])
+                    .output()?;
+                anyhow::ensure!(
+                    out.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                Ok(serde_json::from_slice(&out.stdout)?)
+            };
+            let baseline = measure("libvmaf=feature=name=")?;
+            let standalone = measure(LIBVMAF_FEATURE_ONLY)?;
+            assert!(baseline["pooled_metrics"]["vmaf"]["mean"].is_number());
+            assert!(standalone["pooled_metrics"].get("vmaf").is_none());
+            assert_eq!(
+                standalone["pooled_metrics"][feature],
+                baseline["pooled_metrics"][feature]
+            );
+            let frames = standalone["frames"]
+                .as_array()
+                .ok_or_else(|| anyhow::anyhow!("Missing per-frame {feature} scores"))?;
+            assert_eq!(frames.len(), 7_usize.div_ceil(rate));
+            for (i, frame) in frames.iter().enumerate() {
+                assert_eq!(frame["frameNum"], i * rate);
+                assert!(frame["metrics"][feature].is_number());
+                assert_eq!(
+                    frame["metrics"][feature],
+                    baseline["frames"][i]["metrics"][feature]
+                );
+            }
+        }
         Ok(())
     }
 

@@ -734,12 +734,31 @@ pub struct RunFeatures {
     merge_xmp: bool,
     special_media: bool,
     extended_search: bool,
+    #[serde(default)]
+    lossless_repair: bool,
+    #[serde(default)]
+    regular_vid_only: bool,
 }
 
-/// Recovery is an explicit, per-launch Advanced VID choice, independent of IMG fallback.
+#[must_use]
+pub fn lossless_repair() -> bool {
+    !crate::delivery_codec_strategy::exclude_regular()
+        && std::env::var_os("PEMIA_LOSSLESS_REPAIR").map_or_else(
+            || active().is_some_and(|cfg| cfg.img.fallback_policy == FallbackPolicy::Repair),
+            |value| value == "1",
+        )
+}
+
+#[must_use]
+pub fn regular_vid_only() -> bool {
+    std::env::var_os("PEMIA_REGULAR_VID_ONLY").is_some_and(|value| value == "1")
+}
+
+/// Recovery is an explicit, per-launch VID choice, independent of IMG fallback.
 #[must_use]
 pub fn advanced_vid_repair() -> bool {
-    std::env::var_os("PEMIA_ADVANCED_VID_REPAIR").is_some_and(|value| value == "1")
+    !crate::delivery_codec_strategy::exclude_regular()
+        && std::env::var_os("PEMIA_ADVANCED_VID_REPAIR").is_some_and(|value| value == "1")
 }
 
 impl RunFeatures {
@@ -753,6 +772,12 @@ impl RunFeatures {
             merge_xmp: policy.merge_xmp,
             special_media: policy.special_media,
             extended_search,
+            lossless_repair: if operation == MediaOperation::AdvancedVid {
+                policy.vid_repair
+            } else {
+                policy.lossless_repair
+            },
+            regular_vid_only: operation == MediaOperation::AdvancedVid && policy.regular_vid_only,
         }
     }
 
@@ -772,6 +797,8 @@ impl RunFeatures {
             special_media: matches!(strategy, "jxl" | "apple-vid")
                 && config.execution.special_media,
             extended_search: false,
+            lossless_repair: strategy == "jxl" && lossless_repair(),
+            regular_vid_only: false,
         }
     }
 
@@ -792,7 +819,7 @@ impl RunFeatures {
         value["repair"] = if self.operation == AdvancedImg {
             json!(config.img.fallback_policy)
         } else if self.operation == AdvancedVid {
-            json!(if advanced_vid_repair() {
+            json!(if self.lossless_repair {
                 "repair"
             } else {
                 "strict"

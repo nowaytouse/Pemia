@@ -11,8 +11,8 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use foundation::common_utils::calculate_blake3_hash;
 use foundation::image::modern_lossy_static::{
-    ModernLossyStaticCandidate, PixelInput, StaticProbe, inspect_advanced_static,
-    inspect_regular_static, supports_original_delivery, supports_pixel_encoding,
+    ModernLossyStaticCandidate, StaticProbe, inspect_advanced_static, inspect_regular_static,
+    supports_original_delivery, supports_pixel_encoding,
 };
 use img::lossless_converter::{get_output_path, verify_advanced_lossless_output};
 use std::path::Path;
@@ -119,37 +119,26 @@ pub(super) fn lossless_pixels(
     config: &AutoConvertConfig,
 ) -> Result<Option<ConversionOutput>> {
     let format = foundation::format_detect::detect_true_format(input)?;
-    let exclusive = super::exclude_regular();
-    if !supports_pixel_encoding(format)
-        || (exclusive && !matches!(format, FormatKind::Png | FormatKind::Bmp))
-    {
+    if !supports_pixel_encoding(format) || super::exclude_regular() {
         return Ok(None);
     }
     let candidate = match inspect_advanced_static(input, format)? {
-        StaticProbe::Admitted(candidate, Some(PixelInput::BmpBgrx)) => candidate,
-        StaticProbe::Admitted(candidate, Some(_)) if !exclusive => candidate,
-        StaticProbe::ProfileRepair(candidate) => {
-            if !img::lossless_converter::image_repair_allowed() {
-                // Repair is disabled. Preserve even the original checksum and
-                // keep the XMP separate, without invoking a metadata rewriter.
-                foundation::copy_original_on_skip(
+        StaticProbe::Admitted(candidate, Some(_)) => candidate,
+        StaticProbe::ProfileRepair(_) => {
+            // Preserve even the original checksum and keep XMP separate.
+            foundation::copy_original_on_skip(
+                input,
+                config.output_dir.as_deref(),
+                config.base_dir.as_deref(),
+            )?;
+            return Ok(Some(convert_result_to_output(
+                foundation::TaskResult::skipped_custom(
                     input,
-                    config.output_dir.as_deref(),
-                    config.base_dir.as_deref(),
-                )?;
-                return Ok(Some(convert_result_to_output(
-                    foundation::TaskResult::skipped_custom(
-                        input,
-                        input.metadata()?.len(),
-                        "PNG iCCP payload is intact. Enable Advanced IMG repair to correct its checksum.",
-                        "source_proof_unavailable",
-                    ),
-                )?));
-            }
-            foundation::log_detail!(
-                "Advanced IMG: verifying payload-only PNG iCCP checksum for private repair"
-            );
-            candidate
+                    input.metadata()?.len(),
+                    "PNG iCCP payload is intact. Enable lossless media repair to correct its checksum.",
+                    "source_proof_unavailable",
+                ),
+            )?));
         }
         _ => return Ok(None),
     };

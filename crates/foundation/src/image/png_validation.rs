@@ -1121,7 +1121,7 @@ pub(super) fn prepare_static_png(
 }
 
 pub(crate) const PROFILE_CRC_REPAIR: &str =
-    "PNG iCCP payload-only checksum requires Advanced IMG repair";
+    "PNG iCCP payload-only checksum requires lossless media repair";
 
 /// Rebuild only the CRC of a complete profile using a proven payload-only checksum.
 /// # Errors
@@ -1447,8 +1447,14 @@ mod tests {
     }
 
     #[test]
-    fn png_profile_crc_repair_needs_both_checksums_and_is_advanced_only() -> anyhow::Result<()> {
-        use crate::image::modern_lossy_static::{StaticProbe, inspect_regular_static};
+    fn png_profile_crc_repair_needs_both_checksums_and_opt_in() -> anyhow::Result<()> {
+        use crate::common_utils::EnvGuard;
+        use crate::image::modern_lossy_static::{PixelInput, StaticProbe, inspect_regular_static};
+        if crate::common_utils::isolated_test_process() {
+            return Ok(());
+        }
+        let _disabled = EnvGuard::set("PEMIA_LOSSLESS_REPAIR", "0");
+        let _shared = EnvGuard::set("PEMIA_ADVANCED_EXCLUDE_REGULAR", "0");
         let file = NamedTempFile::with_suffix(".png")?;
         let path = file.path();
         let (header, pixels) = ONE_BY_ONE_RGBA_PNG.split_at(33);
@@ -1476,6 +1482,23 @@ mod tests {
             inspect_regular_static(path, FormatKind::Png)?,
             StaticProbe::ProfileRepair(_)
         ));
+        let _enabled = EnvGuard::set("PEMIA_LOSSLESS_REPAIR", "1");
+        assert!(crate::probe_fast_img_lossless_static(path)?);
+        let StaticProbe::Admitted(candidate, Some(PixelInput::PngProfileCrc)) =
+            inspect_regular_static(path, FormatKind::Png)?
+        else {
+            anyhow::bail!("PNG did not enter the lossless repair route");
+        };
+        let scan =
+            crate::scan_fast_img_static_candidates(path.parent().unwrap(), &[path.to_owned()])?;
+        assert_eq!(scan.lossless_sources.get(path), Some(&candidate.blake3));
+        assert!(scan.probe_failures.is_empty() && scan.candidates.is_empty());
+        {
+            let _excluded = EnvGuard::set("PEMIA_ADVANCED_EXCLUDE_REGULAR", "1");
+            let _lossy = EnvGuard::set("PEMIA_ADVANCED_ALLOW_LOSSY", "1");
+            assert!(crate::delivery_codec_strategy::covered_by_regular(path)?);
+            assert!(crate::probe_fast_img_lossless_static(path).is_err());
+        }
         let copy = repair_profile_crc(path)?;
         assert_eq!(
             std::fs::read(copy.path())?,

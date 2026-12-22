@@ -4974,6 +4974,7 @@ fn fast_img_processing_contract(
 
     let encoding = match strategy {
         "jxl" => FastImgEncodingParameters::Jxl {
+            lossless_repair: foundation::runtime_config::lossless_repair(),
             pixel_effort_ceiling: Some(foundation::jxl_effort_policy::pixel_effort_ceiling(
                 config.img.jxl_effort,
             )),
@@ -5777,6 +5778,23 @@ fn fast_img_validate_processing_contract(
         .validate(current_strategy)
         .map_err(anyhow::Error::msg)?;
     if !saved.matches_current_settings(current) {
+        if let (
+            FastImgEncodingParameters::Jxl {
+                lossless_repair: prior,
+                ..
+            },
+            FastImgEncodingParameters::Jxl {
+                lossless_repair: requested,
+                ..
+            },
+        ) = (&saved.encoding, &current.encoding)
+            && prior != requested
+        {
+            return Err(resume_admission::SettingsError::Changed(format!(
+                "Lossless repair changed. Set it to {} on the home screen to resume, or start a separate task.",
+                if *prior { "on" } else { "off" }
+            )).into());
+        }
         if matches!(current_strategy, "jxl" | "avif")
             && (saved.fallback_policy != current.fallback_policy
                 || saved.tool_policy != current.tool_policy)
@@ -16902,6 +16920,10 @@ mod fast_img_hardening_tests {
         assert!(legacy_gif.matches_current_settings(&gif));
         assert!(!gif.matches_current_settings(&legacy_gif));
         let mut saved = serde_json::to_value(&jxl)?;
+        assert_eq!(
+            saved["encoding"].get("lossless_repair"),
+            foundation::runtime_config::lossless_repair().then_some(&serde_json::Value::Bool(true))
+        );
         saved["schema"] = serde_json::json!(1);
         saved["encoding"]
             .as_object_mut()

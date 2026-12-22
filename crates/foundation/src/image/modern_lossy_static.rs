@@ -106,8 +106,10 @@ pub fn probe_fast_img_lossless_static(path: &Path) -> Result<bool> {
 /// Only replace the encoder's input. All proofs and metadata use the original path.
 pub enum PixelInput {
     Original,
-    /// Advanced IMG can independently verify the unused zero byte in a BGRX bitmap.
+    /// Independently verify the unused zero byte in every BGRX bitmap pixel.
     BmpBgrx,
+    /// Rebuild the iCCP CRC in private staging and verify both decoded profiles.
+    PngProfileCrc,
     /// Windows bitmap sRGB color space with an explicit rendering intent.
     BmpSrgb(u32),
     NormalizedPng(tempfile::NamedTempFile),
@@ -154,11 +156,11 @@ pub fn inspect_regular_static(path: &Path, format: FormatKind) -> Result<StaticP
     Ok(decision)
 }
 
-/// Include layouts with an additional advanced-only pixel proof.
+/// Advanced IMG also supports the extra BGRX proof without enabling repair.
 /// # Errors
 /// Rejects unreadable inputs and changes during the probe.
 pub fn inspect_advanced_static(path: &Path, format: FormatKind) -> Result<StaticProbe> {
-    if format != FormatKind::Bmp {
+    if format != FormatKind::Bmp || crate::delivery_codec_strategy::exclude_regular() {
         return inspect_regular_static(path, format);
     }
     let mut live = crate::live_photo::LivePhotoScan::default();
@@ -170,7 +172,7 @@ pub fn inspect_advanced_static(path: &Path, format: FormatKind) -> Result<Static
 pub enum StaticProbe {
     OutsideScope,
     Retained(ModernRetention),
-    /// An independently checksummed PNG profile. Only advanced IMG may opt into fixing the CRC.
+    /// The PNG profile is independently checksummed, but repair is disabled.
     ProfileRepair(ModernLossyStaticCandidate),
     // Only the pixel route has an encoder input. An original need not be lossy.
     Admitted(ModernLossyStaticCandidate, Option<PixelInput>),
@@ -213,10 +215,16 @@ pub(crate) fn regular_scope(
     {
         return Ok(!live.is_live(path)?);
     }
-    Ok(matches!(
-        probe_static(path, format, true, live)?,
-        StaticProbe::Admitted(..)
-    ))
+    // Exclusion must still recognize regular repair candidates while repairs
+    // themselves are disabled. Never create a repaired copy for this check.
+    Ok(match classify_static(path, format, true, live)? {
+        StaticProbe::Admitted(_, Some(PixelInput::BmpBgrx)) | StaticProbe::ProfileRepair(_) => {
+            crate::runtime_config::lossless_repair()
+                || crate::delivery_codec_strategy::exclude_regular()
+        }
+        StaticProbe::Admitted(..) => true,
+        _ => false,
+    })
 }
 
 fn probe_static(
@@ -226,7 +234,9 @@ fn probe_static(
     live_photos: &mut crate::live_photo::LivePhotoScan,
 ) -> Result<StaticProbe> {
     match classify_static(path, format, include_lossless, live_photos)? {
-        StaticProbe::Admitted(_, Some(PixelInput::BmpBgrx)) => {
+        StaticProbe::Admitted(_, Some(PixelInput::BmpBgrx))
+            if !crate::runtime_config::lossless_repair() =>
+        {
             Ok(StaticProbe::Retained(ModernRetention::ProtectedContainer))
         }
         other => Ok(other),
@@ -276,7 +286,6 @@ fn classify_static(
     })?;
 
     let mut input = PixelInput::Original;
-    let mut profile_repair = false;
     let compression = if format == FormatKind::Gif {
         // VID owns motion and diagnoses malformed GIF streams. Never flatten them in IMG.
         let data = read_static_probe_input(path)?;
@@ -307,7 +316,7 @@ fn classify_static(
             Err(ImgQualityError::AnalysisError(reason))
                 if reason == super::png_validation::PROFILE_CRC_REPAIR =>
             {
-                profile_repair = true;
+                input = PixelInput::PngProfileCrc;
             }
             Err(error) => return Err(error),
         }
@@ -359,7 +368,9 @@ fn classify_static(
         (compression == CompressionType::Lossless).then_some(input),
     )?;
     Ok(match decision {
-        StaticProbe::Admitted(candidate, Some(_)) if profile_repair => {
+        StaticProbe::Admitted(candidate, Some(PixelInput::PngProfileCrc))
+            if !crate::runtime_config::lossless_repair() =>
+        {
             StaticProbe::ProfileRepair(candidate)
         }
         other => other,

@@ -548,10 +548,15 @@ impl RoutingPlan {
                     ("retain", "covered_by_regular_processing")
                 }
                 (ScanRoute::Video, false) if filter.accepts_video() => {
-                    ("retain", "covered_by_regular_processing")
+                    if foundation::runtime_config::regular_vid_only() {
+                        ("retain", "excluded_by_selected_media_filter")
+                    } else {
+                        ("retain", "covered_by_regular_processing")
+                    }
                 }
                 (ScanRoute::CopyOnly, _)
-                    if foundation::delivery_codec_strategy::exclude_regular() =>
+                    if foundation::delivery_codec_strategy::exclude_regular()
+                        || foundation::runtime_config::regular_vid_only() =>
                 {
                     ("retain", "non_media_source_retained_in_place")
                 }

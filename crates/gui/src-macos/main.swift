@@ -12,6 +12,8 @@ private var guiPreferences: UserDefaults { ApplicationSession.activePreferences 
 private func nativeChildEnvironment() -> [String: String] {
     var environment = ApplicationSession.current?.childEnvironment() ?? ProcessInfo.processInfo.environment
     environment.removeValue(forKey: "PEMIA_ADVANCED_PHOTOS")
+    environment.removeValue(forKey: "PEMIA_LOSSLESS_REPAIR")
+    environment.removeValue(forKey: "PEMIA_REGULAR_VID_ONLY")
     for key in ["EXCLUDE_REGULAR", "ALLOW_LOSSY", "VID_REPAIR", "MERGE_XMP", "PREFER_MOV", "SPECIAL_MEDIA", "VIDEO_QUALITY", "AV1", "RESUME", "DELETE_SOURCE", "SOURCE_ROOT", "PHOTOS_OUTPUT"] {
         environment.removeValue(forKey: "PEMIA_ADVANCED_" + key)
     }
@@ -701,6 +703,8 @@ private struct ProcessorRequest {
     var excludeRegular = false
     var allowLossy = false
     var repairGIF = false
+    var regularVidOnly = false
+    var repairImage = false
     var includeVerySlow = false
     var usesCheckpoint: Bool { operationMode.usesCheckpoint(importToPhotos: shortestPath) }
     var resume = false
@@ -752,6 +756,12 @@ private struct ProcessorRequest {
         // An empty parent explicitly selects the normal output next to the selected input.
         result["PEMIA_LOCAL_OUTPUT_PARENT"] = shortestPath || advancedPhotos ? "" : (localOutputParent ?? "")
         if advancedPhotos { result["PEMIA_ADVANCED_PHOTOS"] = "1" }
+        if regularVidOnly { result["PEMIA_REGULAR_VID_ONLY"] = "1" }
+        if operationMode == .fastImgJxl {
+            result["PEMIA_LOSSLESS_REPAIR"] = repairImage ? "1" : "0"
+        } else if operationMode == .adjacent && processingMode == .imagesOnly {
+            result["PEMIA_LOSSLESS_REPAIR"] = !excludeRegular && mediaSettings.values[.imgFallback] == "repair" ? "1" : "0"
+        }
         let advancedVideo = operationMode == .adjacent && processingMode == .videosOnly
         if operationMode == .adjacent, processingMode != .both {
             if excludeRegular { result["PEMIA_ADVANCED_EXCLUDE_REGULAR"] = "1" }
@@ -759,7 +769,7 @@ private struct ProcessorRequest {
             result["PEMIA_ADVANCED_MERGE_XMP"] = mediaSettings.mergeXmp == false ? "0" : "1"
             result["PEMIA_ADVANCED_SPECIAL_MEDIA"] = mediaSettings.specialMedia == false ? "0" : "1"
             if advancedVideo {
-                result["PEMIA_ADVANCED_VID_REPAIR"] = repairGIF ? "1" : "0"
+                result["PEMIA_ADVANCED_VID_REPAIR"] = repairGIF && !excludeRegular ? "1" : "0"
                 if allowLossy && !deleteSource {
                     result[MediaSetting.vidVmaf.flag] = mediaSettings.videoQualityJSON
                 }
@@ -787,7 +797,7 @@ private struct FastImgConflictPreview: Decodable {
                 let jpeg_effort, pixel_effort_ceiling, avif_quality, avif_speed: Int?
                 let jpeg_effort_search, quality_search, avif_metadata_policy: String?
                 let archive, allow_expert_options: Bool?
-                let prefer_mov, lossless_mov, veryslow: Bool?
+                let prefer_mov, lossless_mov, veryslow, lossless_repair: Bool?
             }
             let size_tolerance_bytes: UInt64?
             let tool_policy, fallback_policy: String
@@ -845,6 +855,7 @@ private struct FastImgConflictPreview: Decodable {
                     }
                     lines.append(localized("checkpoint.jxl", String(effort), search ?? missing,
                                            e.pixel_effort_ceiling.map(String.init) ?? missing, flag(e.archive)))
+                    lines.append(localized("option.vid_repair") + " " + flag(e.lossless_repair ?? false))
                 } else if let quality = e.avif_quality {
                     lines.append(localized("checkpoint.avif", String(quality), e.avif_speed.map(String.init) ?? missing,
                                            e.quality_search.map(setting) ?? missing, e.avif_metadata_policy ?? missing))
@@ -7165,6 +7176,7 @@ private struct RunSettings {
         let operation: Operation
         let repair: Repair
         let exclude_regular, extra_tools, merge_xmp, special_media, allow_lossy, extended_search: Bool
+        let lossless_repair, regular_vid_only: Bool?
         let size_tolerance_bytes: UInt64
         let codec: String?
         let jpeg_effort_search: String?
@@ -7180,12 +7192,13 @@ private struct RunSettings {
             func flag(_ key: String, _ on: Bool) -> String {
                 localized(key) + " " + localized(on ? "checkpoint.on" : "checkpoint.off")
             }
-            var heading = localized("runSettings.active", localized(operation.titleKey))
+            let title = regular_vid_only == true ? Operation.regular_vid.titleKey : operation.titleKey
+            var heading = localized("runSettings.active", localized(title))
             if let codec, ["hevc", "av1", "jxl", "avif"].contains(codec) {
                 heading += " · " + codec.uppercased()
             }
             var lines = [heading]
-            if operation == .advanced_img || operation == .advanced_vid {
+            if operation == .advanced_img || (operation == .advanced_vid && regular_vid_only != true) {
                 lines.append(flag("option.exclude_regular", exclude_regular))
                 lines.append(flag("option.allow_lossy", allow_lossy) + " · " + flag("option.ultimate", extended_search))
             }
@@ -7198,6 +7211,9 @@ private struct RunSettings {
                 }
                 lines.append(localized("settings.value." + repair.rawValue) + " · "
                     + localized(extra_tools ? "settings.value.fallback" : "settings.value.single"))
+                if let lossless_repair { lines.append(flag("option.vid_repair", lossless_repair)) }
+            } else if operation == .regular_img && lossless_repair != nil {
+                lines.append(flag("option.vid_repair", lossless_repair == true))
             } else if operation == .advanced_vid && repair != .not_applicable {
                 lines.append(flag("option.vid_repair", repair == .repair))
             } else {
@@ -7230,6 +7246,7 @@ private struct RunSettings {
     }
 
     struct Scope: Decodable {
+        let regular_vid_only: Bool?
         let selected, excluded, failed: UInt64
         let policy_skipped, live_photo_skipped, live_photo_planned: UInt64?
         let live_run_id: String?
@@ -7326,7 +7343,8 @@ private struct RunSettings {
             sections.append(localized("runSettings.request", initial.compactMap { $0 }.joined(separator: " · ")))
         }
         if let scope {
-            sections.append(localized("runSettings.scope", String(scope.excluded), String(scope.selected), String(scope.failed)))
+            sections.append(localized(scope.regular_vid_only == true ? "runSettings.regularVidScope" : "runSettings.scope",
+                                      String(scope.excluded), String(scope.selected), String(scope.failed)))
             if let planned = scope.live_photo_planned, planned > 0 {
                 sections.append(localized("runSettings.livePhotoPlanned", String(planned)))
             }
@@ -12049,12 +12067,16 @@ private final class AppController: NSObject, NSWindowDelegate {
         } catch { present(error) }
     }
 
+    private var regularVideoRepair: Bool {
+        selectedOperation == .fastVid && repairGIFCheck.state == .on
+    }
+
     private var selectionUsesCheckpoint: Bool {
-        selectedOperation.usesCheckpoint(importToPhotos: photosSelected)
+        !regularVideoRepair && selectedOperation.usesCheckpoint(importToPhotos: photosSelected)
     }
 
     private var supportsPreflight: Bool {
-        selectedOperation == .adjacent || selectionUsesCheckpoint
+        selectedOperation == .adjacent || regularVideoRepair || selectionUsesCheckpoint
     }
 
     private func previewFastImg(_ request: ProcessorRequest, context: String? = nil,
@@ -12514,7 +12536,7 @@ private final class AppController: NSObject, NSWindowDelegate {
     private var photosSelected: Bool { deliveryChoice.selectedSegment == 1 && canSelectPhotos }
 
     private var isFastImgPhotosSelection: Bool {
-        selectedOperation.checkpointedMedia && photosSelected
+        !regularVideoRepair && selectedOperation.checkpointedMedia && photosSelected
     }
 
     private var hasExplicitPhotosFreshSelection: Bool {
@@ -12578,8 +12600,10 @@ private final class AppController: NSObject, NSWindowDelegate {
         rehearsalButton.isHidden = !developerMode || !advancedVideoSelected || isDebugWindow
         rehearsalButton.isEnabled = configurationControlsEnabled && !targetField.stringValue.isEmpty
             && (try? request().rehearsalEnvironment) != nil
-        repairGIFCheck.isHidden = !advancedVideoSelected
-        repairGIFCheck.isEnabled = configurationControlsEnabled && advancedVideoSelected
+        let showRepair = advancedVideoSelected || selectedOperation == .fastVid || selectedOperation == .fastImgJxl
+        repairGIFCheck.isHidden = !showRepair
+        repairGIFCheck.isEnabled = configurationControlsEnabled && showRepair && excludeRegularCheck.state != .on
+        if excludeRegularCheck.state == .on { repairGIFCheck.state = .off }
         let showVerySlow = selectedOperation == .fastVid || (advancedVideoSelected
             && DeliveryProfile.saved(preferences) == .apple)
         if showVerySlow && verySlowCheck.isHidden {
@@ -12588,7 +12612,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         verySlowCheck.isHidden = !showVerySlow
         verySlowCheck.isEnabled = configurationControlsEnabled && showVerySlow
         if !showVerySlow { verySlowCheck.state = .off }
-        scopeRow?.isHidden = !advanced && !showVerySlow
+        scopeRow?.isHidden = !advanced && !showVerySlow && !showRepair
         operationRow?.isHidden = selectedOperation == .adjacent
         advancedProcessing.setEnabled([.fastImgJxl, .fastVid, .distributionVid].contains(popupOperation), forSegment: 1)
         let stickerMode = selectedOperation == .fastImgAvif
@@ -12690,17 +12714,15 @@ private final class AppController: NSObject, NSWindowDelegate {
 
     func showProcessingGuide(topic: String? = nil) {
         var context = ""
-        if selectedOperation == .adjacent {
+        if selectedOperation == .adjacent || !repairGIFCheck.isHidden {
             let option = { (key: String, button: NSButton) in
                 localized(key) + " " + localized(button.state == .on ? "checkpoint.on" : "checkpoint.off")
             }
-            var selected = [
-                localized("helpguide.\(guideTopic).title"),
-                option("option.allow_lossy", allowLossyCheck),
-                option("option.ultimate", ultimateCheck),
-                option("home.delivery.delete_source", deleteSourceCheck)
-            ]
-            if advancedVideoSelected { selected.append(option("option.vid_repair", repairGIFCheck)) }
+            var selected = [localized("helpguide.\(guideTopic).title"), option("home.delivery.delete_source", deleteSourceCheck)]
+            if selectedOperation == .adjacent {
+                selected += [option("option.allow_lossy", allowLossyCheck), option("option.ultimate", ultimateCheck)]
+            }
+            if !repairGIFCheck.isHidden { selected.append(option("option.vid_repair", repairGIFCheck)) }
             context = localized("helpguide.homeSelection", selected.joined(separator: " · "))
         }
         processingGuide.show(relativeTo: window, context: context, topic: topic ?? guideTopic)
@@ -12743,7 +12765,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         }
         metadataSafetyLabel.isHidden = key == nil
         var hints = key.map { [localized($0)] } ?? []
-        if advancedVideoSelected && repairGIFCheck.state == .on {
+        if !repairGIFCheck.isHidden && repairGIFCheck.state == .on && excludeRegularCheck.state != .on {
             hints.insert(localized("option.vid_repair.help"), at: 0)
         }
         if selectedOperation == .adjacent && excludeRegularCheck.state == .on {
@@ -12793,8 +12815,8 @@ private final class AppController: NSObject, NSWindowDelegate {
         let processing = ProcessingMode.allCases[safe: processingPopup.indexOfSelectedItem] ?? .both
         var request = ProcessorRequest(
             targetPath: targetField.stringValue,
-            processingMode: processing,
-            operationMode: selectedOperation,
+            processingMode: regularVideoRepair ? .videosOnly : processing,
+            operationMode: regularVideoRepair ? .adjacent : selectedOperation,
             backupPath: selectedOperation == .collect || selectedOperation == .compare
                 ? backupField.stringValue : nil,
             ultimate: ultimateCheck.state == .on,
@@ -12803,11 +12825,11 @@ private final class AppController: NSObject, NSWindowDelegate {
             resume: developerMode && resumeCheck.state == .on,
             fresh: isFastImgPhotosSelection ? hasExplicitPhotosFreshSelection : developerMode && freshCheck.state == .on,
             archive: false,
-            retry: developerMode && retryCheck.state == .on,
+            retry: !regularVideoRepair && developerMode && retryCheck.state == .on,
             force: developerMode && !forceCheck.isHidden && forceCheck.isEnabled && forceCheck.state == .on,
             dryRun: dryRunCheck.state == .on,
             plain: plainCheck.state == .on,
-            inPlace: selectedOperation == .adjacent && deliveryChoice.selectedSegment == 2,
+            inPlace: (selectedOperation == .adjacent || regularVideoRepair) && deliveryChoice.selectedSegment == 2,
             watch: watchCheck.state == .on,
             photosContainer: selectedPhotosContainer,
             mediaSettings: MediaSettings(preferences: preferences),
@@ -12815,13 +12837,24 @@ private final class AppController: NSObject, NSWindowDelegate {
         if canResumeConfirmedPhotosQuarantine {
             applyResumeDecision(fresh: false, to: &request, updateOptions: false)
         }
-        request.advancedPhotos = selectedOperation == .adjacent && photosSelected
+        request.advancedPhotos = request.operationMode == .adjacent && photosSelected
+        request.regularVidOnly = regularVideoRepair
+        request.repairImage = selectedOperation == .fastImgJxl && repairGIFCheck.state == .on
         request.excludeRegular = excludeRegularCheck.state == .on
         request.allowLossy = allowLossyCheck.state == .on
-        request.repairGIF = advancedVideoSelected && repairGIFCheck.state == .on
+        request.repairGIF = regularVideoRepair || (advancedVideoSelected && !request.excludeRegular && repairGIFCheck.state == .on)
         request.includeVerySlow = verySlowCheck.state == .on
-        request.saveBesideSource = selectedOperation.isFastVid && deliveryChoice.selectedSegment == 2
-        if selectedOperation.checkpointedMedia && !request.shortestPath {
+        request.saveBesideSource = !regularVideoRepair && selectedOperation.isFastVid && deliveryChoice.selectedSegment == 2
+        if regularVideoRepair {
+            // The shared delivery worker must not inherit the user's Advanced VID profile.
+            let shared = request.mediaSettings.values.filter { $0.key.isShared || $0.key.isPhotos
+                || [.mergeXmp, .specialMedia, .preferMov, .imgSizeTolerance, .imgSizeToleranceBytes].contains($0.key) }
+            request.mediaSettings = MediaSettings()
+            request.mediaSettings.values = shared
+            request.mediaSettings.videoCodec = .hevc
+            request.allowLossy = false
+            request.ultimate = false
+        } else if selectedOperation.checkpointedMedia && !request.shortestPath {
             request.regularLocalDestination = deliveryChoice.selectedSegment == 2 ? "in-place" : "adjacent"
         }
         request.deleteSource = deleteSourceCheck.isEnabled && deleteSourceCheck.state == .on
@@ -18629,6 +18662,17 @@ private final class AppController: NSObject, NSWindowDelegate {
               try request().outputEnvironment[scopeKey] == nil else {
             throw HostError(message: "Advanced scope leaked into regular processing")
         }
+        guard !repairGIFCheck.isHidden, repairGIFCheck.isEnabled,
+              try request().outputEnvironment["PEMIA_LOSSLESS_REPAIR"] == "0" else {
+            throw HostError(message: "Regular IMG repair must be opt-in")
+        }
+        repairGIFCheck.state = .on
+        optionChanged(repairGIFCheck)
+        guard try request().outputEnvironment["PEMIA_LOSSLESS_REPAIR"] == "1" else {
+            throw HostError(message: "Regular IMG repair did not reach the worker")
+        }
+        repairGIFCheck.state = .off
+        optionChanged(repairGIFCheck)
         deliveryChoice.selectedSegment = 2
         deliveryChanged()
         setDeveloperMode(true)
@@ -18654,11 +18698,13 @@ private final class AppController: NSObject, NSWindowDelegate {
         reopened.deliveryChanged()
         let scopedVideo = try reopened.request()
         let repairKey = "PEMIA_ADVANCED_VID_REPAIR"
-        guard scopedVideo.outputEnvironment[repairKey] == "0", reopened.repairGIFCheck.isEnabled,
+        guard scopedVideo.outputEnvironment[repairKey] == "0", !reopened.repairGIFCheck.isEnabled,
               reopened.repairGIFCheck.accessibilityHelp() == localized("option.vid_repair.help"),
               inPlaceImage.outputEnvironment[repairKey] == nil else {
-            throw HostError(message: "GIF recovery must be optional and specific to Advanced VID")
+            throw HostError(message: "Exclusive processing enabled lossless repair")
         }
+        reopened.excludeRegularCheck.state = .off
+        reopened.optionChanged(reopened.excludeRegularCheck)
         reopened.repairGIFCheck.state = .on
         reopened.optionChanged(reopened.repairGIFCheck)
         guard try reopened.request().outputEnvironment[repairKey] == "1",
@@ -18678,6 +18724,8 @@ private final class AppController: NSObject, NSWindowDelegate {
         reopened.configurationChanged()
         reopened.repairGIFCheck.state = .off
         reopened.optionChanged(reopened.repairGIFCheck)
+        reopened.excludeRegularCheck.state = .on
+        reopened.optionChanged(reopened.excludeRegularCheck)
         guard reopened.excludeRegularCheck.state == .on, scopedVideo.processingMode == .videosOnly,
               reopened.verySlowCheck.isEnabled, scopedVideo.outputEnvironment[lossyKey] == "0",
               reopened.guideTopic == "advancedVid", scopedVideo.mediaSettings.videoCodec == .hevc,
@@ -18706,6 +18754,17 @@ private final class AppController: NSObject, NSWindowDelegate {
               try reopened.request().shortestPath else {
             throw HostError(message: "Returning to regular processing changed media or delivery")
         }
+        reopened.repairGIFCheck.state = .on
+        reopened.optionChanged(reopened.repairGIFCheck)
+        let recovered = try reopened.request()
+        guard recovered.advancedPhotos, !recovered.allowLossy, !recovered.shortestPath,
+              recovered.outputEnvironment[repairKey] == "1",
+              recovered.outputEnvironment["PEMIA_REGULAR_VID_ONLY"] == "1",
+              try ProcessorCommand.arguments(from: recovered).contains("--videos-only") else {
+            throw HostError(message: "Regular VID recovery lost the destination or scope")
+        }
+        reopened.repairGIFCheck.state = .off
+        reopened.optionChanged(reopened.repairGIFCheck)
         guard let gifItem = operationPopup.itemArray.first(where: { ($0.representedObject as? String) == OperationMode.fastVid.rawValue }) else {
             throw HostError(message: "Missing GIF operation")
         }

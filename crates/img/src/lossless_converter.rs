@@ -672,7 +672,7 @@ fn perform_icc_d50_retry(
 ) -> std::result::Result<std::process::Output, JxlDirectEncodeError> {
     use console::style;
 
-    if !image_repair_allowed() {
+    if !image_repair_at_distance(actual_dist) {
         return original_result;
     }
     // Robustness: cjxl rejected the ICC profile (likely Capture One D50 rounding
@@ -774,7 +774,10 @@ fn try_pipeline_recovery_fallbacks(context: JxlRecoveryFallbackContext<'_>) -> F
         stderr,
         original_result,
     } = context;
-    if !options.allow_expert_options() || !image_repair_allowed() || !alternate_tools_allowed() {
+    if !options.allow_expert_options()
+        || !image_repair_at_distance(actual_dist)
+        || !alternate_tools_allowed()
+    {
         foundation::media_conversion_gate::delivery_jxl_path_fallback_audit(
             "cjxl_external_recovery_disabled",
             input,
@@ -1901,7 +1904,13 @@ fn same_semantics_retry_allowed() -> bool {
 
 #[must_use]
 pub fn image_repair_allowed() -> bool {
+    image_repair_at_distance(0.0)
+}
+
+fn image_repair_at_distance(distance: f32) -> bool {
+    use foundation::delivery_codec_strategy::{advanced_allows_lossy, exclude_regular};
     fallback_allows_repair(runtime_config::active().map(|config| config.img.fallback_policy))
+        && (!exclude_regular() || (distance > 0.0 && advanced_allows_lossy()))
 }
 
 const fn fallback_allows_same_semantics(policy: Option<FallbackPolicy>) -> bool {
@@ -2414,7 +2423,7 @@ pub fn verify_advanced_lossless_output(source: &Path, output: &Path) -> anyhow::
         anyhow::ensure!(
             matches!(
                 inspect_advanced_static(source, format)?,
-                StaticProbe::Admitted(_, Some(_)) | StaticProbe::ProfileRepair(_)
+                StaticProbe::Admitted(_, Some(_))
             ),
             foundation::UnifiedError::analysis_error("source is not a proven lossless still")
         );
@@ -3389,7 +3398,7 @@ pub fn convert_jpeg_to_jxl(
     options: &ConvertOptions,
     _color_context: Option<&ConversionColorContext>,
 ) -> Result<TaskResult> {
-    convert_jpeg_to_jxl_inner(input, options, None, None, image_repair_allowed())
+    convert_jpeg_to_jxl_at_observed(input, options, None, None)
 }
 
 pub fn convert_jpeg_to_jxl_at(
@@ -3409,17 +3418,6 @@ pub fn convert_jpeg_to_jxl_at_observed(
     options: &ConvertOptions,
     reserved_output: Option<&Path>,
     invocation: Option<&mut Option<JpegEncoderInvocation>>,
-) -> Result<TaskResult> {
-    // The regular IMG route never repairs a source to derive a display header.
-    convert_jpeg_to_jxl_inner(input, options, reserved_output, invocation, false)
-}
-
-fn convert_jpeg_to_jxl_inner(
-    input: &Path,
-    options: &ConvertOptions,
-    reserved_output: Option<&Path>,
-    invocation: Option<&mut Option<JpegEncoderInvocation>>,
-    repair_orientation: bool,
 ) -> Result<TaskResult> {
     resolved_jxl_distance_for_source(0.0, options, JxlSourceSemantics::JpegReconstruction)?;
     // Validate input file
@@ -3496,7 +3494,7 @@ fn convert_jpeg_to_jxl_inner(
         record_invocation: invocation.is_some(),
         orientation_reference: None,
     };
-    if repair_orientation
+    if runtime_config::lossless_repair()
         && let Some(bytes) =
             foundation::image_jpeg_analysis::jpeg_orientation_reference(&input_bytes)
     {
@@ -3510,7 +3508,7 @@ fn convert_jpeg_to_jxl_inner(
         file.write_all(&bytes)?;
         search.orientation_reference = Some(file);
         tracing::info!(
-            "Advanced IMG: deriving JXL orientation from a private EXIF reference with a null next-IFD offset. Exact original JPEG reconstruction remains mandatory"
+            "IMG: deriving JXL orientation from a private EXIF reference with a null next-IFD offset. Exact original JPEG reconstruction remains mandatory"
         );
     }
     let result = run_cjxl_jpeg_encode_with_plan_observed(
@@ -6288,7 +6286,9 @@ fn encode_jxl_probe_observed(
     let payload_size = run_jxl_exploration_probe_with(
         distance,
         flags.contains(ConvertFlags::ALLOW_EXPERT_OPTIONS),
-        alternate_tools_allowed(),
+        alternate_tools_allowed()
+            && (!foundation::delivery_codec_strategy::exclude_regular()
+                || image_repair_at_distance(distance)),
         &mut direct_encode,
         &mut fallback_encode,
     )?;
@@ -9442,6 +9442,18 @@ exit 1
             eprintln!("JPEG orientation repair regression requires the JPEG XL and metadata tools");
             return Ok(());
         }
+        const CHILD: &str = "PEMIA_TEST_JPEG_ORIENTATION_REPAIR";
+        if std::env::var_os(CHILD).is_none() {
+            let status = Command::new(std::env::current_exe()?)
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env("PEMIA_LOSSLESS_REPAIR", "1")
+                .env_remove("PEMIA_ADVANCED_EXCLUDE_REGULAR")
+                .status()?;
+            anyhow::ensure!(status.success(), "regular JPEG repair failed");
+            return Ok(());
+        }
+        assert!(runtime_config::lossless_repair());
         let root = tempdir()?;
         let source = root.path().join("short-ifd.jpeg");
         image::RgbImage::from_fn(192, 96, |x, y| {
@@ -9466,7 +9478,10 @@ exit 1
                 | ConvertFlags::REQUIRE_JPEG_RECONSTRUCTION,
             ..ConvertOptions::default()
         };
-        let result = convert_jpeg_to_jxl_inner(&source, &options, None, None, true)?;
+        let mut invocation = None;
+        let result =
+            convert_jpeg_to_jxl_at_observed(&source, &options, None, Some(&mut invocation))?;
+        assert!(invocation.is_some());
         assert!(result.success, "{}", result.message);
         let output = result.output_path.expect("verified JPEG conversion output");
         foundation::fast_img::verify_final_jxl_delivery_integrity(&source, Path::new(&output))?;
@@ -9853,6 +9868,33 @@ exit 1
         )));
         assert!(!fallback_allows_repair(Some(FallbackPolicy::SameSemantics)));
         assert!(fallback_allows_repair(Some(FallbackPolicy::Repair)));
+    }
+
+    #[test]
+    fn exclusive_repair_requires_an_authorized_lossy_distance() -> anyhow::Result<()> {
+        const CHILD: &str = "PEMIA_TEST_EXCLUSIVE_REPAIR";
+        if let Some(value) = std::env::var_os(CHILD) {
+            let mut config = runtime_config::RuntimeConfig::default();
+            config.img.fallback_policy = FallbackPolicy::Repair;
+            runtime_config::install(config)?;
+            assert!(!runtime_config::lossless_repair());
+            assert!(!image_repair_at_distance(0.0));
+            assert_eq!(image_repair_at_distance(0.5), value == "1");
+            return Ok(());
+        }
+        for allowed in ["0", "1"] {
+            let status = Command::new(std::env::current_exe()?)
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, allowed)
+                .env("PEMIA_LOSSLESS_REPAIR", "1")
+                .env("PEMIA_ADVANCED_EXCLUDE_REGULAR", "1")
+                .env("PEMIA_ADVANCED_ALLOW_LOSSY", allowed)
+                .env_remove("PEMIA_ADVANCED_DELETE_SOURCE")
+                .env_remove("PEMIA_VERIFY_IN_PLACE_REMOVAL")
+                .status()?;
+            anyhow::ensure!(status.success(), "exclusive repair policy failed");
+        }
+        Ok(())
     }
 
     #[cfg(unix)]

@@ -933,7 +933,7 @@ where
         }
 
         if let Some(ref output_dir) = config.output {
-            let copy_result = if exclude_regular() {
+            let copy_result = if exclude_regular() || crate::runtime_config::regular_vid_only() {
                 crate::file_copier::CopyResult::new()
             } else {
                 crate::log_info!(

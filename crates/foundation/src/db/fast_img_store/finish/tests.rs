@@ -45,6 +45,7 @@ fn fixture(root: &Path, journaled: bool) -> Result<(WorkingCopyMarker, WorkingCo
         fallback_policy: crate::runtime_config::FallbackPolicy::Strict,
         encoding: FastImgEncodingParameters::Jxl {
             pixel_effort_ceiling: None,
+            lossless_repair: false,
             jpeg_effort: 11,
             jpeg_effort_search: crate::runtime_config::JpegEffortSearch::Full,
             archive: true,

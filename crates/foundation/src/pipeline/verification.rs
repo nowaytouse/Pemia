@@ -4836,6 +4836,8 @@ pub enum FastImgEncodingParameters {
         // An absent field identifies the historical JPEG-only source admission policy.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pixel_effort_ceiling: Option<u8>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        lossless_repair: bool,
         archive: bool,
         allow_expert_options: bool,
     },
@@ -7398,6 +7400,7 @@ mod working_copy_tests {
             fallback_policy: crate::runtime_config::FallbackPolicy::Strict,
             encoding: super::FastImgEncodingParameters::Jxl {
                 pixel_effort_ceiling: None,
+                lossless_repair: false,
                 jpeg_effort: 11,
                 jpeg_effort_search: crate::runtime_config::JpegEffortSearch::Full,
                 archive: false,
@@ -7416,6 +7419,19 @@ mod working_copy_tests {
         let parsed =
             parse_marker_for_working_copy(&serde_json::to_vec(&valid).unwrap(), &wc).unwrap();
         assert_eq!(parsed.processing_contract, marker.processing_contract);
+        assert!(
+            valid
+                .pointer("/processing_contract/encoding/lossless_repair")
+                .is_none()
+        );
+        let mut repaired = valid.clone();
+        repaired["processing_contract"]["encoding"]["lossless_repair"] = true.into();
+        let repaired =
+            parse_marker_for_working_copy(&serde_json::to_vec(&repaired).unwrap(), &wc).unwrap();
+        let repaired = repaired.processing_contract.unwrap();
+        let original = parsed.processing_contract.unwrap();
+        assert!(!original.matches_current_settings(&repaired));
+        assert!(!repaired.matches_current_settings(&original));
         assert!(
             valid
                 .pointer("/processing_contract/special_media")

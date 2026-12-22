@@ -252,7 +252,9 @@ impl SourceRaster {
             _ => anyhow::bail!("unsupported lossless pixel source: {format:?}"),
         };
         let (mut color, recovered_icc) = match png_header(&path, format == FormatKind::Png) {
-            Err(error) if format == FormatKind::Png => {
+            Err(error)
+                if format == FormatKind::Png && foundation::runtime_config::lossless_repair() =>
+            {
                 let Ok(copy) = foundation::image::png_validation::repair_profile_crc(source) else {
                     return Err(error);
                 };
@@ -465,11 +467,7 @@ pub fn encode_fast_lossless_jxl(
     let before = foundation::common_utils::calculate_blake3_hash(source)?;
     let format = detect_regular_file_format(source)?;
     let (prepared, raster) = match inspect_advanced_static(source, format)? {
-        StaticProbe::Admitted(_, Some(input)) => (input, SourceRaster::read(source)?),
-        StaticProbe::ProfileRepair(_)
-            if options.flags.contains(ConvertFlags::IMAGE_PAYLOAD_ONLY)
-                && super::image_repair_allowed() =>
-        {
+        StaticProbe::Admitted(_, Some(PixelInput::PngProfileCrc)) => {
             super::record_media_repair("png_profile_crc");
             let copy = foundation::image::png_validation::repair_profile_crc(source)?;
             (
@@ -477,6 +475,7 @@ pub fn encode_fast_lossless_jxl(
                 SourceRaster::with_repaired_profile(copy)?,
             )
         }
+        StaticProbe::Admitted(_, Some(input)) => (input, SourceRaster::read(source)?),
         _ => anyhow::bail!("source lacks static lossless evidence"),
     };
     if staged_output.try_exists()? {
@@ -546,9 +545,7 @@ pub fn encode_fast_lossless_jxl(
     }
     let input = match (&pam, &prepared) {
         (Some(file), _) | (None, PixelInput::NormalizedPng(file)) => file.path(),
-        (None, PixelInput::Original | PixelInput::BmpBgrx | PixelInput::BmpSrgb(_)) => {
-            raster.path.as_path()
-        }
+        (None, _) => raster.path.as_path(),
     };
     let efforts = foundation::jxl_effort_policy::pixel_effort_candidates();
     let basis = foundation::jxl_effort_policy::JxlSizeBasis::for_conversion(options);
@@ -612,7 +609,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn advanced_bgrx_proves_reserved_bytes_and_both_row_orders() -> Result<()> {
+    fn bgrx_proves_reserved_bytes_and_both_row_orders() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("sample.bmp");
         let mut data = vec![0; 54];
@@ -630,10 +627,16 @@ mod tests {
         for height in [32i32, -32] {
             data[22..26].copy_from_slice(&height.to_le_bytes());
             fs::write(&path, &data)?;
-            assert!(!foundation::probe_fast_img_lossless_static(&path)?);
-            assert!(!foundation::delivery_codec_strategy::covered_by_regular(
-                &path
-            )?);
+            let shared = foundation::runtime_config::lossless_repair();
+            assert_eq!(foundation::probe_fast_img_lossless_static(&path)?, shared);
+            assert_eq!(
+                foundation::delivery_codec_strategy::covered_by_regular(&path)?,
+                shared || foundation::delivery_codec_strategy::exclude_regular()
+            );
+            if foundation::delivery_codec_strategy::exclude_regular() {
+                assert!(SourceRaster::read(&path).is_err());
+                continue;
+            }
             let raster = SourceRaster::read(&path)?;
             let mut pixels = image::open(raster.path)?;
             verify_bgrx(&path, &pixels)?;

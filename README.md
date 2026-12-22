@@ -21,7 +21,9 @@ Pemia is a native macOS app for optimizing photos, animations and videos. You ca
 
 Already processed a collection? In Advanced mode, **Skip files covered by regular processing** excludes files by content, even those never processed or previously failed. To retry regular failures, select those files separately and clear the exclusion. Start a new task when changing scope.
 
-In **Advanced VID**, enable **Try GIF recovery** to repair rejected animations, even when skipping regular files. Pemia compares every displayed frame and its timing before delivering the repaired GIF to your chosen folder or Photos in the same run. In-place processing adds a `.repaired.gif` copy beside the source. Photos delivery requires a separate library receipt.
+**Lossless repair** is optional and off by default. Regular IMG can verify a short JPEG orientation record, a PNG profile checksum with independent evidence, or the unused bytes in a BGRX bitmap. It still requires exact JPEG reconstruction or lossless pixel verification. Regular Apple VID and Advanced VID can repair eligible animated GIFs and MP4 audio samples. GIF recovery checks every displayed frame and its timing. AAC recovery checks decoded audio, video packets and timing. Repairs follow the selected destination and require strict verification before optional source deletion. Keep a backup if you need the damaged bytes.
+
+Keep the same repair setting to resume. VID repair uses a separate delivery record. **Skip files covered by regular processing** disables lossless repair. Allowing lossy encoding is a separate choice and always keeps the source.
 
 With special media enabled, Advanced VID can shrink APNG and animated WebP in their original formats when flattening would change timing, loops, color or transparency. It keeps lossy WebP frames intact and checks lossless frame data and any merged XMP before delivery. Frame delays are compared as exact fractions. For non-square video pixels, the container, display dimensions and every frame must agree. Preserving the display shape alone never authorizes source deletion.
 

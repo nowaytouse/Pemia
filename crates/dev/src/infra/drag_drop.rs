@@ -579,6 +579,7 @@ fn scan_content_with_options(
     let mut scan = ContentScan::default();
 
     let exclusive = foundation::delivery_codec_strategy::exclude_regular();
+    let regular_only = foundation::runtime_config::regular_vid_only();
     // The launcher applies fail-fast to the repair outcome before dispatching workers.
     let repair_video =
         filter == ProcessingFilter::VideosOnly && foundation::runtime_config::advanced_vid_repair();
@@ -653,8 +654,8 @@ fn scan_content_with_options(
         {
             probe_failure = Some("movie_aac_config_sample");
         }
-        let covered = if in_scope && exclusive {
-            match foundation::delivery_codec_strategy::regular_coverage(path, &mut live) {
+        let covered = if in_scope && (exclusive || regular_only) && probe_failure.is_none() {
+            match foundation::delivery_codec_strategy::scope_excludes(path, &mut live) {
                 Ok(covered) => covered,
                 Err(error) => {
                     foundation::batch_control::checkpoint()?;
@@ -1228,6 +1229,7 @@ pub fn sync_non_media_files(
     for entry in scan.entries.iter().filter(|entry| {
         entry.route == ScanRoute::CopyOnly
             && !foundation::delivery_codec_strategy::exclude_regular()
+            && !foundation::runtime_config::regular_vid_only()
     }) {
         let _transaction = foundation::batch_control::begin_transaction()?;
         if foundation::conversion::input_file_is_symlink(entry.source.path())? {
@@ -3788,6 +3790,7 @@ printf '%s\n' "$MFB_TEST_VERIFY_SUMMARY"
             fallback_policy: foundation::runtime_config::FallbackPolicy::Strict,
             encoding: FastImgEncodingParameters::Jxl {
                 pixel_effort_ceiling: None,
+                lossless_repair: false,
                 jpeg_effort: 11,
                 jpeg_effort_search: foundation::runtime_config::JpegEffortSearch::Full,
                 archive: true,

@@ -21,6 +21,10 @@ pub struct AdvancedRegularPolicy {
     /// Legacy checkpoints never admitted repaired GIFs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub vid_repair: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub regular_vid_only: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lossless_repair: bool,
     /// Bind resume to the original quality policy. Old records use the default limits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_quality_bits: Option<[u64; 4]>,
@@ -44,6 +48,8 @@ pub fn advanced_regular_policy() -> AdvancedRegularPolicy {
         include_veryslow: std::env::var_os("PEMIA_VID_VERYSLOW").is_some_and(|v| v == "1"),
         av1: std::env::var_os("PEMIA_ADVANCED_AV1").is_some_and(|v| v == "1"),
         vid_repair: crate::runtime_config::advanced_vid_repair(),
+        regular_vid_only: crate::runtime_config::regular_vid_only(),
+        lossless_repair: crate::runtime_config::lossless_repair(),
         video_quality_bits: crate::video_explorer::VideoQualityLimits::current()
             .ok()
             .and_then(crate::video_explorer::VideoQualityLimits::binding),
@@ -161,6 +167,20 @@ pub fn regular_probe_failure_code(error: &anyhow::Error) -> &'static str {
     crate::ffprobe::movie_failure_code(error).unwrap_or("regular_scope_probe_failed")
 }
 
+/// Both inventory and final verification must apply the same direction of the filter.
+/// # Errors
+/// Propagates uncertain media identity or pairing.
+pub fn scope_excludes(path: &Path, live: &mut LivePhotoScan) -> Result<bool> {
+    if crate::runtime_config::regular_vid_only() {
+        crate::media_conversion_gate::reject_suspected_apate_wrapper(path)?;
+        return Ok(!matches!(
+            probe_original(FastVidOriginal::AppleVid, path, true)?,
+            OriginalProbe::Eligible(_) | OriginalProbe::Lossless(_)
+        ) || live.is_live(path)?);
+    }
+    regular_coverage(path, live)
+}
+
 impl RegularScope {
     /// Filter the admitted snapshot and return outcomes for the entries removed from the queue.
     ///
@@ -171,7 +191,7 @@ impl RegularScope {
         files: &mut Vec<AdmittedMediaFile>,
         errors: crate::BatchErrorMode,
     ) -> Result<Summary> {
-        if !exclude_regular() {
+        if !exclude_regular() && !crate::runtime_config::regular_vid_only() {
             return Ok(Summary::new());
         }
         self.filter_enabled(files, errors)
@@ -196,7 +216,7 @@ impl RegularScope {
             crate::batch_control::checkpoint()?;
             file.verify_regular_file_unchanged()?;
             let path = file.path();
-            let decision = regular_coverage(path, &mut live);
+            let decision = scope_excludes(path, &mut live);
             file.verify_regular_file_unchanged()?;
             match decision {
                 Ok(true) => {
@@ -232,13 +252,17 @@ impl RegularScope {
             excluded = summary.ignored,
             failed = summary.failed,
             selected = files.len(),
-            "Advanced processing excludes regular coverage"
+            "Delivery scope applied"
         );
         Ok(summary)
     }
 
     pub fn report_exclusion(self, path: &Path) {
-        let reason = "Covered by regular processing, excluded from advanced scope";
+        let reason = if crate::runtime_config::regular_vid_only() {
+            "Outside regular VID coverage"
+        } else {
+            "Covered by regular processing, excluded from advanced scope"
+        };
         match self {
             Self::Image => crate::progress_mode::image_ignored(path, reason, Some("regular_scope")),
             Self::Video => crate::progress_mode::video_ignored(path, reason, Some("regular_scope")),

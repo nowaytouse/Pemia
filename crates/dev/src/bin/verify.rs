@@ -255,8 +255,9 @@ fn record_media_candidate(
         "media path cannot be represented in verification report"
     );
     if let InventoryOrigin::Source(live) = origin
-        && foundation::delivery_codec_strategy::exclude_regular()
-        && foundation::delivery_codec_strategy::regular_coverage(read_path, live)?
+        && (foundation::delivery_codec_strategy::exclude_regular()
+            || foundation::runtime_config::regular_vid_only())
+        && foundation::delivery_codec_strategy::scope_excludes(read_path, live)?
     {
         return Ok(());
     }
@@ -6377,6 +6378,7 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
             fallback_policy: foundation::runtime_config::FallbackPolicy::Strict,
             encoding: FastImgEncodingParameters::Jxl {
                 pixel_effort_ceiling: None,
+                lossless_repair: false,
                 jpeg_effort: 11,
                 jpeg_effort_search: foundation::runtime_config::JpegEffortSearch::Full,
                 archive: false,
@@ -6477,6 +6479,7 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
             fallback_policy: defaults.img.fallback_policy,
             encoding: FastImgEncodingParameters::Jxl {
                 pixel_effort_ceiling: None,
+                lossless_repair: false,
                 jpeg_effort: 11,
                 jpeg_effort_search: defaults.img.jpeg_effort_search,
                 archive: false,

@@ -974,7 +974,7 @@ pub fn run_with_history(
                 })
             });
             if let Some(policy) = &advanced_policy {
-                println!("[POLICY] Advanced delivery {policy}");
+                println!("[POLICY] Delivery settings {policy}");
             }
             session.append_history_event("MFB_HISTORY_CONTEXT", serde_json::json!({
                 "advanced_policy": advanced_policy,
@@ -1310,6 +1310,7 @@ mod tests {
             fallback_policy: foundation::runtime_config::FallbackPolicy::Strict,
             encoding: FastImgEncodingParameters::Jxl {
                 pixel_effort_ceiling: None,
+                lossless_repair: false,
                 jpeg_effort: 11,
                 jpeg_effort_search: foundation::runtime_config::JpegEffortSearch::Full,
                 archive: true,

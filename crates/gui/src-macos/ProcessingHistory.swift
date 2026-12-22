@@ -1689,7 +1689,8 @@ private struct HistoryConfigSnapshot: Hashable {
     let sources: String
     var features: [String: Bool] = [:]
     static let featureOptions = [("allow_lossy", "option.allow_lossy"), ("extended_search", "option.ultimate"),
-                                 ("exclude_regular", "option.exclude_regular"), ("repair_gif", "option.vid_repair")]
+                                 ("exclude_regular", "option.exclude_regular"), ("lossless_repair", "option.vid_repair"),
+                                 ("regular_vid_only", "helpguide.video.title")]
 
     var featureLines: [String] {
         Self.featureOptions.compactMap { key, title in
@@ -3248,16 +3249,20 @@ private enum HistoryStore {
             if let raw = object["features"], !(raw is NSNull) {
                 guard let features = raw as? [String: Any], let operation = features["operation"] as? String
                 else { throw HistoryParseError.invalid }
-                if operation == "advanced_img" || operation == "advanced_vid" {
-                    guard operation == "advanced_" + metadata.pipeline else { throw HistoryParseError.invalid }
-                    for (key, _) in HistoryConfigSnapshot.featureOptions where key != "repair_gif" {
+                if operation == "advanced_img" || operation == "advanced_vid" || operation == "regular_img" {
+                    guard operation == "advanced_" + metadata.pipeline || (operation == "regular_img" && metadata.pipeline == "img")
+                    else { throw HistoryParseError.invalid }
+                    for (key, _) in HistoryConfigSnapshot.featureOptions {
+                        if operation == "regular_img", key != "lossless_repair" { continue }
+                        if key == "regular_vid_only", operation != "advanced_vid" { continue }
                         guard let recorded = features[key] else { continue }
                         guard let value = recorded as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID()
                         else { throw HistoryParseError.invalid }
                         snapshot.features[key] = value.boolValue
                     }
-                    if operation == "advanced_vid", let repair = features["repair"] as? String, ["strict", "repair"].contains(repair) {
-                        snapshot.features["repair_gif"] = repair == "repair"
+                    if operation == "advanced_vid", snapshot.features["lossless_repair"] == nil,
+                       let repair = features["repair"] as? String, ["strict", "repair"].contains(repair) {
+                        snapshot.features["lossless_repair"] = repair == "repair"
                     }
                 }
             }

@@ -1179,6 +1179,13 @@ fn convert_inner(
         )?,
         _ => OriginalProbe::Outside,
     };
+    if foundation::runtime_config::regular_vid_only() && matches!(regular, OriginalProbe::Outside) {
+        return ignored_static_output(
+            input,
+            "Outside regular VID coverage",
+            Some(foundation::infra::static_logs::audit_ignore_class::VID_OUT_OF_DOMAIN),
+        );
+    }
     if matches!(regular, OriginalProbe::StaticGif) {
         return ignored_static_output(
             input,

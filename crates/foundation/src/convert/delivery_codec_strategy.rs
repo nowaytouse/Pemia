@@ -51,7 +51,7 @@ mod advanced_scope;
 pub use advanced_scope::{
     AdvancedRegularPolicy, OriginalProbe, RegularScope, advanced_allows_lossy,
     advanced_regular_policy, check_advanced_overwrite, covered_by_regular, exclude_regular,
-    probe_original, regular_coverage, regular_probe_failure_code,
+    probe_original, regular_coverage, regular_probe_failure_code, scope_excludes,
 };
 
 /// Committed default video delivery codec (HEVC).

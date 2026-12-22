@@ -458,7 +458,15 @@ fn run_ffprobe_json(path: &Path) -> Result<serde_json::Value, FFprobeError> {
 pub(super) const PRESENTATION_PACKETS: usize = 300;
 
 fn complete_vp8_inventory(json: &mut serde_json::Value) {
-    if let Ok(count) = vp8_frame_evidence(json) {
+    if let Ok((count, corrected_end)) = vp8_frame_evidence(json) {
+        if let Some(duration) = corrected_end {
+            tracing::info!(
+                frames = count,
+                duration,
+                "VP8 container ends one frame early. Using the track duration confirmed by every decoded frame. Original retained"
+            );
+            json["format"]["duration"] = duration.into();
+        }
         let video = &mut json["streams"][0];
         video["nb_frames"] = count.to_string().into();
         video["color_range"] = "tv".into();
@@ -469,7 +477,7 @@ fn complete_vp8_inventory(json: &mut serde_json::Value) {
 const VP8_UNPROVEN: &str =
     "Missing VP8 color declaration without a complete compatible frame timeline. Original retained";
 
-fn vp8_frame_evidence(json: &serde_json::Value) -> Result<u64, &'static str> {
+fn vp8_frame_evidence(json: &serde_json::Value) -> Result<(u64, Option<String>), &'static str> {
     let (Some([video]), Some(frames)) = (
         json["streams"].as_array().map(Vec::as_slice),
         json["frames"].as_array(),
@@ -523,11 +531,35 @@ fn vp8_frame_evidence(json: &serde_json::Value) -> Result<u64, &'static str> {
     }
     let time = |ms: i64| format!("{}.{:03}000", ms / 1000, ms % 1000);
     let duration = &json["format"]["duration"];
-    if *duration != time(end) {
+    let corrected_end = if *duration == time(end) {
+        None
+    } else {
         if frames
             .last()
             .and_then(|f| f["pts"].as_i64())
-            .is_some_and(|pts| *duration == time(pts))
+            .is_none_or(|pts| *duration != time(pts))
+        {
+            return Err(
+                "VP8 container duration cannot confirm the decoded frame end. Original retained",
+            );
+        }
+        // A WebM muxer can store the last PTS as the segment duration. Require
+        // independent track evidence for the final frame's entire display time.
+        let track_end = format!(
+            "{:02}:{:02}:{:02}.{:03}000000",
+            end / 3_600_000,
+            end / 60_000 % 60,
+            end / 1000 % 60,
+            end % 1000
+        );
+        if odd
+            || !crate::delivery_codec_strategy::advanced_allows_lossy()
+            || crate::runtime_config::regular_vid_only()
+            || video["tags"]["DURATION"] != track_end
+            || (!video["duration"].is_null() && video["duration"] != time(end))
+            || !frames
+                .iter()
+                .all(|f| f["duration"] == frames[0]["duration"])
         {
             return Err(if odd {
                 "VP8 container ends one frame early and dimensions are odd. Missing color declaration. Original retained"
@@ -535,10 +567,8 @@ fn vp8_frame_evidence(json: &serde_json::Value) -> Result<u64, &'static str> {
                 "VP8 container ends one frame early. Missing color declaration. Original retained"
             });
         }
-        return Err(
-            "VP8 container duration cannot confirm the decoded frame end. Original retained",
-        );
-    }
+        Some(time(end))
+    };
     if !video["duration_ts"].is_null() && video["duration_ts"] != end {
         return Err("VP8 track duration differs from the decoded frame end. Original retained");
     }
@@ -547,7 +577,7 @@ fn vp8_frame_evidence(json: &serde_json::Value) -> Result<u64, &'static str> {
             "VP8 dimensions are odd and the color declaration is missing. Original retained",
         );
     }
-    Ok(count)
+    Ok((count, corrected_end))
 }
 
 fn presentation_command(path: &Path, groups: bool) -> Command {
@@ -4400,6 +4430,10 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn vp8_decoded_color_survives_movie_delivery() -> anyhow::Result<()> {
+        use crate::common_utils::EnvGuard;
+        if crate::common_utils::isolated_test_process() {
+            return Ok(());
+        }
         let Some(ffmpeg) = crate::common_utils::resolve_tool_path("ffmpeg") else {
             return Ok(());
         };
@@ -4458,6 +4492,49 @@ mod tests {
         );
         align_staged_presentation(&source, &candidate)?;
         verified_video_pair(&source, &candidate, false)?;
+
+        // Damage only the segment duration. The independent track tag still ends at 500 ms.
+        let short = tmp.path().join("short.webm");
+        let mut bytes = std::fs::read(&source)?;
+        let element = [0x44, 0x89, 0x88];
+        let offset = bytes
+            .windows(11)
+            .position(|w| w[..3] == element && w[3..] == 500_f64.to_be_bytes())
+            .ok_or_else(|| anyhow::anyhow!("Missing WebM duration element"))?;
+        bytes[offset + 3..offset + 11].copy_from_slice(&400_f64.to_be_bytes());
+        std::fs::write(&short, &bytes)?;
+        let _regular = EnvGuard::set("PEMIA_REGULAR_VID_ONLY", "0");
+        let _strict = EnvGuard::set("PEMIA_ADVANCED_ALLOW_LOSSY", "0");
+        assert!(probe_presentation(&short)?.1.is_some());
+        let _lossy = EnvGuard::set("PEMIA_ADVANCED_ALLOW_LOSSY", "1");
+        for block in [
+            "PEMIA_ADVANCED_DELETE_SOURCE",
+            "PEMIA_VERIFY_IN_PLACE_REMOVAL",
+            "PEMIA_REGULAR_VID_ONLY",
+        ] {
+            let _guard = EnvGuard::set(block, "1");
+            assert!(probe_presentation(&short)?.1.is_some());
+        }
+        let (recovered, reason) = probe_presentation(&short)?;
+        assert_eq!(reason, None);
+        assert_eq!(
+            (recovered.frame_count, recovered.duration),
+            (Some(5), Some(0.5))
+        );
+        crate::image::special_media::verify_delivery(&short, &candidate, false)?;
+        assert_eq!(std::fs::read(&short)?, bytes);
+        let tag = b"00:00:00.500000000";
+        let index = bytes
+            .windows(tag.len())
+            .position(|w| w == tag)
+            .ok_or_else(|| anyhow::anyhow!("Missing track duration tag"))?;
+        bytes[index + 9] = b'4';
+        let conflict = tmp.path().join("conflict.webm");
+        std::fs::write(&conflict, bytes)?;
+        assert!(probe_presentation(&conflict)?.1.is_some());
+        assert!(
+            crate::image::special_media::verify_delivery(&conflict, &candidate, false).is_err()
+        );
         Ok(())
     }
 

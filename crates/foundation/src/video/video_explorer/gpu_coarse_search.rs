@@ -2455,6 +2455,24 @@ impl Finalist {
             path: destination,
         })
     }
+
+    fn restore_locator(
+        self,
+        output: &Path,
+        crf: f32,
+        payload: u64,
+        mode: AnimatedExplorationEncodeMode,
+        preset: EncoderPreset,
+    ) -> Option<RenderedCandidate> {
+        (self.product.payload == payload
+            && self.product.matches(crf, mode, preset)
+            && crate::media_conversion_gate::delivery_rename_or_audit(
+                "video_locator_restore",
+                &self.path,
+                output,
+            ))
+        .then_some(self.product)
+    }
 }
 
 fn seal_finalist(result: ExploreResult, trial: trace::Id) -> ExploreResult {
@@ -3355,6 +3373,7 @@ struct CpuFineTuneSession<'a> {
     best_crf: Option<f32>,
     best_size: Option<u64>,
     rendered_candidate: Option<RenderedCandidate>,
+    saved_locator: Option<Finalist>,
     finalist: Option<Finalist>,
     early_insight_triggered: bool,
     prefer_compat_ssim_mode: bool,
@@ -3559,6 +3578,7 @@ impl<'a> CpuFineTuneSession<'a> {
             best_crf: None,
             best_size: None,
             rendered_candidate: None,
+            saved_locator: None,
             finalist: None,
             early_insight_triggered: false,
             prefer_compat_ssim_mode: false,
@@ -3671,7 +3691,6 @@ impl<'a> CpuFineTuneSession<'a> {
     ) -> Result<u64> {
         let previous = self.rendered_candidate.filter(|prior| {
             !self.input_is_animated_image_like
-                && !self.ultimate_mode
                 && mode == AnimatedExplorationEncodeMode::FullTimeline
                 && preset == self.final_output_preset
                 && prior.mode == mode
@@ -3682,7 +3701,15 @@ impl<'a> CpuFineTuneSession<'a> {
         let saved = previous.and_then(|product| Finalist::retain(self.output, product));
         let trial = self.fine_tune_encoder.render(crf, mode, preset, phase)?;
         let size = self.measure_candidate(trial, crf, mode, preset)?;
-        if saved.is_some() && self.candidate_fits(size) {
+        // In ultimate mode a failed size probe can displace the exact Phase 5
+        // starting product. Keep it separate from the finalist comparison.
+        if self.ultimate_mode {
+            if self.candidate_fits(size) {
+                self.saved_locator = None;
+            } else if saved.is_some() {
+                self.saved_locator = saved;
+            }
+        } else if saved.is_some() && self.candidate_fits(size) {
             self.finalist = saved;
         }
         Ok(size)
@@ -5563,6 +5590,17 @@ impl<'a> CpuFineTuneSession<'a> {
         } else {
             (self.exploration_mode, self.preset)
         };
+        if let Some(saved) = self.saved_locator.take()
+            && let Some(product) = saved.restore_locator(
+                self.output,
+                final_crf,
+                final_pure_media_size,
+                settlement_mode,
+                settlement_preset,
+            )
+        {
+            self.rendered_candidate = Some(product);
+        }
         if !candidate_is_materialized(
             self.rendered_candidate,
             final_crf,
@@ -7824,6 +7862,104 @@ mod tests {
         other.output_pure_media_size = 1001;
         other.ssim = Some(0.99);
         assert_eq!(super::finalist_preference(&primary, &other), None);
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libx264 and libx265"]
+    fn oversize_probe_does_not_force_a_third_encode_at_settlement() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("source.mp4");
+        let output = dir.path().join("probe.mp4");
+        let create = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=320x180:r=8:d=1",
+                "-c:v",
+                "libx264",
+                "-crf",
+                "18",
+            ])
+            .arg(&input)
+            .status()?;
+        anyhow::ensure!(create.success());
+        let source = crate::stream_size::measure_strict_pure_media(&input)?;
+        let probe = crate::ffprobe::probe_video(&input)?;
+        let mut flags = super::FineTuneFlags::default();
+        flags.features.ultimate_mode = true;
+        let args = super::FineTuneArgs {
+            input: &input,
+            input_size: source.total_file_size,
+            input_pure_media_size: source.pure_media_size(),
+            output: &output,
+            encoder: VideoEncoder::Hevc,
+            vf_args: Vec::new(),
+            gpu_boundary_crf: 32.0,
+            min_crf: 0.0,
+            max_crf: 40.0,
+            min_ssim: crate::constants::MIN_SSIM_DEFAULT,
+            flags,
+            archive_mode: false,
+            max_threads: 2,
+            duration: 1.0,
+            probe_info: Some(&probe),
+            hdr_x265_params: None,
+            preset: EncoderPreset::Medium,
+            final_output_preset: EncoderPreset::Medium,
+        };
+        let mut tracking = super::TrackingState::default();
+        let mut session = super::CpuFineTuneSession::new(args, &mut tracking)?;
+        let fit = session.encode_cached(32.0)?;
+        assert!(session.candidate_fits(fit));
+        let original = std::fs::read(&output)?;
+        session.best_crf = Some(32.0);
+        session.best_size = Some(fit);
+        let oversize = session.encode_cached(0.0)?;
+        assert!(!session.candidate_fits(oversize));
+        assert_eq!(session.prepare_final_settlement()?, (32.0, fit, true));
+        assert_eq!(session.iterations, 2);
+        assert!(session.saved_locator.is_none() && session.finalist.is_none());
+        assert_eq!(std::fs::read(&output)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn displaced_locator_restores_only_the_matching_product() -> anyhow::Result<()> {
+        use super::AnimatedExplorationEncodeMode::{ExplorationSample, FullTimeline};
+        use std::fs;
+
+        let dir = tempfile::tempdir()?;
+        let output = dir.path().join("locator.mp4");
+        let product = super::RenderedCandidate {
+            crf: 20.8,
+            payload: 100,
+            mode: FullTimeline,
+            preset: EncoderPreset::Slow,
+            trial: super::trace::Id::default(),
+        };
+        for (crf, size, mode, preset, matches) in [
+            (20.79, 100, FullTimeline, EncoderPreset::Slow, false),
+            (20.8, 101, FullTimeline, EncoderPreset::Slow, false),
+            (20.8, 100, ExplorationSample, EncoderPreset::Slow, false),
+            (20.8, 100, FullTimeline, EncoderPreset::Slower, false),
+            (20.8, 100, FullTimeline, EncoderPreset::Slow, true),
+        ] {
+            fs::write(&output, b"fit")?;
+            let saved = super::Finalist::retain(&output, product)
+                .ok_or_else(|| anyhow::anyhow!("Could not retain test locator"))?;
+            let scratch = saved.path.clone();
+            fs::write(&output, b"oversize")?;
+            let restored = saved.restore_locator(&output, crf, size, mode, preset);
+            assert_eq!(restored.is_some(), matches);
+            let expected: &[u8] = if matches { b"fit" } else { b"oversize" };
+            assert_eq!(fs::read(&output)?, expected);
+            assert!(!scratch.try_exists()?);
+        }
+        Ok(())
     }
 
     #[test]

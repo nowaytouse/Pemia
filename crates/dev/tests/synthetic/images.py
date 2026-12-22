@@ -641,6 +641,35 @@ class ImageCorpus(unittest.TestCase):
     @unittest.skipUnless(
         (RESOURCES / "drag_and_drop_processor").exists(), "Pemia launcher unavailable"
     )
+    def test_regular_vid_repair_stays_in_scope(self):
+        with tempfile.TemporaryDirectory() as work:
+            source = Path(work) / "source"
+            source.mkdir()
+            valid = gif([0, 1], 3)
+            (source / "partial.mp4").write_bytes(valid[:-1])
+            (source / "normal.gif").write_bytes(valid)
+            (source / "notes.txt").write_bytes(b"unrelated")
+            run(
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x90:r=8:d=1",
+                "-c:v", "libx264", source / "other.mp4",
+            )
+            output = Path(work) / "delivered"
+            result = run(
+                RESOURCES / "drag_and_drop_processor", "--videos-only", "--gui-exploration=false",
+                "--output", output, source,
+                env=dict(self.env, PEMIA_REGULAR_VID_ONLY="1", PEMIA_ADVANCED_VID_REPAIR="1",
+                         PEMIA_ADVANCED_ALLOW_LOSSY="0", PEMIA_DELIVERY_INTENT="local"),
+            )
+            self.assertIn(b'"regular_vid_only":true', result)
+            self.assertEqual((output / "partial.gif").read_bytes(), valid)
+            self.assertEqual((output / "normal.gif").read_bytes(), valid)
+            self.assertEqual((source / "partial.mp4").read_bytes(), valid[:-1])
+            self.assertFalse((output / "notes.txt").exists())
+            self.assertFalse((output / "other.mp4").exists())
+
+    @unittest.skipUnless(
+        (RESOURCES / "drag_and_drop_processor").exists(), "Pemia launcher unavailable"
+    )
     def test_product_image_and_video_ownership(self):
         def snapshot():
             return {f.name: f.read_bytes() for f in self.root.iterdir()}

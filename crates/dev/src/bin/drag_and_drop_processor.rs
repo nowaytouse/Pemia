@@ -373,15 +373,31 @@ fn project_root() -> Result<PathBuf> {
     bail!("cannot locate Pemia workspace root from {}", cwd.display())
 }
 
+fn workspace_profile(project_root: &Path, executable: &Path) -> &'static str {
+    if executable
+        .parent()
+        .is_some_and(|dir| dir == project_root.join("target/debug"))
+    {
+        "debug"
+    } else {
+        "release"
+    }
+}
+
+fn worker_profile(project_root: &Path) -> &'static str {
+    std::env::current_exe().map_or("release", |exe| workspace_profile(project_root, &exe))
+}
+
 fn cli_binary(project_root: &Path, name: &str) -> PathBuf {
     if is_app_bundle_resource_root(project_root) {
         // When running from an app bundle, binaries are packaged alongside the
         // executable.
         project_root.join(name)
     } else {
-        // Workspace builds produce release binaries, regardless of how
-        // drag_and_drop_processor was compiled
-        project_root.join("target").join("release").join(name)
+        project_root
+            .join("target")
+            .join(worker_profile(project_root))
+            .join(name)
     }
 }
 
@@ -562,8 +578,12 @@ fn verify_database_mandatory(project_root: &Path) -> Result<()> {
 /// Only development checkouts can rebuild missing workers. Never touch the installed app.
 fn worker_build_command(project_root: &Path, needs_img: bool, needs_vid: bool) -> Command {
     let mut command = Command::new("cargo");
+    command.arg("build");
+    if worker_profile(project_root) == "release" {
+        command.arg("--release");
+    }
     command
-        .args(["build", "--release", "--locked", "--target-dir"])
+        .args(["--locked", "--target-dir"])
         .arg(project_root.join("target"))
         .args(["-p", "dev", "--bin", "verify"]);
     for (needed, name) in [(needs_img, "img"), (needs_vid, "vid")] {
@@ -609,7 +629,7 @@ fn ensure_tools_ready(project_root: &Path, mode: &LaunchMode) -> Result<()> {
     }
 
     eprintln!(
-        "{} Required release binary is missing; running cargo build…",
+        "{} Required worker is missing; running cargo build…",
         pick_symbol("⚙️", "[BUILD]")
     );
 
@@ -713,8 +733,31 @@ fn validate_media_options(args: &Args) -> Result<()> {
         anyhow::ensure!(
             advanced
                 && processing_filter(args) == ProcessingFilter::VideosOnly
-                && (value == "0" || value == "1"),
-            "Video recovery requires an explicit Advanced VID selection"
+                && (value == "0"
+                    || (value == "1" && foundation::runtime_config::advanced_vid_repair())),
+            "Lossless video repair requires VID with regular scope included"
+        );
+    }
+    if let Some(value) = std::env::var_os("PEMIA_LOSSLESS_REPAIR") {
+        anyhow::ensure!(
+            (value == "0" || (value == "1" && foundation::runtime_config::lossless_repair()))
+                && ((args.mode == LaunchMode::FastImg
+                    && matches!(args.delivery_strategy(), None | Some("jxl")))
+                    || (advanced && processing_filter(args) == ProcessingFilter::ImagesOnly)),
+            "Lossless image repair requires IMG with regular scope included"
+        );
+    }
+    if std::env::var_os("PEMIA_REGULAR_VID_ONLY").is_some() {
+        anyhow::ensure!(
+            foundation::runtime_config::regular_vid_only()
+                && foundation::runtime_config::advanced_vid_repair()
+                && advanced
+                && processing_filter(args) == ProcessingFilter::VideosOnly
+                && !foundation::delivery_codec_strategy::advanced_allows_lossy()
+                && args.vid_codec != Some(VidCodec::Av1)
+                && !args.force
+                && !args.watch,
+            "Regular VID recovery requires a lossless Apple VID request"
         );
     }
     for name in [
@@ -4372,7 +4415,7 @@ fn run_drag_drop_inner(
     foundation::batch_control::checkpoint()?;
     validate_media_options(args)?;
     if args.mode == LaunchMode::FastImg && args.has_advanced_img_overrides() {
-        let notice = "[SETTINGS] Regular IMG ignores advanced overrides. Primary encoder only. Repair, quality heuristics and optional quality database disabled.";
+        let notice = "[SETTINGS] Regular IMG ignores advanced overrides. Primary encoder only. Extra repair tools, quality heuristics and optional quality database disabled.";
         if let Some(session) = session {
             session.append_line(session.session_log(), notice)?;
         }
@@ -4579,8 +4622,10 @@ fn run_drag_drop_inner(
     let lossy = !args.delete_source && foundation::delivery_codec_strategy::advanced_allows_lossy();
     if !scans.is_empty() {
         println!(
-            "[POLICY] Advanced processing: exclude_regular={exclusive}, delete_source={}, lossy_consent={lossy}, in_place_img_requires_lossless={}",
-            args.delete_source, args.in_place
+            "[POLICY] Delivery: regular_vid_only={}, exclude_regular={exclusive}, delete_source={}, lossy_consent={lossy}, in_place_img_requires_lossless={}",
+            foundation::runtime_config::regular_vid_only(),
+            args.delete_source,
+            args.in_place
         );
     }
     let mut policy_skipped = 0usize;
@@ -4677,8 +4722,9 @@ fn run_drag_drop_inner(
 
     let mut first_error: Option<anyhow::Error> = None;
     recover_rejected_videos(plans, &mut scans, session, fail_fast, &mut summary)?;
-    if exclusive || live_photo_planned > 0 {
+    if exclusive || foundation::runtime_config::regular_vid_only() || live_photo_planned > 0 {
         let scope = serde_json::json!({
+            "regular_vid_only": foundation::runtime_config::regular_vid_only(),
             "live_photo_planned": live_photo_planned,
             "live_run_id": (live_photo_planned > 0).then(|| session.and_then(WorkerSession::run_id)).flatten(),
             "excluded": scans.iter().map(|s| s.excluded_regular_count).sum::<usize>(),
@@ -4717,7 +4763,7 @@ fn run_drag_drop_inner(
             println!("{}", batch_result_line(media.key(), &stats));
             media.record(&mut summary, &stats);
             println!(
-                "[POLICY] Inputs covered by regular processing and excluded={}, inventory failures={}",
+                "[POLICY] Inputs outside selected scope={}, inventory failures={}",
                 stats.ignored, stats.failed
             );
         }
@@ -7101,6 +7147,7 @@ mod tests {
             fallback_policy: FallbackPolicy::Strict,
             encoding: FastImgEncodingParameters::Jxl {
                 pixel_effort_ceiling: None,
+                lossless_repair: false,
                 jpeg_effort: 11,
                 jpeg_effort_search: foundation::runtime_config::JpegEffortSearch::Full,
                 archive: false,
@@ -7398,6 +7445,7 @@ mod tests {
             fallback_policy: FallbackPolicy::Strict,
             encoding: FastImgEncodingParameters::Jxl {
                 pixel_effort_ceiling: None,
+                lossless_repair: false,
                 jpeg_effort: 11,
                 jpeg_effort_search: foundation::runtime_config::JpegEffortSearch::Full,
                 archive: false,
@@ -7484,6 +7532,7 @@ mod tests {
             fallback_policy: FallbackPolicy::Strict,
             encoding: FastImgEncodingParameters::Jxl {
                 pixel_effort_ceiling: None,
+                lossless_repair: false,
                 jpeg_effort: 11,
                 jpeg_effort_search: foundation::runtime_config::JpegEffortSearch::Full,
                 archive: false,
@@ -7699,6 +7748,7 @@ mod tests {
                 fallback_policy: FallbackPolicy::Strict,
                 encoding: FastImgEncodingParameters::Jxl {
                     pixel_effort_ceiling: None,
+                    lossless_repair: false,
                     jpeg_effort: 11,
                     jpeg_effort_search: foundation::runtime_config::JpegEffortSearch::Full,
                     archive: false,
@@ -8093,7 +8143,15 @@ mod tests {
         let _exclusive = EnvGuard::set("PEMIA_ADVANCED_EXCLUDE_REGULAR", "1");
         let _repair = EnvGuard::set("PEMIA_ADVANCED_VID_REPAIR", "1");
         let mut video = Args::try_parse_from(["pemia", "--mode", "videos"])?;
+        assert!(!foundation::runtime_config::advanced_vid_repair());
+        assert!(validate_media_options(&video).is_err());
+        drop(_exclusive);
+        let _regular = EnvGuard::set("PEMIA_REGULAR_VID_ONLY", "1");
         validate_media_options(&video)?;
+        {
+            let _lossy = EnvGuard::set("PEMIA_ADVANCED_ALLOW_LOSSY", "1");
+            assert!(validate_media_options(&video).is_err());
+        }
         for other in ["fast-vid", "images"] {
             assert!(
                 validate_media_options(&Args::try_parse_from(["pemia", "--mode", other])?).is_err()
@@ -8116,7 +8174,7 @@ mod tests {
                 scan.probe_failures,
                 scan.vid_count
             ),
-            (1, 2, 0)
+            (0, 2, 1)
         );
         assert!(!root.join("recovered-vid").exists());
         let mut summary = PipelineSummary::default();
@@ -8134,12 +8192,15 @@ mod tests {
         assert!(!root.join("recovered-vid").exists());
         assert_eq!(fs::read(output.join("truncated.gif"))?, good);
         assert!(!output.join("unknown.gif").exists());
-        assert_eq!((scan.vid_count, scan.probe_failures), (1, 1));
+        assert_eq!((scan.vid_count, scan.probe_failures), (2, 1));
         assert!(!excluded_entire_input(&video, &scan));
         video.resume = true;
         assert_eq!(
             photos_selection(&video, &scan, &summary).sources,
-            BTreeSet::from([std::ffi::OsStr::new("truncated.gif")])
+            BTreeSet::from([
+                std::ffi::OsStr::new("ordinary.gif"),
+                std::ffi::OsStr::new("truncated.gif")
+            ])
         );
         assert_eq!(
             summary.inventory_failures[unknown.to_str().unwrap()],
@@ -11770,6 +11831,15 @@ mod tests {
 
     #[test]
     fn cli_binary_uses_release_path_for_workspace_like_roots() {
+        let root = Path::new("/repo");
+        assert_eq!(
+            workspace_profile(root, &root.join("target/debug/launcher")),
+            "debug"
+        );
+        assert_eq!(
+            workspace_profile(root, Path::new("/other/target/debug/launcher")),
+            "release"
+        );
         assert_eq!(
             cli_binary(Path::new("/repo"), "img"),
             PathBuf::from("/repo/target/release/img")
@@ -12154,6 +12224,7 @@ mod tests {
             fallback_policy: foundation::runtime_config::FallbackPolicy::Strict,
             encoding: FastImgEncodingParameters::Jxl {
                 pixel_effort_ceiling: None,
+                lossless_repair: false,
                 jpeg_effort: 11,
                 jpeg_effort_search: foundation::runtime_config::JpegEffortSearch::Full,
                 archive: false,
@@ -12215,6 +12286,7 @@ mod tests {
             fallback_policy: foundation::runtime_config::FallbackPolicy::Strict,
             encoding: FastImgEncodingParameters::Jxl {
                 pixel_effort_ceiling: None,
+                lossless_repair: false,
                 jpeg_effort: 11,
                 jpeg_effort_search: foundation::runtime_config::JpegEffortSearch::Full,
                 archive: false,
