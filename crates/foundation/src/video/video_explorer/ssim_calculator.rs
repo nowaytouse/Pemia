@@ -566,6 +566,7 @@ pub(super) struct VideoMeasurements {
     pub detail_drop: f64,
     pub tile_steps: f64,
     pub defect: Option<(&'static str, usize)>,
+    pub defect_frames: usize,
 }
 
 pub(super) fn quality_pair(

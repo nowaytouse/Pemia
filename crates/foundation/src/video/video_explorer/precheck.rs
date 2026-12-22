@@ -169,15 +169,13 @@ const FPS_RANGE_EXTENDED: (f64, f64) = crate::constants::PRECHECK_FPS_RANGE_EXTE
 const FPS_RANGE_EXTREME: (f64, f64) = crate::constants::PRECHECK_FPS_RANGE_EXTREME;
 const FPS_THRESHOLD_INVALID: f64 = crate::constants::PRECHECK_FPS_THRESHOLD_INVALID;
 
-/// Single ffprobe run for precheck: stream (codec, size, duration, fps,
-/// `bit_rate`, color) + format.duration.
+/// Read the stream header first. Only count decoded frames when the header lacks a usable count.
 fn run_precheck_ffprobe(input: &Path) -> Result<serde_json::Value> {
     let output = FfprobeBuilder::new()
         .input(input)
         .arg("-v")
         .arg("error")
         .select_stream(crate::ffmpeg_builder::StreamType::Video, 0)
-        .arg("-count_frames")
         .arg("-show_entries")
         .arg(
             "stream=codec_name,width,height,r_frame_rate,avg_frame_rate,duration,nb_frames,\
@@ -254,98 +252,32 @@ fn materialize_frame_count(frame_count: Option<u64>, duration: f64, fps: f64) ->
             .context("Invalid frame count calculation")
             .map(|n| n.max(1));
     }
-    if frame_count == Some(0) {
-        return Ok(1);
-    }
     bail!("frame count absent and cannot derive from duration×fps")
 }
 
-fn parse_duration_from_precheck_json(
-    json: &serde_json::Value,
-    fps: f64,
-    mut frame_count: Option<u64>,
-    input: &Path,
-) -> Result<(f64, f64, Option<u64>)> {
-    let stream = json["streams"].get(0);
-
-    // If frame_count is absent/zero, try nb_read_frames (APNG / -count_frames).
-    if frame_count.is_none_or(|n| n == 0)
-        && let Some(nb_read_frames) = crate::numeric_cast::parse_option_strict(
-            stream.and_then(|s| s["nb_read_frames"].as_str()),
-            "nb_read_frames",
-        )
-    {
-        frame_count = Some(nb_read_frames);
-        crate::log_detail!(format!(
-            "Using nb_read_frames ({nb_read_frames}) for frame count"
-        ));
-    }
-
-    let stream_duration: Option<f64> = crate::numeric_cast::parse_option_strict(
-        stream.and_then(|s| s["duration"].as_str()),
-        "stream_duration",
-    )
-    .filter(|&d: &f64| d > 0.0_f64 && !d.is_nan());
-
-    if let Some(duration) = stream_duration {
-        return Ok((duration, fps, frame_count));
-    }
-
-    let format_duration: Option<f64> = json
-        .get("format")
-        .and_then(|f| f.get("duration"))
-        .and_then(serde_json::Value::as_str)
-        .and_then(|s| crate::numeric_cast::parse_strict(s, "numeric_field"))
-        .filter(|&d: &f64| d > 0.0_f64 && !d.is_nan());
-
-    if let Some(duration) = format_duration {
-        crate::log_detail!(format!(
-            "DURATION RECOVERED via format.duration: {duration:.3}s"
-        ));
-        return Ok((duration, fps, frame_count));
-    }
-
-    if let Some(frames) = frame_count.filter(|&n| n > 0)
-        && fps > 0.0_f64
-        && !fps.is_nan()
-    {
-        let duration = crate::numeric_cast::u64_to_f64(frames) / fps;
-        if duration > 0.0_f64 {
-            crate::log_detail!(format!(
-                "DURATION RECOVERED via frame_count/fps: {duration:.3}s (frames={frames}, \
-                 fps={fps:.2})"
-            ));
-            return Ok((duration, fps, frame_count));
-        }
-    }
-
-    if let Some((duration_secs, frames)) =
-        crate::image_analyzer::get_animation_duration_and_frames_imagemagick(input)
-        && duration_secs > 0.0_f64
-        && frames > 0
-    {
-        let inferred_fps = crate::numeric_cast::u64_to_f64(frames) / duration_secs;
-        crate::log_detail!(format!(
-            "DURATION RECOVERED via ImageMagick: {duration_secs:.3}s (frames={frames}, \
-             fps={inferred_fps:.2})"
-        ));
-        return Ok((duration_secs, inferred_fps, Some(frames)));
-    }
-
-    crate::log_failure!(
-        crate::infra::static_logs::messages::LABEL_PRECHECK,
-        format!(
-            "DURATION DETECTION FAILED for {}: Cannot determine video duration",
-            input.display()
-        )
-    );
-    Err(UnifiedError::ResultAnomaly(
-        "Failed to detect video duration - all methods failed".to_string(),
-    )
-    .into())
+fn precheck_frame_count(
+    stream: &serde_json::Value,
+    count_frames: impl FnOnce() -> Option<u64>,
+) -> Option<u64> {
+    let positive = |key: &str| {
+        let field = &stream[key];
+        field
+            .as_u64()
+            .or_else(|| {
+                let raw = field.as_str()?.trim();
+                if raw.is_empty() || raw == "N/A" {
+                    return None;
+                }
+                crate::numeric_cast::parse_strict(raw, key)
+            })
+            .filter(|&n| n > 0)
+    };
+    positive("nb_read_frames")
+        .or_else(|| positive("nb_frames"))
+        .or_else(|| count_frames().filter(|&n| n > 0))
 }
 
-/// P3: Compute only BPP from precheck JSON (one ffprobe, no full `VideoInfo`).
+/// Compute BPP from precheck JSON without constructing a full `VideoInfo`.
 fn bpp_from_precheck_json(json: &serde_json::Value, file_size: u64, input: &Path) -> Result<f64> {
     let stream = json
         .get("streams")
@@ -359,26 +291,7 @@ fn bpp_from_precheck_json(json: &serde_json::Value, file_size: u64, input: &Path
         .as_u64()
         .and_then(|h| crate::numeric_cast::u64_to_u32_strict(h, "dimension"))
         .context("Missing or invalid video height")?;
-    let fps =
-        parse_fps_from_stream(stream).context("Could not determine FPS for BPP calculation")?;
-    // `nb_frames` may be absent for image containers; `None` triggers re-derivation
-    // from duration×fps.
-    let nb_frames_parsed =
-        crate::numeric_cast::parse_option_strict(stream["nb_frames"].as_str(), "nb_frames_str");
-    let nb_frames_u64 = stream["nb_frames"].as_u64();
-    let nb_frames_option = match nb_frames_parsed {
-        Some(v) => Some(v),
-        None => nb_frames_u64,
-    };
-    let frame_count_raw = crate::media_conversion_gate::explore_precheck_nb_frames_resolved(
-        nb_frames_option,
-        input,
-        "nb_frames absent or non-numeric (will re-derive from duration)",
-    );
-    let (duration, fps, frame_count_raw) =
-        parse_duration_from_precheck_json(json, fps, frame_count_raw, input)?;
-    let fps = fps_sanitise_for_validation(fps, duration, frame_count_raw);
-    let frame_count = materialize_frame_count(frame_count_raw, duration, fps)?;
+    let (duration, _, frame_count, _) = precheck_timing(json, input)?;
     let video_bytes =
         crate::numeric_cast::parse_option_strict(stream["bit_rate"].as_str(), "bit_rate")
             .filter(|&br| br > 0)
@@ -429,30 +342,13 @@ fn bpp_from_precheck_json(json: &serde_json::Value, file_size: u64, input: &Path
 /// # Errors
 /// Returns an error if duration detection fails.
 pub fn detect_duration_comprehensive(input: &Path) -> Result<(f64, f64, u64, &'static str)> {
-    let output = FfprobeBuilder::new()
-        .input(input)
-        .arg("-v")
-        .arg("error")
-        .arg("-select_streams")
-        .arg("v:0")
-        .arg("-show_entries")
-        .arg("stream=r_frame_rate,avg_frame_rate,duration,nb_frames")
-        .arg("-show_entries")
-        .arg("format=duration")
-        .arg("-of")
-        .arg("json")
-        .build()
-        .output()
-        .context("ffprobe failed")?;
+    precheck_timing(&run_precheck_ffprobe(input)?, input)
+}
 
-    if !output.status.success() {
-        bail!("ffprobe failed to get duration");
-    }
-
-    let json_str = String::from_utf8_lossy(&output.stdout);
-    let json: serde_json::Value =
-        serde_json::from_str(&json_str).context("ffprobe JSON parse failed")?;
-
+fn precheck_timing(
+    json: &serde_json::Value,
+    input: &Path,
+) -> Result<(f64, f64, u64, &'static str)> {
     let stream = json
         .get("streams")
         .and_then(|s| s.as_array())
@@ -462,23 +358,14 @@ pub fn detect_duration_comprehensive(input: &Path) -> Result<(f64, f64, u64, &'s
         .context("Could not determine FPS for duration calculation")?;
 
     let frame_count_opt = crate::media_conversion_gate::explore_precheck_nb_frames_resolved(
-        json.get("streams")
-            .and_then(|s| s.get(0))
-            .and_then(|s| s.get("nb_frames"))
-            .and_then(serde_json::Value::as_str)
-            .and_then(|s| crate::numeric_cast::parse_strict(s, "nb_frames")),
+        precheck_frame_count(stream, || crate::ffprobe::get_frame_count(input)),
         input,
-        "nb_frames absent or non-numeric",
+        "No declared or decoded frame count for precheck",
     );
 
-    let stream_duration: Option<f64> = crate::numeric_cast::parse_option_strict(
-        json.get("streams")
-            .and_then(|s| s.get(0))
-            .and_then(|s| s.get("duration"))
-            .and_then(serde_json::Value::as_str),
-        "stream_duration",
-    )
-    .filter(|&d: &f64| d > 0.0_f64 && !d.is_nan());
+    let stream_duration: Option<f64> =
+        crate::numeric_cast::parse_option_strict(stream["duration"].as_str(), "stream_duration")
+            .filter(|&d: &f64| d > 0.0_f64 && d.is_finite());
 
     if let Some(duration) = stream_duration {
         let fps = fps_sanitise_for_validation(fps, duration, frame_count_opt);
@@ -491,7 +378,7 @@ pub fn detect_duration_comprehensive(input: &Path) -> Result<(f64, f64, u64, &'s
         .and_then(|f| f.get("duration"))
         .and_then(serde_json::Value::as_str)
         .and_then(|s| crate::numeric_cast::parse_strict(s, "numeric_field"))
-        .filter(|&d: &f64| d > 0.0_f64 && !d.is_nan());
+        .filter(|&d: &f64| d > 0.0_f64 && d.is_finite());
 
     if let Some(duration) = format_duration {
         crate::log_detail!(format!(
@@ -586,26 +473,7 @@ pub fn get_video_info(input: &Path) -> Result<VideoInfo> {
         (width, height)
     };
 
-    let fps = parse_fps_from_stream(stream).context("Could not determine FPS for video info")?;
-    // `nb_frames` may be absent for image containers; `None` triggers re-derivation
-    // from duration×fps.
-    let nb_frames_parsed =
-        crate::numeric_cast::parse_option_strict(stream["nb_frames"].as_str(), "nb_frames_str");
-    let nb_frames_u64 = stream["nb_frames"].as_u64();
-    let nb_frames_option = match nb_frames_parsed {
-        Some(v) => Some(v),
-        None => nb_frames_u64,
-    };
-    let frame_count_raw = crate::media_conversion_gate::explore_precheck_nb_frames_resolved(
-        nb_frames_option,
-        input,
-        "nb_frames absent or non-numeric (will re-derive from duration)",
-    );
-
-    let (duration, fps, frame_count_raw) =
-        parse_duration_from_precheck_json(&json, fps, frame_count_raw, input)?;
-    let fps = fps_sanitise_for_validation(fps, duration, frame_count_raw);
-    let frame_count = materialize_frame_count(frame_count_raw, duration, fps)?;
+    let (duration, fps, frame_count, _) = precheck_timing(&json, input)?;
 
     let bitrate_kbps = match crate::numeric_cast::parse_option_strict::<f64>(
         stream["bit_rate"].as_str(),
@@ -928,8 +796,7 @@ fn evaluate_processing_recommendation(
     }
 }
 
-/// Returns bits-per-pixel from video stream (one ffprobe, minimal parse; P3
-/// lightweight path). Calculate the bits per pixel (BPP) for a video file.
+/// Calculate the bits per pixel (BPP) for a video file.
 ///
 /// # Errors
 /// Returns an error if calculation fails.
@@ -1088,6 +955,82 @@ pub fn run(input: &Path) -> Result<VideoInfo> {
 #[cfg(test)]
 mod tests {
     use super::{assess_stream_color_info, parse_stream_bit_depth};
+
+    #[test]
+    fn precheck_frame_count_only_decodes_when_header_is_missing() {
+        use super::precheck_frame_count;
+        use serde_json::json;
+        let unexpected = || panic!("unnecessary full frame scan");
+        for stream in [
+            json!({"nb_frames": "10"}),
+            json!({"nb_frames": 10}),
+            json!({"nb_read_frames": "10", "nb_frames": 9}),
+            json!({"nb_read_frames": 10, "nb_frames": "N/A"}),
+        ] {
+            assert_eq!(precheck_frame_count(&stream, unexpected), Some(10));
+        }
+        for stream in [
+            json!({}),
+            json!({"nb_frames": "N/A"}),
+            json!({"nb_frames": 0}),
+        ] {
+            assert_eq!(precheck_frame_count(&stream, || Some(8)), Some(8));
+            assert_eq!(precheck_frame_count(&stream, || Some(0)), None);
+        }
+    }
+
+    #[test]
+    fn precheck_prefers_measured_frames_over_duration_estimate() -> anyhow::Result<()> {
+        let probe = serde_json::json!({
+            "streams": [{"nb_read_frames":"7", "avg_frame_rate":"25/1", "width":16, "height":16}],
+            "format": {"duration":"0.400"}
+        });
+        let input = std::path::Path::new("synthetic.webm");
+        let (_, _, frames, source) = super::precheck_timing(&probe, input)?;
+        assert_eq!((frames, source), (7, "format.duration"));
+        let bpp = super::bpp_from_precheck_json(&probe, 7 * 32, input)?;
+        assert!((bpp - 1.0).abs() < f64::EPSILON);
+        Ok(())
+    }
+
+    #[test]
+    fn precheck_counts_vfr_webm_without_a_declared_frame_count() -> anyhow::Result<()> {
+        if !crate::ffprobe::is_ffprobe_available()
+            || !crate::FfmpegBuilder::list_encoders().is_ok_and(|list| {
+                crate::FfmpegBuilder::video_encoder_names(&list).any(|name| name == "libvpx")
+            })
+        {
+            eprintln!("ffprobe or libvpx unavailable, synthetic WebM test skipped");
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("vfr.webm");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=64x48:r=25:d=0.4",
+            ])
+            .args([
+                "-vf",
+                "setpts='PTS+if(gte(N,4),3,0)'",
+                "-fps_mode",
+                "passthrough",
+            ])
+            .args(["-c:v", "libvpx", "-threads", "1", "-deadline", "realtime"])
+            .arg(&input)
+            .status()?;
+        assert!(status.success());
+        // 520 ms at the nominal 25 fps would incorrectly suggest 13 frames.
+        let info = super::get_video_info(&input)?;
+        assert_eq!(info.frame_count, 10);
+        assert!((info.duration - 0.52).abs() < 1e-6);
+        Ok(())
+    }
 
     #[test]
     fn parse_stream_bit_depth_prefers_explicit_sample_fields() {

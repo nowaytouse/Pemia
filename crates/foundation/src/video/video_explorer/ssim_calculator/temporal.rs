@@ -92,11 +92,17 @@ fn scan(
         );
         let mut error = 0usize;
         let mut shift = 0.0_f64;
+        let mut chroma_changed = false;
         for (sum, (offset, n)) in bias.iter_mut().zip(planes) {
+            let (src, dst) = (&a[offset..offset + n], &b[offset..offset + n]);
+            if src == dst {
+                continue;
+            }
+            chroma_changed |= offset != 0;
             let mut signed = 0i64;
-            for (&src, &dst) in a[offset..offset + n].iter().zip(&b[offset..offset + n]) {
-                signed += i64::from(dst) - i64::from(src);
-                error += usize::from(src.abs_diff(dst));
+            for (&before, &after) in src.iter().zip(dst) {
+                signed += i64::from(after) - i64::from(before);
+                error += usize::from(before.abs_diff(after));
             }
             let signed = crate::numeric_cast::i64_to_f64(signed);
             *sum += signed;
@@ -117,17 +123,6 @@ fn scan(
             let drop = local.tile_loss.unwrap_or_default();
             let steps = local.tile_steps.unwrap_or_default();
             let bias_limit = local.bias_limit.context("Missing source color threshold")?;
-            if spatial.patch_bias.is_none() {
-                let limit = chroma_budget * (bias_limit / 2.0);
-                for (start, size) in &planes[1..] {
-                    let range = *start..*start + *size;
-                    if let Some(floor) = chroma_patch(&a[range.clone()], &b[range], w / 2, limit) {
-                        spatial.patch_bias = Some(floor);
-                        spatial.patch_limit = Some(limit);
-                        break;
-                    }
-                }
-            }
             let color = observe(
                 &mut spatial.plane_bias,
                 &mut spatial.bias_limit,
@@ -148,16 +143,30 @@ fn scan(
                     .loss_limit
                     .context("Missing source detail threshold")?,
             );
-            if spatial.defect.is_none() {
-                spatial.defect = if color || spatial.patch_bias.is_some() {
-                    Some(("color_shift", count + 1))
+            // Keep the first patch as evidence, but never carry it into a later frame's vote.
+            let mut patch = false;
+            if chroma_changed && (spatial.patch_bias.is_none() || !(color || ramp || detail)) {
+                let limit = chroma_budget * (bias_limit / 2.0);
+                for (start, size) in &planes[1..] {
+                    let range = *start..*start + *size;
+                    if let Some(floor) = chroma_patch(&a[range.clone()], &b[range], w / 2, limit) {
+                        spatial.patch_bias.get_or_insert(floor);
+                        spatial.patch_limit.get_or_insert(limit);
+                        patch = true;
+                        break;
+                    }
+                }
+            }
+            if color || patch || ramp || detail {
+                spatial.defect_frames += 1;
+                let reason = if color || patch {
+                    "color_shift"
                 } else if ramp {
-                    Some(("ramp_steps", count + 1))
-                } else if detail {
-                    Some(("detail_loss", count + 1))
+                    "ramp_steps"
                 } else {
-                    None
+                    "detail_loss"
                 };
+                spatial.defect.get_or_insert((reason, count + 1));
             }
         }
         if count.is_multiple_of(step) {
@@ -324,6 +333,44 @@ pub(in super::super) fn final_quality_pair(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weak_noise_and_low_contrast_texture_have_distinct_evidence() -> Result<()> {
+        let (w, h) = (64, 64);
+        let mut pair = vec![128_u8; w * (h + 2) * 3];
+        pair[w * h] = 16;
+        let same = pair.clone();
+        for contrast in [1, 2] {
+            // Flatten a single 16x16 checkerboard on a frame outside the VMAF sample.
+            for y in 0_usize..16 {
+                for x in 0_usize..16 {
+                    pair[y * w + x] = if (x + y).is_multiple_of(2) {
+                        127
+                    } else {
+                        127 + contrast
+                    };
+                }
+            }
+            let mut stream = same.clone();
+            stream.extend_from_slice(&pair);
+            stream.extend_from_slice(&same);
+            let (proof, count, _) = scan(&stream[..], w, h, 3)?;
+            assert_eq!(count, 3);
+            assert_eq!(proof.worst_frame, Some(2.0));
+            assert!(proof.frame_peak.is_some_and(|mean| mean < 0.05));
+            if contrast == 1 {
+                assert_eq!(proof.defect, None);
+                assert_eq!(proof.defect_frames, 0);
+            } else {
+                assert_eq!(proof.defect, Some(("detail_loss", 2)));
+                assert_eq!(proof.defect_frames, 1);
+                assert_eq!(proof.bias_y, Some(0.0));
+                assert!(proof.detail_drop >= 1.0);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn local_chroma_shift_can_hide_in_a_passing_frame_mean() -> Result<()> {
         let (w, h) = (64, 64);
@@ -338,8 +385,13 @@ mod tests {
         assert!(proof.plane_bias < proof.bias_limit.unwrap());
         assert_eq!(proof.patch_bias, Some(10.0));
         assert_eq!(proof.defect, Some(("color_shift", 1)));
+        let affected = pair.clone();
         pair[first] = 118;
         assert!(scan(&pair[..], w, h, 1)?.0.defect.is_none());
+        let mixed = [&affected[..], &pair, &affected].concat();
+        let (proof, _, _) = scan(&mixed[..], w, h, 2)?;
+        assert_eq!(proof.defect_frames, 2);
+        assert_eq!(proof.defect, Some(("color_shift", 1)));
         Ok(())
     }
 
@@ -416,6 +468,15 @@ mod tests {
         assert!(high_score.mean.is_some_and(|v| v > 86.0));
         assert!(high_score.chroma.is_some_and(|(u, v)| u > 30.0 && v > 30.0));
         assert_eq!(high_score.defect, Some(("color_shift", 1)));
+        let subtle = encode(
+            "subtle.mkv",
+            "if(lt(X,16)*lt(Y,16),39+2*mod(X+Y,2),40)",
+            128,
+        )?;
+        let flattened = final_quality_pair(&subtle, &flat, 1)?;
+        assert!(flattened.mean.is_some_and(|v| v > 86.0));
+        assert_eq!(flattened.bias_y, Some(0.0));
+        assert_eq!(flattened.defect, Some(("detail_loss", 1)));
         Ok(())
     }
 

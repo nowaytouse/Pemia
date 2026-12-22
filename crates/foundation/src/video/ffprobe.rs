@@ -458,11 +458,23 @@ fn run_ffprobe_json(path: &Path) -> Result<serde_json::Value, FFprobeError> {
 pub(super) const PRESENTATION_PACKETS: usize = 300;
 
 fn complete_vp8_inventory(json: &mut serde_json::Value) {
+    if let Ok(count) = vp8_frame_evidence(json) {
+        let video = &mut json["streams"][0];
+        video["nb_frames"] = count.to_string().into();
+        video["color_range"] = "tv".into();
+        video["color_space"] = "bt470bg".into();
+    }
+}
+
+const VP8_UNPROVEN: &str =
+    "Missing VP8 color declaration without a complete compatible frame timeline. Original retained";
+
+fn vp8_frame_evidence(json: &serde_json::Value) -> Result<u64, &'static str> {
     let (Some([video]), Some(frames)) = (
         json["streams"].as_array().map(Vec::as_slice),
         json["frames"].as_array(),
     ) else {
-        return;
+        return Err(VP8_UNPROVEN);
     };
     let count = crate::numeric_cast::usize_to_u64(frames.len());
     if video["codec_name"] != "vp8"
@@ -475,19 +487,20 @@ fn complete_vp8_inventory(json: &mut serde_json::Value) {
         || !video["nb_frames"].is_null()
         || !(2..PRESENTATION_PACKETS).contains(&frames.len())
         || parse_u64_string_field(&video["nb_read_packets"]) != Some(count)
-        || !["width", "height"].iter().all(|&k| {
-            video[k]
-                .as_u64()
-                .is_some_and(|n| n > 0 && n.is_multiple_of(2))
-        })
         || video["tags"]
             .as_object()
             .is_some_and(|tags| tags.keys().any(|k| k.eq_ignore_ascii_case("alpha_mode")))
         || (!video["color_range"].is_null() && video["color_range"] != "tv")
         || (!video["color_space"].is_null() && video["color_space"] != "bt470bg")
     {
-        return;
+        return Err(VP8_UNPROVEN);
     }
+    let [Some(width), Some(height)] =
+        ["width", "height"].map(|k| video[k].as_u64().filter(|n| *n > 0))
+    else {
+        return Err(VP8_UNPROVEN);
+    };
+    let odd = !width.is_multiple_of(2) || !height.is_multiple_of(2);
     let mut end = 0;
     for frame in frames {
         let Some(next) = frame["duration"]
@@ -495,27 +508,46 @@ fn complete_vp8_inventory(json: &mut serde_json::Value) {
             .filter(|n| *n > 0)
             .and_then(|n| n.checked_add(end))
         else {
-            return;
+            return Err(VP8_UNPROVEN);
         };
         if frame["stream_index"] != video["index"]
             || frame["pts"] != end
             || frame["pix_fmt"] != "yuv420p"
-            || frame["color_range"] != "tv"
-            || frame["color_space"] != "bt470bg"
         {
-            return;
+            return Err(VP8_UNPROVEN);
+        }
+        if frame["color_range"] != "tv" || frame["color_space"] != "bt470bg" {
+            return Err("VP8 frames lack consistent color evidence. Original retained");
         }
         end = next;
     }
-    if json["format"]["duration"] != format!("{}.{:03}000", end / 1000, end % 1000)
-        || (!video["duration_ts"].is_null() && video["duration_ts"] != end)
-    {
-        return;
+    let time = |ms: i64| format!("{}.{:03}000", ms / 1000, ms % 1000);
+    let duration = &json["format"]["duration"];
+    if *duration != time(end) {
+        if frames
+            .last()
+            .and_then(|f| f["pts"].as_i64())
+            .is_some_and(|pts| *duration == time(pts))
+        {
+            return Err(if odd {
+                "VP8 container ends one frame early and dimensions are odd. Missing color declaration. Original retained"
+            } else {
+                "VP8 container ends one frame early. Missing color declaration. Original retained"
+            });
+        }
+        return Err(
+            "VP8 container duration cannot confirm the decoded frame end. Original retained",
+        );
     }
-    let video = &mut json["streams"][0];
-    video["nb_frames"] = count.to_string().into();
-    video["color_range"] = "tv".into();
-    video["color_space"] = "bt470bg".into();
+    if !video["duration_ts"].is_null() && video["duration_ts"] != end {
+        return Err("VP8 track duration differs from the decoded frame end. Original retained");
+    }
+    if odd {
+        return Err(
+            "VP8 dimensions are odd and the color declaration is missing. Original retained",
+        );
+    }
+    Ok(count)
 }
 
 fn presentation_command(path: &Path, groups: bool) -> Command {
@@ -2728,7 +2760,7 @@ fn presentation_reason_with_display(
                     "color_range" | "color_space"
                         if video["codec_name"] == "vp8" && video[key].is_null() =>
                     {
-                        "Missing VP8 color declaration without a complete compatible frame timeline. Original retained"
+                        vp8_frame_evidence(json).err().unwrap_or(VP8_UNPROVEN)
                     }
                     "color_transfer" => {
                         "Frame transfer function differs from track metadata. Original retained"
@@ -4440,6 +4472,27 @@ mod tests {
         });
         let sample = |pts| json!({"stream_index":0,"pts":pts,"duration":100,"pix_fmt":"yuv420p","color_range":"tv","color_space":"bt470bg"});
         file["frames"] = json!([sample(0), sample(100)]);
+        for (width, duration, reason) in [
+            (
+                47,
+                "0.100000",
+                "ends one frame early and dimensions are odd",
+            ),
+            (48, "0.100000", "ends one frame early. Missing"),
+            (47, "0.200000", "dimensions are odd and the color"),
+            (48, "0.199000", "cannot confirm the decoded frame end"),
+        ] {
+            let mut bad = file.clone();
+            bad["streams"][0]["width"] = width.into();
+            bad["format"]["duration"] = duration.into();
+            let before = bad.clone();
+            complete_vp8_inventory(&mut bad);
+            assert_eq!(bad, before);
+            assert!(
+                presentation_reason(&bad).is_some_and(|s| s.contains(reason)),
+                "{reason}"
+            );
+        }
         for (pointer, value) in [
             ("/frames/1/color_space", json!("bt709")),
             ("/frames/1/color_range", json!("pc")),
@@ -4470,6 +4523,7 @@ mod tests {
         prefix["format"]["duration"] = "30.000000".into();
         complete_vp8_inventory(&mut prefix);
         assert!(prefix["streams"][0]["nb_frames"].is_null());
+        assert_eq!(presentation_reason(&prefix), Some(VP8_UNPROVEN));
         complete_vp8_inventory(&mut file);
         assert_eq!(file["streams"][0]["nb_frames"], "2");
         assert_eq!(file["streams"][0]["color_space"], "bt470bg");

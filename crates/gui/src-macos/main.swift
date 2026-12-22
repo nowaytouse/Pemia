@@ -729,6 +729,19 @@ private struct ProcessorRequest {
         return inPlace || regularLocalDestination == "in-place" ? "home.delivery.in_place" : "home.delivery.adjacent"
     }
 
+    var rehearsalEnvironment: [String: String]? {
+        guard operationMode == .adjacent, processingMode == .videosOnly,
+              !advancedPhotos, !shortestPath, !deleteSource, !inPlace, !dryRun, allowLossy else { return nil }
+        var environment = outputEnvironment.filter { key, _ in
+            ["PEMIA_DELIVERY_INTENT", "PEMIA_ADVANCED_ALLOW_LOSSY", "PEMIA_ADVANCED_AV1",
+             "PEMIA_ADVANCED_MERGE_XMP", "PEMIA_ADVANCED_SPECIAL_MEDIA", "PEMIA_ADVANCED_PREFER_MOV",
+             "PEMIA_ADVANCED_EXCLUDE_REGULAR", MediaSetting.vidVmaf.flag].contains(key)
+        }
+        environment["PEMIA_GPU_SEARCH"] = "cpu"
+        environment["PEMIA_SIZE_TOLERANCE_BYTES"] = "0"
+        return environment
+    }
+
     var outputEnvironment: [String: String] {
         var result = ["PEMIA_OUTPUT_NEXT_TO_SOURCE": saveBesideSource ? "1" : "0"]
         result["PEMIA_RESUME_SELECTION"] = fresh || retryFailed || recoverPhotosCleanup ? "" : checkpointSelection ?? ""
@@ -2033,6 +2046,57 @@ private final class PreflightQuery: @unchecked Sendable {
             throw HostError(message: detail.isEmpty ? localized("settings.backend_failed", child.terminationStatus) : detail)
         }
         return capture.data
+    }
+}
+
+private enum RehearsalResult: String, CaseIterable {
+    case candidate, quality, size, retained, paired, ambiguous, excluded, error
+
+    static func read(_ data: Data) -> Self {
+        let prefix = "PEMIA_REHEARSAL="
+        let markers = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline)
+            .filter { $0.hasPrefix(prefix) }
+        guard markers.count == 1 else { return .error }
+        return Self(rawValue: String(markers[0].dropFirst(prefix.count))) ?? .error
+    }
+
+    static func selfTest() throws {
+        let samples = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: samples, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: samples) }
+        for name in ["a.mp4", "a.xmp", "b.mov", "b.aae"] {
+            try Data().write(to: samples.appendingPathComponent(name))
+        }
+        let inputs = try RehearsalResult.inputs([samples.path, samples.appendingPathComponent("a.mp4").path])
+        guard inputs.map({ $0.lastPathComponent }) == ["a.mp4", "b.mov"] else {
+            throw HostError(message: "Rehearsal input enumeration mismatch")
+        }
+    }
+
+    static func inputs(_ paths: [String]) throws -> [URL] {
+        var files = Set<URL>()
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .isDirectoryKey, .isPackageKey]
+        func inspect(_ url: URL) throws -> Bool {
+            let info = try url.resourceValues(forKeys: keys)
+            if info.isSymbolicLink == true || info.isPackage == true || url.pathExtension.lowercased() == "photoslibrary" { return false }
+            if info.isRegularFile == true, !["xmp", "aae"].contains(url.pathExtension.lowercased()) {
+                files.insert(url.standardizedFileURL)
+            }
+            return info.isDirectory == true
+        }
+        for path in paths {
+            let root = URL(fileURLWithPath: path)
+            guard try inspect(root) else { continue }
+            var failed = false
+            guard let entries = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys),
+                options: [.skipsHiddenFiles, .skipsPackageDescendants], errorHandler: { _, _ in failed = true; return false })
+            else { throw CocoaError(.fileReadUnknown) }
+            for case let url as URL in entries {
+                if try !inspect(url), url.hasDirectoryPath { entries.skipDescendants() }
+            }
+            if failed { throw CocoaError(.fileReadUnknown) }
+        }
+        return files.sorted { $0.path < $1.path }
     }
 }
 
@@ -6116,12 +6180,25 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
                 throw HostError(message: "Advanced video quality scope mismatch")
             }
             request.allowLossy = true
+            guard request.rehearsalEnvironment?[key] == request.outputEnvironment[key],
+                  request.rehearsalEnvironment?["PEMIA_GPU_SEARCH"] == "cpu",
+                  request.rehearsalEnvironment?["PEMIA_SIZE_TOLERANCE_BYTES"] == "0",
+                  RehearsalResult.read(Data("PEMIA_REHEARSAL=quality\n".utf8)) == .quality,
+                  RehearsalResult.read(Data("PEMIA_REHEARSAL=candidate\nPEMIA_REHEARSAL=size\n".utf8)) == .error else {
+                throw HostError(message: "Rehearsal quality settings or receipt mismatch")
+            }
+            request.dryRun = true
+            guard request.rehearsalEnvironment == nil else { throw HostError(message: "Preview rehearsal was allowed") }
+            request.dryRun = false
+            request.advancedPhotos = true
+            guard request.rehearsalEnvironment == nil else { throw HostError(message: "Photos rehearsal was allowed") }
+            request.advancedPhotos = false
             let args = try request.mediaSettings.arguments(operation: .adjacent, processing: .videosOnly)
             guard !args.contains(key), request.outputEnvironment[key] == #"{"vmaf":95,"psnr":40,"cambi":3,"ssim":0.99}"# else {
                 throw HostError(message: "Advanced video quality limits did not reach the worker request")
             }
             request.deleteSource = true
-            guard request.outputEnvironment[key] == nil else {
+            guard request.outputEnvironment[key] == nil, request.rehearsalEnvironment == nil else {
                 throw HostError(message: "Lossy video quality settings leaked into source removal")
             }
         }
@@ -10543,6 +10620,8 @@ private final class AppController: NSObject, NSWindowDelegate {
     private var historyRemovalInProgress = false
     private let historyRemovalNotice = NSTextField(wrappingLabelWithString: "")
     private let preflightButton = NSButton(title: "", target: nil, action: nil)
+    private let rehearsalButton = NSButton(title: "", target: nil, action: nil)
+    private var rehearsal: Task<Void, Never>?
     private var preflightPanel: PreflightInspectorPanel?
     private var preflightQuery: PreflightQuery?
     private var archiveHealthQuery: PreflightQuery?
@@ -10672,9 +10751,14 @@ private final class AppController: NSObject, NSWindowDelegate {
         if deliveryFixture || photosProgressFixture, notification.object as? NSWindow === window { NSApp.terminate(nil) }
     }
 
-    var canExitForBuild: Bool { configurationControlsEnabled && !host.isRunning && !historyRemovalInProgress && archiveHealthQuery == nil }
+    var canExitForBuild: Bool { configurationControlsEnabled && !host.isRunning && !historyRemovalInProgress && archiveHealthQuery == nil && rehearsal == nil }
 
     func requestClose() -> Bool {
+        if let rehearsal {
+            closeWhenFinished = true
+            rehearsal.cancel()
+            return false
+        }
         if let archiveHealthQuery {
             closeWhenFinished = true
             archiveHealthQuery.cancel()
@@ -10999,7 +11083,9 @@ private final class AppController: NSObject, NSWindowDelegate {
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         for view in [pauseButton, runButton] { primaryActions.addArrangedSubview(view) }
-        for view in [settingsButton, preflightButton, diagnosticsButton, spacer, primaryActions] { actionRow.addArrangedSubview(view) }
+        rehearsalButton.target = self
+        rehearsalButton.action = #selector(rehearseMovies)
+        for view in [settingsButton, preflightButton, diagnosticsButton, rehearsalButton, spacer, primaryActions] { actionRow.addArrangedSubview(view) }
         let compactSpacer = NSView()
         compactSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         compactActions.addArrangedSubview(compactSpacer)
@@ -11843,6 +11929,78 @@ private final class AppController: NSObject, NSWindowDelegate {
         preflightPanel?.showError(localized("preflight.changed"))
     }
 
+    @objc private func rehearseMovies() {
+        guard canExitForBuild, developerMode, !isDebugWindow, advancedVideoSelected,
+              let environment = try? request().rehearsalEnvironment,
+              let binary = ProcessorLocator.resolveTool(named: "vid") else { return }
+        let paths = selectedTargets.first == targetField.stringValue ? selectedTargets : [targetField.stringValue]
+        let query = PreflightQuery()
+        let panel = NSAlert()
+        panel.messageText = localized("rehearse.button")
+        let progress = NSTextField(labelWithString: localized("rehearse.scan"))
+        progress.lineBreakMode = .byTruncatingTail
+        panel.informativeText = localized("rehearse.limits")
+        let bar = NSProgressIndicator(frame: NSRect(x: 0, y: 0, width: 380, height: 16))
+        bar.startAnimation(nil)
+        let stack = NSStackView(views: [progress, bar])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        bar.widthAnchor.constraint(equalToConstant: 380).isActive = true
+        progress.widthAnchor.constraint(equalTo: bar.widthAnchor).isActive = true
+        stack.setFrameSize(stack.fittingSize)
+        panel.accessoryView = stack
+        let stop = panel.addButton(withTitle: localized("rehearse.stop"))
+        stop.target = self
+        stop.action = #selector(stopRehearsal(_:))
+        panel.beginSheetModal(for: window)
+        rehearsal = Task { @MainActor in
+            let files = try? await Task.detached(priority: .utility) { try RehearsalResult.inputs(paths) }.value
+            var counts: [RehearsalResult: Int] = [:]
+            bar.isIndeterminate = false
+            bar.maxValue = Double(files?.count ?? 0)
+            if let files {
+                let start = ProcessInfo.processInfo.systemUptime
+                for (index, file) in files.enumerated() {
+                    if Task.isCancelled { break }
+                    var message = localized("rehearse.progress", String(index + 1), String(files.count))
+                    if index >= 5 {
+                        let average = (ProcessInfo.processInfo.systemUptime - start) / Double(index)
+                        if let time = elapsedFormatter.string(from: average * Double(files.count - index)) {
+                            message += " · " + localized("progress.worker.estimate", time)
+                        }
+                    }
+                    progress.stringValue = message
+                    progress.toolTip = message
+                    let status = await Task.detached(priority: .utility) {
+                        guard let data = try? query.run(binary, arguments: ["--vid-rehearsal", file.path],
+                                                       environment: environment, timeout: nil, jsonOnly: true) else {
+                            return RehearsalResult.error
+                        }
+                        return RehearsalResult.read(data)
+                    }.value
+                    counts[status, default: 0] += 1
+                    bar.doubleValue = Double(index + 1)
+                }
+            }
+            window.endSheet(panel.window)
+            rehearsal = nil
+            if closeWhenFinished { NSApp.terminate(nil); return }
+            let report = NSAlert()
+            let finished = counts.values.reduce(0, +)
+            report.messageText = files == nil ? localized("rehearse.unreadable")
+                : localized("rehearse.total", String(finished), String(files?.count ?? 0))
+            report.informativeText = RehearsalResult.allCases.compactMap { kind in
+                counts[kind].map { localized("rehearse." + kind.rawValue, String($0)) }
+            }.joined(separator: "\n") + "\n\n" + localized("rehearse.limits")
+            _ = await report.beginSheetModal(for: window)
+        }
+    }
+
+    @objc private func stopRehearsal(_ button: NSButton) {
+        rehearsal?.cancel()
+        button.isEnabled = false
+    }
+
     @objc private func inspectInput() {
         guard configurationControlsEnabled, !host.isRunning, supportsPreflight, !privacyEnabled else { return }
         do {
@@ -12250,6 +12408,7 @@ private final class AppController: NSObject, NSWindowDelegate {
 
     @objc private func runHere() {
         if host.isRunning { stopProcessing(); return }
+        guard rehearsal == nil else { return }
         if isDebugWindow {
             if !privacyEnabled { inspectInput() }
             return
@@ -12416,6 +12575,9 @@ private final class AppController: NSObject, NSWindowDelegate {
             && (advancedVideoSelected || deliveryChoice.selectedSegment != 2)
         allowLossyCheck.isEnabled = configurationControlsEnabled && lossyAvailable
         if !lossyAvailable { allowLossyCheck.state = .off }
+        rehearsalButton.isHidden = !developerMode || !advancedVideoSelected || isDebugWindow
+        rehearsalButton.isEnabled = configurationControlsEnabled && !targetField.stringValue.isEmpty
+            && (try? request().rehearsalEnvironment) != nil
         repairGIFCheck.isHidden = !advancedVideoSelected
         repairGIFCheck.isEnabled = configurationControlsEnabled && advancedVideoSelected
         let showVerySlow = selectedOperation == .fastVid || (advancedVideoSelected
@@ -15095,6 +15257,9 @@ private final class AppController: NSObject, NSWindowDelegate {
         settingsButton.setAccessibilityLabel(localized("settings.title"))
         preflightButton.toolTip = localized("preflight.title")
         preflightButton.setAccessibilityLabel(localized("preflight.title"))
+        rehearsalButton.title = localized("rehearse.button")
+        rehearsalButton.toolTip = localized("rehearse.tip")
+        rehearsalButton.setAccessibilityHelp(localized("rehearse.tip"))
 
 
         diagnosticsButton.toolTip = localized("button.photos_diagnostics")
@@ -18955,6 +19120,7 @@ private func runSelfTest() -> Int32 {
         try ProcessingResultNotifier.selfTest()
         try PhotosImportProgress.selfTest()
         try ProcessingGuideController.selfTest()
+        try RehearsalResult.selfTest()
         try ArchiveHealthReport.selfTest()
         try ToolInspectionPanel.selfTest()
         measured("startup")

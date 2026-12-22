@@ -3,7 +3,7 @@ import AppKit
 @MainActor
 final class ProcessingGuideController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate {
     private static let sections: [(String, Int)] = [
-        ("policy", 4), ("routes", 4), ("video", 4), ("firstRun", 4), ("advancedImg", 4), ("advancedVid", 5),
+        ("policy", 4), ("routes", 4), ("video", 4), ("firstRun", 4), ("advancedImg", 4), ("advancedVid", 6),
         ("search", 8), ("metadata", 6), ("safety", 4), ("results", 5), ("tools", 5), ("history", 4),
     ]
     private let text: (String) -> String

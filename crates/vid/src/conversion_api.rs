@@ -1030,6 +1030,103 @@ pub fn auto_convert_with_cache(
     config: &ConversionConfig,
     cache: Option<&AnalysisCache>,
 ) -> Result<ConversionOutput> {
+    convert_inner(input, config, cache, None)
+}
+
+/// Try one advanced movie candidate. Neither the working copy nor a production
+/// receipt can escape this call. The caller only receives a diagnostic category.
+///
+/// # Errors
+/// Fails on unsafe input, incompatible delivery settings or incomplete evidence.
+pub fn rehearse_video(input: &Path) -> anyhow::Result<&'static str> {
+    use foundation::conversion::Outcome;
+    use foundation::conversion_types::ConfigFlags;
+    use foundation::delivery_codec_strategy::advanced_regular_policy;
+    use foundation::image::format_detect::{FormatKind, detect_regular_file_format};
+    use foundation::pipeline::verification::FinalInputObservation;
+
+    let policy = advanced_regular_policy();
+    anyhow::ensure!(
+        policy.allow_lossy
+            && std::env::var_os("PEMIA_ADVANCED_PHOTOS").is_none()
+            && std::env::var_os("PEMIA_DELIVERY_INTENT").is_some_and(|v| v == "local"),
+        "Rehearsal requires local retained-source exploration"
+    );
+    let format = detect_regular_file_format(input)?;
+    if !matches!(
+        format,
+        FormatKind::Mp4
+            | FormatKind::Mov
+            | FormatKind::Mkv
+            | FormatKind::Webm
+            | FormatKind::Unknown
+    ) {
+        return Ok("excluded");
+    }
+    let workspace = foundation::media_conversion_gate::private_media_tempdir("pemia-trial-")?;
+    let stage = |path: &Path, extension: &str| -> anyhow::Result<PathBuf> {
+        let observed = FinalInputObservation::capture(path)?;
+        let mut file = tempfile::NamedTempFile::new_in(workspace.path())?;
+        foundation::metadata::copy_observed_file_to_stage(&observed, &mut file)?;
+        let dest = workspace.path().join("trial").with_extension(extension);
+        file.persist_noclobber(&dest)?;
+        Ok(dest)
+    };
+    let sidecars = foundation::metadata::find_xmp_and_aae(input)?;
+    if !foundation::live_photo::find_live_companions(input)?.is_empty() {
+        return Ok("paired");
+    }
+    if let Some(xmp) = sidecars.xmp {
+        if foundation::metadata::xmp_has_other_source(input, &xmp)? {
+            return Ok("ambiguous");
+        }
+        stage(&xmp, "xmp")?;
+    }
+    if let Some(aae) = sidecars.aae {
+        stage(&aae, "aae")?;
+    }
+    let source = stage(input, format.canonical_extension().unwrap_or("bin"))?;
+    anyhow::ensure!(
+        detect_regular_file_format(&source)? == format,
+        "Input changed during rehearsal"
+    );
+    let mut flags = ConfigFlags::EXPLORE_SMALLER
+        | ConfigFlags::MATCH_QUALITY
+        | ConfigFlags::REQUIRE_COMPRESSION
+        | ConfigFlags::ULTIMATE_MODE;
+    flags.set(ConfigFlags::APPLE_COMPAT, !policy.av1);
+    let config = ConversionConfig {
+        base_dir: Some(workspace.path().to_owned()),
+        output_dir: Some(workspace.path().join("outputs")),
+        codec: if policy.av1 {
+            SelectedCodec::Av1
+        } else {
+            SelectedCodec::Hevc
+        },
+        flags,
+        child_threads: 2,
+        ..ConversionConfig::default()
+    };
+    let mut reason = "retained";
+    let output = foundation::progress_mode::with_deferred_skip_reporting(|| {
+        convert_inner(&source, &config, None, Some(&mut reason))
+    })?;
+    let status = match output.outcome() {
+        Outcome::Converted => "candidate",
+        Outcome::Ignored => "excluded",
+        Outcome::Skipped => reason,
+        Outcome::Failed => "error",
+    };
+    workspace.close()?;
+    Ok(status)
+}
+
+fn convert_inner(
+    input: &Path,
+    config: &ConversionConfig,
+    cache: Option<&AnalysisCache>,
+    rehearsal: Option<&mut &'static str>,
+) -> Result<ConversionOutput> {
     use foundation::delivery_codec_strategy::{FastVidOriginal, OriginalProbe, probe_original};
     use foundation::image_detection::DetectedFormat;
     let span = tracing::info_span!("video_conversion", file = %input.display());
@@ -1137,6 +1234,9 @@ pub fn auto_convert_with_cache(
         });
     }
     let keep_original = |reason: &str| -> Result<ConversionOutput> {
+        if rehearsal.is_some() {
+            return retained_output(input, Some(input), reason);
+        }
         let copied = foundation::copy_original_on_skip(
             input,
             config.output_dir.as_deref(),
@@ -1150,6 +1250,9 @@ pub fn auto_convert_with_cache(
             return ignored_static_output(input, "Covered by regular VID", None);
         }
         let encode = matches!(regular, OriginalProbe::Lossless(_));
+        if rehearsal.is_some() {
+            return ignored_static_output(input, "Regular VID not rehearsed", None);
+        }
         if encode && !config.codec.supports_lossless_archival_mkv() {
             return keep_original(
                 "Distribution cannot preserve this lossless source. Original retained",
@@ -1413,6 +1516,9 @@ pub fn auto_convert_with_cache(
         return ignored_static_output(input, reason, ignore_class);
     }
 
+    if rehearsal.is_some() && should_delegate_to_animated_mp4_matched(input, &detection)? {
+        return ignored_static_output(input, "Animation not rehearsed", None);
+    }
     let playback = flat_animation_playback(input)
         .map_err(|e| VidQualityError::ConversionError(e.to_string()))?;
     if matches!(
@@ -1585,6 +1691,15 @@ pub fn auto_convert_with_cache(
     }
     if strategy.target == TargetVideoFormat::Skip {
         return keep_original(&strategy.reason);
+    }
+    if rehearsal.is_some()
+        && (strategy.lossless
+            || !matches!(
+                strategy.target,
+                TargetVideoFormat::HevcMov | TargetVideoFormat::HevcMp4 | TargetVideoFormat::Av1Mp4
+            ))
+    {
+        return ignored_static_output(input, "Only lossy movie candidates are rehearsed", None);
     }
 
     let removal_input = config
@@ -1989,38 +2104,46 @@ pub fn auto_convert_with_cache(
             } else {
                 foundation::EncoderPreset::Medium
             };
-            let explore_result = config
-                .codec
-                .explore_with_gpu(&foundation::GpuSearchRequest {
-                    input: input.to_path_buf(),
-                    source,
-                    prepared_input: None,
-                    output: temp_path.clone(),
-                    vf_args,
-                    baseline_crf: search_crf,
-                    warm_start_crf,
-                    flags: foundation::delivery_codec_strategy::gpu_search_flags_for_codec(
-                        config.codec,
-                        foundation::GpuSearchFeatures {
-                            ultimate_mode: ultimate,
-                            apple_compat: config.apple_compat(),
-                            archive_mode: config.archive_mode(),
-                        },
-                        foundation::GpuSearchValidation {
-                            force_ms_ssim_long: config.force_ms_ssim_long(),
-                            allow_size_tolerance: config.allow_size_tolerance(),
-                        },
-                    ),
-                    min_ssim: config.min_ssim,
-                    max_threads: config.child_threads,
-                    hdr_x265_params: if config.codec == SelectedCodec::Hevc {
-                        hdr_x265_params_opt
-                    } else {
-                        None
+            let request = foundation::GpuSearchRequest {
+                input: input.to_path_buf(),
+                source,
+                prepared_input: None,
+                output: temp_path.clone(),
+                vf_args,
+                baseline_crf: search_crf,
+                warm_start_crf,
+                flags: foundation::delivery_codec_strategy::gpu_search_flags_for_codec(
+                    config.codec,
+                    foundation::GpuSearchFeatures {
+                        ultimate_mode: ultimate,
+                        apple_compat: config.apple_compat(),
+                        archive_mode: config.archive_mode(),
                     },
-                    preset: explore_preset,
+                    foundation::GpuSearchValidation {
+                        force_ms_ssim_long: config.force_ms_ssim_long(),
+                        allow_size_tolerance: config.allow_size_tolerance(),
+                    },
+                ),
+                min_ssim: config.min_ssim,
+                max_threads: config.child_threads,
+                hdr_x265_params: if config.codec == SelectedCodec::Hevc {
+                    hdr_x265_params_opt
+                } else {
+                    None
+                },
+                preset: explore_preset,
+            };
+            let explore_result = if rehearsal.is_some() {
+                use foundation::video_explorer::VideoEncoder;
+                request.rehearse(if config.codec == SelectedCodec::Av1 {
+                    VideoEncoder::Av1
+                } else {
+                    VideoEncoder::Hevc
                 })
-                .map_err(|e| VidQualityError::ConversionError(e.to_string()))?;
+            } else {
+                config.codec.explore_with_gpu(&request)
+            }
+            .map_err(|e| VidQualityError::ConversionError(e.to_string()))?;
 
             for log_line in &explore_result.log {
                 foundation::log_detail!(log_line);
@@ -2040,6 +2163,18 @@ pub fn auto_convert_with_cache(
             {
                 let decision =
                     ExploreGateRejectionDecision::inspect_and_log(input, &explore_result);
+                if let Some(reason) = rehearsal {
+                    *reason = if decision.failed
+                        || explore_result.enhanced_verify_fail_reason.is_some()
+                    {
+                        "error"
+                    } else if explore_result.measured_quality_rejection() {
+                        "quality"
+                    } else {
+                        "size"
+                    };
+                    return retained_output(input, Some(input), reason);
+                }
 
                 // Compatibility fallback still requires measured quality and a final payload size check.
                 if !quality_block
@@ -2243,7 +2378,7 @@ pub fn auto_convert_with_cache(
         config.explore_smaller(),
     );
 
-    if cache_exact_hint {
+    if cache_exact_hint && rehearsal.is_none() {
         config.codec.record_global_crf_hit(final_crf);
     }
     if let Some(cache) = cache

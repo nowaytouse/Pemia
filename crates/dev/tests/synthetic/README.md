@@ -1,0 +1,25 @@
+# Synthetic media regression suite
+
+Run from the repository root on macOS with a built Pemia.app. All media is generated in temporary directories. These tests take no library or media paths. They are outside the app build inputs.
+
+```sh
+# Quick integration checks using the installed app
+python3 -B -m unittest discover -s crates/dev/tests/synthetic -p '*.py' -v
+
+# Include the Rust recovery, custody, timing and quality checks
+PEMIA_SYNTHETIC_RUST=1 python3 -B -m unittest discover -s crates/dev/tests/synthetic -p '*.py' -v
+```
+
+To check a signed candidate, set `PEMIA_TEST_RESOURCES` to its `Contents/Resources` directory. For a focused run use `python3 -B crates/dev/tests/synthetic/rehearsal.py -v` or replace the file name with `images.py` or `video.py`. The Python runner uses the standard library. Provide the project media tools on PATH, including FFmpeg with x264, x265, SVT-AV1, libvpx, libvmaf and AudioToolbox, FFprobe, ImageMagick, ExifTool, the JPEG XL tools and WebP tools. AVIF, HEIF and Ultra HDR coverage depends on the corresponding encoders. Review skipped checks and tool availability before comparing results.
+
+| Priority | Boundary | Expected evidence |
+| --- | --- | --- |
+| P0 | Restorable JPEG, PNG precision, HDR and alpha | Exact JPEG reconstruction, decoded sample controls and separate metadata verdicts. Unknown HDR equivalence cannot establish preservation. |
+| P0 | GIF, WebP and APNG | Match display frames, rational delays, poster handling and loop controls. Refuse ambiguous repairs, signatures or unexpected trailing data. |
+| P0 | Photos, recovery and deletion | Simulated library, unique receipts, rechecked bytes, interruption, stale or shared XMP, AAE, quarantine and changes before deletion. Never connect to a real Photos library. |
+| P0 | Audio and timing | Flash and pulse alignment, AAC padding, HE-AAC playback, track offsets, one-frame shift, variable frame duration and a sparse long clock. Native HE-AAC self-match counts are diagnostics. Any inconsistency prevents an equivalence claim. |
+| P0 | Advanced VID Quick check | Count actual encoder invocations and check that failed files do not block a later trial. Reject import and delete settings, protect names and leave the source tree unchanged. |
+| P1 | Format, metadata and presentation | Probe disguised and malformed inputs, ambiguous sidecars, VP8 declarations, non-square pixels, rotation, multi-view and VR. |
+| P1 | Visual gates | Pair clean and damaged controls for short-lived detail, chroma shifts and banding. A retry discarded before CAMBI can never qualify. Full search still tests finalists independently. |
+
+The generators exercise specific failure conditions. Neither an accepted diagnostic candidate nor a synthetic pass certifies a whole collection. Keep new cases small, add a clean control and assert the observable outcome. Never check in source media, private metadata, application logs or decoder dumps.

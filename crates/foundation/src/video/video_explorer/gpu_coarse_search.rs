@@ -390,6 +390,32 @@ pub struct GpuSearchRequest {
 }
 
 impl GpuSearchRequest {
+    /// Exercise one full-timeline encode and its quality checks in a disposable workspace.
+    /// This does not search for a winner or supply a production selection.
+    ///
+    /// # Errors
+    /// Returns an error on incomplete input, encoding or verification.
+    pub fn rehearse(&self, encoder: VideoEncoder) -> Result<ExploreResult> {
+        let (max_crf, min_ssim) = self.thresholds(encoder)?;
+        ExploreSession::new(GpuSearchArgs {
+            input: self.prepared_input.as_deref().unwrap_or(&self.input),
+            payload_source: &self.input,
+            source: self.source,
+            output: &self.output,
+            encoder,
+            vf_args: self.vf_args.clone(),
+            initial_crf: self.baseline_crf.clamp(ABSOLUTE_MIN_CRF, max_crf),
+            max_crf,
+            min_ssim,
+            flags: self.flags.clone(),
+            max_threads: self.max_threads,
+            hdr_x265_params: self.hdr_x265_params.clone(),
+            preset: EncoderPreset::Medium,
+            final_output_preset: EncoderPreset::Medium,
+        })?
+        .run(true)
+    }
+
     fn thresholds(&self, encoder: VideoEncoder) -> Result<(f32, f64)> {
         let (max_crf, adaptive) = calculate_smart_thresholds(self.baseline_crf, encoder);
         if self.flags.features.ultimate_mode {
@@ -674,10 +700,14 @@ impl<'a> ExploreSession<'a> {
         })
     }
 
-    fn run(self) -> Result<ExploreResult> {
+    fn run(self, rehearsal: bool) -> Result<ExploreResult> {
         trace::source_payload(self.input_pure_media_size);
         self.log_start();
-        let plan = self.cpu_search_plan()?;
+        let plan = if rehearsal {
+            self.cpu_only_search_plan(self.actual_initial_crf())
+        } else {
+            self.cpu_search_plan()?
+        };
         Self::log_cpu_fine_tune_start(plan);
 
         anyhow::ensure!(
@@ -686,13 +716,22 @@ impl<'a> ExploreSession<'a> {
         );
         let mut tracking = TrackingState::default();
         let mut session = CpuFineTuneSession::new(self.build_fine_tune_args(plan), &mut tracking)?;
-        let (crf, payload) = session.search()?;
         let verifier = ExploreQualityVerifier {
             input: self.input,
             output: self.output,
             probe_result: self.probe_result.as_ref(),
             flags: self.flags.clone(),
         };
+        if rehearsal {
+            let crf = encoder_crf(self.encoder, plan.center_crf).min(self.max_crf);
+            let payload = session.encode_final_domain(crf)?;
+            let mut result =
+                session.build_result(crf, payload, self.payload_source, self.output, false)?;
+            let trial = session.current_trial();
+            verifier.verify(&mut result, self.encoder, trial)?;
+            return Ok(seal_finalist(result, trial));
+        }
+        let (crf, payload) = session.search()?;
         let (mut result, reason) =
             session.verify_selection(crf, payload, self.payload_source, &verifier)?;
         session.cpu_progress.finish_iteration(
@@ -1384,6 +1423,17 @@ struct ExploreQualityVerifier<'a> {
     flags: GpuSearchFlags,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CandidateRole {
+    Finalist,
+    Retry,
+}
+
+enum QualityCheck {
+    Complete { seek_alternative: bool },
+    DiscardRetry,
+}
+
 fn record_quality_pair(trial: trace::Id, measured: &super::ssim_calculator::VideoMeasurements) {
     trial.score(Scores {
         vmaf: measured.mean,
@@ -1421,6 +1471,19 @@ impl ExploreQualityVerifier<'_> {
         encoder: VideoEncoder,
         trial: trace::Id,
     ) -> anyhow::Result<bool> {
+        match self.check(result, encoder, trial, CandidateRole::Finalist)? {
+            QualityCheck::Complete { seek_alternative } => Ok(seek_alternative),
+            QualityCheck::DiscardRetry => bail!("Incomplete quality verification for a finalist"),
+        }
+    }
+
+    fn check(
+        &self,
+        result: &mut ExploreResult,
+        encoder: VideoEncoder,
+        trial: trace::Id,
+        role: CandidateRole,
+    ) -> anyhow::Result<QualityCheck> {
         crate::log_info!(
             crate::infra::static_logs::messages::LABEL_PHASE_3,
             "Quality Verification"
@@ -1434,11 +1497,13 @@ impl ExploreQualityVerifier<'_> {
             && encoder == VideoEncoder::Hevc
             && crate::float_compare::approx_eq_crf(result.optimal_crf, 0.0);
 
-        let retry_banding = if animated_lossless {
+        let mut check = QualityCheck::Complete {
+            seek_alternative: false,
+        };
+        if animated_lossless {
             self.verify_animated_lossless(result);
-            false
         } else if self.flags.features.ultimate_mode {
-            self.run_ultimate_quality_gate(result, duration_opt, trial)?
+            check = self.run_ultimate_quality_gate(result, duration_opt, trial, role)?;
         } else if is_animated_image {
             let minimum = self.verify_animated_ssim_all(result)?;
             trial.score(Scores {
@@ -1446,11 +1511,9 @@ impl ExploreQualityVerifier<'_> {
                 similarity_min: Some(minimum),
                 ..Scores::default()
             });
-            false
         } else {
             self.verify_standard_video(result, duration_opt, trial)?;
-            false
-        };
+        }
         if result.enhanced_verify_fail_reason.is_some() {
             trial.reason("verification_failed");
         } else if result.size_target_met.is_failed() {
@@ -1473,13 +1536,73 @@ impl ExploreQualityVerifier<'_> {
                     let spatial = super::ssim_calculator::spatial_check(self.input, self.output)?;
                     record_quality_pair(trial, &spatial);
                     if Self::apply_spatial_veto(result, &spatial, trial) {
-                        return Ok(true);
+                        return Ok(QualityCheck::Complete {
+                            seek_alternative: true,
+                        });
                     }
                 }
                 "superseded"
             });
         }
-        Ok(retry_banding)
+        Ok(check)
+    }
+
+    // This retry can only win by passing every gate. A paired spatial veto
+    // survives even a perfect CAMBI score. Keep complete evidence for both
+    // finalists and never reinterpret a broken measurement as a visual defect.
+    fn discard_spatial_retry(
+        role: CandidateRole,
+        result: &mut ExploreResult,
+        measured: &super::ssim_calculator::VideoMeasurements,
+        limits: super::VideoQualityLimits,
+        trial: trace::Id,
+    ) -> bool {
+        if role != CandidateRole::Retry
+            || !result.ultimate_mode
+            || result.used_fallback
+            || result.enhanced_verify_fail_reason.is_some()
+            || !result.size_target_met.is_passed()
+            || result.input_pure_media_size == 0
+            || result.output_pure_media_size == 0
+        {
+            return false;
+        }
+        let (Some((_, frame)), Some(count), Some(mean), Some(harmonic), Some((u, v))) = (
+            measured.defect,
+            measured.checked_frames,
+            measured.mean,
+            measured.harmonic,
+            measured.chroma,
+        ) else {
+            return false;
+        };
+        if !count.is_finite()
+            || count.fract() != 0.0
+            || frame == 0
+            || measured.defect_frames == 0
+            || crate::numeric_cast::usize_to_f64(frame.max(measured.defect_frames)) > count
+            || !super::precision::is_valid_vmaf_y(mean)
+            || !super::precision::is_valid_vmaf_y(harmonic)
+            || mean.min(harmonic) < limits.vmaf
+            || !u.is_finite()
+            || !v.is_finite()
+            || u.min(v) < limits.psnr
+        {
+            return false;
+        }
+        trial.score(Scores {
+            vmaf_harmonic: Some(harmonic),
+            vmaf_min: Some(limits.vmaf),
+            psnr_u_min: Some(limits.psnr),
+            psnr_v_min: Some(limits.psnr),
+            ..Scores::default()
+        });
+        let rejected = Self::apply_spatial_veto(result, measured, trial);
+        crate::log_info!(
+            crate::infra::static_logs::messages::LABEL_PHASE_5,
+            "Retry rejected by paired spatial check. CAMBI not measured for this retry"
+        );
+        rejected
     }
 
     fn apply_spatial_veto(
@@ -1490,8 +1613,14 @@ impl ExploreQualityVerifier<'_> {
         let Some((reason, frame)) = measured.defect else {
             return false;
         };
+        let coverage = measured.checked_frames.map_or_else(String::new, |total| {
+            format!(
+                ", {} of {total:.0} frames with any local defect",
+                measured.defect_frames
+            )
+        });
         let message = format!(
-            "Visual quality rejected at frame {frame}: {reason} (paired scoring resolution)"
+            "Visual quality rejected at frame {frame}: {reason} (paired scoring resolution{coverage})"
         );
         crate::log_info!(crate::infra::static_logs::messages::LABEL_PHASE_3, &message);
         let rejection = CheckResult::Failed(message);
@@ -1584,7 +1713,8 @@ impl ExploreQualityVerifier<'_> {
         result: &mut ExploreResult,
         duration_hint: Option<f64>,
         trial: trace::Id,
-    ) -> anyhow::Result<bool> {
+        role: CandidateRole,
+    ) -> anyhow::Result<QualityCheck> {
         result.ultimate_mode = true;
         crate::log_info!(
             crate::infra::static_logs::messages::LABEL_PHASE_3,
@@ -1606,7 +1736,9 @@ impl ExploreQualityVerifier<'_> {
             result.quality_passed =
                 CheckResult::Failed("ultimate gate: missing duration hint".into());
             trial.reason("metrics_missing");
-            return Ok(false);
+            return Ok(QualityCheck::Complete {
+                seek_alternative: false,
+            });
         };
         let (width, height) = match self.probe_result {
             Some(p) => (p.width, p.height),
@@ -1645,6 +1777,11 @@ impl ExploreQualityVerifier<'_> {
         result.vmaf_mean = measured.mean;
         let psnr_uv = measured.chroma;
 
+        let limits = super::VideoQualityLimits::current()?;
+        if Self::discard_spatial_retry(role, result, &measured, limits, trial) {
+            return Ok(QualityCheck::DiscardRetry);
+        }
+
         let banding = super::ssim_calculator::movie_banding(
             self.input,
             self.output,
@@ -1661,7 +1798,6 @@ impl ExploreQualityVerifier<'_> {
             psnr_uv,
             cambi,
         };
-        let limits = super::VideoQualityLimits::current()?;
         result.cambi_source = source_cambi;
         result.cambi_added = Some(banding.added);
         result.exact_samples = None;
@@ -1745,12 +1881,16 @@ impl ExploreQualityVerifier<'_> {
             result.psnr_uv_score = psnr_uv;
             result.ultimate_quality_passed = CheckResult::Failed(reason.clone());
             result.quality_passed = CheckResult::Failed(reason);
-            return Ok(retry_banding);
+            return Ok(QualityCheck::Complete {
+                seek_alternative: retry_banding,
+            });
         }
         Self::apply_ultimate_quality_gate(result, vmaf_y, psnr_uv, cambi, evaluation);
-        Ok(retry_banding
-            || (result.ultimate_quality_passed.is_passed()
-                && Self::apply_spatial_veto(result, &measured, trial)))
+        Ok(QualityCheck::Complete {
+            seek_alternative: retry_banding
+                || (result.ultimate_quality_passed.is_passed()
+                    && Self::apply_spatial_veto(result, &measured, trial)),
+        })
     }
 
     fn log_ultimate_quality_metrics(
@@ -2145,7 +2285,7 @@ impl ExploreQualityVerifier<'_> {
 /// # Panics
 /// Panics if the output path cannot be derived from input path.
 pub fn explore(args: GpuSearchArgs<'_>) -> Result<ExploreResult> {
-    ExploreSession::new(args)?.run()
+    ExploreSession::new(args)?.run(false)
 }
 
 fn is_image_container(path: &Path) -> bool {
@@ -5860,19 +6000,22 @@ impl<'a> CpuFineTuneSession<'a> {
                 let id = self.current_trial();
                 id.reason("verification_failed");
                 let mut result = self.build_result(crf, size, source, self.output, false)?;
-                verifier.verify(&mut result, self.encoder, id)?;
-                let result = seal_finalist(result, id);
-                if verified_finalist(&result) {
-                    return Ok(Some(result));
+                if let QualityCheck::Complete { .. } =
+                    verifier.check(&mut result, self.encoder, id, CandidateRole::Retry)?
+                {
+                    let result = seal_finalist(result, id);
+                    if verified_finalist(&result) {
+                        return Ok(Some(result));
+                    }
+                    anyhow::ensure!(
+                        result.measured_quality_rejection() || result.measured_size_rejection(),
+                        "CRF {crf:.2} verification stopped: {}",
+                        result
+                            .quality_passed
+                            .failure_reason()
+                            .unwrap_or("incomplete evidence")
+                    );
                 }
-                anyhow::ensure!(
-                    result.measured_quality_rejection() || result.measured_size_rejection(),
-                    "CRF {crf:.2} verification stopped: {}",
-                    result
-                        .quality_passed
-                        .failure_reason()
-                        .unwrap_or("incomplete evidence")
-                );
             }
         }
         fs::remove_file(self.output)?;
@@ -7369,7 +7512,12 @@ mod tests {
             flags: super::GpuSearchFlags::default(),
         };
         let mut result = ExploreResult::default();
-        verifier.run_ultimate_quality_gate(&mut result, Some(1.0), super::trace::Id::default())?;
+        verifier.run_ultimate_quality_gate(
+            &mut result,
+            Some(1.0),
+            super::trace::Id::default(),
+            super::CandidateRole::Finalist,
+        )?;
         assert!(result.cambi_source.is_some_and(|v| v > 6.0));
         assert!(result.exact_samples.is_some(), "{result:?}");
         assert!(result.passes_ultimate_limits(), "{result:?}");
@@ -7432,6 +7580,116 @@ mod tests {
             pct.is_nan(),
             "zero input_size must return NaN, not fabricated 0.0: {pct}"
         );
+    }
+
+    #[test]
+    fn spatial_retry_requires_complete_evidence_and_cannot_be_selected() {
+        use super::{CandidateRole, ExploreQualityVerifier};
+        use crate::video_explorer::{VideoQualityLimits, ssim_calculator::VideoMeasurements};
+        let mut candidate = ExploreResult {
+            input_pure_media_size: 1000,
+            output_pure_media_size: 900,
+            size_target_met: CheckResult::Passed,
+            ultimate_mode: true,
+            ..Default::default()
+        };
+        let mut proof = VideoMeasurements {
+            checked_frames: Some(8.0),
+            defect: Some(("detail_loss", 6)),
+            defect_frames: 1,
+            mean: Some(98.0),
+            harmonic: Some(97.0),
+            chroma: Some((45.0, 45.0)),
+            ..Default::default()
+        };
+        let discard = |role, result: &mut ExploreResult, measured: &VideoMeasurements| {
+            ExploreQualityVerifier::discard_spatial_retry(
+                role,
+                result,
+                measured,
+                VideoQualityLimits::DEFAULT,
+                super::trace::Id::default(),
+            )
+        };
+        assert!(!discard(CandidateRole::Finalist, &mut candidate, &proof));
+        let retry = CandidateRole::Retry;
+        candidate.enhanced_verify_fail_reason = Some("frame count changed".into());
+        assert!(!discard(retry, &mut candidate, &proof));
+        candidate.enhanced_verify_fail_reason = None;
+        proof.harmonic = None;
+        assert!(!discard(retry, &mut candidate, &proof));
+        proof.harmonic = Some(97.0);
+        proof.chroma = Some((45.0, f64::NAN));
+        assert!(!discard(retry, &mut candidate, &proof));
+        proof.chroma = Some((45.0, 45.0));
+        proof.checked_frames = Some(5.0);
+        assert!(!discard(retry, &mut candidate, &proof));
+        proof.checked_frames = Some(8.0);
+        proof.defect = None;
+        assert!(!discard(retry, &mut candidate, &proof));
+        for reason in ["detail_loss", "color_shift", "ramp_steps"] {
+            proof.defect = Some((reason, 6));
+            let mut rejected = candidate.clone();
+            assert!(discard(retry, &mut rejected, &proof));
+            assert!(rejected.ultimate_quality_passed.is_failed());
+            assert!(!super::verified_finalist(&rejected));
+            assert!(!rejected.measured_quality_rejection());
+            assert!(rejected.cambi_score.is_none());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libvmaf CAMBI"]
+    fn spatial_retry_skips_cambi_only_for_a_proven_visual_rejection() -> anyhow::Result<()> {
+        use super::{CandidateRole, ExploreQualityVerifier, QualityCheck};
+        let dir = tempfile::tempdir()?;
+        let make = |name: &str, luma: &str| -> anyhow::Result<_> {
+            let path = dir.path().join(name);
+            let filter =
+                format!("nullsrc=s=256x224:r=2:d=1,format=yuv420p,geq=lum='{luma}':cb=128:cr=128");
+            let status = std::process::Command::new("ffmpeg")
+                .args([
+                    "-nostdin", "-v", "error", "-f", "lavfi", "-i", &filter, "-c:v", "ffv1",
+                    "-threads", "1",
+                ])
+                .arg(&path)
+                .status()?;
+            anyhow::ensure!(status.success());
+            Ok(path)
+        };
+        let input = make("texture.mkv", "if(lt(X,16)*lt(Y,16),39+2*mod(X+Y,2),40)")?;
+        let flat = make("flat.mkv", "40")?;
+        for (role, output, expected_discard) in [
+            (CandidateRole::Retry, &flat, true),
+            (CandidateRole::Finalist, &flat, false),
+            (CandidateRole::Retry, &input, false),
+        ] {
+            let verifier = ExploreQualityVerifier {
+                input: &input,
+                output,
+                probe_result: None,
+                flags: super::GpuSearchFlags::default(),
+            };
+            let mut result = ExploreResult {
+                input_pure_media_size: 1000,
+                output_pure_media_size: 900,
+                size_target_met: CheckResult::Passed,
+                ..Default::default()
+            };
+            let check = verifier.run_ultimate_quality_gate(
+                &mut result,
+                Some(1.0),
+                super::trace::Id::default(),
+                role,
+            )?;
+            assert_eq!(
+                matches!(check, QualityCheck::DiscardRetry),
+                expected_discard
+            );
+            assert_eq!(result.cambi_score.is_none(), expected_discard);
+            assert_eq!(result.ultimate_quality_passed.is_failed(), output == &flat);
+        }
+        Ok(())
     }
 
     #[test]

@@ -37,6 +37,8 @@ When a GIF already has XMP, Pemia merges the visible fields and stores the two o
 
 ## Check the result
 
+For a diagnostic run, enable developer mode and choose **Advanced VID → Output folder**. Allow lossy re-encoding, leave preview and source deletion off and choose **Quick check**. It tests one candidate per eligible movie on temporary copies. It never publishes a file, writes to Photos or authorizes cleanup. A failed trial can still succeed in a full search.
+
 Press **⌘?** in the app for the selected mode. **Try Advanced** walks through a first run. **How the Searches Work** covers the settings, trial sizes and quality checks. **Verification and Delivery** describes the separate checks for local output and Photos.
 
 - **Run settings** shows what the worker received. Lossy re-encoding is opt-in and can change pixels. Source deletion disables it.
@@ -66,6 +68,8 @@ smart-build --check --installed "$PWD/Pemia.app"
 Use `smart-build --stage` to inspect a signed candidate before installation. If the checkout already has a trusted legacy app, use `smart-build --adopt` for the first build and keep the receipt in `.smart-build/`. Changing the signer can affect Photos permissions. Set `CODESIGN_IDENTITY=-` only for an ad hoc test build.
 
 ## For contributors
+
+The [synthetic regression suite](crates/dev/tests/synthetic/) recreates damaged media, timing, quality and sidecar cases on demand. It runs separately from Smart Build.
 
 - [CI and releases](docs/dev/CI.md) · [Runtime configuration](docs/dev/config/RUNTIME_CONFIG.md) · [Training commands](docs/PYTHON_RUST_MIGRATION.md)
 - [Verification contracts](docs/hardening/) · [Media Router integration](integrations/media-router/) · [Standalone static2jxl snapshot](integrations/static2jxl/)

@@ -367,6 +367,23 @@ fn run_fast_vid(cli: &Cli, args: &FastVidArgs) -> anyhow::Result<()> {
 #[allow(clippy::too_many_lines)]
 fn main() -> anyhow::Result<()> {
     foundation::entry_guard::assert_product_cli_entry("vid").context("vid entry guard")?;
+    let mut raw = std::env::args_os().skip(1);
+    if raw.next().is_some_and(|arg| arg == "--vid-rehearsal") {
+        let input = raw.next().context("Missing rehearsal input")?;
+        anyhow::ensure!(
+            raw.next().is_none() && std::path::Path::new(&input).is_absolute(),
+            "Rehearsal accepts one absolute file path only"
+        );
+        foundation::progress_mode::set_verbose_mode(false);
+        let result =
+            vid::conversion_api::rehearse_video(std::path::Path::new(&input)).unwrap_or("error");
+        println!("PEMIA_REHEARSAL={result}");
+        anyhow::ensure!(
+            result != "error",
+            "VID rehearsal could not verify the sample"
+        );
+        return Ok(());
+    }
     let cli = Cli::parse();
     cli.planned_source.admit_worker_input(
         "vid",
