@@ -1796,6 +1796,7 @@ impl ExploreQualityVerifier<'_> {
             height,
             sample_rate,
             frames,
+            measured.full_scan == Some(1.0),
         )?;
         let source_cambi = Some(banding.source);
         let cambi = Some(banding.output);

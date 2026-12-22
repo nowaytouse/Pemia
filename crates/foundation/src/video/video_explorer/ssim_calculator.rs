@@ -808,6 +808,7 @@ pub(super) fn movie_banding(
     height: u32,
     sample_rate: usize,
     frames: usize,
+    expand: bool,
 ) -> anyhow::Result<Banding> {
     let size = (width, height);
     let small = small_movie_guard_supported(width, height);
@@ -822,32 +823,30 @@ pub(super) fn movie_banding(
         "[0:V:0]".into()
     };
     let rate = if small { 1 } else { sample_rate.max(1) };
-    let (source, src) = measure_cambi(input, rate, size, &filter)?;
-    let (encoded, dst) = measure_cambi(output, rate, size, &filter)?;
-    // Paired positive differences use the same native samples as the absolute check.
-    // Improvements in one scene cannot cancel new banding in another.
-    let mut scores = Banding {
-        source,
-        output: encoded,
-        added: positive_change(&src, &dst, frames, rate)?,
-        contour: None,
+    let measure = |rate| -> anyhow::Result<Banding> {
+        let (source, src) = measure_cambi(input, rate, size, &filter)?;
+        let (output, dst) = measure_cambi(output, rate, size, &filter)?;
+        Ok(Banding {
+            source,
+            output,
+            added: positive_change(&src, &dst, frames, rate)?,
+            contour: None,
+        })
     };
     // Coarse quantization can drive CAMBI to zero even on a visibly stepped ramp.
-    let collapsed = (encoded == 0.0 && source > 0.0)
-        || source - encoded >= crate::constants::EXPLORATION_CAMBI_CLEAN_ALLOWED_RISE;
-    if small || collapsed {
-        if rate > 1 {
-            // Expand only a suspect sampled pair to native full coverage.
-            let (source, a) = measure_cambi(input, 1, size, &filter)?;
-            let (output, b) = measure_cambi(output, 1, size, &filter)?;
-            let full = Banding {
-                source,
-                output,
-                added: positive_change(&a, &b, frames, 1)?,
-                contour: None,
-            };
-            scores = scores.with_full_scan(full, super::VideoQualityLimits::current()?);
-        }
+    let collapsed = |pair: &Banding| {
+        (pair.output == 0.0 && pair.source > 0.0)
+            || pair.source - pair.output >= crate::constants::EXPLORATION_CAMBI_CLEAN_ALLOWED_RISE
+    };
+    let mut scores = measure(rate)?;
+    let mut contours = small || collapsed(&scores);
+    // The same unsampled outlier that expanded VMAF can be invisible to sampled CAMBI.
+    if rate > 1 && (expand || contours) {
+        let full = measure(1)?;
+        contours |= collapsed(&full);
+        scores = scores.with_full_scan(full, super::VideoQualityLimits::current()?);
+    }
+    if contours {
         scores.contour = small::check_contours(input, output, width, height, frames)?;
     }
     Ok(scores)
@@ -1465,15 +1464,15 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let src = dir.path().join("smooth.mkv");
         let dst = dir.path().join("stairs.mkv");
-        for (path, n) in [(&src, 1), (&dst, 4)] {
-            let source = format!(
-                "nullsrc=s=640x360:r=10:d=1,geq=lum=16+{n}*floor(X/3/{n}):cb=128:cr=128,format=yuv420p"
-            );
+        let encode = |path: &Path, luma: &str| -> anyhow::Result<()> {
+            let source =
+                format!("nullsrc=s=640x360:r=10:d=1,geq=lum='{luma}':cb=128:cr=128,format=yuv420p");
             let status = std::process::Command::new("ffmpeg")
                 .args([
                     "-nostdin",
                     "-loglevel",
                     "error",
+                    "-y",
                     "-f",
                     "lavfi",
                     "-i",
@@ -1484,13 +1483,26 @@ mod tests {
                 .arg(path)
                 .status()?;
             anyhow::ensure!(status.success());
-        }
+            Ok(())
+        };
+        encode(&src, "16+floor(X/3)")?;
+        encode(&dst, "16+4*floor(X/3/4)")?;
         for rate in [1, 3] {
-            let same = movie_banding(&src, &src, 640, 360, rate, 10)?;
+            let same = movie_banding(&src, &src, 640, 360, rate, 10, false)?;
             assert_eq!((same.added, same.contour), (0.0, None));
-            let steps = movie_banding(&src, &dst, 640, 360, rate, 10)?;
+            let steps = movie_banding(&src, &dst, 640, 360, rate, 10, false)?;
             assert!(steps.contour == Some(0) || steps.added > 1.0);
         }
+        // A broad staircase outside the sampled frames has only one edge per tile.
+        encode(&src, "if(eq(N,5),16+floor(X/8),67)")?;
+        encode(&dst, "if(eq(N,5),16+8*floor((floor(X/8)+4)/8),67)")?;
+        let pair = final_quality_pair(&src, &dst, 3)?;
+        assert_eq!(pair.full_scan, Some(1.0));
+        assert!(pair.defect.is_none());
+        let sampled = movie_banding(&src, &dst, 640, 360, 3, 10, false)?;
+        assert_eq!((sampled.added, sampled.contour), (0.0, None));
+        let rescored = movie_banding(&src, &dst, 640, 360, 3, 10, true)?;
+        assert_eq!(rescored.contour, Some(5));
         Ok(())
     }
 

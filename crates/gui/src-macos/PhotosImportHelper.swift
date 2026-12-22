@@ -578,8 +578,6 @@ private struct AACPlayback: Equatable {
     private let audio: Track
     private let video: Track
     private let format: CMFormatDescription
-    private let start: CMTime
-    private let end: CMTime
     private let samples: Int64
     private let pcm: SHA256.Digest
 
@@ -606,49 +604,54 @@ private struct AACPlayback: Equatable {
         duration = length
         audio = try await Track(sound)
         video = try await Track(picture)
+        // Inspect the trimmed presentation clock independently of PCM buffer boundaries.
         let reader = try AVAssetReader(asset: asset)
-        // The default asset range can clip the last AAC buffer at different boundaries.
         reader.timeRange = audio.range
-        let output = AVAssetReaderTrackOutput(track: sound, outputSettings: [
-            AVFormatIDKey: kAudioFormatLinearPCM, AVLinearPCMBitDepthKey: 32,
-            AVLinearPCMIsFloatKey: true, AVLinearPCMIsNonInterleaved: false
-        ])
+        let output = AVAssetReaderTrackOutput(track: sound, outputSettings: nil)
         guard reader.canAdd(output) else { throw failure("Unsupported audio") }
         let buffers = reader.outputProvider(for: output)
         try reader.start()
-        var hash = SHA256(), count: Int64 = 0
-        var first = CMTime.invalid, last = CMTime.invalid
-        var description: CMFormatDescription?
+        var next = audio.range.start
         while let sample = try await buffers.next() {
             try sample.withUnsafeSampleBuffer { buffer in
-                let pts = buffer.presentationTimeStamp
-                guard let current = buffer.formatDescription, let pcm = current.audioStreamBasicDescription,
-                      pcm.mFormatID == kAudioFormatLinearPCM, pcm.mChannelsPerFrame > 0,
-                      let rate = Int32(exactly: pcm.mSampleRate), rate > 0, buffer.numSamples > 0,
-                      buffer.numSamples <= Int64.max - count,
-                      pts.isNumeric, buffer.duration.isNumeric,
-                      buffer.duration == CMTime(value: Int64(buffer.numSamples), timescale: rate),
-                      let bytes = buffer.dataBuffer, pcm.mBytesPerFrame > 0,
-                      buffer.numSamples <= Int.max / Int(pcm.mBytesPerFrame),
-                      bytes.dataLength == buffer.numSamples * Int(pcm.mBytesPerFrame)
-                else { throw failure("Invalid PCM") }
-                if count == 0 {
-                    first = pts
-                    description = current
-                } else if pts != last || description != current {
-                    throw failure("Discontinuous PCM")
+                // Empty end markers carry no samples. Priming packets can be fully trimmed.
+                if buffer.numSamples == 0 && buffer.duration == .zero { return }
+                let span = buffer.outputDuration
+                guard buffer.numSamples > 0, span.isNumeric, span >= .zero,
+                      buffer.outputPresentationTimeStamp == next else {
+                    throw failure("Discontinuous AAC playback")
                 }
-                last = pts + buffer.duration
-                count += Int64(buffer.numSamples)
-                try bytes.withContiguousStorage { hash.update(bufferPointer: $0) }
+                next = next + span
             }
         }
-        guard reader.status == .completed, let description, last.isNumeric, last > first else {
-            throw failure("Incomplete audio")
+        guard reader.status == .completed, next == audio.range.end else {
+            throw failure("Incomplete AAC playback")
         }
-        format = description
-        start = first
-        end = last
+
+        // HE-AAC decoded by AVAssetReader can vary between reads of identical bytes.
+        // Decode sequentially at the native output rate, including SBR and parametric stereo.
+        let file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: true)
+        let decoded = file.processingFormat
+        let frames = file.length
+        guard frames > 0, let rate = Int32(exactly: decoded.sampleRate), rate > 0,
+              CMTime(value: frames, timescale: rate) == audio.range.duration,
+              decoded.channelCount > 0, decoded.isInterleaved,
+              let block = AVAudioPCMBuffer(pcmFormat: decoded, frameCapacity: 8192)
+        else { throw failure("Invalid decoded audio range") }
+        var hash = SHA256(), count: Int64 = 0
+        while count < frames {
+            let requested = AVAudioFrameCount(min(frames - count, Int64(block.frameCapacity)))
+            try file.read(into: block, frameCount: requested)
+            let list = block.audioBufferList.pointee
+            let bytes = list.mBuffers
+            guard block.frameLength > 0, block.frameLength <= requested, list.mNumberBuffers == 1,
+                  bytes.mNumberChannels == decoded.channelCount, let data = bytes.mData,
+                  Int(bytes.mDataByteSize) == Int(block.frameLength) * Int(decoded.channelCount) * MemoryLayout<Float>.size
+            else { throw failure("Incomplete PCM") }
+            hash.update(bufferPointer: UnsafeRawBufferPointer(start: data, count: Int(bytes.mDataByteSize)))
+            count += Int64(block.frameLength)
+        }
+        format = decoded.formatDescription
         samples = count
         pcm = hash.finalize()
     }

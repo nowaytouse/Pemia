@@ -274,27 +274,39 @@ class VideoFixtures(unittest.TestCase):
                 self.assertTrue(reference and reference == decoded(pulse, *pcm))
                 self.assertNotEqual(reference, decoded(shifted, *pcm))
                 self.assertFalse(native_match(pulse, shifted))
-                tone = movie(
-                    self.root / f"tone-{profile}.mp4",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "testsrc2=s=64x48:r=25:d=1.3",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "sine=frequency=2000:duration=1.3:sample_rate=44100",
-                    "-c:v",
-                    "libx264",
-                    "-ac",
-                    "2",
-                    *AAC[profile],
-                )
-                # Native HE playback can disagree with itself at either rate.
-                # Report every trial, never retry until a match grants approval.
-                for rate, clip in (("48", pulse), ("44.1", tone)):
-                    matches = sum(native_match(clip, clip) for _ in range(3))
-                    print(f"{profile} {rate} kHz native self-matches: {matches}/3")
+                self.assertTrue(native_match(pulse, pulse))
+
+                def tone(rate, hz):
+                    return movie(
+                        self.root / f"tone-{profile}-{rate}-{hz}.mp4",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "testsrc2=s=64x48:r=25:d=1.3",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        f"sine=frequency={hz}:duration=1.3:sample_rate={rate}",
+                        "-c:v",
+                        "libx264",
+                        "-ac",
+                        "2",
+                        *AAC[profile],
+                    )
+
+                # Keep waveform, duration and channels identical across sample rates.
+                for rate in (44100, 48000):
+                    with self.subTest(rate=rate):
+                        audio = tone(rate, 2000)
+                        copy = shutil.copyfile(audio, audio.with_suffix(".copy.mp4"))
+                        stream = probe(audio, "a", "stream=sample_rate,profile")["streams"][0]
+                        self.assertEqual(
+                            (stream["profile"], int(stream["sample_rate"])), (profile, rate)
+                        )
+                        self.assertTrue(native_match(audio, audio))
+                        for _ in range(3):
+                            self.assertTrue(native_match(audio, copy))
+                        self.assertFalse(native_match(audio, tone(rate, 1950)))
 
     def test_local_quality_controls_survive_real_encoding(self):
         reference = None
