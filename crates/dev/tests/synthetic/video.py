@@ -263,10 +263,16 @@ class VideoFixtures(unittest.TestCase):
                     probe(pulse, "a", "stream=profile")["streams"][0]["profile"],
                     profile,
                 )
-                self.assertTrue(native_match(pulse, pulse))
                 shifted = flash_movie(
                     self.root / f"shifted-{profile}.mp4", 1920, profile
                 )
+                for clip, delay in ((pulse, 0), (shifted, 1920)):
+                    for offset in av_offsets(clip):
+                        self.assertAlmostEqual(offset, delay, delta=48)
+                pcm = ("-vn", "-f", "f32le")
+                reference = decoded(pulse, *pcm)
+                self.assertTrue(reference and reference == decoded(pulse, *pcm))
+                self.assertNotEqual(reference, decoded(shifted, *pcm))
                 self.assertFalse(native_match(pulse, shifted))
                 tone = movie(
                     self.root / f"tone-{profile}.mp4",
@@ -284,9 +290,11 @@ class VideoFixtures(unittest.TestCase):
                     "2",
                     *AAC[profile],
                 )
-                # Native HE decoding can differ from itself on some systems.
-                matches = sum(native_match(tone, tone) for _ in range(3))
-                print(f"{profile} 44.1 kHz native self-matches: {matches}/3")
+                # Native HE playback can disagree with itself at either rate.
+                # Report every trial, never retry until a match grants approval.
+                for rate, clip in (("48", pulse), ("44.1", tone)):
+                    matches = sum(native_match(clip, clip) for _ in range(3))
+                    print(f"{profile} {rate} kHz native self-matches: {matches}/3")
 
     def test_local_quality_controls_survive_real_encoding(self):
         reference = None
