@@ -585,6 +585,12 @@ pub fn detect_video_with_cache(
     cache: Option<&crate::analysis_cache::AnalysisCache>,
 ) -> std::result::Result<Detection, FFprobeError> {
     let should_refresh_cached_result = |cached: &Detection| -> bool {
+        if cached.codec == DetectedCodec::VP8
+            && cached.frame_count.is_none()
+            && (2..crate::ffprobe::PRESENTATION_PACKETS).contains(&cached.frame_types.len())
+        {
+            return true;
+        }
         if cached.frame_count.is_some_and(|fc| fc > 1)
             && cached.width.is_some_and(|w| w > 0)
             && cached.height.is_some_and(|h| h > 0)

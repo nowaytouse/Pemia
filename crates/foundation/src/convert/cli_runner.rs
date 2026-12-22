@@ -741,24 +741,14 @@ where
                 Err(err) => {
                     let should_abort = config.error_mode.should_abort_error(&err);
                     let error_msg = err.to_string();
-                    let maybe_ue = err.downcast_ref::<crate::unified_error::UnifiedError>();
+                    let failure = crate::UnifiedError::processing_failure(&err);
 
-                    // Fallback: search the error chain if direct downcast fails (handles multiple
-                    // wrapping layers)
-                    let ue_from_chain = if maybe_ue.is_none() {
-                        err.chain()
-                            .find_map(|e| e.downcast_ref::<crate::unified_error::UnifiedError>())
-                    } else {
-                        maybe_ue
-                    };
+                    let is_skip = failure.is_some_and(crate::UnifiedError::is_skip);
 
-                    let is_skip =
-                        ue_from_chain.is_some_and(crate::unified_error::UnifiedError::is_skip);
-
-                    let should_copy = ue_from_chain
-                        .is_some_and(crate::unified_error::UnifiedError::should_copy_original)
+                    let should_copy = failure
+                        .is_some_and(crate::UnifiedError::should_copy_original)
                         && !matches!(
-                            ue_from_chain,
+                            failure,
                             Some(crate::unified_error::UnifiedError::OutputExists { .. })
                         );
 
@@ -1563,7 +1553,12 @@ mod tests {
         let result = process_directory(&test_config(temp.path().to_path_buf()), move |path| {
             let call = calls_in_converter.fetch_add(1, Ordering::SeqCst);
             if call == 0 {
-                Err(crate::unified_error::UnifiedError::analysis_error("bad media").into())
+                Err(crate::UnifiedError::analysis_error("bad media").into())
+            } else if call == 1 {
+                Err(crate::UnifiedError::verification_io_error(
+                    crate::UnifiedError::analysis_error("AAC timeline mismatch").into(),
+                )
+                .into())
             } else {
                 Ok(crate::conversion::TaskResult::skipped_custom(
                     path,

@@ -2812,7 +2812,9 @@ impl FineTuneEncoder<'_> {
             .is_none_or(|probe| probe.is_variable_frame_rate);
         self.gif_source.is_gif_magic()
             || (self.media_profile.is_animated && vfr_or_unknown)
-            || self.probe_info.is_some_and(|p| p.audio.he_preroll)
+            || self
+                .probe_info
+                .is_some_and(|p| p.audio.he_preroll || p.audio.lc_without_edits)
     }
 
     fn inject_hdr_metadata(&self, params: Option<String>) -> Option<String> {
@@ -2864,7 +2866,10 @@ impl FineTuneEncoder<'_> {
                     })
                 {
                     builder.arg("-movie_timescale").arg(scale.to_string());
-                    if audio.he_preroll
+                    if audio.lc_without_edits {
+                        // Don't introduce a new presentation edit before native AAC playback.
+                        builder.arg("-use_editlist").arg("0");
+                    } else if audio.he_preroll
                         && let Some(rate @ (44100 | 48000)) = audio.sample_rate
                     {
                         // Interleave two AAC packets before the first picture, as in the source.

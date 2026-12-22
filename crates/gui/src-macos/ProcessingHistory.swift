@@ -462,7 +462,8 @@ private struct HistorySummary: Decodable, Equatable {
                          "gif_recovery_companion", "gif_recovery_collision", "gif_recovery_metadata",
                          "aac_recovery_storage", "aac_recovery_companion", "aac_recovery_metadata", "aac_recovery_xmp_required",
                          "aac_recovery_collision", "aac_source_changed", "aac_config_unverified",
-                         "gif_palette_index", "gif_unknown_block", "regular_scope_probe_failed", "xmp_ambiguous"] + movieProbeReasons + imageProbeReasons
+                         "gif_palette_index", "gif_unknown_block", "regular_scope_probe_failed",
+                         "worker_file_rejected", "xmp_ambiguous"] + movieProbeReasons + imageProbeReasons
             inventoryFailures = codes.filter { paths.contains(Data($0.key.utf8)) && known.contains($0.value) }
         }
         size = nil
@@ -9456,6 +9457,12 @@ func runProcessingHistorySelfTests() throws {
             && current.summary?.img.failed == 2 && current.invocations.isEmpty
             && ProcessingHistoryPanel.render(current).contains(localized("history.file_failure.reason.gif_trailing_data")),
                     "Inventory reasons changed counts, lost their path binding or implied worker evidence")
+        var isolated = value
+        isolated["inventory_failures"] = [path: "worker_file_rejected", "/other.gif": "worker_file_rejected"]
+        let rejected = try parsed([ctx, payload("MFB_HISTORY_SUMMARY", isolated), failed]).entries[0]
+        try require(rejected.summary?.inventoryFailures == [path: "worker_file_rejected"]
+            && ProcessingHistoryPanel.render(rejected).contains(localized("history.file_failure.reason.worker_file_rejected")),
+                    "A worker rejection lost its explanation or was attached to an unrelated file")
         var images = value
         let paths = ["/synthetic/one.png", "/synthetic/two.avif"]
         images["failed_files"] = paths

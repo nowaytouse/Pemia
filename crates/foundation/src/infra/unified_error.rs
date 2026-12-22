@@ -115,12 +115,7 @@ impl BatchErrorMode {
     /// fail-fast mode. Optional outcomes remain skips in both modes.
     #[must_use]
     pub fn should_abort_error(self, error: &anyhow::Error) -> bool {
-        let unified = error.downcast_ref::<UnifiedError>().or_else(|| {
-            error
-                .chain()
-                .find_map(|cause| cause.downcast_ref::<UnifiedError>())
-        });
-        match unified.map(UnifiedError::category) {
+        match UnifiedError::processing_failure(error).map(UnifiedError::category) {
             Some(ErrorCategory::Optional) => false,
             Some(ErrorCategory::Recoverable) => self.is_fail_fast(),
             Some(ErrorCategory::Fatal) | None => true,
@@ -318,6 +313,36 @@ pub enum UnifiedError {
 }
 
 impl UnifiedError {
+    /// Carry a typed rejection through a candidate verifier's `io::Result` callback.
+    /// Do not classify unrelated IO errors by their text or their inner cause.
+    #[must_use]
+    pub fn verification_io_error(error: anyhow::Error) -> std::io::Error {
+        use std::io::{Error, ErrorKind};
+        match error.downcast::<Self>() {
+            Ok(rejected) if rejected.is_recoverable() => {
+                Error::new(ErrorKind::InvalidData, rejected)
+            }
+            Ok(other) => Error::other(other),
+            Err(error) => error.downcast::<Error>().unwrap_or_else(Error::other),
+        }
+    }
+
+    /// Directory dispatch and single-file worker receipts use the same evidence.
+    /// Only an explicit `InvalidData` wrapper can transport a media rejection.
+    pub(crate) fn processing_failure(error: &anyhow::Error) -> Option<&Self> {
+        let io = match error.downcast_ref::<Self>() {
+            Some(Self::IoError(io)) => io,
+            Some(other) => return Some(other),
+            None => error.downcast_ref::<std::io::Error>()?,
+        };
+        if io.kind() != std::io::ErrorKind::InvalidData {
+            return None;
+        }
+        io.get_ref()?
+            .downcast_ref::<Self>()
+            .filter(|cause| cause.is_recoverable())
+    }
+
     /// Check if error is recoverable
     #[must_use]
     pub const fn is_recoverable(&self) -> bool {

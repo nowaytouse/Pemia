@@ -797,6 +797,7 @@
   "history.file_failure.reason.gif_trailing_data": "GIF 结束标记后还有额外数据。为避免丢失这部分内容，已保留原件。",
   "history.file_failure.reason.xmp_ambiguous": "多个 XMP 匹配项，已保留原件和附件。请确认对应关系，将单个媒体和配套 XMP 复制到单独目录，按「完整媒体文件名.xmp」命名附件。",
   "history.file_failure.reason.gif_invalid": "无法判断 GIF 是否包含动画，已保留原件。",
+  "history.file_failure.reason.worker_file_rejected": "此文件处理失败，已保留原件。请查看该文件的错误详情，其他文件的交付结果单独列出。",
   "history.file_failure.reason.regular_scope_probe_failed": "无法判断常规模式能否处理该文件，已保留原件。",
   "history.file_failure.reason.gif_palette_index": "GIF 有一帧引用了调色板中不存在的颜色。已保留原件。",
   "history.file_failure.retry.gif_invalid_frame": "请重新获取完整文件，或另存一份 GIF，确认动效和透明度后再处理副本。",

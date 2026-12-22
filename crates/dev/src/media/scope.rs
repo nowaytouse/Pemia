@@ -1022,6 +1022,7 @@ pub fn is_video_like(path: &Path) -> Result<bool> {
 }
 
 pub const INVENTORY_REJECTED_PREFIX: &str = "INVENTORY_REJECTED ";
+pub const WORKER_FILE_REJECTED: &str = "worker_file_rejected";
 pub const GIF_RECOVERED_PREFIX: &str = "GIF_RECOVERED ";
 pub const AAC_RECOVERED_PREFIX: &str = "AAC_RECOVERED ";
 
@@ -1037,6 +1038,7 @@ pub struct InventoryRejection {
 pub struct SessionRoutingEvidence {
     pub routes: HashMap<String, String>,
     pub rejected: HashMap<String, InventoryRejection>,
+    pub worker_rejections: HashMap<String, InventoryRejection>,
     pub recovered_videos: HashMap<String, InventoryRejection>,
 }
 
@@ -1110,7 +1112,19 @@ pub fn load_session_routing_evidence(audit_paths: &[PathBuf]) -> Result<SessionR
                     "invalid inventory rejection on line {}",
                     index + 1
                 );
-                if let Some(previous) = evidence.rejected.get(relative) {
+                // A worker can only reject an already routed input. Scan failures, in
+                // contrast, must never have been routed.
+                if rejection.reason == WORKER_FILE_REJECTED {
+                    anyhow::ensure!(
+                        evidence.routes.contains_key(relative)
+                            && !evidence.worker_rejections.contains_key(relative),
+                        "missing route or repeated worker rejection on line {}",
+                        index + 1
+                    );
+                    evidence
+                        .worker_rejections
+                        .insert(relative.clone(), rejection);
+                } else if let Some(previous) = evidence.rejected.get(relative) {
                     anyhow::ensure!(
                         previous == &rejection,
                         "conflicting inventory rejections on line {}",

@@ -2350,15 +2350,8 @@ pub fn delete_verified_lossless_source(
     }
     let delivery = FinalInputObservation::capture(output)?;
     let verified_size = output.metadata()?.len();
-    verify_advanced_lossless_output(input, output).map_err(|error| match error
-        .downcast::<foundation::UnifiedError>(
-    ) {
-        Ok(rejection) if rejection.is_recoverable() => {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, rejection)
-        }
-        Ok(fatal) => std::io::Error::other(fatal),
-        Err(other) => std::io::Error::other(other),
-    })?;
+    verify_advanced_lossless_output(input, output)
+        .map_err(foundation::UnifiedError::verification_io_error)?;
     foundation::metadata::verify_exact_metadata_copy(input, output)?;
     foundation::checkpoint::safe_delete_original_observed(
         input,

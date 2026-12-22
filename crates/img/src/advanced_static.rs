@@ -83,7 +83,8 @@ fn stage_original(
         Some(input),
         |file| {
             if expected != candidate.blake3 {
-                verify_advanced_lossless_output(input, file).map_err(std::io::Error::other)?;
+                verify_advanced_lossless_output(input, file)
+                    .map_err(foundation::UnifiedError::verification_io_error)?;
             }
             if calculate_blake3_hash(file).map_err(std::io::Error::other)? != expected
                 || calculate_blake3_hash(input).map_err(std::io::Error::other)? != candidate.blake3

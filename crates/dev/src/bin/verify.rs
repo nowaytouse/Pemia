@@ -2917,6 +2917,39 @@ fn run_integrity_check(
     });
     anyhow::ensure!(!overlaps_source, IntegrityUnavailableReason::DirectoryPair);
 
+    // A missing output is explained only by a retained, uniquely identified source.
+    // Never hide a partial output, a basename collision, or a changed original.
+    for (relative, rejection) in &evidence.worker_rejections {
+        use foundation::pipeline::verification::{
+            FinalInputObservation, validate_no_symlink_components,
+        };
+        foundation::batch_control::checkpoint()?;
+        let relative = Path::new(relative);
+        let key = integrity_stem_key(relative);
+        let source = source_dir.join(relative);
+        anyhow::ensure!(
+            source_files
+                .get(&key)
+                .is_some_and(|files| files.as_slice() == std::slice::from_ref(&source))
+                && !optimized_files.contains_key(&key),
+            "rejected input is missing, ambiguous or has an unexpected output"
+        );
+        validate_no_symlink_components(source_dir, relative).map_err(anyhow::Error::msg)?;
+        let retained = FinalInputObservation::capture(&source)?;
+        anyhow::ensure!(
+            retained.blake3() == rejection.blake3,
+            "rejected input changed"
+        );
+        retained.verify_unchanged()?;
+        source_files.remove(&key);
+    }
+    if !evidence.worker_rejections.is_empty() {
+        report.push_str(&format!(
+            "Rejected by workers, originals verified and excluded from delivery: {}\n",
+            evidence.worker_rejections.len()
+        ));
+    }
+
     // The original still fails its scan. Only a fresh, exact repair proof can pair it.
     for (relative, rejected) in &evidence.recovered_videos {
         use foundation::pipeline::verification::{
@@ -5342,6 +5375,68 @@ source_rel_hex\toutput_rel_hex\tsource_blake3\toutput_blake3\tsource_deleted
             )?;
             assert_eq!(scan(ProcessingFilter::ImagesOnly, false)?.probe_failures, 1);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn standard_verification_requires_unique_unchanged_worker_rejections() -> Result<()> {
+        use dev::media::scope::{
+            INVENTORY_REJECTED_PREFIX, PIPELINE_IMAGE, WORKER_FILE_REJECTED,
+            format_session_audit_routed,
+        };
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source");
+        let output = dir.path().join("output");
+        let audit = dir.path().join("session.jsonl");
+        let image = b"\xff\xd8\xff\xe0synthetic";
+        for root in [&source, &output] {
+            fs::create_dir(root)?;
+            fs::write(root.join("accepted.jpg"), image)?;
+        }
+        let name = "rejected.jpg";
+        let original = source.join(name);
+        fs::write(&original, image)?;
+        let record = InventoryRejection {
+            relative_path: name.into(),
+            blake3: calculate_blake3_hash(&original)?,
+            reason: WORKER_FILE_REJECTED.into(),
+        };
+        let receipt = format!(
+            "{INVENTORY_REJECTED_PREFIX}{}",
+            serde_json::to_string(&record)?
+        );
+        let route = format_session_audit_routed(PIPELINE_IMAGE, name);
+        let verify = || {
+            run_integrity_check(
+                &source,
+                &output,
+                &mut String::new(),
+                "images_only",
+                std::slice::from_ref(&audit),
+                None,
+                None,
+            )
+        };
+        for invalid in [receipt.clone(), format!("{route}\n{receipt}\n{receipt}")] {
+            fs::write(&audit, invalid)?;
+            assert!(verify().is_err());
+        }
+        fs::write(&audit, format!("{route}\n{receipt}"))?;
+        let stats = verify()?;
+        assert_eq!(
+            (stats.source_files, stats.matched, stats.integrity_failures),
+            (1, 1, 0)
+        );
+        fs::write(output.join(name), image)?;
+        assert!(verify().is_err());
+        fs::remove_file(output.join(name))?;
+        fs::write(source.join("rejected.jpeg"), image)?;
+        assert!(verify().is_err());
+        fs::remove_file(source.join("rejected.jpeg"))?;
+        fs::write(&original, b"\xff\xd8\xff\xe0changed")?;
+        assert!(verify().is_err());
+        fs::remove_file(&original)?;
+        assert!(verify().is_err());
         Ok(())
     }
 

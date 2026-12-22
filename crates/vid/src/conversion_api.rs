@@ -429,15 +429,12 @@ fn commit_video_candidate(
         policy,
         |candidate| {
             foundation::image::special_media::verify_delivery(source, candidate, static_fallback)
-                .map_err(|error| match error.downcast::<VidQualityError>() {
-                Ok(rejected) => std::io::Error::new(std::io::ErrorKind::InvalidData, rejected),
-                Err(other) => std::io::Error::other(other),
-            })?;
+                .map_err(VidQualityError::verification_io_error)?;
             if strategy.lossless && strategy.target != TargetVideoFormat::Gif {
                 foundation::image::vid_delivery::advanced::verify_lossless_samples(
                     source, candidate,
                 )
-                .map_err(std::io::Error::other)?;
+                .map_err(VidQualityError::verification_io_error)?;
             }
             Ok(())
         },

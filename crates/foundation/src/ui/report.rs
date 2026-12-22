@@ -56,16 +56,7 @@ pub fn report_recoverable_single_file_error(
 }
 
 fn is_recoverable_single_file_error(error: &anyhow::Error) -> bool {
-    // Verifiers cross io::Result boundaries. Require a typed rejection.
-    let io = match error.downcast_ref::<crate::UnifiedError>() {
-        Some(crate::UnifiedError::IoError(io)) => Some(io),
-        Some(other) => return other.is_recoverable(),
-        None => error.downcast_ref::<std::io::Error>(),
-    };
-    io.filter(|io| io.kind() == std::io::ErrorKind::InvalidData)
-        .and_then(std::io::Error::get_ref)
-        .and_then(|cause| cause.downcast_ref::<crate::UnifiedError>())
-        .is_some_and(crate::UnifiedError::is_recoverable)
+    crate::UnifiedError::processing_failure(error).is_some_and(crate::UnifiedError::is_recoverable)
 }
 
 /// Current-run converted files only; a missing measurement invalidates its total.
@@ -708,6 +699,43 @@ pub fn summary_health_rate_pct(passed: usize, failed: usize, warnings: usize) ->
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn single_file_reporting_matches_directory_policy_across_verification_callbacks() {
+        use crate::{BatchErrorMode, UnifiedError};
+        use std::io::{Error, ErrorKind};
+        let metadata = Error::new(
+            ErrorKind::InvalidData,
+            UnifiedError::analysis_error("custom movie tag missing"),
+        );
+        for rejection in [
+            anyhow::Error::new(UnifiedError::analysis_error("AAC timing mismatch")),
+            anyhow::Error::new(metadata),
+        ] {
+            let callback =
+                UnifiedError::verification_io_error(rejection.context("candidate check"));
+            let error = anyhow::Error::new(callback).context("IMG verification");
+            assert!(is_recoverable_single_file_error(&error));
+            assert!(!BatchErrorMode::LogAndContinue.should_abort_error(&error));
+            assert!(BatchErrorMode::FailFast.should_abort_error(&error));
+            let vid = UnifiedError::from(error.downcast::<Error>().unwrap());
+            assert!(is_recoverable_single_file_error(&anyhow::Error::new(vid)));
+        }
+        for failure in [
+            anyhow::Error::new(Error::new(
+                ErrorKind::PermissionDenied,
+                UnifiedError::analysis_error("unreadable after rejection"),
+            )),
+            anyhow::Error::new(Error::new(ErrorKind::InvalidData, "unknown error")),
+            anyhow::Error::new(UnifiedError::CleanupInputChanged(Error::other("changed"))),
+            anyhow::Error::new(UnifiedError::tool_not_found("ffprobe")),
+            anyhow::anyhow!("unclassified database write failure"),
+        ] {
+            let error = anyhow::Error::new(UnifiedError::verification_io_error(failure));
+            assert!(!is_recoverable_single_file_error(&error));
+            assert!(BatchErrorMode::LogAndContinue.should_abort_error(&error));
+        }
+    }
+
     #[test]
     fn single_file_reporting_separates_all_dispositions_and_unknown_errors() {
         use crate::conversion::Outcome;

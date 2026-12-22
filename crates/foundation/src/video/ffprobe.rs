@@ -63,6 +63,8 @@ pub struct FFprobeAudioInfo {
     pub movie_timescale: Option<u32>,
     #[serde(skip)]
     pub he_preroll: bool,
+    #[serde(skip)]
+    pub lc_without_edits: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -444,7 +446,76 @@ fn run_ffprobe_json(path: &Path) -> Result<serde_json::Value, FFprobeError> {
         return Err(FFprobeError::ExecutionFailed(error_msg));
     }
 
-    serde_json::from_str(&output.stdout).map_err(|e| FFprobeError::ParseError(e.to_string()))
+    let mut inventory = serde_json::from_str(&output.stdout)
+        .map_err(|e| FFprobeError::ParseError(e.to_string()))?;
+    if output.stderr.trim().is_empty() {
+        complete_vp8_inventory(&mut inventory);
+    }
+    Ok(inventory)
+}
+
+// A full packet budget may be just a prefix. Never extrapolate its color or count.
+pub(super) const PRESENTATION_PACKETS: usize = 300;
+
+fn complete_vp8_inventory(json: &mut serde_json::Value) {
+    let (Some([video]), Some(frames)) = (
+        json["streams"].as_array().map(Vec::as_slice),
+        json["frames"].as_array(),
+    ) else {
+        return;
+    };
+    let count = crate::numeric_cast::usize_to_u64(frames.len());
+    if video["codec_name"] != "vp8"
+        || !video["index"].is_u64()
+        || video["codec_type"] != "video"
+        || json["format"]["format_name"] != "matroska,webm"
+        || video["pix_fmt"] != "yuv420p"
+        || video["time_base"] != "1/1000"
+        || video["start_pts"] != 0
+        || !video["nb_frames"].is_null()
+        || !(2..PRESENTATION_PACKETS).contains(&frames.len())
+        || parse_u64_string_field(&video["nb_read_packets"]) != Some(count)
+        || !["width", "height"].iter().all(|&k| {
+            video[k]
+                .as_u64()
+                .is_some_and(|n| n > 0 && n.is_multiple_of(2))
+        })
+        || video["tags"]
+            .as_object()
+            .is_some_and(|tags| tags.keys().any(|k| k.eq_ignore_ascii_case("alpha_mode")))
+        || (!video["color_range"].is_null() && video["color_range"] != "tv")
+        || (!video["color_space"].is_null() && video["color_space"] != "bt470bg")
+    {
+        return;
+    }
+    let mut end = 0;
+    for frame in frames {
+        let Some(next) = frame["duration"]
+            .as_i64()
+            .filter(|n| *n > 0)
+            .and_then(|n| n.checked_add(end))
+        else {
+            return;
+        };
+        if frame["stream_index"] != video["index"]
+            || frame["pts"] != end
+            || frame["pix_fmt"] != "yuv420p"
+            || frame["color_range"] != "tv"
+            || frame["color_space"] != "bt470bg"
+        {
+            return;
+        }
+        end = next;
+    }
+    if json["format"]["duration"] != format!("{}.{:03}000", end / 1000, end % 1000)
+        || (!video["duration_ts"].is_null() && video["duration_ts"] != end)
+    {
+        return;
+    }
+    let video = &mut json["streams"][0];
+    video["nb_frames"] = count.to_string().into();
+    video["color_range"] = "tv".into();
+    video["color_space"] = "bt470bg".into();
 }
 
 fn presentation_command(path: &Path, groups: bool) -> Command {
@@ -457,10 +528,11 @@ fn presentation_command(path: &Path, groups: bool) -> Command {
         .arg("1")
         .show_format()
         .show_streams()
+        .arg("-count_packets")
         .show_frames()
         // CONTRACT: `FFPROBE_FRAME_SHOW_ENTRIES` must include `side_data_list` (HDR10+).
         .show_entries(crate::constants::FFPROBE_FRAME_SHOW_ENTRIES)
-        .read_intervals("%+#300");
+        .read_intervals(format!("%+#{PRESENTATION_PACKETS}"));
     command.arg("-show_chapters");
     if groups {
         command.arg("-show_stream_groups");
@@ -1596,6 +1668,7 @@ fn extract_audio_stream_fields(streams: &[serde_json::Value]) -> FFprobeAudioInf
         duration: parse_f64_string_field(&audio_stream["duration"]),
         movie_timescale: None,
         he_preroll: false,
+        lc_without_edits: false,
     }
 }
 
@@ -1753,10 +1826,12 @@ fn probe_inventory(
             .split(',')
             .any(|fmt| matches!(fmt, "mov" | "mp4" | "3gp" | "mj2"))
     {
-        let (issue, scale, chunk) = movie::presentation(path)?;
+        let lc = timeline::extended_lc_divisor(&json);
+        let (issue, scale, chunk) = movie::presentation(path, lc)?;
         reason = issue;
         if result.audio.codec.as_deref() == Some("aac") {
             result.audio.movie_timescale = scale;
+            result.audio.lc_without_edits = lc.is_some() && chunk.is_some() && scale.is_some();
             if timeline::he_preroll_track(&json).is_some() {
                 if chunk != Some(2) || scale.is_none() {
                     reason.get_or_insert("Unverified HE-AAC priming layout. Original retained");
@@ -2368,7 +2443,15 @@ fn protected_tracks(
     let mut aac_only = true;
     for stream in streams {
         if stream["start_pts"].as_i64().is_some_and(|start| start != 0) {
-            return Some("Nonzero track offset prevents A/V sync verification. Original retained");
+            return Some(match stream["codec_type"].as_str() {
+                Some("audio") => {
+                    "Nonzero audio track offset prevents A/V sync verification. Original retained"
+                }
+                Some("video") => {
+                    "Nonzero video track offset prevents A/V sync verification. Original retained"
+                }
+                _ => "Nonzero track offset prevents A/V sync verification. Original retained",
+            });
         }
         match stream["codec_type"].as_str() {
             Some("video") if stream["disposition"]["attached_pic"] == 1 => {
@@ -2641,9 +2724,29 @@ fn presentation_reason_with_display(
                 && frame != "unknown"
                 && video[key].as_str() != Some(frame)
             {
-                return Some(
-                    "Frame format, color range or transfer function differs from track metadata. Original retained",
-                );
+                return Some(match key {
+                    "color_range" | "color_space"
+                        if video["codec_name"] == "vp8" && video[key].is_null() =>
+                    {
+                        "Missing VP8 color declaration without a complete compatible frame timeline. Original retained"
+                    }
+                    "color_transfer" => {
+                        "Frame transfer function differs from track metadata. Original retained"
+                    }
+                    "color_range" => {
+                        "Frame color range differs from track metadata. Original retained"
+                    }
+                    "color_primaries" => {
+                        "Frame color primaries differ from track metadata. Original retained"
+                    }
+                    "color_space" => {
+                        "Frame color matrix differs from track metadata. Original retained"
+                    }
+                    "chroma_location" => {
+                        "Frame chroma location differs from track metadata. Original retained"
+                    }
+                    _ => "Frame pixel format differs from track metadata. Original retained",
+                });
             }
         }
         for sd in item["side_data_list"].as_array().into_iter().flatten() {
@@ -4260,6 +4363,118 @@ mod tests {
             altered["streams"][1][field] = json!(changed);
             assert!(verify_declared_video_color(&source, &altered).is_err());
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn vp8_decoded_color_survives_movie_delivery() -> anyhow::Result<()> {
+        let Some(ffmpeg) = crate::common_utils::resolve_tool_path("ffmpeg") else {
+            return Ok(());
+        };
+        let codecs = Command::new(&ffmpeg)
+            .args(["-hide_banner", "-encoders"])
+            .output()?;
+        let encoders = String::from_utf8_lossy(&codecs.stdout);
+        if !is_ffprobe_available() || !encoders.contains("libvpx ") || !encoders.contains("libx265")
+        {
+            return Ok(());
+        }
+        let tmp = tempfile::tempdir()?;
+        let source = tmp.path().join("clip.webm");
+        let candidate = tmp.path().join("clip.mov");
+        assert!(
+            Command::new(&ffmpeg)
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=s=160x120:r=10:d=0.5",
+                    "-c:v",
+                    "libvpx",
+                    "-threads",
+                    "1",
+                    "-auto-alt-ref",
+                    "0"
+                ])
+                .arg(&source)
+                .status()?
+                .success()
+        );
+        let (probe, reason) = probe_presentation(&source)?;
+        assert_eq!(reason, None);
+        assert_eq!(probe.frame_count, Some(5));
+        assert_eq!(probe.color_space.as_deref(), Some("bt470bg"));
+        assert!(
+            Command::new(ffmpeg)
+                .args(["-v", "error", "-i"])
+                .arg(&source)
+                .args([
+                    "-c:v",
+                    "libx265",
+                    "-x265-params",
+                    "pools=none:frame-threads=1:log-level=error",
+                    "-colorspace",
+                    "bt470bg",
+                    "-tag:v",
+                    "hvc1"
+                ])
+                .arg(&candidate)
+                .status()?
+                .success()
+        );
+        align_staged_presentation(&source, &candidate)?;
+        verified_video_pair(&source, &candidate, false)?;
+        Ok(())
+    }
+
+    #[test]
+    fn vp8_needs_the_entire_track_and_unanimous_color() {
+        use serde_json::json;
+        let mut file = json!({
+            "format":{"format_name":"matroska,webm","duration":"0.200000"},
+            "streams":[{"index":0,"codec_type":"video","codec_name":"vp8","width":48,"height":32,
+                        "time_base":"1/1000","start_pts":0,"pix_fmt":"yuv420p","nb_read_packets":"2"}],
+            "frames":[]
+        });
+        let sample = |pts| json!({"stream_index":0,"pts":pts,"duration":100,"pix_fmt":"yuv420p","color_range":"tv","color_space":"bt470bg"});
+        file["frames"] = json!([sample(0), sample(100)]);
+        for (pointer, value) in [
+            ("/frames/1/color_space", json!("bt709")),
+            ("/frames/1/color_range", json!("pc")),
+            ("/frames/1/pts", json!(101)),
+            ("/streams/0/nb_read_packets", json!("3")),
+            ("/format/duration", json!("0.100000")),
+        ] {
+            let mut bad = file.clone();
+            *bad.pointer_mut(pointer).unwrap() = value;
+            complete_vp8_inventory(&mut bad);
+            assert!(bad["streams"][0]["nb_frames"].is_null(), "{pointer}");
+        }
+        for patch in [
+            json!({"color_space":"bt709"}),
+            json!({"tags":{"ALPHA_MODE":"1"}}),
+        ] {
+            let mut bad = file.clone();
+            bad["streams"][0]
+                .as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            complete_vp8_inventory(&mut bad);
+            assert!(bad["streams"][0]["nb_frames"].is_null());
+        }
+        let mut prefix = file.clone();
+        prefix["streams"][0]["nb_read_packets"] = PRESENTATION_PACKETS.to_string().into();
+        prefix["frames"] = (0..PRESENTATION_PACKETS).map(|i| sample(i * 100)).collect();
+        prefix["format"]["duration"] = "30.000000".into();
+        complete_vp8_inventory(&mut prefix);
+        assert!(prefix["streams"][0]["nb_frames"].is_null());
+        complete_vp8_inventory(&mut file);
+        assert_eq!(file["streams"][0]["nb_frames"], "2");
+        assert_eq!(file["streams"][0]["color_space"], "bt470bg");
+        assert_eq!(file["streams"][0]["color_range"], "tv");
+        assert_eq!(presentation_reason(&file), None);
     }
 
     #[test]

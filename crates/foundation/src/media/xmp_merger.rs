@@ -279,9 +279,9 @@ pub(crate) fn check_mov_xmp_append(path: &Path) -> Result<()> {
             b"uuid" | b"jumb" | b"XMP_" | b"moof" | b"mfra" | b"sidx" | b"styp"
         )
     })? {
-        bail!(
-            "MOV has an open-ended, fragmented or protected container; original and XMP retained"
-        );
+        return Err(rejected_xmp_rewrite(
+            "MOV has an open-ended, fragmented or protected container; original and XMP retained",
+        ));
     }
     Ok(())
 }
@@ -1764,6 +1764,7 @@ pub fn merge_xmp_for_copied_file(input: &Path, dest: &Path) -> Result<bool> {
 }
 
 pub(crate) fn merge_selected_xmp(input: &Path, dest: &Path, xmp_path: &Path) -> Result<bool> {
+    use crate::format_detect::FormatKind;
     crate::metadata::validate_xmp_sidecar(xmp_path)?;
     ensure!(
         !crate::checkpoint::files_alias_same_inode(input, dest)?,
@@ -1811,16 +1812,18 @@ pub(crate) fn merge_selected_xmp(input: &Path, dest: &Path, xmp_path: &Path) -> 
             ".mfb-copy-xmp-",
             &suffix,
         )?;
-        let staged = if format == crate::format_detect::FormatKind::Gif {
+        if matches!(format, FormatKind::Gif | FormatKind::Mov | FormatKind::Mp4)
+            && crate::metadata::xmp_has_other_source(input, xmp_path)?
+        {
+            return Err(rejected_xmp_rewrite("Ambiguous XMP. Original retained"));
+        }
+        let staged = if format == FormatKind::Gif {
             if crate::image::special_media::sidecar_reason(xmp_path)?.is_some()
                 || crate::image::special_media::original_only(dest)?.is_some()
             {
                 return Err(rejected_xmp_rewrite(
                     "Protected GIF or XMP. Original retained",
                 ));
-            }
-            if crate::metadata::xmp_has_other_source(input, xmp_path)? {
-                return Err(rejected_xmp_rewrite("Ambiguous XMP. Original retained"));
             }
             XmpMerger::write_gif_overlay(
                 dest,
@@ -1830,6 +1833,22 @@ pub(crate) fn merge_selected_xmp(input: &Path, dest: &Path, xmp_path: &Path) -> 
                 &xmp_hash,
                 || staged.reopen(),
             )?;
+            staged.into_temp_path()
+        } else if matches!(format, FormatKind::Mov | FormatKind::Mp4) {
+            let expected = XmpMerger::write_mov_overlay(
+                input,
+                dest,
+                xmp_path,
+                staged.path(),
+                &destination_hash,
+                &xmp_hash,
+                || staged.reopen(),
+            )?;
+            ensure!(
+                crate::common_utils::calculate_blake3_hash(staged.path())?
+                    == expected.to_hex().as_str(),
+                "MOV changed while embedding the original XMP packet"
+            );
             staged.into_temp_path()
         } else {
             let staged = staged.into_temp_path();

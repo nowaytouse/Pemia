@@ -1815,7 +1815,8 @@ fn optimize_existing_static_jxl(
         false,
         Some(input),
         |candidate| {
-            verify_existing_jxl_replacement(input, candidate).map_err(std::io::Error::other)?;
+            verify_existing_jxl_replacement(input, candidate)
+                .map_err(foundation::UnifiedError::verification_io_error)?;
             let (before, after) = img::lossless_converter::image_payload_sizes(input, candidate)?;
             if !options.effective_size_policy().fits(after, before) {
                 size_rejected = true;

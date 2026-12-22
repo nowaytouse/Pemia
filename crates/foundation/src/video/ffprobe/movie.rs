@@ -20,12 +20,35 @@ struct TrackAtoms {
     first_chunk: Option<u32>,
     audio_end: Option<u64>,
     audio_chunk: Option<u32>,
+    timing: SoundTiming,
     movie_matrix: Option<u64>,
     header: Option<u64>,
     aperture: Option<u64>,
     raster: Option<u64>,
     aspect: Option<u64>,
     ambiguous: bool,
+}
+
+#[derive(Default)]
+struct SoundTiming {
+    // The table followed by each enclosing box, inside out.
+    boxes: Vec<(u64, u32)>,
+    tail: Option<(u32, u32)>,
+    media: Option<(u64, u32, u32)>,
+    edit: Option<(u32, u32)>,
+}
+
+impl SoundTiming {
+    fn short_tail(&self) -> Option<u32> {
+        let (1, tail @ 1..=1023) = self.tail? else {
+            return None;
+        };
+        let (_, 44100 | 48000, _) = self.media? else {
+            return None;
+        };
+        let (_, 2048) = self.edit? else { return None };
+        (self.boxes.len() == 6).then_some(tail)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -169,8 +192,27 @@ fn movie_atoms(path: &Path) -> io::Result<(Option<&'static str>, TrackAtoms)> {
 
 pub(super) fn presentation(
     path: &Path,
+    lc_divisor: Option<u32>,
 ) -> io::Result<(Option<&'static str>, Option<u32>, Option<u32>)> {
     let (issue, movie) = movie_atoms(path)?;
+    let recoverable = if lc_divisor == Some(1)
+        && movie.timing.short_tail().is_some()
+        && let (Some(header), Some(audio)) = (movie.movie_end, movie.audio_end)
+    {
+        let mut file = crate::io_utils::open_regular_nofollow(path)?;
+        read_at::<4>(&mut file, header)? == read_at::<4>(&mut file, audio)?
+    } else {
+        false
+    };
+    let issue = issue.or_else(|| {
+        let divisor = lc_divisor?;
+        if movie.ambiguous || movie.movie_scale.is_none() || movie.timing.tail.is_none() {
+            return Some("Variable AAC timing lacks an unambiguous movie clock or sample table. Original retained");
+        }
+        (movie.timing.tail.map(|(_, step)| step) != divisor.checked_mul(1024) && !recoverable).then_some(
+            "Variable timing and a shortened or padded AAC tail lack a verifiable presentation end. Original retained",
+        )
+    });
     Ok((
         issue,
         movie.movie_scale,
@@ -178,6 +220,146 @@ pub(super) fn presentation(
             .audio_chunk
             .filter(|_| !movie.edited && movie.audio_end.is_some() && movie.movie_end.is_some()),
     ))
+}
+
+// The MOV muxer can extend the last AAC packet to one full frame, merging
+// it into the preceding run. Recreate only the proven missing final run.
+#[cfg(target_os = "macos")]
+struct TailPatch {
+    words: Vec<(u64, u32)>,
+    insert_at: u64,
+    suffix: Vec<u8>,
+}
+
+#[cfg(target_os = "macos")]
+impl TailPatch {
+    fn write(self, file: &std::fs::File) -> io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        for (offset, value) in self.words {
+            file.write_all_at(&value.to_be_bytes(), offset)?;
+        }
+        file.write_all_at(&self.suffix, self.insert_at)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn short_lc_tail(
+    source: &Path,
+    file: &mut std::fs::File,
+    staged: &TrackAtoms,
+) -> io::Result<Option<TailPatch>> {
+    let timing = &staged.timing;
+    let (
+        Some((count, 1024)),
+        Some((media, rate, duration)),
+        Some((edit, 2048)),
+        Some(movie),
+        Some(audio),
+        Some(scale),
+    ) = (
+        timing.tail,
+        timing.media,
+        timing.edit,
+        staged.movie_end,
+        staged.audio_end,
+        staged.movie_scale,
+    )
+    else {
+        return Ok(None);
+    };
+    let [(table, len), _, _, _, _, (outer, size)] = timing.boxes.as_slice() else {
+        return Ok(None);
+    };
+    let end = table + u64::from(*len);
+    let eof = file.metadata()?.len();
+    // A terminal, bounded moov is essential: mdat, chunk offsets and every
+    // header we update have to precede the insertion.
+    if staged.ambiguous
+        || count < 2
+        || *size > 8 * 1024 * 1024
+        || outer + u64::from(*size) != eof
+        || ![movie, audio, media]
+            .iter()
+            .all(|v| (*outer..*table).contains(v))
+        || !(24..=512 * 1024).contains(len)
+        || !matches!(rate, 44100 | 48000)
+        || duration <= 2048
+    {
+        return Ok(None);
+    }
+    let (None, before) = movie_atoms(source)? else {
+        return Ok(None);
+    };
+    let (
+        Some(last),
+        Some((_, old_rate, old_duration)),
+        Some(old_movie),
+        Some(old_audio),
+        Some(&(old_table, old_len)),
+    ) = (
+        before.timing.short_tail(),
+        before.timing.media,
+        before.movie_end,
+        before.audio_end,
+        before.timing.boxes.first(),
+    )
+    else {
+        return Ok(None);
+    };
+    if before.ambiguous
+        || before.movie_scale != Some(scale)
+        || rate != old_rate
+        || before.timing.edit != timing.edit
+        || old_len != len + 8
+        || duration.checked_sub(1024 - last) != Some(old_duration)
+    {
+        return Ok(None);
+    }
+    let mut original = crate::io_utils::open_regular_nofollow(source)?;
+    let target = u32::from_be_bytes(read_at(&mut original, old_audio)?);
+    let rounded = u32::from_be_bytes(read_at(file, audio)?);
+    let ticks = |n: u32| u64::from(n) * u64::from(scale);
+    if old_duration <= 2048
+        || ticks(old_duration).div_ceil(u64::from(rate)) != u64::from(target)
+        || ticks(duration - 2048).div_ceil(u64::from(rate)) != u64::from(rounded)
+        || ticks(old_duration - 2048) / u64::from(rate) != u64::from(edit)
+        || read_at::<4>(&mut original, old_movie)? != target.to_be_bytes()
+        || read_at::<4>(file, movie)? != rounded.to_be_bytes()
+    {
+        return Ok(None);
+    }
+    let mut prefix = vec![0; usize::try_from(*len - 24).map_err(io::Error::other)?];
+    let mut expected = prefix.clone();
+    original.seek(SeekFrom::Start(old_table + 16))?;
+    original.read_exact(&mut expected)?;
+    file.seek(SeekFrom::Start(table + 16))?;
+    file.read_exact(&mut prefix)?;
+    if prefix != expected
+        || read_at::<4>(&mut original, old_table + u64::from(old_len) - 16)?
+            != (count - 1).to_be_bytes()
+        || read_at::<4>(&mut original, old_table + u64::from(old_len) - 12)?
+            != 1024u32.to_be_bytes()
+    {
+        return Ok(None);
+    }
+    let mut words = vec![
+        (movie, target),
+        (audio, target),
+        (media, old_duration),
+        (table + 12, (old_len - 16) / 8),
+        (end - 8, count - 1),
+    ];
+    words.extend(timing.boxes.iter().map(|&(offset, n)| (offset, n + 8)));
+    let mut suffix = vec![0; 8 + usize::try_from(eof - end).map_err(io::Error::other)?];
+    suffix[..4].copy_from_slice(&1u32.to_be_bytes());
+    suffix[4..8].copy_from_slice(&last.to_be_bytes());
+    file.seek(SeekFrom::Start(end))?;
+    file.read_exact(&mut suffix[8..])?;
+    Ok(Some(TailPatch {
+        words,
+        insert_at: end,
+        suffix,
+    }))
 }
 
 #[cfg(target_os = "macos")]
@@ -232,6 +414,75 @@ fn align_audio_end(
         return Ok(None);
     }
     Ok(Some((movie, audio, end)))
+}
+
+#[cfg(target_os = "macos")]
+fn align_video_end(
+    source: &Path,
+    file: &mut std::fs::File,
+    staged: &TrackAtoms,
+) -> io::Result<Option<(u64, u32)>> {
+    let (Some(movie), Some(video), Some(audio), Some(scale)) = (
+        staged.movie_end,
+        staged.track_end,
+        staged.audio_end,
+        staged.movie_scale,
+    ) else {
+        return Ok(None);
+    };
+    if staged.edited || staged.ambiguous {
+        return Ok(None);
+    }
+    // A no-edit mux can round the video tkhd up one movie tick. Only copy
+    // the original floor if audio already determines the unchanged movie end.
+    let limit = u32::from_be_bytes(read_at(file, movie)?);
+    let rounded = u32::from_be_bytes(read_at(file, video)?);
+    if rounded >= limit || read_at::<4>(file, audio)? != limit.to_be_bytes() {
+        return Ok(None);
+    }
+    let (None, before) = movie_atoms(source)? else {
+        return Ok(None);
+    };
+    let (Some(old_movie), Some(old_video), Some(old_audio)) =
+        (before.movie_end, before.track_end, before.audio_end)
+    else {
+        return Ok(None);
+    };
+    let mut original = crate::io_utils::open_regular_nofollow(source)?;
+    let end = u32::from_be_bytes(read_at(&mut original, old_video)?);
+    if before.edited
+        || before.ambiguous
+        || before.movie_scale != Some(scale)
+        || end == 0
+        || end.checked_add(1) != Some(rounded)
+        || read_at::<4>(&mut original, old_movie)? != limit.to_be_bytes()
+        || read_at::<4>(&mut original, old_audio)? != limit.to_be_bytes()
+    {
+        return Ok(None);
+    }
+    let Ok(info) = super::run_ffprobe_json(source) else {
+        return Ok(None);
+    };
+    let Some(track) = info["streams"]
+        .as_array()
+        .and_then(|s| s.iter().find(|t| t["codec_type"] == "video"))
+    else {
+        return Ok(None);
+    };
+    let Some(rate) = track["time_base"]
+        .as_str()
+        .and_then(crate::ffprobe_json::track_timescale)
+    else {
+        return Ok(None);
+    };
+    let Some(ticks) = track["duration_ts"].as_u64() else {
+        return Ok(None);
+    };
+    let duration = i128::from(ticks) * i128::from(scale);
+    Ok((super::timeline::extended_lc_divisor(&info).is_some()
+        && i128::from(end) * i128::from(rate) < duration
+        && duration < i128::from(rounded) * i128::from(rate))
+    .then_some((video, end)))
 }
 
 pub(super) fn inspect(
@@ -299,7 +550,27 @@ pub(super) fn align_staged_presentation(source: &Path, candidate: &Path) -> io::
     let audio_end = align_audio_end(source, &mut file, &track)?;
     #[cfg(not(target_os = "macos"))]
     let audio_end: Option<(u64, u64, u32)> = None;
-    if color.is_none() && display.is_none() && audio_end.is_none() {
+    #[cfg(target_os = "macos")]
+    let video_end = align_video_end(source, &mut file, &track)?;
+    #[cfg(not(target_os = "macos"))]
+    let video_end: Option<(u64, u32)> = None;
+    #[cfg(target_os = "macos")]
+    let tail = short_lc_tail(source, &mut file, &track)?.filter(|patch| {
+        display.is_none()
+            && color.is_none_or(|(offset, _)| offset < patch.insert_at)
+            && super::run_ffprobe_json(source)
+                .is_ok_and(|j| super::timeline::extended_lc_divisor(&j) == Some(1))
+    });
+    #[cfg(target_os = "macos")]
+    let restore_tail = tail.is_some();
+    #[cfg(not(target_os = "macos"))]
+    let restore_tail = false;
+    if color.is_none()
+        && display.is_none()
+        && audio_end.is_none()
+        && video_end.is_none()
+        && !restore_tail
+    {
         return Ok(());
     }
     let writer = std::fs::OpenOptions::new()
@@ -326,6 +597,10 @@ pub(super) fn align_staged_presentation(source: &Path, candidate: &Path) -> io::
         writer.write_all_at(&end.to_be_bytes(), audio)?;
         tracing::info!("Restored HE-AAC presentation duration on the original movie clock");
     }
+    if let Some((video, end)) = video_end {
+        writer.write_all_at(&end.to_be_bytes(), video)?;
+        tracing::info!("Restored video track end on the original no-edit movie clock");
+    }
     if let Some((header, aperture, width)) = display {
         for offset in [header, aperture + 12, aperture + 32] {
             writer.write_all_at(&width.to_be_bytes(), offset)?;
@@ -333,6 +608,11 @@ pub(super) fn align_staged_presentation(source: &Path, candidate: &Path) -> io::
         tracing::info!(
             "Preserved original MOV display width and clean aperture for non-square pixels"
         );
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(tail) = tail {
+        tail.write(&writer)?;
+        tracing::info!("Restored the original short final AAC packet and presentation end");
     }
     Ok(())
 }
@@ -443,7 +723,9 @@ fn walk<R: Read + Seek>(
         if size < header || size > end - pos {
             return Ok(Some(INVALID));
         }
+        let explicit = header == 8 && word != [0; 4];
         let body = pos + header;
+        let offset = pos;
         pos += size;
         // Explicit parent-child pairs also bound recursion depth.
         let skip = match (&parent, &tag) {
@@ -485,6 +767,12 @@ fn walk<R: Read + Seek>(
                 if edit || !simple_edit(&bytes[..len]) {
                     return Ok(Some(EDIT));
                 }
+                if len == 20 {
+                    track.timing.edit = Some((
+                        u32::from_be_bytes(bytes[8..12].try_into().map_err(io::Error::other)?),
+                        u32::from_be_bytes(bytes[12..16].try_into().map_err(io::Error::other)?),
+                    ));
+                }
                 edit = true;
                 continue;
             }
@@ -518,6 +806,21 @@ fn walk<R: Read + Seek>(
                     (pos - body == 84 && version == [0] && !track.ambiguous).then_some(body + 20);
                 continue;
             }
+            (b"mdia", b"mdhd") if pos - body == 24 => {
+                file.read_exact(&mut word)?;
+                if word == [0; 4] {
+                    file.seek(SeekFrom::Start(body + 12))?;
+                    file.read_exact(&mut word)?;
+                    let rate = u32::from_be_bytes(word);
+                    file.read_exact(&mut word)?;
+                    track.ambiguous |= track
+                        .timing
+                        .media
+                        .replace((body + 16, rate, u32::from_be_bytes(word)))
+                        .is_some();
+                }
+                continue;
+            }
             (b"mdia", b"hdlr") if pos - body >= 12 => {
                 file.seek(SeekFrom::Start(body + 8))?;
                 file.read_exact(&mut word)?;
@@ -530,6 +833,31 @@ fn walk<R: Read + Seek>(
                 if u32::from_be_bytes(word) == 1 {
                     file.read_exact(&mut word)?;
                     track.first_chunk = Some(u32::from_be_bytes(word));
+                }
+                continue;
+            }
+            (b"stbl", b"stts") if pos - body >= 16 && track.sound => {
+                file.read_exact(&mut word)?;
+                if word != [0; 4] {
+                    continue;
+                }
+                file.read_exact(&mut word)?;
+                let runs = u64::from(u32::from_be_bytes(word));
+                if pos - body == 8 + 8 * runs
+                    && let Ok(len) = u32::try_from(size)
+                {
+                    file.seek(SeekFrom::Start(pos - 8))?;
+                    file.read_exact(&mut word)?;
+                    let count = u32::from_be_bytes(word);
+                    file.read_exact(&mut word)?;
+                    track.ambiguous |= track
+                        .timing
+                        .tail
+                        .replace((count, u32::from_be_bytes(word)))
+                        .is_some();
+                    if explicit {
+                        track.timing.boxes.push((offset, len));
+                    }
                 }
                 continue;
             }
@@ -591,6 +919,8 @@ fn walk<R: Read + Seek>(
         if child.sound {
             track.audio_end = child.track_end;
             track.audio_chunk = child.first_chunk;
+            track.timing = std::mem::take(&mut child.timing);
+            track.ambiguous |= child.ambiguous;
         }
         if child.raster.is_some() {
             if track.raster.is_some() {
@@ -603,9 +933,20 @@ fn walk<R: Read + Seek>(
                 child.edited |= track.edited;
                 child.audio_end = track.audio_end;
                 child.audio_chunk = track.audio_chunk;
+                child.timing = std::mem::take(&mut track.timing);
                 child.ambiguous |= track.ambiguous;
                 *track = child;
             }
+        }
+        if explicit
+            && let Ok(len) = u32::try_from(size)
+            && track
+                .timing
+                .boxes
+                .first()
+                .is_some_and(|(table, _)| (body..pos).contains(table))
+        {
+            track.timing.boxes.push((offset, len));
         }
     }
     if sample.is_some() {
@@ -639,6 +980,70 @@ mod tests {
             &mut TrackAtoms::default(),
         )
         .unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn restore_only_the_last_aac_run_with_a_terminal_movie_header() -> anyhow::Result<()> {
+        let build = |original: bool, prefix: u32| {
+            let mut mvhd = [0; 100];
+            let mut tkhd = [0; 84];
+            let mut media_header = [0; 24];
+            let mut hdlr = [0; 12];
+            let mut runs = vec![0_u32, 2, 1, prefix, 4, 1024];
+            let (end, duration) = if original {
+                runs[1] = 3;
+                runs[4] = 3;
+                runs.extend([1, 1018]);
+                (116_u32, 5114_u32)
+            } else {
+                (70, 5120)
+            };
+            mvhd[12..16].copy_from_slice(&1000_u32.to_be_bytes());
+            mvhd[16..20].copy_from_slice(&end.to_be_bytes());
+            tkhd[20..24].copy_from_slice(&end.to_be_bytes());
+            media_header[12..16].copy_from_slice(&44100_u32.to_be_bytes());
+            media_header[16..20].copy_from_slice(&duration.to_be_bytes());
+            hdlr[8..].copy_from_slice(b"soun");
+            let words = |n: &[u32]| {
+                n.iter()
+                    .flat_map(|word| word.to_be_bytes())
+                    .collect::<Vec<_>>()
+            };
+            let edit = atom(b"edts", &atom(b"elst", &words(&[0, 1, 69, 2048, 65536])));
+            let table = atom(
+                b"stbl",
+                &[atom(b"stts", &words(&runs)), atom(b"free", b"preserve")].concat(),
+            );
+            let mdia = atom(
+                b"mdia",
+                &[
+                    atom(b"mdhd", &media_header),
+                    atom(b"hdlr", &hdlr),
+                    atom(b"minf", &table),
+                ]
+                .concat(),
+            );
+            let track = atom(b"trak", &[atom(b"tkhd", &tkhd), edit, mdia].concat());
+            let movie = atom(b"moov", &[atom(b"mvhd", &mvhd), track].concat());
+            [atom(b"mdat", b"unchanged"), movie].concat()
+        };
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source.mp4");
+        let candidate = dir.path().join("candidate.mov");
+        let original = build(true, 1024);
+        std::fs::write(&source, &original)?;
+        let plan = |input: Vec<u8>| {
+            std::fs::write(&candidate, input)?;
+            let (_, staged) = movie_atoms(&candidate)?;
+            short_lc_tail(&source, &mut std::fs::File::open(&candidate)?, &staged)
+        };
+        assert!(plan(build(false, 1023))?.is_none());
+        assert!(plan([build(false, 1024), atom(b"mdat", b"late")].concat())?.is_none());
+        let patch = plan(build(false, 1024))?.unwrap();
+        patch.write(&std::fs::File::options().write(true).open(&candidate)?)?;
+        assert_eq!(std::fs::read(&candidate)?, original);
+        Ok(())
     }
 
     #[cfg(unix)]

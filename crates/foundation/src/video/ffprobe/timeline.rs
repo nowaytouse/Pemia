@@ -43,19 +43,98 @@ pub(super) fn comparable_movie_steps(json: &Value, video: &Value, min: i64, max:
     ) else {
         return false;
     };
-    // For silent movies allow short variable steps, but retain a possible
-    // missing frame when one step spans two or more nominal intervals.
+    // Beyond small rounding variations, require either silence or a single
+    // AAC-LC track whose exact presentation can also be checked by Apple.
     movie_container(json)
         && frames > 0
         && duration > 0
         && min > 0
         && max >= min
         && (clock.small_span(min, max)
-            || (json["streams"].as_array().is_some_and(|s| s.len() == 1)
+            || ((json["streams"].as_array().is_some_and(|s| s.len() == 1)
+                || (video["start_pts"] == 0 && lc_movie_divisor(json).is_some()))
                 && i128::from(max) * (i128::from(frames) + 1) < i128::from(duration) * 2))
 }
 
 const AAC_JITTER_TICKS: u64 = 1;
+
+// An AAC sample can occupy multiple integer MOV ticks. Never round the
+// conversion: sub-sample boundaries must not disappear from the proof.
+fn lc_divisor(audio: &Value) -> Option<i64> {
+    if !cfg!(target_os = "macos")
+        || audio["codec_name"] != "aac"
+        || audio["profile"] != "LC"
+        || audio["start_pts"] != 0
+        || !matches!(audio["channels"].as_u64(), Some(1 | 2))
+        || super::parse_u64_string_field(&audio["nb_frames"])? == 0
+        || audio["duration_ts"].as_i64()? <= 0
+    {
+        return None;
+    }
+    let rate = super::parse_u64_string_field(&audio["sample_rate"])?;
+    let clock = Clock::parse(&audio["time_base"]).ok()?;
+    if !matches!(rate, 44100 | 48000) || clock.num != 1 || clock.den % i128::from(rate) != 0 {
+        return None;
+    }
+    i64::try_from(clock.den / i128::from(rate)).ok()
+}
+
+fn lc_movie_divisor(json: &Value) -> Option<i64> {
+    let streams = json["streams"].as_array()?;
+    if !movie_container(json)
+        || streams.len() != 2
+        || !streams.iter().any(|s| s["codec_type"] == "video")
+    {
+        return None;
+    }
+    lc_divisor(streams.iter().find(|s| s["codec_type"] == "audio")?)
+}
+
+// This bounded probe selects the muxer settings. Only compare(), followed by
+// packet, PCM and native playback proofs, can accept the finished movie.
+pub(super) fn extended_lc_divisor(json: &Value) -> Option<u32> {
+    let divisor = lc_movie_divisor(json)?;
+    let interval = divisor.checked_mul(1024)?;
+    let streams = json["streams"].as_array()?;
+    let video = streams.iter().find(|s| s["codec_type"] == "video")?;
+    let audio = streams.iter().find(|s| s["codec_type"] == "audio")?;
+    let clock = Clock::parse(&video["time_base"]).ok()?;
+    let (mut min, mut max) = (i64::MAX, 0);
+    for frame in json["frames"].as_array()? {
+        if frame["stream_index"] == video["index"] {
+            // A truncated prefix can flush a B-frame reference early.
+            // The frame's own duration does not include that artificial gap.
+            if let Some(duration) = frame["duration"].as_i64() {
+                min = min.min(duration);
+                max = max.max(duration);
+            }
+        } else if frame["stream_index"] == audio["index"]
+            && let (Some(pts), Some(ticks)) = (frame["pts"].as_i64(), frame["duration"].as_i64())
+            && frame["nb_samples"] == 1024
+            && ticks.abs_diff(interval) > AAC_JITTER_TICKS
+            && audio["duration_ts"]
+                .as_i64()?
+                .abs_diff(pts.checked_add(ticks)?)
+                > 1
+        {
+            return u32::try_from(divisor).ok();
+        }
+    }
+    if max.saturating_sub(min) > 1 && !clock.small_span(min, max) {
+        return u32::try_from(divisor).ok();
+    }
+    None
+}
+
+fn sample_ticks(ticks: i64, scale: i64, divisor: i64) -> Result<i64> {
+    ensure!(
+        divisor > 0 && ticks % divisor == 0,
+        "AAC boundary falls between samples"
+    );
+    (ticks / divisor)
+        .checked_mul(scale)
+        .context("AAC timestamp overflow")
+}
 
 // Implicit SBR can store time in core AAC ticks while decoding at twice that rate.
 pub(super) fn he_scale(audio: &Value) -> Option<i64> {
@@ -137,11 +216,13 @@ pub(super) fn sampled_audio_retention(json: &Value) -> Option<&'static str> {
         }
         // Leave priming, final padding and a truncated probe tail to the full decoder.
         track.next_back();
+        let lc = lc_movie_divisor(json) == Some(1);
         if track.any(|frame| {
             matches!(
                 (frame["duration"].as_i64(), frame["nb_samples"].as_i64()),
                 (Some(duration), Some(samples)) if samples > 0 && duration > samples
                     && duration.abs_diff(samples) > AAC_JITTER_TICKS
+                    && !(lc && samples == 1024 && duration < 2 * samples)
             )
         }) {
             return Some(
@@ -200,7 +281,9 @@ struct Track<'a> {
     max_step: i64,
     layout: Option<String>,
     aac_clock: Option<Box<blake3::Hasher>>,
-    uneven_aac: bool,
+    aac_clock_proof: AacProof,
+    lc_divisor: Option<i64>,
+    lc_pcm_span: i64,
     padded_tail: bool,
     preroll_scale: Option<i64>,
 }
@@ -218,7 +301,9 @@ impl<'a> Track<'a> {
             max_step: 0,
             layout: None,
             aac_clock: (info["codec_name"] == "aac").then(Box::default),
-            uneven_aac: false,
+            aac_clock_proof: AacProof::None,
+            lc_divisor: lc_divisor(info),
+            lc_pcm_span: 0,
             padded_tail: false,
             preroll_scale: None,
         })
@@ -320,13 +405,25 @@ impl<'a> Track<'a> {
                 num: 1,
                 den: i128::from(i32::try_from(hz)?),
             };
-            if self.aac_clock.is_some() && self.clock == sample_clock {
+            if self.aac_clock.is_some() && (self.clock == sample_clock || self.lc_divisor.is_some())
+            {
                 ensure!(self.continuous, "Gap or overlap on the AAC sample clock");
             }
             let scale = self.preroll_scale.unwrap_or(1);
-            let span = duration
-                .checked_mul(scale)
-                .context("AAC duration overflow")?;
+            let divisor = self.lc_divisor.unwrap_or(1);
+            let span = sample_ticks(duration, scale, divisor)?;
+            if self.lc_divisor.is_some() {
+                self.lc_pcm_span = self
+                    .lc_pcm_span
+                    .checked_add(samples)
+                    .context("AAC sample count overflow")?;
+                // A cumulative gap of a whole AAC frame is not clock jitter,
+                // even when a muxer can reproduce that gap byte-for-byte.
+                ensure!(
+                    sample_ticks(end, 1, divisor)?.abs_diff(self.lc_pcm_span) < 1024,
+                    "AAC playback clock diverges from PCM by a full frame"
+                );
+            }
             if self.preroll_scale.is_some() {
                 ensure!(
                     self.continuous
@@ -337,7 +434,6 @@ impl<'a> Track<'a> {
                         },
                     "Invalid HE-AAC preroll or frame boundary"
                 );
-                self.uneven_aac = true;
             } else if !self.clock.matches(duration, sample_clock, samples) {
                 // A short tail in the last LC packet can contain fewer samples than
                 // its declared span. It needs an exact packet, edit and PCM comparison.
@@ -349,22 +445,23 @@ impl<'a> Track<'a> {
                     && self.info["duration_ts"]
                         .as_i64()
                         .is_some_and(|limit| limit.abs_diff(end) <= 1);
+                let jitter =
+                    self.clock == sample_clock && duration.abs_diff(samples) == AAC_JITTER_TICKS;
+                let extended = self.lc_divisor.is_some() && span > 0 && span < 2048;
                 ensure!(
                     self.aac_clock.is_some()
-                        && self.clock.num == 1
-                        && self.clock.den == sample_clock.den
                         && samples == 1024
-                        && (duration.abs_diff(samples) == AAC_JITTER_TICKS || self.padded_tail),
+                        && (jitter || self.padded_tail || extended),
                     "Audio frame duration differs from sample count"
                 );
-                self.uneven_aac = true;
+                if !jitter && !self.padded_tail {
+                    self.aac_clock_proof = AacProof::Native;
+                } else if self.aac_clock_proof == AacProof::None {
+                    self.aac_clock_proof = AacProof::Packets;
+                }
             }
             if let Some(digest) = &mut self.aac_clock {
-                for tick in [
-                    pts.checked_mul(scale).context("AAC timestamp overflow")?,
-                    span,
-                    samples,
-                ] {
+                for tick in [sample_ticks(pts, scale, divisor)?, span, samples] {
                     digest.update(&tick.to_be_bytes());
                 }
             }
@@ -667,12 +764,35 @@ fn compare(
             track.clock.matches(track.end, other.clock, other.end),
             "Audio track end time changed"
         );
-        if uneven_video || track.uneven_aac || other.uneven_aac {
+        let preroll = track.preroll_scale.is_some() || other.preroll_scale.is_some();
+        let padded = track.padded_tail || other.padded_tail;
+        let extended_lc = track.aac_clock_proof == AacProof::Native
+            || other.aac_clock_proof == AacProof::Native
+            || track.lc_divisor.is_some_and(|d| d > 1)
+            || other.lc_divisor.is_some_and(|d| d > 1)
+            || extended_lc_divisor(src.inventory).is_some()
+            || (uneven_video && !src_time.small_span(left.min_step, left.max_step));
+        if uneven_video
+            || preroll
+            || extended_lc
+            || track.aac_clock_proof != AacProof::None
+            || other.aac_clock_proof != AacProof::None
+        {
             // With encoder priming, packet count includes packets that don't
             // produce PCM. Check both counts separately and hash every packet below.
-            let preroll = track.preroll_scale.is_some() || other.preroll_scale.is_some();
-            let padded = track.padded_tail || other.padded_tail;
-            let clocks_match = if preroll {
+            let clocks_match = if extended_lc {
+                // Priming may consume encoded packets before the first PCM frame.
+                // Match both counts independently, plus the entire decoded span.
+                [track, other].iter().all(|t| {
+                    t.lc_divisor.is_some()
+                        && t.continuous
+                        && t.info["duration_ts"].as_i64() == Some(t.end)
+                        && super::parse_u64_string_field(&t.info["nb_frames"])
+                            .is_some_and(|n| n >= t.count)
+                }) && track.count == other.count
+                    && track.info["sample_rate"] == other.info["sample_rate"]
+                    && track.info["nb_frames"] == other.info["nb_frames"]
+            } else if preroll {
                 [track, other].iter().all(|t| {
                     t.preroll_scale.is_some()
                         && t.continuous
@@ -699,13 +819,13 @@ fn compare(
                     && track.aac_clock.is_some()
                     && other.aac_clock.is_some()
                     && clocks_match
-                    && (preroll || track.clock == other.clock)
+                    && (preroll || extended_lc || track.clock == other.clock)
                     && track.layout == other.layout
                     && track.aac_clock.as_ref().map(|h| h.finalize())
                         == other.aac_clock.as_ref().map(|h| h.finalize()),
                 "Uneven timing requires an exact copy of a complete single AAC track"
             );
-            prove_aac = if preroll || padded {
+            prove_aac = if preroll || padded || extended_lc {
                 AacProof::Native
             } else {
                 AacProof::Packets
@@ -818,7 +938,7 @@ fn digest_field(value: &str) -> bool {
         .is_some_and(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-fn hash_packet(hash: &mut blake3::Hasher, row: &str, scale: i64) -> Result<()> {
+fn hash_packet(hash: &mut blake3::Hasher, row: &str, scale: i64, divisor: i64) -> Result<()> {
     let mut evidence = 0_u8;
     for entry in row
         .strip_prefix("packet|")
@@ -842,10 +962,7 @@ fn hash_packet(hash: &mut blake3::Hasher, row: &str, scale: i64) -> Result<()> {
         evidence |= bit;
         hash.update(key.as_bytes()).update(b"=");
         if matches!(key, "pts" | "dts" | "duration") {
-            let ticks = value
-                .parse::<i64>()?
-                .checked_mul(scale)
-                .context("AAC clock overflow")?;
+            let ticks = sample_ticks(value.parse::<i64>()?, scale, divisor)?;
             ensure!(
                 key != "duration" || ticks > 0,
                 "Invalid AAC packet duration"
@@ -874,6 +991,7 @@ fn aac_packets(path: &Path, inventory: &Value) -> Result<blake3::Hash> {
         .and_then(|v| v.iter().find(|t| t["codec_type"] == "audio"))
         .context("Missing AAC track")?;
     let scale = he_scale(audio).unwrap_or(1);
+    let divisor = lc_divisor(audio).unwrap_or(1);
     let count =
         super::parse_u64_string_field(&audio["nb_frames"]).context("Missing AAC packet count")?;
     let mut builder = crate::ffmpeg_builder::FfprobeBuilder::new();
@@ -910,7 +1028,7 @@ fn aac_packets(path: &Path, inventory: &Value) -> Result<blake3::Hash> {
                 hash.update(row.as_bytes());
                 header = true;
             } else {
-                hash_packet(&mut hash, row, scale)?;
+                hash_packet(&mut hash, row, scale, divisor)?;
                 progress.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -1084,7 +1202,69 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
+    fn variable_movie_with_lc_requires_native_playback_and_exact_sample_boundaries() -> Result<()> {
+        use std::fmt::Write;
+
+        let render = |divisor: i64, steps: [i64; 3]| {
+            let mut movie = inventory("1/600");
+            movie["format"] = json!({"format_name":"mov,mp4"});
+            movie["streams"][0]["start_pts"] = json!(0);
+            movie["streams"][0]["nb_frames"] = json!("4");
+            movie["streams"][0]["duration_ts"] = json!(120);
+            let mut records = frames(4, 20, |i, row| {
+                let pts = [0, 20, 60, 80][i];
+                let duration = [20, 40, 20, 40][i];
+                row.replace(&format!("pts={}", i * 20), &format!("pts={pts}"))
+                    .replace("duration=20", &format!("duration={duration}"))
+            });
+            let mut pts = 0;
+            let mut sampled = Vec::new();
+            for ticks in steps {
+                let duration = ticks * divisor;
+                sampled.push(
+                    json!({"stream_index":1,"pts":pts,"duration":duration,"nb_samples":1024}),
+                );
+                writeln!(records, "[FRAME]\nstream_index=1\npts={pts}\nduration={duration}\nsample_fmt=fltp\nnb_samples=1024\nchannels=2\nchannel_layout=stereo\n[/FRAME]").unwrap();
+                pts += duration;
+            }
+            movie["frames"] = json!(sampled);
+            movie["streams"].as_array_mut().unwrap().push(json!({
+                "codec_type":"audio","codec_name":"aac","index":1,"channels":2,
+                "start_pts":0,"profile":"LC","sample_rate":"44100","nb_frames":"5",
+                "time_base":format!("1/{}",44100 * divisor),"duration_ts":pts
+            }));
+            (movie, records)
+        };
+        let steps = [960, 1029, 1024];
+        let (src, a) = render(10, steps);
+        let (dst, b) = render(1, steps);
+        assert_eq!(extended_lc_divisor(&src), Some(10));
+        assert_eq!(sampled_audio_retention(&dst), None);
+        let check = |s: &Value, left: &str, right: &str| {
+            compare(
+                Movie::new(&mut left.as_bytes(), s)?,
+                Movie::new(&mut right.as_bytes(), &dst)?,
+                false,
+                &AtomicU64::new(0),
+            )
+        };
+        assert_eq!(check(&src, &a, &b)?, (4, AacProof::Native));
+        assert!(check(&src, &a, &render(1, [961, 1028, 1024]).1).is_err());
+        assert!(check(&src, &a.replace("pts=9600", "pts=9601"), &b).is_err());
+        let mut offset = src;
+        offset["streams"][1]["start_pts"] = json!(1);
+        assert!(check(&offset, &a, &b).is_err());
+        let (drift, rows) = render(1, [1600, 1600, 1024]);
+        assert!(verify_records(rows.as_bytes(), rows.as_bytes(), &drift, &drift).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn copied_aac_rescales_only_timestamps_and_requires_packet_evidence() -> Result<()> {
+        assert_eq!(sample_ticks(-10240, 1, 10)?, -1024);
+        assert!(sample_ticks(-10239, 1, 10).is_err());
+        assert!(sample_ticks(1, 1, 0).is_err());
         let hash = |pts: i64, scale, extra: &str| -> Result<_> {
             let mut h = blake3::Hasher::new();
             hash_packet(
@@ -1095,6 +1275,7 @@ mod tests {
                     "a".repeat(64)
                 ),
                 scale,
+                1,
             )?;
             Ok(h.finalize())
         };

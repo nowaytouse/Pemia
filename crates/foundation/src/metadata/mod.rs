@@ -4223,6 +4223,7 @@ fn exiv2_xmp_fallback_allowed(dst: &Path) -> io::Result<bool> {
 }
 
 fn merge_xmp_sidecar(src: &Path, dst: &Path) -> io::Result<bool> {
+    use crate::format_detect::FormatKind;
     let xmp_path = find_xmp_sidecar(src)?;
 
     if let Some(xmp) = xmp_path {
@@ -4247,10 +4248,12 @@ fn merge_xmp_sidecar(src: &Path, dst: &Path) -> io::Result<bool> {
             ));
         }
 
-        // A converted animation can have a different container than its input.
-        if crate::format_detect::detect_regular_file_format(dst).map_err(io::Error::other)?
-            == crate::format_detect::FormatKind::Gif
-        {
+        // Select the packet writer by the delivered container. A field copy
+        // through ExifTool cannot preserve the submitted XML byte for byte.
+        if matches!(
+            crate::format_detect::detect_regular_file_format(dst).map_err(io::Error::other)?,
+            FormatKind::Gif | FormatKind::Mov | FormatKind::Mp4
+        ) {
             return crate::xmp_merger::merge_selected_xmp(src, dst, &xmp).map_err(|error| {
                 error
                     .downcast::<io::Error>()

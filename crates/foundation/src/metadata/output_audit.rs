@@ -1161,11 +1161,15 @@ fn embedded_other_image_extent(
 
 /// Require exactly one readable XMP packet, newly added by the MOV overlay.
 /// This also detects existing `QuickTime` XMP inside `moov/udta`.
-pub(super) fn verify_new_mov_packet(src: &Path, dst: &Path) -> io::Result<()> {
-    let [original, delivered] = metadata_tag_maps([src, dst], &["-XMP"], "MOV XMP packet")?;
-    if !has_one_new_movie_packet(&original, delivered) {
-        return Err(io::Error::other(
-            "MOV requires one unambiguous new XMP packet; originals retained",
+pub(super) fn verify_new_mov_packet(input: &Path, src: &Path, dst: &Path) -> io::Result<()> {
+    let [original, encoded, delivered] =
+        metadata_tag_maps([input, src, dst], &["-XMP"], "MOV XMP packet")?;
+    if !movie_has_no_packet(&original) || !has_one_new_movie_packet(&encoded, delivered) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            crate::UnifiedError::analysis_error(
+                "MOV requires one unambiguous new XMP packet; originals retained",
+            ),
         ));
     }
     Ok(())
@@ -1180,13 +1184,17 @@ fn has_one_new_movie_packet(
         .remove("XMP:XMP")
         .is_some_and(|v| !v.trim().is_empty())
         && &delivered == original
-        && original.iter().all(|(key, value)| {
-            key.strip_prefix("Track")
-                .and_then(|s| s.strip_suffix(":Warning"))
-                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-                && super::exiftool_warning_text(value)
-                    == "[minor] The ExtractEmbedded option may find more tags in the media data"
-        })
+        && movie_has_no_packet(original)
+}
+
+fn movie_has_no_packet(original: &BTreeMap<String, String>) -> bool {
+    original.iter().all(|(key, value)| {
+        key.strip_prefix("Track")
+            .and_then(|s| s.strip_suffix(":Warning"))
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            && super::exiftool_warning_text(value)
+                == "[minor] The ExtractEmbedded option may find more tags in the media data"
+    })
 }
 
 /// Verify a native container merge against an explicitly supplied XMP sidecar.

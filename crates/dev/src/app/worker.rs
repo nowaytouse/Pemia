@@ -1161,6 +1161,23 @@ impl LaunchCommand {
         anyhow::bail!("requested executable was not resolved from the child launch environment")
     }
 
+    /// A refusal is isolated only if the selected source and companions survived the worker.
+    pub fn verify_rejected_input(&self) -> Result<()> {
+        let [source] = self.sources.as_slice() else {
+            bail!("worker rejection requires one observed input")
+        };
+        source.verify_unchanged()?;
+        if let Some(plan) = &self.planned_invocation {
+            let (xmp, aae) =
+                foundation::batch::planned_source::encode_single_source_sidecars(source.path())?;
+            anyhow::ensure!(
+                xmp == plan.planned_xmp && aae == plan.planned_aae,
+                "source companions changed during processing; delivery stopped"
+            );
+        }
+        Ok(())
+    }
+
     fn verify_sources_unchanged(&self, invocation_error: Option<&anyhow::Error>) -> Result<()> {
         for source in &self.sources {
             let result = source.verify_unchanged().with_context(|| {

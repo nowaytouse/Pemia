@@ -797,6 +797,7 @@
   "history.file_failure.reason.gif_trailing_data": "Extra data follows the GIF trailer. The original was kept to preserve those bytes.",
   "history.file_failure.reason.xmp_ambiguous": "Several XMP matches. Media and sidecars were kept. Identify the matching sidecar and use the full media name plus .xmp in a separate folder with only that media and its sidecar.",
   "history.file_failure.reason.gif_invalid": "Could not tell whether the GIF is animated. The original was kept.",
+  "history.file_failure.reason.worker_file_rejected": "Processing failed for this file. The source was kept. Check the file’s diagnostic and the delivery results for the other files.",
   "history.file_failure.reason.regular_scope_probe_failed": "Could not tell whether regular processing covers this file. The original was kept.",
   "history.file_failure.reason.gif_palette_index": "A GIF frame refers to a color outside its palette. The original was kept.",
   "history.file_failure.retry.gif_invalid_frame": "Get a complete copy or export another GIF and check its animation and transparency before retrying.",

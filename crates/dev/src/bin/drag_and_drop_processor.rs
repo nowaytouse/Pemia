@@ -34,7 +34,8 @@ use dev::infra::system_checks::{
 use dev::media::scope::format_bytes;
 
 use dev::media::scope::{
-    PIPELINE_IMAGE, PIPELINE_VIDEO, classify_media_owner, extract_routed_video_paths_from_audit,
+    INVENTORY_REJECTED_PREFIX, InventoryRejection, PIPELINE_IMAGE, PIPELINE_VIDEO,
+    WORKER_FILE_REJECTED, classify_media_owner, extract_routed_video_paths_from_audit,
     report_handoff_preserve_gaps_from_paths,
 };
 use foundation::BatchErrorMode;
@@ -1132,7 +1133,7 @@ fn run_scheduled_workers(
                     && command.args.first().is_some_and(|a| a == "run")
                     && media.is_some()
                     && !dry_run
-                    && advanced_photos_requested()
+                    && !args.in_place
                     && mode_uses_standard_pipeline(&args.mode)
                     && !args.resume
                     && !args.retry
@@ -1189,10 +1190,11 @@ fn run_scheduled_workers(
                         return Err(err);
                     }
                     // Only after exact inventory reconciliation and the fail-fast check.
-                    // The Photos manifest also excludes these sources before import.
+                    // Photos excludes these paths. Local delivery still runs strict directory
+                    // verification and requires current-run success proofs before cleanup.
                     if isolated_failure {
+                        command.verify_rejected_input()?;
                         let source = &command.sources[0];
-                        source.verify_unchanged()?;
                         let path = source
                             .path()
                             .to_str()
@@ -1201,7 +1203,7 @@ fn run_scheduled_workers(
                         summary.failed_file_names.push(path.clone());
                         summary
                             .inventory_failures
-                            .insert(path, "worker_file_rejected");
+                            .insert(path, WORKER_FILE_REJECTED);
                         continue;
                     }
                     if first_error.is_none() {
@@ -2228,6 +2230,32 @@ fn run_post_adjacent_steps(
     }
     finalize_handoff_preservation(target, &output, session)?;
     sync_non_media_files(target, &output, scan, Some(session.session_audit()))?;
+    // Bind only this input group's confirmed rejections to its own verifier.
+    for entry in scan.entries.iter().filter(|entry| entry.selected) {
+        if summary
+            .inventory_failures
+            .get(entry.source.path().to_string_lossy().as_ref())
+            != Some(&WORKER_FILE_REJECTED)
+        {
+            continue;
+        }
+        let rejection = InventoryRejection {
+            relative_path: entry
+                .relative_path
+                .to_str()
+                .context("invalid rejected path")?
+                .to_owned(),
+            blake3: entry.source.content_blake3(),
+            reason: WORKER_FILE_REJECTED.into(),
+        };
+        dev::infra::log_paths::append_jsonl_audit_record(
+            session.session_audit(),
+            &format!(
+                "{INVENTORY_REJECTED_PREFIX}{}",
+                serde_json::to_string(&rejection)?
+            ),
+        )?;
+    }
     foundation::batch_control::checkpoint()?;
     draw_separator("Auto Verification");
     println!(
@@ -12938,6 +12966,119 @@ mod tests {
             assert_eq!(counts["exit_code"], 0);
             assert!(mismatched.converted_bytes.is_none());
             assert!(mismatched.converted_bytes_invalid);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scheduled_workers_continue_adjacent_vid_after_typed_rejection_only_with_permission()
+    -> Result<()> {
+        use foundation::batch::planned_source::{PlannedSource, encode_single_source_sidecars};
+        use std::os::unix::fs::PermissionsExt;
+        if isolated_state_test() {
+            return Ok(());
+        }
+        let fixture = tempfile::tempdir()?;
+        let worker = fixture.path().join("vid");
+        let input = fixture.path().join("media");
+        fs::create_dir(&input)?;
+        fs::write(
+            &worker,
+            format!(
+                r#"#!/bin/sh
+case "$2" in
+    */rejected.mov)
+        if [ "$TEST_EDIT_XMP" = "1" ]; then echo changed > "$2.xmp"; fi
+        echo '{}'
+        printf 'Succeeded: 0\nSkipped: 0\nIgnored: 0\nFailed: 1\nUnprocessed: 0\n'
+        exit 1 ;;
+    */accepted.mov)
+        printf 'Succeeded: 1\nSkipped: 0\nIgnored: 0\nFailed: 0\nUnprocessed: 0\n' ;;
+    *) exit 9 ;;
+esac
+"#,
+                foundation::report::FILE_REJECTION_RECEIPT
+            ),
+        )?;
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o700))?;
+        let mut args = Args::try_parse_from(["ddp", "--mode", "videos"])?;
+        args.inputs = vec![input.clone()];
+        args.output = Some(fixture.path().join("out"));
+        args.delete_source = true;
+        fs::write(input.join("rejected.mov.xmp"), b"<xmp/>")?;
+        let mut commands = Vec::new();
+        for name in ["rejected.mov", "accepted.mov"] {
+            let source = input.join(name);
+            fs::write(&source, b"synthetic video")?;
+            let observed = foundation::batch::DiscoveredSource::from_metadata(
+                &source,
+                &fs::metadata(&source)?,
+            )?;
+            let (xmp, aae) = encode_single_source_sidecars(&source)?;
+            let mut cmd = LaunchCommand::from_argv(vec![
+                worker.to_string_lossy().into_owned(),
+                "run".into(),
+                source.to_string_lossy().into_owned(),
+                "--planned-source".into(),
+                PlannedSource::encode(&observed)?,
+                "--planned-xmp".into(),
+                xmp,
+                "--planned-aae".into(),
+                aae,
+            ])?
+            .with_sources(vec![observed]);
+            cmd.bind_standard_target(args.output.as_deref(), Some(&input), false);
+            commands.push(cmd);
+        }
+        let log = BatchErrorMode::LogAndContinue;
+        for (mode, edit) in [(log, false), (BatchErrorMode::FailFast, false), (log, true)] {
+            let session = AppSession::start_in(fixture.path())?.for_run()?;
+            let mut summary = PipelineSummary::default();
+            let mut group = commands.clone();
+            group[0]
+                .env_overrides
+                .push(("TEST_EDIT_XMP".into(), Some(u8::from(edit).to_string())));
+            dev::app::worker::persist_standard_file_plans(
+                std::slice::from_mut(&mut group),
+                &session,
+            )?;
+            let mut pending = group.into_iter();
+            let result = run_scheduled_workers(
+                &mut pending,
+                &args,
+                Some(&session),
+                Instant::now(),
+                log,
+                (log, mode),
+                &mut summary,
+                None,
+            );
+            assert_eq!(summary.vid.failed, 1);
+            assert_eq!(fs::read(input.join("rejected.mov"))?, b"synthetic video");
+            if edit || mode.is_fail_fast() {
+                assert!(result.is_err());
+                if edit {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("companions changed")
+                    );
+                }
+                assert_eq!(pending.len(), 1);
+                assert_eq!(summary.vid.succeeded, 0);
+            } else {
+                let (error, converted) = result?;
+                assert!(error.is_none() && converted);
+                assert_eq!(pending.len(), 0);
+                assert_eq!(summary.vid.succeeded, 1);
+                assert_eq!(summary.inventory_failures.len(), 1);
+                assert_eq!(
+                    summary.inventory_failures[input.join("rejected.mov").to_str().unwrap()],
+                    "worker_file_rejected",
+                );
+            }
         }
         Ok(())
     }

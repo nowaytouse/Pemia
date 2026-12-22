@@ -2229,9 +2229,8 @@ fn prepare_output_metadata(
                 )));
             }
         }
-        if !preserve_codec_embedded_metadata {
-            crate::metadata::merge_xmp_sidecar_into_dest(src, output)?;
-        }
+        let merged_xmp = !preserve_codec_embedded_metadata
+            && crate::metadata::merge_xmp_sidecar_into_dest(src, output)?;
         if pixel_audit_already_done {
             tracing::debug!(
                 target: "orientation_pixel_diff",
@@ -2244,6 +2243,29 @@ fn prepare_output_metadata(
         }
         if !preserve_codec_embedded_metadata {
             strip_residual_orientation_tag_for_delivery(output)?;
+            // Orientation cleanup can rewrite an otherwise verified movie packet.
+            if merged_xmp
+                && matches!(
+                    crate::format_detect::detect_regular_file_format(output)
+                        .map_err(std::io::Error::other)?,
+                    crate::format_detect::FormatKind::Mov | crate::format_detect::FormatKind::Mp4
+                )
+            {
+                let sidecar = crate::metadata::find_xmp_sidecar(src)?.ok_or_else(|| {
+                    std::io::Error::other("Movie sidecar disappeared during delivery")
+                })?;
+                let packet =
+                    crate::pipeline::verification::FinalInputObservation::capture(&sidecar)?;
+                if !crate::metadata::has_exact_embedded_xmp(output, &packet)? {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        crate::UnifiedError::analysis_error(
+                            "Movie XMP changed during final metadata cleanup. Originals retained",
+                        ),
+                    ));
+                }
+                packet.verify_unchanged()?;
+            }
             repair_corrupt_jxl_brotli_exif_for_delivery(output, Some(src))?;
             repaired_jxl_exif_after_commit = true;
         }

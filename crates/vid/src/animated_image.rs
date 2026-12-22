@@ -908,7 +908,7 @@ fn publish_animation(
         options.effective_size_policy(),
         |candidate| {
             foundation::image::special_media::verify_delivery(input, candidate, false)
-                .map_err(std::io::Error::other)
+                .map_err(VidQualityError::verification_io_error)
         },
     )? {
         VideoCommit::Published(_) => Ok(None),
