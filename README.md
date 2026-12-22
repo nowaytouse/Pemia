@@ -25,6 +25,8 @@ In **Advanced VID**, enable **Try GIF recovery** to repair rejected animations, 
 
 With special media enabled, Advanced VID can shrink APNG and animated WebP in their original formats when flattening would change timing, loops, color or transparency. It keeps lossy WebP frames intact and checks lossless frame data and any merged XMP before delivery. Frame delays are compared as exact fractions. For non-square video pixels, the container, display dimensions and every frame must agree. Preserving the display shape alone never authorizes source deletion.
 
+On macOS, Advanced VID can copy certain HE-AAC tracks with audio starting before the first picture into HEVC MOV. For these tracks and supported AAC-LC end padding, Pemia checks the compressed audio, sample timing and decoded sound, then compares playback through Apple’s media framework. If the checks disagree, it keeps the source. These audio checks do not make a lossy video encode lossless.
+
 History keeps repair size changes separate from compression savings. A repair can add bytes. With **Delete source files** enabled, Pemia rebuilds the GIF from the current source and checks the delivered bytes, metadata and companions before removing the source. Photos also requires a fresh match against the original in the selected library. Failed checks keep the source. A field merge alone never authorizes removal of an XMP sidecar.
 
 When a GIF already has XMP, Pemia merges the visible fields and stores the two original packets in a GIF application extension when needed. Archive Health can compare the embedded sidecar with a separate reference. Older field-only merges cannot recover missing bytes. Other editors may discard the extension when resaving a GIF.

@@ -726,13 +726,12 @@ fn remux_hvc1(source: &Path, staged: &Path, sidecar: Option<&Path>) -> Result<St
         tool("ffmpeg")?
             .args(["-nostdin", "-v", "error", "-xerror", "-n", "-i"])
             .arg(source)
+            .args(crate::metadata::movie_restore_mux_args(source))
             .args([
                 "-map",
                 "0",
                 "-video_track_timescale",
                 &timescale.to_string(),
-                "-map_metadata:g",
-                "-1",
                 "-map_chapters",
                 "0",
                 "-c",
@@ -1295,6 +1294,72 @@ mod tests {
             )?;
             assert_eq!(text.lines().count(), copies);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn quicktime_mux_keeps_custom_mdta_names_and_values() -> Result<()> {
+        if !crate::ExiftoolBuilder::check_available() || tool("ffmpeg").is_err() {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("disguised.bin");
+        run(
+            tool("ffmpeg")?
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=s=64x64:r=2:d=1",
+                ])
+                .args(["-c:v", "mpeg4", "-movflags", "+use_metadata_tags"])
+                .args(["-metadata", r#"aigc_info={"source":"synthetic"}"#])
+                .args([
+                    "-metadata",
+                    "vid_md5=000123abc",
+                    "-metadata",
+                    "comment=unique",
+                ])
+                .args(["-f", "mp4"])
+                .arg(&source),
+            "synthetic custom movie keys",
+        )?;
+        let output = dir.path().join("result.mov");
+        let args = crate::metadata::quicktime_mux_args(&source, &output);
+        assert_eq!(args, crate::metadata::movie_restore_mux_args(&source));
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.contains("synthetic") || a.contains("000123abc"))
+        );
+        run(
+            tool("ffmpeg")?
+                .args(["-v", "error", "-i"])
+                .arg(&source)
+                .args(["-map", "0", "-c", "copy"])
+                .args(args)
+                .arg(&output),
+            "custom QuickTime key transfer",
+        )?;
+        crate::metadata::preserve_internal(&source, &output)?;
+        crate::metadata::verify_output_embedded_metadata(
+            &source,
+            &output,
+            crate::metadata::MetadataOutputPolicy::Preserve,
+        )?;
+        let tags = &simple_movie(&output)?["format"]["tags"];
+        assert_eq!(tags["aigc_info"], r#"{"source":"synthetic"}"#);
+        assert_eq!(tags["vid_md5"], "000123abc");
+        let mut changed = fs::read(&output)?;
+        let pos = changed
+            .windows(9)
+            .position(|w| w == b"000123abc")
+            .context("missing synthetic value")?;
+        changed[pos] = b'1';
+        fs::write(&output, changed)?;
+        assert!(crate::metadata::verify_remux_metadata(&source, &output).is_err());
         Ok(())
     }
 

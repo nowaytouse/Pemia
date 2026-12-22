@@ -1389,8 +1389,12 @@ pub fn auto_convert_with_cache(
                 | foundation::image_detection::DetectedFormat::WEBM
         )
     {
-        let reason = foundation::image::special_media::video_retention(input, &detection)
-            .map_err(|e| VidQualityError::ConversionError(e.to_string()))?;
+        let reason = foundation::image::special_media::video_retention(
+            input,
+            &detection,
+            TargetVideoFormat::Skip,
+        )
+        .map_err(|e| VidQualityError::ConversionError(e.to_string()))?;
         return keep_original(reason.unwrap_or("Multiple frames decoded but the total frame count could not be confirmed. Original retained"));
     }
 
@@ -1574,8 +1578,9 @@ pub fn auto_convert_with_cache(
         }
     }
     // Avoid another presentation probe (up to 300 packets) for policy-only retention.
-    if let Some(reason) = foundation::image::special_media::video_retention(input, &detection)
-        .map_err(|e| VidQualityError::ConversionError(e.to_string()))?
+    if let Some(reason) =
+        foundation::image::special_media::video_retention(input, &detection, strategy.target)
+            .map_err(|e| VidQualityError::ConversionError(e.to_string()))?
     {
         return keep_original(reason);
     }

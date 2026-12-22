@@ -2810,7 +2810,9 @@ impl FineTuneEncoder<'_> {
         let vfr_or_unknown = self
             .probe_info
             .is_none_or(|probe| probe.is_variable_frame_rate);
-        self.gif_source.is_gif_magic() || (self.media_profile.is_animated && vfr_or_unknown)
+        self.gif_source.is_gif_magic()
+            || (self.media_profile.is_animated && vfr_or_unknown)
+            || self.probe_info.is_some_and(|p| p.audio.he_preroll)
     }
 
     fn inject_hdr_metadata(&self, params: Option<String>) -> Option<String> {
@@ -2855,6 +2857,27 @@ impl FineTuneEncoder<'_> {
         match &self.audio_strategy {
             AudioTranscodeStrategy::Copy => {
                 builder.codec_audio("copy");
+                if let Some(audio) = self.probe_info.map(|p| &p.audio)
+                    && let Some(scale) = audio.movie_timescale
+                    && self.output.extension().is_some_and(|e| {
+                        e.eq_ignore_ascii_case("mov") || e.eq_ignore_ascii_case("mp4")
+                    })
+                {
+                    builder.arg("-movie_timescale").arg(scale.to_string());
+                    if audio.he_preroll
+                        && let Some(rate @ (44100 | 48000)) = audio.sample_rate
+                    {
+                        // Interleave two AAC packets before the first picture, as in the source.
+                        let preload_us = 1_500_000 * 2048_u64 / u64::from(rate);
+                        builder
+                            .arg("-bsf:a:0")
+                            .arg(format!("setts=time_base=1/{rate}"))
+                            .arg("-use_editlist")
+                            .arg("0")
+                            .arg("-audio_preload")
+                            .arg(preload_us.to_string());
+                    }
+                }
             }
             AudioTranscodeStrategy::Alac => {
                 builder.codec_audio("alac");

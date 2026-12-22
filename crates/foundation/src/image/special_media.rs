@@ -237,6 +237,7 @@ fn retention(path: &Path, jxl: bool) -> Result<Option<&'static str>> {
 pub fn video_retention(
     path: &Path,
     plan: &crate::video_detection::Detection,
+    target: crate::conversion_types::TargetVideoFormat,
 ) -> Result<Option<&'static str>> {
     if !matches!(
         detect_true_format(path)?,
@@ -254,6 +255,11 @@ pub fn video_retention(
     let (probe, reason) = crate::ffprobe::probe_presentation(path)?;
     if reason.is_some() {
         return Ok(reason);
+    }
+    if probe.audio.he_preroll && target != crate::conversion_types::TargetVideoFormat::HevcMov {
+        return Ok(Some(
+            "HE-AAC preroll requires verified HEVC MOV playback. Original retained",
+        ));
     }
     if probe.audio.present && !plan.flags.streams.has_audio {
         return Ok(Some(

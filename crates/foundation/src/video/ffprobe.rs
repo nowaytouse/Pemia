@@ -59,6 +59,10 @@ pub struct FFprobeAudioInfo {
     pub sample_rate: Option<u32>,
     pub channels: Option<u32>,
     pub duration: Option<f64>,
+    #[serde(skip)]
+    pub movie_timescale: Option<u32>,
+    #[serde(skip)]
+    pub he_preroll: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1590,6 +1594,8 @@ fn extract_audio_stream_fields(streams: &[serde_json::Value]) -> FFprobeAudioInf
             .as_u64()
             .and_then(|channels| crate::numeric_cast::u64_to_u32_strict(channels, "channels")),
         duration: parse_f64_string_field(&audio_stream["duration"]),
+        movie_timescale: None,
+        he_preroll: false,
     }
 }
 
@@ -1682,7 +1688,7 @@ fn probe_inventory(
     let audio = extract_audio_stream_fields(streams);
     let subtitles = extract_subtitle_stream_fields(streams);
 
-    let result = FFprobeResult {
+    let mut result = FFprobeResult {
         format_name,
         duration,
         size,
@@ -1747,7 +1753,22 @@ fn probe_inventory(
             .split(',')
             .any(|fmt| matches!(fmt, "mov" | "mp4" | "3gp" | "mj2"))
     {
-        reason = movie::inspect(path, None)?;
+        let (issue, scale, chunk) = movie::presentation(path)?;
+        reason = issue;
+        if result.audio.codec.as_deref() == Some("aac") {
+            result.audio.movie_timescale = scale;
+            if timeline::he_preroll_track(&json).is_some() {
+                if chunk != Some(2) || scale.is_none() {
+                    reason.get_or_insert("Unverified HE-AAC priming layout. Original retained");
+                } else {
+                    result.audio.he_preroll = true;
+                }
+            }
+        }
+    } else if reason.is_none() && timeline::he_preroll_track(&json).is_some() {
+        reason = Some(
+            "Combined non-square display and HE-AAC priming require original playback. Original retained",
+        );
     }
     Ok((result, reason, json))
 }
@@ -1839,7 +1860,17 @@ fn track_hashes(path: &Path, count: usize, aac_playback: bool) -> anyhow::Result
             }),
         "Incomplete audio or timecode verification. Original retained"
     );
-    Ok(report)
+    // The AAC packet checker compares each timestamp in decoded sample units.
+    // streamhash also prints a mux clock header that changes for implicit SBR.
+    if aac_playback {
+        Ok(report
+            .lines()
+            .filter(|line| !line.starts_with("#tb 0:"))
+            .collect::<Vec<_>>()
+            .join("\n"))
+    } else {
+        Ok(report)
+    }
 }
 
 // An unspecified source field can acquire a default during muxing. Explicit

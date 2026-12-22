@@ -109,7 +109,7 @@ fn encode(
     output: &Path,
     preset: &str,
     target: TargetVideoFormat,
-    restore_quicktime: bool,
+    mux_metadata: &[String],
 ) -> Result<()> {
     let mut command = tool("ffmpeg")?;
     let hevc = format!(
@@ -153,12 +153,10 @@ fn encode(
             "-i",
         ])
         .arg(source)
+        .args(mux_metadata)
         .args([
             "-map",
             "0",
-            // FFmpeg would mirror ItemList titles into UserData before the original atoms are restored.
-            "-map_metadata:g",
-            if restore_quicktime { "-1" } else { "0" },
             "-c",
             "copy",
             "-c:v",
@@ -229,12 +227,17 @@ fn search(
         PresetSize::CompleteFile => "file",
         PresetSize::MediaPayload => "payload",
     };
+    let mux_metadata = if restore_quicktime {
+        crate::metadata::movie_restore_mux_args(source)
+    } else {
+        vec!["-map_metadata:g".into(), "0".into()]
+    };
     for &preset in choices {
         crate::batch_control::checkpoint()?;
         let candidate = work.join(format!("{preset}.{}", target.extension()));
         let start = Instant::now();
         let trial = Trial::new_at(codec, "lossless", start).preset(preset);
-        encode(source, &candidate, preset, target, restore_quicktime)?;
+        encode(source, &candidate, preset, target, &mux_metadata)?;
         let bytes = match basis {
             PresetSize::CompleteFile => fs::metadata(&candidate)?.len(),
             PresetSize::MediaPayload => {
@@ -697,7 +700,7 @@ mod tests {
         let reference = movie_frame_hash(&source, root.path(), "source.hash", false)?;
         for preset in ["slow", "slower", "veryslow"] {
             let movie = root.path().join(format!("{preset}.mov"));
-            encode(&source, &movie, preset, TargetVideoFormat::HevcMov, false)?;
+            encode(&source, &movie, preset, TargetVideoFormat::HevcMov, &[])?;
             assert_eq!(
                 movie_frame_hash(&movie, root.path(), &format!("{preset}.hash"), false)?,
                 reference,

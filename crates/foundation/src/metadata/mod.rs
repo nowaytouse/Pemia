@@ -379,6 +379,10 @@ pub(crate) fn verify_remux_metadata(src: &Path, dst: &Path) -> io::Result<()> {
     .map(|_| ())
 }
 
+pub(crate) fn movie_restore_mux_args(src: &Path) -> Vec<String> {
+    output_audit::movie_mux_args(src, None)
+}
+
 pub use output_audit::{
     MetadataOutputPolicy, OutputMetadataAudit, embedded_metadata_is_clear,
     has_embedded_icc_profile, quicktime_mux_args, verify_output_embedded_metadata,

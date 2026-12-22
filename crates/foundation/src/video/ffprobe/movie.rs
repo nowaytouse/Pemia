@@ -12,6 +12,14 @@ const INVALID: &str =
 #[derive(Default)]
 struct TrackAtoms {
     color: Option<(u64, u64)>,
+    movie_scale: Option<u32>,
+    movie_end: Option<u64>,
+    track_end: Option<u64>,
+    sound: bool,
+    edited: bool,
+    first_chunk: Option<u32>,
+    audio_end: Option<u64>,
+    audio_chunk: Option<u32>,
     movie_matrix: Option<u64>,
     header: Option<u64>,
     aperture: Option<u64>,
@@ -150,6 +158,82 @@ pub(super) fn display_matches(path: &Path, video: &serde_json::Value) -> io::Res
     Ok(original_geometry(path)?.is_some_and(|shape| shape.matches(video)))
 }
 
+// Rounding an edit to a different movie clock can trim or extend AAC playback.
+fn movie_atoms(path: &Path) -> io::Result<(Option<&'static str>, TrackAtoms)> {
+    let mut file = crate::io_utils::open_regular_nofollow(path)?;
+    let len = file.metadata()?.len();
+    let mut track = TrackAtoms::default();
+    let issue = walk(&mut file, 0, len, *b"root", &mut 32768, None, &mut track)?;
+    Ok((issue, track))
+}
+
+pub(super) fn presentation(
+    path: &Path,
+) -> io::Result<(Option<&'static str>, Option<u32>, Option<u32>)> {
+    let (issue, movie) = movie_atoms(path)?;
+    Ok((
+        issue,
+        movie.movie_scale,
+        movie
+            .audio_chunk
+            .filter(|_| !movie.edited && movie.audio_end.is_some() && movie.movie_end.is_some()),
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn align_audio_end(
+    source: &Path,
+    file: &mut std::fs::File,
+    staged: &TrackAtoms,
+) -> io::Result<Option<(u64, u64, u32)>> {
+    let (Some(movie), Some(audio), Some(scale)) =
+        (staged.movie_end, staged.audio_end, staged.movie_scale)
+    else {
+        return Ok(None);
+    };
+    if staged.edited || staged.audio_chunk != Some(2) {
+        return Ok(None);
+    }
+    let (None, before) = movie_atoms(source)? else {
+        return Ok(None);
+    };
+    let (Some(old_movie), Some(old_audio)) = (before.movie_end, before.audio_end) else {
+        return Ok(None);
+    };
+    if before.edited || before.audio_chunk != Some(2) || before.movie_scale != Some(scale) {
+        return Ok(None);
+    }
+    let mut original = crate::io_utils::open_regular_nofollow(source)?;
+    let end = u32::from_be_bytes(read_at(&mut original, old_audio)?);
+    let rounded = u32::from_be_bytes(read_at(file, audio)?);
+    // Only undo a single upward rounding at the end of a no-edit HE-AAC movie.
+    // Neither media timestamps nor sample durations are changed.
+    if end == 0
+        || end.checked_add(1) != Some(rounded)
+        || read_at::<4>(&mut original, old_movie)? != end.to_be_bytes()
+        || read_at::<4>(file, movie)? != rounded.to_be_bytes()
+    {
+        return Ok(None);
+    }
+    let info = super::run_ffprobe_json(source).ok();
+    let Some(track) = info.as_ref().and_then(super::timeline::he_preroll_track) else {
+        return Ok(None);
+    };
+    let Some(ts) = track["duration_ts"].as_u64() else {
+        return Ok(None);
+    };
+    let Some(rate) = super::parse_u64_string_field(&track["sample_rate"]) else {
+        return Ok(None);
+    };
+    let Some(factor) = super::timeline::he_scale(track).and_then(|s| u128::try_from(s).ok()) else {
+        return Ok(None);
+    };
+    if u128::from(ts) * factor * u128::from(scale) / u128::from(rate) != u128::from(end) {
+        return Ok(None);
+    }
+    Ok(Some((movie, audio, end)))
+}
+
 pub(super) fn inspect(
     path: &Path,
     sample: Option<std::ops::Range<u64>>,
@@ -211,7 +295,11 @@ pub(super) fn align_staged_presentation(source: &Path, candidate: &Path) -> io::
     } else {
         None
     };
-    if color.is_none() && display.is_none() {
+    #[cfg(target_os = "macos")]
+    let audio_end = align_audio_end(source, &mut file, &track)?;
+    #[cfg(not(target_os = "macos"))]
+    let audio_end: Option<(u64, u64, u32)> = None;
+    if color.is_none() && display.is_none() && audio_end.is_none() {
         return Ok(());
     }
     let writer = std::fs::OpenOptions::new()
@@ -232,6 +320,11 @@ pub(super) fn align_staged_presentation(source: &Path, candidate: &Path) -> io::
             matrix = values[3],
             "Aligned MOV color with the source and encoded frames"
         );
+    }
+    if let Some((movie, audio, end)) = audio_end {
+        writer.write_all_at(&end.to_be_bytes(), movie)?;
+        writer.write_all_at(&end.to_be_bytes(), audio)?;
+        tracing::info!("Restored HE-AAC presentation duration on the original movie clock");
     }
     if let Some((header, aperture, width)) = display {
         for offset in [header, aperture + 12, aperture + 32] {
@@ -372,6 +465,7 @@ fn walk<R: Read + Seek>(
             | (b"mdia", b"minf")
             | (b"minf", b"stbl") => 0,
             (b"trak", b"edts") => {
+                track.edited = true;
                 if edit {
                     return Ok(Some(EDIT));
                 }
@@ -396,6 +490,19 @@ fn walk<R: Read + Seek>(
             }
             (b"tref", b"auxl" | b"vdep" | b"dpnd" | b"cdsc" | b"scal") => return Ok(Some(VIEWS)),
             (b"moov", b"mvhd") => {
+                if matches!(pos - body, 100 | 112) && track.movie_matrix.is_none() {
+                    let mut version = [0];
+                    file.read_exact(&mut version)?;
+                    if matches!((pos - body, version), (100, [0]) | (112, [1])) {
+                        file.seek(SeekFrom::Current(if version == [0] { 11 } else { 19 }))?;
+                        file.read_exact(&mut word)?;
+                        track.movie_end = (version == [0]).then_some(body + 16);
+                        track.movie_scale = Some(u32::from_be_bytes(word))
+                            .filter(|&n| n > 0 && i32::try_from(n).is_ok());
+                    }
+                } else {
+                    track.movie_scale = None;
+                }
                 track.ambiguous |= !matches!(pos - body, 100 | 112)
                     || track.movie_matrix.replace(pos - 64).is_some();
                 continue;
@@ -407,6 +514,23 @@ fn walk<R: Read + Seek>(
                 }
                 track.ambiguous |= !matches!((pos - body, version), (84, [0]) | (96, [1]))
                     || track.header.replace(pos - 8).is_some();
+                track.track_end =
+                    (pos - body == 84 && version == [0] && !track.ambiguous).then_some(body + 20);
+                continue;
+            }
+            (b"mdia", b"hdlr") if pos - body >= 12 => {
+                file.seek(SeekFrom::Start(body + 8))?;
+                file.read_exact(&mut word)?;
+                track.sound = word == *b"soun";
+                continue;
+            }
+            (b"stbl", b"stsc") if pos - body >= 20 && track.sound => {
+                file.seek(SeekFrom::Start(body + 8))?;
+                file.read_exact(&mut word)?;
+                if u32::from_be_bytes(word) == 1 {
+                    file.read_exact(&mut word)?;
+                    track.first_chunk = Some(u32::from_be_bytes(word));
+                }
                 continue;
             }
             (b"trak", b"tapt") => {
@@ -463,12 +587,22 @@ fn walk<R: Read + Seek>(
         if let Some(reason) = walk(file, body + skip, pos, tag, budget, None, fields)? {
             return Ok(Some(reason));
         }
+        track.edited |= child.edited;
+        if child.sound {
+            track.audio_end = child.track_end;
+            track.audio_chunk = child.first_chunk;
+        }
         if child.raster.is_some() {
             if track.raster.is_some() {
                 track.ambiguous = true;
                 track.color = None;
             } else {
                 child.movie_matrix = track.movie_matrix;
+                child.movie_scale = track.movie_scale;
+                child.movie_end = track.movie_end;
+                child.edited |= track.edited;
+                child.audio_end = track.audio_end;
+                child.audio_chunk = track.audio_chunk;
                 child.ambiguous |= track.ambiguous;
                 *track = child;
             }

@@ -1,10 +1,11 @@
-// Versioned, file-backed PhotoKit worker. One writer; stdout is JSONL only.
+// Versioned, file-backed PhotoKit worker. The writer protocol uses JSONL.
 import Foundation
 import Photos
 import Darwin
 import ImageIO
 import UniformTypeIdentifiers
 import AVFoundation
+import CryptoKit
 
 private struct ImportResource: Codable {
     let path: String
@@ -548,10 +549,144 @@ private func importAssets(_ request: ImportRequest) throws -> [String: Any] {
     return record
 }
 
+// Runs independently of the PhotoKit writer. A packet copy can still change
+// AAC priming, edit lists or playback length in Apple's demuxer.
+private struct AACPlayback: Equatable {
+    private struct Track: Equatable {
+        let range: CMTimeRange
+        let sourceDuration: CMTime
+        let audioStart: CMTime?
+        let target: CMTimeRange
+
+        init(_ track: AVAssetTrack) async throws {
+            let (local, time, segments) = try await track.load(.isSelfContained, .timeRange, .segments)
+            guard local, segments.count == 1, !segments[0].isEmpty else { throw failure("Unsupported media track") }
+            let mapping = segments[0].timeMapping
+            range = time
+            // Video reordering may move the decode origin without moving any
+            // displayed frame. Rust checks each displayed PTS independently.
+            sourceDuration = mapping.source.duration
+            audioStart = track.mediaType == .audio ? mapping.source.start : nil
+            target = mapping.target
+            guard [range, mapping.source, target].allSatisfy({
+                $0.start.isNumeric && $0.duration.isNumeric && $0.duration > .zero
+            }) else { throw failure("Invalid media timing") }
+        }
+    }
+
+    private let duration: CMTime
+    private let audio: Track
+    private let video: Track
+    private let format: CMFormatDescription
+    private let start: CMTime
+    private let end: CMTime
+    private let samples: Int64
+    private let pcm: SHA256.Digest
+
+    init(_ path: String) async throws {
+        guard path.hasPrefix("/"), !path.utf8.contains(0),
+              try FileManager.default.attributesOfItem(atPath: path)[.type] as? FileAttributeType == .typeRegular
+        else { throw failure("Invalid media file") }
+        let url = URL(fileURLWithPath: path)
+        guard try url.resourceValues(forKeys: [.volumeIsLocalKey]).volumeIsLocal == true else {
+            throw failure("Local file required")
+        }
+        let asset = AVURLAsset(url: url, options: [
+            AVURLAssetPreferPreciseDurationAndTimingKey: true,
+            AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue
+        ])
+        let (length, tracks) = try await asset.load(.duration, .tracks)
+        guard length.isNumeric, length > .zero, tracks.count == 2,
+              let sound = tracks.first(where: { $0.mediaType == .audio }),
+              let picture = tracks.first(where: { $0.mediaType == .video }) else { throw failure("Unexpected tracks") }
+        let descriptions = try await sound.load(.formatDescriptions)
+        guard descriptions.count == 1, let codec = descriptions[0].audioStreamBasicDescription?.mFormatID,
+              [kAudioFormatMPEG4AAC, kAudioFormatMPEG4AAC_HE, kAudioFormatMPEG4AAC_HE_V2].contains(codec)
+        else { throw failure("Expected a single AAC format") }
+        duration = length
+        audio = try await Track(sound)
+        video = try await Track(picture)
+        let reader = try AVAssetReader(asset: asset)
+        // The default asset range can clip the last AAC buffer at different boundaries.
+        reader.timeRange = audio.range
+        let output = AVAssetReaderTrackOutput(track: sound, outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM, AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true, AVLinearPCMIsNonInterleaved: false
+        ])
+        guard reader.canAdd(output) else { throw failure("Unsupported audio") }
+        let buffers = reader.outputProvider(for: output)
+        try reader.start()
+        var hash = SHA256(), count: Int64 = 0
+        var first = CMTime.invalid, last = CMTime.invalid
+        var description: CMFormatDescription?
+        while let sample = try await buffers.next() {
+            try sample.withUnsafeSampleBuffer { buffer in
+                let pts = buffer.presentationTimeStamp
+                guard let current = buffer.formatDescription, let pcm = current.audioStreamBasicDescription,
+                      pcm.mFormatID == kAudioFormatLinearPCM, pcm.mChannelsPerFrame > 0,
+                      let rate = Int32(exactly: pcm.mSampleRate), rate > 0, buffer.numSamples > 0,
+                      buffer.numSamples <= Int64.max - count,
+                      pts.isNumeric, buffer.duration.isNumeric,
+                      buffer.duration == CMTime(value: Int64(buffer.numSamples), timescale: rate),
+                      let bytes = buffer.dataBuffer, pcm.mBytesPerFrame > 0,
+                      buffer.numSamples <= Int.max / Int(pcm.mBytesPerFrame),
+                      bytes.dataLength == buffer.numSamples * Int(pcm.mBytesPerFrame)
+                else { throw failure("Invalid PCM") }
+                if count == 0 {
+                    first = pts
+                    description = current
+                } else if pts != last || description != current {
+                    throw failure("Discontinuous PCM")
+                }
+                last = pts + buffer.duration
+                count += Int64(buffer.numSamples)
+                try bytes.withContiguousStorage { hash.update(bufferPointer: $0) }
+            }
+        }
+        guard reader.status == .completed, let description, last.isNumeric, last > first else {
+            throw failure("Incomplete audio")
+        }
+        format = description
+        start = first
+        end = last
+        samples = count
+        pcm = hash.finalize()
+    }
+
+    static func verify() async throws -> Bool {
+        var line = Data()
+        while line.count < 16_384 {
+            let byte = fgetc(stdin)
+            if byte == 10 {
+                guard !line.contains(0) else { break }
+                let paths = try JSONDecoder().decode([String].self, from: line)
+                guard paths.count == 2 else { break }
+                return try await AACPlayback(paths[0]) == AACPlayback(paths[1])
+            }
+            guard byte != EOF else { break }
+            line.append(UInt8(byte))
+        }
+        throw failure("Invalid audio playback proof")
+    }
+}
+
 @main
 private struct PhotosImportHelper {
     static func main() {
         let args = CommandLine.arguments
+        if Array(args.dropFirst()) == ["--verify-aac-playback"] {
+            Task.detached {
+                do {
+                    guard try await AACPlayback.verify() else { Darwin.exit(2) }
+                    print("aac-playback-ok")
+                    Darwin.exit(0)
+                } catch {
+                    fputs("AAC playback could not be verified\n", stderr)
+                    Darwin.exit(1)
+                }
+            }
+            dispatchMain()
+        }
         if Array(args.dropFirst()) == ["--self-test"] {
             do {
                 try testAlbumTargets()

@@ -57,6 +57,51 @@ pub fn quicktime_mux_args(source: &Path, output: &Path) -> Vec<String> {
     {
         return Vec::new();
     }
+    movie_mux_args(source, Some(&ext))
+}
+
+// When ExifTool will restore every group, disable FFmpeg's default tag mapping.
+// An mdta-only movie needs its original key IDs, including ones ExifTool can
+// read but cannot create. Leave all tag values inside the media process.
+pub(super) fn movie_mux_args(source: &Path, default_mux: Option<&str>) -> Vec<String> {
+    let fallback = || match default_mux {
+        Some(_) => Vec::new(),
+        None => vec!["-map_metadata:g".into(), "-1".into()],
+    };
+    let Ok(inventory) = metadata_tag_maps_with_exif_custody(
+        [source],
+        &["-Keys:all", "-ItemList:all", "-UserData:all"],
+        "QuickTime mux mapping",
+        "-G1:4",
+        None,
+        None,
+        false,
+    ) else {
+        tracing::debug!("QuickTime tag inventory unavailable, retaining default mux mapping");
+        return fallback();
+    };
+    let keys: BTreeSet<_> = inventory.files[0]
+        .keys()
+        .map(|key| metadata_comparison_key(key))
+        .collect();
+    if !keys.is_empty() && keys.iter().all(|key| key.starts_with("Keys:")) {
+        // The destination muxer owns ftyp. Don't mirror its fields as text.
+        return [
+            "-movflags",
+            "+use_metadata_tags",
+            "-metadata:g",
+            "major_brand=",
+            "-metadata:g",
+            "minor_version=",
+            "-metadata:g",
+            "compatible_brands=",
+        ]
+        .map(str::to_owned)
+        .into();
+    }
+    let Some(ext) = default_mux else {
+        return fallback();
+    };
     let fields = [
         ("-Comment", "comment="),
         ("-Title", "title="),
@@ -67,16 +112,6 @@ pub fn quicktime_mux_args(source: &Path, output: &Path) -> Vec<String> {
         ("-Copyright", "copyright="),
         ("-ContentCreateDate", "date="),
     ];
-    let mut query = fields.map(|(tag, _)| tag).to_vec();
-    query.push("-UserData:UserData_des");
-    let Ok([tags]) = metadata_tag_maps([source], &query, "QuickTime mux mapping") else {
-        tracing::debug!("QuickTime tag inventory unavailable, retaining default mux mapping");
-        return Vec::new();
-    };
-    let keys: BTreeSet<_> = tags
-        .keys()
-        .map(|key| metadata_comparison_key(key))
-        .collect();
     let mut args = Vec::new();
     for (tag, clear) in fields {
         // MOV emits both ©cmt and ©des for one comment. ExifTool cannot
