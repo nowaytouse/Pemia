@@ -7618,9 +7618,12 @@ private struct LiveWorkerExecution {
     private var runID: String?
     private var hasRunIdentity = false
     private var sawOtherFailure = false
+    private(set) var mediaExits = 0
+    private(set) var commandFailed = false
     private(set) var latest: HistoryWorkerExecution?
     private(set) var invalid = false
     var confirmedRunID: String? { invalid ? nil : runID }
+    var allExited: Bool { confirmedRunID != nil && active.isEmpty && latest?.state == "exited" }
 
     mutating func ingest(_ line: String) -> Bool {
         let raw = LogTone.message(line)
@@ -7649,6 +7652,11 @@ private struct LiveWorkerExecution {
                 return true
             }
             active.removeValue(forKey: next.invocation_id)
+            if next.pipeline == "cmd" {
+                commandFailed = commandFailed || next.exit_code != 0
+            } else {
+                mediaExits += 1
+            }
             recentlyClosed.append(next.invocation_id)
             if recentlyClosed.count > 64 { recentlyClosed.removeFirst() }
             if let code = next.exit_code, code != 0 { sawOtherFailure = true }
@@ -8278,6 +8286,7 @@ private struct BatchResults {
     private(set) var outputCleanups: [OutputCleanupReceipt] = []
     private(set) var outputCleanupInvalid = false
     private var workerExitCodes: [Int] = []
+    private var localReportsMatch = true
     private var uncountedWorker: WorkerExitWithoutCounts?
     var exitWithoutCounts: WorkerExitWithoutCounts? {
         guard !invalid, !controlRecordsMissing, !mandatoryEvidenceConflict, !fastDeliveryInvalid, !advancedPhotosInvalid,
@@ -8362,6 +8371,21 @@ private struct BatchResults {
               hasPartialSuccess, let receipt = advancedPhotosReceipt,
               let successes = processingCountTotal(totals.values.map { $0[0] }) else { return false }
         return receipt.covers(successes: successes, resumed: resumedRepair)
+    }
+
+    func partialAdvancedLocalDelivery(_ request: ProcessorRequest, workers: LiveWorkerExecution) -> Bool {
+        guard request.operationMode == .adjacent, request.processingMode != .both,
+              !request.advancedPhotos, !request.shortestPath, !request.inPlace, !request.dryRun,
+              !request.resume, !request.retry, !request.retryFailed, !request.watch,
+              hasCompleteCountReport, hasPartialSuccess, !mandatoryEvidenceConflict,
+              !hasFastDelivery, !advancedPhotosInvalid, advancedPhotosReceipt == nil,
+              !outputCleanupInvalid, outputCleanups.isEmpty, integrityIssueCount == nil,
+              workers.allExited, !workers.commandFailed, localReportsMatch,
+              !workerExitCodes.isEmpty, workerExitCodes.count == workers.mediaExits,
+              totals.count == 1, let completedFileErrors else { return false }
+        let video = request.processingMode == .videosOnly
+        let policy = video ? request.mediaSettings.videoFailure : request.mediaSettings.imageFailure
+        return policy != .failFast && totals[video ? "vid" : "img"]?[2] == completedFileErrors
     }
 
     mutating func ingestRetryReference(_ line: String, requested: Bool, source: String?, parent: String?, strategy: String?, photos: Bool?, runID: String?) -> Bool {
@@ -8797,7 +8821,8 @@ private struct BatchResults {
         return parts.joined(separator: " · ")
     }
 
-    mutating func ingest(_ raw: String, forFastVideo: Bool = false, repair: VideoRepairReceipt? = nil) -> String? {
+    mutating func ingest(_ raw: String, forFastVideo: Bool = false, repair: VideoRepairReceipt? = nil,
+                         workers: LiveWorkerExecution? = nil) -> String? {
         let prefix = "MFB_BATCH_RESULT="
         guard raw.hasPrefix(prefix) else { return nil }
         let decoder = JSONDecoder()
@@ -8822,7 +8847,16 @@ private struct BatchResults {
         fastVideo = forFastVideo
         hasFailure = hasFailure || (event.exitCode.map { $0 != 0 } ?? false) || (event.failed ?? 0) > 0
         hasFileFailures = hasFileFailures || (event.failed ?? 0) > 0
-        if let code = event.exitCode { workerExitCodes.append(code) }
+        if completedFileErrors != nil { localReportsMatch = false }
+        if let code = event.exitCode {
+            workerExitCodes.append(code)
+            // A sealed local inventory launches one media worker per file. A later verifier
+            // may be the last child, so check each report against its own exit as it arrives.
+            localReportsMatch = localReportsMatch && workers?.mediaExits == workerExitCodes.count
+                && workers?.latest?.pipeline == event.media && workers?.latest?.exit_code.map(Int.init) == code
+                && event.unprocessed == 0 && processingCountTotal(event.counts) == 1
+                && code == (event.failed == 1 ? 1 : 0)
+        }
         if event.exitCode == nil && !event.inventoryOutcome { invalid = true }
         if event.inventoryOutcome, let copies = event.succeeded, copies > 0 {
             // Only verified launcher deliveries can justify success without a worker.
@@ -12877,7 +12911,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                 continue
             }
             if let summary = batchResults.ingest(control, forFastVideo: lastRequest?.operationMode.isFastVid == true,
-                                                 repair: runSettings.videoRepair) {
+                                                 repair: runSettings.videoRepair, workers: workerExecution) {
                 diagnosticLogFolder.reset()
                 lastBufferedDiagnostic = nil
                 displayLines.append(developerMode ? "\(line)\n\(summary)" : summary)
@@ -14418,7 +14452,8 @@ private final class AppController: NSObject, NSWindowDelegate {
                 && batchResults.localGIFsKept(lastRequest, processExit: host.lastExitStatus,
                     exitedNormally: host.lastExitWasNormal) != nil
             let partialPhotos = confirmedAdvancedPhotosPartial(code: host.lastExitStatus, normal: host.lastExitWasNormal)
-            if !deliveryConfirmed && !mixedFacts && !deferred && !localGIFFailures && !partialPhotos {
+            let partialLocal = confirmedAdvancedLocalPartial(code: host.lastExitStatus, normal: host.lastExitWasNormal)
+            if !deliveryConfirmed && !mixedFacts && !deferred && !localGIFFailures && !partialPhotos && !partialLocal {
                 photosDiagnostics.markFailed()
             }
             refreshDiagnostics()
@@ -14435,6 +14470,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                     ? render("result.mixed_delivery_facts", String(batchResults.fastDeliveries[0].photosVerified),
                                 String(batchResults.fastDeliveries[0].failed))
                     : localGIFFailures ? render("result.finished_with_failures")
+                    : partialLocal ? render("result.partially_completed")
                     : originalDeferred ? render("verification.choice.original_deferred")
                     : verificationDeferred ? render(batchResults.fastDeliveries.first?.sourceRetained == nil
                         ? "verification.choice.deferred_unknown" : (lastRequest?.shortestPath == true
@@ -14447,10 +14483,10 @@ private final class AppController: NSObject, NSWindowDelegate {
                     ? render("result.partially_completed") + " · " + exitDiagnostic
                     : exitDiagnostic)
             }
-            let tag = repairFailure != nil || interrupted || deferred || originalDeferred || verificationDeferred || quarantineBlocked || mixedFacts || localGIFFailures || partialPhotos
+            let tag = repairFailure != nil || interrupted || deferred || originalDeferred || verificationDeferred || quarantineBlocked || mixedFacts || localGIFFailures || partialPhotos || partialLocal
                 || (deliveryConfirmed && batchResults.hasFileFailures) ? "WARN" : "FAIL"
             appendLog("[\(tag)] \(failureMessage(englishLog))" + countSummary,
-                      captureDiagnostics: repairFailure == nil && !mixedFacts && !quarantineBlocked && !localGIFFailures && latestDiagnostics.failure == nil)
+                      captureDiagnostics: repairFailure == nil && !mixedFacts && !quarantineBlocked && !localGIFFailures && !partialLocal && latestDiagnostics.failure == nil)
             setProcessing(false)
             if interrupted { setLocalizedStatus("result.process_terminated") }
             else if let stop = uncountedExit { setLocalizedStatus(stop.titleKey) }
@@ -14480,6 +14516,38 @@ private final class AppController: NSObject, NSWindowDelegate {
         refreshBatchOverview(processExit: 2, exitedNormally: true)
         guard batchOverviewTitle.textColor == .systemRed, batchOverviewDelivery.isHidden else {
             throw HostError(message: "Local GIF inspection hid an unexpected process exit")
+        }
+    }
+
+    func validateAdvancedLocalPartialForSelfTest() throws {
+        for mode in [ProcessingMode.imagesOnly, .videosOnly] {
+            let media = mode == .videosOnly ? "vid" : "img"
+            lastRequest = ProcessorRequest(targetPath: "/synthetic/local", processingMode: mode, operationMode: .adjacent)
+            clearBatchLog()
+            for (index, pipeline) in [media, media, "cmd"].enumerated() {
+                let code = index == 0 ? 1 : 0
+                let start = #"MFB_HISTORY_WORKER_EXECUTION={"schema_version":1,"scope":"os_child_process","invocation_id":"unit-\#(index)","run_id":"run-1","pipeline":"\#(pipeline)","state":"spawned","pid":1234}"#
+                appendLog(start)
+                appendLog(start.replacingOccurrences(of: #""state":"spawned""#, with: #""state":"exited","exit_code":\#(code)"#))
+                if pipeline != "cmd" {
+                    appendLog(#"MFB_BATCH_RESULT={"schema_version":1,"media":"\#(media)","succeeded":\#(1 - code),"skipped":0,"failed":\#(code),"ignored":0,"unprocessed":0,"exit_code":\#(code)}"#)
+                }
+            }
+            refreshBatchOverview(processExit: 1, exitedNormally: true)
+            guard batchOverviewTitle.textColor == .systemRed else {
+                throw HostError(message: "Advanced local counts hid a missing final receipt")
+            }
+            appendLog(#"MFB_BATCH_FILE_ERRORS_COMPLETE={"schema_version":1,"failed":1}"#)
+            refreshBatchOverview(processExit: 1, exitedNormally: true)
+            guard batchOverviewTitle.textColor == .systemOrange,
+                  batchOverviewTitle.stringValue == localized("result.attention_count", "1"),
+                  batchResults.totals[media] == [1, 0, 1, 0] else {
+                throw HostError(message: "A retained local failure obscured the completed file")
+            }
+            refreshBatchOverview(processExit: 2, exitedNormally: true)
+            guard batchOverviewTitle.textColor == .systemRed else {
+                throw HostError(message: "Advanced local file failures concealed an unexpected process exit")
+            }
         }
     }
 
@@ -14583,6 +14651,11 @@ private final class AppController: NSObject, NSWindowDelegate {
         return stop
     }
 
+    private func confirmedAdvancedLocalPartial(code: Int32?, normal: Bool) -> Bool {
+        guard let request = lastRequest, normal, code == 1, host.controlState != "cancelled" else { return false }
+        return batchResults.partialAdvancedLocalDelivery(request, workers: workerExecution)
+    }
+
     private func confirmedAdvancedPhotosPartial(code: Int32?, normal: Bool) -> Bool {
         guard let request = lastRequest, request.advancedPhotos, normal, code == 1,
               host.controlState != "cancelled", !workerExecution.invalid else { return false }
@@ -14675,7 +14748,8 @@ private final class AppController: NSObject, NSWindowDelegate {
         let localGIFsKept = !cancelled
             ? batchResults.localGIFsKept(lastRequest, processExit: terminalExit, exitedNormally: normalExit) : nil
         let partialAdvancedPhotos = confirmedAdvancedPhotosPartial(code: terminalExit, normal: normalExit)
-        let confirmedFileFailures = (confirmed || mixedFacts || localGIFsKept != nil || partialAdvancedPhotos)
+        let partialAdvancedLocal = confirmedAdvancedLocalPartial(code: terminalExit, normal: normalExit)
+        let confirmedFileFailures = (confirmed || mixedFacts || localGIFsKept != nil || partialAdvancedPhotos || partialAdvancedLocal)
             && batchResults.hasFileFailures
         let quarantineChanged = hasConfirmedPhotosQuarantine != quarantineBlocked
         let presentationChanged = hasConfirmedFileFailures != confirmedFileFailures
@@ -19942,6 +20016,7 @@ private func runSelfTest() -> Int32 {
             try AppController(preferences: preferences).validateStartupAdmissionForSelfTest()
             try AppController(preferences: preferences).validateFailedRetryForSelfTest()
             try AppController(preferences: preferences).validateLocalGIFInspectionForSelfTest()
+            try AppController(preferences: preferences).validateAdvancedLocalPartialForSelfTest()
             try AppController(preferences: preferences).validateCleanupRecoveryForSelfTest()
             try AppController(preferences: preferences).validateProcessInterruptionForSelfTest()
             measured("job-recovery")

@@ -1156,7 +1156,8 @@ pub fn auto_convert_with_cache(
             );
         }
         if let Some(result) =
-            foundation::image::vid_delivery::advanced::deliver(input, config, kind, encode)?
+            foundation::image::vid_delivery::advanced::deliver(input, config, kind, encode)
+                .map_err(VidQualityError::verification_io_error)?
         {
             return Ok(result);
         }
@@ -1425,7 +1426,8 @@ pub fn auto_convert_with_cache(
             return keep_original("Special media processing disabled. Animation retained");
         }
         if let Some(result) =
-            foundation::image::vid_delivery::advanced::repack_animation(input, config)?
+            foundation::image::vid_delivery::advanced::repack_animation(input, config)
+                .map_err(VidQualityError::verification_io_error)?
         {
             return Ok(result);
         }
@@ -4129,6 +4131,54 @@ mod tests {
         assert!(auto_convert_with_cache(&path, &config, None).is_err());
         assert_eq!(std::fs::read(&path)?, data);
         assert_eq!(std::fs::read(output.join("animated.gif"))?, b"unrelated");
+        Ok(())
+    }
+
+    #[test]
+    fn wide_vid_conflicting_movie_xmp_is_a_file_rejection() -> anyhow::Result<()> {
+        use std::{fs, process::Command};
+        if !foundation::ExiftoolBuilder::check_available()
+            || !foundation::FfmpegBuilder::list_encoders()
+                .is_ok_and(|list| list.split_whitespace().any(|name| name == "libx265"))
+        {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("clip.mov");
+        let xmp = input.with_extension("xmp");
+        let output = dir.path().join("out");
+        let movie = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=160x120:r=10:d=0.5",
+            ])
+            .args(["-c:v", "libx265", "-preset", "ultrafast", "-tag:v", "hvc1"])
+            .args(["-x265-params", "pools=none:frame-threads=1"])
+            .arg(&input)
+            .output()?;
+        assert!(movie.status.success());
+        let embedded = Command::new("exiftool")
+            .args(["-overwrite_original", "-XMP-xmp:Rating=3"])
+            .arg(&input)
+            .output()?;
+        assert!(embedded.status.success());
+        let xml = b"<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description rdf:about='' xmlns:xmp='http://ns.adobe.com/xap/1.0/' xmp:Rating='4'/></rdf:RDF></x:xmpmeta>";
+        fs::write(&xmp, xml)?;
+        let before = fs::read(&input)?;
+        let config = ConversionConfig {
+            output_dir: Some(output.clone()),
+            base_dir: Some(dir.path().to_owned()),
+            ..Default::default()
+        };
+        let error = auto_convert_with_cache(&input, &config, None).unwrap_err();
+        assert!(error.is_recoverable(), "{error:?}");
+        assert_eq!(fs::read(input)?, before);
+        assert_eq!(fs::read(xmp)?, xml);
+        assert!(!output.join("clip.mov").exists());
         Ok(())
     }
 
