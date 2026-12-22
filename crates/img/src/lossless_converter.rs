@@ -9435,6 +9435,7 @@ exit 1
 
     #[test]
     fn jpeg_short_ifd_repair_preserves_original_and_display_orientation() -> anyhow::Result<()> {
+        const CHILD: &str = "PEMIA_TEST_JPEG_ORIENTATION_REPAIR";
         if !["cjxl", "djxl", "jxlinfo", "exiftool"]
             .into_iter()
             .all(test_tool_available)
@@ -9442,7 +9443,6 @@ exit 1
             eprintln!("JPEG orientation repair regression requires the JPEG XL and metadata tools");
             return Ok(());
         }
-        const CHILD: &str = "PEMIA_TEST_JPEG_ORIENTATION_REPAIR";
         if std::env::var_os(CHILD).is_none() {
             let status = Command::new(std::env::current_exe()?)
                 .args(["--exact", std::thread::current().name().unwrap()])
