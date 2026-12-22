@@ -47,6 +47,8 @@ PLAYBACK = [
     "vp8_decoded_color_survives",
     "synthetic_native_ramp",
     "paired_cambi_does",
+    "paired_metrics_match_vfr_by_frame_index",
+    "cambi_rejects_inconsistent_pooled_scores_beyond_rounding",
     "gif_transport_",
     "gif_motion_cleanup",
     "mov_transport_keeps",

@@ -2063,12 +2063,26 @@ private final class PreflightQuery: @unchecked Sendable {
 private enum RehearsalResult: String, CaseIterable {
     case candidate, quality, size, retained, paired, ambiguous, excluded, error
 
-    static func read(_ data: Data) -> Self {
+    static func read(_ data: Data) -> (status: Self, detailKey: String?) {
         let prefix = "PEMIA_REHEARSAL="
-        let markers = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline)
-            .filter { $0.hasPrefix(prefix) }
-        guard markers.count == 1 else { return .error }
-        return Self(rawValue: String(markers[0].dropFirst(prefix.count))) ?? .error
+        let detail = "PEMIA_REHEARSAL_REASON="
+        let lines = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline)
+        let markers = lines.filter { $0.hasPrefix(prefix) }
+        let reasons = lines.filter { $0.hasPrefix(detail) }
+        guard markers.count == 1, reasons.count <= 1,
+              let status = Self(rawValue: String(markers[0].dropFirst(prefix.count))) else { return (.error, nil) }
+        guard let reason = reasons.first?.dropFirst(detail.count) else { return (status, nil) }
+        // Never show arbitrary subprocess text, paths or identifiers in the report.
+        switch status {
+        case .quality where ["color_shift", "detail_loss", "ramp_steps", "vmaf_low", "vmaf_dips",
+                             "chroma_low", "contour", "added_banding", "banding", "peer_low"].contains(String(reason)):
+            return (status, "history.candidates.reason." + reason)
+        case .retained where ["audio_offset", "video_offset", "frame_timing", "vp_evidence",
+                              "frame_count", "presentation", "strategy"].contains(String(reason)),
+             .size where reason == "final_size":
+            return (status, "rehearse." + reason)
+        default: return (.error, nil)
+        }
     }
 
     static func selfTest() throws {
@@ -6194,8 +6208,10 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
             guard request.rehearsalEnvironment?[key] == request.outputEnvironment[key],
                   request.rehearsalEnvironment?["PEMIA_GPU_SEARCH"] == "cpu",
                   request.rehearsalEnvironment?["PEMIA_SIZE_TOLERANCE_BYTES"] == "0",
-                  RehearsalResult.read(Data("PEMIA_REHEARSAL=quality\n".utf8)) == .quality,
-                  RehearsalResult.read(Data("PEMIA_REHEARSAL=candidate\nPEMIA_REHEARSAL=size\n".utf8)) == .error else {
+                  RehearsalResult.read(Data("PEMIA_REHEARSAL=quality\n".utf8)).status == .quality,
+                  RehearsalResult.read(Data("PEMIA_REHEARSAL=quality\nPEMIA_REHEARSAL_REASON=detail_loss\n".utf8)).detailKey == "history.candidates.reason.detail_loss",
+                  RehearsalResult.read(Data("PEMIA_REHEARSAL=candidate\nPEMIA_REHEARSAL_REASON=detail_loss\n".utf8)).status == .error,
+                  RehearsalResult.read(Data("PEMIA_REHEARSAL=candidate\nPEMIA_REHEARSAL=size\n".utf8)).status == .error else {
                 throw HostError(message: "Rehearsal quality settings or receipt mismatch")
             }
             request.dryRun = true
@@ -11974,6 +11990,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         rehearsal = Task { @MainActor in
             let files = try? await Task.detached(priority: .utility) { try RehearsalResult.inputs(paths) }.value
             var counts: [RehearsalResult: Int] = [:]
+            var reasons: [RehearsalResult: [String: Int]] = [:]
             bar.isIndeterminate = false
             bar.maxValue = Double(files?.count ?? 0)
             if let files {
@@ -11989,14 +12006,15 @@ private final class AppController: NSObject, NSWindowDelegate {
                     }
                     progress.stringValue = message
                     progress.toolTip = message
-                    let status = await Task.detached(priority: .utility) {
+                    let (status, detail) = await Task.detached(priority: .utility) { () -> (RehearsalResult, String?) in
                         guard let data = try? query.run(binary, arguments: ["--vid-rehearsal", file.path],
                                                        environment: environment, timeout: nil, jsonOnly: true) else {
-                            return RehearsalResult.error
+                            return (.error, nil)
                         }
                         return RehearsalResult.read(data)
                     }.value
                     counts[status, default: 0] += 1
+                    if let detail { reasons[status, default: [:]][detail, default: 0] += 1 }
                     bar.doubleValue = Double(index + 1)
                 }
             }
@@ -12007,8 +12025,13 @@ private final class AppController: NSObject, NSWindowDelegate {
             let finished = counts.values.reduce(0, +)
             report.messageText = files == nil ? localized("rehearse.unreadable")
                 : localized("rehearse.total", String(finished), String(files?.count ?? 0))
-            report.informativeText = RehearsalResult.allCases.compactMap { kind in
-                counts[kind].map { localized("rehearse." + kind.rawValue, String($0)) }
+            report.informativeText = RehearsalResult.allCases.compactMap { kind -> String? in
+                guard let count = counts[kind] else { return nil }
+                var lines = [localized("rehearse." + kind.rawValue, String(count))]
+                for (key, value) in (reasons[kind] ?? [:]).sorted(by: { $0.key < $1.key }) {
+                    lines.append("   \(localized(key)) · \(value)")
+                }
+                return lines.joined(separator: "\n")
             }.joined(separator: "\n") + "\n\n" + localized("rehearse.limits")
             _ = await report.beginSheetModal(for: window)
         }

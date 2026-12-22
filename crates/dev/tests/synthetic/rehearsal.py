@@ -111,7 +111,7 @@ class VideoRehearsal(unittest.TestCase):
             "bt709",
         )
 
-    def check_probe(self, source, expected, encoder=None, **settings):
+    def check_probe(self, source, expected, encoder=None, *, reasons=None, **settings):
         self.trace.write_bytes(b"")
         before = snapshot(self.media)
         result = subprocess.run(
@@ -146,10 +146,27 @@ class VideoRehearsal(unittest.TestCase):
             self.trace.read_text().splitlines(), [encoder] if encoder else []
         )
         self.assertEqual(result.returncode, int(expected == "error"))
-        self.assertTrue(
-            result.stdout.strip() == f"PEMIA_REHEARSAL={expected}".encode(),
-            f"Expected only a {expected} diagnostic",
+        lines = result.stdout.splitlines()
+        self.assertEqual(len(lines), 1 if reasons is None else 2)
+        self.assertTrue(lines[0] == f"PEMIA_REHEARSAL={expected}".encode())
+        if reasons is not None:
+            self.assertTrue(lines[1] in {f"PEMIA_REHEARSAL_REASON={r}".encode() for r in reasons})
+
+    def test_single_frame_exclusion_keeps_staging_path_private(self):
+        source = self.source("single", "testsrc2=s=320x240", "-frames:v 1 -crf 10")
+        self.check_probe(source, "excluded")
+
+    def test_decode_error_with_zero_exit_never_reaches_encoder(self):
+        source = self.source("probe", "testsrc2=s=320x240", "-crf 10")
+        wrapper = self.root / "tools" / "ffprobe"
+        wrapper.write_text(
+            '#!/bin/sh\nfor arg in "$@"; do\n'
+            '  if [ "$arg" = "-show_frames" ]; then\n'
+            '    echo "[h264 @ 0x0] canary corrupt frame" >&2\n'
+            '  fi\ndone\nexec "$REAL_FFPROBE" "$@"\n'
         )
+        wrapper.chmod(0o700)
+        self.check_probe(source, "error", REAL_FFPROBE=shutil.which("ffprobe"))
 
     def test_bad_inputs_then_hevc_candidate_without_publication(self):
         broken = self.media / "canary damaged.mp4"
@@ -170,6 +187,7 @@ class VideoRehearsal(unittest.TestCase):
             source,
             "quality",
             "libsvtav1",
+            reasons={"vmaf_low", "vmaf_dips", "chroma_low", "contour", "banding", "added_banding"},
             PEMIA_ADVANCED_AV1="1",
             PEMIA_ADVANCED_VIDEO_QUALITY='{"vmaf":100,"psnr":60,"cambi":0,"ssim":1}',
         )

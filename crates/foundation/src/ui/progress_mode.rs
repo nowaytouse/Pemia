@@ -1018,6 +1018,9 @@ pub fn video_skipped(path: &std::path::Path, reason: &str) {
 /// Call when a video asset is ignored by the video pipeline (e.g. static
 /// single-frame).
 pub fn video_ignored(path: &std::path::Path, reason: &str, ignore_class: Option<&str>) {
+    if skip_reporting_is_deferred() {
+        return;
+    }
     crate::infra::static_logs::log_ignore_at_with_pipeline(
         &format!(
             "{} Ignore Audit",
@@ -1564,20 +1567,22 @@ mod terminal_ux_tests {
 
     #[test]
     #[serial_test::serial]
-    fn default_run_log_writer_rotates_before_exceeding_thirty_mib() {
+    fn default_run_log_writer_rotates_at_configured_limit() {
         let original_writer = lock_log_writer().take();
         let temp_dir = tempfile::tempdir().expect("log temp dir");
         let log_path = temp_dir.path().join("run.log");
 
+        let cap = crate::logging::DEFAULT_MAX_LOG_FILE_SIZE_BYTES;
+        File::create(&log_path)
+            .expect("create run log")
+            .set_len(cap - 1)
+            .expect("seed near the rotation boundary");
         set_log_file(&log_path).expect("open run log");
-        let chunk = "x".repeat(1024 * 1024);
-        for _ in 0..31 {
-            write_to_log(&chunk);
-        }
+        write_to_log("cross the rotation boundary");
         flush_log_file();
         *lock_log_writer() = None;
 
-        let cap = 30 * 1024 * 1024_u64;
+        assert_eq!(log_path.metadata().expect("first log").len(), cap);
         let files: Vec<_> = std::fs::read_dir(temp_dir.path())
             .expect("read run log dir")
             .filter_map(std::result::Result::ok)

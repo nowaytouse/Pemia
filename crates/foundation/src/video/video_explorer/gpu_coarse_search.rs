@@ -1516,7 +1516,7 @@ impl ExploreQualityVerifier<'_> {
         }
         if result.enhanced_verify_fail_reason.is_some() {
             trial.reason("verification_failed");
-        } else if result.size_target_met.is_failed() {
+        } else if result.size_target_met.is_failed() && result.quality_rejection_code.is_none() {
             trial.reason("oversize");
         } else if animated_lossless || !self.flags.features.ultimate_mode {
             trial.reason(if animated_lossless && result.perceptual_quality_failed() {
@@ -1624,6 +1624,7 @@ impl ExploreQualityVerifier<'_> {
         );
         crate::log_info!(crate::infra::static_logs::messages::LABEL_PHASE_3, &message);
         let rejection = CheckResult::Failed(message);
+        result.quality_rejection_code = Some(reason);
         trial.reason(reason);
         if result.ultimate_mode {
             result.ultimate_quality_passed = rejection.clone();
@@ -1782,12 +1783,19 @@ impl ExploreQualityVerifier<'_> {
             return Ok(QualityCheck::DiscardRetry);
         }
 
+        // The paired decode counts every frame before metric subsampling.
+        let frames = measured
+            .checked_frames
+            .filter(|n| n.fract() == 0.0)
+            .and_then(|n| crate::numeric_cast::f64_to_usize_strict(n, "paired frames"))
+            .context("Missing paired frame count for CAMBI")?;
         let banding = super::ssim_calculator::movie_banding(
             self.input,
             self.output,
             width,
             height,
             sample_rate,
+            frames,
         )?;
         let source_cambi = Some(banding.source);
         let cambi = Some(banding.output);
@@ -1855,21 +1863,20 @@ impl ExploreQualityVerifier<'_> {
             && source_cambi.is_some_and(|v| v.is_finite() && v >= 0.0)
             && cambi.is_some_and(|v| v.is_finite() && v >= 0.0);
 
-        trial.reason(
-            if !evaluation.vmaf_ok && measured.mean.is_some_and(|v| v >= limits.vmaf) {
-                "vmaf_dips"
-            } else {
-                evaluation.trace_reason(metrics, contour.is_some())
-            },
-        );
+        let reason = if !evaluation.vmaf_ok && measured.mean.is_some_and(|v| v >= limits.vmaf) {
+            "vmaf_dips"
+        } else if excess && contour.is_none() && evaluation.vmaf_ok && evaluation.chroma_ok {
+            "added_banding"
+        } else {
+            evaluation.trace_reason(metrics, contour.is_some())
+        };
+        result.quality_rejection_code = (reason != "superseded").then_some(reason);
+        trial.reason(reason);
         Self::log_ultimate_quality_metrics(vmaf_y, psnr_uv, cambi, baselines, evaluation);
         if contour.is_some() || excess {
             let reason = if let Some(frame) = contour {
                 format!("New luma contour at frame {frame} (zero-based, native luma check)")
             } else {
-                if evaluation.vmaf_ok && evaluation.chroma_ok {
-                    trial.reason("added_banding");
-                }
                 format!(
                     "Excess additional banding (mean positive CAMBI change {:.4})",
                     banding.added
@@ -2550,6 +2557,7 @@ fn compare_finalist_limits(
         ));
         r.ultimate_quality_passed = failed.clone();
         r.quality_passed = failed;
+        r.quality_rejection_code = Some("peer_low");
         id.reason("peer_low");
         false
     };
@@ -3779,21 +3787,16 @@ impl<'a> CpuFineTuneSession<'a> {
             return Ok(calculate_ssim_all(self.input, self.output)?.map(|(_, _, _, all)| all));
         }
 
-        let filters = [
-            "[0:v]scale=\"iw-mod(iw,2)\":\"ih-mod(ih,2)\":flags=bicubic[ref];[ref][1:v]ssim",
-            "[0:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p[ref];[1:v]scale=trunc(iw/2)*2:\
-             trunc(ih/2)*2,format=yuv420p[cmp];[ref][cmp]ssim",
-            "ssim",
-        ];
-
-        for filter in &filters {
+        for filter in super::stream_analysis::quick_ssim_filters() {
             let ssim_output = crate::ffmpeg_builder::FfmpegBuilder::new()
+                .arg("-xerror")
                 .input(self.input)
                 .input(self.output)
                 .arg("-lavfi")
                 .arg(filter)
                 .arg("-f")
                 .arg("null")
+                .arg("-an")
                 .output_pipe()
                 .build()
                 .output();
@@ -6275,6 +6278,7 @@ impl<'a> CpuFineTuneSession<'a> {
                 None => CheckResult::NotChecked,
             },
             ultimate_quality_passed: CheckResult::NotChecked,
+            quality_rejection_code: None,
             ms_ssim_score: None,
             used_fallback: false,
             iterations,

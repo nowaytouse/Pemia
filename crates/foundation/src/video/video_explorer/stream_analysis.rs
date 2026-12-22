@@ -266,6 +266,26 @@ pub fn is_gif_magic(path: &Path) -> std::io::Result<bool> {
         })
 }
 
+const PAD_EVEN: &str = "pad='iw+mod(iw,2)':'ih+mod(ih,2)':0:0";
+const PAD_YUV: &str = "pad='iw+mod(iw,2)':'ih+mod(ih,2)':0:0,format=yuv420p";
+
+pub(super) fn ssim_filter(reference: &str, candidate: &str) -> String {
+    use super::ssim_calculator::FRAME_INDEX;
+    format!(
+        "[0:v]{reference},{FRAME_INDEX}[ref];[1:v]{candidate},{FRAME_INDEX}[cmp];\
+         [ref][cmp]ssim=shortest=1"
+    )
+}
+
+pub(super) fn quick_ssim_filters() -> [String; 3] {
+    let normalized = "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p";
+    [
+        ssim_filter("scale='iw-mod(iw,2)':'ih-mod(ih,2)':flags=bicubic", "null"),
+        ssim_filter(normalized, normalized),
+        ssim_filter("null", "null"),
+    ]
+}
+
 /// # Errors
 /// Returns an error if required probes fail or metric output contains malformed
 /// numeric tokens.
@@ -285,49 +305,29 @@ pub fn calculate_ssim_enhanced(input: &Path, output: &Path) -> Result<Option<f64
         }
     };
 
-    let mut filters: Vec<(String, String)> = Vec::new();
-    if is_gif {
-        let ms = crate::numeric_cast::f64_to_u64_strict(crate::constants::MS_PER_SEC_F64, "ms")
-            .context("failed to build GIF SSIM timebase")?;
-        filters.push((
-            "gif_sync".to_string(),
-            format!(
-                "[0:v]format=rgb24,pad='iw+mod(iw,2)':'ih+mod(ih,2)':0:0,settb=1/{ms},\
-                 setpts=PTS-STARTPTS,format=yuv420p[ref];[1:v]pad='iw+mod(iw,2)':'ih+mod(ih,2)':0:\
-                 0,settb=1/{ms},setpts=PTS-STARTPTS,format=yuv420p[cmp];[ref][cmp]ssim"
+    let filters = if is_gif {
+        vec![
+            (
+                "gif_palette",
+                ssim_filter(&format!("format=rgb24,{PAD_YUV}"), PAD_YUV),
             ),
-        ));
-        filters.push((
-            "gif_palette".to_string(),
-            "[0:v]format=rgb24,pad='iw+mod(iw,2)':'ih+mod(ih,2)':0:0,format=yuv420p[ref];[1:\
-             v]pad='iw+mod(iw,2)':'ih+mod(ih,2)':0:0,format=yuv420p[cmp];[ref][cmp]ssim"
-                .to_string(),
-        ));
-        filters.push((
-            "gif_pad_even".to_string(),
-            "[0:v]pad='iw+mod(iw,2)':'ih+mod(ih,2)':0:0,format=yuv420p[ref];[1:v]pad='iw+mod(iw,\
-             2)':'ih+mod(ih,2)':0:0,format=yuv420p[cmp];[ref][cmp]ssim"
-                .to_string(),
-        ));
+            ("gif_pad_even", ssim_filter(PAD_YUV, PAD_YUV)),
+        ]
     } else {
-        filters.push((
-            "standard".to_string(),
-            "[0:v]pad='iw+mod(iw,2)':'ih+mod(ih,2)':0:0[ref];[ref][1:v]ssim".to_string(),
-        ));
-        filters.push((
-            "format_convert".to_string(),
-            "[0:v]pad='iw+mod(iw,2)':'ih+mod(ih,2)':0:0,format=yuv420p[ref];[1:v]pad='iw+mod(iw,\
-             2)':'ih+mod(ih,2)':0:0,format=yuv420p[cmp];[ref][cmp]ssim"
-                .to_string(),
-        ));
-        filters.push(("simple".to_string(), "ssim".to_string()));
-    }
+        vec![
+            ("standard", ssim_filter(PAD_EVEN, "null")),
+            ("format_convert", ssim_filter(PAD_YUV, PAD_YUV)),
+            ("simple", ssim_filter("null", "null")),
+        ]
+    };
 
     for (name, filter) in filters {
         let result = FfmpegBuilder::new()
+            .arg("-xerror")
             .input(input)
             .input(output)
             .filter_complex(filter)
+            .arg("-an")
             .format("null")
             .output_pipe()
             .build()
@@ -369,9 +369,11 @@ fn run_ssim_all_filter(
     lavfi: &str,
 ) -> Result<Option<(f64, f64, f64, f64)>> {
     let ffmpeg_output = match FfmpegBuilder::new()
+        .arg("-xerror")
         .input(input)
         .input(output)
         .filter_complex(lavfi)
+        .arg("-an")
         .format("null")
         .output_pipe()
         .build()
@@ -441,36 +443,7 @@ fn completed_ssim_all(success: bool, stderr: &str) -> Result<Option<(f64, f64, f
 /// Returns an error if required probes fail or metric output contains malformed
 /// numeric tokens.
 pub fn calculate_ssim_all(input: &Path, output: &Path) -> Result<Option<(f64, f64, f64, f64)>> {
-    // GIF-specific chains: render palette → rgb24 → yuv420p before comparing.
-    // Use padding (upward to even) to match encoder's padding logic, and use
-    // settb/setpts to sync pts.
-    const GIF_RGB24: &str = "[0:v]format=rgb24,pad='iw+mod(iw,2)':'ih+mod(ih,2)':0:0,\
-                             format=yuv420p[ref];[1:v]pad='iw+mod(iw,2)':'ih+mod(ih,2)':0:0,\
-                             format=yuv420p[cmp];[ref][cmp]ssim";
-    const GIF_NORM: &str = "[0:v]pad='iw+mod(iw,2)':'ih+mod(ih,2)':0:0,format=yuv420p[ref];[1:\
-                            v]pad='iw+mod(iw,2)':'ih+mod(ih,2)':0:0,format=yuv420p[cmp];\
-                            [ref][cmp]ssim";
-
-    // Generic chains (pad to even)
-    const DIRECT: &str = "[0:v][1:v]ssim";
-    const FORMAT_NORM: &str = "[0:v]format=yuv420p,pad='iw+mod(iw,2)':'ih+mod(ih,2)':0:0[ref];[1:\
-                               v]format=yuv420p,pad='iw+mod(iw,2)':'ih+mod(ih,2)':0:0[cmp];\
-                               [ref][cmp]ssim";
-    // Alpha-composite on black without the deprecated premultiply=inplace=1 filter:
-    // decode to rgb24 (which discards alpha by blending on black in ffmpeg's
-    // swscale path) then convert to yuv420p for comparison.
-    const ALPHA_FLATTEN: &str = "[0:v]format=rgb24,format=yuv420p,pad='iw+mod(iw,2)':'ih+mod(ih,\
-                                 2)':0:0[ref];[1:v]format=yuv420p,pad='iw+mod(iw,2)':'ih+mod(ih,\
-                                 2)':0:0[cmp];[ref][cmp]ssim";
-
-    let ms = crate::numeric_cast::f64_to_u64_strict(crate::constants::MS_PER_SEC_F64, "MS_PER_SEC")
-        .context("failed to build SSIM-All GIF timebase")?;
-    let gif_sync = format!(
-        "[0:v]format=rgb24,pad='iw+mod(iw,2)':'ih+mod(ih,2)':0:0,settb=1/{ms},setpts=PTS-STARTPTS,\
-         format=yuv420p[ref];[1:v]pad='iw+mod(iw,2)':'ih+mod(ih,2)':0:0,settb=1/{ms},\
-         setpts=PTS-STARTPTS,format=yuv420p[cmp];[ref][cmp]ssim"
-    );
-
+    let normalized = format!("format=yuv420p,{PAD_EVEN}");
     let is_gif = match is_gif_magic(input) {
         Ok(value) => value,
         Err(err) => {
@@ -482,31 +455,26 @@ pub fn calculate_ssim_all(input: &Path, output: &Path) -> Result<Option<(f64, f6
         }
     };
 
-    if is_gif {
-        let mut ssim = run_ssim_all_filter(input, output, &gif_sync)?;
-        if ssim.is_none() {
-            ssim = run_ssim_all_filter(input, output, GIF_RGB24)?;
+    let run = |a: &str, b: &str| run_ssim_all_filter(input, output, &ssim_filter(a, b));
+    let mut ssim = if is_gif {
+        let mut score = run(&format!("format=rgb24,{PAD_YUV}"), PAD_YUV)?;
+        if score.is_none() {
+            score = run(PAD_YUV, PAD_YUV)?;
         }
-        if ssim.is_none() {
-            ssim = run_ssim_all_filter(input, output, GIF_NORM)?;
-        }
-        if ssim.is_none() {
-            ssim = run_ssim_all_filter(input, output, FORMAT_NORM)?;
-        }
-        Ok(ssim)
+        score
     } else {
-        let mut ssim = run_ssim_all_filter(input, output, DIRECT)?;
-        if ssim.is_none() {
-            ssim = run_ssim_all_filter(input, output, FORMAT_NORM)?;
-        }
-        if ssim.is_none() {
-            ssim = run_ssim_all_filter(input, output, ALPHA_FLATTEN)?;
-        }
-        Ok(ssim)
+        run("null", "null")?
+    };
+    if ssim.is_none() {
+        ssim = run(&normalized, &normalized)?;
     }
+    if ssim.is_none() && !is_gif {
+        ssim = run(&format!("format=rgb24,{normalized}"), &normalized)?;
+    }
+    Ok(ssim)
 }
 
-fn parse_ssim_from_output(stderr: &str) -> Result<Option<f64>> {
+pub(super) fn parse_ssim_from_output(stderr: &str) -> Result<Option<f64>> {
     for line in stderr.lines() {
         if line.contains("SSIM")
             && line.contains("All:")

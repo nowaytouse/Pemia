@@ -1970,6 +1970,21 @@ fn recover_bitstream_on_probe_failure(
     path: &Path,
     original_error: crate::ffprobe::FFprobeError,
 ) -> std::result::Result<crate::ffprobe::FFprobeResult, crate::ffprobe::FFprobeError> {
+    // Canvas dimensions cannot replace a failed movie decode or prove a still image.
+    if matches!(
+        original_error,
+        FFprobeError::AudioDecode(_)
+            | FFprobeError::VideoDecode(_)
+            | FFprobeError::MovieContainer(_)
+    ) || matches!(
+        crate::image_detection::detect_format_from_bytes(path),
+        Ok(crate::image_detection::DetectedFormat::MP4
+            | crate::image_detection::DetectedFormat::MOV
+            | crate::image_detection::DetectedFormat::MKV
+            | crate::image_detection::DetectedFormat::WEBM)
+    ) {
+        return Err(original_error);
+    }
     crate::media_conversion_gate::probe_layer_audit(
         "ffprobe_primary_failed",
         path,

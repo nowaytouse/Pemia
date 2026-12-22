@@ -1033,12 +1033,28 @@ pub fn auto_convert_with_cache(
     convert_inner(input, config, cache, None)
 }
 
+/// Fixed diagnostic codes only. Never include input names, tool output or metadata.
+#[derive(Debug)]
+pub struct RehearsalResult {
+    pub status: &'static str,
+    pub reason: Option<&'static str>,
+}
+
+impl RehearsalResult {
+    const fn new(status: &'static str) -> Self {
+        Self {
+            status,
+            reason: None,
+        }
+    }
+}
+
 /// Try one advanced movie candidate. Neither the working copy nor a production
 /// receipt can escape this call. The caller only receives a diagnostic category.
 ///
 /// # Errors
 /// Fails on unsafe input, incompatible delivery settings or incomplete evidence.
-pub fn rehearse_video(input: &Path) -> anyhow::Result<&'static str> {
+pub fn rehearse_video(input: &Path) -> anyhow::Result<RehearsalResult> {
     use foundation::conversion::Outcome;
     use foundation::conversion_types::ConfigFlags;
     use foundation::delivery_codec_strategy::advanced_regular_policy;
@@ -1061,7 +1077,7 @@ pub fn rehearse_video(input: &Path) -> anyhow::Result<&'static str> {
             | FormatKind::Webm
             | FormatKind::Unknown
     ) {
-        return Ok("excluded");
+        return Ok(RehearsalResult::new("excluded"));
     }
     let workspace = foundation::media_conversion_gate::private_media_tempdir("pemia-trial-")?;
     let stage = |path: &Path, extension: &str| -> anyhow::Result<PathBuf> {
@@ -1074,11 +1090,11 @@ pub fn rehearse_video(input: &Path) -> anyhow::Result<&'static str> {
     };
     let sidecars = foundation::metadata::find_xmp_and_aae(input)?;
     if !foundation::live_photo::find_live_companions(input)?.is_empty() {
-        return Ok("paired");
+        return Ok(RehearsalResult::new("paired"));
     }
     if let Some(xmp) = sidecars.xmp {
         if foundation::metadata::xmp_has_other_source(input, &xmp)? {
-            return Ok("ambiguous");
+            return Ok(RehearsalResult::new("ambiguous"));
         }
         stage(&xmp, "xmp")?;
     }
@@ -1107,25 +1123,24 @@ pub fn rehearse_video(input: &Path) -> anyhow::Result<&'static str> {
         child_threads: 2,
         ..ConversionConfig::default()
     };
-    let mut reason = "retained";
+    let mut report = RehearsalResult::new("retained");
     let output = foundation::progress_mode::with_deferred_skip_reporting(|| {
-        convert_inner(&source, &config, None, Some(&mut reason))
+        convert_inner(&source, &config, None, Some(&mut report))
     })?;
-    let status = match output.outcome() {
-        Outcome::Converted => "candidate",
-        Outcome::Ignored => "excluded",
-        Outcome::Skipped => reason,
-        Outcome::Failed => "error",
-    };
     workspace.close()?;
-    Ok(status)
+    Ok(match output.outcome() {
+        Outcome::Converted => RehearsalResult::new("candidate"),
+        Outcome::Ignored => RehearsalResult::new("excluded"),
+        Outcome::Skipped => report,
+        Outcome::Failed => RehearsalResult::new("error"),
+    })
 }
 
 fn convert_inner(
     input: &Path,
     config: &ConversionConfig,
     cache: Option<&AnalysisCache>,
-    rehearsal: Option<&mut &'static str>,
+    rehearsal: Option<&mut RehearsalResult>,
 ) -> Result<ConversionOutput> {
     use foundation::delivery_codec_strategy::{FastVidOriginal, OriginalProbe, probe_original};
     use foundation::image_detection::DetectedFormat;
@@ -1240,8 +1255,9 @@ fn convert_inner(
             ignored: false,
         });
     }
+    let rehearsing = rehearsal.is_some();
     let keep_original = |reason: &str| -> Result<ConversionOutput> {
-        if rehearsal.is_some() {
+        if rehearsing {
             return retained_output(input, Some(input), reason);
         }
         let copied = foundation::copy_original_on_skip(
@@ -1503,6 +1519,10 @@ fn convert_inner(
             TargetVideoFormat::Skip,
         )
         .map_err(|e| VidQualityError::ConversionError(e.to_string()))?;
+        if let Some(report) = rehearsal {
+            report.reason =
+                Some(reason.map_or("frame_count", foundation::ffprobe::presentation_code));
+        }
         return keep_original(reason.unwrap_or("Multiple frames decoded but the total frame count could not be confirmed. Original retained"));
     }
 
@@ -1560,6 +1580,11 @@ fn convert_inner(
         return keep_original("Special media processing disabled. HDR original retained");
     }
     if detection.flags.hdr.is_dolby_vision && !foundation::is_dovi_tool_available() {
+        if rehearsing && config.codec == SelectedCodec::Hevc {
+            return Err(VidQualityError::ConversionError(
+                "Dolby Vision dynamic metadata tool unavailable".into(),
+            ));
+        }
         return keep_original("Dolby Vision dynamic metadata tool unavailable. Original retained");
     }
     if (detection.is_hdr() && config.codec != SelectedCodec::Hevc)
@@ -1694,9 +1719,15 @@ fn convert_inner(
         foundation::image::special_media::video_retention(input, &detection, strategy.target)
             .map_err(|e| VidQualityError::ConversionError(e.to_string()))?
     {
+        if let Some(report) = rehearsal {
+            report.reason = Some(foundation::ffprobe::presentation_code(reason));
+        }
         return keep_original(reason);
     }
     if strategy.target == TargetVideoFormat::Skip {
+        if let Some(report) = rehearsal {
+            report.reason = Some("strategy");
+        }
         return keep_original(&strategy.reason);
     }
     if rehearsal.is_some()
@@ -2170,17 +2201,18 @@ fn convert_inner(
             {
                 let decision =
                     ExploreGateRejectionDecision::inspect_and_log(input, &explore_result);
-                if let Some(reason) = rehearsal {
-                    *reason = if decision.failed
+                if let Some(report) = rehearsal {
+                    report.status = if decision.failed
                         || explore_result.enhanced_verify_fail_reason.is_some()
                     {
                         "error"
                     } else if explore_result.measured_quality_rejection() {
+                        report.reason = explore_result.quality_rejection_code;
                         "quality"
                     } else {
                         "size"
                     };
-                    return retained_output(input, Some(input), reason);
+                    return retained_output(input, Some(input), report.status);
                 }
 
                 // Compatibility fallback still requires measured quality and a final payload size check.
@@ -2351,7 +2383,13 @@ fn convert_inner(
         &strategy,
     )? {
         VideoCommit::Published(size) => size,
-        VideoCommit::SizeRejected(reason) => return keep_original(&reason),
+        VideoCommit::SizeRejected(reason) => {
+            if let Some(report) = rehearsal {
+                report.status = "size";
+                report.reason = Some("final_size");
+            }
+            return keep_original(&reason);
+        }
         VideoCommit::Existing => {
             log_detail!("Output was created concurrently, skipping overwrite");
             return Ok(concurrent_output_skip_conversion_output(

@@ -15,6 +15,18 @@ pub(super) use temporal::{final_quality_pair, spatial_check};
 // An empty model avoids computing the default VMAF score alongside a standalone feature.
 const LIBVMAF_FEATURE_ONLY: &str = "libvmaf=model=:feature=name=";
 
+// Only the metric branches use frame numbers. The full, unsampled interleave
+// checks both frame counts and delivery verifies the original presentation clocks.
+pub(super) const FRAME_INDEX: &str = "settb=1/1,setpts=N";
+
+fn sample_by_index(rate: usize) -> String {
+    if rate > 1 {
+        format!("select='not(mod(n\\,{rate}))',{FRAME_INDEX}")
+    } else {
+        FRAME_INDEX.to_owned()
+    }
+}
+
 fn common_even_metric_dimensions(
     input_width: u32,
     input_height: u32,
@@ -219,29 +231,27 @@ fn calculate_ms_ssim_channel_sampled(
     target_width: u32,
     target_height: u32,
 ) -> Option<f64> {
-    let sample_filter = if sample_rate > 1 {
-        format!("select='not(mod(n\\,{sample_rate}))',setpts=N/FRAME_RATE/TB,")
-    } else {
-        String::new()
-    };
+    let sample_filter = sample_by_index(sample_rate);
 
     // For HDR content, we need to convert to 8-bit for libvmaf compatibility
     // libvmaf's MS-SSIM feature may not support 10-bit input properly
     // Note: This means we lose some HDR information, but it's better than failing
     let filter = format!(
-        "[0:v]{sample_filter}scale={target_width}:{target_height}:flags=bicubic,format=yuv420p,\
-         extractplanes={channel}[c0];[1:v]{sample_filter}scale={target_width}:{target_height}:\
+        "[0:v]{sample_filter},scale={target_width}:{target_height}:flags=bicubic,format=yuv420p,\
+         extractplanes={channel}[c0];[1:v]{sample_filter},scale={target_width}:{target_height}:\
          flags=bicubic,format=yuv420p,extractplanes={channel}[c1];\
-         [c0][c1]{LIBVMAF_FEATURE_ONLY}float_ms_ssim:log_fmt=json:log_path=/dev/stdout",
+         [c1][c0]{LIBVMAF_FEATURE_ONLY}float_ms_ssim:shortest=1:log_fmt=json:log_path=/dev/stdout",
     );
 
     let result = crate::ffmpeg_builder::FfmpegBuilder::new()
+        .arg("-xerror")
         .input(input)
         .input(output)
         .arg("-filter_complex")
         .arg(&filter)
         .arg("-f")
         .arg("null")
+        .arg("-an")
         .output_pipe()
         .build()
         .output();
@@ -325,16 +335,17 @@ pub fn calculate_ms_ssim(input: &Path, output: &Path) -> anyhow::Result<Option<f
     // Always use 8-bit yuv420p for libvmaf compatibility
     // libvmaf's MS-SSIM feature works best with 8-bit input
     let result = crate::ffmpeg_builder::FfmpegBuilder::new()
+        .arg("-xerror")
         .input(input)
         .input(output)
         .arg("-filter_complex")
         .arg(format!(
-            "[0:v]scale={target_width}:{target_height}:flags=bicubic,format=yuv420p[ref];[1:\
-             v]scale={target_width}:{target_height}:flags=bicubic,format=yuv420p[dis];\
-             [ref][dis]{LIBVMAF_FEATURE_ONLY}float_ms_ssim:log_fmt=json:log_path=/dev/stdout",
+            "[0:v]{FRAME_INDEX},scale={target_width}:{target_height}:flags=bicubic,format=yuv420p[ref];\
+             [1:v]{FRAME_INDEX},scale={target_width}:{target_height}:flags=bicubic,format=yuv420p[dis];\
+             [dis][ref]{LIBVMAF_FEATURE_ONLY}float_ms_ssim:shortest=1:log_fmt=json:log_path=/dev/stdout",
         ))
         .arg("-f")
-        .arg("null")
+        .arg("null").arg("-an")
         .output_pipe()
         .build()
         .output();
@@ -587,11 +598,7 @@ fn metric_graph(
     chroma: bool,
     temporal: bool,
 ) -> String {
-    let sample_filter = if sample_rate > 1 {
-        format!("select='not(mod(n\\,{sample_rate}))',setpts=N/FRAME_RATE/TB,")
-    } else {
-        String::new()
-    };
+    let sample_filter = sample_by_index(sample_rate);
 
     let n_threads = num_cpus_capped();
     // The final check forks before sampling. Locator probes only run the original graph.
@@ -600,16 +607,17 @@ fn metric_graph(
     } else {
         ("", "", "/dev/stdout", "")
     };
-    let normalize =
-        format!("{sample_filter}scale={target_width}:{target_height}:flags=bicubic,format=yuv420p");
+    let normalize = format!(
+        "{sample_filter},scale={target_width}:{target_height}:flags=bicubic,format=yuv420p"
+    );
     let (dis, reference, psnr) = if chroma {
-        (",split[duv]", ",split[ruv]", ";[ruv][duv]psnr")
+        (",split[duv]", ",split[ruv]", ";[ruv][duv]psnr=shortest=1")
     } else {
         ("", "", "")
     };
     format!(
         "[0:v]{a}{normalize}{dis}[dis];[1:v]{b}{normalize}{reference}[ref];\
-         [dis][ref]libvmaf=shortest=true:ts_sync_mode=nearest:\
+         [dis][ref]libvmaf=shortest=1:\
          n_threads={n_threads}:log_fmt=json:log_path={log}{terminal}{psnr}{terminal}"
     )
 }
@@ -631,6 +639,7 @@ fn measure_vmaf(
         .arg(&filter)
         .arg("-f")
         .arg("null")
+        .arg("-an")
         .output_pipe()
         .build()
         .output();
@@ -765,10 +774,13 @@ pub(super) struct Banding {
     pub contour: Option<usize>,
 }
 
-fn positive_change(src: &[f64], dst: &[f64]) -> anyhow::Result<f64> {
+fn positive_change(src: &[f64], dst: &[f64], frames: usize, rate: usize) -> anyhow::Result<f64> {
+    let expected = frames.div_ceil(rate);
     anyhow::ensure!(
-        !src.is_empty() && src.len() == dst.len(),
-        "Incomplete CAMBI frame coverage"
+        expected > 0 && src.len() == expected && dst.len() == expected,
+        "Incomplete CAMBI frame coverage: measured {} and {}, expected {expected}",
+        src.len(),
+        dst.len()
     );
     let mut sum = 0.0;
     for (&before, &after) in src.iter().zip(dst) {
@@ -795,6 +807,7 @@ pub(super) fn movie_banding(
     width: u32,
     height: u32,
     sample_rate: usize,
+    frames: usize,
 ) -> anyhow::Result<Banding> {
     let size = (width, height);
     let small = small_movie_guard_supported(width, height);
@@ -816,32 +829,25 @@ pub(super) fn movie_banding(
     let mut scores = Banding {
         source,
         output: encoded,
-        added: positive_change(&src, &dst)?,
+        added: positive_change(&src, &dst, frames, rate)?,
         contour: None,
     };
     // Coarse quantization can drive CAMBI to zero even on a visibly stepped ramp.
     let collapsed = (encoded == 0.0 && source > 0.0)
         || source - encoded >= crate::constants::EXPLORATION_CAMBI_CLEAN_ALLOWED_RISE;
     if small || collapsed {
-        let frames = if rate == 1 {
-            src.len()
-        } else {
+        if rate > 1 {
             // Expand only a suspect sampled pair to native full coverage.
             let (source, a) = measure_cambi(input, 1, size, &filter)?;
             let (output, b) = measure_cambi(output, 1, size, &filter)?;
-            anyhow::ensure!(
-                a.len() == b.len() && a.len().div_ceil(rate) == src.len(),
-                "Inconsistent native CAMBI coverage"
-            );
             let full = Banding {
                 source,
                 output,
-                added: positive_change(&a, &b)?,
+                added: positive_change(&a, &b, frames, 1)?,
                 contour: None,
             };
             scores = scores.with_full_scan(full, super::VideoQualityLimits::current()?);
-            a.len()
-        };
+        }
         scores.contour = small::check_contours(input, output, width, height, frames)?;
     }
     Ok(scores)
@@ -869,6 +875,7 @@ fn measure_cambi(
         .arg(&filter_complex)
         .arg("-f")
         .arg("null")
+        .arg("-an")
         .output_pipe()
         .build()
         .output();
@@ -918,13 +925,9 @@ pub fn calculate_psnr_uv(
     sample_rate: usize,
 ) -> anyhow::Result<Option<(f64, f64)>> {
     let (width, height) = resolve_common_metric_dimensions(input, output)?;
-    let sample = if sample_rate > 1 {
-        format!("select='not(mod(n\\,{sample_rate}))',setpts=N/FRAME_RATE/TB,")
-    } else {
-        String::new()
-    };
-    let normalize = format!("{sample}scale={width}:{height}:flags=bicubic,format=yuv420p");
-    let filter = format!("[0:v]{normalize}[ref];[1:v]{normalize}[dis];[ref][dis]psnr");
+    let sample = sample_by_index(sample_rate);
+    let normalize = format!("{sample},scale={width}:{height}:flags=bicubic,format=yuv420p");
+    let filter = format!("[0:v]{normalize}[ref];[1:v]{normalize}[dis];[ref][dis]psnr=shortest=1");
     let out = crate::ffmpeg_builder::FfmpegBuilder::new()
         .arg("-xerror")
         .arg("-nostats")
@@ -934,6 +937,7 @@ pub fn calculate_psnr_uv(
         .arg(&filter)
         .arg("-f")
         .arg("null")
+        .arg("-an")
         .output_pipe()
         .build()
         .output()
@@ -1067,6 +1071,12 @@ fn parse_cambi_observation(
         return Ok(None);
     };
     if let Some(sealed) = crate::video_explorer::precision::seal_cambi(value) {
+        // libvmaf rounds both per-frame scores and their mean to six decimal places.
+        let mean = samples.iter().sum::<f64>() / crate::numeric_cast::usize_to_f64(samples.len());
+        anyhow::ensure!(
+            (sealed - mean).abs() <= 1.1e-6,
+            "Inconsistent CAMBI sample mean"
+        );
         return Ok(Some((sealed, samples)));
     }
     crate::media_conversion_gate::explore_metric_parse_reject_audit(
@@ -1089,6 +1099,92 @@ fn num_cpus_capped() -> usize {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    #[ignore = "requires FFmpeg with libx264 and libvmaf"]
+    fn paired_metrics_match_vfr_by_frame_index() -> anyhow::Result<()> {
+        use super::super::stream_analysis::{calculate_ssim_all, calculate_ssim_enhanced};
+        use std::process::Command;
+        let dir = tempfile::tempdir()?;
+        let encode = |name: &str, filter: &str| -> anyhow::Result<_> {
+            let file = dir.path().join(name);
+            let status = Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=s=256x224:r=30:d=0.5",
+                    "-vf",
+                    filter,
+                    "-fps_mode",
+                    "passthrough",
+                    "-enc_time_base:v",
+                    "filter",
+                    "-c:v",
+                    "libx264",
+                    "-qp",
+                    "0",
+                    "-threads",
+                    "1",
+                    "-video_track_timescale",
+                    "30000",
+                ])
+                .arg(&file)
+                .status()?;
+            anyhow::ensure!(status.success(), "Failed to encode VFR fixture");
+            Ok(file)
+        };
+        let source = encode("source.mp4", r"setpts=PTS+2*gte(N\,6)")?;
+        let remux = |name: &str, count: &str| -> anyhow::Result<_> {
+            let file = dir.path().join(name);
+            let status = Command::new("ffmpeg")
+                .args(["-nostdin", "-v", "error", "-i"])
+                .arg(&source)
+                .args(["-c:v", "copy", "-frames:v", count])
+                .arg(&file)
+                .status()?;
+            anyhow::ensure!(status.success(), "Failed to remux VFR fixture");
+            Ok(file)
+        };
+        // Matroska rounds the 30 kHz clock to milliseconds without touching pixels.
+        let rounded = remux("rounded.mkv", "15")?;
+        assert_eq!(calculate_ssim_enhanced(&source, &rounded)?, Some(1.0));
+        assert_eq!(calculate_ms_ssim(&source, &rounded)?, Some(1.0));
+        assert_eq!(
+            calculate_ssim_all(&source, &rounded)?,
+            Some((1., 1., 1., 1.))
+        );
+        assert_eq!(
+            calculate_ms_ssim_channel_sampled(&source, &rounded, "y", 1, 256, 224),
+            Some(1.)
+        );
+        let perfect = calculate_psnr_uv(&source, &source, 1)?;
+        assert!(perfect.is_some());
+        for step in [1, 4] {
+            let paired = final_quality_pair(&source, &rounded, step)?;
+            assert_eq!(paired.checked_frames, Some(15.));
+            assert_eq!(paired.chroma, perfect);
+            assert_eq!(paired.frame_peak, Some(0.));
+            assert_eq!(calculate_psnr_uv(&source, &rounded, step)?, perfect);
+        }
+        // Both lengths yield four sampled frames. Full coverage must still reject either tail.
+        let short = remux("short.mkv", "14")?;
+        for (a, b) in [(&source, &short), (&short, &source)] {
+            assert!(final_quality_pair(a, b, 4).is_err());
+            assert!(spatial_check(a, b).is_err());
+        }
+        // Both clocks pass preflight. Moving two ticks changes only one frame's PTS.
+        let original = encode("original.mp4", r"settb=1/30000,setpts=PTS+2*gte(N\,6)")?;
+        let shifted = encode("shifted.mp4", r"settb=1/30000,setpts=PTS+2*gte(N\,7)")?;
+        assert_eq!(calculate_ssim_enhanced(&original, &shifted)?, Some(1.0));
+        crate::ffprobe::verified_video_pair(&original, &original, false)?;
+        crate::ffprobe::verified_video_pair(&shifted, &shifted, false)?;
+        assert!(crate::ffprobe::verified_video_pair(&original, &shifted, false).is_err());
+        Ok(())
+    }
 
     #[test]
     fn small_planes_skip_only_unsupported_scales() -> anyhow::Result<()> {
@@ -1266,6 +1362,25 @@ mod tests {
     // ── parse_cambi_mean_from_json ────────────────────────────────────────────
 
     #[test]
+    fn cambi_rejects_inconsistent_pooled_scores_beyond_rounding() -> anyhow::Result<()> {
+        let parse = |mean: f64| {
+            let report = serde_json::json!({
+                "frames": [
+                    {"frameNum": 0, "metrics": {"cambi": 1.0}},
+                    {"frameNum": 3, "metrics": {"cambi": 2.0}},
+                    {"frameNum": 6, "metrics": {"cambi": 2.0}}
+                ],
+                "pooled_metrics": {"cambi": {"mean": mean}}
+            });
+            parse_cambi_observation(&report.to_string(), Some(3))
+        };
+        assert!(parse(1.666_666)?.is_some());
+        assert!(parse(1.666_665).is_err());
+        assert!(parse(25.0).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn a_failed_cambi_pass_cannot_be_averaged_away() {
         let scores = |output, added| Banding {
             source: 4.0,
@@ -1282,11 +1397,17 @@ mod tests {
 
     #[test]
     fn paired_cambi_does_not_cancel_or_truncate_changes() -> anyhow::Result<()> {
-        assert_eq!(positive_change(&[4.0, 0.0], &[0.0, 4.0])?, 2.0);
+        assert_eq!(positive_change(&[4.0, 0.0], &[0.0, 4.0], 2, 1)?, 2.0);
         let shifted = r#"{"frames":[{"frameNum":1,"metrics":{"cambi":1}}],"pooled_metrics":{"cambi":{"mean":1}}}"#;
         assert!(parse_cambi_observation(shifted, Some(1)).is_err());
-        assert!(positive_change(&[], &[]).is_err());
-        assert!(positive_change(&[0.0, 0.0], &[0.0]).is_err());
+        assert!(positive_change(&[], &[], 0, 1).is_err());
+        assert!(positive_change(&[0.0, 0.0], &[0.0], 2, 1).is_err());
+
+        // Seven and eight decoded frames both give three samples at stride three.
+        assert_eq!(positive_change(&[0.0; 3], &[0.0; 3], 8, 3)?, 0.0);
+        assert!(positive_change(&[0.0; 2], &[0.0; 2], 8, 3).is_err());
+        assert!(positive_change(&[0.0; 7], &[0.0; 7], 8, 1).is_err());
+        assert_eq!(positive_change(&[0.0; 8], &[0.0; 8], 8, 1)?, 0.0);
         Ok(())
     }
 
@@ -1365,9 +1486,9 @@ mod tests {
             anyhow::ensure!(status.success());
         }
         for rate in [1, 3] {
-            let same = movie_banding(&src, &src, 640, 360, rate)?;
+            let same = movie_banding(&src, &src, 640, 360, rate, 10)?;
             assert_eq!((same.added, same.contour), (0.0, None));
-            let steps = movie_banding(&src, &dst, 640, 360, rate)?;
+            let steps = movie_banding(&src, &dst, 640, 360, rate, 10)?;
             assert!(steps.contour == Some(0) || steps.added > 1.0);
         }
         Ok(())

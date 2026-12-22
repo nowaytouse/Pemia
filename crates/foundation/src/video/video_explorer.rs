@@ -95,10 +95,8 @@ pub const ULTIMATE_MAX_WALL_HITS: u32 = crate::constants::ULTIMATE_MAX_WALL_HITS
 /// In ultimate mode, absolute saturation requires 50 consecutive samples to be
 /// statistically certain.
 use crate::constants::{
-    ANIMATED_IMAGE_EXPLORATION_SEGMENT_FRACTION,
-    ANIMATED_IMAGE_EXPLORATION_SEGMENT_FRACTION_ULTIMATE, CHANGE_RATE_THRESHOLD,
-    LONG_VIDEO_THRESHOLD_SECS, MS_SSIM_THREE_SEGMENT_MIN_DURATION_SECS, PHI,
-    SSIM_PLATEAU_THRESHOLD, VERY_LONG_VIDEO_THRESHOLD_SECS, VMAF_SKIP_THRESHOLD_ULTIMATE_SECS,
+    CHANGE_RATE_THRESHOLD, LONG_VIDEO_THRESHOLD_SECS, PHI, SSIM_PLATEAU_THRESHOLD,
+    VERY_LONG_VIDEO_THRESHOLD_SECS, VMAF_SKIP_THRESHOLD_ULTIMATE_SECS,
 };
 
 /// Required consecutive zero-gain encodes for saturation detection in ultimate
@@ -584,6 +582,8 @@ pub struct ExploreResult {
     /// Whether the ultimate 3D gate passed (VMAF/CAMBI/PSNR-UV; ultimate mode
     /// only).
     pub ultimate_quality_passed: CheckResult,
+    /// First failed gate for the measured candidate. Never contains tool output.
+    pub quality_rejection_code: Option<&'static str>,
     /// The actual MS-SSIM score achieved (may differ from `ms_ssim` in some
     /// modes).
     pub ms_ssim_score: Option<f64>,
@@ -650,6 +650,7 @@ impl Default for ExploreResult {
             ssim_all: None,
             ms_ssim_passed: CheckResult::NotChecked,
             ultimate_quality_passed: CheckResult::NotChecked,
+            quality_rejection_code: None,
             ms_ssim_score: None,
             used_fallback: false,
             iterations: 0,
@@ -4337,7 +4338,7 @@ impl VideoExplorer {
                 crate::log_detail!(crate::infra::static_logs::messages::MSG_EXPLORE_FORCE_MS_SSIM);
                 None
             } else {
-                self.calculate_ms_ssim()?
+                ssim_calculator::calculate_ms_ssim(&self.input_path, &self.output_path)?
             }
         } else {
             None
@@ -4373,13 +4374,17 @@ impl VideoExplorer {
         );
         let _ = std::io::stderr().flush();
 
-        let filter = "[0:v]scale='iw-mod(iw,2)':'ih-mod(ih,2)':flags=bicubic[ref];[ref][1:v]ssim;\
-                      [ref][1:v]psnr";
+        let filter = format!(
+            "[0:v]scale='iw-mod(iw,2)':'ih-mod(ih,2)':flags=bicubic,{FRAME_INDEX},split[ss][ps];\
+             [1:v]{FRAME_INDEX},split[sc][pc];[ss][sc]ssim=shortest=1;[ps][pc]psnr=shortest=1"
+        );
 
         let output = crate::ffmpeg_builder::FfmpegBuilder::new()
+            .arg("-xerror")
             .input(&self.input_path)
             .input(&self.output_path)
             .filter_complex(filter)
+            .arg("-an")
             .format("null")
             .output_pipe()
             .build()
@@ -4387,16 +4392,12 @@ impl VideoExplorer {
 
         match output {
             Ok(out) => {
+                anyhow::ensure!(out.status.success(), "Incomplete SSIM+PSNR comparison");
                 let stderr = String::from_utf8_lossy(&out.stderr);
-                let mut ssim: Option<f64> = None;
+                let ssim = stream_analysis::parse_ssim_from_output(&stderr)?;
                 let mut psnr: Option<f64> = None;
 
                 for line in stderr.lines() {
-                    if let Some(pos) = line.find("SSIM All:") {
-                        let value_str = &line[pos + 9..];
-                        ssim = precision::parse_explore_ssim_metric_token(value_str)
-                            .map_err(|err| anyhow!("failed to parse SSIM metric token: {err}"))?;
-                    }
                     if let Some(pos) = line.find("average:") {
                         let value_str = &line[pos + 8..];
                         psnr = precision::parse_explore_psnr_metric_token(value_str)
@@ -4427,12 +4428,7 @@ impl VideoExplorer {
         );
         let _ = std::io::stderr().flush();
 
-        let filters = [
-            "[0:v]scale='iw-mod(iw,2)':'ih-mod(ih,2)':flags=bicubic[ref];[ref][1:v]ssim",
-            "[0:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p[ref];[1:v]scale=trunc(iw/2)*2:\
-             trunc(ih/2)*2,format=yuv420p[cmp];[ref][cmp]ssim",
-            "ssim",
-        ];
+        let filters = stream_analysis::quick_ssim_filters();
 
         let mut last_error: Option<anyhow::Error> = None;
         for (idx, filter) in filters.iter().enumerate() {
@@ -4491,9 +4487,11 @@ impl VideoExplorer {
 
     fn try_ssim_with_filter(&self, filter: &str) -> Result<Option<f64>> {
         let output = crate::ffmpeg_builder::FfmpegBuilder::new()
+            .arg("-xerror")
             .input(&self.input_path)
             .input(&self.output_path)
             .filter_complex(filter)
+            .arg("-an")
             .format("null")
             .output_pipe()
             .build()
@@ -4521,13 +4519,17 @@ impl VideoExplorer {
     }
 
     fn calculate_psnr(&self) -> Result<Option<f64>> {
-        let filter = "[0:v]scale='iw-mod(iw,2)':'ih-mod(ih,2)':flags=bicubic[ref];[ref][1:\
-                      v]psnr=stats_file=-";
+        let filter = format!(
+            "[0:v]scale='iw-mod(iw,2)':'ih-mod(ih,2)':flags=bicubic,{FRAME_INDEX}[ref];\
+             [1:v]{FRAME_INDEX}[cmp];[ref][cmp]psnr=shortest=1"
+        );
 
         let output = crate::ffmpeg_builder::FfmpegBuilder::new()
+            .arg("-xerror")
             .input(&self.input_path)
             .input(&self.output_path)
             .filter_complex(filter)
+            .arg("-an")
             .format("null")
             .output_pipe()
             .build()
@@ -4535,6 +4537,7 @@ impl VideoExplorer {
 
         match output {
             Ok(out) => {
+                anyhow::ensure!(out.status.success(), "Incomplete PSNR comparison");
                 let stderr = String::from_utf8_lossy(&out.stderr);
 
                 for line in stderr.lines() {
@@ -4552,83 +4555,6 @@ impl VideoExplorer {
             }
             Err(e) => {
                 bail!("Failed to execute ffmpeg for PSNR calculation: {e}")
-            }
-        }
-    }
-
-    fn calculate_ms_ssim(&self) -> Result<Option<f64>> {
-        let duration = get_video_duration(&self.input_path)?;
-
-        let filter = match duration {
-            dur if dur > MS_SSIM_THREE_SEGMENT_MIN_DURATION_SECS => {
-                let segment_pct = if self.config.ultimate_mode {
-                    ANIMATED_IMAGE_EXPLORATION_SEGMENT_FRACTION_ULTIMATE
-                } else {
-                    ANIMATED_IMAGE_EXPLORATION_SEGMENT_FRACTION
-                };
-                let start_end = dur * segment_pct;
-                let mid_start = dur * (0.5_f64 - segment_pct / 2.0_f64);
-                let mid_end = dur * (0.5_f64 + segment_pct / 2.0_f64);
-                let tail_start = dur * (1.0_f64 - segment_pct);
-
-                let pct_label = crate::numeric_cast::f64_to_u32_strict(segment_pct * 100.0, "pct")
-                    .ok_or_else(|| anyhow::anyhow!("Failed to calculate MS-SSIM segment label"))?;
-                crate::log_detail!(
-                    "   MS-SSIM: 3-segment sampling (start {}% + mid {}% + end {}%)",
-                    pct_label,
-                    pct_label,
-                    pct_label
-                );
-                format!(
-                    "[0:v]select='lt(t\\,{start_end:.1})+between(t\\,{mid_start:.1}\\,{mid_end:.\
-                     1})+gte(t\\,{tail_start:.1})',scale='iw-mod(iw,2)':'ih-mod(ih,2)':\
-                     flags=bicubic[ref];[1:v]select='lt(t\\,{start_end:.1})+between(t\\,\
-                     {mid_start:.1}\\,{mid_end:.1})+gte(t\\,{tail_start:.1})'[dist];\
-                     [ref][dist]libvmaf"
-                )
-            }
-            _ => "[0:v]scale='iw-mod(iw,2)':'ih-mod(ih,2)':flags=bicubic[ref];[ref][1:v]libvmaf"
-                .to_string(),
-        };
-
-        let use_sampling = duration > MS_SSIM_THREE_SEGMENT_MIN_DURATION_SECS;
-
-        let output = crate::ffmpeg_builder::FfmpegBuilder::new()
-            .input(&self.input_path)
-            .input(&self.output_path)
-            .filter_complex(&filter)
-            .format("null")
-            .output_pipe()
-            .build()
-            .output();
-
-        match output {
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-
-                for line in stderr.lines() {
-                    if let Some(pos) = line.find("MS-SSIM score:") {
-                        let value_str = &line[pos + 11..];
-                        if let Some(ms_ssim) = precision::parse_explore_ms_ssim_score_token(
-                            value_str,
-                        )
-                        .map_err(|err| anyhow!("failed to parse MS-SSIM metric token: {err}"))?
-                        {
-                            if use_sampling {
-                                crate::log_detail!(
-                                    &crate::infra::static_logs::messages::MSG_EXPLORE_VMAF_SAMPLED
-                                        .replace("{}", &format!("{ms_ssim:.2}"))
-                                );
-                            }
-                            return Ok(Some(ms_ssim));
-                        }
-                    }
-                }
-
-                Ok(None)
-            }
-            Err(e) => {
-                bail!("Failed to execute ffmpeg for VMAF calculation: {e}")
             }
         }
     }

@@ -184,7 +184,7 @@ mod tests {
                 ensure!(status.success(), "Synthetic ramp encoding failed");
             }
             assert!(super::super::calculate_cambi(&src, 1).is_err());
-            let same = super::super::movie_banding(&src, &src, w, h, 1)?;
+            let same = super::super::movie_banding(&src, &src, w, h, 1, 6)?;
             for rate in [1, 6] {
                 let pair = super::super::quality_pair(&src, &dst, rate)?;
                 let vmaf = super::super::calculate_vmaf_y(&src, &dst, rate)?;
@@ -198,7 +198,7 @@ mod tests {
                 (same.output.to_bits(), None)
             );
             assert_eq!(
-                super::super::movie_banding(&src, &dst, w, h, 1)?.contour,
+                super::super::movie_banding(&src, &dst, w, h, 1, 6)?.contour,
                 Some(0)
             );
         }

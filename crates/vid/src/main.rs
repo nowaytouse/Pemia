@@ -375,11 +375,16 @@ fn main() -> anyhow::Result<()> {
             "Rehearsal accepts one absolute file path only"
         );
         foundation::progress_mode::set_verbose_mode(false);
-        let result =
-            vid::conversion_api::rehearse_video(std::path::Path::new(&input)).unwrap_or("error");
-        println!("PEMIA_REHEARSAL={result}");
+        let report = vid::conversion_api::rehearse_video(std::path::Path::new(&input));
+        let status = report.as_ref().map_or("error", |r| r.status);
+        println!("PEMIA_REHEARSAL={status}");
+        if let Ok(report) = report
+            && let Some(reason) = report.reason
+        {
+            println!("PEMIA_REHEARSAL_REASON={reason}");
+        }
         anyhow::ensure!(
-            result != "error",
+            status != "error",
             "VID rehearsal could not verify the sample"
         );
         return Ok(());

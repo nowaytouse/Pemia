@@ -446,10 +446,27 @@ fn run_ffprobe_json(path: &Path) -> Result<serde_json::Value, FFprobeError> {
         return Err(FFprobeError::ExecutionFailed(error_msg));
     }
 
-    let mut inventory = serde_json::from_str(&output.stdout)
+    let mut inventory: serde_json::Value = serde_json::from_str(&output.stdout)
         .map_err(|e| FFprobeError::ParseError(e.to_string()))?;
+    // A decoder can return partial frames and exit successfully. This probe uses -v error.
     if output.stderr.trim().is_empty() {
         complete_vp8_inventory(&mut inventory);
+    } else if inventory["format"]["format_name"]
+        .as_str()
+        .is_some_and(|names| {
+            names
+                .split(',')
+                .any(|name| matches!(name, "mov" | "mp4" | "matroska" | "webm" | "avi"))
+        })
+    {
+        return Err(
+            match movie_probe_error(path, "frame inventory", &output.stderr) {
+                FFprobeError::ExecutionFailed(_) => FFprobeError::MovieContainer(
+                    "Decoder reported errors while reading movie frames",
+                ),
+                err => err,
+            },
+        );
     }
     Ok(inventory)
 }
@@ -471,6 +488,29 @@ fn complete_vp8_inventory(json: &mut serde_json::Value) {
         video["nb_frames"] = count.to_string().into();
         video["color_range"] = "tv".into();
         video["color_space"] = "bt470bg".into();
+    }
+}
+
+const AUDIO_OFFSET: &str =
+    "Nonzero audio track offset prevents A/V sync verification. Original retained";
+const VIDEO_OFFSET: &str =
+    "Nonzero video track offset prevents A/V sync verification. Original retained";
+const INVALID_STEPS: &str =
+    "Sampled frames have variable durations or invalid timestamps. Original retained";
+const TRACK_END: &str =
+    "Variable frame timing disagrees with the declared track end. Original retained";
+const VP8_SHORT: &str =
+    "VP8 container ends one frame early. Missing color declaration. Original retained";
+const VP8_SHORT_ODD: &str = "VP8 container ends one frame early and dimensions are odd. Missing color declaration. Original retained";
+/// Only classify the exact, static presentation decisions, never tool diagnostics.
+#[must_use]
+pub fn presentation_code(reason: &str) -> &'static str {
+    match reason {
+        AUDIO_OFFSET => "audio_offset",
+        VIDEO_OFFSET => "video_offset",
+        INVALID_STEPS | TRACK_END => "frame_timing",
+        VP8_UNPROVEN | VP8_SHORT | VP8_SHORT_ODD => "vp_evidence",
+        _ => "presentation",
     }
 }
 
@@ -561,11 +601,7 @@ fn vp8_frame_evidence(json: &serde_json::Value) -> Result<(u64, Option<String>),
                 .iter()
                 .all(|f| f["duration"] == frames[0]["duration"])
         {
-            return Err(if odd {
-                "VP8 container ends one frame early and dimensions are odd. Missing color declaration. Original retained"
-            } else {
-                "VP8 container ends one frame early. Missing color declaration. Original retained"
-            });
+            return Err(if odd { VP8_SHORT_ODD } else { VP8_SHORT });
         }
         Some(time(end))
     };
@@ -2506,12 +2542,8 @@ fn protected_tracks(
     for stream in streams {
         if stream["start_pts"].as_i64().is_some_and(|start| start != 0) {
             return Some(match stream["codec_type"].as_str() {
-                Some("audio") => {
-                    "Nonzero audio track offset prevents A/V sync verification. Original retained"
-                }
-                Some("video") => {
-                    "Nonzero video track offset prevents A/V sync verification. Original retained"
-                }
+                Some("audio") => AUDIO_OFFSET,
+                Some("video") => VIDEO_OFFSET,
                 _ => "Nonzero track offset prevents A/V sync verification. Original retained",
             });
         }
@@ -2754,9 +2786,7 @@ fn presentation_reason_with_display(
                 || (longest - shortest > 1
                     && !timeline::comparable_movie_steps(json, video, shortest, longest))
             {
-                return Some(
-                    "Sampled frames have variable durations or invalid timestamps. Original retained",
-                );
+                return Some(INVALID_STEPS);
             }
             // Uneven playback requires a complete clock in timeline::compare.
             if complete
@@ -2766,9 +2796,7 @@ fn presentation_reason_with_display(
                     (item["duration"].as_i64(), video["duration_ts"].as_i64())
                 && pts.checked_add(duration) != Some(end)
             {
-                return Some(
-                    "Variable frame timing disagrees with the declared track end. Original retained",
-                );
+                return Some(TRACK_END);
             }
         }
         if item["interlaced_frame"] == 1 || item["repeat_pict"].as_i64().is_some_and(|n| n > 0) {
