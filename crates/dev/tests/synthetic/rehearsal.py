@@ -12,10 +12,10 @@ import unittest
 from pathlib import Path
 
 if __package__:
-    from .images import XMP
+    from .images import XMP, png
     from .video import movie
 else:
-    from images import XMP
+    from images import XMP, png
     from video import movie
 
 RESOURCES = Path(
@@ -27,6 +27,7 @@ RESOURCES = Path(
 
 # Capture only encoder names. Never persist process arguments or child diagnostics.
 FFMPEG_TRACE = """#!/bin/sh
+if [ -n "$MFB_PRODUCTION_TASK_LEASE_FD" ]; then echo inherited >> "$TRACE"; fi
 for arg in "$@"; do
     case "$arg" in
         libx265|libsvtav1|libaom-av1|hevc_videotoolbox)
@@ -155,6 +156,35 @@ class VideoRehearsal(unittest.TestCase):
     def test_single_frame_exclusion_keeps_staging_path_private(self):
         source = self.source("single", "testsrc2=s=320x240", "-frames:v 1 -crf 10")
         self.check_probe(source, "excluded")
+
+    def test_busy_rehearsal_yields_without_consuming_the_file(self):
+        import fcntl
+        import pwd
+        import sys
+
+        # A tiny excluded input lets us check admission before any format work.
+        source = self.media / "canary busy.png"
+        source.write_bytes(png([b"\0\0\0\xff"]))
+        # The probe creates the account locks even with an isolated HOME.
+        self.check_probe(source, "excluded")
+        account = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        state = (
+            "Library/Application Support/Modern Format Boost"
+            if sys.platform == "darwin"
+            else ".local/state/modern_format_boost"
+        )
+        for name, lock in (
+            ("rehearsal-turn.lock", fcntl.flock),
+            ("production-task.lock", fcntl.flock),
+            ("native-photos.lock", fcntl.lockf),
+        ):
+            with self.subTest(lock=name):
+                path = account / state / "locks" / name
+                with os.fdopen(os.open(path, os.O_RDWR | os.O_NOFOLLOW), "r+b") as held:
+                    lock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.check_probe(source, "busy")
+                self.check_probe(source, "excluded")
+        self.check_probe(source, "error", MFB_PRODUCTION_TASK_LEASE_FD="999999")
 
     def test_decode_error_with_zero_exit_never_reaches_encoder(self):
         source = self.source("probe", "testsrc2=s=320x240", "-crf 10")

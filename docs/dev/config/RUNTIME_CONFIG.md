@@ -2210,10 +2210,14 @@ media hash, execution policy, or cleanup receipt.
 ### Main and debug windows
 
 Ordinary macOS launches expose one main window. A repeated ordinary launch
-returns to that window; there is no debug-window menu item or normal shortcut.
+returns to it. Developer mode in Settings → General offers a separate developer
+window, off by default. Window → Show Developer Window opens or restores it.
+The window can hide automatically at the start of a check or on demand.
+Its anonymous report waits for the user to return. Disabling the feature
+stops the queue after the current file and closes the developer instance.
 If macOS delivers an ordinary reopen to a debug instance, it routes the request
 back to the normal window role instead of presenting the debug window.
-Development tools may explicitly start a separate native debug instance with
+With the option enabled, developers can also open the same instance with
 `open -n "/path/to/Pemia.app" --args --debug-window`.
 There can be one normal main window and one debug main window;
 Settings, History and other child panels do not consume another main-window
@@ -2223,14 +2227,22 @@ leases are kernel locks in the real user's state directory, independent of
 
 The debug window is labelled explicitly and uses separate MFB preferences and
 a private temporary state/log directory. It supports interface inspection,
-log viewing and read-only standard and Fast IMG preflights. Its process
-and terminal entrypoints reject media processing and Photos import, and it
+log viewing, read-only preflights and disposable Advanced VID quick checks.
+Its production and terminal entrypoints reject media processing and Photos import, and it
 cannot remove history or run cache cleanup/backups. Configuration can still be
 inspected from existing sources; debug preferences do not rewrite those files.
 History browsing may read the existing production records; debug will not run
 the writable access-file repair path. Explicit log export may save a new local
 diagnostic artifact without changing the source records.
 The normal app's bundle identifier is unchanged.
+
+Each quick check uses the bundled VID worker with a restricted local request,
+low-memory settings and CPU search. It first takes `rehearsal-turn.lock`,
+then obtains a fresh per-account production lease and checks the Photos writer.
+The foreground GUI reserves the turn across a processing task, waiting off the
+main thread if a trial is in flight. A busy receipt consumes no file and
+contributes no result. Paused and waiting time is excluded from the trial ETA.
+Trial counts stay separate from production history and cannot authorize deletion.
 
 On Unix, real launcher/IMG/VID processing and the packaged verification,
 collection, XMP merge and Photos import tools acquire one per-user production

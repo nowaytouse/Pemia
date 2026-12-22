@@ -135,6 +135,16 @@ private let maxProcessLogBatchEntries = 256
 private let languagePreferenceKey = "MFBGuiLanguage"
 private let appearancePreferenceKey = "MFBGuiAppearance"
 private let developerPreferenceKey = "MFBGuiDeveloperMode"
+private enum DebugWindowMode: String, CaseIterable {
+    case off, visible, hideOnStart
+
+    static let key = "PemiaDebugWindowMode"
+    static let changed = Notification.Name("org.pemia.debug-window.settings")
+    static func saved(_ preferences: UserDefaults = .standard) -> Self {
+        guard preferences.bool(forKey: developerPreferenceKey) else { return .off }
+        return preferences.string(forKey: key).flatMap(Self.init(rawValue:)) ?? .off
+    }
+}
 private let zoomPreferenceKey = "MFBGuiInterfaceZoom"
 private let interfaceZoomSteps = Array(stride(from: 90, through: 150, by: 10))
 private let defaultInterfaceZoom = 100
@@ -742,8 +752,20 @@ private struct ProcessorRequest {
              "PEMIA_ADVANCED_EXCLUDE_REGULAR", MediaSetting.vidVmaf.flag].contains(key)
         }
         environment["PEMIA_GPU_SEARCH"] = "cpu"
+        environment["MFB_LOW_MEMORY"] = "1"
         environment["PEMIA_SIZE_TOLERANCE_BYTES"] = "0"
         return environment
+    }
+
+    // Debug uses a separate disposable request. Its regular Run action stays preview-only.
+    var debugTrial: [String: String]? {
+        guard operationMode == .adjacent, processingMode == .videosOnly, allowLossy,
+              !advancedPhotos, !shortestPath, !deleteSource, !inPlace else { return nil }
+        var trial = ProcessorRequest(targetPath: targetPath, processingMode: .videosOnly, operationMode: .adjacent)
+        trial.mediaSettings = mediaSettings
+        trial.excludeRegular = excludeRegular
+        trial.allowLossy = true
+        return trial.rehearsalEnvironment
     }
 
     var outputEnvironment: [String: String] {
@@ -2017,7 +2039,20 @@ private final class PreflightQuery: @unchecked Sendable {
         let child = Process()
         child.executableURL = binary
         child.arguments = arguments
-        child.environment = nativeChildEnvironment().merging(environment) { _, selected in selected }
+        var base = nativeChildEnvironment()
+        if arguments.first == "--vid-rehearsal" {
+            child.qualityOfService = .background
+            child.standardInput = FileHandle.nullDevice
+            base = base.filter { key, _ in
+                ["PATH", "LANG", "LC_ALL", "FROM_APP", "TMPDIR", "MFB_LOG_DIR", "MFB_HOME_ROOT",
+                 "MFB_LOG_DIRECTORY", "MFB_FFMPEG_TIMEOUT_SECS", "MFB_FFPROBE_TIMEOUT_SECS"].contains(key)
+            }
+            if let root = ApplicationSession.current?.debugRoot {
+                base["HOME"] = root.path
+                child.currentDirectoryURL = root
+            }
+        }
+        child.environment = base.merging(environment) { _, selected in selected }
         let pipe = Pipe()
         child.standardOutput = pipe
         if jsonOnly { child.standardError = FileHandle.nullDevice } else { child.standardError = pipe }
@@ -2061,7 +2096,7 @@ private final class PreflightQuery: @unchecked Sendable {
 }
 
 private enum RehearsalResult: String, CaseIterable {
-    case candidate, quality, size, retained, paired, ambiguous, excluded, error
+    case candidate, quality, size, retained, paired, ambiguous, excluded, error, busy
 
     static func read(_ data: Data) -> (status: Self, detailKey: String?) {
         let prefix = "PEMIA_REHEARSAL="
@@ -2071,6 +2106,7 @@ private enum RehearsalResult: String, CaseIterable {
         let reasons = lines.filter { $0.hasPrefix(detail) }
         guard markers.count == 1, reasons.count <= 1,
               let status = Self(rawValue: String(markers[0].dropFirst(prefix.count))) else { return (.error, nil) }
+        if status == .busy { return (lines.count == 1 ? .busy : .error, nil) }
         guard let reason = reasons.first?.dropFirst(detail.count) else { return (status, nil) }
         // Never show arbitrary subprocess text, paths or identifiers in the report.
         switch status {
@@ -3198,6 +3234,8 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
     private let fileLevelPopup = NSPopUpButton()
     private let previewToggle = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private var previewRow: NSGridRow?
+    private let debugWindowPopup = NSPopUpButton()
+    private var debugWindowRow: NSGridRow?
     var showProcessingHistory: (() -> Void)?
     var showGuide: ((String?) -> Void)?
     private let languagePopup = NSPopUpButton()
@@ -3746,6 +3784,7 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         developerCheck.toolTip = localized("settings.developer.help")
         developerCheck.setAccessibilityHelp(developerCheck.toolTip)
         privacyCheck.title = localized("privacy.display.title")
+        privacyCheck.isEnabled = !DisplayPrivacy.requiredByMainWindow
         privacyCheck.toolTip = localized("privacy.display.scope")
         privacyCheck.setAccessibilityHelp(privacyCheck.toolTip)
         privacyCheck.state = DisplayPrivacy.enabled(in: preferences) ? .on : .off
@@ -3762,6 +3801,10 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         previewToggle.title = localized("option.dry_run")
         previewToggle.toolTip = localized("option.dry_run.help")
         previewToggle.setAccessibilityHelp(previewToggle.toolTip)
+        debugWindowPopup.addItems(withTitles: DebugWindowMode.allCases.map { localized("debug.mode." + $0.rawValue) })
+        debugWindowPopup.setAccessibilityLabel(localized("settings.debug_window"))
+        debugWindowPopup.toolTip = localized("settings.debug_window.help")
+        debugWindowPopup.setAccessibilityHelp(debugWindowPopup.toolTip)
         let fields: [(String, NSControl, NSView)] = [
             ("settings.gui_log_level", guiLevelPopup, guiLevelPopup),
             ("settings.file_log_level", fileLevelPopup, fileLevelPopup),
@@ -3772,8 +3815,10 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         let grid = NSGridView(views: fields.map { key, control, view in
             control.setAccessibilityLabel(localized(key))
             return [NSTextField(labelWithString: localized(key)), view]
-        } + [[NSView(), privacyCheck], [NSView(), previewToggle]])
-        previewRow = grid.row(at: grid.numberOfRows - 1)
+        } + [[NSView(), privacyCheck], [NSView(), previewToggle],
+             [NSTextField(labelWithString: localized("settings.debug_window")), debugWindowPopup]])
+        previewRow = grid.row(at: grid.numberOfRows - 2)
+        debugWindowRow = grid.row(at: grid.numberOfRows - 1)
         grid.rowSpacing = 12
         grid.columnSpacing = 14
         grid.column(at: 0).width = 156
@@ -3860,12 +3905,16 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
             popup.selectItem(at: DiagnosticLevel.allCases.firstIndex(of: level)!)
         }
         previewToggle.state = !defaults && preferences.bool(forKey: previewPreferenceKey) ? .on : .off
+        let debugMode: DebugWindowMode = defaults ? .off : .saved(preferences)
+        debugWindowPopup.selectItem(at: DebugWindowMode.allCases.firstIndex(of: debugMode)!)
+        debugWindowRow?.isHidden = isDebugWindow || developerCheck.state != .on
         previewRow?.isHidden = developerCheck.state != .on
         zoomSlider.integerValue = defaults ? defaultInterfaceZoom : savedInterfaceZoom(preferences)
         updateZoomValue()
     }
 
     @objc private func developerDraftChanged() {
+        debugWindowRow?.isHidden = isDebugWindow || developerCheck.state != .on
         previewRow?.isHidden = developerCheck.state != .on
         updateVisibility()
     }
@@ -3881,6 +3930,7 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
             languagePreferenceKey: .text((preferences.string(forKey: languagePreferenceKey).flatMap(AppLanguage.init(rawValue:)) ?? .system).rawValue),
             appearancePreferenceKey: .text((preferences.string(forKey: appearancePreferenceKey).flatMap(AppAppearance.init(rawValue:)) ?? .system).rawValue),
             developerPreferenceKey: .flag(preferences.bool(forKey: developerPreferenceKey)),
+            DebugWindowMode.key: .text(DebugWindowMode.saved(preferences).rawValue),
             previewPreferenceKey: .flag(preferences.bool(forKey: developerPreferenceKey) && preferences.bool(forKey: previewPreferenceKey)),
             DeliveryProfile.key: .text(DeliveryProfile.saved(preferences).rawValue),
             "PemiaVerificationChoice": .text(["strict", "quick", "skip"].contains(preferences.string(forKey: "PemiaVerificationChoice") ?? "") ? preferences.string(forKey: "PemiaVerificationChoice")! : "strict"),
@@ -3901,6 +3951,8 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         var values: [String: InterfaceValue] = [
             languagePreferenceKey: .text(language.rawValue), appearancePreferenceKey: .text(appearance.rawValue),
             developerPreferenceKey: .flag(developerCheck.state == .on),
+            DebugWindowMode.key: .text((developerCheck.state == .on
+                ? DebugWindowMode.allCases[safe: debugWindowPopup.indexOfSelectedItem] ?? .off : .off).rawValue),
             previewPreferenceKey: .flag(developerCheck.state == .on && previewToggle.state == .on),
             DeliveryProfile.key: .text(DeliveryProfile.allCases[profilePopup.indexOfSelectedItem].rawValue),
             "PemiaVerificationChoice": .text(["strict", "quick", "skip"][max(0, verificationPopup.indexOfSelectedItem)]),
@@ -3918,8 +3970,9 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
     private func validateInterfaceSave(_ draft: [String: InterfaceValue]) throws {
         let current = Self.savedInterfaceSettings(preferences)
         var changed = Set(draft.keys.filter { draft[$0] != openedInterfaceSettings[$0] })
-        if changed.contains(developerPreferenceKey) || changed.contains(previewPreferenceKey) {
-            changed.formUnion([developerPreferenceKey, previewPreferenceKey])
+        let developerKeys: Set<String> = [developerPreferenceKey, previewPreferenceKey, DebugWindowMode.key]
+        if !changed.isDisjoint(with: developerKeys) {
+            changed.formUnion(developerKeys)
         }
         guard changed.allSatisfy({ current[$0] == openedInterfaceSettings[$0] }) else {
             throw HostError(message: localized("settings.changed_externally"))
@@ -4010,6 +4063,9 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
                           "settings.history.overview", "settings.history.check", "settings.history.check_help"].map { localized($0) }.joined(separator: " ")
         for key in ["field.appearance", "field.language", "settings.zoom", "option.developer", "settings.default_profile", "settings.archive.library", "verification.choice.label", "settings.gui_log_level", "settings.file_log_level"]
             where matches(searchTitle(.general(key))) { result.append(.general(key)) }
+        if debugWindowRow?.isHidden == false && matches(searchTitle(.general("settings.debug_window"))) {
+            result.append(.general("settings.debug_window"))
+        }
         for key in ["settings.cpu_search"] + (developer ? MediaTimeLimit.allCases.map(\.labelKey) : [])
             where matches(searchTitle(.resource(key))) { result.append(.resource(key)) }
         if matches(localized("settings.section.about") + " " + localized("settings.about.licenses")) {
@@ -4067,7 +4123,8 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
         case let .general(key):
             tabs.selectTabViewItem(withIdentifier: ["settings.default_profile", "settings.archive.library", "verification.choice.label"].contains(key) ? "archive" : "general")
             let controls: [String: NSControl] = ["field.appearance": appearancePopup, "field.language": languagePopup,
-                "settings.zoom": zoomSlider, "option.developer": developerCheck, "settings.default_profile": profilePopup, "settings.archive.library": libraryPath, "verification.choice.label": verificationPopup, "settings.gui_log_level": guiLevelPopup, "settings.file_log_level": fileLevelPopup]
+                "settings.zoom": zoomSlider, "option.developer": developerCheck, "settings.debug_window": debugWindowPopup,
+                "settings.default_profile": profilePopup, "settings.archive.library": libraryPath, "verification.choice.label": verificationPopup, "settings.gui_log_level": guiLevelPopup, "settings.file_log_level": fileLevelPopup]
             if let control = controls[key] { panel.makeFirstResponder(control) }
         case let .resource(key):
             tabs.selectTabViewItem(withIdentifier: "performance")
@@ -4798,10 +4855,15 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
     }
 
     @objc private func changeDisplayPrivacy() {
+        guard !DisplayPrivacy.requiredByMainWindow else { privacyCheck.state = .on; return }
         preferences.set(privacyCheck.state == .on, forKey: DisplayPrivacy.preferenceKey)
         refreshStateDirectory()
         displayCoreBackup()
         NotificationCenter.default.post(name: DisplayPrivacy.changed, object: preferences)
+        if ApplicationSession.current?.role == .production {
+            DistributedNotificationCenter.default().postNotificationName(DebugWindowMode.changed, object: nil,
+                                                                         userInfo: nil, deliverImmediately: true)
+        }
     }
 
     func show(for window: NSWindow, section: String = "general") {
@@ -5951,7 +6013,7 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
     func validateInterfaceSettingsForSelfTest() throws {
         try validateMediaSaveConflictForSelfTest()
         try validateExternalToolSnapshotForSelfTest()
-        let keys = [zoomPreferenceKey, languagePreferenceKey, appearancePreferenceKey, developerPreferenceKey, ResourcePreferences.lowMemoryKey]
+        let keys = [zoomPreferenceKey, languagePreferenceKey, appearancePreferenceKey, developerPreferenceKey, DebugWindowMode.key, ResourcePreferences.lowMemoryKey]
             + MediaTimeLimit.allCases.map(\.preferenceKey)
         let original = keys.map { preferences.object(forKey: $0) }
         defer {
@@ -5989,7 +6051,17 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
             }
             timeoutFields[limit]?.stringValue = "90"
         }
+        developerCheck.state = .off
+        developerDraftChanged()
+        guard debugWindowRow?.isHidden == true else { throw HostError(message: "Debug options visible outside developer mode") }
         developerCheck.state = .on
+        developerDraftChanged()
+        debugWindowPopup.selectItem(at: 2)
+        guard debugWindowRow?.isHidden == false,
+              matchingSettings(localized("settings.debug_window")).contains(.general("settings.debug_window")),
+              debugWindowPopup.accessibilityHelp() == localized("settings.debug_window.help") else {
+            throw HostError(message: "Developer window is not discoverable in settings")
+        }
         lowMemoryToggle.state = .on
         apply()
         let environment = ResourcePreferences(preferences: preferences).applying(to: inherited)
@@ -5999,6 +6071,7 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
               savedInterfaceZoom(preferences) == 130,
               preferences.string(forKey: languagePreferenceKey) == AppLanguage.japanese.rawValue,
               preferences.string(forKey: appearancePreferenceKey) == AppAppearance.dark.rawValue,
+              DebugWindowMode.saved(preferences) == .hideOnStart,
               preferences.bool(forKey: developerPreferenceKey) else {
             throw HostError(message: "General Settings did not persist independently of media processing")
         }
@@ -6215,17 +6288,22 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
                 throw HostError(message: "Rehearsal quality settings or receipt mismatch")
             }
             request.dryRun = true
-            guard request.rehearsalEnvironment == nil else { throw HostError(message: "Preview rehearsal was allowed") }
+            guard request.rehearsalEnvironment == nil, request.debugTrial?[key] == request.outputEnvironment[key],
+                  request.debugTrial?["MFB_LOW_MEMORY"] == "1", request.debugTrial?["PEMIA_DELIVERY_INTENT"] == "local",
+                  request.debugTrial?["PEMIA_ADVANCED_PHOTOS"] == nil, request.debugTrial?["PEMIA_ADVANCED_VID_REPAIR"] == nil,
+                  RehearsalResult.read(Data("PEMIA_REHEARSAL=busy\n".utf8)).status == .busy,
+                  RehearsalResult.read(Data("PEMIA_REHEARSAL=busy\nPEMIA_REHEARSAL_REASON=detail_loss\n".utf8)).status == .error
+            else { throw HostError(message: "Unsafe or ambiguous developer rehearsal") }
             request.dryRun = false
             request.advancedPhotos = true
-            guard request.rehearsalEnvironment == nil else { throw HostError(message: "Photos rehearsal was allowed") }
+            guard request.rehearsalEnvironment == nil, request.debugTrial == nil else { throw HostError(message: "Photos rehearsal was allowed") }
             request.advancedPhotos = false
             let args = try request.mediaSettings.arguments(operation: .adjacent, processing: .videosOnly)
             guard !args.contains(key), request.outputEnvironment[key] == #"{"vmaf":95,"psnr":40,"cambi":3,"ssim":0.99}"# else {
                 throw HostError(message: "Advanced video quality limits did not reach the worker request")
             }
             request.deleteSource = true
-            guard request.outputEnvironment[key] == nil, request.rehearsalEnvironment == nil else {
+            guard request.outputEnvironment[key] == nil, request.rehearsalEnvironment == nil, request.debugTrial == nil else {
                 throw HostError(message: "Lossy video quality settings leaked into source removal")
             }
         }
@@ -9169,8 +9247,12 @@ enum DisplayPrivacy {
     static let preferenceKey = "MFBGuiDisplayPrivacy"
     static let changed = Notification.Name("MFBGuiDisplayPrivacyChanged")
 
+    static var requiredByMainWindow: Bool {
+        isDebugWindow && UserDefaults.standard.bool(forKey: preferenceKey)
+    }
+
     static func enabled(in preferences: UserDefaults) -> Bool {
-        preferences.object(forKey: preferenceKey) as? Bool ?? false
+        requiredByMainWindow || preferences.bool(forKey: preferenceKey)
     }
 
     static func path(_ value: String?, hidden: Bool, problem: Bool = false) -> String {
@@ -9938,6 +10020,8 @@ private final class NativeHost {
     private var photosRepairSeen = Set<String>()
     private var activeProcess: Process?
     private var pendingLaunch = false
+    private var foregroundTurn: ApplicationSession.WindowLease?
+    private(set) var waitingForRehearsal = false
     private var launchGeneration = UUID()
     private var controlFile: URL?
     private var verificationChoice = "strict"
@@ -9989,6 +10073,7 @@ private final class NativeHost {
         if state == "cancelled" { stopPhotosRepairPolling() }
         if state == "cancelled", pendingLaunch {
             pendingLaunch = false
+            waitingForRehearsal = false
             launchGeneration = UUID()
             completeProcessingAfterLogs(status: 130)
         }
@@ -10103,6 +10188,36 @@ private final class NativeHost {
         do { arguments = try ProcessorCommand.arguments(from: request) }
         catch { onCompletion?(.failure(error)); return }
 
+        do {
+            if let turn = try ApplicationSession.foregroundTurn(wait: false) {
+                launchProcessor(binary, arguments: arguments, request: request, turn: turn)
+                return
+            }
+        } catch { onCompletion?(.failure(error)); return }
+
+        // Only a diagnostic file can own this turn. A second production request
+        // still goes through the launcher's existing nonblocking admission check.
+        pendingLaunch = true
+        waitingForRehearsal = true
+        launchGeneration = UUID()
+        let generation = launchGeneration
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { try ApplicationSession.foregroundTurn(wait: true) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.pendingLaunch, self.launchGeneration == generation else { return }
+                self.pendingLaunch = false
+                self.waitingForRehearsal = false
+                do {
+                    guard let turn = try result.get() else { throw HostError(message: localized("error.task_running")) }
+                    self.launchProcessor(binary, arguments: arguments, request: request, turn: turn)
+                } catch { self.onCompletion?(.failure(error)) }
+            }
+        }
+    }
+
+    private func launchProcessor(_ binary: URL, arguments: [String], request: ProcessorRequest,
+                                 turn: ApplicationSession.WindowLease) {
+        foregroundTurn = turn
         let process = Process()
         process.executableURL = binary
         process.arguments = arguments
@@ -10227,6 +10342,7 @@ private final class NativeHost {
     }
 
     private func removeControlFile() {
+        foregroundTurn = nil
         stopPhotosRepairPolling()
         guard let controlFile else { return }
         do { try FileManager.default.removeItem(at: controlFile.deletingLastPathComponent()) }
@@ -10656,6 +10772,10 @@ private final class AppController: NSObject, NSWindowDelegate {
     private let preflightButton = NSButton(title: "", target: nil, action: nil)
     private let rehearsalButton = NSButton(title: "", target: nil, action: nil)
     private var rehearsal: Task<Void, Never>?
+    private var rehearsalPaused = false
+    private(set) var rehearsalHidden = false
+    private var rehearsalPanel: NSAlert?
+    private var hiddenReport: NSAlert?
     private var preflightPanel: PreflightInspectorPanel?
     private var preflightQuery: PreflightQuery?
     private var archiveHealthQuery: PreflightQuery?
@@ -10756,6 +10876,15 @@ private final class AppController: NSObject, NSWindowDelegate {
     }
 
     func show() {
+        if isDebugWindow {
+            advancedProcessing.selectedSegment = 1
+            processingPopup.selectItem(at: 2)
+            deliveryChoice.selectedSegment = 0
+            restoreOptions(for: .adjacent)
+            deleteSourceCheck.state = .off
+            configurationChanged()
+            updateWindowSize()
+        }
         window.center()
         activate()
         processorStatus = .checking
@@ -10773,8 +10902,17 @@ private final class AppController: NSObject, NSWindowDelegate {
     }
 
     func activate() {
+        rehearsalHidden = false
+        if NSApp.isHidden { NSApp.unhide(nil) }
+        if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        if let panel = rehearsalPanel, window.attachedSheet == nil {
+            panel.beginSheetModal(for: window)
+        } else if let report = hiddenReport, window.attachedSheet == nil {
+            hiddenReport = nil
+            report.beginSheetModal(for: window)
+        }
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -10871,6 +11009,10 @@ private final class AppController: NSObject, NSWindowDelegate {
         pauseButton.isEnabled = host.canPause
         if host.controlState == "cancelled" {
             setLocalizedStatus("status.stopping")
+            return
+        }
+        if host.waitingForRehearsal {
+            setLocalizedStatus("debug.wait_foreground")
             return
         }
         if host.controlState == "paused" {
@@ -11946,6 +12088,8 @@ private final class AppController: NSObject, NSWindowDelegate {
             if stoppedPendingTargets > 0 { appendLog(englishLog("home.selection.remaining", String(stoppedPendingTargets))) }
             pendingTargets = []
             try host.setControlState("cancelled")
+            // Cancelling a queued launch may already have restored the idle controls.
+            guard host.isRunning else { return }
             pauseButton.isEnabled = false
             stopButton.isEnabled = false
             runButton.isEnabled = false
@@ -11963,10 +12107,20 @@ private final class AppController: NSObject, NSWindowDelegate {
         preflightPanel?.showError(localized("preflight.changed"))
     }
 
+    private var trialEnvironment: [String: String]? {
+        guard advancedVideoSelected, let selection = try? request() else { return nil }
+        if isDebugWindow { return DebugWindowMode.saved() == .off ? nil : selection.debugTrial }
+        return developerMode ? selection.rehearsalEnvironment : nil
+    }
+
     @objc private func rehearseMovies() {
-        guard canExitForBuild, developerMode, !isDebugWindow, advancedVideoSelected,
-              let environment = try? request().rehearsalEnvironment,
-              let binary = ProcessorLocator.resolveTool(named: "vid") else { return }
+        guard canExitForBuild, window.attachedSheet == nil, let environment = trialEnvironment else { return }
+        guard let binary = Bundle.main.url(forResource: "vid", withExtension: nil),
+              FileManager.default.isExecutableFile(atPath: binary.path) else {
+            present(HostError(message: localized("status.processor_unavailable")))
+            return
+        }
+        rehearsalPaused = false
         let paths = selectedTargets.first == targetField.stringValue ? selectedTargets : [targetField.stringValue]
         let query = PreflightQuery()
         let panel = NSAlert()
@@ -11981,31 +12135,57 @@ private final class AppController: NSObject, NSWindowDelegate {
         stack.alignment = .leading
         bar.widthAnchor.constraint(equalToConstant: 380).isActive = true
         progress.widthAnchor.constraint(equalTo: bar.widthAnchor).isActive = true
+        let pause = NSButton(title: localized("debug.pause"), target: self, action: #selector(pauseRehearsal(_:)))
+        let actions = NSStackView(views: [pause])
+        if isDebugWindow {
+            let hide = NSButton(title: localized("debug.hide"), target: self, action: #selector(hideRehearsal))
+            hide.toolTip = localized("settings.debug_window.help")
+            hide.setAccessibilityHelp(hide.toolTip)
+            actions.addArrangedSubview(hide)
+        }
+        stack.addArrangedSubview(actions)
         stack.setFrameSize(stack.fittingSize)
         panel.accessoryView = stack
         let stop = panel.addButton(withTitle: localized("rehearse.stop"))
         stop.target = self
         stop.action = #selector(stopRehearsal(_:))
-        panel.beginSheetModal(for: window)
+        rehearsalPanel = panel
+        if isDebugWindow && DebugWindowMode.saved() == .hideOnStart {
+            hideRehearsal()
+        } else {
+            panel.beginSheetModal(for: window)
+        }
         rehearsal = Task { @MainActor in
             let files = try? await Task.detached(priority: .utility) { try RehearsalResult.inputs(paths) }.value
             var counts: [RehearsalResult: Int] = [:]
+            var coordinationFailed = false
             var reasons: [RehearsalResult: [String: Int]] = [:]
             bar.isIndeterminate = false
             bar.maxValue = Double(files?.count ?? 0)
             if let files {
-                let start = ProcessInfo.processInfo.systemUptime
-                for (index, file) in files.enumerated() {
-                    if Task.isCancelled { break }
+                var activeTime: TimeInterval = 0
+                var index = 0
+                checkFiles: while index < files.count && !Task.isCancelled {
+                    if isDebugWindow && DebugWindowMode.saved() == .off { closeWhenFinished = true; break }
+                    if rehearsalPaused {
+                        progress.stringValue = localized("status.paused")
+                        progress.toolTip = progress.stringValue
+                        bar.setAccessibilityLabel(progress.stringValue)
+                        try? await Task.sleep(for: .milliseconds(300))
+                        continue
+                    }
+                    let file = files[index]
                     var message = localized("rehearse.progress", String(index + 1), String(files.count))
                     if index >= 5 {
-                        let average = (ProcessInfo.processInfo.systemUptime - start) / Double(index)
+                        let average = activeTime / Double(index)
                         if let time = elapsedFormatter.string(from: average * Double(files.count - index)) {
                             message += " · " + localized("progress.worker.estimate", time)
                         }
                     }
                     progress.stringValue = message
                     progress.toolTip = message
+                    bar.setAccessibilityLabel(message)
+                    let started = ProcessInfo.processInfo.systemUptime
                     let (status, detail) = await Task.detached(priority: .utility) { () -> (RehearsalResult, String?) in
                         guard let data = try? query.run(binary, arguments: ["--vid-rehearsal", file.path],
                                                        environment: environment, timeout: nil, jsonOnly: true) else {
@@ -12013,17 +12193,36 @@ private final class AppController: NSObject, NSWindowDelegate {
                         }
                         return RehearsalResult.read(data)
                     }.value
+                    if status == .busy {
+                        progress.stringValue = localized("debug.wait_trial")
+                        progress.toolTip = progress.stringValue
+                        bar.setAccessibilityLabel(progress.stringValue)
+                        // Wait without repeatedly launching a decoder during a long foreground batch.
+                        do {
+                            repeat {
+                                try await Task.sleep(for: .seconds(2))
+                                if isDebugWindow && DebugWindowMode.saved() == .off { closeWhenFinished = true; break checkFiles }
+                                if rehearsalPaused { break }
+                            } while try ApplicationSession.foregroundTurn(wait: false) == nil
+                        } catch is CancellationError { break }
+                        catch { coordinationFailed = true; break }
+                        continue
+                    }
+                    activeTime += ProcessInfo.processInfo.systemUptime - started
                     counts[status, default: 0] += 1
                     if let detail { reasons[status, default: [:]][detail, default: 0] += 1 }
-                    bar.doubleValue = Double(index + 1)
+                    index += 1
+                    bar.doubleValue = Double(index)
                 }
             }
-            window.endSheet(panel.window)
+            if window.attachedSheet === panel.window { window.endSheet(panel.window) }
+            rehearsalPanel = nil
             rehearsal = nil
             if closeWhenFinished { NSApp.terminate(nil); return }
             let report = NSAlert()
             let finished = counts.values.reduce(0, +)
-            report.messageText = files == nil ? localized("rehearse.unreadable")
+            report.messageText = coordinationFailed ? localized("debug.coordination_error")
+                : files == nil ? localized("rehearse.unreadable")
                 : localized("rehearse.total", String(finished), String(files?.count ?? 0))
             report.informativeText = RehearsalResult.allCases.compactMap { kind -> String? in
                 guard let count = counts[kind] else { return nil }
@@ -12033,8 +12232,25 @@ private final class AppController: NSObject, NSWindowDelegate {
                 }
                 return lines.joined(separator: "\n")
             }.joined(separator: "\n") + "\n\n" + localized("rehearse.limits")
-            _ = await report.beginSheetModal(for: window)
+            if isDebugWindow && (NSApp.isHidden || rehearsalHidden) {
+                hiddenReport = report
+            } else {
+                _ = await report.beginSheetModal(for: window)
+            }
         }
+    }
+
+    @objc private func hideRehearsal() {
+        guard isDebugWindow else { return }
+        // An accessory app can leave the progress sheet onscreen when NSApp hides.
+        rehearsalHidden = true
+        if let sheet = window.attachedSheet { window.endSheet(sheet) }
+        window.orderOut(nil)
+    }
+
+    @objc private func pauseRehearsal(_ button: NSButton) {
+        rehearsalPaused.toggle()
+        button.title = localized(rehearsalPaused ? "button.resume" : "debug.pause")
     }
 
     @objc private func stopRehearsal(_ button: NSButton) {
@@ -12620,9 +12836,8 @@ private final class AppController: NSObject, NSWindowDelegate {
             && (advancedVideoSelected || deliveryChoice.selectedSegment != 2)
         allowLossyCheck.isEnabled = configurationControlsEnabled && lossyAvailable
         if !lossyAvailable { allowLossyCheck.state = .off }
-        rehearsalButton.isHidden = !developerMode || !advancedVideoSelected || isDebugWindow
-        rehearsalButton.isEnabled = configurationControlsEnabled && !targetField.stringValue.isEmpty
-            && (try? request().rehearsalEnvironment) != nil
+        rehearsalButton.isHidden = !advancedVideoSelected || (!developerMode && !isDebugWindow)
+        rehearsalButton.isEnabled = !rehearsalButton.isHidden && configurationControlsEnabled && trialEnvironment != nil
         let showRepair = advancedVideoSelected || selectedOperation == .fastVid || selectedOperation == .fastImgJxl
         repairGIFCheck.isHidden = !showRepair
         repairGIFCheck.isEnabled = configurationControlsEnabled && showRepair && excludeRegularCheck.state != .on
@@ -12713,9 +12928,18 @@ private final class AppController: NSObject, NSWindowDelegate {
         options.distribution = developerMode ? .fillEqually : .fill
         refreshPrivacyPresentation()
         if isDebugWindow {
-
-
             photosScopeButton.isEnabled = false
+            deliveryChoice.isEnabled = false
+            deliveryChoice.isHidden = true
+            deliveryLabel.isHidden = true
+            deleteSourceCheck.isEnabled = false
+            deleteSourceCheck.isHidden = true
+            repairGIFCheck.isEnabled = false
+            repairGIFCheck.isHidden = true
+            verySlowCheck.isHidden = true
+            verySlowCheck.isEnabled = false
+            ultimateCheck.isHidden = true
+            ultimateCheck.isEnabled = false
             dryRunCheck.state = .on
             dryRunCheck.isEnabled = false
             runButton.isEnabled = !restoreFixture && preflightButton.isEnabled
@@ -12803,7 +13027,9 @@ private final class AppController: NSObject, NSWindowDelegate {
         if !verySlowCheck.isHidden && verySlowCheck.state == .on {
             hints.append(localized("metadata.vid_veryslow"))
         }
-        metadataSafetyLabel.stringValue = hints.joined(separator: " ")
+        metadataSafetyLabel.stringValue = isDebugWindow
+            ? localized(advancedVideoSelected ? "rehearse.limits" : "debug.preview_only")
+            : hints.joined(separator: " ")
         metadataSafetyLabel.toolTip = metadataSafetyLabel.stringValue
         metadataSafetyLabel.setAccessibilityLabel(metadataSafetyLabel.stringValue)
         let restoresJpeg = selectedOperation == .restoreJpeg
@@ -12827,6 +13053,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             runButton.title = localized("debug.preview_action")
             runButton.setAccessibilityLabel(runButton.title)
             runButton.toolTip = localized("debug.preview_only")
+            runButton.setAccessibilityHelp(runButton.toolTip)
         }
         settingsButton.toolTip = localized("settings.title")
     }
@@ -12888,6 +13115,7 @@ private final class AppController: NSObject, NSWindowDelegate {
     }
 
     @objc private func toggleDisplayPrivacy() {
+        guard !DisplayPrivacy.requiredByMainWindow else { return }
         preferences.set(!privacyEnabled, forKey: DisplayPrivacy.preferenceKey)
         NotificationCenter.default.post(name: DisplayPrivacy.changed, object: preferences)
     }
@@ -12902,6 +13130,7 @@ private final class AppController: NSObject, NSWindowDelegate {
     private func refreshPrivacyPresentation() {
         refreshToolSnapshot()
         let hidden = privacyEnabled
+        privacyButton.isEnabled = !DisplayPrivacy.requiredByMainWindow
         privacyButton.state = hidden ? .on : .off
         privacyButton.image = NSImage(systemSymbolName: hidden ? "eye.slash" : "eye", accessibilityDescription: nil)
         privacyButton.toolTip = localized("privacy.display.title") + "\n" + localized("privacy.display.scope")
@@ -15198,6 +15427,9 @@ private final class AppController: NSObject, NSWindowDelegate {
             appearance.apply()
             let developer = self.preferences.bool(forKey: developerPreferenceKey)
             if self.developerMode != developer { self.setDeveloperMode(developer) }
+            if !isDebugWindow {
+                (NSApp.delegate as? AppDelegate)?.refreshDebugAccess()
+            }
             self.refreshOperationPopup()
             self.dryRunCheck.state = developer && self.preferences.bool(forKey: previewPreferenceKey) ? .on : .off
             self.applyInterfaceZoom(savedInterfaceZoom(self.preferences))
@@ -15314,8 +15546,8 @@ private final class AppController: NSObject, NSWindowDelegate {
         preflightButton.toolTip = localized("preflight.title")
         preflightButton.setAccessibilityLabel(localized("preflight.title"))
         rehearsalButton.title = localized("rehearse.button")
-        rehearsalButton.toolTip = localized("rehearse.tip")
-        rehearsalButton.setAccessibilityHelp(localized("rehearse.tip"))
+        rehearsalButton.toolTip = localized(isDebugWindow ? "debug.banner" : "rehearse.tip")
+        rehearsalButton.setAccessibilityHelp(rehearsalButton.toolTip)
 
 
         diagnosticsButton.toolTip = localized("button.photos_diagnostics")
@@ -19016,8 +19248,14 @@ private extension Collection {
 @MainActor
 private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var controller: AppController?
+    private var debugItem: NSMenuItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if isDebugWindow {
+            DistributedNotificationCenter.default().addObserver(self, selector: #selector(checkDebugAccess),
+                name: DebugWindowMode.changed, object: nil)
+            guard DebugWindowMode.saved() != .off else { NSApp.terminate(nil); return }
+        }
         let appearance = guiPreferences.string(forKey: appearancePreferenceKey)
             .flatMap(AppAppearance.init(rawValue:)) ?? .system
         appearance.apply()
@@ -19040,6 +19278,36 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func activateExistingWindow() { controller?.activate() }
 
+    @objc private func checkDebugAccess() {
+        guard isDebugWindow else { return }
+        if DebugWindowMode.saved() == .off { NSApp.terminate(nil); return }
+        NotificationCenter.default.post(name: DisplayPrivacy.changed, object: guiPreferences)
+    }
+
+    func refreshDebugAccess() {
+        debugItem?.isHidden = DebugWindowMode.saved() == .off
+        DistributedNotificationCenter.default().postNotificationName(DebugWindowMode.changed, object: nil,
+                                                                     userInfo: nil, deliverImmediately: true)
+    }
+
+    @objc private func showDebugWindow() {
+        guard !isDebugWindow, DebugWindowMode.saved() != .off else { return }
+        if let id = Bundle.main.bundleIdentifier,
+           NSRunningApplication.runningApplications(withBundleIdentifier: id).contains(where: {
+               $0.activationPolicy == .accessory && $0.bundleURL == Bundle.main.bundleURL
+           }) {
+            DistributedNotificationCenter.default().postNotificationName(ApplicationSession.Role.debug.activationNotificationName,
+                object: nil, userInfo: nil, deliverImmediately: true)
+            return
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.createsNewApplicationInstance = true
+        configuration.arguments = ["--debug-window"]
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { _, error in
+            if let error { DispatchQueue.main.async { NSAlert(error: error).runModal() } }
+        }
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if isDebugWindow {
             let configuration = NSWorkspace.OpenConfiguration()
@@ -19055,7 +19323,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        controller?.rehearsalHidden != true
+    }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         controller?.requestClose() == false ? .terminateCancel : .terminateNow
@@ -19111,6 +19381,12 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         let windowMenu = NSMenu(title: localized("menu.window"))
         windowMenu.addItem(withTitle: localized("menu.close"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         windowMenu.addItem(withTitle: localized("menu.minimize"), action: #selector(NSWindow.miniaturize(_:)), keyEquivalent: "m")
+        if !isDebugWindow {
+            let show = windowMenu.addItem(withTitle: localized("debug.show"), action: #selector(showDebugWindow), keyEquivalent: "")
+            show.target = self
+            show.isHidden = DebugWindowMode.saved() == .off
+            debugItem = show
+        }
         windowMenu.addItem(.separator())
         windowMenu.addItem(withTitle: localized("menu.front"), action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
         windowItem.submenu = windowMenu
@@ -20375,6 +20651,11 @@ if isBackgroundSelfTest {
     })
 }
 
+if CommandLine.arguments.contains("--debug-window"), DebugWindowMode.saved() == .off {
+    fputs(localized("debug.disabled") + "\n", stderr)
+    exit(64)
+}
+
 do {
     if case let .alreadyRunning(role) = try ApplicationSession.bootstrap() {
         if role == .debug { fputs(localized("debug.already_open") + "\n", stderr) }
@@ -20461,6 +20742,7 @@ if CommandLine.arguments.contains("--preflight-ui-fixture") {
 
 MainActor.assumeIsolated {
     let application = NSApplication.shared
+    if isDebugWindow { application.setActivationPolicy(.accessory) }
     let delegate = AppDelegate()
     application.delegate = delegate
     application.run()

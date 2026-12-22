@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Advanced VID adds a developer Quick check for one disposable HEVC or AV1 trial per eligible movie. It reports trial results separately and never enables cleanup.
+- An optional developer window can run Quick check visibly or in the background. It yields between files to keep foreground processing exclusive.
 - Full searches can stop measuring an extra retry after a decisive local visual rejection. Finalists still require complete evidence. Preflight now counts decoded frames when the header omits the count. VP8 reports distinguish odd dimensions, inconsistent color and a missing final frame duration.
 
 - IMG and VID archive cleanup now checks the full XMP packet. A verified Photos original can replace a unique source sidecar. A private staging file, a field-only merge or a shared sidecar cannot authorize removal.

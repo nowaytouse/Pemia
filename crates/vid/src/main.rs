@@ -374,6 +374,17 @@ fn main() -> anyhow::Result<()> {
             raw.next().is_none() && std::path::Path::new(&input).is_absolute(),
             "Rehearsal accepts one absolute file path only"
         );
+        let _lease = match foundation::production_lock::acquire_rehearsal_lease() {
+            Ok(lease) => lease,
+            Err(error) if foundation::production_lock::is_production_task_busy(&error) => {
+                println!("PEMIA_REHEARSAL=busy");
+                return Ok(());
+            }
+            Err(_) => {
+                println!("PEMIA_REHEARSAL=error");
+                anyhow::bail!("VID rehearsal could not verify exclusive access");
+            }
+        };
         foundation::progress_mode::set_verbose_mode(false);
         let report = vid::conversion_api::rehearse_video(std::path::Path::new(&input));
         let status = report.as_ref().map_or("error", |r| r.status);

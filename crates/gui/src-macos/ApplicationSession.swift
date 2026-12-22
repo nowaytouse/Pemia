@@ -143,15 +143,21 @@ final class ApplicationSession {
         var errorDescription: String? { message }
     }
 
-    private final class WindowLease {
+    // The VID diagnostic holds this same flock for one input. Only the foreground
+    // host waits. Its Rust launcher still acquires the independent production lease.
+    static func foregroundTurn(wait: Bool, directory: URL? = nil) throws -> WindowLease? {
+        try WindowLease.acquire(directory: directory ?? coordinationDirectory(), role: nil, wait: wait)
+    }
+
+    final class WindowLease {
         let descriptor: Int32
         private init(_ descriptor: Int32) { self.descriptor = descriptor }
         deinit { Darwin.close(descriptor) }
 
-        static func acquire(directory: URL, role: Role) throws -> WindowLease? {
+        fileprivate static func acquire(directory: URL, role: Role?, wait: Bool = false) throws -> WindowLease? {
             guard role != .backgroundSelfTest else { throw SessionError("Background validation has no window lease") }
             try ensureDirectory(directory, privateMode: true)
-            let path = directory.appendingPathComponent("\(role.rawValue).lock").path
+            let path = directory.appendingPathComponent((role?.rawValue ?? "rehearsal-turn") + ".lock").path
             let descriptor = Darwin.open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
             guard descriptor >= 0 else { throw systemError("Cannot open application window lease") }
             var keepDescriptor = false
@@ -164,12 +170,20 @@ final class ApplicationSession {
                   metadata.st_mode & 0o077 == 0, metadata.st_nlink == 1, metadata.st_size == 0 else {
                 throw SessionError("Application window lease is not a private empty regular file")
             }
-            var lock = flock()
-            lock.l_type = Int16(F_WRLCK)
-            lock.l_whence = Int16(SEEK_SET)
-            guard Darwin.fcntl(descriptor, F_SETLK, &lock) == 0 else {
-                if errno == EACCES || errno == EAGAIN { return nil }
-                throw systemError("Cannot acquire application window lease")
+            if role == nil {
+                while flock(descriptor, wait ? LOCK_EX : LOCK_EX | LOCK_NB) != 0 {
+                    if errno == EINTR { continue }
+                    if !wait && errno == EWOULDBLOCK { return nil }
+                    throw systemError("Cannot reserve the foreground processing turn")
+                }
+            } else {
+                var lock = flock()
+                lock.l_type = Int16(F_WRLCK)
+                lock.l_whence = Int16(SEEK_SET)
+                guard Darwin.fcntl(descriptor, F_SETLK, &lock) == 0 else {
+                    if errno == EACCES || errno == EAGAIN { return nil }
+                    throw systemError("Cannot acquire application window lease")
+                }
             }
             var published = stat()
             guard Darwin.lstat(path, &published) == 0 else {
@@ -262,6 +276,15 @@ final class ApplicationSession {
                 }
             }
             return child
+        }
+        do {
+            let turn = try foregroundTurn(wait: false, directory: directory)
+            guard try withExtendedLifetime(turn, {
+                try turn != nil && foregroundTurn(wait: false, directory: directory) == nil
+            }) else { throw SessionError("A second processing turn was admitted") }
+        }
+        guard try foregroundTurn(wait: false, directory: directory) != nil else {
+            throw SessionError("The processing turn was not released")
         }
         let production = try start(.production, acquired: true)
         _ = try start(.production, acquired: false)
