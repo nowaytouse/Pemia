@@ -79,6 +79,9 @@ photos_import_large_batch.rs
 *.avif
 *.fixture
 !crates/foundation/tests/fixtures/metadata_clear_baseline.avif.fixture
+!crates/foundation/tests/fixtures/gradient-q55-s0-0.jxl.fixture
+!crates/foundation/tests/fixtures/gradient-q55-s0-default.jxl.fixture
+!crates/foundation/tests/fixtures/gradient-q55-s0.jpg.fixture
 *.jxl
 *.bmp
 *.tiff

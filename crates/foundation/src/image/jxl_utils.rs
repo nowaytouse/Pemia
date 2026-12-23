@@ -326,6 +326,10 @@ pub(crate) fn run_exact_jpeg_reconstruction_profiled(
     Ok(result)
 }
 
+/// Decoder disagreement is not proof that an archive is damaged.
+pub const JPEG_DECODER_DISAGREEMENT: &str =
+    "restored JPEG bytes do not match independent JBRD reconstruction";
+
 /// Verify the complete JPEG against an independent, typed JBRD reconstruction.
 ///
 /// This consumes reconstruction data, never decoded pixels or diagnostic text.
@@ -367,7 +371,7 @@ pub fn verify_reconstructed_jpeg_bytes(input: &Path, output: &Path) -> Result<St
     })?;
     if reconstructed.finalize().to_hex().as_str() != output_hash {
         return Err(format!(
-            "restored JPEG bytes do not match independent JBRD reconstruction: {} -> {}",
+            "{JPEG_DECODER_DISAGREEMENT}. Check djxl compatibility before retrying exact recovery: {} -> {}",
             input.display(),
             output.display()
         ));

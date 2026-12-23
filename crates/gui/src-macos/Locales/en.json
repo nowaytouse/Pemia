@@ -1120,6 +1120,7 @@
   "health.reason.byte_match": "Exact match with original",
   "health.reason.byte_difference": "Bytes differ from original",
   "health.reason.jpeg_restored": "JPEG restored",
+  "health.reason.jpeg_decoder_disagreement": "JPEG decoders returned different bytes. Check djxl compatibility before drawing conclusions about the archive.",
   "health.reason.jpeg_difference": "Recovered JPEG bytes differ from the reference",
   "health.reason.missing_jpeg": "Recorded JPEG reconstruction data is absent from this JXL",
   "health.reason.missing_xmp": "The recorded XMP has no corresponding XML box in this JXL",

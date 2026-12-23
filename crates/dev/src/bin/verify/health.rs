@@ -110,6 +110,30 @@ fn stem(path: &Path) -> Option<&str> {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReferenceFamily {
+    Picture,
+    Movie,
+}
+
+// A conservative lookup hint for common still archives and movie containers.
+// Leave ambiguous animation and unknown extensions eligible for review.
+fn reference_family(path: &Path) -> Option<ReferenceFamily> {
+    if [Kind::Jpeg, Kind::Heic, Kind::Heif, Kind::Jxl]
+        .iter()
+        .any(|kind| kind.extension_matches_path(path))
+    {
+        Some(ReferenceFamily::Picture)
+    } else if [Kind::Mov, Kind::Mp4, Kind::Mkv, Kind::Webm]
+        .iter()
+        .any(|kind| kind.extension_matches_path(path))
+    {
+        Some(ReferenceFamily::Movie)
+    } else {
+        None
+    }
+}
+
 #[derive(Default)]
 struct References {
     by_stem: HashMap<String, Vec<PathBuf>>,
@@ -142,8 +166,27 @@ impl References {
         let restrict = choices.iter().any(|p| same_directory(p));
         let mut matches = choices.iter().filter(|p| !restrict || same_directory(p));
         let first = matches.next();
-        ensure!(matches.next().is_none(), "Multiple possible originals");
-        Ok(first.map(PathBuf::as_path))
+        if matches.next().is_none() {
+            return Ok(first.map(PathBuf::as_path));
+        }
+
+        // A camera can store an image and a companion movie under one stem.
+        // Narrow only across known families, not between different originals
+        // of the same family, and keep unknown extensions ambiguous.
+        if let Some(family) = reference_family(name) {
+            let mut compatible = choices
+                .iter()
+                .filter(|p| !restrict || same_directory(p))
+                .filter(|p| reference_family(p).is_none_or(|kind| kind == family));
+            let candidate = compatible.next();
+            ensure!(
+                compatible.next().is_none()
+                    && candidate.is_some_and(|p| reference_family(p) == Some(family)),
+                "Multiple possible originals"
+            );
+            return Ok(candidate.map(PathBuf::as_path));
+        }
+        anyhow::bail!("Multiple possible originals")
     }
 }
 
@@ -470,9 +513,17 @@ fn check(
 }
 
 fn check_jxl(item: &mut Item, path: &Path, source: Option<&FileProof>, expected: Option<&str>) {
-    let Ok((state, digest)) = jxl_utils::probe_jpeg_reconstruction_digest(path) else {
-        item.note(Unavailable, "evidence_incomplete");
-        return;
+    let (state, digest) = match jxl_utils::probe_jpeg_reconstruction_digest(path) {
+        Ok(proof) => proof,
+        Err(error) => {
+            let reason = if error.starts_with(jxl_utils::JPEG_DECODER_DISAGREEMENT) {
+                "jpeg_decoder_disagreement"
+            } else {
+                "evidence_incomplete"
+            };
+            item.note(Unavailable, reason);
+            return;
+        }
     };
     reconstruction(item, &state, digest.as_deref(), expected);
     let Some(src) = source else { return };
@@ -614,6 +665,76 @@ mod tests {
             let hard = root.join("alias.mp4");
             fs::hard_link(&original, &hard)?;
             assert!(!independent(&observe(&original)?, &observe(&hard)?));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn archive_health_disambiguates_picture_and_movie_names() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        for sub in ["a", "b"] {
+            fs::create_dir(root.join(sub))?;
+            fs::write(root.join(sub).join("IMG_0001.JPG"), b"synthetic picture")?;
+        }
+        let picture = root.join("a/IMG_0001.JPG");
+        let movie = root.join("a/IMG_0001.mov");
+        fs::write(&movie, b"synthetic movie")?;
+        fs::write(root.join("a/IMG_0001.xmp"), b"<xmp/>")?;
+        let refs = References::load(&root)?;
+        for (name, expected) in [
+            ("IMG_0001.JPG", &picture),
+            ("IMG_0001.jxl", &picture),
+            ("IMG_0001.mov", &movie),
+            ("IMG_0001.mp4", &movie),
+            ("IMG_0001.mov.repaired.mp4", &movie),
+        ] {
+            assert_eq!(
+                refs.select(Path::new(name), Some(Path::new("a")))?,
+                Some(expected.as_path())
+            );
+        }
+        assert!(refs.select(Path::new("IMG_0001.jxl"), None).is_err());
+        assert_eq!(
+            refs.select(Path::new("IMG_0001.JXL"), Some(Path::new("a")))?,
+            Some(picture.as_path())
+        );
+        assert_eq!(refs.select(Path::new("img_0001.jxl"), None)?, None);
+        assert_eq!(
+            refs.select(Path::new("IMG_0001.jxl"), Some(Path::new("b")))?,
+            Some(root.join("b/IMG_0001.JPG").as_path())
+        );
+        assert_eq!(fs::read(&picture)?, b"synthetic picture");
+        assert_eq!(fs::read(&movie)?, b"synthetic movie");
+        Ok(())
+    }
+
+    #[test]
+    fn archive_health_never_guesses_between_same_family_or_unknown_references() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        for name in [
+            "same.jpg",
+            "same.heic",
+            "same.mov",
+            "unknown.jpg",
+            "unknown.data",
+            "animation.jpg",
+            "animation.png",
+            "opposite.mov",
+            "opposite.mp4",
+        ] {
+            fs::write(root.join(name), b"synthetic")?;
+        }
+        let refs = References::load(&root)?;
+        for name in [
+            "same.jpg",
+            "same.jxl",
+            "unknown.jxl",
+            "animation.jxl",
+            "opposite.jxl",
+        ] {
+            assert!(refs.select(Path::new(name), None).is_err());
         }
         Ok(())
     }

@@ -1120,6 +1120,7 @@
   "health.reason.byte_match": "与对照原件逐字节一致",
   "health.reason.byte_difference": "与对照原件的字节不同",
   "health.reason.jpeg_restored": "可还原 JPEG",
+  "health.reason.jpeg_decoder_disagreement": "两个解码器还原的 JPEG 字节不同。请先核对 djxl 兼容性，尚不能判定档案损坏。",
   "health.reason.jpeg_difference": "还原的 JPEG 与对照原件字节不同",
   "health.reason.missing_jpeg": "旧记录证明可还原 JPEG，当前 JXL 缺少重建数据",
   "health.reason.missing_xmp": "旧记录包含 XMP，当前 JXL 缺少对应的 XML 数据块",

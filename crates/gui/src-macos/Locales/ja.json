@@ -1120,6 +1120,7 @@
   "health.reason.byte_match": "原本とバイト単位で一致",
   "health.reason.byte_difference": "原本とバイト差異あり",
   "health.reason.jpeg_restored": "JPEG を復元可能",
+  "health.reason.jpeg_decoder_disagreement": "JPEG の復元結果がデコーダー間で一致しません。破損とは断定できないため、djxl の互換性を確認してください。",
   "health.reason.jpeg_difference": "復元した JPEG のバイト列が照合元と異なる",
   "health.reason.missing_jpeg": "記録にある JPEG 復元データが現在の JXL にありません",
   "health.reason.missing_xmp": "記録された XMP に対応する XML ボックスが現在の JXL にありません",
