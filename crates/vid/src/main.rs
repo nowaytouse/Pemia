@@ -382,17 +382,19 @@ fn main() -> anyhow::Result<()> {
             }
             Err(_) => {
                 println!("PEMIA_REHEARSAL=error");
+                println!("PEMIA_REHEARSAL_REASON=coordination");
                 anyhow::bail!("VID rehearsal could not verify exclusive access");
             }
         };
         foundation::progress_mode::set_verbose_mode(false);
         let report = vid::conversion_api::rehearse_video(std::path::Path::new(&input));
-        let status = report.as_ref().map_or("error", |r| r.status);
+        let status = report.status;
         println!("PEMIA_REHEARSAL={status}");
-        if let Ok(report) = report
-            && let Some(reason) = report.reason
-        {
+        if let Some(reason) = report.reason {
             println!("PEMIA_REHEARSAL_REASON={reason}");
+        }
+        if let Some(evidence) = report.evidence() {
+            println!("PEMIA_REHEARSAL_EVIDENCE={evidence}");
         }
         anyhow::ensure!(
             status != "error",

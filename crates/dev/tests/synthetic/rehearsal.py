@@ -4,6 +4,7 @@ Run python3 -B crates/dev/tests/synthetic/rehearsal.py -v with the installed
 app or set PEMIA_TEST_RESOURCES to a directory containing a freshly built vid.
 """
 
+import json
 import os
 import shutil
 import subprocess
@@ -25,18 +26,38 @@ RESOURCES = Path(
     )
 ).resolve()
 
-# Capture only encoder names. Never persist process arguments or child diagnostics.
+# Capture only encoder names and numeric CRFs, never paths or child diagnostics.
 FFMPEG_TRACE = """#!/bin/sh
 if [ -n "$MFB_PRODUCTION_TASK_LEASE_FD" ]; then echo inherited >> "$TRACE"; fi
+encoder=
+crf=
+prev=
 for arg in "$@"; do
+    if [ "$prev" = "-crf" ]; then crf="$arg"; fi
     case "$arg" in
         libx265|libsvtav1|libaom-av1|hevc_videotoolbox)
-            echo "$arg" >> "$TRACE"
+            encoder="$arg"
+            ;;
+        *:crf=*)
+            if [ "$prev" = "-svtav1-params" ]; then crf="${arg##*:crf=}"; fi
             ;;
     esac
+    prev="$arg"
 done
+if [ -n "$encoder" ]; then
+    case "$crf" in *[!0-9.]*|'') crf=invalid;; esac
+    fail=
+    if [ -s "$TRACE" ]; then fail="$FAIL_SECOND"; fi
+    echo "$encoder $crf" >> "$TRACE"
+    if [ -n "$fail" ]; then echo "canary failed encode" >&2; exit "$fail"; fi
+fi
 exec "$REAL_FFMPEG" "$@"
 """
+STRICT_QUALITY = '{"vmaf":100,"psnr":60,"cambi":0,"ssim":1}'
+QUALITY_REASONS = {
+    "vmaf_low", "vmaf_dips", "chroma_low", "contour", "banding",
+    "added_banding", "detail_loss", "color_shift", "ramp_steps",
+}
 FORBIDDEN_TOOL = """#!/bin/sh
 echo forbidden >> "$TRACE"
 exit 1
@@ -112,7 +133,9 @@ class VideoRehearsal(unittest.TestCase):
             "bt709",
         )
 
-    def check_probe(self, source, expected, encoder=None, *, reasons=None, **settings):
+    def check_probe(
+        self, source, expected, encoder=None, *, reasons=None, comparison=False, **settings
+    ):
         self.trace.write_bytes(b"")
         before = snapshot(self.media)
         result = subprocess.run(
@@ -143,15 +166,38 @@ class VideoRehearsal(unittest.TestCase):
             self.assertFalse(
                 token in result.stdout + result.stderr, "Source identity exposed"
             )
-        self.assertEqual(
-            self.trace.read_text().splitlines(), [encoder] if encoder else []
-        )
+        calls = [line.split() for line in self.trace.read_text().splitlines()]
+        expected_calls = [encoder] * (2 if comparison else 1) if encoder else []
+        self.assertEqual([c[0] for c in calls], expected_calls)
         self.assertEqual(result.returncode, int(expected == "error"))
         lines = result.stdout.splitlines()
-        self.assertEqual(len(lines), 1 if reasons is None else 2)
+        evidence = comparison or (expected == "error" and reasons != {"coordination"})
+        self.assertEqual(len(lines), 1 + (reasons is not None) + evidence)
         self.assertTrue(lines[0] == f"PEMIA_REHEARSAL={expected}".encode())
         if reasons is not None:
             self.assertTrue(lines[1] in {f"PEMIA_REHEARSAL_REASON={r}".encode() for r in reasons})
+        if not evidence:
+            return
+        prefix = b"PEMIA_REHEARSAL_EVIDENCE="
+        self.assertTrue(lines[-1].startswith(prefix))
+        receipt = json.loads(lines[-1][len(prefix):])
+        self.assertTrue(receipt.keys() == {"comparison", "media", "toolExit"})
+        self.assertEqual(receipt["toolExit"], 73 if settings.get("FAIL_SECOND") == "73" else None)
+        if not comparison:
+            self.assertTrue(receipt["comparison"] is None and receipt["media"] is None)
+            return
+        media = receipt["media"]
+        self.assertTrue(media == {
+            "codec": "H.264", "width": 384, "height": 288, "depth": 8,
+            "frames": 24, "audio": False, "hdr": False,
+        })
+        pair = receipt["comparison"]
+        self.assertTrue(pair.keys() == {"reason", "first", "second"})
+        self.assertTrue(pair["reason"] in QUALITY_REASONS)
+        self.assertTrue(0 < pair["second"] < pair["first"] <= pair["second"] + 6.01)
+        for call, key in zip(calls, ("first", "second"), strict=True):
+            # JSON may expand a Rust f32 while FFmpeg receives two decimals.
+            self.assertAlmostEqual(float(call[1]), pair[key], places=4)
 
     def test_single_frame_exclusion_keeps_staging_path_private(self):
         source = self.source("single", "testsrc2=s=320x240", "-frames:v 1 -crf 10")
@@ -184,7 +230,9 @@ class VideoRehearsal(unittest.TestCase):
                     lock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     self.check_probe(source, "busy")
                 self.check_probe(source, "excluded")
-        self.check_probe(source, "error", MFB_PRODUCTION_TASK_LEASE_FD="999999")
+        self.check_probe(
+            source, "error", reasons={"coordination"}, MFB_PRODUCTION_TASK_LEASE_FD="999999"
+        )
 
     def test_decode_error_with_zero_exit_never_reaches_encoder(self):
         source = self.source("probe", "testsrc2=s=320x240", "-crf 10")
@@ -196,7 +244,9 @@ class VideoRehearsal(unittest.TestCase):
             '  fi\ndone\nexec "$REAL_FFPROBE" "$@"\n'
         )
         wrapper.chmod(0o700)
-        self.check_probe(source, "error", REAL_FFPROBE=shutil.which("ffprobe"))
+        self.check_probe(
+            source, "error", reasons={"movie_container"}, REAL_FFPROBE=shutil.which("ffprobe")
+        )
 
     def test_bad_inputs_then_hevc_candidate_without_publication(self):
         broken = self.media / "canary damaged.mp4"
@@ -207,20 +257,38 @@ class VideoRehearsal(unittest.TestCase):
         source.with_suffix(".xmp").write_text(
             XMP.replace("合成", "canary-sidecar"), encoding="utf-8"
         )
-        self.check_probe(broken, "error")
-        self.check_probe(self.media / "canary missing.mp4", "error")
+        self.check_probe(broken, "error", reasons={"probe_execution"})
+        self.check_probe(self.media / "canary missing.mp4", "error", reasons={"input"})
         self.check_probe(source, "candidate", "libx265")
 
     def test_av1_quality_rejection_is_not_a_candidate(self):
-        source = self.source("detail", "testsrc2=s=320x240", "-crf 10")
+        source = self.source("detail", "testsrc2=s=384x288", "-g 1 -crf 8")
         self.check_probe(
             source,
             "quality",
             "libsvtav1",
-            reasons={"vmaf_low", "vmaf_dips", "chroma_low", "contour", "banding", "added_banding"},
+            reasons=QUALITY_REASONS,
+            comparison=True,
             PEMIA_ADVANCED_AV1="1",
-            PEMIA_ADVANCED_VIDEO_QUALITY='{"vmaf":100,"psnr":60,"cambi":0,"ssim":1}',
+            PEMIA_ADVANCED_VIDEO_QUALITY=STRICT_QUALITY,
         )
+
+    def test_diagonal_gradient_can_pass_with_a_higher_quality_trial(self):
+        source = self.source(
+            "slope", "nullsrc=s=384x288",
+            "-vf geq=lum=40+(X+Y)/4:cb=128:cr=128 -g 1 -crf 5",
+        )
+        self.check_probe(source, "candidate", "libx265", comparison=True)
+
+    def test_failed_hevc_comparison_keeps_first_rejection(self):
+        source = self.source("comparison", "testsrc2=s=384x288", "-g 1 -crf 8")
+        # Even a zero exit without a new file must not reuse the rejected first output.
+        for code in ("73", "0"):
+            with self.subTest(code=code):
+                self.check_probe(
+                    source, "error", "libx265", reasons={"encode"}, comparison=True,
+                    FAIL_SECOND=code, PEMIA_ADVANCED_VIDEO_QUALITY=STRICT_QUALITY,
+                )
 
     def test_incompatible_delivery_options_never_encode(self):
         source = self.source("locked", "testsrc2=s=320x240", "-crf 10")
@@ -232,7 +300,7 @@ class VideoRehearsal(unittest.TestCase):
             "PEMIA_ADVANCED_ALLOW_LOSSY": "0",
         }.items():
             with self.subTest(option=key):
-                self.check_probe(source, "error", **{key: value})
+                self.check_probe(source, "error", reasons={"settings"}, **{key: value})
 
 
 if __name__ == "__main__":

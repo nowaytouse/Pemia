@@ -389,13 +389,36 @@ pub struct GpuSearchRequest {
     pub preset: EncoderPreset,
 }
 
+/// First measured rejection, original CRF and comparison CRF, when a retry was started.
+type RehearsalRetry = (&'static str, f32, f32);
+
+#[derive(Debug, Clone, Copy)]
+pub enum TrialStage {
+    Encode,
+    Verify,
+}
+
+impl std::fmt::Display for TrialStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Encode => "Trial encode failed",
+            Self::Verify => "Trial verification failed",
+        })
+    }
+}
+
 impl GpuSearchRequest {
-    /// Exercise one full-timeline encode and its quality checks in a disposable workspace.
-    /// This does not search for a winner or supply a production selection.
+    /// Check a full-timeline diagnostic encode and at most one lower-CRF comparison.
+    /// Neither product is a production selection.
     ///
     /// # Errors
     /// Returns an error on incomplete input, encoding or verification.
-    pub fn rehearse(&self, encoder: VideoEncoder) -> Result<ExploreResult> {
+    pub fn rehearse(
+        &self,
+        encoder: VideoEncoder,
+        first_rejection: &mut Option<RehearsalRetry>,
+    ) -> Result<ExploreResult> {
+        *first_rejection = None;
         let (max_crf, min_ssim) = self.thresholds(encoder)?;
         ExploreSession::new(GpuSearchArgs {
             input: self.prepared_input.as_deref().unwrap_or(&self.input),
@@ -413,7 +436,7 @@ impl GpuSearchRequest {
             preset: EncoderPreset::Medium,
             final_output_preset: EncoderPreset::Medium,
         })?
-        .run(true)
+        .run(Some(first_rejection))
     }
 
     fn thresholds(&self, encoder: VideoEncoder) -> Result<(f32, f64)> {
@@ -700,10 +723,10 @@ impl<'a> ExploreSession<'a> {
         })
     }
 
-    fn run(self, rehearsal: bool) -> Result<ExploreResult> {
+    fn run(self, rehearsal: Option<&mut Option<RehearsalRetry>>) -> Result<ExploreResult> {
         trace::source_payload(self.input_pure_media_size);
         self.log_start();
-        let plan = if rehearsal {
+        let plan = if rehearsal.is_some() {
             self.cpu_only_search_plan(self.actual_initial_crf())
         } else {
             self.cpu_search_plan()?
@@ -722,14 +745,30 @@ impl<'a> ExploreSession<'a> {
             probe_result: self.probe_result.as_ref(),
             flags: self.flags.clone(),
         };
-        if rehearsal {
-            let crf = encoder_crf(self.encoder, plan.center_crf).min(self.max_crf);
-            let payload = session.encode_final_domain(crf)?;
-            let mut result =
-                session.build_result(crf, payload, self.payload_source, self.output, false)?;
-            let trial = session.current_trial();
-            verifier.verify(&mut result, self.encoder, trial)?;
-            return Ok(seal_finalist(result, trial));
+        if let Some(first_rejection) = rehearsal {
+            let anchor = session.gpu_boundary_crf;
+            let mut check = |crf| -> Result<ExploreResult> {
+                let payload = session
+                    .encode_final_domain(crf)
+                    .context(TrialStage::Encode)?;
+                let mut result = session
+                    .build_result(crf, payload, self.payload_source, self.output, false)
+                    .context(TrialStage::Verify)?;
+                let trial = session.current_trial();
+                verifier
+                    .verify(&mut result, self.encoder, trial)
+                    .context(TrialStage::Verify)?;
+                Ok(seal_finalist(result, trial))
+            };
+            let primary = check(anchor)?;
+            if let Some(retry @ (_, _, next)) = rehearsal_retry(self.encoder, &primary) {
+                crate::batch_control::checkpoint()?;
+                // A zero-exit encoder that emits nothing must not reuse the first product.
+                fs::remove_file(self.output).context(TrialStage::Encode)?;
+                *first_rejection = Some(retry);
+                return check(next);
+            }
+            return Ok(primary);
         }
         let (crf, payload) = session.search()?;
         let (mut result, reason) =
@@ -2293,7 +2332,7 @@ impl ExploreQualityVerifier<'_> {
 /// # Panics
 /// Panics if the output path cannot be derived from input path.
 pub fn explore(args: GpuSearchArgs<'_>) -> Result<ExploreResult> {
-    ExploreSession::new(args)?.run(false)
+    ExploreSession::new(args)?.run(None)
 }
 
 fn is_image_container(path: &Path) -> bool {
@@ -2712,6 +2751,27 @@ fn lower_crf(encoder: VideoEncoder, from: f32, step: f32, floor: f32) -> Option<
     (next < from).then_some(next)
 }
 
+fn rehearsal_retry(encoder: VideoEncoder, result: &ExploreResult) -> Option<RehearsalRetry> {
+    let reason = result.quality_rejection_code?;
+    if !result.measured_quality_rejection()
+        || !result.size_target_met.is_passed()
+        || result.output_pure_media_size >= result.input_pure_media_size
+    {
+        return None;
+    }
+    // Spend up to six CRF points in proportion to measured payload savings.
+    // This only picks a diagnostic probe. Both products need independent verification.
+    let saved = result.input_pure_media_size - result.output_pure_media_size;
+    let ratio = crate::numeric_cast::u64_to_f64(saved)
+        / crate::numeric_cast::u64_to_f64(result.input_pure_media_size);
+    let step = crate::numeric_cast::f64_to_f32_lossy(6.0 * ratio);
+    let first = result.optimal_crf;
+    // A near-zero HEVC CRF would select x265 lossless instead of a lossy comparison.
+    let floor = crate::constants::CRF_EPSILON + crf_value(1);
+    let next = lower_crf(encoder, first, step, floor)?;
+    Some((reason, first, next))
+}
+
 // A local size reversal can hide a better point just beyond the binary boundary.
 fn refine_crf(
     encoder: VideoEncoder,
@@ -2846,10 +2906,10 @@ impl FineTuneEncoder<'_> {
         if !status.success() {
             let error_detail = Self::read_ffmpeg_error_detail(&stderr_path);
             Self::cleanup_stderr_log(&stderr_path, "after failure");
-            anyhow::bail!(
+            return Err(anyhow::Error::msg(status).context(format!(
                 "{} Encoding failed at CRF {crf:.1}{error_detail}",
                 crf_fail_tag()
-            );
+            )));
         }
 
         if self.encoder == VideoEncoder::Av1 {
@@ -6743,6 +6803,48 @@ mod tests {
         assert_eq!(lower_crf(VideoEncoder::Av1, 2.0, 0.01, 0.0), Some(1.75));
         assert_eq!(lower_crf(VideoEncoder::Av1, 2.0, 8.0, 1.1), Some(1.25));
         assert_eq!(lower_crf(VideoEncoder::Av1, 1.25, 8.0, 1.1), None);
+    }
+
+    #[test]
+    fn rehearsal_retry_requires_complete_rejection_and_uses_a_distinct_lossy_tick() {
+        use super::rehearsal_retry;
+        let mut measured = ExploreResult {
+            optimal_crf: 22.0,
+            input_pure_media_size: 1000,
+            output_pure_media_size: 500,
+            size_target_met: CheckResult::Passed,
+            ultimate_mode: true,
+            ultimate_quality_passed: CheckResult::Failed("detail".into()),
+            quality_rejection_code: Some("detail_loss"),
+            vmaf_y_score: Some(99.0),
+            vmaf_mean: Some(99.4),
+            psnr_uv_score: Some((51.0, 50.0)),
+            cambi_source: Some(0.7),
+            cambi_added: Some(0.3),
+            cambi_score: Some(1.0),
+            ..Default::default()
+        };
+        let retry = |r: &ExploreResult| rehearsal_retry(VideoEncoder::Hevc, r);
+        assert_eq!(retry(&measured), Some(("detail_loss", 22.0, 19.0)));
+        measured.output_pure_media_size = 999;
+        assert_eq!(retry(&measured), Some(("detail_loss", 22.0, 21.99)));
+        assert_eq!(
+            rehearsal_retry(VideoEncoder::Av1, &measured),
+            Some(("detail_loss", 22.0, 21.75))
+        );
+        for (encoder, floor) in [(VideoEncoder::Hevc, 0.02), (VideoEncoder::Av1, 0.25)] {
+            measured.optimal_crf = floor;
+            assert!(rehearsal_retry(encoder, &measured).is_none());
+        }
+        measured.optimal_crf = 22.0;
+        measured.output_pure_media_size = 1000;
+        assert!(retry(&measured).is_none());
+        measured.output_pure_media_size = 500;
+        measured.ultimate_quality_passed = CheckResult::Passed;
+        assert!(retry(&measured).is_none());
+        measured.ultimate_quality_passed = CheckResult::Failed("detail".into());
+        measured.cambi_source = None;
+        assert!(retry(&measured).is_none());
     }
 
     #[test]

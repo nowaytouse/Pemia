@@ -58,7 +58,8 @@ fn scan(
     w: usize,
     h: usize,
     step: usize,
-) -> Result<(VideoMeasurements, usize, bool)> {
+    rescore: Option<blake3::Hash>,
+) -> Result<(VideoMeasurements, usize, Option<blake3::Hash>)> {
     let stride = w
         .checked_mul(h.checked_add(2).context("Invalid frame height")?)
         .filter(|&v| v <= 256 * 1024 * 1024 / 3 && w >= 2 && h >= 2)
@@ -68,6 +69,9 @@ fn scan(
     let chroma_budget =
         255.0 / 10.0_f64.powf(crate::constants::EXPLORATION_PSNR_UV_SANITY_FLOOR / 20.0);
     let mut pair = vec![0u8; stride * 3];
+    // The first pass already checks every pixel. Bind a rescore to the exact
+    // decoded pairs so it need not repeat the gradient and patch calculations.
+    let mut fingerprint = (step > 1 || rescore.is_some()).then(blake3::Hasher::new);
     let mut histogram = vec![0usize; 255 * 16 + 1];
     let mut bias = [0.0; 3];
     let mut edge_loss = 0.;
@@ -90,6 +94,13 @@ fn scan(
             a[area] < 128 && b[area] >= 128,
             "Unpaired frame at index {count}"
         );
+        if let Some(hash) = &mut fingerprint {
+            hash.update(&pair);
+            if rescore.is_some() {
+                count += 1;
+                continue;
+            }
+        }
         let mut error = 0usize;
         let mut shift = 0.0_f64;
         let mut chroma_changed = false;
@@ -181,6 +192,14 @@ fn scan(
         histogram[(error * 16 + plane_len / 2) / plane_len] += 1;
     }
     ensure!(count > 0, "Missing temporal evidence");
+    if let Some(expected) = rescore {
+        ensure!(
+            fingerprint.is_some_and(|hash| hash.finalize() == expected),
+            "Decoded frame pairs changed during quality rescore"
+        );
+        spatial.checked_frames = Some(usize_to_f64(count));
+        return Ok((spatial, count, None));
+    }
     let quantile = |percent: usize| {
         let rank = (count * percent).div_ceil(100);
         let mut seen = 0;
@@ -213,7 +232,7 @@ fn scan(
             ..spatial
         },
         count,
-        expand,
+        fingerprint.filter(|_| expand).map(|h| h.finalize()),
     ))
 }
 
@@ -222,7 +241,8 @@ fn measure(
     output: &Path,
     size: (u32, u32),
     scoring_step: Option<usize>,
-) -> Result<(VideoMeasurements, bool)> {
+    rescore: Option<blake3::Hash>,
+) -> Result<(VideoMeasurements, Option<blake3::Hash>)> {
     let (width, height) = size;
     let step = scoring_step.unwrap_or(1);
     // Feed full scoring-resolution frames through the existing paired decode.
@@ -263,7 +283,7 @@ fn measure(
     let (process, pipe) =
         crate::process_runner::ManagedProcess::spawn_captured_binary_stdout(&mut cmd)?;
     let (mut result, count, expand, chroma) = std::thread::scope(|scope| -> Result<_> {
-        let reader = scope.spawn(move || scan(BufReader::new(pipe), w, h, step));
+        let reader = scope.spawn(move || scan(BufReader::new(pipe), w, h, step, rescore));
         let out = process.wait_timeout(
             crate::process_runner::video_process_hard_timeout(),
             "final video quality",
@@ -281,7 +301,7 @@ fn measure(
     })?;
     if scoring_step.is_none() {
         result.full_scan = None;
-        return Ok((result, false));
+        return Ok((result, None));
     }
     let report =
         std::fs::File::open(dir.path().join("vmaf.json")).context("Missing final VMAF report")?;
@@ -299,7 +319,7 @@ fn measure(
 
 pub(in super::super) fn spatial_check(input: &Path, output: &Path) -> Result<VideoMeasurements> {
     let size = super::resolve_common_metric_dimensions(input, output)?;
-    let (pair, _) = measure(input, output, size, None)?;
+    let (pair, _) = measure(input, output, size, None, None)?;
     Ok(pair)
 }
 
@@ -309,13 +329,13 @@ pub(in super::super) fn final_quality_pair(
     sample_rate: usize,
 ) -> Result<VideoMeasurements> {
     let size = super::resolve_common_metric_dimensions(input, output)?;
-    let (mut pair, expand) = measure(input, output, size, Some(sample_rate.max(1)))?;
-    if expand {
+    let (mut pair, expand) = measure(input, output, size, Some(sample_rate.max(1)), None)?;
+    if let Some(expected) = expand {
         crate::batch_control::checkpoint()?;
         tracing::info!(
             "Unsampled video error outlier. Rechecking every frame at full measurement resolution"
         );
-        let (full, _) = measure(input, output, size, Some(1))?;
+        let (full, _) = measure(input, output, size, Some(1), Some(expected))?;
         ensure!(
             pair.checked_frames == full.checked_frames,
             "Changed frame coverage during rescore"
@@ -333,6 +353,61 @@ pub(in super::super) fn final_quality_pair(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rescore_is_bound_to_luma_and_chroma_of_every_pair() -> Result<()> {
+        let mut pair = vec![128u8; 16 * 18 * 3];
+        pair[16 * 16] = 16;
+        let mut stream = pair.repeat(8);
+        let second = &mut stream[pair.len()..2 * pair.len()];
+        second[pair.len() / 2..][..256].fill(158);
+        let (_, count, digest) = scan(&stream[..], 16, 16, 3, None)?;
+        assert!(digest.is_some());
+        assert_eq!(scan(&stream[..], 16, 16, 1, digest)?.1, count);
+        for offset in [0, pair.len() / 2, 16 * 18, pair.len() - 1] {
+            stream[offset] ^= 1;
+            assert!(scan(&stream[..], 16, 16, 1, digest).is_err());
+            stream[offset] ^= 1;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn contours_and_flattening_need_new_local_evidence() -> Result<()> {
+        let check = |reference: fn(u8, u8) -> u8, candidate: fn(u8, u8) -> u8| -> Result<_> {
+            let mut pair = vec![128; 64 * 66 * 3];
+            let (a, b) = pair.split_at_mut(64 * 66 * 3 / 2);
+            a[64 * 64] = 16;
+            for y in 0..64_u8 {
+                for x in 0..64_u8 {
+                    let i = usize::from(y) * 64 + usize::from(x);
+                    a[i] = reference(x, y);
+                    b[i] = candidate(x, y);
+                }
+            }
+            Ok(scan(&pair[..], 64, 64, 1, None)?.0.defect.map(|d| d.0))
+        };
+        let ramp = |x, y| 64 + u8::midpoint(x, y);
+        let steps = |x, y| 64 + (x + y) / 8 * 4;
+        let lines = |x, _| 96 + 8 * (x % 2);
+        let noisy = |x: u8, y: u8| 99 + (x.wrapping_mul(13) ^ y.wrapping_mul(29)) % 3;
+        assert_eq!(check(ramp, ramp)?, None);
+        assert_eq!(check(steps, steps)?, None);
+        assert_eq!(check(steps, |x, y| 65 + (x + y) / 8 * 4)?, None);
+        assert_eq!(check(ramp, |x, y| 64 + u8::midpoint(x, y) + (y % 2))?, None);
+        assert_eq!(check(lines, |x, y| 96 + 8 * (x % 2) + (y % 2))?, None);
+        assert_eq!(
+            check(noisy, |x, y| 101
+                - (x.wrapping_mul(13) ^ y.wrapping_mul(29)) % 3)?,
+            None
+        );
+        // Even a one-code change can erase fine dither. Retain this candidate veto
+        // without inferring whether the missing texture was intentional.
+        assert_eq!(check(noisy, |_, _| 100)?, Some("detail_loss"));
+        assert_eq!(check(ramp, steps)?, Some("ramp_steps"));
+        assert_eq!(check(lines, |_, _| 100)?, Some("detail_loss"));
+        Ok(())
+    }
 
     #[test]
     fn weak_noise_and_low_contrast_texture_have_distinct_evidence() -> Result<()> {
@@ -354,7 +429,7 @@ mod tests {
             let mut stream = same.clone();
             stream.extend_from_slice(&pair);
             stream.extend_from_slice(&same);
-            let (proof, count, _) = scan(&stream[..], w, h, 3)?;
+            let (proof, count, _) = scan(&stream[..], w, h, 3, None)?;
             assert_eq!(count, 3);
             assert_eq!(proof.worst_frame, Some(2.0));
             assert!(proof.frame_peak.is_some_and(|mean| mean < 0.05));
@@ -381,15 +456,15 @@ mod tests {
         for row in pair[first..].chunks_mut(w / 2).take(8) {
             row[..8].fill(138);
         }
-        let (proof, _, _) = scan(&pair[..], w, h, 1)?;
+        let (proof, _, _) = scan(&pair[..], w, h, 1, None)?;
         assert!(proof.plane_bias < proof.bias_limit.unwrap());
         assert_eq!(proof.patch_bias, Some(10.0));
         assert_eq!(proof.defect, Some(("color_shift", 1)));
         let affected = pair.clone();
         pair[first] = 118;
-        assert!(scan(&pair[..], w, h, 1)?.0.defect.is_none());
+        assert!(scan(&pair[..], w, h, 1, None)?.0.defect.is_none());
         let mixed = [&affected[..], &pair, &affected].concat();
-        let (proof, _, _) = scan(&mixed[..], w, h, 2)?;
+        let (proof, _, _) = scan(&mixed[..], w, h, 2, None)?;
         assert_eq!(proof.defect_frames, 2);
         assert_eq!(proof.defect, Some(("color_shift", 1)));
         Ok(())
@@ -400,17 +475,17 @@ mod tests {
         let a = [0u8, 10, 0, 10, 16, 16, 16, 16, 110, 128, 120, 128];
         let b = [5u8, 5, 5, 5, 235, 235, 235, 235, 120, 128, 110, 128];
         let bytes = [a, b].concat();
-        let (evidence, n, rescore) = scan(&bytes[..], 2, 2, 3)?;
-        assert!(!rescore);
+        let (evidence, n, rescore) = scan(&bytes[..], 2, 2, 3, None)?;
+        assert!(rescore.is_none());
         assert_eq!(n, 1);
         assert_eq!(evidence.bias_y, Some(0.0));
         assert_eq!(evidence.bias_u, Some(10.0));
         assert_eq!(evidence.bias_v, Some(-10.0));
         assert_eq!(evidence.vid_edge_loss, Some(5.0));
         assert_eq!(evidence.frame_p95, Some(6.6875));
-        assert!(scan(&bytes[..23], 2, 2, 3).is_err());
-        assert!(scan(&[a, a].concat()[..], 2, 2, 3).is_err());
-        assert!(scan(&[][..], 2, 2, 3).is_err());
+        assert!(scan(&bytes[..23], 2, 2, 3, None).is_err());
+        assert!(scan(&[a, a].concat()[..], 2, 2, 3, None).is_err());
+        assert!(scan(&[][..], 2, 2, 3, None).is_err());
         Ok(())
     }
 

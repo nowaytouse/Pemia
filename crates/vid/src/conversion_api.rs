@@ -1038,23 +1038,75 @@ pub fn auto_convert_with_cache(
 pub struct RehearsalResult {
     pub status: &'static str,
     pub reason: Option<&'static str>,
+    stage: &'static str,
+    media: Option<serde_json::Value>,
+    comparison: Option<(&'static str, f32, f32)>,
+    tool_exit: Option<i32>,
 }
 
 impl RehearsalResult {
-    const fn new(status: &'static str) -> Self {
-        Self {
-            status,
-            reason: None,
+    /// Only numeric properties and controlled identifiers cross the process boundary.
+    #[must_use]
+    pub fn evidence(&self) -> Option<serde_json::Value> {
+        (self.status == "error" || self.comparison.is_some()).then(|| {
+            serde_json::json!({
+                "media": self.media, "toolExit": self.tool_exit,
+                "comparison": self.comparison.map(|(reason, first, second)| serde_json::json!({
+                    "reason": reason, "first": first, "second": second
+                }))
+            })
+        })
+    }
+
+    fn failed(&mut self, error: &anyhow::Error) {
+        use foundation::ffprobe::FFprobeError;
+        let error = match error.downcast_ref::<VidQualityError>() {
+            Some(VidQualityError::Other(inner)) => inner,
+            _ => error,
+        };
+        self.status = "error";
+        self.reason = Some(
+            foundation::ffprobe::movie_failure_code(error).unwrap_or_else(|| {
+                match error.downcast_ref::<FFprobeError>() {
+                    Some(FFprobeError::ToolNotFound(_)) => "tool_missing",
+                    Some(FFprobeError::ExecutionFailed(_)) => "probe_execution",
+                    Some(FFprobeError::ParseError(_)) => "probe_data",
+                    _ => self.stage,
+                }
+            }),
+        );
+        if let Some(VidQualityError::FFmpegError { exit_code, .. }) = error.downcast_ref() {
+            self.tool_exit = *exit_code;
+        } else if let Some(status) = error.downcast_ref::<std::process::ExitStatus>() {
+            self.tool_exit = status.code();
+            #[cfg(unix)]
+            if self.tool_exit.is_none() {
+                use std::os::unix::process::ExitStatusExt;
+                self.tool_exit = status.signal().map(|signal| -signal);
+            }
         }
     }
 }
 
-/// Try one advanced movie candidate. Neither the working copy nor a production
-/// receipt can escape this call. The caller only receives a diagnostic category.
-///
-/// # Errors
-/// Fails on unsafe input, incompatible delivery settings or incomplete evidence.
-pub fn rehearse_video(input: &Path) -> anyhow::Result<RehearsalResult> {
+/// Run disposable checks without returning source names or tool diagnostics.
+#[must_use]
+pub fn rehearse_video(input: &Path) -> RehearsalResult {
+    let mut report = RehearsalResult {
+        status: "retained",
+        reason: None,
+        stage: "settings",
+        media: None,
+        comparison: None,
+        tool_exit: None,
+    };
+    match try_rehearsal(input, &mut report) {
+        Ok(status) => report.status = status,
+        Err(error) => report.failed(&error),
+    }
+    report
+}
+
+fn try_rehearsal(input: &Path, report: &mut RehearsalResult) -> anyhow::Result<&'static str> {
     use foundation::conversion::Outcome;
     use foundation::conversion_types::ConfigFlags;
     use foundation::delivery_codec_strategy::advanced_regular_policy;
@@ -1068,6 +1120,7 @@ pub fn rehearse_video(input: &Path) -> anyhow::Result<RehearsalResult> {
             && std::env::var_os("PEMIA_DELIVERY_INTENT").is_some_and(|v| v == "local"),
         "Rehearsal requires local retained-source exploration"
     );
+    report.stage = "input";
     let format = detect_regular_file_format(input)?;
     if !matches!(
         format,
@@ -1077,8 +1130,9 @@ pub fn rehearse_video(input: &Path) -> anyhow::Result<RehearsalResult> {
             | FormatKind::Webm
             | FormatKind::Unknown
     ) {
-        return Ok(RehearsalResult::new("excluded"));
+        return Ok("excluded");
     }
+    report.stage = "staging";
     let workspace = foundation::media_conversion_gate::private_media_tempdir("pemia-trial-")?;
     let stage = |path: &Path, extension: &str| -> anyhow::Result<PathBuf> {
         let observed = FinalInputObservation::capture(path)?;
@@ -1088,19 +1142,21 @@ pub fn rehearse_video(input: &Path) -> anyhow::Result<RehearsalResult> {
         file.persist_noclobber(&dest)?;
         Ok(dest)
     };
+    report.stage = "companions";
     let sidecars = foundation::metadata::find_xmp_and_aae(input)?;
     if !foundation::live_photo::find_live_companions(input)?.is_empty() {
-        return Ok(RehearsalResult::new("paired"));
+        return Ok("paired");
     }
     if let Some(xmp) = sidecars.xmp {
         if foundation::metadata::xmp_has_other_source(input, &xmp)? {
-            return Ok(RehearsalResult::new("ambiguous"));
+            return Ok("ambiguous");
         }
         stage(&xmp, "xmp")?;
     }
     if let Some(aae) = sidecars.aae {
         stage(&aae, "aae")?;
     }
+    report.stage = "staging";
     let source = stage(input, format.canonical_extension().unwrap_or("bin"))?;
     anyhow::ensure!(
         detect_regular_file_format(&source)? == format,
@@ -1123,16 +1179,20 @@ pub fn rehearse_video(input: &Path) -> anyhow::Result<RehearsalResult> {
         child_threads: 2,
         ..ConversionConfig::default()
     };
-    let mut report = RehearsalResult::new("retained");
+    report.stage = "admission";
     let output = foundation::progress_mode::with_deferred_skip_reporting(|| {
-        convert_inner(&source, &config, None, Some(&mut report))
+        convert_inner(&source, &config, None, Some(report))
     })?;
+    report.stage = "cleanup";
     workspace.close()?;
     Ok(match output.outcome() {
-        Outcome::Converted => RehearsalResult::new("candidate"),
-        Outcome::Ignored => RehearsalResult::new("excluded"),
-        Outcome::Skipped => report,
-        Outcome::Failed => RehearsalResult::new("error"),
+        Outcome::Converted => "candidate",
+        Outcome::Ignored => "excluded",
+        Outcome::Skipped => report.status,
+        Outcome::Failed => {
+            report.reason = Some("conversion");
+            "error"
+        }
     })
 }
 
@@ -1140,7 +1200,7 @@ fn convert_inner(
     input: &Path,
     config: &ConversionConfig,
     cache: Option<&AnalysisCache>,
-    rehearsal: Option<&mut RehearsalResult>,
+    mut rehearsal: Option<&mut RehearsalResult>,
 ) -> Result<ConversionOutput> {
     use foundation::delivery_codec_strategy::{FastVidOriginal, OriginalProbe, probe_original};
     use foundation::image_detection::DetectedFormat;
@@ -1298,7 +1358,28 @@ fn convert_inner(
     })? {
         return keep_original("Legacy HEVC MOV retained without transcoding");
     }
-    let mut detection = crate::detection_api::detect_video_with_cache(input, cache)?;
+    if let Some(report) = &mut rehearsal {
+        report.stage = "probe";
+    }
+    let mut detection =
+        crate::detection_api::detect_video_with_cache(input, cache).map_err(|error| {
+            if rehearsing {
+                return VidQualityError::Other(anyhow::Error::new(error));
+            }
+            VidQualityError::from(error)
+        })?;
+    if let Some(report) = &mut rehearsal {
+        report.stage = "presentation_check";
+        let codec = match detection.codec {
+            crate::detection_api::DetectedCodec::Unknown(_) => "other",
+            _ => detection.codec.as_str(),
+        };
+        report.media = Some(serde_json::json!({
+            "codec": codec, "width": detection.width, "height": detection.height,
+            "depth": detection.bit_depth, "frames": detection.frame_count,
+            "audio": detection.flags.streams.has_audio, "hdr": detection.is_hdr(),
+        }));
+    }
 
     // Return on verified stills before any cached video probe can promote them.
     match &detected_input_format {
@@ -1581,6 +1662,9 @@ fn convert_inner(
     }
     if detection.flags.hdr.is_dolby_vision && !foundation::is_dovi_tool_available() {
         if rehearsing && config.codec == SelectedCodec::Hevc {
+            if let Some(report) = &mut rehearsal {
+                report.stage = "tool_missing";
+            }
             return Err(VidQualityError::ConversionError(
                 "Dolby Vision dynamic metadata tool unavailable".into(),
             ));
@@ -1589,6 +1673,7 @@ fn convert_inner(
     }
     if (detection.is_hdr() && config.codec != SelectedCodec::Hevc)
         || (detection.should_preserve_high_bit_depth()
+            && !rehearsing
             && should_delegate_to_animated_mp4_matched(input, &detection)?)
     {
         return keep_original(
@@ -1708,7 +1793,7 @@ fn convert_inner(
                 "This route can change samples. Lossy encoding requires explicit consent and retained sources",
             );
         }
-        if should_delegate_to_animated_mp4_matched(input, &detection)? {
+        if !rehearsing && should_delegate_to_animated_mp4_matched(input, &detection)? {
             return keep_original(
                 "Animated preprocessing cannot prove exact samples and timing. Original retained",
             );
@@ -1740,6 +1825,9 @@ fn convert_inner(
         return ignored_static_output(input, "Only lossy movie candidates are rehearsed", None);
     }
 
+    if let Some(report) = &mut rehearsal {
+        report.stage = "prepare";
+    }
     let removal_input = config
         .should_delete_original()
         .then(|| foundation::pipeline::verification::FinalInputObservation::capture(input))
@@ -1843,7 +1931,8 @@ fn convert_inner(
                     config.codec.as_str().to_uppercase()
                 ),
             );
-            if should_delegate_to_animated_mp4_matched(input, &detection)? {
+            // The disposable input was already checked before search.
+            if !rehearsing && should_delegate_to_animated_mp4_matched(input, &detection)? {
                 foundation::media_conversion_gate::delivery_pipeline_batch_audit(
                     "animated_mkv_lossless_route",
                     format!(
@@ -1955,7 +2044,7 @@ fn convert_inner(
         | TargetVideoFormat::Av1Mp4
         | TargetVideoFormat::Av2Mp4
         | TargetVideoFormat::VvcMp4 => {
-            if should_delegate_to_animated_mp4_matched(input, &detection)? {
+            if !rehearsing && should_delegate_to_animated_mp4_matched(input, &detection)? {
                 let convert_options = convert_options_from_config(config);
                 if !config.explore_smaller() && !config.match_quality() {
                     foundation::media_conversion_gate::delivery_pipeline_batch_audit(
@@ -2171,17 +2260,30 @@ fn convert_inner(
                 },
                 preset: explore_preset,
             };
-            let explore_result = if rehearsal.is_some() {
+            let explore_result = if let Some(report) = &mut rehearsal {
                 use foundation::video_explorer::VideoEncoder;
-                request.rehearse(if config.codec == SelectedCodec::Av1 {
+                use foundation::video_explorer::gpu_coarse_search::TrialStage;
+                let encoder = if config.codec == SelectedCodec::Av1 {
                     VideoEncoder::Av1
                 } else {
                     VideoEncoder::Hevc
-                })
+                };
+                request
+                    .rehearse(encoder, &mut report.comparison)
+                    .inspect_err(|error| {
+                        report.stage = match error.downcast_ref::<TrialStage>() {
+                            Some(TrialStage::Encode) => "encode",
+                            Some(TrialStage::Verify) => "quality_check",
+                            None => "prepare",
+                        };
+                    })
+                    .map_err(VidQualityError::Other)
             } else {
-                config.codec.explore_with_gpu(&request)
-            }
-            .map_err(|e| VidQualityError::ConversionError(e.to_string()))?;
+                config
+                    .codec
+                    .explore_with_gpu(&request)
+                    .map_err(|e| VidQualityError::ConversionError(e.to_string()))
+            }?;
 
             for log_line in &explore_result.log {
                 foundation::log_detail!(log_line);
@@ -2205,6 +2307,7 @@ fn convert_inner(
                     report.status = if decision.failed
                         || explore_result.enhanced_verify_fail_reason.is_some()
                     {
+                        report.reason = Some("quality_check");
                         "error"
                     } else if explore_result.measured_quality_rejection() {
                         report.reason = explore_result.quality_rejection_code;
@@ -2358,6 +2461,9 @@ fn convert_inner(
         }
     };
 
+    if let Some(report) = &mut rehearsal {
+        report.stage = "delivery_check";
+    }
     // Verify temp file exists before commit
     if !temp_path.try_exists()? {
         foundation::media_conversion_gate::delivery_api_path_fallback_audit(

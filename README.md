@@ -39,7 +39,9 @@ When a GIF already has XMP, Pemia merges the visible fields and stores the two o
 
 ## Check the result
 
-For a diagnostic run, enable developer mode and choose **Advanced VID → Output folder**. Allow lossy re-encoding, leave preview and source deletion off and choose **Quick check**. It tests one candidate per eligible movie on temporary copies. The report groups measured rejections by the first failed check, including color, detail, banding or final size. It counts incomplete measurements as errors. A rejected trial can still succeed in a full search. Quick check never publishes a file, writes to Photos or authorizes cleanup.
+For a diagnostic run, enable developer mode and choose **Advanced VID → Output folder**. Allow lossy re-encoding, leave preview and source deletion off and choose **Quick check**. Pemia tests an eligible movie on a temporary copy. If the first candidate shrinks the media but fails a measured quality check, Pemia can try one higher-quality setting. Both trials use the same requirements. A full search may still succeed when both trials fail.
+
+The report separates quality and size rejections from errors such as incomplete measurements. The app saves a private, anonymous record for each error so diagnostics survive temporary file cleanup. Quick check never publishes media, writes to Photos or authorizes source deletion.
 
 For an independent check, enable **Developer window** in **Settings → General** with developer mode on. Choose **Window → Show Developer Window** to open it or retrieve a hidden report. Select a video or folder there, allow lossy re-encoding and choose **Quick check**. A foreground job waits for the current trial file, then gets priority. The diagnostic resumes on its next pending file. Hiding keeps it running. Disabling the feature stops it after the current file.
 

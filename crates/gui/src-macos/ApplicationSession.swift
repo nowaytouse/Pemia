@@ -117,6 +117,12 @@ final class ApplicationSession {
         return coordination
     }
 
+    static func rehearsalErrors() throws -> URL {
+        let folder = try coordinationDirectory().deletingLastPathComponent().appendingPathComponent("rehearsal-errors", isDirectory: true)
+        try ensureDirectory(folder, privateMode: true)
+        return folder
+    }
+
     private static func ensureDirectory(_ directory: URL, privateMode: Bool, allowExisting: Bool = true) throws {
         if Darwin.mkdir(directory.path, 0o700) != 0 {
             guard allowExisting, errno == EEXIST else {

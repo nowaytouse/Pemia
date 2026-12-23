@@ -414,18 +414,23 @@ pub(crate) fn align_staged_presentation(source: &Path, candidate: &Path) -> io::
 /// # Returns
 /// `JSON` output from `FFprobe`, or `FFprobeError` if execution fails
 fn run_ffprobe_json(path: &Path) -> Result<serde_json::Value, FFprobeError> {
-    let mut output = run_ffprobe_command(&mut presentation_command(path, true), path, "json")?;
+    let run = |groups, query| {
+        let tool = crate::common_utils::checked_tool_path(crate::constants::TOOL_FFPROBE)
+            .ok_or_else(|| {
+                FFprobeError::ToolNotFound(
+                    crate::infra::static_logs::messages::MSG_PROBE_TOOL_MISSING.to_string(),
+                )
+            })?;
+        run_ffprobe_command(&mut presentation_command(path, groups, &tool), path, query)
+    };
+    let mut output = run(true, "json")?;
     // Older ffprobe releases lack group inventory. Only retry that exact option error.
     if !output.status.success()
         && output.stderr.contains("show_stream_groups")
         && (output.stderr.contains("Option not found")
             || output.stderr.contains("Unrecognized option"))
     {
-        output = run_ffprobe_command(
-            &mut presentation_command(path, false),
-            path,
-            "json without stream groups",
-        )?;
+        output = run(false, "json without stream groups")?;
     }
 
     if !output.status.success() {
@@ -616,7 +621,7 @@ fn vp8_frame_evidence(json: &serde_json::Value) -> Result<(u64, Option<String>),
     Ok((count, corrected_end))
 }
 
-fn presentation_command(path: &Path, groups: bool) -> Command {
+fn presentation_command(path: &Path, groups: bool, tool: &Path) -> Command {
     let mut command = crate::ffmpeg_builder::FfprobeBuilder::new();
     command
         .input(path)
@@ -635,7 +640,7 @@ fn presentation_command(path: &Path, groups: bool) -> Command {
     if groups {
         command.arg("-show_stream_groups");
     }
-    command.build()
+    command.build_command(Command::new(tool))
 }
 
 fn exact_single_frame_video_duration(json: &serde_json::Value) -> Result<f64, String> {
@@ -1208,9 +1213,6 @@ fn parse_u64_string_field(value: &serde_json::Value) -> Option<u64> {
 /// probe fails).
 #[must_use]
 pub fn video_stream_frame_counts(path: &Path) -> Vec<u64> {
-    if !is_ffprobe_available() {
-        return Vec::new();
-    }
     let Ok(json) = run_ffprobe_json(path) else {
         return Vec::new();
     };
@@ -1828,12 +1830,6 @@ pub(crate) fn probe_presentation(
 fn probe_inventory(
     path: &Path,
 ) -> Result<(FFprobeResult, Option<&'static str>, serde_json::Value), FFprobeError> {
-    if !is_ffprobe_available() {
-        return Err(FFprobeError::ToolNotFound(
-            crate::infra::static_logs::messages::MSG_PROBE_TOOL_MISSING.to_string(),
-        ));
-    }
-
     validate_probe_target(path)?;
     let json = run_ffprobe_json(path)?;
     let ProbeFormatInfo {
@@ -1858,6 +1854,7 @@ fn probe_inventory(
     let hdr = extract_hdr_side_data(&json);
     let audio = extract_audio_stream_fields(streams);
     let subtitles = extract_subtitle_stream_fields(streams);
+    let (frame_types, pts_deltas, pkt_sizes) = video_sample(&json, video_stream);
 
     let mut result = FFprobeResult {
         format_name,
@@ -1892,9 +1889,9 @@ fn probe_inventory(
         loop_count: json
             .get("format")
             .and_then(|format| extract_loop_count(path, format)),
-        frame_types: extract_frame_types(&json),
-        pts_deltas: extract_pts_deltas(&json),
-        pkt_sizes: extract_pkt_sizes(&json),
+        frame_types,
+        pts_deltas,
+        pkt_sizes,
         mv_magnitudes: Vec::new(),
     };
 
@@ -2186,40 +2183,7 @@ fn extract_loop_count(path: &Path, format: &serde_json::Value) -> Option<u16> {
     None
 }
 
-/// Extracts frame picture types from `FFprobe` frame data.
-///
-/// Parses the frames array to collect picture type characters
-/// (I, P, B frames) for analysis of video compression patterns.
-///
-/// # Arguments
-/// * `json` - The `JSON` response from `FFprobe` containing frame data
-///
-/// # Returns
-/// Vector of picture type characters
-fn extract_frame_types(json: &serde_json::Value) -> Vec<char> {
-    let mut types = Vec::new();
-    if let Some(frames) = json["frames"].as_array() {
-        for frame in frames {
-            if let Some(pict_type) = frame["pict_type"].as_str()
-                && let Some(first_char) = pict_type.chars().next()
-            {
-                types.push(first_char);
-            }
-        }
-    }
-    types
-}
-
-/// Extracts PTS (Presentation Timestamp) deltas from frame data.
-///
-/// Calculates the time differences between consecutive frames
-/// to analyze frame timing patterns and detect variable frame rates.
-///
-/// # Arguments
-/// * `json` - The `JSON` response from `FFprobe` containing frame data
-///
-/// # Returns
-/// Vector of time deltas between consecutive frames
+// Older probes may supply only decimal timestamps.
 fn frame_pts_seconds(frame: &serde_json::Value) -> Option<f64> {
     for key in [
         "pkt_pts_time",
@@ -2238,36 +2202,41 @@ fn frame_pts_seconds(frame: &serde_json::Value) -> Option<f64> {
     None
 }
 
-fn extract_pts_deltas(json: &serde_json::Value) -> Vec<f64> {
+// Only the selected picture track shares this clock. Subtract integer ticks
+// before converting to seconds, even for very large presentation timestamps.
+fn video_sample(
+    json: &serde_json::Value,
+    video: &serde_json::Value,
+) -> (Vec<char>, Vec<f64>, Vec<u64>) {
+    let tick = video["time_base"]
+        .as_str()
+        .and_then(|v| parse_frame_rate(v).ok())
+        .filter(|v| *v > 0.0);
+    let mut types = Vec::new();
     let mut deltas = Vec::new();
-    let mut last_pts: Option<f64> = None;
-    if let Some(frames) = json["frames"].as_array() {
-        for frame in frames {
-            if let Some(pts) = frame_pts_seconds(frame) {
-                if let Some(last) = last_pts {
-                    deltas.push((pts - last).abs());
-                }
-                last_pts = Some(pts);
-            }
-        }
-    }
-    deltas
-}
-
-/// Extracts packet sizes from frame data.
-///
-/// Parses the frames array to collect packet sizes for each frame.
-/// Used to analyze data size patterns and compression efficiency.
-///
-/// # Arguments
-/// * `json` - The `JSON` response from `FFprobe` containing frame data
-///
-/// # Returns
-/// Vector of packet sizes in bytes
-fn extract_pkt_sizes(json: &serde_json::Value) -> Vec<u64> {
     let mut sizes = Vec::new();
+    let mut previous: Option<&serde_json::Value> = None;
     if let Some(frames) = json["frames"].as_array() {
-        for frame in frames {
+        for frame in frames
+            .iter()
+            .filter(|f| f["stream_index"] == video["index"])
+        {
+            if let Some(kind) = frame["pict_type"].as_str().and_then(|s| s.chars().next()) {
+                types.push(kind);
+            }
+            if let Some(last) = previous.replace(frame) {
+                let delta = match (last["pts"].as_i64(), frame["pts"].as_i64(), tick) {
+                    (Some(a), Some(b), Some(scale)) => b
+                        .checked_sub(a)
+                        .map(|d| crate::numeric_cast::i64_to_f64(d) * scale),
+                    _ => frame_pts_seconds(last)
+                        .zip(frame_pts_seconds(frame))
+                        .map(|(a, b)| b - a),
+                };
+                if let Some(d) = delta.filter(|d| d.is_finite() && *d > 0.0) {
+                    deltas.push(d);
+                }
+            }
             if let Some(size_str) = frame["pkt_size"].as_str() {
                 match size_str.parse::<u64>() {
                     Ok(size) => sizes.push(size),
@@ -2281,7 +2250,7 @@ fn extract_pkt_sizes(json: &serde_json::Value) -> Vec<u64> {
             }
         }
     }
-    sizes
+    (types, deltas, sizes)
 }
 
 pub(crate) fn dolby_vision_tag(tag: Option<&str>) -> bool {
@@ -2760,6 +2729,7 @@ fn presentation_reason_with_display(
         == Some(crate::numeric_cast::usize_to_u64(remaining));
     let reorder = video["has_b_frames"].as_u64().unwrap_or_default();
     let mut previous_pts: Option<i64> = None;
+    let mut previous_end: Option<i64> = None;
     let mut shortest = i64::MAX;
     let mut longest = 0;
     for item in std::iter::once(video).chain(json["frames"].as_array().into_iter().flatten()) {
@@ -2775,8 +2745,20 @@ fn presentation_reason_with_display(
         if !std::ptr::eq(item, video) {
             remaining = remaining.saturating_sub(1);
         }
-        if (complete || crate::numeric_cast::usize_to_u64(remaining) >= reorder)
-            && let Some(pts) = item["pts"].as_i64()
+        let sampled_pts = item["pts"]
+            .as_i64()
+            .filter(|_| complete || crate::numeric_cast::usize_to_u64(remaining) >= reorder);
+        if let Some(pts) = sampled_pts {
+            // Mirror Track::observe even when the stream header reports zero.
+            if previous_pts.is_none() && pts != 0 {
+                return Some(VIDEO_OFFSET);
+            }
+            if previous_end.is_some_and(|end| pts.abs_diff(end) > 1) {
+                return Some(INVALID_STEPS);
+            }
+            previous_end = item["duration"].as_i64().and_then(|d| pts.checked_add(d));
+        }
+        if let Some(pts) = sampled_pts
             && let Some(previous) = previous_pts.replace(pts)
         {
             let delta = pts.saturating_sub(previous);
@@ -4034,7 +4016,7 @@ mod tests {
                 {"pict_type": "I"}
             ]
         });
-        let types = extract_frame_types(&json);
+        let (types, _, _) = video_sample(&json, &serde_json::Value::Null);
         assert_eq!(types, vec!['I', 'P', 'B', 'I']);
     }
 
@@ -4048,11 +4030,33 @@ mod tests {
                 {"pkt_pts_time": "0.12"}
             ]
         });
-        let deltas = extract_pts_deltas(&json);
+        let (_, deltas, _) = video_sample(&json, &serde_json::Value::Null);
         assert_eq!(deltas.len(), 3);
         for delta in &deltas {
             assert!((delta - 0.04).abs() < 0.001_f64);
         }
+    }
+
+    #[test]
+    fn video_sample_uses_selected_stream_ticks_without_bridging_missing_pts() {
+        use serde_json::json;
+        let video = json!({"index":1,"time_base":"1/30000"});
+        let start = 1_i64 << 60;
+        let sample = json!({"frames":[
+            {"stream_index":1,"pts":start,"pkt_size":"9","pict_type":"I"},
+            {"stream_index":0,"pts":1024,"pkt_size":"123"},
+            {"stream_index":1,"pts":start+1001,"pkt_size":"2","pict_type":"P"},
+            {"stream_index":2,"pts":0,"pkt_size":"999","pict_type":"I"},
+            {"stream_index":1,"pts":start+2002,"pkt_size":"3"},
+            {"stream_index":1,"pts":start+3003,"pkt_size":"4"},
+            {"stream_index":1},{"stream_index":1,"pts":start+5005},
+            {"stream_index":1,"pts":start+4004}
+        ]});
+        let (types, deltas, sizes) = video_sample(&sample, &video);
+        assert_eq!(types, ['I', 'P']);
+        assert_eq!(sizes, [9, 2, 3, 4]);
+        assert_eq!(deltas.len(), 3);
+        assert!(deltas.iter().all(|d| (d - 1001.0 / 30000.0).abs() < 1e-12));
     }
 
     #[test]
@@ -4064,7 +4068,7 @@ mod tests {
                 {"pkt_size": "512"}
             ]
         });
-        let sizes = extract_pkt_sizes(&json);
+        let (_, _, sizes) = video_sample(&json, &serde_json::Value::Null);
         assert_eq!(sizes, vec![1024, 2048, 512]);
     }
 
@@ -4360,7 +4364,10 @@ mod tests {
     #[test]
     fn special_media_inventory_options_precede_filename_boundary() {
         for groups in [true, false] {
-            let command = super::presentation_command(std::path::Path::new("test.mov"), groups);
+            let tool = std::path::Path::new("selected-ffprobe");
+            let command =
+                super::presentation_command(std::path::Path::new("test.mov"), groups, tool);
+            assert_eq!(command.get_program(), tool);
             let args = command.get_args().collect::<Vec<_>>();
             let split = args
                 .iter()
@@ -4924,6 +4931,29 @@ mod special_media_scope {
         inventory["streams"][1]["profile"] = json!("LC");
         inventory["streams"][1]["start_pts"] = json!(4800);
         assert!(presentation_reason(&inventory).unwrap().contains("offset"));
+    }
+
+    #[test]
+    fn sampled_decoded_origins_and_video_gaps_must_match_the_final_clock() {
+        let mut probe = json!({"streams":[
+            {"codec_type":"video","index":0,"start_pts":0},
+            {"codec_type":"audio","index":1,"start_pts":0,"codec_name":"aac"}
+        ],"frames":[
+            {"stream_index":0,"pts":0,"duration":40},
+            {"stream_index":1,"pts":0},
+            {"stream_index":0,"pts":41,"duration":40}
+        ]});
+        assert_eq!(presentation_reason(&probe), None);
+        probe["frames"][1]["pts"] = json!(1);
+        assert_eq!(presentation_reason(&probe), Some(AUDIO_OFFSET));
+        probe["frames"][1]["pts"] = json!(0);
+        probe["frames"][0]["pts"] = json!(1);
+        assert_eq!(presentation_reason(&probe), Some(VIDEO_OFFSET));
+        probe["frames"][0]["pts"] = json!(0);
+        for pts in [38, 42] {
+            probe["frames"][2]["pts"] = json!(pts);
+            assert_eq!(presentation_reason(&probe), Some(INVALID_STEPS));
+        }
     }
 
     #[test]

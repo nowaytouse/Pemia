@@ -4694,7 +4694,7 @@ private enum HistoryStore {
 
 private enum HistoryParseError: Error { case invalid }
 
-private final class HistoryDiagnosticStaging {
+final class HistoryDiagnosticStaging {
     private let directory: Int32
     private let parent: URL
     private let temporaryName: String

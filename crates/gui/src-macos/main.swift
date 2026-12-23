@@ -2087,6 +2087,13 @@ private final class PreflightQuery: @unchecked Sendable {
         lock.unlock()
         guard !wasCancelled else { throw HostError(message: localized("preflight.cancelled")) }
         guard !capture.exceeded else { throw HostError(message: localized("preflight.too_large")) }
+        if arguments.first == "--vid-rehearsal" {
+            let failed = capture.data.starts(with: "PEMIA_REHEARSAL=error\n".utf8)
+            guard child.terminationReason == .exit, child.terminationStatus == (failed ? 1 : 0) else {
+                throw RehearsalResult.WorkerExit(code: child.terminationStatus, signal: child.terminationReason == .uncaughtSignal)
+            }
+            return capture.data
+        }
         guard child.terminationReason == .exit, acceptedExitCodes.contains(child.terminationStatus) else {
             let detail = String(decoding: capture.data.prefix(8192), as: UTF8.self)
             throw HostError(message: detail.isEmpty ? localized("settings.backend_failed", child.terminationStatus) : detail)
@@ -2098,27 +2105,103 @@ private final class PreflightQuery: @unchecked Sendable {
 private enum RehearsalResult: String, CaseIterable {
     case candidate, quality, size, retained, paired, ambiguous, excluded, error, busy
 
-    static func read(_ data: Data) -> (status: Self, detailKey: String?) {
+    private static let qualityReasons = ["color_shift", "detail_loss", "ramp_steps", "vmaf_low", "vmaf_dips",
+                                  "chroma_low", "contour", "added_banding", "banding", "peer_low"]
+    private static let stages = ["settings", "input", "staging", "companions", "admission", "probe",
+                                 "presentation_check", "prepare", "encode", "quality_check", "delivery_check",
+                                 "cleanup", "conversion", "coordination", "tool_missing", "probe_execution", "probe_data"]
+    private static let movie = ["movie_aac_config_sample", "movie_aac_packet", "movie_hevc_qp",
+                                "movie_audio_decode", "movie_video_decode", "movie_container"]
+
+    struct WorkerExit: Error { let code: Int32; let signal: Bool }
+
+    // Decode and encode a closed set of fields. Never save a process's raw output.
+    struct Evidence: Codable {
+        struct Media: Codable {
+            let codec: String
+            let width, height, depth, frames: UInt64?
+            let audio, hdr: Bool
+        }
+        struct Comparison: Codable {
+            let first, second: Double
+            let reason: String
+        }
+        let media: Media?
+        let comparison: Comparison?
+        let toolExit: Int32?
+
+        var valid: Bool {
+            if let media, !["FFV1", "H.264", "H.265", "VP9", "AV1", "AV2", "H.266/VVC", "ProRes",
+                            "DNxHD/DNxHR", "MJPEG", "Uncompressed", "HuffYUV", "UTVideo", "VP8", "MPEG-4",
+                            "MPEG-2", "MPEG-1", "VC-1", "Theora", "Dirac", "MagicYUV", "Lagarith",
+                            "QuickTime Animation (RLE)", "other"].contains(media.codec) { return false }
+            guard let pair = comparison else { return true }
+            return qualityReasons.contains(pair.reason) && pair.first <= 63 && pair.first > pair.second && pair.second >= 0
+        }
+    }
+
+    struct Receipt {
+        let status: RehearsalResult
+        var detailKey: String?
+        var evidence: Evidence?
+        var worker: WorkerExit?
+
+        func saveError(in directory: URL, run: UUID, ordinal: Int, environment: [String: String]) throws -> URL {
+            struct Diagnostic: Encodable {
+                let version: String, ordinal: Int, reason: String, encoder: String
+                let quality: [String: Double]?
+                let workerExit: Int32?, signal: Bool?, evidence: Evidence?
+            }
+            guard status == .error, let detailKey else { throw CocoaError(.fileWriteUnknown) }
+            let quality = environment["PEMIA_ADVANCED_VIDEO_QUALITY"].flatMap {
+                try? JSONDecoder().decode([String: Double].self, from: Data($0.utf8))
+            }?.filter { ["vmaf", "psnr", "cambi", "ssim"].contains($0.key) }
+            let record = Diagnostic(version: appVersion, ordinal: ordinal, reason: detailKey,
+                                    encoder: environment["PEMIA_ADVANCED_AV1"] == "1" ? "AV1" : "HEVC",
+                                    quality: quality, workerExit: worker?.code, signal: worker?.signal, evidence: evidence)
+            let url = directory.appendingPathComponent("\(run.uuidString)-\(ordinal).json")
+            try HistoryDiagnosticStaging.prepare(JSONEncoder().encode(record), destination: url).publish()
+            return url
+        }
+    }
+
+    static func read(_ data: Data) -> Receipt {
+        let invalid = Receipt(status: .error, detailKey: "rehearse.failure.invalid")
         let prefix = "PEMIA_REHEARSAL="
         let detail = "PEMIA_REHEARSAL_REASON="
-        let lines = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline)
-        let markers = lines.filter { $0.hasPrefix(prefix) }
-        let reasons = lines.filter { $0.hasPrefix(detail) }
-        guard markers.count == 1, reasons.count <= 1,
-              let status = Self(rawValue: String(markers[0].dropFirst(prefix.count))) else { return (.error, nil) }
-        if status == .busy { return (lines.count == 1 ? .busy : .error, nil) }
-        guard let reason = reasons.first?.dropFirst(detail.count) else { return (status, nil) }
-        // Never show arbitrary subprocess text, paths or identifiers in the report.
-        switch status {
-        case .quality where ["color_shift", "detail_loss", "ramp_steps", "vmaf_low", "vmaf_dips",
-                             "chroma_low", "contour", "added_banding", "banding", "peer_low"].contains(String(reason)):
-            return (status, "history.candidates.reason." + reason)
-        case .retained where ["audio_offset", "video_offset", "frame_timing", "vp_evidence",
-                              "frame_count", "presentation", "strategy"].contains(String(reason)),
-             .size where reason == "final_size":
-            return (status, "rehearse." + reason)
-        default: return (.error, nil)
+        let payload = "PEMIA_REHEARSAL_EVIDENCE="
+        guard data.count <= 4096, let text = String(data: data, encoding: .utf8) else { return invalid }
+        let lines = text.split(whereSeparator: \.isNewline)
+        guard let first = lines.first, first.hasPrefix(prefix),
+              let status = Self(rawValue: String(first.dropFirst(prefix.count))) else { return invalid }
+        var rest = lines.dropFirst()
+        var receipt = Receipt(status: status)
+        if let line = rest.first, line.hasPrefix(detail) {
+            let reason = String(line.dropFirst(detail.count))
+            switch status {
+            case .quality where qualityReasons.contains(reason):
+                receipt.detailKey = "history.candidates.reason." + reason
+            case .retained where ["audio_offset", "video_offset", "frame_timing", "vp_evidence",
+                                  "frame_count", "presentation", "strategy"].contains(reason),
+                 .size where reason == "final_size":
+                receipt.detailKey = "rehearse." + reason
+            case .error where stages.contains(reason):
+                receipt.detailKey = "rehearse.failure." + reason
+            case .error where movie.contains(reason):
+                receipt.detailKey = "history.file_failure.reason." + reason
+            default: return invalid
+            }
+            rest = rest.dropFirst()
         }
+        if let line = rest.first {
+            guard rest.count == 1, line.hasPrefix(payload), [.candidate, .size, .quality, .retained, .error].contains(status),
+                  let evidence = try? JSONDecoder().decode(Evidence.self, from: Data(line.dropFirst(payload.count).utf8)),
+                  evidence.valid, status == .error || (evidence.comparison != nil && evidence.toolExit == nil)
+            else { return invalid }
+            receipt.evidence = evidence
+        }
+        if status == .error && receipt.detailKey == nil { return invalid }
+        return receipt
     }
 
     static func selfTest() throws {
@@ -2132,6 +2215,18 @@ private enum RehearsalResult: String, CaseIterable {
         guard inputs.map({ $0.lastPathComponent }) == ["a.mp4", "b.mov"] else {
             throw HostError(message: "Rehearsal input enumeration mismatch")
         }
+        let header = "PEMIA_REHEARSAL=error\nPEMIA_REHEARSAL_REASON=encode\nPEMIA_REHEARSAL_EVIDENCE="
+        let payload = #"{"toolExit":9,"comparison":{"reason":"detail_loss","first":22,"second":19},"path":"canary"}"#
+        let receipt = read(Data((header + payload).utf8))
+        let saved = try receipt.saveError(in: samples, run: UUID(), ordinal: 2,
+                                         environment: ["PEMIA_ADVANCED_VIDEO_QUALITY": #"{"vmaf":90,"canary":7}"#])
+        let content = try String(contentsOf: saved, encoding: .utf8)
+        let mode = try FileManager.default.attributesOfItem(atPath: saved.path)[.posixPermissions] as? NSNumber
+        guard receipt.detailKey == "rehearse.failure.encode", receipt.evidence?.comparison?.second == 19,
+              mode?.intValue == 0o600, content.contains("detail_loss"), content.contains("vmaf"), !content.contains("canary"),
+              read(Data((header + payload.replacingOccurrences(of: "detail_loss", with: "canary")).utf8)).detailKey == "rehearse.failure.invalid",
+              read(Data("PEMIA_REHEARSAL=error\nPEMIA_REHEARSAL_REASON=canary".utf8)).detailKey == "rehearse.failure.invalid"
+        else { throw HostError(message: "Invalid or identifying rehearsal fault record") }
     }
 
     static func inputs(_ paths: [String]) throws -> [URL] {
@@ -12158,6 +12253,8 @@ private final class AppController: NSObject, NSWindowDelegate {
         rehearsal = Task { @MainActor in
             let files = try? await Task.detached(priority: .utility) { try RehearsalResult.inputs(paths) }.value
             var counts: [RehearsalResult: Int] = [:]
+            let run = UUID()
+            var comparisons = 0, recovered = 0, saved = 0
             var coordinationFailed = false
             var reasons: [RehearsalResult: [String: Int]] = [:]
             bar.isIndeterminate = false
@@ -12186,13 +12283,26 @@ private final class AppController: NSObject, NSWindowDelegate {
                     progress.toolTip = message
                     bar.setAccessibilityLabel(message)
                     let started = ProcessInfo.processInfo.systemUptime
-                    let (status, detail) = await Task.detached(priority: .utility) { () -> (RehearsalResult, String?) in
-                        guard let data = try? query.run(binary, arguments: ["--vid-rehearsal", file.path],
-                                                       environment: environment, timeout: nil, jsonOnly: true) else {
-                            return (.error, nil)
+                    let ordinal = index + 1
+                    let (receipt, recorded) = await Task.detached(priority: .utility) {
+                        let result: RehearsalResult.Receipt
+                        do {
+                            let data = try query.run(binary, arguments: ["--vid-rehearsal", file.path],
+                                                     environment: environment, timeout: nil, jsonOnly: true)
+                            result = RehearsalResult.read(data)
+                        } catch {
+                            result = .init(status: .error, detailKey: "rehearse.failure.worker", worker: error as? RehearsalResult.WorkerExit)
                         }
-                        return RehearsalResult.read(data)
+                        let recorded = result.status == .error && (try? result.saveError(in: ApplicationSession.rehearsalErrors(),
+                            run: run, ordinal: ordinal, environment: environment)) != nil
+                        return (result, recorded)
                     }.value
+                    let status = receipt.status
+                    if recorded { saved += 1 }
+                    if receipt.evidence?.comparison != nil {
+                        comparisons += 1
+                        if status == .candidate { recovered += 1 }
+                    }
                     if status == .busy {
                         progress.stringValue = localized("debug.wait_trial")
                         progress.toolTip = progress.stringValue
@@ -12210,7 +12320,7 @@ private final class AppController: NSObject, NSWindowDelegate {
                     }
                     activeTime += ProcessInfo.processInfo.systemUptime - started
                     counts[status, default: 0] += 1
-                    if let detail { reasons[status, default: [:]][detail, default: 0] += 1 }
+                    if let detail = receipt.detailKey { reasons[status, default: [:]][detail, default: 0] += 1 }
                     index += 1
                     bar.doubleValue = Double(index)
                 }
@@ -12231,7 +12341,13 @@ private final class AppController: NSObject, NSWindowDelegate {
                     lines.append("   \(localized(key)) · \(value)")
                 }
                 return lines.joined(separator: "\n")
-            }.joined(separator: "\n") + "\n\n" + localized("rehearse.limits")
+            }.joined(separator: "\n")
+            if comparisons > 0 {
+                report.informativeText += "\n" + localized("rehearse.compared", String(comparisons), String(recovered))
+            }
+            if saved > 0 { report.informativeText += "\n" + localized("rehearse.saved", String(saved)) }
+            if saved < counts[.error, default: 0] { report.informativeText += "\n" + localized("rehearse.unsaved") }
+            report.informativeText += "\n\n" + localized("rehearse.limits")
             if isDebugWindow && (NSApp.isHidden || rehearsalHidden) {
                 hiddenReport = report
             } else {

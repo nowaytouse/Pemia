@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- Advanced VID adds a developer Quick check for one disposable HEVC or AV1 trial per eligible movie. It reports trial results separately and never enables cleanup.
+- Advanced VID Quick check can try a second HEVC or AV1 setting when the first trial shrinks the media but fails a measured quality check. It uses temporary copies, keeps anonymous error records locally and never enables source cleanup.
+- Video preflight now reads frame intervals from the selected video track's integer timestamps, excluding audio packets. It catches decoded start offsets and frame gaps before encoding.
 - An optional developer window can run Quick check visibly or in the background. It yields between files to keep foreground processing exclusive.
 - Full searches can stop measuring an extra retry after a decisive local visual rejection. Finalists still require complete evidence. Preflight now counts decoded frames when the header omits the count. VP8 reports distinguish odd dimensions, inconsistent color and a missing final frame duration.
 

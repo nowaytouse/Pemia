@@ -2244,6 +2244,18 @@ main thread if a trial is in flight. A busy receipt consumes no file and
 contributes no result. Paused and waiting time is excluded from the trial ETA.
 Trial counts stay separate from production history and cannot authorize deletion.
 
+Quick check tries at most two candidates per eligible movie. A measured quality
+rejection with a strictly smaller media payload can trigger one lower CRF, scaled
+to the savings and rounded to a distinct lossy encoder setting. Both attempts
+use the same verification rules. Missing measurements count as errors.
+
+The VID worker returns fixed status and reason codes. For errors or a second
+attempt it can also emit `PEMIA_REHEARSAL_EVIDENCE` with available technical
+properties, a tool exit code and the first rejection and CRF pair. The GUI
+saves one private JSON record per error (mode `0600`) under
+`~/Library/Application Support/Modern Format Boost/rehearsal-errors`.
+Records exclude media, file names, paths, metadata values and raw tool messages.
+
 On Unix, real launcher/IMG/VID processing and the packaged verification,
 collection, XMP merge and Photos import tools acquire one per-user production
 task lease. Internal workers and managed tool subprocesses inherit the same

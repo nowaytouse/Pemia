@@ -727,8 +727,12 @@ impl ToolBuilder for FfprobeBuilder {
 
     /// Construct the `std::process::Command`.
     fn build(&self) -> Command {
-        let mut cmd = self.get_resolved_command();
+        self.build_command(self.get_resolved_command())
+    }
+}
 
+impl FfprobeBuilder {
+    pub(crate) fn build_command(&self, mut cmd: Command) -> Command {
         if self.flags.output.show_streams {
             cmd.arg(constants::FFPROBE_ARG_SHOW_STREAMS);
         }

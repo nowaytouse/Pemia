@@ -194,16 +194,16 @@ pub(super) fn sampled_audio_retention(json: &Value) -> Option<&'static str> {
         let mut track = frames
             .iter()
             .filter(|f| f["stream_index"].as_u64() == Some(index));
-        // The first decoded PTS can precede a zero stream start, even on a different clock.
-        if track
-            .next()
-            .and_then(|f| f["pts"].as_i64())
-            .is_some_and(|pts| pts < 0)
-            && he_preroll_track(json).is_none()
-        {
-            return Some(
-                "Decoded audio preroll starts before zero. Exact timing cannot be verified. Original retained",
-            );
+        // The decoded origin can differ from start_pts in either direction.
+        if let Some(pts) = track.next().and_then(|f| f["pts"].as_i64()) {
+            if pts > 0 {
+                return Some(super::AUDIO_OFFSET);
+            }
+            if pts < 0 && he_preroll_track(json).is_none() {
+                return Some(
+                    "Decoded audio preroll starts before zero. Exact timing cannot be verified. Original retained",
+                );
+            }
         }
         let (Some(rate), Ok(clock)) = (
             super::parse_u64_string_field(&audio["sample_rate"]),
@@ -1594,7 +1594,15 @@ mod tests {
                 .arg(&path)
                 .status()?;
             ensure!(status.success(), "Synthetic AAC fixture generation failed");
-            let (_, _, info) = super::super::probe_inventory(&path)?;
+            let (probe, _, info) = super::super::probe_inventory(&path)?;
+            assert_eq!(probe.pkt_sizes.len(), 24);
+            assert_eq!(probe.pts_deltas.len(), 23);
+            assert!(
+                probe
+                    .pts_deltas
+                    .iter()
+                    .all(|d| (d - 1.0 / 24.0).abs() < 1e-9)
+            );
             Ok((path, info))
         };
         let (source, original) = render(440)?;

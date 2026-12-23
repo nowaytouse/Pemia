@@ -1512,9 +1512,12 @@ pub fn resolve_tool_path(name: &str) -> Option<std::path::PathBuf> {
 /// Check only the executable selected by processing. An absent bound or explicit
 /// selection must not fall through to a different tool on PATH.
 pub(crate) fn selected_tool_is_available(name: &str) -> bool {
-    let Some(path) = resolve_tool_path(name) else {
-        return false;
-    };
+    checked_tool_path(name).is_some()
+}
+
+/// Use the checked executable for this invocation without a second selection.
+pub(crate) fn checked_tool_path(name: &str) -> Option<PathBuf> {
+    let path = resolve_tool_path(name)?;
     if verification_cache_disabled() && crate::runtime_config::IMG_MEDIA_TOOL_NAMES.contains(&name)
     {
         // The selected executable can still exist while one of its dependencies fails.
@@ -1524,11 +1527,13 @@ pub(crate) fn selected_tool_is_available(name: &str) -> bool {
                 &path,
                 format!("{error:#}"),
             );
-            return false;
+            return None;
         }
-        return true;
+        return Some(path);
     }
-    std::path::absolute(path).is_ok_and(|path| which::which(path).is_ok())
+    std::path::absolute(&path)
+        .is_ok_and(|path| which::which(path).is_ok())
+        .then_some(path)
 }
 
 pub(crate) fn resolve_tool_path_with_health(
