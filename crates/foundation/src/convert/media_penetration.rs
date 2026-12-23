@@ -122,19 +122,32 @@ fn parse_lavfi_min_line(line: &str) -> anyhow::Result<Option<f64>> {
         .map_err(|err| anyhow::anyhow!("invalid lavfi min token {min_str:?}: {err}"))
 }
 
-fn parse_frame_count_line(line: &str) -> anyhow::Result<Option<u64>> {
-    let Some(pos) = line.find("frame=") else {
-        return Ok(None);
-    };
-    let Some(part) = line.get(pos + 6..) else {
-        anyhow::bail!("frame count line has no value: {line}");
-    };
-    let count_str =
-        crate::media_conversion_gate::probe_stdout_first_token(part, "media_penetration count");
-    count_str
-        .parse::<u64>()
-        .map(Some)
-        .map_err(|err| anyhow::anyhow!("invalid frame count token {count_str:?}: {err}"))
+// FFmpeg can emit progress=end even on a failed decode. Only the last complete
+// progress record from a clean run can establish the frame count.
+fn completed_frame_count(success: bool, stdout: &[u8], stderr: &[u8]) -> anyhow::Result<u64> {
+    anyhow::ensure!(success, "FFmpeg exited unsuccessfully");
+    anyhow::ensure!(
+        stderr.trim_ascii().is_empty(),
+        "FFmpeg reported decoding errors"
+    );
+    let mut lines = std::str::from_utf8(stdout)?.lines();
+    anyhow::ensure!(
+        lines.next_back() == Some("progress=end"),
+        "incomplete FFmpeg progress"
+    );
+    let mut frames = None;
+    for line in lines {
+        if let Some(value) = line.strip_prefix("frame=") {
+            anyhow::ensure!(frames.is_none(), "duplicate FFmpeg frame count");
+            frames = Some(value.parse::<u64>()?);
+        } else if let Some(state) = line.strip_prefix("progress=") {
+            anyhow::ensure!(state == "continue", "invalid FFmpeg progress record");
+            frames = None;
+        }
+    }
+    frames
+        .filter(|&count| count > 0)
+        .ok_or_else(|| anyhow::anyhow!("missing or empty final FFmpeg frame count"))
 }
 
 /// Penetrating audio detection: decode and analyze actual audio samples.
@@ -378,9 +391,8 @@ fn run_full_decode_transparency(path: &Path) -> PenetrationResult<bool> {
     PenetrationResult::Verified(false)
 }
 
-/// Penetrating frame count detection: decode and count actual frames via ffmpeg
-/// summary. Returns `Verified(count)` with real count, `Skipped` if a concrete
-/// claim is already reasonable.
+/// Decode and count video frames when the declared count is missing or suspicious.
+/// Returns `Failed` when `FFmpeg` cannot prove a complete, error-free decode.
 #[must_use]
 pub fn detect_real_frame_count(
     path: &Path,
@@ -395,11 +407,14 @@ pub fn detect_real_frame_count(
         return PenetrationResult::Skipped;
     }
 
-    // Count frames via ffmpeg's physical output summary.
-    // Using '-fps_mode passthrough' ensures zero frame duplication/dropping, giving
-    // us the absolute physical number of frames as seen by the processing
-    // engine.
+    // The null muxer writes no media bytes, leaving stdout for progress only.
+    // Passthrough avoids duplicating or dropping frames to enforce a frame rate.
     let output = match crate::ffmpeg_builder::FfmpegBuilder::new()
+        .loglevel("error")
+        .input_arg("-xerror")
+        .input_arg("-nostats")
+        .input_arg("-progress")
+        .input_arg("pipe:1")
         .input(path)
         .arg("-map")
         .arg("0:v:0")
@@ -420,61 +435,25 @@ pub fn detect_real_frame_count(
         }
     };
 
-    // FFmpeg's summary (frame= XXXX) is in stderr
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    // Find the last "frame=" entry in the output
-    // Example line: "frame=  123 fps=0.1 q=-0.0 Lsize=N/A time=00:00:05.12
-    // bitrate=N/A speed=4.5x"
-    let mut actual_u64 = None;
-    for line in stderr.lines().rev() {
-        match parse_frame_count_line(line) {
-            Ok(Some(count)) => {
-                actual_u64 = Some(count);
-                break;
-            }
-            Ok(None) => {}
+    let actual =
+        match completed_frame_count(output.status.success(), &output.stdout, &output.stderr) {
+            Ok(count) => count,
             Err(err) => {
-                crate::media_conversion_gate::delivery_intent_path_audit(
-                    "media_penetration_frame_count_parse_failed",
-                    path,
-                    format!("failed to parse frame-count output line {line:?}: {err}"),
-                );
+                emit_stderr(&format!(
+                    "{} Frame count penetration failed: {err} ({})",
+                    crate::modern_ui::symbols::styled_warning_icon(),
+                    output.status
+                ));
                 return PenetrationResult::Failed;
             }
-        }
+        };
+    if let Some(claimed) = claimed_frame_count.filter(|&count| count != actual) {
+        emit_stderr(&format!(
+            "{} Frame count mismatch detected: metadata claimed {claimed}, physical decoded {actual}",
+            crate::modern_ui::symbols::styled_warning_icon(),
+        ));
     }
-
-    if let Some(actual) = actual_u64 {
-        if claimed_frame_count.is_some_and(|claimed| actual != claimed) {
-            emit_stderr(&format!(
-                "{} Frame count mismatch detected: metadata claimed {}, physical decoded {actual}",
-                crate::modern_ui::symbols::styled_warning_icon(),
-                crate::media_conversion_gate::delivery_frame_count_label_u64(
-                    claimed_frame_count,
-                    &format!("penetration mismatch {}", path.display()),
-                )
-            ));
-        }
-        PenetrationResult::Verified(actual)
-    } else {
-        crate::ui_stderr::line(
-            crate::modern_ui::symbols::WARNING,
-            crate::modern_ui::symbols::plain::WARNING,
-            "Frame count penetration failed: ffmpeg produced no 'frame=' summary",
-        );
-        if !output.status.success() {
-            emit_stderr(&format!(
-                "   FFmpeg exit code: {}",
-                crate::media_conversion_gate::process_exit_code_for_context(
-                    output.status.code(),
-                    "ffmpeg_penetration_frame_count",
-                    path.display().to_string(),
-                )
-            ));
-        }
-        PenetrationResult::Failed
-    }
+    PenetrationResult::Verified(actual)
 }
 
 /// Penetrating interlace detection: decodes a short sample and uses the `idet`
@@ -657,11 +636,31 @@ mod tests {
     }
 
     #[test]
-    fn parse_frame_count_line_malformed_returns_error() {
-        let err = parse_frame_count_line("frame= many fps=0.0")
-            .expect_err("malformed frame count must be an error");
+    fn frame_count_uses_only_the_final_progress_record() -> anyhow::Result<()> {
+        let progress = b"frame=3\nfps=5.0\nprogress=continue\nframe=240\nspeed=2x\nprogress=end\n";
+        assert_eq!(completed_frame_count(true, progress, b"")?, 240);
+        Ok(())
+    }
 
-        assert!(err.to_string().contains("many"));
+    #[test]
+    fn frame_count_rejects_failed_decode_even_with_final_progress() {
+        let progress = b"frame=5\nprogress=end\n";
+        assert!(completed_frame_count(false, progress, b"").is_err());
+        assert!(completed_frame_count(true, progress, b"Invalid buffer size\n").is_err());
+    }
+
+    #[test]
+    fn frame_count_rejects_incomplete_or_ambiguous_progress() {
+        for progress in [
+            "frame=3\nprogress=continue\nframe=5\n",
+            "frame=3\nprogress=continue\nprogress=end\n",
+            "frame=3\nprogress=end\nframe=5\n",
+            "frame=3\nframe=5\nprogress=end\n",
+            "frame=many\nprogress=end\n",
+            "frame=0\nprogress=end\n",
+        ] {
+            assert!(completed_frame_count(true, progress.as_bytes(), b"").is_err());
+        }
     }
 
     #[test]
