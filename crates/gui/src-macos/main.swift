@@ -2104,6 +2104,7 @@ private final class PreflightQuery: @unchecked Sendable {
 
 private enum RehearsalResult: String, CaseIterable {
     case candidate, quality, size, retained, paired, ambiguous, excluded, error, busy
+    case sampleClear = "sample_clear", sampleQuality = "sample_quality"
 
     private static let qualityReasons = ["color_shift", "detail_loss", "ramp_steps", "vmaf_low", "vmaf_dips",
                                   "chroma_low", "contour", "added_banding", "banding", "peer_low"]
@@ -2140,6 +2141,7 @@ private enum RehearsalResult: String, CaseIterable {
         let comparison: Comparison?
         let noSaving: Bool?
         let toolExit: Int32?
+        let sampleFrames: Int?
 
         var valid: Bool {
             if let media, !["FFV1", "H.264", "H.265", "VP9", "AV1", "AV2", "H.266/VVC", "ProRes",
@@ -2160,9 +2162,10 @@ private enum RehearsalResult: String, CaseIterable {
         var evidence: Evidence?
         var worker: WorkerExit?
 
-        func saveError(in directory: URL, run: UUID, ordinal: Int, environment: [String: String]) throws -> URL {
+        func saveError(in directory: URL, run: UUID, ordinal: Int, environment: [String: String], sample: Bool = false) throws -> URL {
             struct Diagnostic: Encodable {
                 let version: String, ordinal: Int, reason: String, encoder: String
+                let sample: Bool
                 let quality: [String: Double]?
                 let workerExit: Int32?, signal: Bool?, evidence: Evidence?
             }
@@ -2172,6 +2175,7 @@ private enum RehearsalResult: String, CaseIterable {
             }?.filter { ["vmaf", "psnr", "cambi", "ssim"].contains($0.key) }
             let record = Diagnostic(version: appVersion, ordinal: ordinal, reason: detailKey,
                                     encoder: environment["PEMIA_ADVANCED_AV1"] == "1" ? "AV1" : "HEVC",
+                                    sample: sample,
                                     quality: quality, workerExit: worker?.code, signal: worker?.signal, evidence: evidence)
             let url = directory.appendingPathComponent("\(run.uuidString)-\(ordinal).json")
             try HistoryDiagnosticStaging.prepare(JSONEncoder().encode(record), destination: url).publish()
@@ -2179,7 +2183,7 @@ private enum RehearsalResult: String, CaseIterable {
         }
     }
 
-    static func read(_ data: Data) -> Receipt {
+    static func read(_ data: Data, sample: Bool = false) -> Receipt {
         let invalid = Receipt(status: .error, detailKey: "rehearse.failure.invalid")
         let prefix = "PEMIA_REHEARSAL="
         let detail = "PEMIA_REHEARSAL_REASON="
@@ -2190,10 +2194,12 @@ private enum RehearsalResult: String, CaseIterable {
               let status = Self(rawValue: String(first.dropFirst(prefix.count))) else { return invalid }
         var rest = lines.dropFirst()
         var receipt = Receipt(status: status)
+        let clip = status == .sampleClear || status == .sampleQuality
+        if clip && !sample || sample && [.quality, .candidate, .size].contains(status) { return invalid }
         if let line = rest.first, line.hasPrefix(detail) {
             let reason = String(line.dropFirst(detail.count))
             switch status {
-            case .quality where qualityReasons.contains(reason):
+            case .quality where qualityReasons.contains(reason), .sampleQuality where qualityReasons.contains(reason):
                 receipt.detailKey = "history.candidates.reason." + reason
             case .retained where retentionReasons.contains(reason),
                  .size where reason == "final_size":
@@ -2207,13 +2213,20 @@ private enum RehearsalResult: String, CaseIterable {
             rest = rest.dropFirst()
         }
         if let line = rest.first {
-            guard rest.count == 1, line.hasPrefix(payload), [.candidate, .size, .quality, .retained, .error].contains(status),
+            guard rest.count == 1, line.hasPrefix(payload), clip || [.candidate, .size, .quality, .retained, .error].contains(status),
                   let evidence = try? JSONDecoder().decode(Evidence.self, from: Data(line.dropFirst(payload.count).utf8)),
-                  evidence.valid, evidence.noSaving == nil || status == .quality,
-                  status == .error || (evidence.toolExit == nil && (evidence.comparison != nil || evidence.noSaving == true))
-            else { return invalid }
+                  evidence.valid, !sample || evidence.comparison == nil else { return invalid }
+            if clip {
+                guard let frames = evidence.sampleFrames, (2...12).contains(frames),
+                      evidence.media == nil, evidence.noSaving == nil, evidence.toolExit == nil else { return invalid }
+            } else {
+                guard evidence.sampleFrames == nil, evidence.noSaving == nil || status == .quality,
+                      status == .error || (evidence.toolExit == nil && (evidence.comparison != nil || evidence.noSaving == true))
+                else { return invalid }
+            }
             receipt.evidence = evidence
         }
+        if clip && receipt.evidence == nil || status == .sampleQuality && receipt.detailKey == nil { return invalid }
         if status == .error && receipt.detailKey == nil { return invalid }
         return receipt
     }
@@ -2234,6 +2247,15 @@ private enum RehearsalResult: String, CaseIterable {
         let receipt = read(Data((header + payload).utf8))
         let extended = #"{"comparison":{"reason":"detail_loss","first":22,"second":19,"extra":{"reason":"ramp_steps","crf":14.5}}}"#
         let noSaving = "\nPEMIA_REHEARSAL_EVIDENCE={\"noSaving\":true}"
+        let clip = "PEMIA_REHEARSAL=sample_clear\nPEMIA_REHEARSAL_EVIDENCE={\"sampleFrames\":12}"
+        let flagged = clip.replacingOccurrences(of: "sample_clear", with: "sample_quality\nPEMIA_REHEARSAL_REASON=detail_loss")
+        guard read(Data(clip.utf8), sample: true).status == .sampleClear,
+              read(Data(flagged.utf8), sample: true).status == .sampleQuality,
+              read(Data(clip.utf8)).status == .error,
+              read(Data("PEMIA_REHEARSAL=candidate".utf8), sample: true).status == .error,
+              read(Data("PEMIA_REHEARSAL=sample_clear".utf8), sample: true).status == .error,
+              read(Data(clip.replacingOccurrences(of: "12", with: "13").utf8), sample: true).status == .error
+        else { throw HostError(message: "Clip evidence mixed with full trials") }
         guard read(Data(("PEMIA_REHEARSAL=quality" + noSaving).utf8)).evidence?.noSaving == true,
               read(Data(("PEMIA_REHEARSAL=candidate" + noSaving).utf8)).detailKey == "rehearse.failure.invalid"
         else { throw HostError(message: "Conflicting trial size and quality evidence") }
@@ -10894,7 +10916,7 @@ private final class AppController: NSObject, NSWindowDelegate {
     private var historyRemovalInProgress = false
     private let historyRemovalNotice = NSTextField(wrappingLabelWithString: "")
     private let preflightButton = NSButton(title: "", target: nil, action: nil)
-    private let rehearsalButton = NSButton(title: "", target: nil, action: nil)
+    private let rehearsalButton = NSPopUpButton(frame: .zero, pullsDown: true)
     private var rehearsal: Task<Void, Never>?
     private var rehearsalPaused = false
     private(set) var rehearsalHidden = false
@@ -11383,8 +11405,7 @@ private final class AppController: NSObject, NSWindowDelegate {
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         for view in [pauseButton, runButton] { primaryActions.addArrangedSubview(view) }
-        rehearsalButton.target = self
-        rehearsalButton.action = #selector(rehearseMovies)
+        rehearsalButton.autoenablesItems = false
         for view in [settingsButton, preflightButton, diagnosticsButton, rehearsalButton, spacer, primaryActions] { actionRow.addArrangedSubview(view) }
         let compactSpacer = NSView()
         compactSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -12237,7 +12258,8 @@ private final class AppController: NSObject, NSWindowDelegate {
         return developerMode ? selection.rehearsalEnvironment : nil
     }
 
-    @objc private func rehearseMovies() {
+    @objc private func rehearseMovies(_ item: NSMenuItem) {
+        guard let sample = item.representedObject as? Bool else { return }
         guard canExitForBuild, window.attachedSheet == nil, let environment = trialEnvironment else { return }
         guard let binary = Bundle.main.url(forResource: "vid", withExtension: nil),
               FileManager.default.isExecutableFile(atPath: binary.path) else {
@@ -12248,10 +12270,11 @@ private final class AppController: NSObject, NSWindowDelegate {
         let paths = selectedTargets.first == targetField.stringValue ? selectedTargets : [targetField.stringValue]
         let query = PreflightQuery()
         let panel = NSAlert()
-        panel.messageText = localized("rehearse.button")
+        panel.messageText = localized(sample ? "rehearse.clip" : "rehearse.full")
         let progress = NSTextField(labelWithString: localized("rehearse.scan"))
         progress.lineBreakMode = .byTruncatingTail
-        panel.informativeText = localized("rehearse.limits")
+        let limits = localized(sample ? "rehearse.clip_limits" : "rehearse.limits")
+        panel.informativeText = limits
         let bar = NSProgressIndicator(frame: NSRect(x: 0, y: 0, width: 380, height: 16))
         bar.startAnimation(nil)
         let stack = NSStackView(views: [progress, bar])
@@ -12284,6 +12307,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             var counts: [RehearsalResult: Int] = [:]
             let run = UUID()
             var comparisons = 0, recovered = 0, saved = 0
+            var sampledFrames = 0
             var extraTrials = 0, extraPassed = 0, noSaving = 0
             var coordinationFailed = false
             var reasons: [RehearsalResult: [String: Int]] = [:]
@@ -12317,17 +12341,19 @@ private final class AppController: NSObject, NSWindowDelegate {
                     let (receipt, recorded) = await Task.detached(priority: .utility) {
                         let result: RehearsalResult.Receipt
                         do {
-                            let data = try query.run(binary, arguments: ["--vid-rehearsal", file.path],
+                            let args = sample ? ["--vid-rehearsal", "--sample", file.path] : ["--vid-rehearsal", file.path]
+                            let data = try query.run(binary, arguments: args,
                                                      environment: environment, timeout: nil, jsonOnly: true)
-                            result = RehearsalResult.read(data)
+                            result = RehearsalResult.read(data, sample: sample)
                         } catch {
                             result = .init(status: .error, detailKey: "rehearse.failure.worker", worker: error as? RehearsalResult.WorkerExit)
                         }
                         let recorded = result.status == .error && (try? result.saveError(in: ApplicationSession.rehearsalErrors(),
-                            run: run, ordinal: ordinal, environment: environment)) != nil
+                            run: run, ordinal: ordinal, environment: environment, sample: sample)) != nil
                         return (result, recorded)
                     }.value
                     let status = receipt.status
+                    sampledFrames += receipt.evidence?.sampleFrames ?? 0
                     if recorded { saved += 1 }
                     if receipt.evidence?.noSaving == true { noSaving += 1 }
                     if let comparison = receipt.evidence?.comparison {
@@ -12368,10 +12394,11 @@ private final class AppController: NSObject, NSWindowDelegate {
             let finished = counts.values.reduce(0, +)
             report.messageText = coordinationFailed ? localized("debug.coordination_error")
                 : files == nil ? localized("rehearse.unreadable")
-                : localized("rehearse.total", String(finished), String(files?.count ?? 0))
+                : localized(sample ? "rehearse.clip_total" : "rehearse.total", String(finished), String(files?.count ?? 0))
             report.informativeText = RehearsalResult.allCases.compactMap { kind -> String? in
                 guard let count = counts[kind] else { return nil }
-                var lines = [localized("rehearse." + kind.rawValue, String(count))]
+                let key = sample && kind == .excluded ? "rehearse.clip_excluded" : "rehearse." + kind.rawValue
+                var lines = [localized(key, String(count))]
                 if kind == .quality && noSaving > 0 {
                     lines.append("   " + localized("rehearse.no_saving", String(noSaving)))
                 }
@@ -12388,7 +12415,8 @@ private final class AppController: NSObject, NSWindowDelegate {
             }
             if saved > 0 { report.informativeText += "\n" + localized("rehearse.saved", String(saved)) }
             if saved < counts[.error, default: 0] { report.informativeText += "\n" + localized("rehearse.unsaved") }
-            report.informativeText += "\n\n" + localized("rehearse.limits")
+            if sampledFrames > 0 { report.informativeText += "\n" + localized("rehearse.frames", String(sampledFrames)) }
+            report.informativeText += "\n\n" + limits
             if isDebugWindow && (NSApp.isHidden || rehearsalHidden) {
                 hiddenReport = report
             } else {
@@ -13185,7 +13213,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             hints.append(localized("metadata.vid_veryslow"))
         }
         metadataSafetyLabel.stringValue = isDebugWindow
-            ? localized(advancedVideoSelected ? "rehearse.limits" : "debug.preview_only")
+            ? localized(advancedVideoSelected ? "rehearse.choose" : "debug.preview_only")
             : hints.joined(separator: " ")
         metadataSafetyLabel.toolTip = metadataSafetyLabel.stringValue
         metadataSafetyLabel.setAccessibilityLabel(metadataSafetyLabel.stringValue)
@@ -15702,7 +15730,15 @@ private final class AppController: NSObject, NSWindowDelegate {
         settingsButton.setAccessibilityLabel(localized("settings.title"))
         preflightButton.toolTip = localized("preflight.title")
         preflightButton.setAccessibilityLabel(localized("preflight.title"))
-        rehearsalButton.title = localized("rehearse.button")
+        replaceTitles(rehearsalButton, with: [localized("rehearse.button"), localized("rehearse.clip"), localized("rehearse.full")])
+        for (index, sample) in [(1, true), (2, false)] {
+            let item = rehearsalButton.item(at: index)
+            item?.target = self
+            item?.action = #selector(rehearseMovies(_:))
+            item?.representedObject = sample
+            item?.toolTip = localized(sample ? "rehearse.clip_limits" : "rehearse.limits")
+        }
+        rehearsalButton.setAccessibilityLabel(localized("rehearse.button"))
         rehearsalButton.toolTip = localized(isDebugWindow ? "debug.banner" : "rehearse.tip")
         rehearsalButton.setAccessibilityHelp(rehearsalButton.toolTip)
 
@@ -18473,6 +18509,13 @@ private final class AppController: NSObject, NSWindowDelegate {
     }
 
     func validateInterfaceForSelfTest() throws {
+        guard rehearsalButton.pullsDown, rehearsalButton.numberOfItems == 3,
+              rehearsalButton.accessibilityLabel() == localized("rehearse.button"),
+              rehearsalButton.item(at: 1)?.representedObject as? Bool == true,
+              rehearsalButton.item(at: 2)?.representedObject as? Bool == false,
+              rehearsalButton.itemArray.dropFirst().allSatisfy({
+                  $0.target === self && $0.action == #selector(rehearseMovies(_:)) && $0.toolTip?.isEmpty == false
+              }) else { throw HostError(message: "Clip and full rehearsal controls are not distinct") }
         guard historyButton.keyEquivalent == "r", historyButton.keyEquivalentModifierMask == [.command, .shift],
               historyButton.action == #selector(openHistory), historyButton.target === self,
               historyButton.accessibilityLabel() == historyButton.title else {

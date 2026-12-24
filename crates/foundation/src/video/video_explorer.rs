@@ -861,25 +861,28 @@ impl ExploreResult {
             return false;
         }
         if self.uses_ultimate_quality_contract() {
-            return self
-                .vmaf_y_score
-                .zip(self.vmaf_mean)
-                .is_some_and(|(score, mean)| {
-                    precision::is_valid_vmaf_y(score)
-                        && precision::is_valid_vmaf_y(mean)
-                        && score <= mean
-                })
-                && self
-                    .psnr_uv_score
-                    .is_some_and(|(u, v)| u.is_finite() && v.is_finite() && u >= 0.0 && v >= 0.0)
-                && [self.cambi_score, self.cambi_source, self.cambi_added]
-                    .into_iter()
-                    .all(|s| s.is_some_and(precision::is_valid_cambi));
+            return self.complete_visual_metrics();
         }
         self.ssim.is_some_and(precision::is_valid_ssim)
             && self.ssim_all.is_some_and(precision::is_valid_ssim)
             && self.ms_ssim_score.is_some_and(precision::is_valid_ssim)
             && precision::is_valid_ssim(self.actual_min_ssim)
+    }
+
+    fn complete_visual_metrics(&self) -> bool {
+        self.vmaf_y_score
+            .zip(self.vmaf_mean)
+            .is_some_and(|(score, mean)| {
+                precision::is_valid_vmaf_y(score)
+                    && precision::is_valid_vmaf_y(mean)
+                    && score <= mean
+            })
+            && self
+                .psnr_uv_score
+                .is_some_and(|(u, v)| u.is_finite() && v.is_finite() && u >= 0.0 && v >= 0.0)
+            && [self.cambi_score, self.cambi_source, self.cambi_added]
+                .into_iter()
+                .all(|s| s.is_some_and(precision::is_valid_cambi))
     }
 
     /// Includes relative finalist rejection and excludes missing or invalid evidence.

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Advanced VID has a developer clip check for large test folders. It tests up to 12 frames at native resolution, reports sample coverage separately and leaves full-video checks and production delivery unchanged.
+
 - On macOS, conversions from read-only sources now finish writing metadata on a private candidate before restoring source permissions and checking the result. Quick check follows the same order.
 - JXL metadata checks distinguish native fields from those ExifTool can read only by reconstructing the original JPEG. The audit uses a temporary copy without the reconstruction box and verifies recovery against the unmodified candidate.
 - Advanced VID now finishes refining the measured size boundary even after a long search for a smaller candidate. Quick check can try up to three settings when earlier trials reduce the payload but fail quality. It reports additional passes separately, works on temporary copies and never authorizes source cleanup.

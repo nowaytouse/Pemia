@@ -2244,7 +2244,20 @@ main thread if a trial is in flight. A busy receipt consumes no file and
 contributes no result. Paused and waiting time is excluded from the trial ETA.
 Trial counts stay separate from production history and cannot authorize deletion.
 
-Quick check starts with the medium preset. A measured quality rejection with
+The Quick check menu offers two scopes. **Clip check** uses one short trial at
+the original resolution. It seeks half a second before the midpoint (or starts
+at zero for a short clip), and decodes up to 12 frames into both a lossless
+FFV1 reference and a medium-preset HEVC or AV1 trial. The encoder has a
+60-second time limit. Pemia pairs all sampled frames and applies the same
+visual limits as a full trial, including local gradients and color. The result
+is `sample_clear` or `sample_quality`, with the measured frame count. Neither
+status is a candidate. Inputs outside the supported range (H.264, MPEG-4,
+VP8, VP9 or AV1 with 8-bit SDR YUV 4:2:0 and even dimensions from 32 to
+4096) do not trigger a full run. The sample omits complete timeline and audio
+checks, payload comparisons, metadata merging and temporary delivery. Select
+**Whole video** to check those paths. No sample receipt can resume a real job.
+
+Whole video starts with the medium preset. A measured quality rejection with
 a strictly smaller media payload can trigger a lower CRF scaled to the savings.
 If both trials are smaller and both fail quality, Pemia subtracts the measured
 audio bytes and estimates how fast video bytes grew per CRF point. Only when

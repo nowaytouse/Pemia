@@ -54,6 +54,7 @@ if [ -n "$encoder" ]; then
     if [ -s "$TRACE" ]; then fail="$FAIL_SECOND"; fi
     if [ -n "$FAIL_THIRD" ] && [ "$(wc -l < "$TRACE")" -eq 2 ]; then fail="$FAIL_THIRD"; fi
     echo "$encoder $crf" >> "$TRACE"
+    if [ -n "$FAIL_SAMPLE" ]; then echo "canary encode" >&2; exit "$FAIL_SAMPLE"; fi
     if [ -n "$fail" ]; then echo "canary failed encode" >&2; exit "$fail"; fi
 fi
 exec "$REAL_FFMPEG" "$@"
@@ -121,13 +122,13 @@ class VideoRehearsal(unittest.TestCase):
             "PEMIA_GPU_SEARCH": "cpu",
         }
 
-    def source(self, name, pattern, settings):
+    def source(self, name, pattern, settings, *, duration=1):
         return movie(
             self.media / f"canary {name}.mp4",
             "-f",
             "lavfi",
             "-i",
-            f"{pattern}:r=24:d=1",
+            f"{pattern}:r=24:d={duration}",
             "-c:v",
             "libx264",
             *settings.split(),
@@ -141,12 +142,12 @@ class VideoRehearsal(unittest.TestCase):
 
     def check_probe(
         self, source, expected, encoder=None, *, reasons=None, comparison=False,
-        tool_exit=None, third=False, no_saving=False, **settings
+        tool_exit=None, third=False, no_saving=False, sample=False, **settings
     ):
         self.trace.write_bytes(b"")
         before = snapshot(self.media)
         result = subprocess.run(
-            [RESOURCES / "vid", "--vid-rehearsal", source],
+            [RESOURCES / "vid", "--vid-rehearsal", *(["--sample"] if sample else []), source],
             env=self.env | settings,
             cwd=self.root,
             stdin=subprocess.DEVNULL,
@@ -181,7 +182,8 @@ class VideoRehearsal(unittest.TestCase):
                 self.assertTrue((4 * float(crf)).is_integer(), "Off-grid AV1 trial")
         self.assertEqual(result.returncode, int(expected == "error"))
         lines = result.stdout.splitlines()
-        evidence = no_saving or comparison or (expected == "error" and reasons != {"coordination"})
+        measured_clip = expected in {"sample_clear", "sample_quality"}
+        evidence = measured_clip or no_saving or comparison or (expected == "error" and reasons != {"coordination"})
         self.assertEqual(len(lines), 1 + (reasons is not None) + evidence)
         self.assertTrue(lines[0] == f"PEMIA_REHEARSAL={expected}".encode())
         if reasons is not None:
@@ -191,6 +193,9 @@ class VideoRehearsal(unittest.TestCase):
         prefix = b"PEMIA_REHEARSAL_EVIDENCE="
         self.assertTrue(lines[-1].startswith(prefix))
         receipt = json.loads(lines[-1][len(prefix):])
+        if measured_clip:
+            self.assertEqual(receipt, {"sampleFrames": 12})
+            return
         if no_saving:
             self.assertEqual(receipt, {"noSaving": True, "comparison": None})
             return
@@ -226,6 +231,24 @@ class VideoRehearsal(unittest.TestCase):
     def test_single_frame_exclusion_keeps_staging_path_private(self):
         source = self.source("single", "testsrc2=s=320x240", "-frames:v 1 -crf 10")
         self.check_probe(source, "excluded")
+        self.check_probe(source, "excluded", sample=True)
+
+    def test_clip_is_bounded_private_and_cannot_produce_a_candidate(self):
+        source = self.source("clip", "color=black:s=320x240", "-g 1 -crf 1", duration=8)
+        source.with_suffix(".xmp").write_text(XMP, encoding="utf-8")
+        source.chmod(0o400)
+        self.check_probe(source, "sample_clear", "libx265", sample=True)
+        self.check_probe(source, "error", "libx265", sample=True, reasons={"encode"}, FAIL_SAMPLE="73", tool_exit=73)
+        self.check_probe(source, "error", "libx265", sample=True, reasons={"encode"}, FAIL_SAMPLE="0")
+        self.check_probe(source, "error", sample=True, reasons={"settings"}, PEMIA_ADVANCED_PHOTOS="1")
+        self.check_probe(source, "error", sample=True, reasons={"settings"}, PEMIA_ADVANCED_DELETE_SOURCE="1")
+
+    def test_clip_keeps_strict_av1_quality_no_retry_or_full_file_claim(self):
+        source = self.source("detail", "testsrc2=s=384x288", "-g 1 -crf 8")
+        self.check_probe(
+            source, "sample_quality", "libsvtav1", sample=True, reasons=QUALITY_REASONS,
+            PEMIA_ADVANCED_AV1="1", PEMIA_ADVANCED_VIDEO_QUALITY=STRICT_QUALITY,
+        )
 
     def test_busy_rehearsal_yields_without_consuming_the_file(self):
         import fcntl
@@ -252,6 +275,7 @@ class VideoRehearsal(unittest.TestCase):
                 with os.fdopen(os.open(path, os.O_RDWR | os.O_NOFOLLOW), "r+b") as held:
                     lock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     self.check_probe(source, "busy")
+                    self.check_probe(source, "busy", sample=True)
                 self.check_probe(source, "excluded")
         self.check_probe(
             source, "error", reasons={"coordination"}, MFB_PRODUCTION_TASK_LEASE_FD="999999"

@@ -369,7 +369,13 @@ fn main() -> anyhow::Result<()> {
     foundation::entry_guard::assert_product_cli_entry("vid").context("vid entry guard")?;
     let mut raw = std::env::args_os().skip(1);
     if raw.next().is_some_and(|arg| arg == "--vid-rehearsal") {
-        let input = raw.next().context("Missing rehearsal input")?;
+        let arg = raw.next().context("Missing rehearsal input")?;
+        let sample = arg == "--sample";
+        let input = if sample {
+            raw.next().context("Missing sample input")?
+        } else {
+            arg
+        };
         anyhow::ensure!(
             raw.next().is_none() && std::path::Path::new(&input).is_absolute(),
             "Rehearsal accepts one absolute file path only"
@@ -387,7 +393,12 @@ fn main() -> anyhow::Result<()> {
             }
         };
         foundation::progress_mode::set_verbose_mode(false);
-        let report = vid::conversion_api::rehearse_video(std::path::Path::new(&input));
+        let input = std::path::Path::new(&input);
+        let report = if sample {
+            vid::conversion_api::rehearse_sample(input)
+        } else {
+            vid::conversion_api::rehearse_video(input)
+        };
         let status = report.status;
         println!("PEMIA_REHEARSAL={status}");
         if let Some(reason) = report.reason {

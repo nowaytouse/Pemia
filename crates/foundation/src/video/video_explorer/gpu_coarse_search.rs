@@ -50,6 +50,9 @@ use crate::exploration_policy::{
 };
 use crate::types::EncoderPreset;
 
+mod sample;
+pub use sample::{SampleCheck, check_video_sample};
+
 const MAX_CONSECUTIVE_COMPRESSIONS: u32 = crate::constants::GPU_COARSE_MAX_CONSECUTIVE_COMPRESSIONS;
 const MAX_CONSECUTIVE_FAILURES: u32 = crate::constants::GPU_COARSE_MAX_CONSECUTIVE_FAILURES;
 const PHASE4_ULTIMATE_MAX_FINE_FAILURES: u32 = crate::constants::PHASE4_ULTIMATE_MAX_FINE_FAILURES;
@@ -1499,6 +1502,7 @@ struct ExploreQualityVerifier<'a> {
 enum CandidateRole {
     Finalist,
     Retry,
+    Sample(usize),
 }
 
 enum QualityCheck {
@@ -1861,6 +1865,12 @@ impl ExploreQualityVerifier<'_> {
             .filter(|n| n.fract() == 0.0)
             .and_then(|n| crate::numeric_cast::f64_to_usize_strict(n, "paired frames"))
             .context("Missing paired frame count for CAMBI")?;
+        if let CandidateRole::Sample(expected) = role {
+            anyhow::ensure!(
+                frames == expected && sample_rate == 1,
+                "Incomplete diagnostic clip"
+            );
+        }
         let banding = super::ssim_calculator::movie_banding(
             self.input,
             self.output,
@@ -2892,6 +2902,20 @@ fn refine_crf(
     Ok(())
 }
 
+fn rate_args(encoder: VideoEncoder, crf: f32, mut args: Vec<String>) -> Vec<String> {
+    // FFmpeg's generic SVT option rounds to integer CRF and treats zero as unset.
+    if encoder == VideoEncoder::Av1 {
+        for [option, params] in args.as_chunks_mut::<2>().0 {
+            if option == "-svtav1-params" {
+                *params = format!("{params}:crf={crf:.2}");
+            }
+        }
+    } else {
+        args.extend(["-crf".to_owned(), format!("{crf:.2}")]);
+    }
+    args
+}
+
 fn verify_svt_crf(diagnostic: &str, requested: f32) -> Result<()> {
     let measured = diagnostic
         .lines()
@@ -3058,18 +3082,13 @@ impl FineTuneEncoder<'_> {
         crf: f32,
         encode_preset: EncoderPreset,
     ) {
-        builder.codec_video(self.encoder.ffmpeg_name());
-        if self.encoder != VideoEncoder::Av1 {
-            builder.arg("-crf").arg(format!("{crf:.2}"));
-        }
-
         let adjusted_x265_params = self.adjusted_x265_params(crf);
         let x265_memory_profile = crate::x265_params::memory_profile_for_source(
             self.probe_info.map(|probe| probe.video_codec.as_str()),
             self.input_size,
         );
 
-        let mut args = self.encoder.extra_args_with_preset(
+        let args = self.encoder.extra_args_with_preset(
             self.max_threads,
             encode_preset,
             adjusted_x265_params.as_deref(),
@@ -3077,13 +3096,8 @@ impl FineTuneEncoder<'_> {
             self.archive_mode,
             x265_memory_profile,
         );
-        // FFmpeg's generic SVT option rounds to integer CRF and treats zero as unset.
-        for [option, params] in args.as_chunks_mut::<2>().0 {
-            if option == "-svtav1-params" {
-                *params = format!("{params}:crf={crf:.2}");
-            }
-        }
-        builder.args(args);
+        builder.codec_video(self.encoder.ffmpeg_name());
+        builder.args(rate_args(self.encoder, crf, args));
     }
 
     fn adjusted_x265_params(&self, crf: f32) -> Option<String> {

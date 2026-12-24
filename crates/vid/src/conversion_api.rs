@@ -1042,6 +1042,7 @@ pub struct RehearsalResult {
     media: Option<serde_json::Value>,
     comparison: Option<foundation::video_explorer::gpu_coarse_search::RehearsalComparison>,
     no_saving: bool,
+    sample_frames: Option<usize>,
     tool_exit: Option<i32>,
 }
 
@@ -1049,6 +1050,9 @@ impl RehearsalResult {
     /// Only numeric properties and controlled identifiers cross the process boundary.
     #[must_use]
     pub fn evidence(&self) -> Option<serde_json::Value> {
+        if let Some(frames) = self.sample_frames.filter(|_| self.status != "error") {
+            return Some(serde_json::json!({ "sampleFrames": frames }));
+        }
         if self.status == "quality" && self.no_saving {
             return Some(serde_json::json!({
                 "noSaving": true, "comparison": self.comparison
@@ -1095,6 +1099,16 @@ impl RehearsalResult {
 /// Run disposable checks without returning source names or tool diagnostics.
 #[must_use]
 pub fn rehearse_video(input: &Path) -> RehearsalResult {
+    rehearse(input, false)
+}
+
+/// A fragment is diagnostic only, even if its visual checks are clean.
+#[must_use]
+pub fn rehearse_sample(input: &Path) -> RehearsalResult {
+    rehearse(input, true)
+}
+
+fn rehearse(input: &Path, sample: bool) -> RehearsalResult {
     let mut report = RehearsalResult {
         status: "retained",
         reason: None,
@@ -1102,16 +1116,21 @@ pub fn rehearse_video(input: &Path) -> RehearsalResult {
         media: None,
         comparison: None,
         no_saving: false,
+        sample_frames: None,
         tool_exit: None,
     };
-    match try_rehearsal(input, &mut report) {
+    match try_rehearsal(input, &mut report, sample) {
         Ok(status) => report.status = status,
         Err(error) => report.failed(&error),
     }
     report
 }
 
-fn try_rehearsal(input: &Path, report: &mut RehearsalResult) -> anyhow::Result<&'static str> {
+fn try_rehearsal(
+    input: &Path,
+    report: &mut RehearsalResult,
+    sample: bool,
+) -> anyhow::Result<&'static str> {
     use foundation::conversion::Outcome;
     use foundation::conversion_types::ConfigFlags;
     use foundation::delivery_codec_strategy::advanced_regular_policy;
@@ -1167,6 +1186,42 @@ fn try_rehearsal(input: &Path, report: &mut RehearsalResult) -> anyhow::Result<&
         detect_regular_file_format(&source)? == format,
         "Input changed during rehearsal"
     );
+    if sample {
+        use foundation::video_explorer::gpu_coarse_search::{
+            SampleCheck, TrialStage, check_video_sample,
+        };
+        report.stage = "admission";
+        foundation::media_conversion_gate::reject_suspected_apate_wrapper(&source)?;
+        if format == FormatKind::Unknown {
+            return Ok("excluded");
+        }
+        report.stage = "probe";
+        let check = check_video_sample(&source, policy.av1).inspect_err(|error| {
+            report.stage = match error.downcast_ref::<TrialStage>() {
+                Some(TrialStage::Encode) => "encode",
+                Some(TrialStage::Verify) => "quality_check",
+                None => "probe",
+            };
+        })?;
+        report.stage = "cleanup";
+        workspace.close()?;
+        return Ok(match check {
+            SampleCheck::Excluded => "excluded",
+            SampleCheck::Retained(reason) => {
+                report.reason = Some(reason);
+                "retained"
+            }
+            SampleCheck::Measured { frames, issue } => {
+                report.sample_frames = Some(frames);
+                report.reason = issue;
+                if issue.is_some() {
+                    "sample_quality"
+                } else {
+                    "sample_clear"
+                }
+            }
+        });
+    }
     let mut flags = ConfigFlags::EXPLORE_SMALLER
         | ConfigFlags::MATCH_QUALITY
         | ConfigFlags::REQUIRE_COMPRESSION
