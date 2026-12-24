@@ -42,6 +42,48 @@ pub(crate) fn spatial_limits(
     scores.loss_limit = Some(0.5 * (1.0 - (1.0 - smooth) / 8.0));
 }
 
+struct GradientRow {
+    original: u32,
+    candidate: u32,
+    edges: u32,
+    lost: u32,
+    steps: u16,
+}
+
+// Reduce a full row in parallel lanes. Only potential plateau edges need
+// the neighboring samples and directional masks below.
+#[inline]
+fn gradient_row(a: &[u8], b: &[u8], stride: usize, len: usize) -> GradientRow {
+    // Each sum is bounded by 16 * 255. No per-pixel overflow branches are needed.
+    assert!(len <= TILE);
+    let (src, next_src) = (&a[..len], &a[stride..stride + len]);
+    let (dst, next_dst) = (&b[..len], &b[stride..stride + len]);
+    let (mut original, mut candidate, mut edges, mut lost, mut steps) =
+        (0u32, 0u32, 0u32, 0u32, 0u16);
+    let mut accumulate = |x: usize| {
+        let before = src[x].abs_diff(next_src[x]);
+        let after = dst[x].abs_diff(next_dst[x]);
+        original = original.wrapping_add(u32::from(before));
+        candidate = candidate.wrapping_add(u32::from(after));
+        edges = edges.wrapping_add(u32::from(before > 0));
+        lost = lost.wrapping_add(u32::from(before.saturating_sub(after)));
+        steps |= (u16::from(after >= 2) & u16::from(before <= 1)) << x;
+    };
+    // Keep the fixed-width loop and borrowed accumulator visible to the vectorizer.
+    if len == TILE {
+        (0..TILE).for_each(&mut accumulate);
+    } else {
+        (0..len).for_each(&mut accumulate);
+    }
+    GradientRow {
+        original,
+        candidate,
+        edges,
+        lost,
+        steps,
+    }
+}
+
 /// Compare paired 8-bit planes. Return total attenuation for the temporal summary.
 pub(crate) fn luma_gradients(
     a: &[u8],
@@ -62,42 +104,45 @@ pub(crate) fn luma_gradients(
             let mut masks = [0u16; 4 * TILE];
             let mut diagonal = [[0u16; 2 * (2 * TILE - 1)]; 2];
             let previous = breaks;
-            let mut pair = |i: usize, stride: usize, shoulders: bool, slot: usize, line: usize| {
-                let j = i + stride;
-                let before = a[i].abs_diff(a[j]);
-                let after = b[i].abs_diff(b[j]);
-                original += u32::from(before);
-                candidate += u32::from(after);
-                edges += u32::from(before > 0);
-                lost += u64::from(before.saturating_sub(after));
-                // A two-level jump between plateaus in a source varying by at most one level.
-                if after >= 2
-                    && before <= 1
-                    && shoulders
-                    && b[i - stride] == b[i]
-                    && b[j] == b[j + stride]
-                    && a[i - stride].abs_diff(a[i]) <= 1
-                    && a[j].abs_diff(a[j + stride]) <= 1
-                {
-                    breaks += 1;
-                    // Keep both axes and both polarities separate.
-                    masks[slot + usize::from(b[i] > b[j]) * 2 * TILE] |= 1 << line;
-                    if stride == 1 && slot < TILE {
-                        let polarity = usize::from(b[i] > b[j]) * (2 * TILE - 1);
-                        diagonal[0][polarity + slot + line] |= 1 << line;
-                        diagonal[1][polarity + slot + TILE - 1 - line] |= 1 << line;
+            let mut row = |start: usize, stride: usize, len: usize, y: usize| {
+                let delta = gradient_row(&a[start..], &b[start..], stride, len);
+                original += delta.original;
+                candidate += delta.candidate;
+                edges += delta.edges;
+                lost += u64::from(delta.lost);
+                let mut pending = delta.steps;
+                while pending != 0 {
+                    let x = pending.trailing_zeros() as usize;
+                    pending &= pending - 1;
+                    let from = start + x;
+                    let to = from + stride;
+                    let (slot, line, shoulders) = if stride == 1 && width > 1 {
+                        (x, y - top, left + x > 0 && left + x + 2 < width)
+                    } else {
+                        (TILE + y - top, x, y > 0 && y + 2 < height)
+                    };
+                    if shoulders
+                        && b[from - stride] == b[from]
+                        && b[to] == b[to + stride]
+                        && a[from - stride].abs_diff(a[from]) <= 1
+                        && a[to].abs_diff(a[to + stride]) <= 1
+                    {
+                        breaks += 1;
+                        let polarity = usize::from(b[from] > b[to]);
+                        masks[slot + polarity * 2 * TILE] |= 1 << line;
+                        if slot < TILE {
+                            let offset = polarity * (2 * TILE - 1);
+                            diagonal[0][offset + slot + line] |= 1 << line;
+                            diagonal[1][offset + slot + TILE - 1 - line] |= 1 << line;
+                        }
                     }
                 }
             };
             for y in top..(top + TILE).min(height) {
-                for x in left..(left + TILE).min(width) {
-                    let i = y * width + x;
-                    if x + 1 < width {
-                        pair(i, 1, x > 0 && x + 2 < width, x - left, y - top);
-                    }
-                    if y + 1 < height {
-                        pair(i, width, y > 0 && y + 2 < height, TILE + y - top, x - left);
-                    }
+                let i = y * width + left;
+                row(i, 1, (width - left - 1).min(TILE), y);
+                if y + 1 < height {
+                    row(i, width, (width - left).min(TILE), y);
                 }
             }
             source += u64::from(original);
@@ -131,6 +176,23 @@ pub(crate) fn luma_gradients(
 mod diagonal_tests {
     use super::luma_gradients;
     use crate::candidate_trace::Scores;
+
+    #[test]
+    fn full_and_partial_rows_keep_cross_tile_edges_and_attenuation() {
+        for stride in [1, 19] {
+            let src = [24; 35];
+            let mut dst = src;
+            dst[15 + stride] = 32;
+            for len in 0..=16 {
+                let row = super::gradient_row(&src, &dst, stride, len);
+                assert_eq!(row.original + row.edges + row.lost, 0);
+                assert_eq!(row.steps, if len == 16 { 1 << 15 } else { 0 });
+                assert_eq!(row.candidate, if len == 16 { 8 } else { 0 });
+            }
+            let row = super::gradient_row(&dst, &src, stride, 16);
+            assert_eq!((row.edges, row.lost, row.steps), (1, 8, 0));
+        }
+    }
 
     #[test]
     fn source_texture_tightens_without_weakening_either_profile() {

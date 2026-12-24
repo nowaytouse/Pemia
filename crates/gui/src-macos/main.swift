@@ -2107,6 +2107,11 @@ private enum RehearsalResult: String, CaseIterable {
 
     private static let qualityReasons = ["color_shift", "detail_loss", "ramp_steps", "vmaf_low", "vmaf_dips",
                                   "chroma_low", "contour", "added_banding", "banding", "peer_low"]
+    private static let retentionReasons = ["audio_offset", "video_offset", "frame_timing", "track_end",
+                                           "frame_color", "frame_layout", "color_precision", "pixel_aspect",
+                                           "live_pair", "movie_edit", "aac_tail", "audio_preroll", "audio_duration",
+                                           "audio_end", "audio_drift", "audio_samples", "hidden_frames",
+                                           "vp_evidence", "frame_count", "presentation", "strategy"]
     private static let stages = ["settings", "input", "staging", "companions", "admission", "probe",
                                  "presentation_check", "prepare", "encode", "quality_check", "delivery_check",
                                  "cleanup", "conversion", "coordination", "tool_missing", "probe_execution", "probe_data"]
@@ -2181,8 +2186,7 @@ private enum RehearsalResult: String, CaseIterable {
             switch status {
             case .quality where qualityReasons.contains(reason):
                 receipt.detailKey = "history.candidates.reason." + reason
-            case .retained where ["audio_offset", "video_offset", "frame_timing", "vp_evidence",
-                                  "frame_count", "presentation", "strategy"].contains(reason),
+            case .retained where retentionReasons.contains(reason),
                  .size where reason == "final_size":
                 receipt.detailKey = "rehearse." + reason
             case .error where stages.contains(reason):
@@ -2227,6 +2231,12 @@ private enum RehearsalResult: String, CaseIterable {
               read(Data((header + payload.replacingOccurrences(of: "detail_loss", with: "canary")).utf8)).detailKey == "rehearse.failure.invalid",
               read(Data("PEMIA_REHEARSAL=error\nPEMIA_REHEARSAL_REASON=canary".utf8)).detailKey == "rehearse.failure.invalid"
         else { throw HostError(message: "Invalid or identifying rehearsal fault record") }
+        for reason in retentionReasons {
+            let record = read(Data("PEMIA_REHEARSAL=retained\nPEMIA_REHEARSAL_REASON=\(reason)".utf8))
+            guard record.status == .retained, record.detailKey == "rehearse." + reason else {
+                throw HostError(message: "Unrecognized source presentation decision")
+            }
+        }
     }
 
     static func inputs(_ paths: [String]) throws -> [URL] {

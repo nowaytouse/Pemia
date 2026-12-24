@@ -30,7 +30,7 @@
 use crate::Rational;
 use crate::constants::MIN_OUTPUT_SIZE_BEFORE_DELETE_IMAGE;
 use crate::conversion_types::SelectedCodec;
-use crate::ffprobe::probe_video;
+use crate::ffprobe::probe_dimensions;
 use crate::metadata::preserve;
 use crate::modern_ui::{colors, symbols};
 use crate::quality_matcher::is_apple_native_format;
@@ -3295,20 +3295,8 @@ pub fn dimensions_without_ffprobe(input: &Path) -> anyhow::Result<Option<(u32, u
 /// # Errors
 /// Returns an error message if every method fails.
 pub fn get_input_dimensions(input: &Path) -> Result<(u32, u32), String> {
-    match probe_video(input) {
-        Ok(probe) if probe.width > 0 && probe.height > 0 => {
-            return Ok((probe.width, probe.height));
-        }
-        Ok(probe) => {
-            crate::media_conversion_gate::probe_layer_audit(
-                "ffprobe_dimension_zero",
-                input,
-                format!(
-                    "ffprobe returned invalid dimensions {}x{}",
-                    probe.width, probe.height
-                ),
-            );
-        }
+    match probe_dimensions(input) {
+        Ok(size) => return Ok(size),
         Err(err) => {
             crate::media_conversion_gate::probe_layer_audit(
                 "ffprobe_dimension_failed",

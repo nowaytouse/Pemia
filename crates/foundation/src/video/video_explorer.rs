@@ -2860,7 +2860,7 @@ impl VideoExplorer {
         // when they are well under the size threshold.
         match source_codec_name {
             Some(v) => Some(v),
-            None => match crate::ffprobe::probe_video(input) {
+            None => match crate::ffprobe::probe_stream_properties(input) {
                 Ok(probe) => Some(probe.video_codec),
                 Err(err) => {
                     tracing::debug!(

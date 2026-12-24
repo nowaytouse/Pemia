@@ -308,7 +308,7 @@ fn calculate_ms_ssim_channel_sampled(
 }
 
 pub fn calculate_ms_ssim(input: &Path, output: &Path) -> anyhow::Result<Option<f64>> {
-    match crate::ffprobe::probe_video(input) {
+    match crate::ffprobe::probe_stream_properties(input) {
         Ok(info) if info.width < 64 || info.height < 64 => return Ok(None),
         Ok(_) => {}
         Err(err) => {

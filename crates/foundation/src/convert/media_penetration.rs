@@ -420,6 +420,9 @@ pub fn detect_real_frame_count(
         .arg("0:v:0")
         .arg("-fps_mode")
         .arg("passthrough")
+        // Keep distinct VFR timestamps from rounding to the same null-muxer tick.
+        .arg("-enc_time_base:v")
+        .arg("demux")
         .format("null")
         .output_pipe()
         .build()

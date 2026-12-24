@@ -6,7 +6,7 @@
 //! Migrated from `vid_hevc/vid_av1` `detection_api.rs` to eliminate
 //! duplication.
 
-use crate::ffprobe::{FFprobeError, probe_video};
+use crate::ffprobe::FFprobeError;
 use crate::media_index_types::MediaIndexRow;
 use crate::media_precision::{BitDepthMetadata, MediaPrecision};
 use serde::{Deserialize, Serialize};
@@ -1567,7 +1567,7 @@ fn try_animated_header_preflight(
 /// Core ffprobe detection without scenario DB fusion (cache stores this layer).
 fn detect_video_impl(path: &Path) -> std::result::Result<Detection, FFprobeError> {
     let preflight = try_animated_header_preflight(path)?;
-    let probe = if let Some((branch, label, probe)) = preflight {
+    let (probe, retention) = if let Some((branch, label, probe)) = preflight {
         crate::media_conversion_gate::probe_layer_audit(
             branch,
             path,
@@ -1582,11 +1582,12 @@ fn detect_video_impl(path: &Path) -> std::result::Result<Detection, FFprobeError
                 ),
             ),
         );
-        probe
+        (probe, None)
     } else {
-        match probe_video(path) {
+        // Reconcile suspicious counts once, after native animation detection.
+        match crate::ffprobe::probe_presentation(path) {
             Ok(p) => p,
-            Err(e) => recover_bitstream_on_probe_failure(path, e)?,
+            Err(e) => (recover_bitstream_on_probe_failure(path, e)?, None),
         }
     };
 
@@ -1817,22 +1818,16 @@ fn detect_video_impl(path: &Path) -> std::result::Result<Detection, FFprobeError
         ));
     }
 
+    // Multiple pictures already prove motion. A prohibited presentation cannot
+    // become eligible by counting a whole long movie.
     if let Some(fc_val) = result.frame_count
-        && (fc_val <= 1 || fc_val > crate::constants::FRAME_COUNT_TRUST_UPPER_LIMIT)
+        && (fc_val <= 1
+            || (fc_val > crate::constants::FRAME_COUNT_TRUST_UPPER_LIMIT
+                && (retention.is_none() || result.frame_types.len() < 2)))
         && let crate::media_penetration::PenetrationResult::Verified(real_count) =
             crate::media_penetration::detect_real_frame_count(path, Some(fc_val))
         && real_count != fc_val
     {
-        crate::progress_mode::emit_stderr(&format!(
-            "{} [{}] Frame count mismatch: metadata={}, actual={}, correcting",
-            crate::media_conversion_gate::ui_icon_pick(
-                crate::modern_ui::symbols::WARNING,
-                crate::modern_ui::symbols::plain::WARNING,
-            ),
-            crate::media_conversion_gate::path_file_name_for_log(path),
-            fc_val,
-            real_count
-        ));
         result.frame_count = Some(real_count);
     }
 

@@ -107,7 +107,7 @@ impl ParallelMsssimCalculator {
             return Ok(MsssimResult::skipped());
         }
 
-        match crate::ffprobe::probe_video(&self.original_path) {
+        match crate::ffprobe::probe_stream_properties(&self.original_path) {
             Ok(probe) if probe.format_name.eq_ignore_ascii_case("gif") => {
                 crate::media_conversion_gate::delivery_msssim_fallback_audit(
                     "delivery_msssim",

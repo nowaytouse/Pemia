@@ -500,10 +500,27 @@ const AUDIO_OFFSET: &str =
     "Nonzero audio track offset prevents A/V sync verification. Original retained";
 const VIDEO_OFFSET: &str =
     "Nonzero video track offset prevents A/V sync verification. Original retained";
-const INVALID_STEPS: &str =
-    "Sampled frames have variable durations or invalid timestamps. Original retained";
+const INVALID_STEPS: &str = "Frame timestamps or durations cannot be verified. Original retained";
 const TRACK_END: &str =
-    "Variable frame timing disagrees with the declared track end. Original retained";
+    "The last decoded frame disagrees with the declared track end. Original retained";
+const HIDDEN_FRAMES: &str = "The movie edit list hides stored video frames. Original retained";
+const FRAME_LAYOUT: &str =
+    "Dimensions, pixel aspect or sample format changed during playback. Original retained";
+const FRAME_COLOR: &str =
+    "Inconsistent frame color declarations prevent reliable comparison. Original retained";
+const FRAME_TRANSFER: &str =
+    "Frame transfer function differs from track metadata. Original retained";
+const FRAME_RANGE: &str = "Frame color range differs from track metadata. Original retained";
+const FRAME_PRIMARIES: &str = "Frame color primaries differ from track metadata. Original retained";
+const FRAME_MATRIX: &str = "Frame color matrix differs from track metadata. Original retained";
+const FRAME_CHROMA: &str = "Frame chroma location differs from track metadata. Original retained";
+const FRAME_SAMPLING: &str = "Frame pixel format differs from track metadata. Original retained";
+const HE_PRIMING: &str = "Unverified HE-AAC priming layout. Original retained";
+const LIVE_PAIR: &str = "Video contains Live Photo pairing metadata. Original retained";
+const PIXEL_ASPECT: &str =
+    "Non-square pixels prevent display ratio verification. Original retained";
+const COLOR_PRECISION: &str =
+    "High bit depth, color range or chroma sampling cannot be guaranteed. Original retained";
 const VP8_SHORT: &str =
     "VP8 container ends one frame early. Missing color declaration. Original retained";
 const VP8_SHORT_ODD: &str = "VP8 container ends one frame early and dimensions are odd. Missing color declaration. Original retained";
@@ -513,7 +530,22 @@ pub fn presentation_code(reason: &str) -> &'static str {
     match reason {
         AUDIO_OFFSET => "audio_offset",
         VIDEO_OFFSET => "video_offset",
-        INVALID_STEPS | TRACK_END => "frame_timing",
+        INVALID_STEPS => "frame_timing",
+        TRACK_END => "track_end",
+        HIDDEN_FRAMES => "hidden_frames",
+        FRAME_LAYOUT | FRAME_SAMPLING => "frame_layout",
+        FRAME_COLOR | FRAME_TRANSFER | FRAME_RANGE | FRAME_PRIMARIES | FRAME_MATRIX
+        | FRAME_CHROMA => "frame_color",
+        COLOR_PRECISION => "color_precision",
+        PIXEL_ASPECT => "pixel_aspect",
+        LIVE_PAIR => "live_pair",
+        movie::EDIT => "movie_edit",
+        movie::AAC_TAIL => "aac_tail",
+        timeline::AUDIO_PREROLL | HE_PRIMING => "audio_preroll",
+        timeline::AUDIO_DURATION => "audio_duration",
+        timeline::AUDIO_END => "audio_end",
+        timeline::AUDIO_DRIFT => "audio_drift",
+        timeline::AUDIO_SAMPLES => "audio_samples",
         VP8_UNPROVEN | VP8_SHORT | VP8_SHORT_ODD => "vp_evidence",
         _ => "presentation",
     }
@@ -1571,6 +1603,65 @@ fn parse_required_u32_field(
         .map_err(|e| FFprobeError::ParseError(format!("Invalid {field_name}: {raw_value} - {e}")))
 }
 
+// Metric sizing needs the same track selection as admission, without decoding
+// the first 300 packets again for each metric. Never use this as playback proof.
+pub(crate) fn probe_dimensions(path: &Path) -> Result<(u32, u32), FFprobeError> {
+    validate_probe_target(path)?;
+    let mut command = crate::ffmpeg_builder::FfprobeBuilder::new();
+    command
+        .input(path)
+        .loglevel("error")
+        .show_entries("format=format_name:stream=index,codec_type,nb_frames,width,height")
+        .print_format("json");
+    let out = run_ffprobe_command(&mut command.build(), path, "dimensions")?;
+    if !out.status.success() {
+        return Err(FFprobeError::ExecutionFailed(format!(
+            "Dimension probe failed ({})",
+            out.status
+        )));
+    }
+    // Some image containers need the full probe's format-specific recovery.
+    if !out.stderr.trim().is_empty() {
+        return probe_stream_properties(path).map(|p| (p.width, p.height));
+    }
+    let json: serde_json::Value =
+        serde_json::from_str(&out.stdout).map_err(|e| FFprobeError::ParseError(e.to_string()))?;
+    let streams = json["streams"].as_array().ok_or_else(|| {
+        FFprobeError::ParseError("Missing stream inventory for dimensions".into())
+    })?;
+    let (_, stream) = select_video_stream(streams, Some(path))?;
+    parse_dimensions(
+        stream,
+        json["format"]["format_name"].as_str().unwrap_or_default(),
+        path,
+    )
+}
+
+fn parse_dimensions(
+    stream: &serde_json::Value,
+    format_name: &str,
+    path: &Path,
+) -> Result<(u32, u32), FFprobeError> {
+    let width = parse_required_u32_field(stream, "width")?;
+    let height = parse_required_u32_field(stream, "height")?;
+    if width > 0 && height > 0 {
+        return Ok((width, height));
+    }
+    if let Some((w, h)) =
+        crate::media_conversion_gate::probe_ffprobe_zero_dimension_recovery(path, format_name)
+        && w > 0
+        && h > 0
+    {
+        crate::media_conversion_gate::probe_bitstream_dimension_recovery_audit(
+            path, width, height, w, h,
+        );
+        return Ok((w, h));
+    }
+    Err(FFprobeError::ParseError(format!(
+        "Invalid dimensions: {width}x{height}"
+    )))
+}
+
 /// Parses all video stream fields into a structured `VideoStreamFields`.
 ///
 /// Extracts codec information, dimensions, frame rates, bit rates,
@@ -1599,24 +1690,7 @@ fn parse_video_stream_fields(
         "codec_long_name",
         &format!("ffprobe video stream for {}", path.display()),
     );
-    let mut width = parse_required_u32_field(video_stream, "width")?;
-    let mut height = parse_required_u32_field(video_stream, "height")?;
-    if width == 0 || height == 0 {
-        let fallback =
-            crate::media_conversion_gate::probe_ffprobe_zero_dimension_recovery(path, format_name);
-        if let Some((fallback_w, fallback_h)) = fallback {
-            crate::media_conversion_gate::probe_bitstream_dimension_recovery_audit(
-                path, width, height, fallback_w, fallback_h,
-            );
-            width = fallback_w;
-            height = fallback_h;
-        }
-    }
-    if width == 0 || height == 0 {
-        return Err(FFprobeError::ParseError(format!(
-            "Invalid dimensions: {width}x{height}"
-        )));
-    }
+    let (width, height) = parse_dimensions(video_stream, format_name, path)?;
 
     let frame_rate = parse_optional_frame_rate_field(video_stream, "r_frame_rate", path);
 
@@ -1805,7 +1879,7 @@ fn extract_subtitle_stream_fields(streams: &[serde_json::Value]) -> FFprobeSubti
 /// # Panics
 /// Panics if no video streams are found.
 pub fn probe_video(path: &Path) -> Result<FFprobeResult, FFprobeError> {
-    let (mut result, _) = probe_presentation(path)?;
+    let mut result = probe_stream_properties(path)?;
     if let Some(fc_val) = result.frame_count
         && (fc_val <= crate::constants::FRAME_COUNT_TRUST_LOWER_LIMIT
             || fc_val > crate::constants::FRAME_COUNT_TRUST_UPPER_LIMIT)
@@ -1819,11 +1893,28 @@ pub fn probe_video(path: &Path) -> Result<FFprobeResult, FFprobeError> {
     Ok(result)
 }
 
+/// For dimensions, codec and duration only. Counting a long movie here would
+/// repeat a full decode for every caller and every candidate.
+pub(crate) fn probe_stream_properties(path: &Path) -> Result<FFprobeResult, FFprobeError> {
+    probe_presentation(path).map(|(probe, _)| probe)
+}
+
 // Read stream and frame declarations without extra silence or frame-count decoding.
 pub(crate) fn probe_presentation(
     path: &Path,
 ) -> Result<(FFprobeResult, Option<&'static str>), FFprobeError> {
     let (probe, reason, _) = probe_inventory(path)?;
+    Ok((probe, reason))
+}
+
+/// Only the encoding route needs a full preflight. Ordinary probes stay bounded.
+pub(crate) fn probe_for_encode(
+    path: &Path,
+) -> anyhow::Result<(FFprobeResult, Option<&'static str>)> {
+    let (probe, mut reason, inventory) = probe_inventory(path)?;
+    if reason.is_none() {
+        reason = timeline::source_retention(path, &inventory)?;
+    }
     Ok((probe, reason))
 }
 
@@ -1929,7 +2020,7 @@ fn probe_inventory(
             result.audio.lc_without_edits = lc.is_some() && chunk.is_some() && scale.is_some();
             if timeline::he_preroll_track(&json).is_some() {
                 if chunk != Some(2) || scale.is_none() {
-                    reason.get_or_insert("Unverified HE-AAC priming layout. Original retained");
+                    reason.get_or_insert(HE_PRIMING);
                 } else {
                     result.audio.he_preroll = true;
                 }
@@ -2294,9 +2385,7 @@ fn video_precision_retention(
             || depth != Some(10)
             || matches!(range, Some("pc" | "full" | "jpeg")))
     {
-        return Some(
-            "High bit depth, color range or chroma sampling cannot be guaranteed. Original retained",
-        );
+        return Some(COLOR_PRECISION);
     }
     None
 }
@@ -2354,7 +2443,7 @@ fn protected_video_layout(
         return Some("Interlaced video or field ordering metadata. Original retained");
     }
     if non_square(video) && !confirmed_display {
-        return Some("Non-square pixels prevent display ratio verification. Original retained");
+        return Some(PIXEL_ASPECT);
     }
     if matches!(
         video["color_transfer"].as_str(),
@@ -2609,13 +2698,22 @@ pub(crate) fn presentation_reason(json: &serde_json::Value) -> Option<&'static s
     presentation_reason_with_display(json, false)
 }
 
+fn sampled_video_count(json: &serde_json::Value, video: &serde_json::Value) -> usize {
+    json["frames"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|f| f["stream_index"] == video["index"])
+        .count()
+}
+
 fn presentation_reason_with_display(
     json: &serde_json::Value,
     confirmed_display: bool,
 ) -> Option<&'static str> {
     let streams = json["streams"].as_array()?;
     if has_motion_identifier(json) {
-        return Some("Video contains Live Photo pairing metadata. Original retained");
+        return Some(LIVE_PAIR);
     }
     if let Some(reason) = protected_tracks(json, streams) {
         return Some(reason);
@@ -2719,17 +2817,13 @@ fn presentation_reason_with_display(
     }
     // Flushing a packet-limited decode can emit future reference frames
     // without intervening B frames. The full verifier checks all of them.
-    let mut remaining = json["frames"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|f| f["stream_index"] == video["index"])
-        .count();
+    let mut remaining = sampled_video_count(json, video);
     let complete = parse_u64_string_field(&video["nb_frames"])
         == Some(crate::numeric_cast::usize_to_u64(remaining));
     let reorder = video["has_b_frames"].as_u64().unwrap_or_default();
     let mut previous_pts: Option<i64> = None;
     let mut previous_end: Option<i64> = None;
+    let mut first_frame: Option<&serde_json::Value> = None;
     let mut shortest = i64::MAX;
     let mut longest = 0;
     for item in std::iter::once(video).chain(json["frames"].as_array().into_iter().flatten()) {
@@ -2744,6 +2838,20 @@ fn presentation_reason_with_display(
         // between adjacent tick counts as a result of rational rounding.
         if !std::ptr::eq(item, video) {
             remaining = remaining.saturating_sub(1);
+            let first = *first_frame.get_or_insert(item);
+            if ["width", "height", "sample_aspect_ratio", "pix_fmt"]
+                .iter()
+                .any(|key| item[*key] != first[*key])
+            {
+                return Some(FRAME_LAYOUT);
+            }
+            // JSON omits unknown declarations. Losing a known tag mid-stream also matters.
+            if timeline::COLOR_FIELDS
+                .iter()
+                .any(|key| item[*key] != first[*key])
+            {
+                return Some(FRAME_COLOR);
+            }
         }
         let sampled_pts = item["pts"]
             .as_i64()
@@ -2802,22 +2910,12 @@ fn presentation_reason_with_display(
                     {
                         vp8_frame_evidence(json).err().unwrap_or(VP8_UNPROVEN)
                     }
-                    "color_transfer" => {
-                        "Frame transfer function differs from track metadata. Original retained"
-                    }
-                    "color_range" => {
-                        "Frame color range differs from track metadata. Original retained"
-                    }
-                    "color_primaries" => {
-                        "Frame color primaries differ from track metadata. Original retained"
-                    }
-                    "color_space" => {
-                        "Frame color matrix differs from track metadata. Original retained"
-                    }
-                    "chroma_location" => {
-                        "Frame chroma location differs from track metadata. Original retained"
-                    }
-                    _ => "Frame pixel format differs from track metadata. Original retained",
+                    "color_transfer" => FRAME_TRANSFER,
+                    "color_range" => FRAME_RANGE,
+                    "color_primaries" => FRAME_PRIMARIES,
+                    "color_space" => FRAME_MATRIX,
+                    "chroma_location" => FRAME_CHROMA,
+                    _ => FRAME_SAMPLING,
                 });
             }
         }
@@ -4954,6 +5052,22 @@ mod special_media_scope {
             probe["frames"][2]["pts"] = json!(pts);
             assert_eq!(presentation_reason(&probe), Some(INVALID_STEPS));
         }
+    }
+
+    #[test]
+    fn sampled_layout_includes_color_declarations_that_disappear() {
+        let track = json!({"codec_type":"video","index":0,"color_space":"bt709"});
+        let frame = json!({"stream_index":0,"color_space":"bt709","width":128});
+        let mut probe = json!({"streams":[track],"frames":[frame,frame]});
+        assert_eq!(presentation_reason(&probe), None);
+        probe["frames"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("color_space");
+        assert_eq!(presentation_reason(&probe), Some(FRAME_COLOR));
+        probe["frames"][1]["color_space"] = json!("bt709");
+        probe["frames"][1]["width"] = json!(192);
+        assert_eq!(presentation_reason(&probe), Some(FRAME_LAYOUT));
     }
 
     #[test]

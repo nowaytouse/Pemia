@@ -25,6 +25,41 @@ struct Clock {
     den: i128,
 }
 
+// Only positive evidence of a source conflict may become a policy retention.
+// A missing field, broken decoder or interrupted probe remains an error.
+#[derive(Debug)]
+struct FrameConflict(&'static str);
+
+#[derive(Debug)]
+struct FrameCount {
+    declared: u64,
+    decoded: u64,
+}
+
+impl std::fmt::Display for FrameCount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Declared {} frames but decoded {}",
+            self.declared, self.decoded
+        )
+    }
+}
+
+impl std::fmt::Display for FrameConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+pub(super) const COLOR_FIELDS: [&str; 5] = [
+    "color_space",
+    "color_range",
+    "color_transfer",
+    "color_primaries",
+    "chroma_location",
+];
+
 fn movie_container(json: &Value) -> bool {
     json["format"]["format_name"]
         .as_str()
@@ -181,6 +216,17 @@ pub(super) fn he_preroll_track(json: &Value) -> Option<&Value> {
         .then_some(audio)
 }
 
+pub(super) const AUDIO_PREROLL: &str =
+    "Decoded audio preroll starts before zero. Exact timing cannot be verified. Original retained";
+pub(super) const AUDIO_DURATION: &str =
+    "An interior audio frame lasts longer than its decoded samples. Original retained";
+pub(super) const AUDIO_END: &str =
+    "The last decoded audio frame disagrees with the declared track end. Original retained";
+pub(super) const AUDIO_DRIFT: &str =
+    "AAC playback clock diverges from PCM by at least a full frame. Original retained";
+pub(super) const AUDIO_SAMPLES: &str =
+    "Audio frame timing cannot be reconciled with its decoded samples. Original retained";
+
 pub(super) fn sampled_audio_retention(json: &Value) -> Option<&'static str> {
     let frames = json["frames"].as_array()?;
     for audio in json["streams"]
@@ -200,9 +246,7 @@ pub(super) fn sampled_audio_retention(json: &Value) -> Option<&'static str> {
                 return Some(super::AUDIO_OFFSET);
             }
             if pts < 0 && he_preroll_track(json).is_none() {
-                return Some(
-                    "Decoded audio preroll starts before zero. Exact timing cannot be verified. Original retained",
-                );
+                return Some(AUDIO_PREROLL);
             }
         }
         let (Some(rate), Ok(clock)) = (
@@ -225,9 +269,7 @@ pub(super) fn sampled_audio_retention(json: &Value) -> Option<&'static str> {
                     && !(lc && samples == 1024 && duration < 2 * samples)
             )
         }) {
-            return Some(
-                "An interior audio frame lasts longer than its decoded samples. Original retained",
-            );
+            return Some(AUDIO_DURATION);
         }
     }
     None
@@ -315,6 +357,18 @@ impl<'a> Track<'a> {
             && super::parse_u64_string_field(&self.info["nb_frames"]) == Some(self.count)
     }
 
+    fn uneven_clock_issue(&self, inventory: &Value) -> Option<&'static str> {
+        if self.info["duration_ts"]
+            .as_i64()
+            .is_some_and(|end| end != self.end)
+        {
+            return Some(super::TRACK_END);
+        }
+        (!self.complete_clock()
+            || !comparable_movie_steps(inventory, self.info, self.min_step, self.max_step))
+        .then_some(super::INVALID_STEPS)
+    }
+
     fn observe(&mut self, frame: &str) -> Result<Option<Picture>> {
         ensure!(
             !self.padded_tail,
@@ -344,11 +398,11 @@ impl<'a> Track<'a> {
                 pts == 0 || self.preroll_scale.is_some(),
                 "Nonzero track origin prevents offset verification"
             );
-        } else {
-            ensure!(
-                pts > self.last_pts && pts.abs_diff(self.end) <= 1 && end > self.end,
-                "Timeline has gaps, overlaps or reversed timestamps"
-            );
+        } else if pts <= self.last_pts || pts.abs_diff(self.end) > 1 || end <= self.end {
+            if video {
+                anyhow::bail!(FrameConflict(super::INVALID_STEPS));
+            }
+            anyhow::bail!("Audio timeline has gaps, overlaps or reversed timestamps");
         }
         if video {
             ensure!(
@@ -363,37 +417,32 @@ impl<'a> Track<'a> {
             self.max_step = self.max_step.max(duration);
             for key in ["width", "height"] {
                 ensure!(
-                    self.info[key].as_i64() == Some(number(frame, key)?),
-                    "Frame dimensions differ from track metadata"
+                    self.info[key].as_i64().context("Missing track dimension")?
+                        == number(frame, key)?,
+                    FrameConflict(super::FRAME_LAYOUT)
                 );
             }
             ensure!(
-                field(frame, "pix_fmt") == self.info["pix_fmt"].as_str()
-                    && field(frame, "pix_fmt").is_some(),
-                "Video pixel format changed"
+                field(frame, "pix_fmt").context("Missing frame pixel format")?
+                    == self.info["pix_fmt"]
+                        .as_str()
+                        .context("Missing track pixel format")?,
+                FrameConflict(super::FRAME_LAYOUT)
             );
-            let aspect = field(frame, "sample_aspect_ratio");
+            let aspect =
+                field(frame, "sample_aspect_ratio").context("Missing frame aspect ratio")?;
             ensure!(
                 if super::non_square(self.info) {
-                    aspect == self.info["sample_aspect_ratio"].as_str()
+                    Some(aspect) == self.info["sample_aspect_ratio"].as_str()
                 } else {
-                    matches!(aspect, Some("1:1" | "N/A" | "0:1"))
+                    matches!(aspect, "1:1" | "N/A" | "0:1")
                 },
-                "Frame pixel aspect ratio changed"
+                FrameConflict(super::FRAME_LAYOUT)
             );
-            for key in [
-                "color_space",
-                "color_range",
-                "color_transfer",
-                "color_primaries",
-                "chroma_location",
-            ] {
+            for key in COLOR_FIELDS {
                 let v = field(frame, key).context("Missing video frame color field")?;
                 if let Some(declared) = self.info[key].as_str() {
-                    ensure!(
-                        v == declared,
-                        "Frame and track color declarations differ ({key})"
-                    );
+                    ensure!(v == declared, FrameConflict(super::FRAME_COLOR));
                 }
             }
         } else {
@@ -421,7 +470,7 @@ impl<'a> Track<'a> {
                 // even when a muxer can reproduce that gap byte-for-byte.
                 ensure!(
                     sample_ticks(end, 1, divisor)?.abs_diff(self.lc_pcm_span) < 1024,
-                    "AAC playback clock diverges from PCM by a full frame"
+                    FrameConflict(AUDIO_DRIFT)
                 );
             }
             if self.preroll_scale.is_some() {
@@ -432,7 +481,7 @@ impl<'a> Track<'a> {
                         } else {
                             samples == 2048 && (2046..=2048).contains(&span)
                         },
-                    "Invalid HE-AAC preroll or frame boundary"
+                    FrameConflict(AUDIO_SAMPLES)
                 );
             } else if !self.clock.matches(duration, sample_clock, samples) {
                 // A short tail in the last LC packet can contain fewer samples than
@@ -452,7 +501,7 @@ impl<'a> Track<'a> {
                     self.aac_clock.is_some()
                         && samples == 1024
                         && (jitter || self.padded_tail || extended),
-                    "Audio frame duration differs from sample count"
+                    FrameConflict(AUDIO_SAMPLES)
                 );
                 if !jitter && !self.padded_tail {
                     self.aac_clock_proof = AacProof::Native;
@@ -483,10 +532,16 @@ impl<'a> Track<'a> {
             .context("Missing decoded properties")?;
         if let Some(previous) = &self.layout {
             if video {
-                ensure!(
-                    previous == layout,
-                    "Dimensions, pixel aspect ratio, sampling or color changed during playback"
-                );
+                if previous != layout {
+                    let changed_color = COLOR_FIELDS
+                        .iter()
+                        .any(|key| field(previous, key) != field(layout, key));
+                    anyhow::bail!(FrameConflict(if changed_color {
+                        super::FRAME_COLOR
+                    } else {
+                        super::FRAME_LAYOUT
+                    }));
+                }
             } else {
                 ensure!(
                     previous
@@ -519,8 +574,10 @@ impl<'a> Track<'a> {
         {
             ensure!(
                 count == self.count,
-                "Declared {count} frames but decoded {}",
-                self.count
+                FrameCount {
+                    declared: count,
+                    decoded: self.count
+                }
             );
         }
         if let Some(duration) = self.info["duration_ts"].as_i64()
@@ -531,16 +588,23 @@ impl<'a> Track<'a> {
             let scale = self.clock.num * 1000;
             let ms = (i128::from(self.end) * scale + self.clock.den / 2) / self.clock.den;
             let rounded = (ms * self.clock.den + scale / 2) / scale;
-            ensure!(
-                mov_container
-                    && self.info["codec_type"] == "video"
-                    && frame_count == Some(self.count)
-                    && duration > 0
-                    && rounded == i128::from(duration)
-                    && (i128::from(self.end) - rounded).abs() * 2 < i128::from(self.min_step),
-                "Decoded end time {} differs from declared track end {duration} ticks",
-                self.end
-            );
+            let video = self.info["codec_type"] == "video";
+            let edit_rounding = mov_container
+                && video
+                && frame_count == Some(self.count)
+                && duration > 0
+                && rounded == i128::from(duration)
+                && (i128::from(self.end) - rounded).abs() * 2 < i128::from(self.min_step);
+            if !edit_rounding {
+                ensure!(duration > 0, "Invalid declared track duration");
+                let reason = if video { super::TRACK_END } else { AUDIO_END };
+                return Err(anyhow::anyhow!(FrameConflict(reason))).with_context(|| {
+                    format!(
+                        "Decoded end time {} differs from declared track end {duration} ticks",
+                        self.end
+                    )
+                });
+            }
         }
         Ok(())
     }
@@ -677,6 +741,16 @@ impl<'a> Movie<'a> {
     fn picture_track(&self) -> &Track<'_> {
         &self.tracks[self.video]
     }
+
+    fn check_source(&mut self, progress: &AtomicU64) -> Result<Option<&'static str>> {
+        while self.next_picture(progress)?.is_some() {}
+        let track = self.picture_track();
+        Ok(if track.max_step - track.min_step > 1 {
+            track.uneven_clock_issue(self.inventory)
+        } else {
+            None
+        })
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -740,16 +814,9 @@ fn compare(
     let uneven_video = left.max_step - left.min_step > 1 || right.max_step - right.min_step > 1;
     if uneven_video {
         ensure!(
-            comparable_movie_steps(src.inventory, left.info, left.min_step, left.max_step)
-                && comparable_movie_steps(
-                    dst.inventory,
-                    right.info,
-                    right.min_step,
-                    right.max_step
-                )
-                && src_time == dst_time
-                && left.complete_clock()
-                && right.complete_clock(),
+            src_time == dst_time
+                && left.uneven_clock_issue(src.inventory).is_none()
+                && right.uneven_clock_issue(dst.inventory).is_none(),
             "Uneven video timing requires identical clocks and complete continuous frame records"
         );
     }
@@ -857,6 +924,50 @@ fn decoded<T>(
     read_probe(&builder, progress, read)
 }
 
+/// Check the source half of the delivery contract before spending time on
+/// candidates. A mid-stream format switch can reset `FFmpeg`'s metric graph.
+pub(super) fn source_retention(path: &Path, inventory: &Value) -> Result<Option<&'static str>> {
+    let video = inventory["streams"]
+        .as_array()
+        .and_then(|streams| streams.iter().find(|t| t["codec_type"] == "video"))
+        .context("Missing video track")?;
+    let sampled = super::sampled_video_count(inventory, video);
+    if sampled > 0
+        && super::parse_u64_string_field(&video["nb_frames"])
+            == Some(crate::numeric_cast::usize_to_u64(sampled))
+    {
+        return Ok(None);
+    }
+    let progress = AtomicU64::new(0);
+    let result = decoded(path, &progress, |input| {
+        let mut movie = Movie::new(input, inventory)?;
+        let result = movie.check_source(&progress);
+        if result.is_err() {
+            // Drain before interpreting a conflict so an actual decoder failure wins.
+            loop {
+                let n = movie.input.fill_buf()?.len();
+                if n == 0 {
+                    break;
+                }
+                movie.input.consume(n);
+                progress.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Ok(result)
+    })?;
+    // A movie edit can hide intact samples. Never infer that from a short decode alone.
+    if let Err(error) = &result
+        && let Some(count) = error.downcast_ref::<FrameCount>()
+        && count.decoded < count.declared
+        && movie_container(inventory)
+        && let Some(index) = video["index"].as_u64()
+        && super::verified_edit_list(path, count.declared, count.decoded, index)?
+    {
+        return Ok(Some(super::HIDDEN_FRAMES));
+    }
+    result.or_else(|error| error.downcast::<FrameConflict>().map(|issue| Some(issue.0)))
+}
+
 fn read_probe<T>(
     builder: &crate::ffmpeg_builder::FfprobeBuilder,
     progress: &AtomicU64,
@@ -922,9 +1033,12 @@ fn read_probe<T>(
         }
         let value = result?;
         let status = status?;
+        if !status.status.success() {
+            return Err(anyhow::Error::msg(status.status).context("Full decode exited abnormally"));
+        }
         ensure!(
-            status.status.success() && status.stderr.trim().is_empty(),
-            "Full decode reported errors or exited abnormally"
+            status.stderr.trim().is_empty(),
+            "Full decode reported errors"
         );
         Ok(value)
     })
@@ -1256,7 +1370,8 @@ mod tests {
         offset["streams"][1]["start_pts"] = json!(1);
         assert!(check(&offset, &a, &b).is_err());
         let (drift, rows) = render(1, [1600, 1600, 1024]);
-        assert!(verify_records(rows.as_bytes(), rows.as_bytes(), &drift, &drift).is_err());
+        let error = verify_records(rows.as_bytes(), rows.as_bytes(), &drift, &drift).unwrap_err();
+        assert_eq!(error.downcast::<FrameConflict>()?.0, AUDIO_DRIFT);
         Ok(())
     }
 
@@ -1379,6 +1494,8 @@ mod tests {
         assert!(check(&original, &render(2, 1)).is_err());
         let gap = original.replace("pts=18011", "pts=18012");
         assert!(check(&gap, &gap).is_err());
+        let reversed = original.replace("pts=18011", "pts=8999");
+        assert!(check(&reversed, &reversed).is_err());
         let mut doubled = meta.clone();
         doubled["streams"][0]["time_base"] = json!("1/180000");
         doubled["streams"][0]["duration_ts"] = json!(72022);
@@ -1404,6 +1521,22 @@ mod tests {
                 &AtomicU64::new(0)
             )?,
             (4, AacProof::Packets)
+        );
+        let mut short = meta.clone();
+        short["streams"][0]["duration_ts"] = json!(36010);
+        let mut bytes = original.as_bytes();
+        let mut movie = Movie::new(&mut bytes, &short)?;
+        assert_eq!(
+            movie.check_source(&AtomicU64::new(0))?,
+            Some(super::super::TRACK_END)
+        );
+        assert!(verify_records(original.as_bytes(), original.as_bytes(), &short, &short).is_err());
+        short["streams"][0]["duration_ts"] = json!(36041);
+        let error =
+            verify_records(original.as_bytes(), original.as_bytes(), &short, &short).unwrap_err();
+        assert_eq!(
+            error.downcast::<FrameConflict>()?.0,
+            super::super::TRACK_END
         );
         meta["streams"][0]["nb_frames"] = Value::Null;
         assert!(verify_records(original.as_bytes(), original.as_bytes(), &meta, &meta).is_err());
@@ -1545,8 +1678,43 @@ mod tests {
             crate::ffprobe_json::PtsIntegrity::Healthy
         );
         let source = render("original.mp4", &[])?;
+        let jitter = render(
+            "jitter.mp4",
+            &[
+                "-vf",
+                r"settb=1/16000,setpts=round(N*1000/24)*16+400*eq(N\,178)",
+                "-enc_time_base:v",
+                "1/16000",
+                "-video_track_timescale",
+                "16000",
+            ],
+        )?;
+        assert_eq!(
+            crate::media_penetration::detect_real_frame_count(&jitter, None),
+            crate::media_penetration::PenetrationResult::Verified(384)
+        );
         let rescaled = render("rescaled.mp4", &["-video_track_timescale", "90000"])?;
         let gap = render("gap.mp4", &["-vf", r"setpts=PTS+3*gte(N\,375)"])?;
+        assert_eq!(super::super::probe_dimensions(&source)?, (48, 32));
+        assert_eq!(super::super::probe_for_encode(&source)?.1, None);
+        let edited = dir.path().join("edited.mp4");
+        let trimmed = Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-ss", "0.125", "-i"])
+            .arg(&source)
+            .args(["-map", "0:v:0", "-c", "copy"])
+            .arg(&edited)
+            .status()?;
+        assert!(trimmed.success());
+        let (_, _, mut info) = super::super::probe_inventory(&edited)?;
+        assert_eq!(
+            source_retention(&edited, &info)?,
+            Some(super::super::HIDDEN_FRAMES)
+        );
+        // The edit hides three of 384 stored frames. A fourth missing frame is unproven.
+        info["streams"][0]["nb_frames"] = json!("385");
+        assert!(source_retention(&edited, &info).is_err());
+        let reason = super::super::probe_for_encode(&gap)?.1;
+        assert_eq!(reason, Some(super::super::INVALID_STEPS));
         let verify = |a: &Path, b: &Path| crate::image::special_media::verify_delivery(a, b, false);
         verify(&source, &rescaled)?;
         let error = verify(&source, &gap).unwrap_err();
@@ -1711,7 +1879,8 @@ mod tests {
         assert_eq!(check(&a, &a)?, (2, AacProof::Packets));
         assert!(check(&a, &render(1023)).is_err());
         assert!(check(&a, &render(1024)).is_err());
-        assert!(check(&render(1026), &render(1026)).is_err());
+        let error = check(&render(1026), &render(1026)).unwrap_err();
+        assert_eq!(error.downcast::<FrameConflict>()?.0, AUDIO_SAMPLES);
         let gap = a.replace("pts=2048", "pts=2049");
         assert!(check(&a, &gap).is_err());
         assert!(check(&gap, &gap).is_err());
@@ -1737,6 +1906,9 @@ mod tests {
         assert!(check(&(first.clone() + &audio(0))).is_err());
         assert!(check(&(first.clone() + &audio(0) + &audio(1050))).is_err());
         assert!(check(&(first + &audio(0) + &audio(1000).replace("stereo", "mono"))).is_err());
+        json["streams"][1]["duration_ts"] = json!(2012);
+        let error = verify_records(clean.as_bytes(), clean.as_bytes(), &json, &json).unwrap_err();
+        assert_eq!(error.downcast::<FrameConflict>()?.0, AUDIO_END);
         Ok(())
     }
 }

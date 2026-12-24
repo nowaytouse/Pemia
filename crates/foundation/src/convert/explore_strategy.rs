@@ -310,7 +310,7 @@ impl ExploreContext {
                  explore"
             );
         }
-        let probe = crate::ffprobe::probe_video(&input_path)?;
+        let probe = crate::ffprobe::probe_stream_properties(&input_path)?;
         let source_codec_name = Some(probe.video_codec);
         Ok(Self {
             input_path,

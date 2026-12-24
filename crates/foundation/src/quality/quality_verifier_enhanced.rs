@@ -211,8 +211,8 @@ fn run_probe_checks(
     probe_failed: &mut bool,
     details: &mut Vec<String>,
 ) {
-    let input_probe = ffprobe::probe_video(input);
-    let output_probe = ffprobe::probe_video(output);
+    let input_probe = ffprobe::probe_stream_properties(input);
+    let output_probe = ffprobe::probe_stream_properties(output);
 
     match (input_probe, output_probe) {
         (Ok(ref inp), Ok(ref out)) => {

@@ -662,7 +662,7 @@ impl<'a> ExploreSession<'a> {
             gpu.print_detection_info();
         }
 
-        let probe_result = match crate::ffprobe::probe_video(input) {
+        let probe_result = match crate::ffprobe::probe_stream_properties(input) {
             Ok(probe) => Some(probe),
             Err(err) => {
                 crate::media_conversion_gate::explore_gpu_coarse_audit(

@@ -18,7 +18,7 @@ To check a signed candidate, set `PEMIA_TEST_RESOURCES` to its `Contents/Resourc
 | P0 | GIF, WebP and APNG | Match display frames, rational delays, poster handling and loop controls. Refuse ambiguous repairs, signatures or unexpected trailing data. |
 | P0 | Photos, recovery and deletion | Simulated library, unique receipts, rechecked bytes, interruption, stale or shared XMP, AAE, quarantine and changes before deletion. Never connect to a real Photos library. |
 | P0 | Audio and timing | Flash and pulse alignment, AAC padding, HE-AAC playback, track offsets, one-frame shift, variable frame duration and a sparse long clock. Native HE-AAC self-match counts are diagnostics. Any inconsistency prevents an equivalence claim. |
-| P0 | Advanced VID Quick check | Check actual CRFs on a diagonal gradient, a quality rejection and a failed comparison. A zero exit without an output must fail. Verify anonymous evidence, reject import and deletion, keep sources unchanged and continue after errors. |
+| P0 | Advanced VID Quick check | Check actual CRFs, a quality rejection and a failed comparison. Catch late color changes before encoding and report a failed decoder even after a conflict. A long movie with a proven offset should skip the full recount. Verify anonymous evidence, reject import and deletion, preserve sources and continue after errors. A zero exit without an output must fail. |
 | P1 | Format, metadata and presentation | Probe disguised and malformed inputs, ambiguous sidecars, VP8 declarations, non-square pixels, rotation, multi-view and VR. |
 | P1 | Visual gates | Pair clean and damaged controls for short-lived detail, chroma shifts and banding. A retry discarded before CAMBI can never qualify. Full search still tests finalists independently. |
 

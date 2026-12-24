@@ -239,6 +239,8 @@ pub fn video_retention(
     plan: &crate::video_detection::Detection,
     target: crate::conversion_types::TargetVideoFormat,
 ) -> Result<Option<&'static str>> {
+    use crate::conversion_types::TargetVideoFormat::{Av1Mp4, HevcMov, HevcMp4};
+
     if !matches!(
         detect_true_format(path)?,
         FormatKind::Mov
@@ -252,7 +254,11 @@ pub fn video_retention(
     if let Some(reason) = adjacent_reason(path)? {
         return Ok(Some(reason));
     }
-    let (probe, reason) = crate::ffprobe::probe_presentation(path)?;
+    let (probe, reason) = if matches!(target, HevcMov | HevcMp4 | Av1Mp4) {
+        crate::ffprobe::probe_for_encode(path)?
+    } else {
+        crate::ffprobe::probe_presentation(path)?
+    };
     if reason.is_some() {
         return Ok(reason);
     }

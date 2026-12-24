@@ -1802,7 +1802,7 @@ fn convert_inner(
     // Avoid another presentation probe (up to 300 packets) for policy-only retention.
     if let Some(reason) =
         foundation::image::special_media::video_retention(input, &detection, strategy.target)
-            .map_err(|e| VidQualityError::ConversionError(e.to_string()))?
+            .map_err(VidQualityError::Other)?
     {
         if let Some(report) = rehearsal {
             report.reason = Some(foundation::ffprobe::presentation_code(reason));

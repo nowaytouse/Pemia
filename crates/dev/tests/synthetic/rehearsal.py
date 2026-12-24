@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -35,6 +36,9 @@ prev=
 for arg in "$@"; do
     if [ "$prev" = "-crf" ]; then crf="$arg"; fi
     case "$arg" in
+        -progress)
+            if [ -n "$CHECK_FRAME_COUNT" ]; then echo count >> "$TRACE"; fi
+            ;;
         libx265|libsvtav1|libaom-av1|hevc_videotoolbox)
             encoder="$arg"
             ;;
@@ -134,7 +138,8 @@ class VideoRehearsal(unittest.TestCase):
         )
 
     def check_probe(
-        self, source, expected, encoder=None, *, reasons=None, comparison=False, **settings
+        self, source, expected, encoder=None, *, reasons=None, comparison=False,
+        tool_exit=None, **settings
     ):
         self.trace.write_bytes(b"")
         before = snapshot(self.media)
@@ -182,9 +187,13 @@ class VideoRehearsal(unittest.TestCase):
         self.assertTrue(lines[-1].startswith(prefix))
         receipt = json.loads(lines[-1][len(prefix):])
         self.assertTrue(receipt.keys() == {"comparison", "media", "toolExit"})
-        self.assertEqual(receipt["toolExit"], 73 if settings.get("FAIL_SECOND") == "73" else None)
+        self.assertEqual(receipt["toolExit"], tool_exit)
         if not comparison:
-            self.assertTrue(receipt["comparison"] is None and receipt["media"] is None)
+            self.assertIsNone(receipt["comparison"])
+            if reasons == {"presentation_check"}:
+                self.assertEqual(receipt["media"]["codec"], "H.264")
+            else:
+                self.assertIsNone(receipt["media"])
             return
         media = receipt["media"]
         self.assertTrue(media == {
@@ -206,7 +215,6 @@ class VideoRehearsal(unittest.TestCase):
     def test_busy_rehearsal_yields_without_consuming_the_file(self):
         import fcntl
         import pwd
-        import sys
 
         # A tiny excluded input lets us check admission before any format work.
         source = self.media / "canary busy.png"
@@ -248,6 +256,56 @@ class VideoRehearsal(unittest.TestCase):
             source, "error", reasons={"movie_container"}, REAL_FFPROBE=shutil.which("ffprobe")
         )
 
+    def test_offset_movie_above_count_limit_skips_full_count(self):
+        source = movie(
+            self.media / "canary offset.mp4",
+            "-f", "lavfi", "-i", "color=s=32x32:r=30", "-frames:v", "50001",
+            "-c:v", "libx264", "-preset", "ultrafast", "-output_ts_offset", "1",
+        )
+        self.check_probe(
+            source, "retained", reasons={"video_offset"}, CHECK_FRAME_COUNT="1"
+        )
+
+    @unittest.skipUnless(sys.platform == "darwin", "Requires the native AAC timing path")
+    def test_late_aac_drift_never_reaches_encoder(self):
+        # Two delayed discontinuities add up to exactly one missing AAC frame.
+        source = movie(
+            self.media / "canary drift.mp4",
+            "-f", "lavfi", "-i", "testsrc2=s=128x128:r=30:d=13",
+            "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo:d=13",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "11",
+            "-c:a", "aac", "-bsf:a", r"setts=ts=TS+1024-1023*gte(N\,310)-gte(N\,327)",
+            "-use_editlist", "0",
+        )
+        self.check_probe(source, "retained", reasons={"audio_drift"})
+
+    def test_color_change_beyond_probe_budget_never_reaches_encoder(self):
+        for name, count, color in (("first", 325, "unknown"), ("last", 36, "bt709")):
+            movie(
+                self.media / f"{name}.mp4",
+                "-f", "lavfi", "-i", "testsrc2=s=320x240:r=30",
+                "-frames:v", str(count), "-c:v", "libx264", "-preset", "ultrafast",
+                "-crf", "10", "-colorspace", color, "-color_trc", color,
+                "-color_primaries", color,
+            )
+        parts = self.media / "segments.txt"
+        parts.write_text("file first.mp4\nfile last.mp4\n")
+        source = movie(
+            self.media / "canary switch.mp4", "-f", "concat", "-i", parts, "-c", "copy"
+        )
+        self.check_probe(source, "retained", reasons={"frame_color"})
+        # A real tool failure after reporting conflicting frames must still win.
+        wrapper = self.root / "tools" / "ffprobe"
+        wrapper.write_text(
+            '#!/bin/sh\n"$REAL_FFPROBE" "$@" || exit $?\n'
+            'case " $* " in *" -show_frames "*" default "*) echo canary >&2; exit 73;; esac\n'
+        )
+        wrapper.chmod(0o700)
+        self.check_probe(
+            source, "error", reasons={"presentation_check"}, tool_exit=73,
+            REAL_FFPROBE=shutil.which("ffprobe"),
+        )
+
     def test_bad_inputs_then_hevc_candidate_without_publication(self):
         broken = self.media / "canary damaged.mp4"
         broken.write_bytes(b"not a video")
@@ -287,6 +345,7 @@ class VideoRehearsal(unittest.TestCase):
             with self.subTest(code=code):
                 self.check_probe(
                     source, "error", "libx265", reasons={"encode"}, comparison=True,
+                    tool_exit=73 if code == "73" else None,
                     FAIL_SECOND=code, PEMIA_ADVANCED_VIDEO_QUALITY=STRICT_QUALITY,
                 )
 

@@ -1,5 +1,6 @@
 // SANITY CHECKS: Consolidated pass-through testing for basic video format helper mapping.
 use super::*;
+use crate::ffprobe::probe_video;
 use crate::media_precision::MediaPrecision;
 use std::collections::HashMap;
 use std::fs;

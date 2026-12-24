@@ -3,7 +3,9 @@
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
-const EDIT: &str = "Movie edits, offsets or rate changes cannot be verified. Original retained";
+pub(super) const EDIT: &str =
+    "Movie edits, offsets or rate changes cannot be verified. Original retained";
+pub(super) const AAC_TAIL: &str = "Variable timing and a shortened or padded AAC tail lack a verifiable presentation end. Original retained";
 const FRAGMENT: &str = "Fragmented movie or segment index cannot be verified. Original retained";
 const VIEWS: &str = "Movie contains stereo views, projections or linked layers. Original retained";
 const INVALID: &str =
@@ -209,9 +211,8 @@ pub(super) fn presentation(
         if movie.ambiguous || movie.movie_scale.is_none() || movie.timing.tail.is_none() {
             return Some("Variable AAC timing lacks an unambiguous movie clock or sample table. Original retained");
         }
-        (movie.timing.tail.map(|(_, step)| step) != divisor.checked_mul(1024) && !recoverable).then_some(
-            "Variable timing and a shortened or padded AAC tail lack a verifiable presentation end. Original retained",
-        )
+        (movie.timing.tail.map(|(_, step)| step) != divisor.checked_mul(1024) && !recoverable)
+            .then_some(AAC_TAIL)
     });
     Ok((
         issue,
