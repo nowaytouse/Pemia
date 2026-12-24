@@ -2244,14 +2244,27 @@ main thread if a trial is in flight. A busy receipt consumes no file and
 contributes no result. Paused and waiting time is excluded from the trial ETA.
 Trial counts stay separate from production history and cannot authorize deletion.
 
-Quick check tries at most two candidates per eligible movie. A measured quality
-rejection with a strictly smaller media payload can trigger one lower CRF, scaled
-to the savings and rounded to a distinct lossy encoder setting. Both attempts
-use the same verification rules. Missing measurements count as errors.
+Quick check starts with the medium preset. A measured quality rejection with
+a strictly smaller media payload can trigger a lower CRF scaled to the savings.
+If both trials are smaller and both fail quality, Pemia subtracts the measured
+audio bytes and estimates how fast video bytes grew per CRF point. Only when
+that growth predicts room for another full step does it try a third candidate.
+Unchanged or reversed video sizes, changing audio sizes and missing evidence
+cannot trigger this extrapolation. All settings stay on the lossy encoder grid.
+Each trial requires fresh measurements. Missing measurements count as errors.
+
+Full search uses the final preset's measured video size to choose its first
+step toward the size boundary. The limit on finding two anchors no longer
+cuts short refinement between them. A bracket is narrowed to adjacent settings
+(0.01 for x265 and 0.25 for SVT-AV1), with nearby checks for size reversals.
+This does not establish a global optimum on a nonmonotonic curve.
 
 The VID worker returns fixed status and reason codes. For errors or a second
 attempt it can also emit `PEMIA_REHEARSAL_EVIDENCE` with available technical
-properties, a tool exit code and the first rejection and CRF pair. The GUI
+properties, a tool exit code and the first rejection and CRF pair. An optional
+`comparison.extra` records the second rejection and third CRF. If the last
+candidate failed quality and also did not shrink, `noSaving` marks this
+overlap within the quality count. It never counts the same file twice. The GUI
 saves one private JSON record per error (mode `0600`) under
 `~/Library/Application Support/Modern Format Boost/rehearsal-errors`.
 Records exclude media, file names, paths, metadata values and raw tool messages.

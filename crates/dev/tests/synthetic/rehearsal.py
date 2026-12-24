@@ -52,6 +52,7 @@ if [ -n "$encoder" ]; then
     case "$crf" in *[!0-9.]*|'') crf=invalid;; esac
     fail=
     if [ -s "$TRACE" ]; then fail="$FAIL_SECOND"; fi
+    if [ -n "$FAIL_THIRD" ] && [ "$(wc -l < "$TRACE")" -eq 2 ]; then fail="$FAIL_THIRD"; fi
     echo "$encoder $crf" >> "$TRACE"
     if [ -n "$fail" ]; then echo "canary failed encode" >&2; exit "$fail"; fi
 fi
@@ -139,7 +140,7 @@ class VideoRehearsal(unittest.TestCase):
 
     def check_probe(
         self, source, expected, encoder=None, *, reasons=None, comparison=False,
-        tool_exit=None, **settings
+        tool_exit=None, third=False, no_saving=False, **settings
     ):
         self.trace.write_bytes(b"")
         before = snapshot(self.media)
@@ -172,11 +173,11 @@ class VideoRehearsal(unittest.TestCase):
                 token in result.stdout + result.stderr, "Source identity exposed"
             )
         calls = [line.split() for line in self.trace.read_text().splitlines()]
-        expected_calls = [encoder] * (2 if comparison else 1) if encoder else []
+        expected_calls = [encoder] * (1 + int(comparison) + int(third)) if encoder else []
         self.assertEqual([c[0] for c in calls], expected_calls)
         self.assertEqual(result.returncode, int(expected == "error"))
         lines = result.stdout.splitlines()
-        evidence = comparison or (expected == "error" and reasons != {"coordination"})
+        evidence = no_saving or comparison or (expected == "error" and reasons != {"coordination"})
         self.assertEqual(len(lines), 1 + (reasons is not None) + evidence)
         self.assertTrue(lines[0] == f"PEMIA_REHEARSAL={expected}".encode())
         if reasons is not None:
@@ -186,6 +187,9 @@ class VideoRehearsal(unittest.TestCase):
         prefix = b"PEMIA_REHEARSAL_EVIDENCE="
         self.assertTrue(lines[-1].startswith(prefix))
         receipt = json.loads(lines[-1][len(prefix):])
+        if no_saving:
+            self.assertEqual(receipt, {"noSaving": True, "comparison": None})
+            return
         self.assertTrue(receipt.keys() == {"comparison", "media", "toolExit"})
         self.assertEqual(receipt["toolExit"], tool_exit)
         if not comparison:
@@ -201,6 +205,13 @@ class VideoRehearsal(unittest.TestCase):
             "frames": 24, "audio": False, "hdr": False,
         })
         pair = receipt["comparison"]
+        extra = pair.pop("extra", None)
+        self.assertEqual(extra is not None, third)
+        if third:
+            self.assertEqual(extra.keys(), {"reason", "crf"})
+            self.assertIn(extra["reason"], QUALITY_REASONS)
+            self.assertTrue(0 < extra["crf"] < pair["second"])
+            self.assertAlmostEqual(float(calls.pop()[1]), extra["crf"], places=4)
         self.assertTrue(pair.keys() == {"reason", "first", "second"})
         self.assertTrue(pair["reason"] in QUALITY_REASONS)
         self.assertTrue(0 < pair["second"] < pair["first"] <= pair["second"] + 6.01)
@@ -338,6 +349,13 @@ class VideoRehearsal(unittest.TestCase):
         )
         self.check_probe(source, "candidate", "libx265", comparison=True)
 
+    def test_oversize_and_quality_rejection_are_counted_once(self):
+        source = self.source("small", "testsrc2=s=384x288", "-crf 42")
+        self.check_probe(
+            source, "quality", "libx265", reasons=QUALITY_REASONS, no_saving=True,
+            PEMIA_ADVANCED_VIDEO_QUALITY=STRICT_QUALITY,
+        )
+
     def test_failed_hevc_comparison_keeps_first_rejection(self):
         source = self.source("comparison", "testsrc2=s=384x288", "-g 1 -crf 8")
         # Even a zero exit without a new file must not reuse the rejected first output.
@@ -348,6 +366,14 @@ class VideoRehearsal(unittest.TestCase):
                     tool_exit=73 if code == "73" else None,
                     FAIL_SECOND=code, PEMIA_ADVANCED_VIDEO_QUALITY=STRICT_QUALITY,
                 )
+
+    def test_third_trial_requires_a_new_encode_and_keeps_both_rejections(self):
+        source = self.source("room", "testsrc2=s=384x288", "-g 1 -crf 5")
+        self.check_probe(
+            source, "error", "libx265", reasons={"encode"}, comparison=True,
+            third=True, tool_exit=73, FAIL_THIRD="73",
+            PEMIA_ADVANCED_VIDEO_QUALITY=STRICT_QUALITY,
+        )
 
     def test_incompatible_delivery_options_never_encode(self):
         source = self.source("locked", "testsrc2=s=320x240", "-crf 10")

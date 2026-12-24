@@ -1040,7 +1040,8 @@ pub struct RehearsalResult {
     pub reason: Option<&'static str>,
     stage: &'static str,
     media: Option<serde_json::Value>,
-    comparison: Option<(&'static str, f32, f32)>,
+    comparison: Option<foundation::video_explorer::gpu_coarse_search::RehearsalComparison>,
+    no_saving: bool,
     tool_exit: Option<i32>,
 }
 
@@ -1048,12 +1049,15 @@ impl RehearsalResult {
     /// Only numeric properties and controlled identifiers cross the process boundary.
     #[must_use]
     pub fn evidence(&self) -> Option<serde_json::Value> {
+        if self.status == "quality" && self.no_saving {
+            return Some(serde_json::json!({
+                "noSaving": true, "comparison": self.comparison
+            }));
+        }
         (self.status == "error" || self.comparison.is_some()).then(|| {
             serde_json::json!({
                 "media": self.media, "toolExit": self.tool_exit,
-                "comparison": self.comparison.map(|(reason, first, second)| serde_json::json!({
-                    "reason": reason, "first": first, "second": second
-                }))
+                "comparison": self.comparison
             })
         })
     }
@@ -1097,6 +1101,7 @@ pub fn rehearse_video(input: &Path) -> RehearsalResult {
         stage: "settings",
         media: None,
         comparison: None,
+        no_saving: false,
         tool_exit: None,
     };
     match try_rehearsal(input, &mut report) {
@@ -2311,6 +2316,8 @@ fn convert_inner(
                         "error"
                     } else if explore_result.measured_quality_rejection() {
                         report.reason = explore_result.quality_rejection_code;
+                        report.no_saving = explore_result.output_pure_media_size
+                            >= explore_result.input_pure_media_size;
                         "quality"
                     } else {
                         "size"

@@ -58,7 +58,7 @@ const PHASE4_MAX_ATTEMPTS: u32 = crate::constants::PHASE4_MAX_ATTEMPTS;
 /// Maximum number of consecutive failed final-domain probes before retaining
 /// the last verified candidate.
 const PHASE5_MAX_CONSECUTIVE_FAILURES: u32 = crate::constants::PHASE5_MAX_CONSECUTIVE_FAILURES;
-/// Absolute cap for final-domain anchor and bracket probes.
+/// Bound the walk to find anchors. A bracket has its own finite encoder grid.
 const PHASE5_MAX_TOTAL_ATTEMPTS: u32 = crate::constants::PHASE5_MAX_TOTAL_ATTEMPTS;
 const UPWARD_SIZE_STAGNATION_THRESHOLD: u32 =
     crate::constants::GPU_COARSE_UPWARD_SIZE_STAGNATION_THRESHOLD;
@@ -389,8 +389,21 @@ pub struct GpuSearchRequest {
     pub preset: EncoderPreset,
 }
 
-/// First measured rejection, original CRF and comparison CRF, when a retry was started.
-type RehearsalRetry = (&'static str, f32, f32);
+/// Only rejected measurements and the parameters actually attempted cross the worker boundary.
+#[derive(Debug, serde::Serialize)]
+pub struct RehearsalComparison {
+    reason: &'static str,
+    first: f32,
+    second: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extra: Option<RehearsalTarget>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct RehearsalTarget {
+    reason: &'static str,
+    crf: f32,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub enum TrialStage {
@@ -408,15 +421,14 @@ impl std::fmt::Display for TrialStage {
 }
 
 impl GpuSearchRequest {
-    /// Check a full-timeline diagnostic encode and at most one lower-CRF comparison.
-    /// Neither product is a production selection.
+    /// Check up to three full-timeline trials. None can authorize production delivery.
     ///
     /// # Errors
     /// Returns an error on incomplete input, encoding or verification.
     pub fn rehearse(
         &self,
         encoder: VideoEncoder,
-        first_rejection: &mut Option<RehearsalRetry>,
+        first_rejection: &mut Option<RehearsalComparison>,
     ) -> Result<ExploreResult> {
         *first_rejection = None;
         let (max_crf, min_ssim) = self.thresholds(encoder)?;
@@ -723,7 +735,7 @@ impl<'a> ExploreSession<'a> {
         })
     }
 
-    fn run(self, rehearsal: Option<&mut Option<RehearsalRetry>>) -> Result<ExploreResult> {
+    fn run(self, rehearsal: Option<&mut Option<RehearsalComparison>>) -> Result<ExploreResult> {
         trace::source_payload(self.input_pure_media_size);
         self.log_start();
         let plan = if rehearsal.is_some() {
@@ -747,7 +759,7 @@ impl<'a> ExploreSession<'a> {
         };
         if let Some(first_rejection) = rehearsal {
             let anchor = session.gpu_boundary_crf;
-            let mut check = |crf| -> Result<ExploreResult> {
+            let mut check = |crf| -> Result<(ExploreResult, u64)> {
                 let payload = session
                     .encode_final_domain(crf)
                     .context(TrialStage::Encode)?;
@@ -758,17 +770,38 @@ impl<'a> ExploreSession<'a> {
                 verifier
                     .verify(&mut result, self.encoder, trial)
                     .context(TrialStage::Verify)?;
-                Ok(seal_finalist(result, trial))
+                let audio = session
+                    .rendered_candidate
+                    .context(TrialStage::Verify)?
+                    .audio_bytes;
+                Ok((seal_finalist(result, trial), audio))
             };
-            let primary = check(anchor)?;
-            if let Some(retry @ (_, _, next)) = rehearsal_retry(self.encoder, &primary) {
+            let (primary, audio) = check(anchor)?;
+            let Some((reason, first, second)) = rehearsal_retry(self.encoder, &primary) else {
+                return Ok(primary);
+            };
+            let clear_rejected = || -> Result<()> {
                 crate::batch_control::checkpoint()?;
-                // A zero-exit encoder that emits nothing must not reuse the first product.
-                fs::remove_file(self.output).context(TrialStage::Encode)?;
-                *first_rejection = Some(retry);
-                return check(next);
+                // A zero-exit encoder that emits nothing must not reuse the rejected product.
+                fs::remove_file(self.output).context(TrialStage::Encode)
+            };
+            clear_rejected()?;
+            let receipt = first_rejection.insert(RehearsalComparison {
+                reason,
+                first,
+                second,
+                extra: None,
+            });
+            let (other, other_audio) = check(second)?;
+            if audio == other_audio
+                && let Some(target) = measured_retry(self.encoder, &primary, &other, audio)
+            {
+                let next = target.crf;
+                clear_rejected()?;
+                receipt.extra = Some(target);
+                return check(next).map(|(result, _)| result);
             }
-            return Ok(primary);
+            return Ok(other);
         }
         let (crf, payload) = session.search()?;
         let (mut result, reason) =
@@ -2455,6 +2488,7 @@ fn final_domain_candidate_improves_quality(
 struct RenderedCandidate {
     crf: f32,
     payload: u64,
+    audio_bytes: u64,
     mode: AnimatedExplorationEncodeMode,
     preset: EncoderPreset,
     // A later probe can fail and restore an earlier product. Keep its evidence with it.
@@ -2751,7 +2785,10 @@ fn lower_crf(encoder: VideoEncoder, from: f32, step: f32, floor: f32) -> Option<
     (next < from).then_some(next)
 }
 
-fn rehearsal_retry(encoder: VideoEncoder, result: &ExploreResult) -> Option<RehearsalRetry> {
+fn rehearsal_retry(
+    encoder: VideoEncoder,
+    result: &ExploreResult,
+) -> Option<(&'static str, f32, f32)> {
     let reason = result.quality_rejection_code?;
     if !result.measured_quality_rejection()
         || !result.size_target_met.is_passed()
@@ -2772,12 +2809,60 @@ fn rehearsal_retry(encoder: VideoEncoder, result: &ExploreResult) -> Option<Rehe
     Some((reason, first, next))
 }
 
+// Reserve the observed audio bytes. Only a measured video rate can guide the next encode.
+fn video_ratio(target: u64, payload: u64, audio: u64) -> Option<f64> {
+    if target <= audio || payload <= audio {
+        return None;
+    }
+    Some(
+        crate::numeric_cast::u64_to_f64(target - audio)
+            / crate::numeric_cast::u64_to_f64(payload - audio),
+    )
+}
+
+fn measured_retry(
+    encoder: VideoEncoder,
+    first: &ExploreResult,
+    second: &ExploreResult,
+    audio: u64,
+) -> Option<RehearsalTarget> {
+    let reason = second.quality_rejection_code?;
+    let target = first.input_pure_media_size;
+    let a = first.output_pure_media_size;
+    let b = second.output_pure_media_size;
+    if target != second.input_pure_media_size
+        || !(a < b && b < target)
+        || ![first, second]
+            .into_iter()
+            .all(|r| r.size_target_met.is_passed() && r.measured_quality_rejection())
+    {
+        return None;
+    }
+    let delta = f64::from(first.optimal_crf - second.optimal_crf);
+    let growth = video_ratio(b, a, audio)?.log2();
+    if delta <= 0.0 || growth <= 0.0 {
+        return None;
+    }
+    // Extrapolate only when another full step is affordable. Dampen the estimate
+    // as rate can rise much faster near lossless. Neither estimate grants a pass.
+    let step = (delta / growth).min(6.0) * video_ratio(target, b, audio)?.log2() * 0.75;
+    if !step.is_finite() || step < delta {
+        return None;
+    }
+    let crf = lower_crf(
+        encoder,
+        second.optimal_crf,
+        crate::numeric_cast::f64_to_f32_lossy(step),
+        crate::constants::CRF_EPSILON + crf_value(1),
+    )?;
+    Some(RehearsalTarget { reason, crf })
+}
+
 // A local size reversal can hide a better point just beyond the binary boundary.
 fn refine_crf(
     encoder: VideoEncoder,
     lower: f32,
     upper: f32,
-    budget: u32,
     mut probe: impl FnMut(f32) -> Result<bool>,
 ) -> Result<()> {
     let stride = crf_stride(encoder);
@@ -2789,10 +2874,8 @@ fn refine_crf(
     let mut lo = tick(lower)?;
     let mut hi = tick(upper)?;
     let mut measured = vec![lo];
-    for _ in 0..budget {
-        if hi <= lo + 1 {
-            break;
-        }
+    // Always finish the bracket. Even 0..63 at hundredth precision takes at most 13 bisections.
+    while hi > lo + 1 {
         let mid = u32::midpoint(lo, hi);
         measured.push(mid);
         if probe(crf_value(mid * stride))? {
@@ -3301,7 +3384,7 @@ impl FineTuneEncoder<'_> {
         );
     }
 
-    fn wait_for_output_size(&self) -> Result<u64> {
+    fn wait_for_output_payload(&self) -> Result<crate::StrictPureMediaMeasurement> {
         let mut metadata_retry = 0_i32;
         let mut output_ready = false;
         let mut last_metadata_err = None;
@@ -3333,14 +3416,12 @@ impl FineTuneEncoder<'_> {
             );
         }
 
-        Ok(crate::stream_size::measure_strict_pure_media(self.output)
-            .with_context(|| {
-                format!(
-                    "Strict pure-media output measurement failed for {}",
-                    self.output.display()
-                )
-            })?
-            .pure_media_size())
+        crate::stream_size::measure_strict_pure_media(self.output).with_context(|| {
+            format!(
+                "Strict pure-media output measurement failed for {}",
+                self.output.display()
+            )
+        })
     }
 }
 
@@ -3791,13 +3872,14 @@ impl<'a> CpuFineTuneSession<'a> {
         mode: AnimatedExplorationEncodeMode,
         preset: EncoderPreset,
     ) -> Result<u64> {
-        let size = match self.fine_tune_encoder.wait_for_output_size() {
-            Ok(size) => size,
+        let payload = match self.fine_tune_encoder.wait_for_output_payload() {
+            Ok(payload) => payload,
             Err(error) => {
                 let _ = trial.finish(None, "payload", "verification_failed");
                 return Err(error);
             }
         };
+        let size = payload.pure_media_size();
         let reason = if requires_final_domain_calibration(
             self.encoder,
             preset,
@@ -3814,6 +3896,7 @@ impl<'a> CpuFineTuneSession<'a> {
         self.rendered_candidate = Some(RenderedCandidate {
             crf,
             payload: size,
+            audio_bytes: payload.audio_packet_bytes,
             mode,
             preset,
             trial: trial.finish(Some(size), "payload", reason),
@@ -5709,11 +5792,26 @@ impl<'a> CpuFineTuneSession<'a> {
         let backup_path = crate::path_safety::isolated_temp_path_for_search(self.output)?;
         let mut total_attempts = 0u32;
         let mut lower_oversize = (!self.candidate_fits(final_pure_media_size)).then_some(final_crf);
+        // Start farther out only when the final preset's own packet count warrants it.
+        let initial_step = self
+            .rendered_candidate
+            .filter(|p| {
+                p.matches(
+                    final_crf,
+                    AnimatedExplorationEncodeMode::FullTimeline,
+                    self.final_output_preset,
+                ) && p.payload == final_pure_media_size
+                    && !self.input_is_animated_image_like
+            })
+            .and_then(|p| video_ratio(self.input_pure_media_size, p.payload, p.audio_bytes))
+            .map_or(0.25, |r| {
+                crate::numeric_cast::f64_to_f32_lossy(3.0 * r.log2().abs()).clamp(0.25, 4.0)
+            });
 
         // The locator coordinate may be oversized in the final preset.  Find a
         // real fitting anchor by walking toward lower quality in that domain.
         if lower_oversize.is_some() {
-            let mut step = 0.25_f32;
+            let mut step = initial_step;
             let mut found_fit = false;
             while total_attempts < max_attempts && final_crf < self.max_crf {
                 let test_crf = encoder_crf(self.encoder, final_crf + step).min(self.max_crf);
@@ -5760,7 +5858,7 @@ impl<'a> CpuFineTuneSession<'a> {
         // higher quality.  Accepted candidates may be larger than the current
         // output as long as the shared size policy still passes.
         if lower_oversize.is_none() && final_crf > 0.0 {
-            let mut step = 0.25_f32;
+            let mut step = initial_step;
             let mut failures = 0u32;
             while total_attempts < max_attempts && final_crf > 0.0 {
                 let test_crf = encoder_crf(self.encoder, (final_crf - step).max(0.0));
@@ -5808,12 +5906,8 @@ impl<'a> CpuFineTuneSession<'a> {
         }
 
         if let Some(lower) = lower_oversize {
-            refine_crf(
-                self.encoder,
-                lower,
-                final_crf,
-                max_attempts.saturating_sub(total_attempts),
-                |test_crf| match self.probe_final_domain_preserving_best(test_crf, &backup_path)? {
+            refine_crf(self.encoder, lower, final_crf, |test_crf| {
+                match self.probe_final_domain_preserving_best(test_crf, &backup_path)? {
                     ProbeOutcome::Fits(size) => {
                         final_crf = test_crf;
                         final_pure_media_size = size;
@@ -5823,8 +5917,8 @@ impl<'a> CpuFineTuneSession<'a> {
                     ProbeOutcome::Failed(reason) | ProbeOutcome::Unverifiable(reason) => {
                         bail!("Final-domain refinement failed at CRF {test_crf:.2}: {reason}")
                     }
-                },
-            )?;
+                }
+            })?;
         }
 
         crate::log_info!(
@@ -6012,8 +6106,8 @@ impl<'a> CpuFineTuneSession<'a> {
             if let Some(mut winner) =
                 self.try_quality_alternative(next, &backup, source, verifier)?
             {
-                if small && offset > dense {
-                    refine_crf(self.encoder, lower, next, 8, |test| {
+                if offset > dense {
+                    refine_crf(self.encoder, lower, next, |test| {
                         if test > lower
                             && let Some(better) =
                                 self.try_quality_alternative(test, &backup, source, verifier)?
@@ -6826,6 +6920,29 @@ mod tests {
         };
         let retry = |r: &ExploreResult| rehearsal_retry(VideoEncoder::Hevc, r);
         assert_eq!(retry(&measured), Some(("detail_loss", 22.0, 19.0)));
+        let mut second = measured.clone();
+        second.optimal_crf = 19.0;
+        second.output_pure_media_size = 600;
+        let next = |r: &ExploreResult, audio| {
+            super::measured_retry(VideoEncoder::Hevc, &measured, r, audio)
+        };
+        // With 400 bytes reserved for audio, the video doubled from 100 to 200
+        // bytes. The next step uses the remaining 600 byte video budget.
+        let target = next(&second, 400).expect("room for another comparison");
+        assert_eq!(target.reason, "detail_loss");
+        assert_eq!(target.crf.to_bits(), 15.43_f32.to_bits());
+        assert!(next(&second, 500).is_none());
+        assert!(next(&second, 499).is_none());
+        for payload in [499, 500, 990, 1_000] {
+            second.output_pure_media_size = payload;
+            assert!(next(&second, 0).is_none());
+        }
+        second.output_pure_media_size = 600;
+        second.ultimate_quality_passed = CheckResult::Passed;
+        assert!(next(&second, 400).is_none());
+        second.ultimate_quality_passed = CheckResult::Failed("detail".into());
+        second.cambi_source = None;
+        assert!(next(&second, 400).is_none());
         measured.output_pure_media_size = 999;
         assert_eq!(retry(&measured), Some(("detail_loss", 22.0, 21.99)));
         assert_eq!(
@@ -6848,6 +6965,27 @@ mod tests {
     }
 
     #[test]
+    fn a_long_anchor_walk_does_not_consume_final_grid_precision() -> anyhow::Result<()> {
+        for encoder in [VideoEncoder::Hevc, VideoEncoder::Av1] {
+            let stride = super::crf_stride(encoder);
+            let mut best = 400;
+            let mut probes = 0;
+            super::refine_crf(encoder, 0.0, 4.0, |crf| {
+                let key = super::CrfCache::<u64>::key(crf).unwrap();
+                probes += 1;
+                if key > 200 {
+                    best = key;
+                    return Ok(true);
+                }
+                Ok(false)
+            })?;
+            assert_eq!(best, 200 + stride);
+            assert!(probes <= 13);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn final_search_matches_local_exhaustive_crf_grid() -> anyhow::Result<()> {
         for encoder in [VideoEncoder::Hevc, VideoEncoder::Av1] {
             let stride = super::crf_stride(encoder);
@@ -6855,7 +6993,7 @@ mod tests {
                 let mut tried = std::collections::BTreeSet::new();
                 let mut winner = 64;
                 let fits = |key| key >= boundary || (boundary > 4 && key + 3 == boundary);
-                super::refine_crf(encoder, 0.0, super::crf_value(64 * stride), 10, |crf| {
+                super::refine_crf(encoder, 0.0, super::crf_value(64 * stride), |crf| {
                     let key = super::CrfCache::<u64>::key(crf).unwrap();
                     assert_eq!(key % stride, 0);
                     assert!(tried.insert(key));
@@ -8044,6 +8182,7 @@ mod tests {
         let product = super::RenderedCandidate {
             crf: 20.8,
             payload: 100,
+            audio_bytes: 0,
             mode: FullTimeline,
             preset: EncoderPreset::Slow,
             trial: super::trace::Id::default(),
@@ -8074,6 +8213,7 @@ mod tests {
         let rendered = super::RenderedCandidate {
             crf: 20.8,
             payload: 100,
+            audio_bytes: 0,
             mode: super::AnimatedExplorationEncodeMode::FullTimeline,
             preset: EncoderPreset::Slow,
             trial: super::trace::Id::default(),

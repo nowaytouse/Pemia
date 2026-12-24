@@ -2128,11 +2128,17 @@ private enum RehearsalResult: String, CaseIterable {
             let audio, hdr: Bool
         }
         struct Comparison: Codable {
+            struct Extra: Codable {
+                let reason: String
+                let crf: Double
+            }
             let first, second: Double
             let reason: String
+            let extra: Extra?
         }
         let media: Media?
         let comparison: Comparison?
+        let noSaving: Bool?
         let toolExit: Int32?
 
         var valid: Bool {
@@ -2141,7 +2147,10 @@ private enum RehearsalResult: String, CaseIterable {
                             "MPEG-2", "MPEG-1", "VC-1", "Theora", "Dirac", "MagicYUV", "Lagarith",
                             "QuickTime Animation (RLE)", "other"].contains(media.codec) { return false }
             guard let pair = comparison else { return true }
-            return qualityReasons.contains(pair.reason) && pair.first <= 63 && pair.first > pair.second && pair.second >= 0
+            guard qualityReasons.contains(pair.reason), pair.first <= 63, pair.first > pair.second,
+                  pair.second >= 0 else { return false }
+            guard let extra = pair.extra else { return true }
+            return qualityReasons.contains(extra.reason) && extra.crf > 0 && extra.crf < pair.second
         }
     }
 
@@ -2200,7 +2209,8 @@ private enum RehearsalResult: String, CaseIterable {
         if let line = rest.first {
             guard rest.count == 1, line.hasPrefix(payload), [.candidate, .size, .quality, .retained, .error].contains(status),
                   let evidence = try? JSONDecoder().decode(Evidence.self, from: Data(line.dropFirst(payload.count).utf8)),
-                  evidence.valid, status == .error || (evidence.comparison != nil && evidence.toolExit == nil)
+                  evidence.valid, evidence.noSaving == nil || status == .quality,
+                  status == .error || (evidence.toolExit == nil && (evidence.comparison != nil || evidence.noSaving == true))
             else { return invalid }
             receipt.evidence = evidence
         }
@@ -2222,6 +2232,15 @@ private enum RehearsalResult: String, CaseIterable {
         let header = "PEMIA_REHEARSAL=error\nPEMIA_REHEARSAL_REASON=encode\nPEMIA_REHEARSAL_EVIDENCE="
         let payload = #"{"toolExit":9,"comparison":{"reason":"detail_loss","first":22,"second":19},"path":"canary"}"#
         let receipt = read(Data((header + payload).utf8))
+        let extended = #"{"comparison":{"reason":"detail_loss","first":22,"second":19,"extra":{"reason":"ramp_steps","crf":14.5}}}"#
+        let noSaving = "\nPEMIA_REHEARSAL_EVIDENCE={\"noSaving\":true}"
+        guard read(Data(("PEMIA_REHEARSAL=quality" + noSaving).utf8)).evidence?.noSaving == true,
+              read(Data(("PEMIA_REHEARSAL=candidate" + noSaving).utf8)).detailKey == "rehearse.failure.invalid"
+        else { throw HostError(message: "Conflicting trial size and quality evidence") }
+        guard read(Data((header + extended).utf8)).evidence?.comparison?.extra?.crf == 14.5,
+              read(Data((header + extended.replacingOccurrences(of: "14.5", with: "19")).utf8)).detailKey == "rehearse.failure.invalid",
+              read(Data((header + extended.replacingOccurrences(of: "ramp_steps", with: "canary")).utf8)).detailKey == "rehearse.failure.invalid"
+        else { throw HostError(message: "Invalid follow-up trial evidence") }
         let saved = try receipt.saveError(in: samples, run: UUID(), ordinal: 2,
                                          environment: ["PEMIA_ADVANCED_VIDEO_QUALITY": #"{"vmaf":90,"canary":7}"#])
         let content = try String(contentsOf: saved, encoding: .utf8)
@@ -12265,6 +12284,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             var counts: [RehearsalResult: Int] = [:]
             let run = UUID()
             var comparisons = 0, recovered = 0, saved = 0
+            var extraTrials = 0, extraPassed = 0, noSaving = 0
             var coordinationFailed = false
             var reasons: [RehearsalResult: [String: Int]] = [:]
             bar.isIndeterminate = false
@@ -12309,9 +12329,14 @@ private final class AppController: NSObject, NSWindowDelegate {
                     }.value
                     let status = receipt.status
                     if recorded { saved += 1 }
-                    if receipt.evidence?.comparison != nil {
+                    if receipt.evidence?.noSaving == true { noSaving += 1 }
+                    if let comparison = receipt.evidence?.comparison {
                         comparisons += 1
                         if status == .candidate { recovered += 1 }
+                        if comparison.extra != nil {
+                            extraTrials += 1
+                            if status == .candidate { extraPassed += 1 }
+                        }
                     }
                     if status == .busy {
                         progress.stringValue = localized("debug.wait_trial")
@@ -12347,6 +12372,9 @@ private final class AppController: NSObject, NSWindowDelegate {
             report.informativeText = RehearsalResult.allCases.compactMap { kind -> String? in
                 guard let count = counts[kind] else { return nil }
                 var lines = [localized("rehearse." + kind.rawValue, String(count))]
+                if kind == .quality && noSaving > 0 {
+                    lines.append("   " + localized("rehearse.no_saving", String(noSaving)))
+                }
                 for (key, value) in (reasons[kind] ?? [:]).sorted(by: { $0.key < $1.key }) {
                     lines.append("   \(localized(key)) · \(value)")
                 }
@@ -12354,6 +12382,9 @@ private final class AppController: NSObject, NSWindowDelegate {
             }.joined(separator: "\n")
             if comparisons > 0 {
                 report.informativeText += "\n" + localized("rehearse.compared", String(comparisons), String(recovered))
+            }
+            if extraTrials > 0 {
+                report.informativeText += "\n" + localized("rehearse.third", String(extraTrials), String(extraPassed))
             }
             if saved > 0 { report.informativeText += "\n" + localized("rehearse.saved", String(saved)) }
             if saved < counts[.error, default: 0] { report.informativeText += "\n" + localized("rehearse.unsaved") }
