@@ -75,6 +75,7 @@ def snapshot(folder):
         return (
             stat.st_ino,
             stat.st_mtime_ns,
+            stat.st_mode,
             path.read_bytes() if path.is_file() else None,
         )
 
@@ -331,6 +332,17 @@ class VideoRehearsal(unittest.TestCase):
         )
         self.check_probe(broken, "error", reasons={"probe_execution"})
         self.check_probe(self.media / "canary missing.mp4", "error", reasons={"input"})
+        self.check_probe(source, "candidate", "libx265")
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS staged permissions and xattrs")
+    def test_readonly_source_with_sidecar_can_finish_delivery_checks(self):
+        source = self.source(
+            "locked", "color=black:s=320x240", "-g 1 -preset ultrafast -crf 1"
+        )
+        sidecar = source.with_suffix(".xmp")
+        sidecar.write_text(XMP, encoding="utf-8")
+        source.chmod(0o400)
+        sidecar.chmod(0o400)
         self.check_probe(source, "candidate", "libx265")
 
     def test_av1_quality_rejection_is_not_a_candidate(self):

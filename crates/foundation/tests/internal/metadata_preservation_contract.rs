@@ -18,6 +18,41 @@ use super::{
 use std::fs;
 use tempfile::TempDir;
 
+#[cfg(target_os = "macos")]
+#[test]
+fn readonly_delivery_seals_only_the_private_candidate() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = TempDir::new()?;
+    let source = dir.path().join("source.bin");
+    let candidate = dir.path().join("stage.bin");
+    fs::write(&source, b"source")?;
+    xattr::set(&source, "org.pemia.synthetic", b"source attribute")?;
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o400))?;
+    fs::write(&candidate, b"candidate")?;
+    fs::set_permissions(&candidate, fs::Permissions::from_mode(0o644))?;
+    let mode = |path: &std::path::Path| fs::metadata(path).map(|m| m.permissions().mode() & 0o777);
+    assert!(super::prepare_readonly_delivery(&source, &source, false).is_err());
+    let link = dir.path().join("other.bin");
+    fs::hard_link(&candidate, &link)?;
+    assert!(super::prepare_readonly_delivery(&source, &candidate, false).is_err());
+    assert_eq!(mode(&link)?, 0o644);
+    fs::remove_file(link)?;
+    let mut report = super::prepare_readonly_delivery(&source, &candidate, false)?;
+    assert_eq!(mode(&candidate)?, 0o600);
+    assert_eq!(mode(&source)?, 0o400);
+    super::apply_file_timestamps_for_delivery(&source, &candidate, &mut report)?;
+    super::seal_private_delivery(&source, &candidate)?;
+    assert_eq!(mode(&candidate)?, 0o400);
+    assert_eq!(mode(&source)?, 0o400);
+    assert_eq!(fs::read(&source)?, b"source");
+    assert_eq!(
+        xattr::get(&candidate, "org.pemia.synthetic")?,
+        Some(b"source attribute".to_vec())
+    );
+    super::verify_exact_metadata_copy(&source, &candidate)?;
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn final_overlay_version_probe_is_uncached() -> anyhow::Result<()> {

@@ -2150,9 +2150,9 @@ fn prepare_output_metadata(
         // but we must not treat "source missing" as a partial failure.
         // EACCES/EIO are NOT "missing" — log them so a skipped Spotlight xattr
         // reapply is distinguishable from a genuinely absent source.
-        let src_exists = match std::fs::metadata(src) {
-            Ok(_) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        let src_metadata = match std::fs::metadata(src) {
+            Ok(metadata) => Some(metadata),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
                 crate::log_upstream_error!(
                     "Metadata preservation",
@@ -2169,13 +2169,22 @@ fn prepare_output_metadata(
             }
         };
 
-        // Step 1: Preserve metadata (EXIF, XMP, xattrs, permissions)
-        // This may modify the file (e.g., ExifTool writes EXIF/XMP), which changes
-        // timestamps
-        let metadata_result = if preserve_codec_embedded_metadata {
-            crate::metadata::preserve_filesystem_for_delivery(src, output)
-        } else {
-            crate::metadata::preserve_for_delivery(src, output)
+        let src_exists = src_metadata.is_some();
+        #[cfg(target_os = "macos")]
+        let defer_access = src_metadata.is_some_and(|m| {
+            use std::os::unix::fs::PermissionsExt as _;
+            m.permissions().mode() & 0o200 == 0
+        });
+        // Applying read-only source permissions now blocks later Spotlight and XMP writes.
+        let metadata_result = match preserve_codec_embedded_metadata {
+            #[cfg(target_os = "macos")]
+            _ if defer_access => crate::metadata::prepare_readonly_delivery(
+                src,
+                output,
+                !preserve_codec_embedded_metadata,
+            ),
+            true => crate::metadata::preserve_filesystem_for_delivery(src, output),
+            false => crate::metadata::preserve_for_delivery(src, output),
         };
         match metadata_result {
             Ok(report)
@@ -2337,6 +2346,10 @@ fn prepare_output_metadata(
                 )));
             }
 
+            #[cfg(target_os = "macos")]
+            if defer_access {
+                crate::metadata::seal_private_delivery(src, output)?;
+            }
             // CONTRACT: per-file delivery metadata verification — catch source/output
             // pair misalignment (wrong temp metadata, ordering bugs) before release.
             crate::metadata::verify_exact_metadata_copy(src, output).inspect_err(|_| {

@@ -1534,6 +1534,35 @@ fn copy_macos_delivery_xattrs(src: &Path, dst: &Path, report: &mut MetadataDeliv
     record_xattr_delivery_result(copy_macos_exact_copy_xattrs(src, dst), report);
 }
 
+/// Keep the new candidate private and writable until sidecars and xattrs are complete.
+#[cfg(target_os = "macos")]
+pub(crate) fn prepare_readonly_delivery(
+    src: &Path,
+    dst: &Path,
+    copy_internal: bool,
+) -> io::Result<MetadataDeliveryReport> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let candidate = crate::io_utils::open_regular_nofollow(dst)?;
+    let meta = candidate.metadata()?;
+    let source = std::fs::metadata(src)?;
+    if meta.nlink() != 1 || (meta.dev(), meta.ino()) == (source.dev(), source.ino()) {
+        return Err(io::Error::other("A separate private candidate is required"));
+    }
+    candidate.set_permissions(std::fs::Permissions::from_mode(meta.mode() & 0o600))?;
+    let mut report = MetadataDeliveryReport::default();
+    if copy_internal {
+        record_exif_delivery_result(exif::preserve_internal(src, dst), &mut report);
+    }
+    copy_macos_delivery_xattrs(src, dst, &mut report);
+    Ok(report)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn seal_private_delivery(src: &Path, dst: &Path) -> io::Result<()> {
+    macos::copy_native_acl_and_stat(src, dst)
+}
+
 /// Copy metadata to a new private original-media transport before applying the source's
 /// potentially read-only mode and ACL. The caller separately verifies the original bytes
 /// and the source and transport quarantine marks.
@@ -1545,7 +1574,7 @@ pub(crate) fn preserve_private_original_transport_metadata(
     let mut report = MetadataDeliveryReport::default();
     copy_macos_delivery_xattrs(src, dst, &mut report);
     apply_file_timestamps_for_delivery(src, dst, &mut report)?;
-    macos::copy_native_acl_and_stat(src, dst)?;
+    seal_private_delivery(src, dst)?;
     verify_exact_metadata_copy(src, dst)?;
     Ok(report)
 }
