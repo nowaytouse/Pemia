@@ -444,6 +444,44 @@ fn inspect_jxl_boxes(
     inspect_open_jxl_boxes(&mut std::fs::File::open(path)?, inspect)
 }
 
+/// Some readers report a reconstructed JPEG in place of the native JXL tags.
+/// Omit only the reconstruction box from a disposable metadata read.
+pub(crate) fn native_jxl_view(path: &Path) -> anyhow::Result<Option<tempfile::NamedTempFile>> {
+    use anyhow::ensure;
+    let mut file = crate::io_utils::open_regular_input_leaf(path)?;
+    let len = file.metadata()?.len();
+    let mut start = 0;
+    let mut reconstruction = None;
+    inspect_open_jxl_boxes(&mut file, |kind, file, size| {
+        let end = file.stream_position()? + size;
+        if kind == *b"jbrd" {
+            ensure!(
+                reconstruction.replace(start..end).is_none(),
+                "Duplicate JXL reconstruction box"
+            );
+        }
+        start = end;
+        Ok(())
+    })?;
+    let Some(omit) = reconstruction else {
+        return Ok(None);
+    };
+    ensure!(
+        start == len,
+        "JXL changed during native metadata inspection"
+    );
+    let mut view = tempfile::Builder::new().suffix(".jxl").tempfile()?;
+    for span in [0..omit.start, omit.end..len] {
+        file.seek(SeekFrom::Start(span.start))?;
+        let bytes = span.end - span.start;
+        ensure!(
+            std::io::copy(&mut (&mut file).take(bytes), &mut view)? == bytes,
+            "Incomplete native JXL metadata view"
+        );
+    }
+    Ok(Some(view))
+}
+
 /// Borrow only the first codestream fragment from an orientation reference.
 /// Keep the original JPEG reconstruction and all original metadata boxes.
 ///
@@ -844,6 +882,29 @@ mod tests {
             apply_jpeg_orientation_header(&mut candidate.reopen()?, &mut donor.reopen()?).is_err()
         );
         assert_eq!(std::fs::read(candidate.path())?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn native_view_omits_only_the_reconstruction_box() -> anyhow::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let path = file.path();
+        let mut original = JXL_CONTAINER.to_vec();
+        let box_data = b"\0\0\0\x01jbrd\0\0\0\0\0\0\0\x11X";
+        original.extend(box_data);
+        let tail = b"\0\0\0\x0cxml jbrd\0\0\0\0jxlc\xff\x0a";
+        original.extend(tail);
+        std::fs::write(path, &original)?;
+        let view = native_jxl_view(path)?.expect("JPEG reconstruction present");
+        assert_eq!(
+            std::fs::read(view.path())?,
+            [&JXL_CONTAINER[..], tail].concat()
+        );
+        assert_eq!(std::fs::read(path)?, original);
+        assert!(native_jxl_view(view.path())?.is_none());
+        original.splice(12..12, box_data.iter().copied());
+        std::fs::write(path, original)?;
+        assert!(native_jxl_view(path).is_err());
         Ok(())
     }
 

@@ -1298,6 +1298,7 @@ fn metadata_tag_maps_with_exif_custody<const N: usize>(
     include_binary_payloads: bool,
 ) -> io::Result<ObservedMetadata<N>> {
     let mut requested = BTreeMap::<std::path::PathBuf, Vec<usize>>::new();
+    let mut views = BTreeMap::new();
     let mut observed = ObservedMetadata {
         files: std::array::from_fn(|_| BTreeMap::new()),
         jpeg_source_fields: BTreeMap::new(),
@@ -1307,10 +1308,16 @@ fn metadata_tag_maps_with_exif_custody<const N: usize>(
         let format = detect_true_format(path).map_err(io::Error::other)?;
         has_png |= format == FormatKind::Png;
         if format != FormatKind::Pnm {
-            requested
-                .entry(std::path::PathBuf::from(exiftool_path_arg(path).as_ref()))
-                .or_default()
-                .push(index);
+            let arg = PathBuf::from(exiftool_path_arg(path).as_ref());
+            if pair.is_some() && format == FormatKind::Jxl && !requested.contains_key(&arg) {
+                let identity = super::jxl_file_identity(path)?;
+                if let Some(view) =
+                    crate::image::static_payload::native_jxl_view(path).map_err(io::Error::other)?
+                {
+                    views.insert(arg.clone(), (view, identity));
+                }
+            }
+            requested.entry(arg).or_default().push(index);
         }
     }
     if requested.is_empty() {
@@ -1360,7 +1367,11 @@ fn metadata_tag_maps_with_exif_custody<const N: usize>(
         }
     }
     let mut command = builder.build();
-    command.args(requested.keys());
+    command.args(requested.keys().map(|path| {
+        views
+            .get(path)
+            .map_or(path.as_path(), |(view, _)| view.path())
+    }));
     // JSON contains complete archival payloads. Consume it as data, separately
     // from the bounded diagnostic strings collected by ManagedProcess.
     let (process, stdout) =
@@ -1409,6 +1420,31 @@ fn metadata_tag_maps_with_exif_custody<const N: usize>(
         return Err(io::Error::other(diagnostic));
     }
     let mut records: Vec<UniqueRecord> = records?;
+    // Only native tags come from the view. Reconstruction proofs need the actual file.
+    for (original, (view, identity)) in views {
+        if super::jxl_file_identity(&original)? != identity {
+            return Err(io::Error::other(
+                "JXL changed during native metadata inspection",
+            ));
+        }
+        let mut matches = records.iter_mut().filter(|UniqueRecord(object)| {
+            object
+                .get("SourceFile")
+                .and_then(Value::as_str)
+                .map(Path::new)
+                == Some(view.path())
+        });
+        let Some(UniqueRecord(object)) = matches.next() else {
+            return Err(io::Error::other("Missing native JXL metadata record"));
+        };
+        if matches.next().is_some() {
+            return Err(io::Error::other("Duplicate native JXL metadata record"));
+        }
+        object.insert(
+            "SourceFile".into(),
+            Value::from(original.to_string_lossy().as_ref()),
+        );
+    }
     if let Some([src, _]) = pair
         && groups == "-G1:4"
     {

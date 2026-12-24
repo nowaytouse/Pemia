@@ -3,6 +3,7 @@
 ## Unreleased
 
 - On macOS, conversions from read-only sources now finish writing metadata on a private candidate before restoring source permissions and checking the result. Quick check follows the same order.
+- JXL metadata checks distinguish native fields from those ExifTool can read only by reconstructing the original JPEG. The audit uses a temporary copy without the reconstruction box and verifies recovery against the unmodified candidate.
 - Advanced VID now finishes refining the measured size boundary even after a long search for a smaller candidate. Quick check can try up to three settings when earlier trials reduce the payload but fail quality. It reports additional passes separately, works on temporary copies and never authorizes source cleanup.
 - Advanced VID checks timestamps, color declarations and frame layout before encoding. When the opening video sample is incomplete, it also checks the full timeline for changes, conflicting track ends and audio drift. Quick check distinguishes edits that hide intact frames from incomplete decodes and reports tool failures separately.
 - Queries for dimensions, codec or duration avoid full frame recounts. Frame counting preserves the input clock so closely spaced frames do not trigger a false timing warning. IMG and VID check gradients and fine detail in rows while keeping the same pixels, thresholds and full delivery checks.
