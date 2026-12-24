@@ -21,7 +21,7 @@ pub enum SampleCheck {
 /// # Errors
 /// Returns an error for incomplete probes, encoding, paired measurements or cleanup.
 pub fn check_video_sample(input: &Path, av1: bool) -> Result<SampleCheck> {
-    let (probe, reason) = crate::ffprobe::probe_presentation(input)?;
+    let (probe, reason, full_range) = crate::ffprobe::probe_clip(input)?;
     if let Some(reason) = reason {
         return Ok(SampleCheck::Retained(crate::ffprobe::presentation_code(
             reason,
@@ -35,7 +35,7 @@ pub fn check_video_sample(input: &Path, av1: bool) -> Result<SampleCheck> {
         return Ok(SampleCheck::Excluded);
     }
     let (w, h) = (probe.width, probe.height);
-    if probe.pix_fmt != "yuv420p"
+    if !(probe.pix_fmt == "yuv420p" || full_range && probe.pix_fmt == "yuvj420p")
         || probe.is_hdr()
         || !w.is_multiple_of(2)
         || !h.is_multiple_of(2)
@@ -73,7 +73,7 @@ pub fn check_video_sample(input: &Path, av1: bool) -> Result<SampleCheck> {
         .duration
         .filter(|s| s.is_finite())
         .map_or(0., |s| (s - 1.).max(0.) / 2.);
-    let clip = [
+    let mut clip = vec![
         "-map",
         "0:V:0",
         "-map_metadata",
@@ -89,6 +89,15 @@ pub fn check_video_sample(input: &Path, av1: bool) -> Result<SampleCheck> {
         "-threads",
         "2",
     ];
+    if full_range {
+        // FFV1 expects yuv420p. Implicit conversion from yuvj420p clips full-range samples.
+        clip.extend([
+            "-vf",
+            "scale=in_range=pc:out_range=pc,format=yuv420p",
+            "-color_range",
+            "pc",
+        ]);
+    }
     let mut cmd = crate::ffmpeg_builder::FfmpegBuilder::new()
         .hide_banner()
         .threads(2)
@@ -99,7 +108,7 @@ pub fn check_video_sample(input: &Path, av1: bool) -> Result<SampleCheck> {
         .input_arg(format!("{start:.6}"))
         .input(input)
         .args(["-nostats", "-progress", "pipe:1"])
-        .args(clip)
+        .args(clip.iter().copied())
         .args(["-c:v", "ffv1"])
         .output(&reference)
         .build();
@@ -128,8 +137,13 @@ pub fn check_video_sample(input: &Path, av1: bool) -> Result<SampleCheck> {
         run.stdout.lines().last() == Some("progress=end"),
         TrialStage::Encode
     );
-    let measured =
-        crate::ffprobe::probe_stream_properties(&reference).context(TrialStage::Verify)?;
+    let (measured, _, reference_full) =
+        crate::ffprobe::probe_clip(&reference).context(TrialStage::Verify)?;
+    ensure!(reference_full == full_range, TrialStage::Verify);
+    if full_range {
+        let (_, _, trial_full) = crate::ffprobe::probe_clip(&output).context(TrialStage::Verify)?;
+        ensure!(trial_full, TrialStage::Verify);
+    }
     let mut result = ExploreResult::default();
     let verifier = ExploreQualityVerifier {
         input: &reference,

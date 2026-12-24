@@ -1924,6 +1924,19 @@ pub(crate) fn probe_presentation(
     Ok((probe, reason))
 }
 
+// A full-range 4:2:0 stream can be reported as either yuv420p or yuvj420p.
+pub(crate) fn probe_clip(
+    path: &Path,
+) -> Result<(FFprobeResult, Option<&'static str>, bool), FFprobeError> {
+    let (probe, reason, inventory) = probe_inventory(path)?;
+    let full = inventory["streams"].as_array().is_some_and(|streams| {
+        streams
+            .iter()
+            .any(|s| s["index"] == probe.stream_index && s["color_range"] == "pc")
+    });
+    Ok((probe, reason, full))
+}
+
 /// Only the encoding route needs a full preflight. Ordinary probes stay bounded.
 pub(crate) fn probe_for_encode(
     path: &Path,

@@ -36,6 +36,7 @@ prev=
 for arg in "$@"; do
     if [ "$prev" = "-crf" ]; then crf="$arg"; fi
     case "$arg" in
+        */source.mkv) reference="$arg" ;;
         -progress)
             if [ -n "$CHECK_FRAME_COUNT" ]; then echo count >> "$TRACE"; fi
             ;;
@@ -56,6 +57,10 @@ if [ -n "$encoder" ]; then
     echo "$encoder $crf" >> "$TRACE"
     if [ -n "$FAIL_SAMPLE" ]; then echo "canary encode" >&2; exit "$FAIL_SAMPLE"; fi
     if [ -n "$fail" ]; then echo "canary failed encode" >&2; exit "$fail"; fi
+    if [ -n "$SAVE_REFERENCE" ]; then
+        "$REAL_FFMPEG" "$@" || exit $?
+        exec cp "$reference" "$SAVE_REFERENCE"
+    fi
 fi
 exec "$REAL_FFMPEG" "$@"
 """
@@ -245,6 +250,31 @@ class VideoRehearsal(unittest.TestCase):
 
     def test_clip_keeps_strict_av1_quality_no_retry_or_full_file_claim(self):
         source = self.source("detail", "testsrc2=s=384x288", "-g 1 -crf 8")
+        self.check_probe(
+            source, "sample_quality", "libsvtav1", sample=True, reasons=QUALITY_REASONS,
+            PEMIA_ADVANCED_AV1="1", PEMIA_ADVANCED_VIDEO_QUALITY=STRICT_QUALITY,
+        )
+
+    def test_clip_preserves_full_range_reference_samples(self):
+        source = self.source(
+            "full", "testsrc2=s=384x288", "-pix_fmt yuvj420p -color_range pc -g 1 -crf 1"
+        )
+        reference = self.root / "tools" / "reference.mkv"
+        self.check_probe(
+            source, "sample_quality", "libx265", sample=True, reasons=QUALITY_REASONS,
+            PEMIA_ADVANCED_VIDEO_QUALITY=STRICT_QUALITY, SAVE_REFERENCE=str(reference),
+        )
+
+        def samples(path):
+            return subprocess.check_output([
+                self.env["REAL_FFMPEG"], "-nostdin", "-v", "error", "-xerror",
+                "-i", path, "-frames:v", "12", "-c:v", "rawvideo", "-threads", "1",
+                "-f", "rawvideo", "pipe:1",
+            ], timeout=30)
+
+        decoded = samples(source)
+        self.assertEqual(len(decoded), 12 * 384 * 288 * 3 // 2)
+        self.assertTrue(decoded == samples(reference), "Reference range changed")
         self.check_probe(
             source, "sample_quality", "libsvtav1", sample=True, reasons=QUALITY_REASONS,
             PEMIA_ADVANCED_AV1="1", PEMIA_ADVANCED_VIDEO_QUALITY=STRICT_QUALITY,
