@@ -371,6 +371,10 @@ class VideoRehearsal(unittest.TestCase):
                     FAIL_SECOND=code, PEMIA_ADVANCED_VIDEO_QUALITY=STRICT_QUALITY,
                 )
 
+    def test_third_trial_can_recover_detail_without_publishing(self):
+        source = self.source("texture", "testsrc2=s=384x288", "-g 1 -crf 5")
+        self.check_probe(source, "candidate", "libx265", comparison=True, third=True)
+
     def test_third_trial_requires_a_new_encode_and_keeps_both_rejections(self):
         source = self.source("room", "testsrc2=s=384x288", "-g 1 -crf 5")
         self.check_probe(

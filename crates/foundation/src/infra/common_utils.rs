@@ -828,7 +828,15 @@ pub(crate) fn tool_identity(path: &Path) -> std::io::Result<ToolIdentity> {
 }
 
 const TOOL_HEALTH_FAILURE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
-const TOOL_HEALTH_SUCCESS_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+
+// A single video trial can start dozens of FFmpeg processes. Amortize only
+// the version smoke test. Identity and final verification stay independent.
+fn tool_health_window(path: &Path) -> std::time::Duration {
+    match path.file_stem().and_then(|s| s.to_str()) {
+        Some("ffprobe" | "ffmpeg") => std::time::Duration::from_secs(5),
+        _ => std::time::Duration::from_secs(1),
+    }
+}
 
 static UNCACHED_VERIFICATION_SCOPES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -927,8 +935,8 @@ fn multimedia_tool_is_healthy(path: &std::path::Path) -> bool {
             "healthy_tool_identity_cache",
             successes.lock(),
         );
-        successes.retain(|_, probe| {
-            checked_at.duration_since(probe.checked_at) < TOOL_HEALTH_SUCCESS_TTL
+        successes.retain(|exe, probe| {
+            checked_at.duration_since(probe.checked_at) < tool_health_window(exe)
         });
         if successes
             .get(path)
@@ -2454,15 +2462,25 @@ mod tests {
     #[test]
     #[serial_test::serial(tool_health_cache)]
     fn successful_tool_smoke_checks_are_brief_and_identity_bound() -> anyhow::Result<()> {
+        for (name, seconds) in [("djxl", 1), ("ffprobe", 5), ("ffmpeg", 5)] {
+            assert_eq!(tool_health_window(Path::new(name)).as_secs(), seconds);
+            check_tool_refresh(name)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn check_tool_refresh(name: &str) -> anyhow::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let tmp = TempDir::new()?;
-        let tool = tmp.path().join("djxl");
+        let tool = tmp.path().join(name);
+        let counter = tool.with_extension("count");
         // Keep the fixture independent of process-wide environment changes.
         fs::write(&tool, "#!/bin/sh\nprintf x >> \"$0.count\"\nexit 0\n")?;
         fs::set_permissions(&tool, fs::Permissions::from_mode(0o755))?;
         assert!(multimedia_tool_is_healthy(&tool));
         assert!(multimedia_tool_is_healthy(&tool));
-        assert_eq!(fs::read_to_string(tmp.path().join("djxl.count"))?, "x");
+        assert_eq!(fs::read_to_string(&counter)?, "x");
         let successes = HEALTHY_TOOL_IDENTITIES
             .get()
             .expect("health memo initialized");
@@ -2472,10 +2490,10 @@ mod tests {
             .get_mut(&tool)
             .expect("successful probe")
             .checked_at = std::time::Instant::now()
-            .checked_sub(TOOL_HEALTH_SUCCESS_TTL)
+            .checked_sub(tool_health_window(&tool))
             .expect("representable deadline");
         assert!(multimedia_tool_is_healthy(&tool));
-        assert_eq!(fs::read_to_string(tmp.path().join("djxl.count"))?, "xx");
+        assert_eq!(fs::read_to_string(counter)?, "xx");
         fs::write(
             &tool,
             "#!/bin/sh\necho 'dyld: Library not loaded' >&2\nexit 1\n",
@@ -2511,7 +2529,7 @@ mod tests {
         }
         let tmp = TempDir::new()?;
         let script = "#!/bin/sh\nprintf x >> \"$0.count\"\nif [ -f \"$0.fail\" ]; then echo 'dyld: Library not loaded' >&2; exit 1; fi\nexit 0\n";
-        let good = tmp.path().join("good");
+        let good = tmp.path().join("ffprobe");
         let bad = tmp.path().join("bad");
         for path in [&good, &bad] {
             fs::write(path, script)?;
@@ -2522,7 +2540,7 @@ mod tests {
         assert!(!multimedia_tool_is_healthy(&bad));
         let good_receipt = HEALTHY_TOOL_IDENTITIES.get().unwrap().lock().unwrap()[&good].clone();
         let bad_receipt = FAILED_TOOL_IDENTITIES.get().unwrap().lock().unwrap()[&bad].clone();
-        fs::write(tmp.path().join("good.fail"), b"dependency changed")?;
+        fs::write(good.with_extension("fail"), b"dependency changed")?;
         fs::remove_file(tmp.path().join("bad.fail"))?;
         let outer = UncachedVerificationScope::new()?;
         {
@@ -2542,7 +2560,7 @@ mod tests {
         assert!(verification_cache_disabled());
         assert!(!multimedia_tool_is_healthy(&good));
         assert!(multimedia_tool_is_healthy(&bad));
-        assert_eq!(fs::read_to_string(tmp.path().join("good.count"))?, "xxx");
+        assert_eq!(fs::read_to_string(good.with_extension("count"))?, "xxx");
         assert_eq!(fs::read_to_string(tmp.path().join("bad.count"))?, "xxx");
         assert_eq!(
             HEALTHY_TOOL_IDENTITIES.get().unwrap().lock().unwrap()[&good].checked_at,

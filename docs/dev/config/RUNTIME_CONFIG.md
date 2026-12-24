@@ -2253,6 +2253,11 @@ Unchanged or reversed video sizes, changing audio sizes and missing evidence
 cannot trigger this extrapolation. All settings stay on the lossy encoder grid.
 Each trial requires fresh measurements. Missing measurements count as errors.
 
+During tool selection the process may reuse a successful FFmpeg or FFprobe
+startup check for up to five seconds while the executable identity matches.
+All media probes and scores still run. Uncached final verification bypasses
+both successful and failed tool checks and probes the tool afresh.
+
 Full search uses the final preset's measured video size to choose its first
 step toward the size boundary. The limit on finding two anchors no longer
 cuts short refinement between them. A bracket is narrowed to adjacent settings
