@@ -1107,7 +1107,10 @@ fn movie_frame_inventory(path: &Path, pass: MoviePass) -> Result<serde_json::Val
         command.select_streams_custom("V");
     }
     if matches!(pass, MoviePass::StoredVideo) {
-        command.arg("-ignore_editlist").arg("1");
+        command
+            .arg("-ignore_editlist")
+            .arg("1")
+            .arg("-count_packets");
     }
     let context = format!("full QuickTime video decode for {}", path.display());
     let output = crate::process_runner::ManagedProcess::spawn(&mut command.build())
@@ -1124,14 +1127,23 @@ fn movie_frame_inventory(path: &Path, pass: MoviePass) -> Result<serde_json::Val
         .map_err(|error| FFprobeError::ParseError(error.to_string()))
 }
 
-// Edited movies can hide preroll samples. Require both the exact discard count
-// and a second, error-free decode of every stored frame.
-fn verified_edit_list(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VideoEdit {
+    Discarded,
+    Omitted,
+}
+
+// Edits can flag preroll or skip whole packets. Both require a second
+// error-free decode accounting for every stored packet and frame.
+fn video_edit_evidence(
     path: &Path,
     declared: u64,
     visible: u64,
     index: u64,
-) -> Result<bool, FFprobeError> {
+) -> Result<Option<VideoEdit>, FFprobeError> {
+    if visible == 0 || visible >= declared {
+        return Ok(None);
+    }
     let mut command = crate::ffmpeg_builder::FfprobeBuilder::new();
     command
         .input(path)
@@ -1151,21 +1163,27 @@ fn verified_edit_list(
     let mut discarded = 0u64;
     for flag in flags.stdout.lines() {
         if flag.is_empty() || !flag.bytes().all(|b| matches!(b, b'_' | b'K' | b'D')) {
-            return Ok(false);
+            return Ok(None);
         }
         packets += 1;
         discarded += u64::from(flag.contains('D'));
     }
-    if packets != declared || packets - discarded != visible {
-        return Ok(false);
-    }
+    let edit = if packets == declared && packets - discarded == visible {
+        VideoEdit::Discarded
+    } else if packets == visible && discarded == 0 {
+        VideoEdit::Omitted
+    } else {
+        return Ok(None);
+    };
     let raw = movie_frame_inventory(path, MoviePass::StoredVideo)?;
     let Some([track]) = raw["streams"].as_array().map(Vec::as_slice) else {
-        return Ok(false);
+        return Ok(None);
     };
-    Ok(track["index"].as_u64() == Some(index)
+    let verified = track["index"].as_u64() == Some(index)
         && parse_u64_string_field(&track["nb_frames"]) == Some(declared)
-        && parse_u64_string_field(&track["nb_read_frames"]) == Some(declared))
+        && parse_u64_string_field(&track["nb_read_packets"]) == Some(declared)
+        && parse_u64_string_field(&track["nb_read_frames"]) == Some(declared);
+    Ok(verified.then_some(edit))
 }
 
 fn decode_movie_frames(path: &Path, pass: MoviePass) -> Result<bool, FFprobeError> {
@@ -1209,9 +1227,8 @@ fn decoded_movie_frames(path: &Path, json: &serde_json::Value) -> Result<bool, F
         if let (Some(total), Some(visible), Some(index)) =
             (declared, decoded, stream["index"].as_u64())
             && streams.len() == 1
-            && visible > 0
-            && visible < total
-            && verified_edit_list(path, total, visible, index)?
+            // Omitted packets only explain retention. They cannot authorize import.
+            && video_edit_evidence(path, total, visible, index)? == Some(VideoEdit::Discarded)
         {
             tracing::info!(
                 total,
@@ -3719,9 +3736,18 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        assert!(super::verified_edit_list(&trimmed, 20, 19, 0).unwrap());
-        assert!(!super::verified_edit_list(&trimmed, 20, 18, 0).unwrap());
-        assert!(!super::verified_edit_list(&edited, 20, 19, 0).unwrap());
+        assert_eq!(
+            super::video_edit_evidence(&trimmed, 20, 19, 0).unwrap(),
+            Some(super::VideoEdit::Discarded)
+        );
+        assert_eq!(
+            super::video_edit_evidence(&trimmed, 20, 18, 0).unwrap(),
+            None
+        );
+        assert_eq!(
+            super::video_edit_evidence(&edited, 20, 19, 0).unwrap(),
+            None
+        );
         assert_eq!(
             super::validate_hvc1_video(&trimmed).unwrap(),
             Some(crate::format_detect::FormatKind::Mp4)

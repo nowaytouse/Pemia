@@ -961,7 +961,7 @@ pub(super) fn source_retention(path: &Path, inventory: &Value) -> Result<Option<
         && count.decoded < count.declared
         && movie_container(inventory)
         && let Some(index) = video["index"].as_u64()
-        && super::verified_edit_list(path, count.declared, count.decoded, index)?
+        && super::video_edit_evidence(path, count.declared, count.decoded, index)?.is_some()
     {
         return Ok(Some(super::HIDDEN_FRAMES));
     }
@@ -1713,6 +1713,22 @@ mod tests {
         // The edit hides three of 384 stored frames. A fourth missing frame is unproven.
         info["streams"][0]["nb_frames"] = json!("385");
         assert!(source_retention(&edited, &info).is_err());
+        // An edit starting on a keyframe can omit a whole GOP without discard flags.
+        let cut = render(
+            "keyframe-edit.mp4",
+            &["-g", "12", "-output_ts_offset", "-0.5"],
+        )?;
+        let (_, _, mut cut_info) = super::super::probe_inventory(&cut)?;
+        assert_eq!(
+            super::super::video_edit_evidence(&cut, 384, 372, 0)?,
+            Some(super::super::VideoEdit::Omitted)
+        );
+        assert_eq!(
+            source_retention(&cut, &cut_info)?,
+            Some(super::super::HIDDEN_FRAMES)
+        );
+        cut_info["streams"][0]["nb_frames"] = json!("385");
+        assert!(source_retention(&cut, &cut_info).is_err());
         let reason = super::super::probe_for_encode(&gap)?.1;
         assert_eq!(reason, Some(super::super::INVALID_STEPS));
         let verify = |a: &Path, b: &Path| crate::image::special_media::verify_delivery(a, b, false);
@@ -1720,6 +1736,7 @@ mod tests {
         let error = verify(&source, &gap).unwrap_err();
         assert!(error.to_string().contains("Full timeline"), "{error:#}");
         assert!(verify(&gap, &gap).is_err());
+        assert!(verify(&cut, &cut).is_err());
         Ok(())
     }
 
