@@ -84,6 +84,9 @@ pub fn check_video_sample(input: &Path, av1: bool) -> Result<SampleCheck> {
         "12",
         "-fps_mode",
         "passthrough",
+        // As in whole-video trials, don't round distinct timestamps to nominal FPS.
+        "-enc_time_base:v",
+        "demux",
         "-pix_fmt",
         "+yuv420p",
         "-threads",

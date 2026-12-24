@@ -280,6 +280,19 @@ class VideoRehearsal(unittest.TestCase):
             PEMIA_ADVANCED_AV1="1", PEMIA_ADVANCED_VIDEO_QUALITY=STRICT_QUALITY,
         )
 
+    def test_clip_keeps_distinct_timestamps_inside_one_nominal_frame(self):
+        # Frame 17 is late, but still precedes frame 18 on the original clock.
+        source = self.source(
+            "irregular", "testsrc2=s=384x288",
+            r"-vf settb=1/16000,setpts=round(N*1000/24)*16+500*eq(N\,17) "
+            "-fps_mode passthrough -enc_time_base:v 1/16000 -video_track_timescale 16000 "
+            "-g 1 -bf 0 -crf 8", duration=2,
+        )
+        self.check_probe(
+            source, "sample_quality", "libx265", sample=True, reasons=QUALITY_REASONS,
+            PEMIA_ADVANCED_VIDEO_QUALITY=STRICT_QUALITY,
+        )
+
     def test_busy_rehearsal_yields_without_consuming_the_file(self):
         import fcntl
         import pwd

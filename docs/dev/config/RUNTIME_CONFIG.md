@@ -2254,11 +2254,12 @@ is `sample_clear` or `sample_quality`, with the measured frame count. Neither
 status is a candidate. Inputs outside the supported range (H.264, MPEG-4,
 VP8, VP9 or AV1 with 8-bit SDR YUV 4:2:0 and even dimensions from 32 to
 4096) do not trigger a full run. For explicitly full-range inputs both the
-FFV1 reference and trial must retain full range. A yuvj420p declaration
-without matching range evidence cannot enter this check. The sample omits
-complete timeline and audio checks, payload comparisons, metadata merging
-and temporary delivery. Select
-**Whole video** to check those paths. No sample receipt can resume a real job.
+FFV1 reference and trial must retain full range. Both encoders use the
+source clock to keep timestamps distinct at variable frame rates. A
+`yuvj420p` declaration without matching range evidence cannot enter this
+check. The sample omits complete timeline and audio checks, payload
+comparisons, metadata merging and temporary delivery. Select **Whole video**
+to check those paths. No sample receipt can resume a real job.
 
 Whole video starts with the medium preset. A measured quality rejection with
 a strictly smaller media payload can trigger a lower CRF scaled to the savings.
