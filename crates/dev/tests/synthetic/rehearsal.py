@@ -175,6 +175,9 @@ class VideoRehearsal(unittest.TestCase):
         calls = [line.split() for line in self.trace.read_text().splitlines()]
         expected_calls = [encoder] * (1 + int(comparison) + int(third)) if encoder else []
         self.assertEqual([c[0] for c in calls], expected_calls)
+        if encoder == "libsvtav1":
+            for _, crf in calls:
+                self.assertTrue((4 * float(crf)).is_integer(), "Off-grid AV1 trial")
         self.assertEqual(result.returncode, int(expected == "error"))
         lines = result.stdout.splitlines()
         evidence = no_saving or comparison or (expected == "error" and reasons != {"coordination"})
@@ -338,6 +341,7 @@ class VideoRehearsal(unittest.TestCase):
             "libsvtav1",
             reasons=QUALITY_REASONS,
             comparison=True,
+            third=True,
             PEMIA_ADVANCED_AV1="1",
             PEMIA_ADVANCED_VIDEO_QUALITY=STRICT_QUALITY,
         )
