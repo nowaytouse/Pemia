@@ -557,6 +557,14 @@ impl ConfidenceBreakdown {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExactSamples(());
 
+/// Independent counts on the paired frames. The first veto does not describe every change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct LocalFrameCounts {
+    pub detail: usize,
+    pub steps: usize,
+    pub both: usize,
+}
+
 /// The result of a CRF exploration.
 ///
 /// Contains the optimal CRF found, quality metrics, and metadata about the
@@ -584,6 +592,8 @@ pub struct ExploreResult {
     pub ultimate_quality_passed: CheckResult,
     /// First failed gate for the measured candidate. Never contains tool output.
     pub quality_rejection_code: Option<&'static str>,
+    /// Absent until the paired full-resolution scan has run.
+    pub local_frames: Option<LocalFrameCounts>,
     /// The actual MS-SSIM score achieved (may differ from `ms_ssim` in some
     /// modes).
     pub ms_ssim_score: Option<f64>,
@@ -651,6 +661,7 @@ impl Default for ExploreResult {
             ms_ssim_passed: CheckResult::NotChecked,
             ultimate_quality_passed: CheckResult::NotChecked,
             quality_rejection_code: None,
+            local_frames: None,
             ms_ssim_score: None,
             used_fallback: false,
             iterations: 0,
@@ -2275,11 +2286,20 @@ impl VideoEncoder {
     ) -> Vec<String> {
         match self {
             Self::Hevc => {
-                let x265_params =
+                let preset = preset.hevc_name_for_archive(archive);
+                let mut x265_params =
                     crate::x265_params::format(max_threads, hdr_x265_params, x265_memory_profile);
+                // x265 4.4 MCSTF can black out individual frames even at CRF 5.
+                if matches!(preset, "slow" | "slower" | "veryslow") {
+                    crate::x265_params::push_param_if_missing(&mut x265_params, "mcstf=0");
+                    crate::x265_params::push_param_if_missing(
+                        &mut x265_params,
+                        "selective-mcstf=0",
+                    );
+                }
                 let mut args = vec![
                     crate::constants::FFMPEG_ARG_PRESET.to_string(),
-                    preset.hevc_name_for_archive(archive).to_string(),
+                    preset.to_string(),
                 ];
                 if apple_compat {
                     args.extend([
@@ -5423,7 +5443,11 @@ mod tests {
         EncodeMediaProfile::inspect(&source)?.configure_timeline(&mut builder, &filters, &output);
         let encoded = builder.output(&output).build().status()?;
         anyhow::ensure!(encoded.success(), "Synthetic HEVC encoding failed");
-        let pair = ssim_calculator::final_quality_pair(&source, &output, 1)?;
+        let pair = ssim_calculator::final_quality_pair(&source, &output, 1, Some((64, 64)))?;
+        assert!(
+            pair.banding.is_none(),
+            "small movies require reflected CAMBI"
+        );
         assert_eq!(pair.checked_frames, Some(156.0));
         assert!(pair.chroma.is_some() && pair.mean.is_some());
         crate::ffprobe::verified_video_pair(&source, &output, false)?;

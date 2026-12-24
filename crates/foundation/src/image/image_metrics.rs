@@ -48,6 +48,7 @@ struct GradientRow {
     edges: u32,
     lost: u32,
     steps: u16,
+    flat: u16,
 }
 
 // Reduce a full row in parallel lanes. Only potential plateau edges need
@@ -60,6 +61,7 @@ fn gradient_row(a: &[u8], b: &[u8], stride: usize, len: usize) -> GradientRow {
     let (dst, next_dst) = (&b[..len], &b[stride..stride + len]);
     let (mut original, mut candidate, mut edges, mut lost, mut steps) =
         (0u32, 0u32, 0u32, 0u32, 0u16);
+    let mut flat = 0u16;
     let mut accumulate = |x: usize| {
         let before = src[x].abs_diff(next_src[x]);
         let after = dst[x].abs_diff(next_dst[x]);
@@ -67,6 +69,7 @@ fn gradient_row(a: &[u8], b: &[u8], stride: usize, len: usize) -> GradientRow {
         candidate = candidate.wrapping_add(u32::from(after));
         edges = edges.wrapping_add(u32::from(before > 0));
         lost = lost.wrapping_add(u32::from(before.saturating_sub(after)));
+        flat |= u16::from(after == 0) << x;
         steps |= (u16::from(after >= 2) & u16::from(before <= 1)) << x;
     };
     // Keep the fixed-width loop and borrowed accumulator visible to the vectorizer.
@@ -81,6 +84,7 @@ fn gradient_row(a: &[u8], b: &[u8], stride: usize, len: usize) -> GradientRow {
         edges,
         lost,
         steps,
+        flat,
     }
 }
 
@@ -104,13 +108,15 @@ pub(crate) fn luma_gradients(
             let mut masks = [0u16; 4 * TILE];
             let mut diagonal = [[0u16; 2 * (2 * TILE - 1)]; 2];
             let previous = breaks;
-            let mut row = |start: usize, stride: usize, len: usize, y: usize| {
+            let mut row = |start: usize, stride: usize, len: usize| {
                 let delta = gradient_row(&a[start..], &b[start..], stride, len);
                 original += delta.original;
                 candidate += delta.candidate;
                 edges += delta.edges;
                 lost += u64::from(delta.lost);
-                let mut pending = delta.steps;
+                delta
+            };
+            let mut mark = |start: usize, stride: usize, y: usize, mut pending: u16| {
                 while pending != 0 {
                     let x = pending.trailing_zeros() as usize;
                     pending &= pending - 1;
@@ -138,12 +144,29 @@ pub(crate) fn luma_gradients(
                     }
                 }
             };
-            for y in top..(top + TILE).min(height) {
+            // A step needs flat neighbors on both sides. Leave tile boundaries
+            // to the exact checks in mark, including the last pending row.
+            let mut above = u16::MAX;
+            let mut pending = 0;
+            let end = (top + TILE).min(height);
+            for y in top..end {
                 let i = y * width + left;
-                row(i, 1, (width - left - 1).min(TILE), y);
-                if y + 1 < height {
-                    row(i, width, (width - left).min(TILE), y);
+                let side = row(i, 1, (width - left - 1).min(TILE));
+                let steps = side.steps & ((side.flat << 1) | 1) & ((side.flat >> 1) | 0x8000);
+                if steps != 0 {
+                    mark(i, 1, y, steps);
                 }
+                if y + 1 < height {
+                    let down = row(i, width, (width - left).min(TILE));
+                    if pending & down.flat != 0 {
+                        mark(i - width, width, y - 1, pending & down.flat);
+                    }
+                    pending = down.steps & above;
+                    above = down.flat;
+                }
+            }
+            if pending != 0 && end + 1 < height {
+                mark((end - 1) * width + left, width, end - 1, pending);
             }
             source += u64::from(original);
             // The tile veto measures net flattening. Random gradient changes can
@@ -152,7 +175,8 @@ pub(crate) fn luma_gradients(
                 let drop = f64::from(original.saturating_sub(candidate)) / f64::from(original);
                 scores.tile_loss = Some(drop.max(scores.tile_loss.unwrap_or_default()));
             }
-            if breaks - previous >= 4 {
+            // Each step contributes at most once per orientation. Only a higher peak matters.
+            if breaks - previous > peak_steps.max(3) as usize {
                 peak_steps = peak_steps.max(masks.into_iter().map(aligned_steps).sum::<u32>());
                 for direction in diagonal {
                     peak_steps = peak_steps.max(direction.into_iter().map(aligned_steps).sum());
@@ -191,6 +215,39 @@ mod diagonal_tests {
             }
             let row = super::gradient_row(&dst, &src, stride, 16);
             assert_eq!((row.edges, row.lost, row.steps), (1, 8, 0));
+        }
+    }
+
+    #[test]
+    fn flat_neighbors_across_tile_edges_and_partial_rows() {
+        for (width, height) in [(1, 37), (37, 1), (37, 35), (32, 32)] {
+            for vertical in [true, false] {
+                let (len, lines) = if vertical {
+                    (height, width)
+                } else {
+                    (width, height)
+                };
+                for edge in [1, 2, 15, 16, 17, 31, 32, 33, len - 1] {
+                    let src = vec![100; width * height];
+                    let dst: Vec<_> = (0..src.len())
+                        .map(|i| {
+                            let pos = if vertical { i / width } else { i % width };
+                            if pos < edge { 100 } else { 102 }
+                        })
+                        .collect();
+                    let mut scores = Scores::default();
+                    luma_gradients(&src, &dst, width, true, &mut scores);
+                    let expected = if edge >= 2 && edge + 1 < len {
+                        lines
+                    } else {
+                        0
+                    };
+                    assert_eq!(
+                        scores.ramp_breaks,
+                        Some(crate::numeric_cast::usize_to_f64(expected))
+                    );
+                }
+            }
         }
     }
 

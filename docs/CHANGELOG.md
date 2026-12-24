@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- Advanced VID has a developer clip check for large test folders. It tests up to 12 frames at native resolution, reports sample coverage separately and leaves full-video checks and production delivery unchanged.
+- HEVC search disables temporal prefiltering by default on slow x265 presets to prevent intermittent near-black frames observed with x265 4.4. Extended search can retry an otherwise rejected SDR gradient at the same CRF with finer adaptive quantization.
+- Advanced VID clip checks report how many of up to 12 sampled frames lost local contrast, gained luma steps or showed both. Whole-video diagnostics can try a third setting when a flat first encode distorts the size estimate.
+- Eligible VID finalists now measure both CAMBI traces during the paired decode. IMG and VID skip redundant gradient calculations without changing acceptance limits.
 
 - On macOS, conversions from read-only sources now finish writing metadata on a private candidate before restoring source permissions and checking the result. Quick check follows the same order.
 - JXL metadata checks distinguish native fields from those ExifTool can read only by reconstructing the original JPEG. The audit uses a temporary copy without the reconstruction box and verifies recovery against the unmodified candidate.

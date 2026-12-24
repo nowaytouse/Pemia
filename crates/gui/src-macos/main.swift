@@ -2123,6 +2123,14 @@ private enum RehearsalResult: String, CaseIterable {
 
     // Decode and encode a closed set of fields. Never save a process's raw output.
     struct Evidence: Codable {
+        struct Local: Codable {
+            let detail, steps, both: Int
+
+            func fits(_ frames: Int) -> Bool {
+                (0...frames).contains(detail) && (0...frames).contains(steps)
+                    && (0...min(detail, steps)).contains(both) && detail + steps - both <= frames
+            }
+        }
         struct Media: Codable {
             let codec: String
             let width, height, depth, frames: UInt64?
@@ -2142,6 +2150,7 @@ private enum RehearsalResult: String, CaseIterable {
         let noSaving: Bool?
         let toolExit: Int32?
         let sampleFrames: Int?
+        let local: Local?
 
         var valid: Bool {
             if let media, !["FFV1", "H.264", "H.265", "VP9", "AV1", "AV2", "H.266/VVC", "ProRes",
@@ -2219,8 +2228,15 @@ private enum RehearsalResult: String, CaseIterable {
             if clip {
                 guard let frames = evidence.sampleFrames, (2...12).contains(frames),
                       evidence.media == nil, evidence.noSaving == nil, evidence.toolExit == nil else { return invalid }
+                if let local = evidence.local {
+                    guard local.fits(frames),
+                          status != .sampleClear || (local.detail == 0 && local.steps == 0),
+                          receipt.detailKey != "history.candidates.reason.detail_loss" || local.detail > 0,
+                          receipt.detailKey != "history.candidates.reason.ramp_steps" || local.steps > 0
+                    else { return invalid }
+                }
             } else {
-                guard evidence.sampleFrames == nil, evidence.noSaving == nil || status == .quality,
+                guard evidence.sampleFrames == nil, evidence.local == nil, evidence.noSaving == nil || status == .quality,
                       status == .error || (evidence.toolExit == nil && (evidence.comparison != nil || evidence.noSaving == true))
                 else { return invalid }
             }
@@ -2249,6 +2265,11 @@ private enum RehearsalResult: String, CaseIterable {
         let noSaving = "\nPEMIA_REHEARSAL_EVIDENCE={\"noSaving\":true}"
         let clip = "PEMIA_REHEARSAL=sample_clear\nPEMIA_REHEARSAL_EVIDENCE={\"sampleFrames\":12}"
         let flagged = clip.replacingOccurrences(of: "sample_clear", with: "sample_quality\nPEMIA_REHEARSAL_REASON=detail_loss")
+        let joint = flagged.dropLast() + #","local":{"detail":8,"steps":6,"both":2}}"#
+        guard read(Data(joint.utf8), sample: true).evidence?.local?.both == 2,
+              read(Data(joint.replacingOccurrences(of: "2}}", with: "1}}").utf8), sample: true).status == .error,
+              read(Data((clip.dropLast() + #","local":{"detail":1,"steps":0,"both":0}}"#).utf8), sample: true).status == .error
+        else { throw HostError(message: "Invalid local frame counts") }
         guard read(Data(clip.utf8), sample: true).status == .sampleClear,
               read(Data(flagged.utf8), sample: true).status == .sampleQuality,
               read(Data(clip.utf8)).status == .error,
@@ -12308,6 +12329,7 @@ private final class AppController: NSObject, NSWindowDelegate {
             let run = UUID()
             var comparisons = 0, recovered = 0, saved = 0
             var sampledFrames = 0
+            var detailFrames = 0, stepFrames = 0, overlappingFrames = 0
             var extraTrials = 0, extraPassed = 0, noSaving = 0
             var coordinationFailed = false
             var reasons: [RehearsalResult: [String: Int]] = [:]
@@ -12354,6 +12376,11 @@ private final class AppController: NSObject, NSWindowDelegate {
                     }.value
                     let status = receipt.status
                     sampledFrames += receipt.evidence?.sampleFrames ?? 0
+                    if let local = receipt.evidence?.local {
+                        detailFrames += local.detail
+                        stepFrames += local.steps
+                        overlappingFrames += local.both
+                    }
                     if recorded { saved += 1 }
                     if receipt.evidence?.noSaving == true { noSaving += 1 }
                     if let comparison = receipt.evidence?.comparison {
@@ -12416,6 +12443,10 @@ private final class AppController: NSObject, NSWindowDelegate {
             if saved > 0 { report.informativeText += "\n" + localized("rehearse.saved", String(saved)) }
             if saved < counts[.error, default: 0] { report.informativeText += "\n" + localized("rehearse.unsaved") }
             if sampledFrames > 0 { report.informativeText += "\n" + localized("rehearse.frames", String(sampledFrames)) }
+            if detailFrames > 0 || stepFrames > 0 {
+                report.informativeText += "\n" + localized("rehearse.local_frames",
+                    String(detailFrames), String(stepFrames), String(overlappingFrames))
+            }
             report.informativeText += "\n\n" + limits
             if isDebugWindow && (NSApp.isHidden || rehearsalHidden) {
                 hiddenReport = report

@@ -199,7 +199,18 @@ class VideoRehearsal(unittest.TestCase):
         self.assertTrue(lines[-1].startswith(prefix))
         receipt = json.loads(lines[-1][len(prefix):])
         if measured_clip:
-            self.assertEqual(receipt, {"sampleFrames": 12})
+            self.assertEqual(receipt.keys(), {"sampleFrames", "local"})
+            self.assertEqual(receipt["sampleFrames"], 12)
+            local = receipt["local"]
+            self.assertEqual(local.keys(), {"detail", "steps", "both"})
+            self.assertTrue(all(type(n) is int and 0 <= n <= 12 for n in local.values()))
+            self.assertLessEqual(local["both"], min(local["detail"], local["steps"]))
+            affected = local["detail"] + local["steps"] - local["both"]
+            self.assertLessEqual(affected, 12)
+            if expected == "sample_clear":
+                self.assertEqual(affected, 0)
+            elif lines[1].endswith((b"=detail_loss", b"=ramp_steps")):
+                self.assertGreater(affected, 0)
             return
         if no_saving:
             self.assertEqual(receipt, {"noSaving": True, "comparison": None})

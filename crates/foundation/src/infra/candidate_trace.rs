@@ -397,6 +397,7 @@ fn valid_row(row: &Value) -> bool {
                         | "probe"
                         | "final"
                         | "retry"
+                        | "gradient_aq"
                         | "lossless"
                         | "sample"
                         | "reuse"

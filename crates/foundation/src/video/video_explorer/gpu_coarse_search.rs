@@ -807,8 +807,13 @@ impl<'a> ExploreSession<'a> {
             return Ok(other);
         }
         let (crf, payload) = session.search()?;
-        let (mut result, reason) =
+        let (mut result, mut reason) =
             session.verify_selection(crf, payload, self.payload_source, &verifier)?;
+        if let Some(retry) = session.retry_gradient(&result, self.payload_source, &verifier)? {
+            result = retry;
+            reason = "measured_fallback";
+        }
+        result.iterations = session.iterations;
         session.cpu_progress.finish_iteration(
             result.optimal_crf,
             result.output_pure_media_size,
@@ -1610,6 +1615,7 @@ impl ExploreQualityVerifier<'_> {
                 {
                     trial.reason("verification_failed");
                     let spatial = super::ssim_calculator::spatial_check(self.input, self.output)?;
+                    result.local_frames = Some(spatial.local_frames);
                     record_quality_pair(trial, &spatial);
                     if Self::apply_spatial_veto(result, &spatial, trial) {
                         return Ok(QualityCheck::Complete {
@@ -1844,9 +1850,15 @@ impl ExploreQualityVerifier<'_> {
             crate::infra::static_logs::messages::LABEL_PHASE_3,
             "Measuring final-product VMAF-Y and PSNR-UV (search metrics are telemetry only)..."
         );
-        let measured =
-            super::ssim_calculator::final_quality_pair(self.input, self.output, sample_rate)?;
+        // A retry may be rejected on spatial evidence before it needs CAMBI.
+        let measured = super::ssim_calculator::final_quality_pair(
+            self.input,
+            self.output,
+            sample_rate,
+            (role != CandidateRole::Retry).then_some((width, height)),
+        )?;
         record_quality_pair(trial, &measured);
+        result.local_frames = Some(measured.local_frames);
         let vmaf_y = measured
             .mean
             .zip(measured.harmonic)
@@ -1874,11 +1886,11 @@ impl ExploreQualityVerifier<'_> {
         let banding = super::ssim_calculator::movie_banding(
             self.input,
             self.output,
-            width,
-            height,
+            (width, height),
             sample_rate,
             frames,
             measured.full_scan == Some(1.0),
+            measured.banding,
         )?;
         let source_cambi = Some(banding.source);
         let cambi = Some(banding.output);
@@ -2830,6 +2842,11 @@ fn video_ratio(target: u64, payload: u64, audio: u64) -> Option<f64> {
     )
 }
 
+// The final-domain search starts with half a six-point rate step per doubling.
+fn payload_step(ratio: f64) -> f64 {
+    3.0 * ratio.log2().abs()
+}
+
 fn measured_retry(
     encoder: VideoEncoder,
     first: &ExploreResult,
@@ -2853,12 +2870,29 @@ fn measured_retry(
     if delta <= 0.0 || growth <= 0.0 {
         return None;
     }
-    // Extrapolate only when another full step is affordable. Dampen the estimate
-    // as rate can rise much faster near lossless. Neither estimate grants a pass.
-    let step = (delta / growth).min(6.0) * video_ratio(target, b, audio)?.log2() * 0.75;
-    if !step.is_finite() || step < delta {
+    let room = video_ratio(target, b, audio)?;
+    let step = (delta / growth).min(6.0) * room.log2() * 0.75;
+    if !step.is_finite() {
         return None;
     }
+    // A nearly flat first encode can make the two-point rate slope misleading.
+    // In that case try at most one more equal step, still subject to every gate.
+    let step = if step >= delta {
+        step
+    } else {
+        let same_change = first
+            .local_frames
+            .zip(second.local_frames)
+            .is_some_and(|(a, b)| (a.detail > 0 && b.detail > 0) || (a.steps > 0 && b.steps > 0));
+        if encoder != VideoEncoder::Hevc
+            || !same_change
+            || payload_step(room) < delta
+            || second.vmaf_y_score? <= first.vmaf_y_score?
+        {
+            return None;
+        }
+        delta
+    };
     let crf = lower_crf(
         encoder,
         second.optimal_crf,
@@ -2936,6 +2970,7 @@ fn verify_svt_crf(diagnostic: &str, requested: f32) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 struct FineTuneEncoder<'a> {
     input: &'a Path,
     output: &'a Path,
@@ -5819,7 +5854,7 @@ impl<'a> CpuFineTuneSession<'a> {
             })
             .and_then(|p| video_ratio(self.input_pure_media_size, p.payload, p.audio_bytes))
             .map_or(0.25, |r| {
-                crate::numeric_cast::f64_to_f32_lossy(3.0 * r.log2().abs()).clamp(0.25, 4.0)
+                crate::numeric_cast::f64_to_f32_lossy(payload_step(r)).clamp(0.25, 4.0)
             });
 
         // The locator coordinate may be oversized in the final preset.  Find a
@@ -6118,13 +6153,13 @@ impl<'a> CpuFineTuneSession<'a> {
             }
             attempts += 1;
             if let Some(mut winner) =
-                self.try_quality_alternative(next, &backup, source, verifier)?
+                self.try_quality_alternative(next, &backup, source, verifier, None)?
             {
                 if offset > dense {
                     refine_crf(self.encoder, lower, next, |test| {
                         if test > lower
                             && let Some(better) =
-                                self.try_quality_alternative(test, &backup, source, verifier)?
+                                self.try_quality_alternative(test, &backup, source, verifier, None)?
                         {
                             winner = better;
                             return Ok(true);
@@ -6155,25 +6190,69 @@ impl<'a> CpuFineTuneSession<'a> {
         Ok(result)
     }
 
+    // A finer quantization grid can retain shallow ramps at the same CRF.
+    // Try it only after the normal finalists and all CRF retries have failed.
+    fn retry_gradient(
+        &mut self,
+        result: &ExploreResult,
+        source: &Path,
+        verifier: &ExploreQualityVerifier<'_>,
+    ) -> Result<Option<ExploreResult>> {
+        if !self.ultimate_mode
+            || self.encoder != VideoEncoder::Hevc
+            || self.input_is_animated_image_like
+            || result.quality_rejection_code != Some("ramp_steps")
+            || result.local_frames.is_none_or(|f| f.steps == 0)
+            || !result.measured_quality_rejection()
+            || !self.candidate_fits(result.output_pure_media_size)
+            || crate::float_compare::approx_eq_crf(result.optimal_crf, 0.0)
+            || verifier
+                .probe_result
+                .is_none_or(|p| pick_pix_fmt(p) != "yuv420p")
+        {
+            return Ok(None);
+        }
+        let mut encoder = self.fine_tune_encoder.clone();
+        let params = encoder.hdr_x265_params.get_or_insert_with(String::new);
+        if ["aq-mode", "aq-strength", "qg-size", "no-aq"]
+            .iter()
+            .any(|key| crate::x265_params::contains_param_key(params, key))
+        {
+            return Ok(None);
+        }
+        crate::x265_params::push_param(params, "aq-mode=3:qg-size=8:aq-strength=1.2");
+        let backup = crate::path_safety::isolated_temp_path_for_search(self.output)?;
+        self.try_quality_alternative(
+            result.optimal_crf,
+            &backup,
+            source,
+            verifier,
+            Some(&encoder),
+        )
+    }
+
     fn try_quality_alternative(
         &mut self,
         crf: f32,
         backup: &Path,
         source: &Path,
         verifier: &ExploreQualityVerifier<'_>,
+        gradient: Option<&FineTuneEncoder<'_>>,
     ) -> Result<Option<ExploreResult>> {
         crate::batch_control::checkpoint()?;
         crate::log_info!(
             crate::infra::static_logs::messages::LABEL_PHASE_5,
             &format!("Visual quality retry at CRF {crf:.2} with unchanged quality gates")
         );
-        if let Some(candidate) = self.finalist.take_if(|f| {
-            f.product.matches(
-                crf,
-                AnimatedExplorationEncodeMode::FullTimeline,
-                self.final_output_preset,
-            )
-        }) {
+        if gradient.is_none()
+            && let Some(candidate) = self.finalist.take_if(|f| {
+                f.product.matches(
+                    crf,
+                    AnimatedExplorationEncodeMode::FullTimeline,
+                    self.final_output_preset,
+                )
+            })
+        {
             let (result, _) = self.verify_finalist(&candidate, source, verifier)?;
             if !verified_finalist(&result) {
                 anyhow::ensure!(
@@ -6189,7 +6268,22 @@ impl<'a> CpuFineTuneSession<'a> {
         let saved = self.rendered_candidate;
         fs::rename(self.output, backup)?;
         let _guard = crate::conversion::TempOutputGuard::new(backup.to_owned());
-        let trial = self.render_final_domain(crf, "retry")?;
+        let trial = if let Some(encoder) = gradient {
+            crate::log_info!(
+                crate::infra::static_logs::messages::LABEL_PHASE_5,
+                "New luma steps after CRF search. Retrying once with aq-mode=3:qg-size=8:aq-strength=1.2"
+            );
+            let trial = encoder.render(
+                crf,
+                AnimatedExplorationEncodeMode::FullTimeline,
+                self.final_output_preset,
+                "gradient_aq",
+            )?;
+            self.iterations = self.iterations.saturating_add(1);
+            trial
+        } else {
+            self.render_final_domain(crf, "retry")?
+        };
         // A new contour alone disqualifies this retry. Never use this shortcut
         // as acceptance evidence or as a size estimate for a future probe.
         if let Some(probe) = verifier.probe_result
@@ -6448,6 +6542,7 @@ impl<'a> CpuFineTuneSession<'a> {
             },
             ultimate_quality_passed: CheckResult::NotChecked,
             quality_rejection_code: None,
+            local_frames: None,
             ms_ssim_score: None,
             used_fallback: false,
             iterations,
@@ -6976,6 +7071,50 @@ mod tests {
         measured.ultimate_quality_passed = CheckResult::Failed("detail".into());
         measured.cambi_source = None;
         assert!(retry(&measured).is_none());
+    }
+
+    #[test]
+    fn an_erased_texture_does_not_set_the_rate_of_a_detailed_video() {
+        let mut first = ExploreResult {
+            optimal_crf: 23.0,
+            input_pure_media_size: 525_000,
+            output_pure_media_size: 1_500,
+            size_target_met: CheckResult::Passed,
+            ultimate_mode: true,
+            ultimate_quality_passed: CheckResult::Failed("vmaf".into()),
+            quality_rejection_code: Some("vmaf_low"),
+            vmaf_y_score: Some(69.0),
+            vmaf_mean: Some(69.5),
+            psnr_uv_score: Some((51.0, 50.0)),
+            cambi_source: Some(0.0),
+            cambi_added: Some(0.0),
+            cambi_score: Some(0.0),
+            local_frames: Some(super::super::LocalFrameCounts {
+                detail: 24,
+                steps: 0,
+                both: 0,
+            }),
+            ..Default::default()
+        };
+        let mut next = first.clone();
+        next.optimal_crf = 17.02;
+        next.output_pure_media_size = 60_000;
+        next.vmaf_y_score = Some(76.0);
+        next.vmaf_mean = Some(76.5);
+        let predict = |a: &ExploreResult, b: &ExploreResult| {
+            super::measured_retry(VideoEncoder::Hevc, a, b, 0)
+        };
+        let probe = predict(&first, &next).unwrap();
+        assert_eq!(probe.crf.to_bits(), 11.04_f32.to_bits());
+        assert!(super::measured_retry(VideoEncoder::Av1, &first, &next, 0).is_none());
+        next.output_pure_media_size = 205_000;
+        assert!(predict(&first, &next).is_none());
+        next.output_pure_media_size = 60_000;
+        first.local_frames = None;
+        assert!(predict(&first, &next).is_none());
+        first.local_frames = next.local_frames;
+        next.vmaf_y_score = first.vmaf_y_score;
+        assert!(predict(&first, &next).is_none());
     }
 
     #[test]
@@ -8146,30 +8285,8 @@ mod tests {
             .arg(&input)
             .status()?;
         anyhow::ensure!(create.success());
-        let source = crate::stream_size::measure_strict_pure_media(&input)?;
         let probe = crate::ffprobe::probe_video(&input)?;
-        let mut flags = super::FineTuneFlags::default();
-        flags.features.ultimate_mode = true;
-        let args = super::FineTuneArgs {
-            input: &input,
-            input_size: source.total_file_size,
-            input_pure_media_size: source.pure_media_size(),
-            output: &output,
-            encoder: VideoEncoder::Hevc,
-            vf_args: Vec::new(),
-            gpu_boundary_crf: 32.0,
-            min_crf: 0.0,
-            max_crf: 40.0,
-            min_ssim: crate::constants::MIN_SSIM_DEFAULT,
-            flags,
-            archive_mode: false,
-            max_threads: 2,
-            duration: 1.0,
-            probe_info: Some(&probe),
-            hdr_x265_params: None,
-            preset: EncoderPreset::Medium,
-            final_output_preset: EncoderPreset::Medium,
-        };
+        let args = hevc_test_args(&input, &output, &probe)?;
         let mut tracking = super::TrackingState::default();
         let mut session = super::CpuFineTuneSession::new(args, &mut tracking)?;
         let fit = session.encode_cached(32.0)?;
@@ -8183,6 +8300,164 @@ mod tests {
         assert_eq!(session.iterations, 2);
         assert!(session.saved_locator.is_none() && session.finalist.is_none());
         assert_eq!(std::fs::read(&output)?, original);
+        Ok(())
+    }
+
+    fn hevc_test_args<'a>(
+        input: &'a std::path::Path,
+        output: &'a std::path::Path,
+        probe: &'a FFprobeResult,
+    ) -> anyhow::Result<super::FineTuneArgs<'a>> {
+        let source = crate::stream_size::measure_strict_pure_media(input)?;
+        let mut flags = super::FineTuneFlags::default();
+        flags.features.ultimate_mode = true;
+        Ok(super::FineTuneArgs {
+            input,
+            input_size: source.total_file_size,
+            input_pure_media_size: source.pure_media_size(),
+            output,
+            encoder: VideoEncoder::Hevc,
+            vf_args: Vec::new(),
+            gpu_boundary_crf: 32.0,
+            min_crf: 0.0,
+            max_crf: 40.0,
+            min_ssim: crate::constants::MIN_SSIM_DEFAULT,
+            flags,
+            archive_mode: false,
+            max_threads: 2,
+            duration: 1.0,
+            probe_info: Some(probe),
+            hdr_x265_params: None,
+            preset: EncoderPreset::Medium,
+            final_output_preset: EncoderPreset::Medium,
+        })
+    }
+
+    #[test]
+    fn hevc_slow_presets_protect_source_frames_once() {
+        for (preset, archive) in [
+            (EncoderPreset::Medium, true),
+            (EncoderPreset::Slow, false),
+            (EncoderPreset::Slower, false),
+        ] {
+            for params in [None, Some(crate::x265_params::LOSSLESS)] {
+                let args = VideoEncoder::Hevc.extra_args_with_preset(
+                    2,
+                    preset,
+                    params,
+                    true,
+                    archive,
+                    crate::x265_params::X265MemoryProfile::Default,
+                );
+                let set = &args
+                    .windows(2)
+                    .find(|pair| pair[0] == "-x265-params")
+                    .unwrap()[1];
+                for setting in ["mcstf=0", "selective-mcstf=0"] {
+                    assert_eq!(set.split(':').filter(|&v| v == setting).count(), 1);
+                }
+                assert_eq!(set.contains("lossless=1"), params.is_some());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libx264, x265 4.4 and libvmaf"]
+    fn slow_hevc_preserves_dither_and_rechecks_gradient_retry() -> anyhow::Result<()> {
+        for (filter, gop, quality, crf, retry) in [
+            (
+                r"geq=lum=56+floor((X+Y+N)/4)+mod(X+Y\,2)*2:cb=128:cr=128",
+                "1",
+                "5",
+                5.0,
+                false,
+            ),
+            (
+                "geq=lum=32+floor(Y/2)+2*floor(N/4):cb=128:cr=128",
+                "12",
+                "24",
+                23.0,
+                true,
+            ),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let input = dir.path().join("source.mp4");
+            let output = dir.path().join("candidate.mov");
+            let create = std::process::Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "nullsrc=s=320x240:r=24:d=1",
+                    "-vf",
+                    filter,
+                    "-frames:v",
+                    if retry { "12" } else { "24" },
+                    "-c:v",
+                    "libx264",
+                    "-g",
+                    gop,
+                    "-threads",
+                    "1",
+                    "-crf",
+                    quality,
+                    "-colorspace",
+                    "bt709",
+                    "-color_primaries",
+                    "bt709",
+                    "-color_trc",
+                    "bt709",
+                ])
+                .arg(&input)
+                .status()?;
+            anyhow::ensure!(create.success());
+            let probe = crate::ffprobe::probe_video(&input)?;
+            let mut args = hevc_test_args(&input, &output, &probe)?;
+            args.final_output_preset = EncoderPreset::Slower;
+            args.max_crf = crf;
+            let mut flags = super::GpuSearchFlags::default();
+            flags.features.ultimate_mode = true;
+            let verifier = super::ExploreQualityVerifier {
+                input: &input,
+                output: &output,
+                probe_result: Some(&probe),
+                flags,
+            };
+            let mut tracking = super::TrackingState::default();
+            let mut session = super::CpuFineTuneSession::new(args, &mut tracking)?;
+            let bytes = session.encode_final_domain(crf)?;
+            let (first, _) = session.verify_selection(crf, bytes, &input, &verifier)?;
+            let winner = if retry {
+                assert_eq!(
+                    first.quality_rejection_code,
+                    Some("ramp_steps"),
+                    "{first:?}"
+                );
+                session.fine_tune_encoder.hdr_x265_params = Some("aq-mode=1".into());
+                assert!(session.retry_gradient(&first, &input, &verifier)?.is_none());
+                session.fine_tune_encoder.hdr_x265_params = None;
+                session
+                    .retry_gradient(&first, &input, &verifier)?
+                    .expect("independent gradient trial")
+            } else {
+                first
+            };
+            assert!(super::verified_finalist(&winner), "{winner:?}");
+            assert_eq!(winner.optimal_crf.to_bits(), crf.to_bits());
+            assert_eq!(
+                winner.output_pure_media_size,
+                crate::stream_size::measure_strict_pure_media(&output)?.pure_media_size()
+            );
+            assert!(
+                session
+                    .retry_gradient(&winner, &input, &verifier)?
+                    .is_none()
+            );
+            assert_eq!(session.iterations, 1 + u32::from(retry));
+        }
         Ok(())
     }
 

@@ -2250,7 +2250,10 @@ at zero for a short clip), and decodes up to 12 frames into both a lossless
 FFV1 reference and a medium-preset HEVC or AV1 trial. The encoder has a
 60-second time limit. Pemia pairs all sampled frames and applies the same
 visual limits as a full trial, including local gradients and color. The result
-is `sample_clear` or `sample_quality`, with the measured frame count. Neither
+is `sample_clear` or `sample_quality`, with the measured frame count. The
+optional `local` object counts frames with local contrast loss (`detail`),
+new aligned luma steps (`steps`) and their intersection (`both`). These
+counts describe the trial and cannot establish visibility. Neither
 status is a candidate. Inputs outside the supported range (H.264, MPEG-4,
 VP8, VP9 or AV1 with 8-bit SDR YUV 4:2:0 and even dimensions from 32 to
 4096) do not trigger a full run. For explicitly full-range inputs both the
@@ -2264,8 +2267,10 @@ to check those paths. No sample receipt can resume a real job.
 Whole video starts with the medium preset. A measured quality rejection with
 a strictly smaller media payload can trigger a lower CRF scaled to the savings.
 If both trials are smaller and both fail quality, Pemia subtracts the measured
-audio bytes and estimates how fast video bytes grew per CRF point. Only when
-that growth predicts room for another full step does it try a third candidate.
+audio bytes and estimates how fast video bytes grew per CRF point. If this
+slope predicts less than one step, HEVC can still try one equal step when
+both trials show the same local change, VMAF improves and the remaining
+video budget supports it under the size search's conservative estimate.
 Unchanged or reversed video sizes, changing audio sizes and missing evidence
 cannot trigger this extrapolation. All settings stay on the lossy encoder grid.
 Each trial requires fresh measurements. Missing measurements count as errors.
@@ -2280,6 +2285,17 @@ step toward the size boundary. The limit on finding two anchors no longer
 cuts short refinement between them. A bracket is narrowed to adjacent settings
 (0.01 for x265 and 0.25 for SVT-AV1), with nearby checks for size reversals.
 This does not establish a global optimum on a nonmonotonic curve.
+
+HEVC trials with the effective slow, slower or veryslow preset default to
+`mcstf=0:selective-mcstf=0` from the first encode. On x265 4.4 the default
+temporal prefilter can produce near-black frames even at CRF 5.
+
+If all ordinary finalists fail in extended search, a smaller SDR HEVC movie
+rejected for new luma steps may try the same final CRF once with
+`aq-mode=3:qg-size=8:aq-strength=1.2` (history phase `gradient_aq`). This
+trial keeps the preset, skips explicit quantization overrides and must pass
+the same delivery checks. Neither a passing candidate nor a peer limit
+failure enables it.
 
 The VID worker returns fixed status and reason codes. For errors or a second
 attempt it can also emit `PEMIA_REHEARSAL_EVIDENCE` with available technical

@@ -559,6 +559,8 @@ pub(super) type QualityPair = (Option<f64>, Option<(f64, f64)>);
 
 #[derive(Default)]
 pub(super) struct VideoMeasurements {
+    pub banding: Option<Banding>,
+    pub local_frames: super::LocalFrameCounts,
     pub mean: Option<f64>,
     pub harmonic: Option<f64>,
     pub chroma: Option<(f64, f64)>,
@@ -767,6 +769,7 @@ pub(super) fn retry_contour(
     small::check_contours(input, output, probe.width, probe.height, frames)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Banding {
     pub source: f64,
     pub output: f64,
@@ -790,6 +793,20 @@ fn positive_change(src: &[f64], dst: &[f64], frames: usize, rate: usize) -> anyh
 }
 
 impl Banding {
+    fn from_scores(
+        (source, src): (f64, Vec<f64>),
+        (output, dst): (f64, Vec<f64>),
+        frames: usize,
+        rate: usize,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            source,
+            output,
+            added: positive_change(&src, &dst, frames, rate)?,
+            contour: None,
+        })
+    }
+
     // Keep the failing measurement visible. A second pass cannot erase a sampled failure.
     fn with_full_scan(self, full: Self, limits: super::VideoQualityLimits) -> Self {
         if self.output > limits.ceiling(self.source, false)
@@ -804,13 +821,13 @@ impl Banding {
 pub(super) fn movie_banding(
     input: &Path,
     output: &Path,
-    width: u32,
-    height: u32,
+    size: (u32, u32),
     sample_rate: usize,
     frames: usize,
     expand: bool,
+    paired: Option<Banding>,
 ) -> anyhow::Result<Banding> {
-    let size = (width, height);
+    let (width, height) = size;
     let small = small_movie_guard_supported(width, height);
     anyhow::ensure!(
         (small || cambi_resolution_supported(width, height))
@@ -824,21 +841,22 @@ pub(super) fn movie_banding(
     };
     let rate = if small { 1 } else { sample_rate.max(1) };
     let measure = |rate| -> anyhow::Result<Banding> {
-        let (source, src) = measure_cambi(input, rate, size, &filter)?;
-        let (output, dst) = measure_cambi(output, rate, size, &filter)?;
-        Ok(Banding {
-            source,
-            output,
-            added: positive_change(&src, &dst, frames, rate)?,
-            contour: None,
-        })
+        Banding::from_scores(
+            measure_cambi(input, rate, size, &filter)?,
+            measure_cambi(output, rate, size, &filter)?,
+            frames,
+            rate,
+        )
     };
     // Coarse quantization can drive CAMBI to zero even on a visibly stepped ramp.
     let collapsed = |pair: &Banding| {
         (pair.output == 0.0 && pair.source > 0.0)
             || pair.source - pair.output >= crate::constants::EXPLORATION_CAMBI_CLEAN_ALLOWED_RISE
     };
-    let mut scores = measure(rate)?;
+    let mut scores = match paired {
+        Some(pair) if !small => pair,
+        _ => measure(rate)?,
+    };
     let mut contours = small || collapsed(&scores);
     // The same unsampled outlier that expanded VMAF can be invisible to sampled CAMBI.
     if rate > 1 && (expand || contours) {
@@ -852,6 +870,14 @@ pub(super) fn movie_banding(
     Ok(scores)
 }
 
+// Feed each native stream to its own feature instance before any scaling or frame selection.
+fn cambi_filter(prefix: &str, rate: usize, threads: usize, log: &str) -> String {
+    format!(
+        "{prefix}split[cref][cdist];[cdist][cref]{LIBVMAF_FEATURE_ONLY}cambi:n_threads={threads}:\
+         n_subsample={rate}:log_fmt=json:log_path={log}"
+    )
+}
+
 fn measure_cambi(
     output: &Path,
     sample_rate: usize,
@@ -860,12 +886,7 @@ fn measure_cambi(
 ) -> anyhow::Result<(f64, Vec<f64>)> {
     // CAMBI needs no reference. Split one native decode for libvmaf's two
     // inputs without resizing or quantizing high-bit-depth video to 8 bits.
-    let filter_complex = format!(
-        "{prefix}split[ref][dist];[dist][ref]{LIBVMAF_FEATURE_ONLY}cambi:n_threads={nt}:\
-         n_subsample={ns}:log_fmt=json:log_path=/dev/stdout",
-        nt = num_cpus_capped(),
-        ns = sample_rate.max(1),
-    );
+    let filter_complex = cambi_filter(prefix, sample_rate.max(1), num_cpus_capped(), "/dev/stdout");
 
     let result = crate::ffmpeg_builder::FfmpegBuilder::new()
         .arg("-xerror")
@@ -1163,7 +1184,7 @@ mod tests {
         let perfect = calculate_psnr_uv(&source, &source, 1)?;
         assert!(perfect.is_some());
         for step in [1, 4] {
-            let paired = final_quality_pair(&source, &rounded, step)?;
+            let paired = final_quality_pair(&source, &rounded, step, None)?;
             assert_eq!(paired.checked_frames, Some(15.));
             assert_eq!(paired.chroma, perfect);
             assert_eq!(paired.frame_peak, Some(0.));
@@ -1172,7 +1193,7 @@ mod tests {
         // Both lengths yield four sampled frames. Full coverage must still reject either tail.
         let short = remux("short.mkv", "14")?;
         for (a, b) in [(&source, &short), (&short, &source)] {
-            assert!(final_quality_pair(a, b, 4).is_err());
+            assert!(final_quality_pair(a, b, 4, None).is_err());
             assert!(spatial_check(a, b).is_err());
         }
         // Both clocks pass preflight. Moving two ticks changes only one frame's PTS.
@@ -1488,20 +1509,31 @@ mod tests {
         encode(&src, "16+floor(X/3)")?;
         encode(&dst, "16+4*floor(X/3/4)")?;
         for rate in [1, 3] {
-            let same = movie_banding(&src, &src, 640, 360, rate, 10, false)?;
+            let same = movie_banding(&src, &src, (640, 360), rate, 10, false, None)?;
             assert_eq!((same.added, same.contour), (0.0, None));
-            let steps = movie_banding(&src, &dst, 640, 360, rate, 10, false)?;
+            let steps = movie_banding(&src, &dst, (640, 360), rate, 10, false, None)?;
             assert!(steps.contour == Some(0) || steps.added > 1.0);
+            let joined = final_quality_pair(&src, &dst, rate, Some((640, 360)))?;
+            let separate = final_quality_pair(&src, &dst, rate, None)?;
+            assert_eq!(joined.mean, separate.mean);
+            assert_eq!(joined.harmonic, separate.harmonic);
+            assert_eq!(joined.chroma, separate.chroma);
+            assert_eq!(joined.defect, separate.defect);
+            assert_eq!(
+                movie_banding(&src, &dst, (640, 360), rate, 10, false, joined.banding)?,
+                steps
+            );
         }
         // A broad staircase outside the sampled frames has only one edge per tile.
         encode(&src, "if(eq(N,5),16+floor(X/8),67)")?;
         encode(&dst, "if(eq(N,5),16+8*floor((floor(X/8)+4)/8),67)")?;
-        let pair = final_quality_pair(&src, &dst, 3)?;
+        let pair = final_quality_pair(&src, &dst, 3, Some((640, 360)))?;
         assert_eq!(pair.full_scan, Some(1.0));
         assert!(pair.defect.is_none());
-        let sampled = movie_banding(&src, &dst, 640, 360, 3, 10, false)?;
+        let sampled = movie_banding(&src, &dst, (640, 360), 3, 10, false, None)?;
+        assert_eq!(pair.banding, Some(sampled));
         assert_eq!((sampled.added, sampled.contour), (0.0, None));
-        let rescored = movie_banding(&src, &dst, 640, 360, 3, 10, true)?;
+        let rescored = movie_banding(&src, &dst, (640, 360), 3, 10, true, pair.banding)?;
         assert_eq!(rescored.contour, Some(5));
         Ok(())
     }

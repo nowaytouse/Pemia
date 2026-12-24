@@ -154,6 +154,9 @@ fn scan(
                     .loss_limit
                     .context("Missing source detail threshold")?,
             );
+            spatial.local_frames.detail += usize::from(detail);
+            spatial.local_frames.steps += usize::from(ramp);
+            spatial.local_frames.both += usize::from(detail && ramp);
             // Keep the first patch as evidence, but never carry it into a later frame's vote.
             let mut patch = false;
             if chroma_changed && (spatial.patch_bias.is_none() || !(color || ramp || detail)) {
@@ -242,6 +245,7 @@ fn measure(
     size: (u32, u32),
     scoring_step: Option<usize>,
     rescore: Option<blake3::Hash>,
+    native_cambi: bool,
 ) -> Result<(VideoMeasurements, Option<blake3::Hash>)> {
     let (width, height) = size;
     let step = scoring_step.unwrap_or(1);
@@ -254,11 +258,20 @@ fn measure(
         "[0:v:0]null[proxy0];[1:v:0]null[proxy1]".into()
     };
     let proxy = format!("scale={w}:{h}:flags=area,format=yuv420p,pad=iw:ih+2:0:0");
-    let filter = format!(
+    let mut filter = format!(
         "{graph};\
         [proxy0]{proxy}:white,settb=1/2,setpts=2*N+1[d];\
         [proxy1]{proxy}:black,settb=1/2,setpts=2*N[r];[r][d]interleave"
     );
+    if native_cambi {
+        // These branches receive the streams at native depth. Never feed them the
+        // padded 8-bit planes or start a third multi-threaded VMAF worker pool.
+        for (stream, log) in [("[0:V:0]", "trial.json"), ("[1:V:0]", "source.json")] {
+            filter.push(';');
+            filter.push_str(&super::cambi_filter(stream, step, 1, log));
+            filter.push_str(",nullsink");
+        }
+    }
     // Only numeric libvmaf evidence goes to private scratch. Frame data stays on a pipe.
     let dir = crate::media_conversion_gate::private_media_tempdir("pemia-vmaf-")?;
     let mut cmd = crate::ffmpeg_builder::FfmpegBuilder::new()
@@ -314,12 +327,26 @@ fn measure(
     result.mean = Some(mean);
     result.harmonic = Some(harmonic);
     result.chroma = chroma;
+    if native_cambi {
+        let read = |name: &str| -> Result<_> {
+            let report = std::fs::read_to_string(dir.path().join(name))
+                .context("Missing paired CAMBI report")?;
+            super::parse_cambi_observation(&report, Some(step))?
+                .context("Incomplete paired CAMBI measurement")
+        };
+        result.banding = Some(super::Banding::from_scores(
+            read("source.json")?,
+            read("trial.json")?,
+            count,
+            step,
+        )?);
+    }
     Ok((result, expand))
 }
 
 pub(in super::super) fn spatial_check(input: &Path, output: &Path) -> Result<VideoMeasurements> {
     let size = super::resolve_common_metric_dimensions(input, output)?;
-    let (pair, _) = measure(input, output, size, None, None)?;
+    let (pair, _) = measure(input, output, size, None, None, false)?;
     Ok(pair)
 }
 
@@ -327,15 +354,25 @@ pub(in super::super) fn final_quality_pair(
     input: &Path,
     output: &Path,
     sample_rate: usize,
+    banding_size: Option<(u32, u32)>,
 ) -> Result<VideoMeasurements> {
     let size = super::resolve_common_metric_dimensions(input, output)?;
-    let (mut pair, expand) = measure(input, output, size, Some(sample_rate.max(1)), None)?;
+    let native_cambi =
+        banding_size == Some(size) && super::cambi_resolution_supported(size.0, size.1);
+    let (mut pair, expand) = measure(
+        input,
+        output,
+        size,
+        Some(sample_rate.max(1)),
+        None,
+        native_cambi,
+    )?;
     if let Some(expected) = expand {
         crate::batch_control::checkpoint()?;
         tracing::info!(
             "Unsampled video error outlier. Rechecking every frame at full measurement resolution"
         );
-        let (full, _) = measure(input, output, size, Some(1), Some(expected))?;
+        let (full, _) = measure(input, output, size, Some(1), Some(expected), false)?;
         ensure!(
             pair.checked_frames == full.checked_frames,
             "Changed frame coverage during rescore"
@@ -406,6 +443,32 @@ mod tests {
         assert_eq!(check(noisy, |_, _| 100)?, Some("detail_loss"));
         assert_eq!(check(ramp, steps)?, Some("ramp_steps"));
         assert_eq!(check(lines, |_, _| 100)?, Some("detail_loss"));
+        Ok(())
+    }
+
+    #[test]
+    fn local_counters_include_overlap_without_double_counting() -> Result<()> {
+        let mut stream = Vec::new();
+        for (texture, stairs) in [(false, false), (true, true), (true, false), (false, true)] {
+            let mut pair = vec![128; 64 * 66 * 3];
+            let (a, b) = pair.split_at_mut(64 * 66 * 3 / 2);
+            a[64 * 64] = 16;
+            for (i, (src, dst)) in a[..4096].iter_mut().zip(b.iter_mut()).enumerate() {
+                let x = u8::try_from(i % 64)?;
+                let y = u8::try_from(i / 64)?;
+                *src = if x < 32 { 99 + (x + y) % 2 * 2 } else { 64 + x };
+                *dst = match x {
+                    0..32 if texture => 100,
+                    32.. if stairs => 64 + x / 2 * 2,
+                    _ => *src,
+                };
+            }
+            stream.extend(pair);
+        }
+        let (measured, n, _) = scan(&stream[..], 64, 64, 3, None)?;
+        assert_eq!((n, measured.defect_frames), (4, 3));
+        let counts = measured.local_frames;
+        assert_eq!((counts.detail, counts.steps, counts.both), (2, 2, 1));
         Ok(())
     }
 
@@ -539,7 +602,7 @@ mod tests {
             assert_eq!(proof.defect.map(|d| d.0), reason);
             assert_eq!(proof.checked_frames, Some(2.0));
         }
-        let high_score = final_quality_pair(&ramp, &shifted, 1)?;
+        let high_score = final_quality_pair(&ramp, &shifted, 1, None)?;
         assert!(high_score.mean.is_some_and(|v| v > 86.0));
         assert!(high_score.chroma.is_some_and(|(u, v)| u > 30.0 && v > 30.0));
         assert_eq!(high_score.defect, Some(("color_shift", 1)));
@@ -548,7 +611,7 @@ mod tests {
             "if(lt(X,16)*lt(Y,16),39+2*mod(X+Y,2),40)",
             128,
         )?;
-        let flattened = final_quality_pair(&subtle, &flat, 1)?;
+        let flattened = final_quality_pair(&subtle, &flat, 1, None)?;
         assert!(flattened.mean.is_some_and(|v| v > 86.0));
         assert_eq!(flattened.bias_y, Some(0.0));
         assert_eq!(flattened.defect, Some(("detail_loss", 1)));
@@ -585,17 +648,17 @@ mod tests {
         let src = encode("ref.mkv", "null")?;
         let spike = encode("spike.mkv", "negate=enable='eq(n,5)'")?;
         let short = encode("short.mkv", "trim=end_frame=8")?;
-        let same = final_quality_pair(&src, &src, 3)?;
+        let same = final_quality_pair(&src, &src, 3, None)?;
         assert_eq!(same.full_scan, Some(0.));
         assert_eq!(same.frame_peak, Some(0.));
         assert_eq!(same.checked_frames, Some(10.));
         let coarse = super::super::quality_pair(&src, &spike, 3)?;
         assert_eq!((same.mean, same.chroma), (coarse.mean, coarse.chroma));
-        let adaptive = final_quality_pair(&src, &spike, 3)?;
+        let adaptive = final_quality_pair(&src, &spike, 3, None)?;
         assert_eq!(adaptive.full_scan, Some(1.));
         assert_eq!(adaptive.worst_frame, Some(6.));
         let full = super::super::quality_pair(&src, &spike, 1)?;
-        let native = final_quality_pair(&src, &spike, 1)?;
+        let native = final_quality_pair(&src, &spike, 1, None)?;
         assert_eq!(native.checked_frames, Some(10.0));
         assert_eq!(native.full_scan, Some(0.0));
         assert_eq!(
@@ -607,8 +670,8 @@ mod tests {
             (full.mean, full.harmonic, full.chroma)
         );
         assert!(adaptive.harmonic.is_some_and(|h| h < 86.));
-        assert!(final_quality_pair(&src, &short, 3).is_err());
-        assert!(final_quality_pair(&short, &src, 3).is_err());
+        assert!(final_quality_pair(&src, &short, 3, None).is_err());
+        assert!(final_quality_pair(&short, &src, 3, None).is_err());
         Ok(())
     }
 }

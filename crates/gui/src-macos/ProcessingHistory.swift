@@ -5241,7 +5241,7 @@ private struct CandidateTrace: Decodable {
 
         var cells: [String] {
             let codec = ["jxl", "avif", "hevc", "av1", "h264"].contains(c) ? c.uppercased() : "—"
-            let phase = ["jpeg", "pixel", "distance", "avif", "gpu", "probe", "final", "retry", "lossless", "sample", "reuse"].contains(p)
+            let phase = ["jpeg", "pixel", "distance", "avif", "gpu", "probe", "final", "retry", "gradient_aq", "lossless", "sample", "reuse"].contains(p)
                 ? localized("history.candidates.phase.\(p)") : "—"
             let reasons = ["tested", "fits", "oversize", "encode_failed", "quality_failed", "banding",
                            "verification_failed", "superseded", "highest_quality", "smallest", "lossless",

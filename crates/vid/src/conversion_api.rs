@@ -1042,7 +1042,7 @@ pub struct RehearsalResult {
     media: Option<serde_json::Value>,
     comparison: Option<foundation::video_explorer::gpu_coarse_search::RehearsalComparison>,
     no_saving: bool,
-    sample_frames: Option<usize>,
+    sample_frames: Option<(usize, foundation::video_explorer::LocalFrameCounts)>,
     tool_exit: Option<i32>,
 }
 
@@ -1050,8 +1050,8 @@ impl RehearsalResult {
     /// Only numeric properties and controlled identifiers cross the process boundary.
     #[must_use]
     pub fn evidence(&self) -> Option<serde_json::Value> {
-        if let Some(frames) = self.sample_frames.filter(|_| self.status != "error") {
-            return Some(serde_json::json!({ "sampleFrames": frames }));
+        if let Some((frames, local)) = self.sample_frames.filter(|_| self.status != "error") {
+            return Some(serde_json::json!({ "sampleFrames": frames, "local": local }));
         }
         if self.status == "quality" && self.no_saving {
             return Some(serde_json::json!({
@@ -1211,8 +1211,12 @@ fn try_rehearsal(
                 report.reason = Some(reason);
                 "retained"
             }
-            SampleCheck::Measured { frames, issue } => {
-                report.sample_frames = Some(frames);
+            SampleCheck::Measured {
+                frames,
+                issue,
+                local,
+            } => {
+                report.sample_frames = Some((frames, local));
                 report.reason = issue;
                 if issue.is_some() {
                     "sample_quality"

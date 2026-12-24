@@ -11,6 +11,7 @@ pub enum SampleCheck {
     Retained(&'static str),
     Measured {
         frames: usize,
+        local: super::super::LocalFrameCounts,
         issue: Option<&'static str>,
     },
 }
@@ -173,5 +174,10 @@ pub fn check_video_sample(input: &Path, av1: bool) -> Result<SampleCheck> {
         TrialStage::Verify
     );
     dir.close()?;
-    Ok(SampleCheck::Measured { frames, issue })
+    let local = result.local_frames.context(TrialStage::Verify)?;
+    Ok(SampleCheck::Measured {
+        frames,
+        local,
+        issue,
+    })
 }
