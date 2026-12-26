@@ -809,7 +809,9 @@ fn strategy_for_format(
         };
     }
 
-    if skip_decision.should_skip && !force {
+    // Force may override an efficiency preference, never missing codec evidence.
+    if skip_decision.should_skip && (!force || skip_decision.codec == foundation::SourceCodec::Av2)
+    {
         return ConversionStrategy {
             target: TargetVideoFormat::Skip,
             reason: skip_decision.reason,
@@ -1866,7 +1868,12 @@ fn convert_inner(
     // Avoid another presentation probe (up to 300 packets) for policy-only retention.
     if let Some(reason) =
         foundation::image::special_media::video_retention(input, &detection, strategy.target)
-            .map_err(VidQualityError::Other)?
+            .map_err(|error| {
+                // Recover typed sidecar refusals without hiding the probe's exit status.
+                error
+                    .downcast::<std::io::Error>()
+                    .map_or_else(VidQualityError::Other, VidQualityError::from)
+            })?
     {
         if let Some(report) = rehearsal {
             report.reason = Some(foundation::ffprobe::presentation_code(reason));
@@ -3106,6 +3113,30 @@ mod tests {
             !config.apple_compat(),
             "Default apple_compat should be false"
         );
+    }
+
+    #[test]
+    fn experimental_av2_cannot_be_forced_into_a_delivery_strategy() -> anyhow::Result<()> {
+        let detection = crate::detection_api::Detection {
+            codec: crate::detection_api::DetectedCodec::AV2,
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("source.mp4");
+        for apple in [false, true] {
+            for force in [false, true] {
+                let strategy = determine_strategy_with_apple_compat(
+                    &detection,
+                    &input,
+                    apple,
+                    force,
+                    SelectedCodec::Hevc,
+                );
+                assert_eq!(strategy.target, TargetVideoFormat::Skip);
+                assert!(strategy.command.is_empty() && strategy.reason.contains("AV2"));
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -8,11 +8,15 @@ Codec checks independently validate fixtures without importing or deleting media
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 import xml.etree.ElementTree as ET
 import zlib
+from base64 import b64encode
+from contextlib import contextmanager
 from pathlib import Path
 from struct import pack
 
@@ -40,6 +44,56 @@ def run(*args, env=None, expect=0):
             + result.stderr.decode(errors="replace")[-500:]
         )
     return result.stdout
+
+
+@contextmanager
+def repair_database():
+    """Only the video launcher needs a database. Never fall back to an existing server."""
+    with tempfile.TemporaryDirectory() as private, tempfile.TemporaryFile() as log:
+        if "," in private or not os.path.isabs(private):
+            raise ValueError("PostgreSQL needs one absolute socket directory")
+        cluster = Path(private) / "data"
+        env = dict(PATH=os.environ["PATH"], HOME=private, TMPDIR=private, LC_ALL="C")
+        run(
+            "initdb", "-D", cluster, "--no-sync", "--locale=C", "--encoding=UTF8",
+            "--auth-local=trust", "--auth-host=reject", "--username=synthetic", env=env,
+        )
+        # No TCP listener. The socket and the data directory are private to this test.
+        directory = private.replace('"', '""')
+        server = subprocess.Popen(
+            ["postgres", "-D", cluster, "-F", "-p", "5432", "-c", "listen_addresses=",
+             "-c", f'unix_socket_directories="{directory}"', "-c", "unix_socket_permissions=0700",
+             "-c", "shared_buffers=16MB", "-c", "max_connections=16"],
+            cwd=private, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+        )
+        try:
+            deadline = time.monotonic() + 15
+            socket = Path(private) / ".s.PGSQL.5432"
+            while server.poll() is None and time.monotonic() < deadline:
+                if socket.is_socket() and subprocess.run(
+                    ["pg_isready", "-q", "-h", private, "-p", "5432", "-U", "synthetic", "-d", "postgres"],
+                    cwd=private, env=env, timeout=4, check=False,
+                ).returncode == 0:
+                    break
+                time.sleep(0.05)
+            else:
+                log.seek(0)
+                detail = log.read(1024).decode(errors="replace").replace(private, "<test>")
+                raise AssertionError(f"Disposable PostgreSQL did not start. {detail}")
+            run(
+                "psql", "-X", "-w", "-h", private, "-p", "5432", "-U", "synthetic", "-d", "postgres",
+                "-v", "ON_ERROR_STOP=1", "-c", "CREATE EXTENSION vector", env=env,
+            )
+            host = private.replace("\\", "\\\\").replace("'", "\\'")
+            yield f"host='{host}' port=5432 user=synthetic dbname=postgres connect_timeout=3"
+        finally:
+            if server.poll() is None:
+                server.send_signal(signal.SIGINT)
+                try:
+                    server.wait(timeout=12)
+                except subprocess.TimeoutExpired:
+                    server.send_signal(signal.SIGQUIT)
+                    server.wait(timeout=10)
 
 
 def chunk(tag, data=b""):
@@ -636,13 +690,54 @@ class ImageCorpus(unittest.TestCase):
                     env=self.env,
                     expect=1 - matches,
                 )
-                self.assertIn(f"merged : {matches}".encode(), result)
+                self.assertIn(f"planned: {matches}".encode(), result)
+                self.assertIn(b"merged : 0", result)
+
+    @unittest.skipUnless(
+        (RESOURCES / "merge_xmp").exists() and shutil.which("exiftool"),
+        "Pemia XMP worker and ExifTool required",
+    )
+    def test_xmp_keeps_depth_plane_and_distinct_format_namespaces(self):
+        pixels = png([bytes(range(16)), bytes(reversed(range(16)))], color=0)
+        depth = XMP.replace(
+            'qa:Tag="合成"',
+            'xmlns:GDepth="http://ns.google.com/photos/1.0/depthmap/" '
+            'GDepth:Format="RangeInverse" GDepth:Near="0.1" GDepth:Far="18" '
+            f'GDepth:Mime="image/png" GDepth:Data="{b64encode(pixels).decode()}"',
+        )
+        jpg = (self.root / "plain.jpg").read_bytes()
+        app1 = segment(b"\xe1", b"http://ns.adobe.com/xap/1.0/\0" + depth.encode())
+        for dc in ["", "image/jpeg"]:
+            with self.subTest(dc=dc), tempfile.TemporaryDirectory() as tmp:
+                media = Path(tmp) / "input.jpg"
+                xmp = media.with_suffix(".xmp")
+                media.write_bytes(jpg[:2] + app1 + jpg[2:])
+                packet = XMP.replace('xmp:Rating="4"', 'xmp:Rating="2"')
+                if dc:
+                    packet = packet.replace(
+                        'qa:Tag="合成"',
+                        f'xmlns:dc="http://purl.org/dc/elements/1.1/" dc:format="{dc}"',
+                    )
+                xmp.write_text(packet)
+                run(RESOURCES / "merge_xmp", xmp, env=self.env)
+                self.assertFalse(xmp.exists())
+                self.assertEqual(run("exiftool", "-b", "-XMP-GDepth:DepthImage", media), pixels)
+                tags = json.loads(run("exiftool", "-j", "-G1", "-a", "-Format", "-Rating", media))[0]
+                self.assertEqual(tags["XMP-GDepth:Format"], "RangeInverse")
+                self.assertEqual(tags.get("XMP-dc:Format", ""), dc)
+                self.assertEqual(tags["XMP-xmp:Rating"], 2)
+
+                # A sidecar must not rewrite the meaning of the original depth plane.
+                xmp.write_text(depth.replace("RangeInverse", "RangeLinear"))
+                pair = media.read_bytes(), xmp.read_bytes()
+                run(RESOURCES / "merge_xmp", xmp, env=self.env, expect=1)
+                self.assertEqual((media.read_bytes(), xmp.read_bytes()), pair)
 
     @unittest.skipUnless(
         (RESOURCES / "drag_and_drop_processor").exists(), "Pemia launcher unavailable"
     )
     def test_regular_vid_repair_stays_in_scope(self):
-        with tempfile.TemporaryDirectory() as work:
+        with tempfile.TemporaryDirectory() as work, repair_database() as database:
             source = Path(work) / "source"
             source.mkdir()
             valid = gif([0, 1], 3)
@@ -657,7 +752,8 @@ class ImageCorpus(unittest.TestCase):
             result = run(
                 RESOURCES / "drag_and_drop_processor", "--videos-only", "--gui-exploration=false",
                 "--output", output, source,
-                env=dict(self.env, PEMIA_REGULAR_VID_ONLY="1", PEMIA_ADVANCED_VID_REPAIR="1",
+                env=dict(self.env, MFB_PG_CONNSTR=database,
+                         PEMIA_REGULAR_VID_ONLY="1", PEMIA_ADVANCED_VID_REPAIR="1",
                          PEMIA_ADVANCED_ALLOW_LOSSY="0", PEMIA_DELIVERY_INTENT="local"),
             )
             self.assertIn(b'"regular_vid_only":true', result)

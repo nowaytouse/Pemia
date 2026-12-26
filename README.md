@@ -19,6 +19,13 @@ Pemia is a native macOS app for optimizing photos, animations and videos. You ca
 | Advanced IMG | Regular IMG plus additional still formats, optional retries and controlled repair. |
 | Advanced VID | Regular VID plus additional video and animation routes. Eligible videos can use HEVC for Apple Archive or AV1 for Local Distribution. |
 
+Keep signed originals, linked DNGs, and companion files together. Pemia checks
+for adjacent `.c2pa` files and XMP provenance references before merging metadata.
+On macOS 27 with an eligible build, it also checks files for Apple Reference
+Image data. These checks cannot establish authenticity. Leave source deletion
+off for material that needs a signed original. AV2 sources have no verified
+delivery route, including in Apple compatibility mode.
+
 Already processed a collection? In Advanced mode, **Skip files covered by regular processing** excludes files by content, even those never processed or previously failed. To retry regular failures, select those files separately and clear the exclusion. Start a new task when changing scope.
 
 **Lossless repair** is optional and off by default. Regular IMG can verify a short JPEG orientation record, a PNG profile checksum with independent evidence, or the unused bytes in a BGRX bitmap. It still requires exact JPEG reconstruction or lossless pixel verification. Regular Apple VID and Advanced VID can repair eligible animated GIFs and MP4 audio samples. GIF recovery checks every displayed frame and its timing. AAC recovery checks decoded audio, video packets and timing. Repairs follow the selected destination and require strict verification before optional source deletion. Keep a backup if you need the damaged bytes.

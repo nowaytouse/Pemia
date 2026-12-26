@@ -227,12 +227,21 @@ pub(crate) fn xmp_payload<'a>(
 
 /// Inspect bounded declarations without inflating IDAT, including for APNG.
 pub(crate) fn presentation_reason(path: &Path) -> Result<Option<&'static str>> {
+    inspect_declarations(path, false)
+}
+
+pub(crate) fn has_xmp_provenance(path: &Path) -> Result<bool> {
+    Ok(inspect_declarations(path, true)?.is_some())
+}
+
+fn inspect_declarations(path: &Path, provenance_only: bool) -> Result<Option<&'static str>> {
     use super::special_media::{HDR, SPATIAL, xmp_reason};
     use std::io::Read;
     let mut reason = None;
     let mut remaining = crate::constants::PNG_TEXT_CHUNK_SIZE_LIMIT;
     inspect_chunks(path, |kind, len, file| {
         reason = match kind {
+            b"sTER" | b"mDCV" | b"cLLI" | b"cICP" if provenance_only => None,
             b"sTER" => Some(SPATIAL),
             b"mDCV" | b"cLLI" => Some(HDR),
             b"cICP" => {
@@ -258,7 +267,13 @@ pub(crate) fn presentation_reason(path: &Path) -> Result<Option<&'static str>> {
                 let mut data = vec![0; len as usize];
                 file.read_exact(&mut data)?;
                 file.seek_relative(-i64::from(len))?;
-                xmp_reason(&xmp_payload(kind, &data[18..], &mut remaining)?)
+                let packet = xmp_payload(kind, &data[18..], &mut remaining)?;
+                if provenance_only {
+                    crate::metadata::xmp_references_manifest(&packet)
+                        .then_some("PNG XMP provenance")
+                } else {
+                    xmp_reason(&packet)
+                }
             }
             _ => None,
         };

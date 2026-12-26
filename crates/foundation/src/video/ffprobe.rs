@@ -1698,8 +1698,16 @@ fn parse_video_stream_fields(
     duration: Option<f64>,
     path: &Path,
 ) -> Result<VideoStreamFields, FFprobeError> {
+    // FFprobe omits codec_name for unimplemented sample entries. Preserve only
+    // the AV2 identifier needed by the retention gate, never infer a decoder.
     let video_codec = video_stream["codec_name"]
         .as_str()
+        .or_else(|| {
+            video_stream["codec_tag_string"]
+                .as_str()
+                .filter(|tag| super::codecs::is_av2(tag))
+                .map(|_| "av2")
+        })
         .ok_or_else(|| FFprobeError::ParseError("Missing video codec name".to_string()))?
         .to_string();
     let video_codec_long = crate::media_conversion_gate::probe_ffprobe_optional_string(
@@ -2440,10 +2448,19 @@ fn non_square(video: &serde_json::Value) -> bool {
 
 // The normal encoder produces one progressive 4:2:0 view. No filename,
 // title or nominal frame rate is sufficient evidence for these exclusions.
+pub(crate) const EXPERIMENTAL_VIDEO: &str = "AV2 source lacks verified independent decoding, color and timeline evidence. Original retained";
+
 fn protected_video_layout(
     video: &serde_json::Value,
     confirmed_display: bool,
 ) -> Option<&'static str> {
+    if ["codec_name", "codec_tag_string"]
+        .iter()
+        .filter_map(|key| video[key].as_str())
+        .any(super::codecs::is_av2)
+    {
+        return Some(EXPERIMENTAL_VIDEO);
+    }
     if let Some(fmt) = video["pix_fmt"].as_str() {
         if fmt.strip_prefix("yuv").is_some_and(|suffix| {
             let layout = suffix.strip_prefix('j').unwrap_or(suffix);
@@ -4467,6 +4484,44 @@ mod tests {
         assert_eq!(extract_hdr_side_data(&data).dv_profile(), None);
         data["streams"][0]["side_data_list"] = json!([{"side_data_type":"DOVI configuration record","dv_profile":7,"el_present_flag":1}]);
         assert!(presentation_reason(&data).is_some());
+    }
+
+    #[test]
+    fn experimental_video_tag_reaches_retention_without_a_decoder_name() -> anyhow::Result<()> {
+        let parse = |tag: &str| {
+            let stream = serde_json::json!({"codec_type":"video","codec_tag_string":tag,
+                "width":192,"height":128,"r_frame_rate":"24/1"});
+            parse_video_stream_fields(&stream, "mp4", None, Path::new("header.mp4"))
+        };
+        for tag in ["av02", "au02", "AV02"] {
+            assert_eq!(parse(tag)?.video_codec, "av2");
+        }
+        for tag in ["av01", "hvc1", "vvc1", "av02extra", ""] {
+            assert!(
+                matches!(parse(tag), Err(FFprobeError::ParseError(s)) if s == "Missing video codec name")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn experimental_video_uses_stream_fields_even_if_the_decoder_name_is_missing() {
+        for key in ["codec_name", "codec_tag_string"] {
+            for value in ["av2", "av02", "au02", "AV02"] {
+                let mut stream = serde_json::json!({"codec_type":"video", "pix_fmt":"yuv420p"});
+                stream[key] = value.into();
+                assert_eq!(
+                    protected_video_layout(&stream, false),
+                    Some(EXPERIMENTAL_VIDEO)
+                );
+            }
+        }
+        let normal = serde_json::json!({"codec_name":"av1", "codec_tag_string":"av01",
+            "pix_fmt":"yuv420p", "tags":{"title":"av02 vvc1"}});
+        assert!(protected_video_layout(&normal, false).is_none());
+        let vvc =
+            serde_json::json!({"codec_name":"vvc", "codec_tag_string":"vvc1", "pix_fmt":"yuv420p"});
+        assert!(protected_video_layout(&vvc, false).is_none());
     }
 
     #[test]

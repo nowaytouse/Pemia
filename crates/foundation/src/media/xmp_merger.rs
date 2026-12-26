@@ -17,6 +17,7 @@ const EXCLUDED_EXTENSIONS: &[&str] = &[
     "json",
     "xml",
     "yaml",
+    "c2pa",
     "yml",
     "toml",
     "ini",
@@ -118,6 +119,14 @@ fn is_jxl_container(path: &Path) -> Result<bool> {
     }
 }
 
+// Shared by dry-run and execution so an available pairing is not
+// mistaken for an available writer (notably for GIF and PSD).
+enum XmpWriter {
+    JxlOverlay,
+    Native(crate::format_detect::FormatKind),
+    Generic,
+}
+
 /// Formats whose archival structure cannot be proved intact after a generic
 /// metadata writer rewrites the container.
 ///
@@ -154,9 +163,53 @@ fn rejected_xmp_rewrite(reason: impl Into<String>) -> anyhow::Error {
     .into()
 }
 
-fn jpeg_has_protected_app11(path: &Path) -> Result<bool> {
-    let total_len = std::fs::metadata(path)?.len();
-    let mut file = std::fs::File::open(path)?;
+// A file can carry linked Apple Reference Image data without being a DNG.
+// Only the native API identifies this relationship. A positive result is
+// sufficient to refuse transformation, never to certify authenticity.
+#[cfg(pemia_reference_image)]
+pub(crate) fn reference_image_reason(path: &Path) -> Result<Option<&'static str>> {
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        fn pemia_reference_image_present(filename: *const std::ffi::c_char) -> i32;
+    }
+    let before = source_file_identity(path)?;
+    let source = std::path::absolute(path)?;
+    let filename = std::ffi::CString::new(source.as_os_str().as_bytes())?;
+    // SAFETY: the NUL-terminated file name lives for the entire synchronous
+    // call. The Swift bridge creates a file URL and never stores the pointer.
+    let present = unsafe { pemia_reference_image_present(filename.as_ptr()) };
+    ensure!(
+        before == source_file_identity(path)?,
+        "Image changed during reference inspection"
+    );
+    match present {
+        1 => Ok(Some(
+            "Apple Reference Image data requires the original file and linked resources. Original retained",
+        )),
+        // Older macOS lacks the API. As with a pre-27 SDK, the ordinary
+        // container and companion checks still run without a native verdict.
+        0 | 2 => Ok(None),
+        _ => bail!("Apple Reference Image inspection unavailable. Original retained"),
+    }
+}
+
+#[cfg(not(pemia_reference_image))]
+pub(crate) fn reference_image_reason(_path: &Path) -> Result<Option<&'static str>> {
+    // Other platforms cannot infer presence or absence. Keep all existing
+    // container, RAW, provenance and companion checks on those builds.
+    Ok(None)
+}
+
+fn jpeg_has_protected_metadata(path: &Path, rewriting_xmp: bool) -> Result<bool> {
+    use std::io::BufRead;
+
+    let source = crate::io_utils::open_regular_nofollow(path)?;
+    let total_len = source.metadata()?.len();
+    let mut file = std::io::BufReader::new(source.take(total_len));
+    let mut xmp = crate::image_jpeg_analysis::JpegXmp::default();
+    let mut has_mpf = false;
+    let mut has_packet = false;
+    let mut in_scan = false;
     let mut soi = [0_u8; 2];
     file.read_exact(&mut soi)?;
     if soi != [0xFF, 0xD8] {
@@ -165,9 +218,12 @@ fn jpeg_has_protected_app11(path: &Path) -> Result<bool> {
 
     loop {
         let mut byte = [0_u8; 1];
-        file.read_exact(&mut byte)?;
-        if byte[0] != 0xFF {
-            bail!("invalid JPEG marker stream while probing protected APP11 structure");
+        if in_scan {
+            // Scan bytes are opaque except for escaping and restart markers.
+            ensure!(file.skip_until(0xFF)? != 0, "Truncated JPEG scan");
+        } else {
+            file.read_exact(&mut byte)?;
+            ensure!(byte[0] == 0xFF, "Invalid JPEG marker before metadata");
         }
         let marker = loop {
             file.read_exact(&mut byte)?;
@@ -175,9 +231,22 @@ fn jpeg_has_protected_app11(path: &Path) -> Result<bool> {
                 break byte[0];
             }
         };
-        if marker == 0xD9 || marker == 0xDA {
-            return Ok(false);
+        if in_scan && matches!(marker, 0x00 | 0x01 | 0xD0..=0xD7) {
+            continue;
         }
+        if marker == 0xD9 {
+            let extended = xmp.extended_packet()?;
+            // The native JPEG writer requires primary XMP gain-map parameters
+            // to prove an MPF rewrite. ISO 21496-1 APP2 alone cannot supply
+            // that proof. Keep the normal byte-preserving archive route.
+            if rewriting_xmp && has_mpf && !has_packet && extended.is_none() {
+                return Err(rejected_xmp_rewrite(
+                    "MPF JPEG lacks primary XMP gain-map parameters for a verified rewrite. Media and sidecar retained",
+                ));
+            }
+            return Ok(extended.is_some_and(crate::metadata::xmp_references_manifest));
+        }
+        in_scan = matches!(marker, 0xDA | 0xDC);
         if marker == 0x00 || marker == 0xD8 {
             bail!("invalid JPEG marker while probing protected APP11 structure");
         }
@@ -192,15 +261,29 @@ fn jpeg_has_protected_app11(path: &Path) -> Result<bool> {
             bail!("invalid JPEG segment length while probing protected provenance");
         }
         let payload_len = segment_len - 2;
-        let end = file
-            .stream_position()?
-            .checked_add(payload_len)
-            .filter(|end| *end <= total_len)
-            .ok_or_else(|| anyhow::anyhow!("truncated JPEG APP11 probe segment"))?;
         if marker == 0xEB {
             return Ok(true);
         }
-        file.seek(SeekFrom::Start(end))?;
+        if matches!(marker, 0xE1 | 0xE2) {
+            // JPEG segments have a 16-bit size. Inspect only declared XMP,
+            // never marker-like strings inside compressed image data.
+            let mut payload = vec![0; usize::try_from(payload_len)?];
+            file.read_exact(&mut payload)?;
+            if marker == 0xE2
+                && crate::image_jpeg_analysis::strip_mpf_identifier(&payload).is_some()
+            {
+                has_mpf = true;
+            }
+            if let Some(packet) = xmp.standard_packet(&payload) {
+                has_packet = true;
+                if crate::metadata::xmp_references_manifest(packet) {
+                    return Ok(true);
+                }
+            }
+        } else {
+            let copied = std::io::copy(&mut file.by_ref().take(payload_len), &mut std::io::sink())?;
+            ensure!(copied == payload_len, "Truncated JPEG segment");
+        }
     }
 }
 
@@ -211,7 +294,7 @@ fn png_has_c2pa_chunk(path: &Path) -> Result<bool> {
     )?)
 }
 
-const C2PA_BMFF_UUID: [u8; 16] = [
+pub(crate) const C2PA_BMFF_UUID: [u8; 16] = [
     0xD8, 0xFE, 0xC3, 0xD6, 0x1B, 0x0E, 0x48, 0x3C, 0x92, 0x97, 0x58, 0x28, 0x87, 0x7E, 0xC4, 0x81,
 ];
 
@@ -286,20 +369,43 @@ pub(crate) fn check_mov_xmp_append(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn jxl_has_jumb(path: &Path) -> Result<bool> {
+    // A plain JUMBF marker is enough to refuse even a metadata-only
+    // fragment. Only ask the codestream walker about compressed boxes.
+    let mut compressed = false;
+    let plain = isobmff_has_top_level_marker(path, |kind, _, _, _| {
+        compressed |= kind == *b"brob";
+        kind == *b"jumb"
+    })?;
+    Ok(plain || (compressed && crate::image::static_payload::has_jxl_box(path, *b"jumb")?))
+}
+
 pub(crate) fn protected_container_reason(
     path: &Path,
     format: crate::image::format_detect::FormatKind,
 ) -> Result<Option<&'static str>> {
+    container_protection(path, format, false)
+}
+
+fn container_protection(
+    path: &Path,
+    format: crate::image::format_detect::FormatKind,
+    rewriting_xmp: bool,
+) -> Result<Option<&'static str>> {
     use crate::image::format_detect::FormatKind;
+    if matches!(
+        format,
+        FormatKind::Jpeg | FormatKind::Heic | FormatKind::Heif | FormatKind::Tiff
+    ) && let Some(reason) = reference_image_reason(path)?
+    {
+        return Ok(Some(reason));
+    }
     match format {
-        FormatKind::Jpeg if jpeg_has_protected_app11(path)? => {
-            Ok(Some("JPEG APP11 (JPEG XT/JUMBF-capable) segment"))
-        }
+        FormatKind::Jpeg if jpeg_has_protected_metadata(path, rewriting_xmp)? => Ok(Some(
+            "JPEG APP11 (JPEG XT/JUMBF-capable) segment or XMP provenance reference",
+        )),
         FormatKind::Png if png_has_c2pa_chunk(path)? => Ok(Some("PNG caBX provenance chunk")),
-        FormatKind::Jxl
-            if is_jxl_container(path)?
-                && isobmff_has_top_level_marker(path, |kind, _, _, _| kind == *b"jumb")? =>
-        {
+        FormatKind::Jxl if is_jxl_container(path)? && jxl_has_jumb(path)? => {
             Ok(Some("JPEG XL JUMBF provenance-capable box"))
         }
         FormatKind::Avif | FormatKind::Heic | FormatKind::Heif
@@ -307,13 +413,17 @@ pub(crate) fn protected_container_reason(
         {
             Ok(Some("C2PA ISO BMFF provenance UUID box"))
         }
-        FormatKind::WebP
-            if crate::image_formats::webp::contains_top_level_chunk(
-                &std::fs::read(path)?,
-                *b"C2PA",
-            )? =>
-        {
-            Ok(Some("WebP C2PA provenance chunk"))
+        FormatKind::WebP => {
+            let mut data = Vec::new();
+            crate::io_utils::open_regular_nofollow(path)?.read_to_end(&mut data)?;
+            Ok(
+                (crate::image_formats::webp::contains_top_level_chunk(&data, *b"C2PA")?
+                    || crate::image_formats::webp::has_xmp_provenance(&data)?)
+                .then_some("WebP C2PA chunk or XMP provenance"),
+            )
+        }
+        FormatKind::Tiff if crate::image_formats::tiff_family::is_dng_container(path)? => {
+            Ok(Some("DNG camera original"))
         }
         FormatKind::Tiff if crate::image_formats::tiff_family::contains_ifd_tag(path, 0xCD41)? => {
             Ok(Some("TIFF C2PA provenance tag"))
@@ -961,7 +1071,9 @@ $mm->{Pantry}{Struct}{History} //= { %{$mm->{History}}, Namespace => 'xmpMM' };
         let mut command = builder
             .tags_from_file(media_path)
             .arg("-struct")
-            .arg("-XMP:all")
+            // Copy to the original namespace. A bare Format can otherwise
+            // turn GDepth:Format into dc:format and lose the depth model.
+            .arg("-XMP:all>All:all")
             .arg("-n")
             .arg("-wm")
             .arg("cg")
@@ -1119,6 +1231,8 @@ $mm->{Pantry}{Struct}{History} //= { %{$mm->{History}}, Namespace => 'xmpMM' };
             bail!("modern-container filesystem metadata proof was partial");
         }
         crate::io_utils::sync_committed_file_and_parent(&staged_path)?;
+        // Recheck adjacent manifests after potentially expensive native work.
+        crate::metadata::find_xmp_sidecar(media_path)?;
         staged_path.persist(media_path).map_err(|error| {
             anyhow::anyhow!(
                 "failed to atomically commit native modern-container XMP merge: {}",
@@ -1137,43 +1251,76 @@ $mm->{Pantry}{Struct}{History} //= { %{$mm->{History}}, Namespace => 'xmpMM' };
         Ok(())
     }
 
-    /// Merge XMP metadata into a media file.
+    /// Resolve the local pair and reject protected inputs without starting a writer.
+    /// A successful plan never authorizes later publication or deletion.
     ///
     /// # Errors
-    /// Returns an error if merging fails.
-    pub fn merge_xmp(&self, xmp_path: &Path, media_path: &Path) -> Result<()> {
+    /// Returns an error if the input is ambiguous, invalid or protected.
+    pub fn plan_xmp(&self, xmp_path: &Path) -> Result<(Option<PathBuf>, String)> {
+        let plan = self.find_media_file(xmp_path)?;
+        if let Some(media) = &plan.0 {
+            Self::inspect_destination(media)?;
+            crate::metadata::validate_xmp_sidecar(xmp_path)?;
+        }
+        Ok(plan)
+    }
+
+    fn inspect_destination(media_path: &Path) -> Result<XmpWriter> {
+        use crate::format_detect::FormatKind;
+        // Direct callers may bypass find_media_file. Never infer that a
+        // detached manifest or ambiguous sidecar can be overwritten.
+        crate::metadata::find_xmp_sidecar(media_path)?;
         let format = crate::image::format_detect::detect_true_format(media_path).map_err(|error| {
             anyhow::anyhow!(
                 "refusing XMP merge because destination format cannot be proved for {}: {error}",
                 media_path.display()
             )
         })?;
-        if let Some(reason) = protected_container_reason(media_path, format)? {
+        if let Some(reason) = container_protection(media_path, format, true)? {
             return Err(rejected_xmp_rewrite(format!(
                 "Refusing XMP rewrite of protected {reason}. Media and sidecar retained"
             )));
         }
-        if Self::merge_jxl_xmp_overlay(xmp_path, media_path)? {
-            return Ok(());
-        }
-        if matches!(
-            format,
-            crate::image::format_detect::FormatKind::Jpeg
-                | crate::image::format_detect::FormatKind::Avif
-                | crate::image::format_detect::FormatKind::Heic
-                | crate::image::format_detect::FormatKind::Heif
-                | crate::image::format_detect::FormatKind::WebP
-                | crate::image::format_detect::FormatKind::Jp2
-        ) {
-            return Self::merge_modern_xmp_with_proof(xmp_path, media_path, format);
-        }
-        if xmp_rewrite_requires_immutable_container(format) {
-            if format == crate::format_detect::FormatKind::Unknown {
-                bail!("XMP destination format could not be proved");
+        let writer = match format {
+            FormatKind::Jxl if !is_jxl_container(media_path)? => {
+                return Err(rejected_xmp_rewrite(
+                    "Refusing XMP merge for raw JPEG XL codestream. Append-only metadata overlays require a JPEG XL container",
+                ));
             }
-            return Err(rejected_xmp_rewrite(format!(
-                "No verified XMP writer for {format:?}. Media and sidecar retained"
-            )));
+            FormatKind::Jxl => XmpWriter::JxlOverlay,
+            FormatKind::Jpeg
+            | FormatKind::Avif
+            | FormatKind::Heic
+            | FormatKind::Heif
+            | FormatKind::WebP
+            | FormatKind::Jp2 => XmpWriter::Native(format),
+            FormatKind::Unknown => bail!("XMP destination format could not be proved"),
+            _ if xmp_rewrite_requires_immutable_container(format) => {
+                return Err(rejected_xmp_rewrite(format!(
+                    "No verified XMP writer for {format:?}. Media and sidecar retained"
+                )));
+            }
+            _ => XmpWriter::Generic,
+        };
+        if crate::metadata::rewrite_references_manifest(media_path, format)? {
+            return Err(rejected_xmp_rewrite(
+                "Embedded XMP refers to provenance. Media and sidecar retained",
+            ));
+        }
+        Ok(writer)
+    }
+
+    /// Merge XMP metadata into a media file.
+    ///
+    /// # Errors
+    /// Returns an error if merging fails.
+    pub fn merge_xmp(&self, xmp_path: &Path, media_path: &Path) -> Result<()> {
+        match Self::inspect_destination(media_path)? {
+            XmpWriter::JxlOverlay => return Self::merge_jxl_xmp_overlay(xmp_path, media_path),
+            XmpWriter::Native(format) => {
+                return Self::merge_modern_xmp_with_proof(xmp_path, media_path, format);
+            }
+            XmpWriter::Generic => {}
         }
         crate::metadata::validate_xmp_sidecar(xmp_path)?;
         Self::check_exiftool()?;
@@ -1195,25 +1342,9 @@ $mm->{Pantry}{Struct}{History} //= { %{$mm->{History}}, Namespace => 'xmpMM' };
         }
     }
 
-    fn merge_jxl_xmp_overlay(xmp_path: &Path, media_path: &Path) -> Result<bool> {
+    fn merge_jxl_xmp_overlay(xmp_path: &Path, media_path: &Path) -> Result<()> {
         use crate::image::jxl_utils::JpegReconstructionEligibility;
         use crate::metadata::MetadataLayerOutcome;
-
-        let format =
-            crate::image::format_detect::detect_true_format(media_path).map_err(|error| {
-                anyhow::anyhow!(
-                    "failed to identify media before XMP merge for {}: {error}",
-                    media_path.display()
-                )
-            })?;
-        if format != crate::image::format_detect::FormatKind::Jxl {
-            return Ok(false);
-        }
-        if !is_jxl_container(media_path)? {
-            return Err(rejected_xmp_rewrite(
-                "Refusing XMP merge for raw JPEG XL codestream. Append-only metadata overlays require a JPEG XL container",
-            ));
-        }
 
         let eligibility = crate::image::jxl_utils::probe_jpeg_reconstruction_eligibility(
             media_path,
@@ -1262,7 +1393,7 @@ $mm->{Pantry}{Struct}{History} //= { %{$mm->{History}}, Namespace => 'xmpMM' };
                     media_path.display()
                 )
             );
-            return Ok(true);
+            return Ok(());
         }
 
         if let Some(baseline_jpeg) = baseline_jpeg.as_ref() {
@@ -1340,6 +1471,8 @@ $mm->{Pantry}{Struct}{History} //= { %{$mm->{History}}, Namespace => 'xmpMM' };
             .with_context(|| format!("failed to open staged JXL {}", staged_path.display()))?
             .sync_all()
             .with_context(|| format!("failed to flush staged JXL {}", staged_path.display()))?;
+        // Recheck adjacent manifests after potentially expensive native work.
+        crate::metadata::find_xmp_sidecar(media_path)?;
         staged_path.persist(media_path).map_err(|error| {
             anyhow::anyhow!(
                 "failed to atomically commit XMP overlay to {}: {}",
@@ -1369,7 +1502,7 @@ $mm->{Pantry}{Struct}{History} //= { %{$mm->{History}}, Namespace => 'xmpMM' };
                 media_path.display()
             )
         );
-        Ok(true)
+        Ok(())
     }
 
     fn merge_xmp_core(&self, xmp_path: &Path, media_path: &Path) -> Result<()> {
@@ -1886,6 +2019,8 @@ pub(crate) fn merge_selected_xmp(input: &Path, dest: &Path, xmp_path: &Path) -> 
             "copied-file destination changed before XMP publication"
         );
         crate::io_utils::sync_committed_file_and_parent(&staged)?;
+        crate::metadata::find_xmp_sidecar(input)?;
+        crate::metadata::find_xmp_sidecar(dest)?;
         staged.persist(dest).map_err(|error| error.error)?;
         crate::io_utils::sync_committed_file_and_parent(dest)?;
         Ok(())
@@ -2004,11 +2139,15 @@ mod tests {
             .expect_err("unclassified MPF JPEG must be retained rather than rewritten");
         assert!(error.to_string().contains("not a proven UltraHDR gain map"));
 
+        let temp = TempDir::new()?;
+        let media = temp.path().join("archive.jpg");
+        fs::write(&media, unproven_mpf)?;
+        assert!(!jpeg_has_protected_metadata(&media, false)?);
+        assert!(jpeg_has_protected_metadata(&media, true).is_err());
+
         if !ExiftoolBuilder::check_available() {
             return Ok(());
         }
-        let temp = TempDir::new()?;
-        let media = temp.path().join("archive.jpg");
         let sidecar = temp.path().join("archive.xmp");
         image::RgbImage::from_fn(24, 16, |x, y| {
             image::Rgb([
@@ -2457,6 +2596,109 @@ mod tests {
     }
 
     #[test]
+    fn embedded_provenance_blocks_rewrite_without_matching_a_title() -> Result<()> {
+        use crate::format_detect::FormatKind;
+        use crate::metadata::rewrite_references_manifest;
+        use std::io::Write;
+        let root = TempDir::new()?;
+        let png = root.path().join("scan.png");
+        let webp = root.path().join("scan.webp");
+        let declaration = br#"<x xmlns:p="http://purl.org/dc/terms/" p:provenance="ref"/>"#;
+        let title = br#"<x title="provenance"/>"#;
+        for (packet, expected) in [(title.as_slice(), false), (declaration.as_slice(), true)] {
+            let mut stream =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            stream.write_all(packet)?;
+            let mut text = b"iTXtXML:com.adobe.xmp\0\x01\0\0\0".to_vec();
+            text.extend(stream.finish()?);
+            let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+            for chunk in [b"sTER\x00".as_slice(), &text, b"IEND"] {
+                data.extend(u32::try_from(chunk.len() - 4)?.to_be_bytes());
+                data.extend(chunk);
+                data.extend(crc32fast::hash(chunk).to_be_bytes());
+            }
+            fs::write(&png, data)?;
+            assert_eq!(
+                rewrite_references_manifest(&png, FormatKind::Png)?,
+                expected
+            );
+
+            let mut data = crate::image_formats::webp::synthetic_two_frame_animated_webp_for_test();
+            data.extend(b"XMP ");
+            data.extend(u32::try_from(packet.len())?.to_le_bytes());
+            data.extend(packet);
+            if packet.len() % 2 == 1 {
+                data.push(0);
+            }
+            let size = u32::try_from(data.len() - 8)?;
+            data[4..8].copy_from_slice(&size.to_le_bytes());
+            fs::write(&webp, data)?;
+            assert_eq!(
+                protected_container_reason(&webp, FormatKind::WebP)?.is_some(),
+                expected
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn embedded_provenance_cannot_hide_under_later_jxl_overlays() -> Result<()> {
+        use crate::format_detect::FormatKind;
+        use crate::metadata::rewrite_references_manifest;
+        let root = TempDir::new()?;
+        let path = root.path().join("scan.jxl");
+        let xml = br#"<x xmlns:p="http://purl.org/dc/terms/" p:provenance="ref"/>"#;
+        // A complete Brotli uncompressed meta-block and final empty block.
+        let compressed = [b"brobxml \x0f\x1d\x80".as_slice(), xml, b"\x03"].concat();
+        let plain = [b"xml ".as_slice(), xml].concat();
+        for first in [plain.as_slice(), &compressed, b"xml <x/>", b"brobjumb\x00"] {
+            let mut bytes = crate::constants::JXL_CONTAINER_MAGIC.to_vec();
+            for body in [
+                b"jxlc\xff\x0a".as_slice(),
+                first,
+                b"xml <x title='provenance'/>",
+            ] {
+                bytes.extend(u32::try_from(body.len() + 4)?.to_be_bytes());
+                bytes.extend(body);
+            }
+            fs::write(&path, &bytes)?;
+            let probe = rewrite_references_manifest(&path, FormatKind::Jxl);
+            if first == b"xml <x/>" {
+                assert!(!probe?);
+            } else if first == b"brobjumb\x00" {
+                assert!(protected_container_reason(&path, FormatKind::Jxl)?.is_some());
+                assert!(probe.is_err());
+            } else {
+                assert!(probe.is_err_and(|e| e.to_string().contains("provenance")));
+            }
+            assert_eq!(fs::read(&path)?, bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn xmp_protection_follows_real_inter_scan_jpeg_markers() -> Result<()> {
+        let root = TempDir::new()?;
+        let file = root.path().join("progressive.jpg");
+        // Stuffed bytes, a restart and marker fill must not end the scan.
+        let scan = b"\xff\xd8\xff\xda\0\x02\x22\xff\0\xeb\xff\xd0\x11\xff";
+        let packet = br#"<x xmlns:p="http://purl.org/dc/terms/" p:provenance="ref"/>"#;
+        let payload = [b"http://ns.adobe.com/xap/1.0/\0".as_slice(), packet].concat();
+        for (tag, protected) in [(0xE1, true), (0xEB, true), (0xFE, false)] {
+            let mut data = scan.to_vec();
+            data.extend([0xFF, tag]);
+            data.extend(u16::try_from(payload.len() + 2)?.to_be_bytes());
+            data.extend(&payload);
+            data.extend([0xFF, 0xDA, 0, 2, 0x21, 0xFF, 0xD9]);
+            fs::write(&file, data)?;
+            assert_eq!(jpeg_has_protected_metadata(&file, false)?, protected);
+        }
+        fs::write(&file, scan)?;
+        assert!(jpeg_has_protected_metadata(&file, false).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn protected_container_markers_block_generic_metadata_rewrite() {
         use crate::image::format_detect::FormatKind;
 
@@ -2515,7 +2757,7 @@ mod tests {
         fs::write(&gif, b"GIF89a\x21\xFF\x0BC2PA_GIF\x01\x00\x00")
             .unwrap_or_else(|error| panic!("GIF fixture: {error}"));
 
-        assert!(jpeg_has_protected_app11(&jpeg).unwrap_or(false));
+        assert!(jpeg_has_protected_metadata(&jpeg, false).unwrap_or(false));
         assert!(png_has_c2pa_chunk(&png).unwrap_or(false));
         for (path, format) in [
             (&jxl, FormatKind::Jxl),

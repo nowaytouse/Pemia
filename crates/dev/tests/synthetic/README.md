@@ -12,6 +12,8 @@ PEMIA_SYNTHETIC_RUST=1 python3 -B -m unittest discover -s crates/dev/tests/synth
 
 To check a signed candidate, set `PEMIA_TEST_RESOURCES` to its `Contents/Resources` directory. For a focused run use `python3 -B crates/dev/tests/synthetic/rehearsal.py -v` or replace the file name with `images.py` or `video.py`. The Python runner uses the standard library. Provide the project media tools on PATH, including FFmpeg with x264, x265, SVT-AV1, libvpx, libvmaf and AudioToolbox, FFprobe, ImageMagick, ExifTool, the JPEG XL tools and WebP tools. AVIF, HEIF and Ultra HDR coverage depends on the corresponding encoders. Review skipped checks and tool availability before comparing results.
 
+The regular video repair test runs the launcher's database health check. It needs PostgreSQL server tools (`initdb`, `postgres`, `pg_isready` and `psql`) on PATH and the matching pgvector extension. It starts an empty cluster in a private temporary directory with a Unix socket and TCP disabled. It stops the server after the test. No running database or account configuration is needed.
+
 | Priority | Boundary | Expected evidence |
 | --- | --- | --- |
 | P0 | Restorable JPEG, PNG precision, HDR and alpha | Exact JPEG reconstruction, decoded sample controls and separate metadata verdicts. Unknown HDR equivalence cannot establish preservation. |

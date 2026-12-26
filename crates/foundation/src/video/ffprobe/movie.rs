@@ -8,6 +8,7 @@ pub(super) const EDIT: &str =
 pub(super) const AAC_TAIL: &str = "Variable timing and a shortened or padded AAC tail lack a verifiable presentation end. Original retained";
 const FRAGMENT: &str = "Fragmented movie or segment index cannot be verified. Original retained";
 const VIEWS: &str = "Movie contains stereo views, projections or linked layers. Original retained";
+const CREDENTIALS: &str = "Movie carries content credentials or JUMBF data. Original retained";
 const INVALID: &str =
     "Movie container is incomplete or exceeds verification limits. Original retained";
 
@@ -730,6 +731,21 @@ fn walk<R: Read + Seek>(
         pos += size;
         // Explicit parent-child pairs also bound recursion depth.
         let skip = match (&parent, &tag) {
+            (b"root", b"jumb") => return Ok(Some(CREDENTIALS)),
+            (b"root", b"uuid") => {
+                if pos - body < 16 {
+                    return Ok(Some(INVALID));
+                }
+                let mut uuid = [0; 16];
+                file.read_exact(&mut uuid)?;
+                if uuid == crate::xmp_merger::C2PA_BMFF_UUID {
+                    return Ok(Some(CREDENTIALS));
+                }
+                continue;
+            }
+            (b"stsd", b"av02" | b"au02") => {
+                return Ok(Some(super::EXPERIMENTAL_VIDEO));
+            }
             (b"root", b"mdat") => {
                 if sample
                     .as_ref()
@@ -1262,6 +1278,27 @@ mod tests {
             assert_eq!(inspect(&atom(tag, &[0; 82])), Some(INVALID));
             assert_eq!(check(&[0; 4]), Some(INVALID));
             assert_eq!(inspect(&padded(&atom(b"vexu", &[]))), Some(VIEWS));
+        }
+    }
+
+    #[test]
+    fn credential_and_experimental_markers_require_the_right_container_level() {
+        let uuid = crate::xmp_merger::C2PA_BMFF_UUID;
+        assert_eq!(check(&atom(b"uuid", &uuid)), Some(CREDENTIALS));
+        assert_eq!(check(&atom(b"jumb", b"")), Some(CREDENTIALS));
+        assert_eq!(check(&atom(b"uuid", &[0; 16])), None);
+        assert_eq!(check(&atom(b"uuid", &[0; 15])), Some(INVALID));
+        assert_eq!(check(&atom(b"mdat", &atom(b"uuid", &uuid))), None);
+        for tag in [b"av02", b"au02", b"vvc1", b"vvi1", b"vvs1", b"av01"] {
+            let mut data = atom(tag, &[0; 78]);
+            assert_eq!(check(&atom(b"free", &data)), None);
+            data = atom(b"stsd", &[1_u64.to_be_bytes().to_vec(), data].concat());
+            for parent in [b"stbl", b"minf", b"mdia", b"trak", b"moov"] {
+                data = atom(parent, &data);
+            }
+            let expected =
+                matches!(tag, b"av02" | b"au02").then_some(super::super::EXPERIMENTAL_VIDEO);
+            assert_eq!(check(&data), expected);
         }
     }
 

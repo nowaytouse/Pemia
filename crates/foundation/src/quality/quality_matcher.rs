@@ -1700,6 +1700,12 @@ fn calculate_confidence_v3(analysis: &QualityAnalysis) -> f64 {
 }
 
 fn parse_modern_codecs(codec_lower: &str) -> Option<SourceCodec> {
+    if crate::codecs::is_av2(codec_lower) {
+        return Some(SourceCodec::Av2);
+    }
+    if crate::codecs::is_vvc(codec_lower) {
+        return Some(SourceCodec::Vvc);
+    }
     if crate::constants::SIG_VVC
         .iter()
         .any(|&s| codec_lower.contains(s))
@@ -2266,10 +2272,8 @@ pub struct SkipDecision {
 pub fn should_skip_video_codec(codec_str: &str) -> SkipDecision {
     let codec = parse_source_codec(codec_str);
 
-    // Normal mode: skip all modern codecs (HEVC, AV1, VP9, VVC, AV2) — already
-    // modern, no need to process. Only when Apple-compat flag is on do we
-    // convert AV1/VP9/VVC/AV2 via should_skip_video_codec_apple_compat (skip HEVC
-    // only).
+    // Apple compatibility can request AV1, VP9 and VVC conversion.
+    // AV2 lacks a verified end-to-end delivery path in either mode.
     let should_skip = matches!(
         codec,
         SourceCodec::H265
@@ -2279,7 +2283,9 @@ pub fn should_skip_video_codec(codec_str: &str) -> SkipDecision {
             | SourceCodec::Av2
     );
 
-    let reason = if should_skip {
+    let reason = if codec == SourceCodec::Av2 {
+        crate::ffprobe::EXPERIMENTAL_VIDEO.to_owned()
+    } else if should_skip {
         let codec_name = match codec {
             SourceCodec::H265 => "H.265/HEVC",
             SourceCodec::Av1 => "AV1",
@@ -2333,6 +2339,9 @@ pub fn should_skip_video_codec(codec_str: &str) -> SkipDecision {
 pub fn should_skip_video_codec_apple_compat(codec_str: &str) -> SkipDecision {
     let codec = parse_source_codec(codec_str);
 
+    if codec == SourceCodec::Av2 {
+        return should_skip_video_codec(codec_str);
+    }
     let should_skip = matches!(codec, SourceCodec::H265);
 
     let reason = if should_skip {
@@ -2348,12 +2357,8 @@ pub fn should_skip_video_codec_apple_compat(codec_str: &str) -> SkipDecision {
     }
 }
 
-/// True only when we may keep best-effort HEVC/AV1 output on
-/// compression/quality failure.
-/// - Apple-incompatible (AV1, VP9, VVC, AV2): user still gets an importable
-///   file.
-/// - ProRes/DNxHD are NOT included: decision is strictly by SSIM and size
-///   balance.
+/// Classify the source separately from permission to keep a fallback.
+/// An incompatible source may also lack a verified delivery path.
 #[must_use]
 pub fn is_apple_incompatible_video_codec(codec_str: &str) -> bool {
     matches!(
@@ -2393,7 +2398,9 @@ pub struct AppleFallbackKeepRequest<'a> {
 
 #[must_use]
 pub fn should_keep_apple_fallback_hevc_output(request: AppleFallbackKeepRequest<'_>) -> bool {
-    if request.flags.context.ultimate_explore {
+    if request.flags.context.ultimate_explore
+        || parse_source_codec(request.codec_str) == SourceCodec::Av2
+    {
         return false;
     }
     // If the source is already Apple-native (like GIF), we never allow fallback to
@@ -2437,6 +2444,15 @@ mod apple_fallback_policy_tests {
                     ultimate_explore: false,
                 },
             },
+        }
+    }
+
+    #[test]
+    fn experimental_av2_never_qualifies_for_the_size_fallback() {
+        for codec in ["av2", "av02", "au02", "AVM", "libsvtav2"] {
+            let mut candidate = request(1, true);
+            candidate.codec_str = codec;
+            assert!(!should_keep_apple_fallback_hevc_output(candidate));
         }
     }
 
@@ -4014,7 +4030,7 @@ mod tests {
 }
 
 #[test]
-fn test_apple_compat_skip_hevc_only() {
+fn test_apple_compat_skip_hevc() {
     let hevc = should_skip_video_codec_apple_compat("hevc");
     assert!(
         hevc.should_skip,
@@ -4068,12 +4084,16 @@ fn test_apple_compat_convert_vvc() {
 }
 
 #[test]
-fn test_apple_compat_convert_av2() {
-    let av2 = should_skip_video_codec_apple_compat("av2");
-    assert!(
-        !av2.should_skip,
-        "AV2 should NOT be skipped in Apple compat mode"
-    );
+fn apple_compat_retains_experimental_av2_even_when_using_sample_entry_labels() {
+    for codec in ["av2", "AV02", "au02", "avm", "libsvtav2"] {
+        assert!(should_skip_video_codec(codec).should_skip);
+        let av2 = should_skip_video_codec_apple_compat(codec);
+        assert!(av2.should_skip && av2.reason.contains("AV2"));
+        assert_eq!(av2.codec, SourceCodec::Av2);
+    }
+    for codec in ["vvc1", "vvi1", "H.266"] {
+        assert!(!should_skip_video_codec_apple_compat(codec).should_skip);
+    }
 }
 
 #[test]
@@ -4169,7 +4189,9 @@ fn test_strict_apple_compat_routing() {
         ("av1", true, false),
         ("vvc", true, false),
         ("h266", true, false),
-        ("av2", true, false),
+        ("av2", true, true),
+        ("av02", true, true),
+        ("au02", true, true),
     ];
 
     for (codec, expected_normal, expected_apple) in test_cases {

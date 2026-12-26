@@ -288,6 +288,13 @@ suffix cannot be rediscovered as media by JXL scans, and it cannot expose a
 partially written final JXL. No source deletion is authorized by an unfinished
 overlay transaction.
 
+A `merge_xmp --dry-run` reports eligible pairs as `planned` and leaves
+`merged` at zero. The writer and staged readback run only during a real
+merge. A JPEG with MPF auxiliary data and no primary XMP cannot meet the
+current gain-map proof. Preserve it unchanged. For supported native merges,
+keep XMP namespaces distinct and verify existing GDepth data and calibration
+before applying ordinary sidecar precedence.
+
 ## Overlay lifecycle and parser bounds
 
 The overlay chain is deterministic: an overlay UUID is derived from the prior
@@ -355,6 +362,37 @@ JPEG XL `jumb`, the C2PA UUID box in AVIF/HEIF, a WebP `C2PA` RIFF chunk, TIFF
 tag 52545 (classic TIFF or BigTIFF), and the GIF `C2PA_GIF` application
 extension. Primary-image equality cannot prove that a wider cryptographic
 binding remains valid, so both media and sidecar are retained unchanged.
+
+### Detached provenance and linked originals
+
+[C2PA 2.5](https://spec.c2pa.org/specifications/specifications/2.5/specs/C2PA_Specification)
+allows a manifest at `frame.jpg.c2pa` or `frame.c2pa` for `frame.jpg`.
+Resolve candidate names with the XMP case and normalization
+rules. A dangling link or directory at either name also blocks delivery.
+Do not open the manifest or follow a URI in an XMP packet. Detect the
+`provenance` property in the Dublin Core Terms namespace independently of
+its prefix. A title containing that word alone is ordinary metadata.
+Inspect actual inter-scan JPEG markers. Assemble extended XMP by its declared
+byte offsets within the preview budget. Missing or overlapping pieces,
+mixed identifiers and inconsistent lengths require retention.
+Inspect existing XMP on the destination as well as the incoming sidecar.
+For JXL this includes earlier XML boxes, compressed XML and compressed
+JUMBF. An ordinary later overlay cannot clear a binding on the original.
+Use the same PNG text budget for compressed XML and inspect only WebP
+XMP chunks. For TIFF, HEIF, AVIF and JPEG 2000, the metadata reader
+must complete within the preview budget before rewriting.
+A read-only identity preview grants no authority to write. Recheck companions
+at publication and validate the original sidecar identity and digest again
+before cleanup. Keep the pair if ownership or evidence changes.
+
+On macOS 27 or later with SDK 27 or later, use
+[PHReferenceImageInfo](https://developer.apple.com/documentation/photos/phreferenceimageinfo)
+on the local file. A positive result blocks ordinary rewriting and
+single-resource delivery. Preserve the [original and linked data](https://security.apple.com/blog/apple-reference-image/).
+This check does not develop the reference, contact a certification service,
+or verify a signature. Older systems and SDKs have no native evidence.
+Existing RAW, structure, and sidecar checks still apply. Neither a negative
+result nor a missing marker proves that a derivative preserves credentials.
 
 ## Historical JPEG restoration safety contract
 

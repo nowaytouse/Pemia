@@ -11,6 +11,7 @@ pub(super) struct DirectoryView {
     candidates: BTreeMap<String, Vec<PathBuf>>,
     aae_candidates: BTreeMap<String, Vec<PathBuf>>,
     shared_xmp: BTreeSet<String>,
+    manifests: BTreeSet<String>,
 }
 
 impl XmpSidecarIndex {
@@ -66,6 +67,9 @@ impl XmpSidecarIndex {
         let parent = crate::media_conversion_gate::path_parent_or_dot(src);
         let view = self.checked_directory(parent, false)?;
         let (stem, full_name) = super::xmp_source_names(src)?;
+        if view.manifests.contains(&stem) || view.manifests.contains(&full_name) {
+            return Err(super::external_manifest());
+        }
         let mut selected: Option<PathBuf> = None;
         for name in [&stem, &full_name] {
             for candidate in view.candidates.get(name).into_iter().flatten() {
@@ -218,6 +222,7 @@ impl DirectoryView {
         let mut names = BTreeSet::new();
         let mut candidates: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
         let mut aae_candidates = BTreeMap::<String, Vec<PathBuf>>::new();
+        let mut manifests = BTreeSet::new();
         for entry in fs::read_dir(parent)? {
             let entry = entry?;
             let path = entry.path();
@@ -229,6 +234,9 @@ impl DirectoryView {
                 if let Some(key) = super::xmp_candidate_key(&path) {
                     candidates.entry(key).or_default().push(path);
                 }
+            } else if let Some(key) = super::manifest_key(&path) {
+                names.insert(entry.file_name());
+                manifests.insert(key);
             } else if include_aae && let Some(key) = super::aae_candidate_key(&path) {
                 names.insert(entry.file_name());
                 aae_candidates.entry(key).or_default().push(path);
@@ -243,6 +251,7 @@ impl DirectoryView {
                 let path = PathBuf::from(entry.file_name());
                 if super::xmp_candidate_key(&path).is_some()
                     || super::aae_candidate_key(&path).is_some()
+                    || super::manifest_key(&path).is_some()
                 {
                     continue;
                 }
@@ -287,6 +296,7 @@ impl DirectoryView {
             candidates,
             aae_candidates,
             shared_xmp,
+            manifests,
         })
     }
 }
@@ -404,6 +414,49 @@ mod tests {
             "XMP lookup 256 siblings: live={live_elapsed:?}, indexed={:?}",
             started.elapsed()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn detached_manifest_blocks_live_indexed_and_last_minute_cleanup() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let media = tmp.path().join("Épisode.jpg");
+        fs::write(&media, b"synthetic")?;
+        fs::write(tmp.path().join("other.c2pa"), b"unrelated")?;
+        for name in ["e\u{301}pisode.C2PA", "Épisode.jpg.c2pa"] {
+            let path = tmp.path().join(name);
+            let before = XmpSidecarIndex::capture(std::slice::from_ref(&media))?;
+            assert!(before.find(&media)?.is_none());
+            fs::write(&path, b"declaration only")?;
+            assert!(before.verify_unchanged().is_err());
+            let index = XmpSidecarIndex::capture_xmp_and_aae(std::slice::from_ref(&media))?;
+            assert!(index.find(&media).is_err());
+            assert!(index.find_exclusive(&media).is_err());
+            assert!(crate::metadata::find_xmp_sidecar(&media).is_err());
+            assert!(crate::metadata::standalone_delivery_xmp(&media).is_err());
+            for (result, recoverable) in [
+                (crate::metadata::preflight_sidecars(&media), true),
+                (crate::metadata::find_xmp_and_aae(&media), false),
+            ] {
+                let Err(error) = result else {
+                    return Err(io::Error::other("manifest did not block delivery"));
+                };
+                let wrapped = crate::UnifiedError::verification_io_error(error.into());
+                assert_eq!(
+                    crate::UnifiedError::from(wrapped).is_recoverable(),
+                    recoverable
+                );
+            }
+            fs::remove_file(&path)?;
+            assert!(index.verify_unchanged().is_err());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("missing", tmp.path().join("Épisode.c2pa"))?;
+            assert!(crate::metadata::find_xmp_and_aae(&media).is_err());
+            let index = XmpSidecarIndex::capture(std::slice::from_ref(&media))?;
+            assert!(index.find(&media).is_err());
+        }
         Ok(())
     }
 

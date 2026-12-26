@@ -426,6 +426,14 @@ impl crate::XmpMerger {
         }
         let changes = original != block;
         if changes
+            && !original.is_empty()
+            && super::xmp_references_manifest(visible_xml(original, source)?)
+        {
+            return Err(io::Error::other(
+                "GIF XMP refers to provenance. Original retained",
+            ));
+        }
+        if changes
             && crate::image_formats::gif::has_c2pa_application_extension(&media)
                 .map_err(io::Error::other)?
         {

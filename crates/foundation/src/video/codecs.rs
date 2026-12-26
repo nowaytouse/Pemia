@@ -52,6 +52,20 @@ pub enum DetectedCodec {
     Unknown(String),
 }
 
+// Exact decoder labels and ISO sample entries, not titles, suffixes or
+// compatible brands. AV2 entries follow the 2026-12-21 AOM binding draft.
+pub(crate) fn is_av2(label: &str) -> bool {
+    ["av2", "avm", "av02", "au02", "svt-av2", "libsvtav2"]
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(label))
+}
+
+pub(crate) fn is_vvc(label: &str) -> bool {
+    ["vvc", "h266", "h.266", "libvvenc", "vvc1", "vvi1", "vvs1"]
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(label))
+}
+
 impl DetectedCodec {
     #[must_use]
     pub fn from_ffprobe(codec_name: &str) -> Self {
@@ -67,7 +81,8 @@ impl DetectedCodec {
             | crate::constants::ENCODER_AOM_AV1
             | crate::constants::ENCODER_SVT_AV1 => Self::AV1,
             crate::constants::CODEC_VP9 | crate::constants::ENCODER_VP9 => Self::VP9,
-            "vvc" | "h266" | "libvvenc" => Self::VVC,
+            name if is_av2(name) => Self::AV2,
+            name if is_vvc(name) => Self::VVC,
             crate::constants::CODEC_H264
             | crate::constants::CODEC_AVC
             | crate::constants::ENCODER_X264 => Self::H264,
@@ -184,7 +199,14 @@ pub fn get_codec_info(codec_name: &str) -> CodecInfo {
             is_lossless: false,
             typical_extension: "mp4".to_string(),
         },
-        "vvc" | "h266" | "libvvenc" => CodecInfo {
+        name if is_av2(name) => CodecInfo {
+            name: "AV2".to_string(),
+            long_name: "AOMedia Video 2 (experimental source)".to_string(),
+            category: CodecCategory::Delivery,
+            is_lossless: false,
+            typical_extension: "mp4".to_string(),
+        },
+        name if is_vvc(name) => CodecInfo {
             name: "H.266".to_string(),
             long_name: "H.266 / VVC".to_string(),
             category: CodecCategory::Delivery,
@@ -365,6 +387,29 @@ mod tests {
         let info = get_codec_info("unknown_codec");
         assert_eq!(info.name, "Unknown");
         assert_eq!(info.category, CodecCategory::Unknown);
+    }
+
+    #[test]
+    fn experimental_codec_labels_are_consistent_and_do_not_enable_delivery() {
+        use crate::conversion_types::SelectedCodec;
+        use crate::video_detection::DetectedCodec as Source;
+        for tag in ["av2", "AV02", "au02", "avm"] {
+            assert_eq!(DetectedCodec::from_ffprobe(tag), DetectedCodec::AV2);
+            assert_eq!(Source::from_ffprobe(tag), Source::AV2);
+            assert_eq!(get_codec_info(tag).name, "AV2");
+            assert!(SelectedCodec::parse_cli_label(tag).is_err());
+        }
+        for tag in ["VVC", "h266", "H.266", "vvc1", "vvi1", "vvs1"] {
+            assert_eq!(DetectedCodec::from_ffprobe(tag), DetectedCodec::VVC);
+            assert_eq!(Source::from_ffprobe(tag), Source::VVC);
+            assert_eq!(get_codec_info(tag).name, "H.266");
+            assert!(SelectedCodec::parse_cli_label(tag).is_err());
+        }
+        for tag in ["av1", "av01", "not-av2", "av02extra", "avmjpeg", "hev1"] {
+            assert!(!is_av2(tag) && !is_vvc(tag));
+        }
+        assert!(SelectedCodec::Av2.video_encoder().is_none());
+        assert!(SelectedCodec::Vvc.video_encoder().is_none());
     }
 
     #[test]

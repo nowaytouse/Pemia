@@ -34,6 +34,11 @@ pub(super) fn declares_gain_map(xmp: &[u8]) -> bool {
 }
 
 pub(super) fn xmp_without_gain_map(xmp: &[u8]) -> Option<&'static str> {
+    if crate::metadata::xmp_references_manifest(xmp) {
+        return Some(
+            "XMP refers to provenance that may bind the original bytes. Original retained",
+        );
+    }
     let text = String::from_utf8_lossy(xmp);
     if [
         "http://ns.google.com/photos/1.0/panorama/",
@@ -131,7 +136,7 @@ pub fn advanced_jxl_retention(source: &Path) -> Result<Option<&'static str>> {
 }
 
 fn adjacent_reason(source: &Path) -> Result<Option<&'static str>> {
-    let adjacent = crate::metadata::find_xmp_and_aae(source)?;
+    let adjacent = crate::metadata::preflight_sidecars(source)?;
     if adjacent.aae.is_some() {
         return Ok(Some(
             "Apple edit records require the original asset. Original retained",
@@ -166,6 +171,11 @@ pub fn jxl_retention(path: &Path) -> Result<Option<&'static str>> {
 
 fn retention(path: &Path, jxl: bool) -> Result<Option<&'static str>> {
     let kind = detect_true_format(path)?;
+    if kind == FormatKind::Jpeg
+        && let Some(reason) = crate::xmp_merger::reference_image_reason(path)?
+    {
+        return Ok(Some(reason));
+    }
     if matches!(
         kind,
         FormatKind::Png
@@ -174,11 +184,9 @@ fn retention(path: &Path, jxl: bool) -> Result<Option<&'static str>> {
             | FormatKind::Heif
             | FormatKind::Avif
             | FormatKind::Gif
-    ) && crate::xmp_merger::protected_container_reason(path, kind)?.is_some()
+    ) && let Some(reason) = crate::xmp_merger::protected_container_reason(path, kind)?
     {
-        return Ok(Some(
-            "Content credentials or protected container extensions. Original retained",
-        ));
+        return Ok(Some(reason));
     }
     match kind {
         FormatKind::Jpeg => Ok(super::image_jpeg_analysis::presentation_reason(

@@ -1707,6 +1707,11 @@ pub(crate) enum MetadataOwnership {
 }
 
 pub(crate) const XMP_OVERLAY_MAX_BYTES: u64 = 100 * 1024 * 1024;
+
+pub(crate) fn xmp_references_manifest(packet: &[u8]) -> bool {
+    xmp_preview::references_manifest(packet)
+}
+
 /// Whole-input budget for read-only XMP previews, also enforced for a single packet.
 pub const MAX_XMP_PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
 const XMP_OVERLAY_MAX_DEPTH: usize = 256;
@@ -1875,6 +1880,13 @@ fn djxl_version_for_overlay_audit() -> String {
 }
 
 fn validate_appendable_jxl_container(path: &Path) -> io::Result<AppendableJxlContainer> {
+    inspect_jxl_container(path, |_, _| Ok(()))
+}
+
+fn inspect_jxl_container(
+    path: &Path,
+    mut inspect: impl FnMut([u8; 4], JxlBoxSpan) -> io::Result<()>,
+) -> io::Result<AppendableJxlContainer> {
     let total_size = std::fs::metadata(path)?.len();
     let mut file = std::fs::File::open(path)?;
     let mut magic = [0_u8; 12];
@@ -1957,6 +1969,7 @@ fn validate_appendable_jxl_container(path: &Path) -> io::Result<AppendableJxlCon
             payload_size: box_size - prefix,
             compressed,
         };
+        inspect(kind, span)?;
         if kind == *b"xml " {
             xml_box_count = xml_box_count
                 .checked_add(1)
@@ -2056,15 +2069,27 @@ pub(crate) fn append_gain_map_to_jxl(dst: &Path, bundle: &[u8]) -> io::Result<()
 
 // A brob-wrapped XML packet is the same carrier as plain XML. Never rewrite its JBRD-owned bytes.
 fn jxl_xml_hash(path: &Path, packet: JxlBoxSpan) -> io::Result<String> {
-    use brotli_decompressor::{BrotliDecompressStream, BrotliResult, BrotliState, StandardAlloc};
     if !packet.compressed {
         return blake3_file_span(path, packet.payload_offset, packet.payload_size);
     }
-    let mut file = std::fs::File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    read_compressed_xml(path, packet, XMP_OVERLAY_MAX_BYTES, |chunk| {
+        hasher.update(chunk);
+    })?;
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+fn read_compressed_xml(
+    path: &Path,
+    packet: JxlBoxSpan,
+    limit: u64,
+    mut consume: impl FnMut(&[u8]),
+) -> io::Result<()> {
+    use brotli_decompressor::{BrotliDecompressStream, BrotliResult, BrotliState, StandardAlloc};
+    let mut file = crate::io_utils::open_regular_nofollow(path)?;
     file.seek(SeekFrom::Start(packet.payload_offset))?;
     let mut input = file.take(packet.payload_size);
     let mut state = BrotliState::new_strict(StandardAlloc {}, StandardAlloc {}, StandardAlloc {});
-    let mut hasher = blake3::Hasher::new();
     let (mut buffer, mut decoded) = ([0u8; 16384], [0u8; 16384]);
     let (mut available, mut offset, mut total) = (0, 0, 0);
     loop {
@@ -2087,21 +2112,61 @@ fn jxl_xml_hash(path: &Path, packet: JxlBoxSpan) -> io::Result<String> {
             &mut total,
             &mut state,
         );
-        if total as u64 > XMP_OVERLAY_MAX_BYTES {
+        if total as u64 > limit {
             return Err(io::Error::other(
                 "Decoded JXL XMP exceeds the archive safety limit",
             ));
         }
-        hasher.update(&decoded[..written]);
+        consume(&decoded[..written]);
         match result {
-            BrotliResult::ResultSuccess if available == 0 && input.limit() == 0 => {
-                return Ok(hasher.finalize().to_hex().to_string());
-            }
+            BrotliResult::ResultSuccess if available == 0 && input.limit() == 0 => return Ok(()),
             BrotliResult::NeedsMoreInput if input.limit() > 0 => {}
             BrotliResult::NeedsMoreOutput if written > 0 => {}
             _ => return Err(io::Error::other("Invalid or incomplete compressed JXL XMP")),
         }
     }
+}
+
+// An earlier packet can still bind the original, even when a later overlay
+// supplies the XMP normally shown by readers. Check before stage creation.
+fn validate_jxl_rewrite(path: &Path) -> io::Result<AppendableJxlContainer> {
+    let mut remaining = XMP_OVERLAY_MAX_BYTES;
+    let mut packets = 0;
+    inspect_jxl_container(path, |kind, span| {
+        if kind == *b"jumb" {
+            return Err(io::Error::other("JXL JUMBF data. Original retained"));
+        }
+        if kind != *b"xml " {
+            return Ok(());
+        }
+        packets += 1;
+        if packets > JXL_APPEND_MAX_XML_BOXES || span.payload_size > XMP_OVERLAY_MAX_BYTES {
+            return Err(io::Error::other("JXL XMP exceeds the inspection budget"));
+        }
+        let mut xml = Vec::new();
+        if span.compressed {
+            read_compressed_xml(path, span, remaining, |chunk| xml.extend_from_slice(chunk))?;
+        } else {
+            if span.payload_size > remaining {
+                return Err(io::Error::other("JXL XMP exceeds the inspection budget"));
+            }
+            let mut file = crate::io_utils::open_regular_nofollow(path)?;
+            file.seek(SeekFrom::Start(span.payload_offset))?;
+            if file.take(span.payload_size).read_to_end(&mut xml)? as u64 != span.payload_size {
+                return Err(io::Error::other("Truncated JXL XML packet"));
+            }
+        }
+        remaining -= xml.len() as u64;
+        if xmp_references_manifest(&xml) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                crate::UnifiedError::analysis_error(
+                    "JXL XMP refers to provenance. Original and sidecar retained",
+                ),
+            ));
+        }
+        Ok(())
+    })
 }
 
 fn jxl_last_xml_payload_matches(
@@ -2203,7 +2268,7 @@ fn validate_xmp_events(
     path: &Path,
     preview: Option<xmp_preview::Encoding>,
 ) -> io::Result<()> {
-    let mut reader = quick_xml::Reader::from_reader(input);
+    let mut reader = quick_xml::reader::NsReader::from_reader(input);
     reader.config_mut().check_comments = preview.is_some();
     let mut version = quick_xml::XmlVersion::Implicit1_0;
     let mut buffer = Vec::new();
@@ -2216,6 +2281,15 @@ fn validate_xmp_events(
             xmp_preview::validate_event(event, depth, event_count, encoding, &mut version)?;
         }
         match event {
+            Ok(
+                quick_xml::events::Event::Start(ref element)
+                | quick_xml::events::Event::Empty(ref element),
+            ) if preview.is_none() && xmp_preview::declares_provenance(&reader, element) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "XMP provenance may bind external credentials. Original and sidecar retained",
+                ));
+            }
             Ok(quick_xml::events::Event::Start(_)) => {
                 if depth >= XMP_OVERLAY_MAX_DEPTH {
                     return Err(io::Error::new(
@@ -2284,7 +2358,8 @@ fn validate_xmp_events(
     Ok(())
 }
 
-/// Validate that a sidecar is one non-empty, balanced XML document.
+/// Check a sidecar before merge or cleanup. A reference to an external
+/// provenance record requires independent custody of the original files.
 ///
 /// # Errors
 /// Returns an error for non-files, empty payloads, malformed XML, or I/O
@@ -2470,7 +2545,7 @@ pub(crate) fn append_effort_xmp_overlay(
 fn append_xmp_overlay(xmp_path: &Path, dst: &Path, effort_hash: Option<&str>) -> io::Result<bool> {
     let xmp_path = require_regular_sidecar(xmp_path.to_path_buf(), "XMP")?;
     let source_identity = jxl_file_identity(dst)?;
-    let container = validate_appendable_jxl_container(dst)?;
+    let container = validate_jxl_rewrite(dst)?;
     let mut xmp = std::fs::File::open(&xmp_path)?;
     let payload_size = validate_xmp_document(&mut xmp, &xmp_path)?;
     if jxl_last_xml_payload_matches(dst, &container, &mut xmp, payload_size)? {
@@ -4192,6 +4267,45 @@ fn read_binary_xmp(command: &mut std::process::Command, length: u64) -> io::Resu
     })
 }
 
+// The conversion policy may legitimately allow editing some special media.
+// Refuse only a provenance reference or a packet we cannot inspect safely.
+// Avoid spawning a metadata reader on the ordinary image classification path.
+pub(crate) fn rewrite_references_manifest(
+    path: &Path,
+    format: crate::format_detect::FormatKind,
+) -> anyhow::Result<bool> {
+    use crate::format_detect::FormatKind;
+    match format {
+        FormatKind::Png => Ok(crate::image::png_validation::has_xmp_provenance(path)?),
+        FormatKind::Jxl => {
+            validate_jxl_rewrite(path)?;
+            Ok(false)
+        }
+        FormatKind::Tiff if !crate::image_formats::tiff_family::contains_ifd_tag(path, 700)? => {
+            Ok(false)
+        }
+        FormatKind::Heic
+        | FormatKind::Heif
+        | FormatKind::Avif
+        | FormatKind::Jp2
+        | FormatKind::Tiff => {
+            let mut command = crate::ExiftoolBuilder::new()
+                .arg("-a")
+                .arg("-b")
+                .arg("-XMP")
+                .input(path)
+                .build();
+            let xml = read_binary_xmp(&mut command, MAX_XMP_PREVIEW_BYTES)?;
+            anyhow::ensure!(
+                xml.len() as u64 <= MAX_XMP_PREVIEW_BYTES,
+                "Embedded XMP exceeds the inspection budget"
+            );
+            Ok(xmp_references_manifest(&xml))
+        }
+        _ => Ok(false),
+    }
+}
+
 // Never borrow the destination's .xmp name, even for a temporary file.
 fn try_merge_xmp_exiv2(xmp_path: &Path, dst: &Path) -> io::Result<()> {
     let mut packet = crate::io_utils::open_regular_nofollow(xmp_path)?;
@@ -4247,7 +4361,8 @@ fn exiv2_xmp_fallback_allowed(dst: &Path) -> io::Result<bool> {
         !crate::xmp_merger::xmp_rewrite_requires_immutable_container(format)
             && crate::xmp_merger::protected_container_reason(dst, format)
                 .map_err(io::Error::other)?
-                .is_none(),
+                .is_none()
+            && !rewrite_references_manifest(dst, format).map_err(io::Error::other)?,
     )
 }
 
@@ -4368,9 +4483,44 @@ fn xmp_candidate_matches_source(path: &Path, stem: &str, full_name: &str) -> boo
 }
 
 pub(crate) fn xmp_candidate_key(path: &Path) -> Option<String> {
+    companion_key(path, "xmp")
+}
+
+fn manifest_key(path: &Path) -> Option<String> {
+    companion_key(path, "c2pa")
+}
+
+#[derive(Debug)]
+struct DetachedManifest;
+
+impl std::fmt::Display for DetachedManifest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("An adjacent C2PA manifest may bind the original bytes. Keep the original and companions together")
+    }
+}
+
+impl std::error::Error for DetachedManifest {}
+
+fn external_manifest() -> io::Error {
+    io::Error::other(DetachedManifest)
+}
+
+// A refusal before conversion may be counted as one failed input. The same
+// discovery during publication or deletion must still stop the operation.
+pub(crate) fn preflight_sidecars(src: &Path) -> io::Result<AdjacentSidecars> {
+    find_xmp_and_aae(src).map_err(|err| match err.downcast::<DetachedManifest>() {
+        Ok(reason) => io::Error::new(
+            io::ErrorKind::InvalidData,
+            crate::UnifiedError::analysis_error(reason.to_string()),
+        ),
+        Err(other) => other,
+    })
+}
+
+fn companion_key(path: &Path, extension: &str) -> Option<String> {
     if !path
         .extension()
-        .is_some_and(|value| value.eq_ignore_ascii_case("xmp"))
+        .is_some_and(|value| value.eq_ignore_ascii_case(extension))
     {
         return None;
     }
@@ -4486,6 +4636,14 @@ fn scan_adjacent_sidecars(
             continue;
         }
         let name = Path::new(&name);
+        // Detached manifests are not XMP. Neither a bare-stem nor a compound
+        // match can authorize editing, independent import or deletion. A
+        // directory or a dangling link is unresolved evidence too.
+        if let Some((stem, full)) = &xmp_names
+            && manifest_key(name).is_some_and(|key| key == *stem || key == *full)
+        {
+            return Err(external_manifest());
+        }
         let (slot, label) = if xmp_names
             .as_ref()
             .is_some_and(|(stem, full)| xmp_candidate_matches_source(name, stem, full))

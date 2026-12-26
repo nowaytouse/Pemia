@@ -30,6 +30,14 @@ private struct ImportResource: Codable {
         options.shouldMoveFile = false
         options.originalFilename = originalFilename
         let file = URL(fileURLWithPath: path)
+        #if compiler(>=6.4)
+        // This protocol has no signed reference relationship. Do not
+        // silently import only the display resource or request verification.
+        if #available(macOS 27.0, *), kind == "photo" || kind == "alternatePhoto",
+           PHReferenceImageInfo(fileURL: file).imageContainsReferenceImageData {
+            throw failure("Apple Reference Image requires its original and linked resources")
+        }
+        #endif
         let gifFile = file.pathExtension.lowercased() == "gif"
         let gifName = (originalFilename as NSString).pathExtension.lowercased() == "gif"
         let movFile = file.pathExtension.lowercased() == "mov"
@@ -129,15 +137,35 @@ private func matchesLiveMovie(_ url: URL, identifier: UUID) async throws -> Bool
         let reader = try AVAssetReader(asset: movie)
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
         guard reader.canAdd(output) else { return false }
-        let groups = reader.outputMetadataProvider(for: output)
-        try reader.start()
-        while let group = try await groups.next() {
-            if let item = group.items.first(where: { $0.identifier == stillTime }) {
-                let start = group.timeRange.start
-                return try await item.load(.numberValue) != nil && start.isNumeric && duration.isNumeric
-                    && start >= .zero && start < duration
-            }
+        func inspect(_ group: AVTimedMetadataGroup) async throws -> Bool? {
+            guard let item = group.items.first(where: { $0.identifier == stillTime }) else { return nil }
+            let start = group.timeRange.start
+            return try await item.load(.numberValue) != nil && start.isNumeric && duration.isNumeric
+                && start >= .zero && start < duration
         }
+        @available(macOS, deprecated: 27.0)
+        func readLegacyGroups() async throws -> Bool? {
+            reader.add(output)
+            let groups = AVAssetReaderOutputMetadataAdaptor(assetReaderTrackOutput: output)
+            guard reader.startReading() else { return false }
+            while let group = groups.nextTimedMetadataGroup() {
+                if let valid = try await inspect(group) { return valid }
+            }
+            return reader.status == .completed ? nil : false
+        }
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            let groups = reader.outputMetadataProvider(for: output)
+            try reader.start()
+            while let group = try await groups.next() {
+                if let valid = try await inspect(group) { return valid }
+            }
+        } else if let valid = try await readLegacyGroups() {
+            return valid
+        }
+        #else
+        if let valid = try await readLegacyGroups() { return valid }
+        #endif
     }
     return false
 }
@@ -609,21 +637,36 @@ private struct AACPlayback: Equatable {
         reader.timeRange = audio.range
         let output = AVAssetReaderTrackOutput(track: sound, outputSettings: nil)
         guard reader.canAdd(output) else { throw failure("Unsupported audio") }
-        let buffers = reader.outputProvider(for: output)
-        try reader.start()
         var next = audio.range.start
-        while let sample = try await buffers.next() {
-            try sample.withUnsafeSampleBuffer { buffer in
-                // Empty end markers carry no samples. Priming packets can be fully trimmed.
-                if buffer.numSamples == 0 && buffer.duration == .zero { return }
-                let span = buffer.outputDuration
-                guard buffer.numSamples > 0, span.isNumeric, span >= .zero,
-                      buffer.outputPresentationTimeStamp == next else {
-                    throw failure("Discontinuous AAC playback")
-                }
-                next = next + span
+        func inspect(_ buffer: CMSampleBuffer) throws {
+            // Empty end markers carry no samples. Priming packets can be fully trimmed.
+            if buffer.numSamples == 0 && buffer.duration == .zero { return }
+            let span = buffer.outputDuration
+            guard buffer.numSamples > 0, span.isNumeric, span >= .zero,
+                  buffer.outputPresentationTimeStamp == next else {
+                throw failure("Discontinuous AAC playback")
             }
+            next = next + span
         }
+        @available(macOS, deprecated: 27.0)
+        func readLegacyBuffers() throws {
+            reader.add(output)
+            guard reader.startReading() else { throw failure("Cannot read AAC samples") }
+            while let buffer = output.copyNextSampleBuffer() { try inspect(buffer) }
+        }
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            let buffers = reader.outputProvider(for: output)
+            try reader.start()
+            while let sample = try await buffers.next() {
+                try sample.withUnsafeSampleBuffer { buffer in try inspect(buffer) }
+            }
+        } else {
+            try readLegacyBuffers()
+        }
+        #else
+        try readLegacyBuffers()
+        #endif
         guard reader.status == .completed, next == audio.range.end else {
             throw failure("Incomplete AAC playback")
         }

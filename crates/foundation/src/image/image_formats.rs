@@ -17,7 +17,8 @@ pub fn original_archive_reason(
 
     let format = detect_true_format(path)?;
     if format == FormatKind::Jpeg {
-        return Ok(None);
+        return crate::xmp_merger::reference_image_reason(path)
+            .map_err(|error| ImgQualityError::AnalysisError(error.to_string()));
     }
     if let Some(reason) = crate::xmp_merger::protected_container_reason(path, format)
         .map_err(|error| ImgQualityError::AnalysisError(error.to_string()))?
@@ -230,6 +231,12 @@ pub mod webp {
             duplicate || blake3::hash(chunk.payload).to_hex().as_str() != digest
         })?;
         Ok(found && !conflict)
+    }
+
+    pub(crate) fn has_xmp_provenance(data: &[u8]) -> Result<bool> {
+        any_chunk(data, |chunk| {
+            chunk.id == *b"XMP " && crate::metadata::xmp_references_manifest(chunk.payload)
+        })
     }
 
     pub(crate) fn xmp_reason(data: &[u8]) -> Result<Option<&'static str>> {

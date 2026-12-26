@@ -3,6 +3,7 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
     for variable in ["DOCS_RS", "MFB_HOME_ROOT", "HOME", "SDKROOT"] {
         println!("cargo:rerun-if-env-changed={variable}");
     }
+    println!("cargo:rustc-check-cfg=cfg(pemia_reference_image)");
     // Match libheif-sys's documentation-only build: no native linking or media I/O.
     if std::env::var_os("DOCS_RS").is_some() {
         return Ok(());
@@ -14,6 +15,9 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
             .atleast_version("1.23.5")
             .cargo_metadata(false)
             .probe("libheif")?;
+    }
+    if std::env::var("CARGO_CFG_TARGET_OS")? == "macos" {
+        build_reference_probe()?;
     }
     // macOS Homebrew and Linker Workarounds
     if cfg!(target_os = "macos") {
@@ -89,5 +93,85 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
             println!("cargo:rustc-link-search=native={}", out_dir.display());
         }
     }
+    Ok(())
+}
+
+// PHReferenceImageInfo has a Swift-only file API. Link one small local bridge
+// so a batch does not need to launch a Swift process for every photograph.
+fn build_reference_probe() -> Result<(), Box<dyn core::error::Error>> {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    const SOURCE: &str = "src/image/reference_image.swift";
+    println!("cargo:rerun-if-changed={SOURCE}");
+    for key in ["DEVELOPER_DIR", "MACOSX_DEPLOYMENT_TARGET"] {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
+    let sdk = std::env::var_os("SDKROOT").unwrap_or_else(|| "macosx".into());
+    let xcrun = |args: &[&str]| -> Result<String, Box<dyn core::error::Error>> {
+        let result = Command::new("/usr/bin/xcrun")
+            .arg("--sdk")
+            .arg(&sdk)
+            .args(args)
+            .output()?;
+        if !result.status.success() {
+            return Err(
+                "Unable to resolve the macOS toolchain for Reference Image inspection".into(),
+            );
+        }
+        Ok(String::from_utf8(result.stdout)?.trim().to_owned())
+    };
+    let version = xcrun(&["--show-sdk-version"])?;
+    if version
+        .split('.')
+        .next()
+        .ok_or("missing SDK version")?
+        .parse::<u32>()?
+        < 27
+    {
+        println!("cargo:warning=Apple Reference Image detection unavailable with SDK {version}");
+        return Ok(());
+    }
+    let arch = match std::env::var("CARGO_CFG_TARGET_ARCH")?.as_str() {
+        "aarch64" => "arm64",
+        "x86_64" => "x86_64",
+        _ => return Err("Unsupported macOS SDK architecture".into()),
+    };
+    let swiftc = PathBuf::from(xcrun(&["--find", "swiftc"])?);
+    let runtime = swiftc
+        .parent()
+        .and_then(std::path::Path::parent)
+        .ok_or("missing Swift toolchain directory")?
+        .join("lib/swift/macosx");
+    let sdk_root = PathBuf::from(xcrun(&["--show-sdk-path"])?);
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("missing Cargo output directory")?);
+    let minimum = std::env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "11.0".into());
+    let status = Command::new(swiftc)
+        .args([
+            "-parse-as-library",
+            "-emit-library",
+            "-static",
+            "-O",
+            "-module-name",
+            "PemiaReference",
+            "-target",
+            &format!("{arch}-apple-macosx{minimum}"),
+            "-sdk",
+        ])
+        .arg(&sdk_root)
+        .arg("-module-cache-path")
+        .arg(out.join("modules"))
+        .arg(SOURCE)
+        .arg("-o")
+        .arg(out.join("libPemiaReference.a"))
+        .status()?;
+    if !status.success() {
+        return Err("Failed to build the local Apple Reference Image probe".into());
+    }
+    for dir in [&out, &sdk_root.join("usr/lib/swift"), &runtime] {
+        println!("cargo:rustc-link-search=native={}", dir.display());
+    }
+    println!("cargo:rustc-link-lib=static=PemiaReference");
+    println!("cargo:rustc-cfg=pemia_reference_image");
     Ok(())
 }

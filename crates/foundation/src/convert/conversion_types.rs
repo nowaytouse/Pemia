@@ -27,7 +27,7 @@ pub enum SelectedCodec {
     #[default]
     Hevc,
     Av1,
-    /// AV2 (`AOMedia` Video 2) - Experimental, requires libaom 4.0+
+    /// AV2 (`AOMedia` Video 2) - Experimental source. No production encoder is enabled.
     Av2,
     /// VVC (H.266) - High efficiency, patent-encumbered
     Vvc,
@@ -68,11 +68,10 @@ impl SelectedCodec {
         matches!(self, Self::Av2 | Self::Vvc)
     }
 
-    /// Returns the minimum encoder version required
+    /// Returns a known minimum, if any. This is not a delivery capability check.
     #[must_use]
     pub const fn min_encoder_version(&self) -> Option<&str> {
         match self {
-            Self::Av2 => Some("libaom 4.0.0"),
             Self::Vvc => Some("vvenc 1.9.0"),
             _ => None,
         }
@@ -337,10 +336,7 @@ mod smoke_tests {
         assert!(SelectedCodec::Av2.is_experimental());
         assert!(SelectedCodec::Vvc.is_experimental());
 
-        assert_eq!(
-            SelectedCodec::Av2.min_encoder_version(),
-            Some("libaom 4.0.0")
-        );
+        assert_eq!(SelectedCodec::Av2.min_encoder_version(), None);
         assert_eq!(SelectedCodec::Hevc.min_encoder_version(), None);
     }
 

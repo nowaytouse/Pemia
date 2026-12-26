@@ -1197,6 +1197,18 @@ fn movie_has_no_packet(original: &BTreeMap<String, String>) -> bool {
     })
 }
 
+fn depth_fields(tags: &BTreeMap<String, String>) -> Vec<(String, &str)> {
+    // Adding dc:format can renumber GDepth:Copy1:Format in the same dump.
+    // Compare the full multiset after removing only the dump instance number.
+    let mut fields: Vec<_> = tags
+        .iter()
+        .filter(|(key, _)| key.starts_with("XMP-GDepth:"))
+        .map(|(key, value)| (metadata_comparison_key(key), value.as_str()))
+        .collect();
+    fields.sort_unstable();
+    fields
+}
+
 /// Verify a native container merge against an explicitly supplied XMP sidecar.
 ///
 /// `verify_output_embedded_metadata` can discover only a sidecar adjacent to
@@ -1223,6 +1235,16 @@ pub(super) fn verify_output_embedded_metadata_with_explicit_xmp(
         && detect_true_format(dst).map_err(io::Error::other)? == FormatKind::Gif
     {
         map_png_text_to_xmp(src, &mut expected)?;
+    }
+    // A depth plane and its range, encoding and calibration form one image.
+    // Check the embedded values (including binary data) before the normal
+    // sidecar overlay can replace any of them in the expected result.
+    let original_depth = depth_fields(&expected);
+    if !original_depth.is_empty() && original_depth != depth_fields(&actual) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Embedded XMP depth data or calibration changed during merge",
+        ));
     }
     // The native merge applies the explicit sidecar after embedded metadata.
     overlay_metadata(&mut expected, &sidecar);
@@ -3977,6 +3999,25 @@ mod tests {
         ] {
             assert_eq!(metadata_comparison_key(invalid), invalid);
         }
+    }
+
+    #[test]
+    fn depth_plane_keeps_binary_values_and_multiplicity_across_renumbering() {
+        let source = BTreeMap::from([
+            ("XMP-GDepth:Format".into(), "RangeInverse".into()),
+            ("XMP-GDepth:DepthImage".into(), "base64:AQID".into()),
+        ]);
+        let mut output = BTreeMap::from([
+            ("XMP-dc:Format".into(), "image/jpeg".into()),
+            ("XMP-GDepth:Copy1:Format".into(), "RangeInverse".into()),
+            ("XMP-GDepth:DepthImage".into(), "base64:AQID".into()),
+        ]);
+        assert_eq!(depth_fields(&source), depth_fields(&output));
+        output.insert("XMP-GDepth:Copy2:Format".into(), "RangeInverse".into());
+        assert_ne!(depth_fields(&source), depth_fields(&output));
+        output.remove("XMP-GDepth:Copy2:Format");
+        output.insert("XMP-GDepth:DepthImage".into(), "base64:AQIE".into());
+        assert_ne!(depth_fields(&source), depth_fields(&output));
     }
 
     #[test]

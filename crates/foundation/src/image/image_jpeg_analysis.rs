@@ -8,7 +8,7 @@
 use image::{DynamicImage, GenericImageView, ImageReader};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::io::Cursor;
+use std::io::{self, Cursor};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JpegQualityAnalysis {
@@ -823,6 +823,69 @@ pub fn extract_xmp_from_jpeg_data(data: &[u8]) -> Option<Vec<String>> {
     }
 }
 
+// Adobe XMP Part 3 permits arbitrary byte splits and out-of-order APP1
+// segments. Inspect the whole XML packet, including names crossing a split.
+#[derive(Default)]
+pub(crate) struct JpegXmp {
+    id: Option<[u8; 32]>,
+    bytes: Vec<u8>,
+    present: Vec<bool>,
+    invalid: bool,
+}
+
+impl JpegXmp {
+    pub(crate) fn standard_packet<'a>(&mut self, segment: &'a [u8]) -> Option<&'a [u8]> {
+        if let Some(part) = segment.strip_prefix(b"http://ns.adobe.com/xmp/extension/\0")
+            && !self.invalid
+        {
+            self.invalid = self.add_part(part).is_none();
+        }
+        segment.strip_prefix(b"http://ns.adobe.com/xap/1.0/\0")
+    }
+
+    fn add_part(&mut self, part: &[u8]) -> Option<()> {
+        let (id, rest) = part.split_first_chunk::<32>()?;
+        let (len, rest) = rest.split_first_chunk::<4>()?;
+        let (offset, payload) = rest.split_first_chunk::<4>()?;
+        let len = u32::from_be_bytes(*len);
+        let start = usize::try_from(u32::from_be_bytes(*offset)).ok()?;
+        let end = start.checked_add(payload.len())?;
+        if payload.is_empty() || u64::from(len) > crate::metadata::MAX_XMP_PREVIEW_BYTES {
+            return None;
+        }
+        let len = usize::try_from(len).ok()?;
+        if end > len || !id.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        if let Some(first) = self.id {
+            if first != *id || self.bytes.len() != len {
+                return None;
+            }
+        } else {
+            self.id = Some(*id);
+            self.bytes.resize(len, 0);
+            self.present.resize(len, false);
+        }
+        let covered = self.present.get_mut(start..end)?;
+        if covered.contains(&true) {
+            return None;
+        }
+        covered.fill(true);
+        self.bytes.get_mut(start..end)?.copy_from_slice(payload);
+        Some(())
+    }
+
+    pub(crate) fn extended_packet(&self) -> io::Result<Option<&[u8]>> {
+        if self.invalid || self.present.contains(&false) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Incomplete, overlapping or invalid extended JPEG XMP",
+            ));
+        }
+        Ok(self.id.map(|_| self.bytes.as_slice()))
+    }
+}
+
 pub(crate) fn extract_xmp_from_jpeg_markers(
     data: &[u8],
 ) -> Result<Option<Vec<String>>, (usize, &'static str)> {
@@ -1347,6 +1410,7 @@ pub(super) fn presentation_reason(data: &[u8], jxl: bool) -> Option<&'static str
     let mut gain_map = false;
     let mut multi_picture = false;
     let mut xmp_reason = None;
+    let mut xmp = JpegXmp::default();
     let mut app11 = false;
     let mut unusual_samples = false;
     let mut icc_parts = Vec::new();
@@ -1376,14 +1440,21 @@ pub(super) fn presentation_reason(data: &[u8], jxl: bool) -> Option<&'static str
             gain_map |= payload.starts_with(b"urn:iso:std:iso:ts:21496:-1\0");
         }
         if matches!(marker, 0xE1 | 0xE2)
-            && (payload.starts_with(b"http://ns.adobe.com/xap/1.0/\0")
-                || payload.starts_with(b"http://ns.adobe.com/xmp/extension/\0"))
+            && let Some(packet) = xmp.standard_packet(payload)
         {
-            xmp_reason = xmp_reason.or_else(|| super::special_media::xmp_without_gain_map(payload));
-            gain_map |= super::special_media::declares_gain_map(payload);
+            xmp_reason = xmp_reason.or_else(|| super::special_media::xmp_without_gain_map(packet));
+            gain_map |= super::special_media::declares_gain_map(packet);
         }
         Ok(())
     });
+    match xmp.extended_packet() {
+        Ok(Some(packet)) => {
+            xmp_reason = xmp_reason.or_else(|| super::special_media::xmp_without_gain_map(packet));
+            gain_map |= super::special_media::declares_gain_map(packet);
+        }
+        Ok(None) => {}
+        Err(_) => return Some("Cannot verify extended JPEG XMP. Original retained"),
+    }
     if app11 {
         return Some(
             "JPEG APP11 may contain a JPEG XT enhancement layer or content credentials. Original retained",
@@ -1424,7 +1495,7 @@ pub(super) fn presentation_reason(data: &[u8], jxl: bool) -> Option<&'static str
     None
 }
 
-fn strip_mpf_identifier(payload: &[u8]) -> Option<&[u8]> {
+pub(crate) fn strip_mpf_identifier(payload: &[u8]) -> Option<&[u8]> {
     match payload.strip_prefix(mpf::MPF_IDENTIFIER) {
         Some(v) => Some(v),
         None => payload.strip_prefix(mpf::XMPF_IDENTIFIER),
@@ -2668,6 +2739,61 @@ mod tests {
         let mut missing_eoi = vec![0xFF, MARKER_SOI];
         missing_eoi.extend_from_slice(&fake_app1);
         assert!(extract_xmp_from_jpeg_data(&missing_eoi).is_none());
+    }
+
+    #[test]
+    fn extended_xmp_provenance_survives_fragment_order_and_boundaries() -> anyhow::Result<()> {
+        const XML: &[u8] = br#"<x xmlns:p="http://purl.org/dc/terms/" p:provenance="ref"/>"#;
+        let split = XML
+            .windows(10)
+            .position(|s| s == b"provenance")
+            .ok_or_else(|| anyhow::anyhow!("missing fixture property"))?
+            + 5;
+        let segment = |start: usize, end: usize, len: u32| -> anyhow::Result<Vec<u8>> {
+            let mut payload =
+                b"http://ns.adobe.com/xmp/extension/\0ABCDEF0123456789ABCDEF0123456789".to_vec();
+            payload.extend(len.to_be_bytes());
+            payload.extend(u32::try_from(start)?.to_be_bytes());
+            payload.extend(&XML[start..end]);
+            let mut app = vec![0xFF, 0xE1];
+            app.extend(u16::try_from(payload.len() + 2)?.to_be_bytes());
+            app.extend(payload);
+            Ok(app)
+        };
+        let size = u32::try_from(XML.len())?;
+        let first = segment(0, split, size)?;
+        let last = segment(split, XML.len(), size)?;
+        let frame = |one: &[u8], two: &[u8]| {
+            [
+                b"\xff\xd8".as_slice(),
+                one,
+                two,
+                b"\xff\xda\0\x02\x01\xff\xd9",
+            ]
+            .concat()
+        };
+        for jpeg in [frame(&first, &last), frame(&last, &first)] {
+            assert!(presentation_reason(&jpeg, true).is_some_and(|s| s.contains("provenance")));
+        }
+        for jpeg in [
+            frame(&first, &[]),
+            frame(&first, &first),
+            frame(&first, &segment(split - 1, XML.len(), size)?),
+            frame(&first, &segment(split, XML.len(), size + 1)?),
+            frame(&segment(0, 1, u32::MAX)?, &[]),
+        ] {
+            assert!(
+                presentation_reason(&jpeg, true).is_some_and(|s| s.contains("extended JPEG XMP"))
+            );
+        }
+        let mut control = first;
+        let index = control
+            .windows(5)
+            .position(|s| s == b"purl.")
+            .ok_or_else(|| anyhow::anyhow!("missing fixture namespace"))?;
+        control[index] = b'z';
+        assert!(presentation_reason(&frame(&control, &last), true).is_none());
+        Ok(())
     }
 
     fn synthetic_xmp_app1_segment() -> Vec<u8> {
