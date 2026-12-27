@@ -101,43 +101,6 @@ use std::path::Path;
 use std::process::Output;
 use std::time::Duration;
 
-/// Open an image with relaxed memory limits to handle very large JPEGs.
-///
-/// Increases `max_alloc` from default ~512MB to 2GB for legitimate large
-/// images. Still protects against malicious images (2GB is reasonable for
-/// 100MP+ images). Open image with security limits (max dimensions).
-///
-/// # Errors
-/// Returns an error if the image exceeds limits or is corrupted.
-pub fn open_image_with_limits(path: &Path) -> Result<DynamicImage> {
-    let (img, format) = decode_image_with_limits(path)?;
-
-    // PNG heuristic detection (opt-in via MFB_ENABLE_PNG_HEURISTIC).
-    // Kept out of the core decoder to avoid recursive analysis when PNG
-    // heuristics need decoded pixels themselves.
-    if format == Some(image::ImageFormat::Png) && super::png_validation::png_heuristic_enabled() {
-        match analyze_png_quantization(path) {
-            Ok(analysis) => {
-                tracing::debug!(
-                    is_quantized = analysis.is_quantized,
-                    confidence = ?analysis.confidence,
-                    detected_tool = ?analysis.detected_tool,
-                    "PNG heuristic analysis completed"
-                );
-            }
-            Err(err) => {
-                crate::media_conversion_gate::probe_layer_audit(
-                    "png_heuristic_analysis_failed",
-                    path,
-                    format!("PNG heuristic analysis failed after decode: {err}"),
-                );
-            }
-        }
-    }
-
-    Ok(img)
-}
-
 /// Decode one complete GIF frame without discarding the transparent palette RGB.
 /// Unsupported canvas and container semantics return `None`.
 pub fn open_lossless_gif_frame(path: &Path) -> Result<Option<DynamicImage>> {
@@ -167,11 +130,12 @@ pub fn open_lossless_gif_frame(path: &Path) -> Result<Option<DynamicImage>> {
     Ok(Some(DynamicImage::ImageRgba8(image)))
 }
 
-pub(super) fn open_image_with_limits_without_png_heuristic(path: &Path) -> Result<DynamicImage> {
-    decode_image_with_limits(path).map(|(img, _)| img)
-}
-
-fn decode_image_with_limits(path: &Path) -> Result<(DynamicImage, Option<image::ImageFormat>)> {
+/// Decode pixels once within the configured allocation limit. Keep explicit PNG
+/// quantization analysis separate so it can call this decoder without recursion.
+///
+/// # Errors
+/// Returns an error if the image exceeds limits or is corrupted.
+pub fn open_image_with_limits(path: &Path) -> Result<DynamicImage> {
     use image::{ImageDecoder, Limits};
     let mut limits = Limits::default();
     limits.max_alloc = Some(crate::constants::MAX_IMAGE_DECODE_ALLOC_BYTES);
@@ -207,10 +171,7 @@ fn decode_image_with_limits(path: &Path) -> Result<(DynamicImage, Option<image::
     let (width, height) = layout.layout.dimensions();
     limits.check_dimensions(width, height)?;
     limits.reserve(layout.total_bytes())?;
-    let img = DynamicImage::from_decoder(decoder).map_err(ImgQualityError::from)?;
-
-    // Use detected format from magic bytes
-    Ok((img, format))
+    DynamicImage::from_decoder(decoder).map_err(ImgQualityError::from)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1900,7 +1861,7 @@ impl PngQuantizationSession {
 
     fn open_analysis_image(&self) -> Option<image::DynamicImage> {
         let path = self.path.as_deref()?;
-        match open_image_with_limits_without_png_heuristic(path) {
+        match open_image_with_limits(path) {
             Ok(img) => Some(img),
             Err(err) => {
                 tracing::debug!(

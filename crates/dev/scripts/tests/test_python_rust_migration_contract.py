@@ -71,7 +71,7 @@ def test_readmes_link_local_builder_and_rust_training_guide() -> None:
 
     for guide in (english, chinese):
         assert (
-            'cargo install --git https://github.com/nowaytouse/smart-build.git smart-build'
+            "cargo install --locked --git https://github.com/nowaytouse/smart-build.git smart-build"
             in guide
         )
         assert "PYTHON_RUST_MIGRATION.md" in guide
@@ -129,19 +129,23 @@ def test_workflows_only_use_the_version_check_and_separate_router_build() -> Non
     assert violations == []
 
 
-def test_router_worker_uses_the_same_builder_minimum() -> None:
+def test_desktop_builder_satisfies_the_frozen_router_minimum() -> None:
     root = REPO_ROOT / "integrations" / "media-router"
     recipe = tomllib.loads((root / "SmartBuild.toml").read_text())
     app_recipe = tomllib.loads((REPO_ROOT / "SmartBuild.toml").read_text())
-    assert recipe["minimum_smart_build"] == app_recipe["minimum_smart_build"]
+    assert recipe["minimum_smart_build"] == "0.10.0"
+    assert tuple(map(int, app_recipe["minimum_smart_build"].split("."))) >= (0, 10, 0)
     assert recipe["bins"] == ["pemia-media-router"]
     launcher = (root / "build-macos.sh").read_text()
-    assert 'smart-build "$HERE" --config "$HERE/SmartBuild.toml" --target "$triple"' in launcher
+    assert (
+        'smart-build "$HERE" --config "$HERE/SmartBuild.toml" --target "$triple"'
+        in launcher
+    )
     assert "cargo build" not in launcher
     assert 'for triple in "${targets[@]}"' in launcher
-    assert launcher.index('--verify-binary "$candidate" --target "$triple"') < launcher.index(
-        'mv -f "$candidate" "$OUT"'
-    )
+    assert launcher.index(
+        '--verify-binary "$candidate" --target "$triple"'
+    ) < launcher.index('mv -f "$candidate" "$OUT"')
     release = (REPO_ROOT / ".github/workflows/desktop-release.yml").read_text()
     assert 'export PATH="$RUNNER_TEMP/smart-build/bin:$PATH"' in release
 
@@ -166,7 +170,7 @@ def test_desktop_workflows_build_only_the_declared_native_app() -> None:
     assert not (REPO_ROOT / "SmartBuild.lock").exists()
     assert "SmartBuild.lock" not in recipe["inputs"]
     assert ".github/smart-build-revision" not in recipe["inputs"]
-    assert recipe["minimum_smart_build"] == "0.10.0"
+    assert recipe["minimum_smart_build"] == "0.12.1"
     assert recipe["app"]["macos"]["helpers"][0]["self_test"] == ["--self-test"]
     app = recipe["app"]
     locks = app["coordination"]
@@ -184,13 +188,28 @@ def test_desktop_workflows_build_only_the_declared_native_app() -> None:
     for name in ("desktop-nightly.yml", "desktop-release.yml"):
         workflow = (REPO_ROOT / ".github/workflows" / name).read_text()
         assert "cp -r crates/dev/scripts" not in workflow
-        assert "rev=$(cat .github/smart-build-revision)" in workflow
-        assert (
-            'cargo install --locked --git https://github.com/nowaytouse/smart-build.git --rev "$rev"'
-            in workflow
-        )
-        assert '"$RUNNER_TEMP/smart-build/bin/smart-build" --check' in workflow
-        assert "codesign --verify --deep --strict Pemia.app" in workflow
+        build = "uses: ./.github/actions/build-desktop"
+        assert workflow.count(build) == 1
+        assert workflow.index(build) < workflow.index("ditto -c")
+        assert "cargo install" not in workflow[: workflow.index("ditto -c")]
+        assert "\n            target\n" not in workflow
+    action = (REPO_ROOT / ".github/actions/build-desktop/action.yml").read_text()
+    assert "rev=$(cat .github/smart-build-revision)" in action
+    install = 'cargo install --locked --git https://github.com/nowaytouse/smart-build.git --rev "$rev"'
+    guard = '[[ "$version" == *"($rev)" ]] ||'
+    check = '"$builder" --check --installed "$PWD/Pemia.app" --json'
+    assert action.index(install) < action.index('version=$("$builder" --version)')
+    assert (
+        action.index(guard)
+        < action.index('\n        "$builder"\n')
+        < action.index(check)
+    )
+    assert '.status == "verified"' in action and ".builder == $rev" in action
+    assert '.inspection == "selected_copy"' in action
+    assert ".inputs_match == true" in action and ".bundle_verified == true" in action
+    assert action.index(check) < action.index(
+        "codesign --verify --deep --strict Pemia.app"
+    )
 
 
 def test_media_dependency_installer_compiles_without_cargo(tmp_path: Path) -> None:

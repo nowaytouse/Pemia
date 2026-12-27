@@ -1300,6 +1300,7 @@ mod tests {
                 "--exact",
                 "convert::cli_runner::tests::failed_task_reason_survives_single_file_marker",
                 "--nocapture",
+                "--format=terse",
             ])
             .env(CHILD, &input)
             .env("MFB_RUN_ID", "synthetic-run")

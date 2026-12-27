@@ -8,9 +8,16 @@ Pemia uses FFmpeg and FFprobe for media inspection, encoding and quality checks.
 command -v ffmpeg ffprobe
 ffmpeg -version
 ffprobe -version
+ffprobe -hide_banner -h decoder=vvc
 ffmpeg -hide_banner -encoders | grep -E 'libx265|libsvtav1'
 ffmpeg -hide_banner -filters | grep -E 'libvmaf|psnr|ssim'
 ```
+
+For VVC, look for both `target_ols` and `output_layer` in the selected FFprobe decoder's help.
+Pemia keeps the original if it cannot check the layer selection. This applies to
+video encoding, single-frame IMG admission and final delivery checks. A frame tagged
+`vvc_layer_id=0` also stops conversion. FFmpeg can select a single output
+from a multilayer stream, so even a correct frame count and timestamps can cover only one view.
 
 Advanced VID uses `libx265` for HEVC and `libsvtav1` for AV1 on the corresponding software routes. Extended quality scoring also needs the `libvmaf` filter with CAMBI support. Test that combination on a generated frame without opening a personal file.
 

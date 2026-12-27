@@ -1,5 +1,5 @@
 # The standalone CLI builds this workspace directly. No project build hook.
-minimum_smart_build = "0.10.0"
+minimum_smart_build = "0.12.1"
 packages = ["img", "vid", "dev"]
 bins = [
     "img", "vid", "verify", "cache_cleaner", "database_manager",

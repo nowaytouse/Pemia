@@ -15,6 +15,7 @@ const FIELDS: &str = concat!(
     "frame=stream_index,pts,duration,width,height,pix_fmt,sample_aspect_ratio,",
     "color_space,color_range,color_transfer,color_primaries,chroma_location,",
     "interlaced_frame,repeat_pict,nb_samples,sample_fmt,channels,channel_layout",
+    ":frame_tags=vvc_layer_id",
     ":frame_side_data=side_data_type,el_present_flag,red_x,red_y,green_x,green_y,",
     "blue_x,blue_y,white_point_x,white_point_y,min_luminance,max_luminance,max_content,max_average"
 );
@@ -314,6 +315,7 @@ struct Picture {
 
 struct Track<'a> {
     info: &'a Value,
+    vvc: bool,
     clock: Clock,
     count: u64,
     end: i64,
@@ -334,6 +336,8 @@ impl<'a> Track<'a> {
     fn new(info: &'a Value) -> Result<Self> {
         Ok(Self {
             info,
+            vvc: info["codec_type"] == "video"
+                && super::stream_codec_is(info, crate::codecs::is_vvc),
             clock: Clock::parse(&info["time_base"])?,
             count: 0,
             end: 0,
@@ -375,6 +379,9 @@ impl<'a> Track<'a> {
             "AAC padding before the final decoded frame"
         );
         let video = self.info["codec_type"] == "video";
+        if self.vvc && field(frame, "TAG:vvc_layer_id").is_some() {
+            anyhow::bail!(FrameConflict(super::VVC_LAYERS));
+        }
         let pts = number(frame, "pts")?;
         let duration = number(frame, "duration")?;
         if self.count == 0 && pts < 0 && !video {
@@ -1581,6 +1588,31 @@ mod tests {
         assert!(super::super::presentation_reason(&duplicate).is_some());
         meta["streams"].as_array_mut().unwrap().push(json!({"codec_type":"audio","index":1,"codec_name":"aac","time_base":"1/44100","sample_rate":"44100","channels":2}));
         assert!(super::super::presentation_reason(&meta).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn multilayer_vvc_after_the_probe_budget_blocks_delivery() -> Result<()> {
+        let mut src = inventory("1/24000");
+        src["streams"][0]["codec_name"] = json!("vvc");
+        let dst = inventory("1/24000");
+        let clean = frames(380, 1000, |_, s| s);
+        assert_eq!(
+            verify_records(clean.as_bytes(), clean.as_bytes(), &src, &dst)?,
+            380
+        );
+        let late = frames(380, 1000, |i, s| {
+            if i == 379 {
+                s.replace("[/FRAME]", "TAG:vvc_layer_id=0\n[/FRAME]")
+            } else {
+                s
+            }
+        });
+        let err = verify_records(late.as_bytes(), clean.as_bytes(), &src, &dst).unwrap_err();
+        assert!(
+            err.downcast_ref::<FrameConflict>()
+                .is_some_and(|c| c.0.contains("VVC"))
+        );
         Ok(())
     }
 

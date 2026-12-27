@@ -17,7 +17,7 @@ Pemia 是一款 macOS 媒体优化应用。可将处理结果保存在本地，�
 | 高级 IMG | 复用常规 IMG，并支持更多静图、可选重试与受控修复。 |
 | 高级 VID | 复用常规 VID，并支持更多视频与动图。符合条件的视频可用 HEVC 归档或 AV1 本地分发。 |
 
-请将签名原件、关联 DNG 和配套文件一起保存。合并元数据前，Pemia 会检查相邻的 `.c2pa` 和 XMP 来源引用。使用 macOS 27 SDK 或更新版本构建的程序可在 macOS 27 或更高版本中检测 Apple 参考图像数据。这些检查无法认证照片真伪。有凭据保留要求时，请保持关闭「验证成功后删除原件」。AV2 暂无经过验证的交付路径，Apple 兼容模式也会保留原件。
+请将签名原件、关联 DNG 和配套文件一起保存。合并元数据前，Pemia 会检查相邻的 `.c2pa` 和 XMP 来源引用。使用 macOS 27 SDK 或更新版本构建的程序可在 macOS 27 或更高版本中检测 Apple 参考图像数据。这些检查无法认证照片真伪。有凭据保留要求时，请保持关闭「验证成功后删除原件」。AV2 暂无经过验证的交付路径，Apple 兼容模式也会保留原件。VVC 的第 0 层可以单独播放，文件中仍可能有其他视图。VID 检出多层或探测工具缺少分层检查能力时会保留原件。
 
 同一批文件已经跑过常规模式时，打开帮助中的「高级模式初次试用」。勾选「跳过常规模式可处理的文件」会按内容排除整个常规范围，包括从未处理或上次失败的文件。若要重试这些文件，请单独选中它们，取消勾选并新建任务。
 
@@ -48,10 +48,10 @@ Pemia 是一款 macOS 媒体优化应用。可将处理结果保存在本地，�
 
 ## 在 macOS 构建
 
-先安装 Rust、macOS 开发工具和媒体依赖，详见[构建说明](../README.md#build-on-macos)。在项目根目录使用 [Smart Build](https://github.com/nowaytouse/smart-build) 0.10.0 或更高版本。
+先安装 Rust、macOS 开发工具和媒体依赖，详见[构建说明](../README.md#build-on-macos)。在项目根目录使用 [Smart Build](https://github.com/nowaytouse/smart-build) 0.12.1 或更高版本。
 
 ```sh
-cargo install --git https://github.com/nowaytouse/smart-build.git smart-build
+cargo install --locked --git https://github.com/nowaytouse/smart-build.git smart-build
 smart-build
 smart-build --check --installed "$PWD/Pemia.app"
 ```

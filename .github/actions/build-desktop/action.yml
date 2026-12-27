@@ -1,0 +1,84 @@
+name: Build Pemia for macOS
+description: Prepare native dependencies and verify the app before either archive job runs.
+runs:
+  using: composite
+  steps:
+    - name: Install Homebrew dependencies
+      shell: bash
+      env:
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      run: |
+        set -euo pipefail
+        [[ "$RUNNER_OS" == macOS && "$RUNNER_ARCH" == ARM64 ]] || exit 1
+        BREW_PREFIX=$(brew --prefix)
+        # The hosted image installs an OpenSSL 1.1 shim outside brew link.
+        # Preserve only that known shim before OpenSSL 3 claims the command.
+        OPENSSL_SHIM="${BREW_PREFIX}/bin/openssl"
+        if [[ -L "$OPENSSL_SHIM" && "$(readlink "$OPENSSL_SHIM")" == "${BREW_PREFIX}/opt/openssl@1.1/bin/openssl" ]]; then
+          OPENSSL_BACKUP=$(mktemp -d "${RUNNER_TEMP}/mfb-openssl-shim.XXXXXX")
+          mv "$OPENSSL_SHIM" "$OPENSSL_BACKUP/openssl"
+          echo "Preserved legacy OpenSSL shim in $OPENSSL_BACKUP"
+        fi
+
+        BREW_FORMULAS=(
+          ffmpeg jpeg-xl exiftool exiv2 jpeginfo pngcheck jhead jpeg-turbo libavif imagemagick webp libheif nasm dav1d
+          gmp mpfr libmpc x264 vvdec vvenc
+        )
+        MISSING=()
+        for formula in "${BREW_FORMULAS[@]}"; do
+          # Only official formulas: no global trust bypass or third-party taps.
+          if ! brew list --formula "homebrew/core/${formula}" &>/dev/null; then
+            MISSING+=("homebrew/core/${formula}")
+          fi
+        done
+        if ((${#MISSING[@]} > 0)); then
+          brew update
+          brew install --formula "${MISSING[@]}"
+        else
+          echo "All required Homebrew formulas already installed."
+        fi
+
+        if ! pkg-config --atleast-version=1.23.5 libheif; then
+          brew update
+          brew upgrade --formula homebrew/core/libheif
+        fi
+        pkg-config --atleast-version=1.23.5 libheif
+
+        BREW_LIBS="${BREW_PREFIX}/lib"
+        for pkg in x264 vvdec vvenc; do
+          if [ -d "${BREW_PREFIX}/opt/${pkg}/lib" ]; then
+            BREW_LIBS="${BREW_PREFIX}/opt/${pkg}/lib:${BREW_LIBS}"
+          fi
+        done
+        # Some static libraries still request libstdc++. Keep SDK aliases local to this run.
+        sdk=$(xcrun --sdk macosx --show-sdk-path)
+        test -f "$sdk/usr/lib/libc++.tbd"
+        shim=$(mktemp -d "$RUNNER_TEMP/pemia-cxx.XXXXXX")
+        ln -s "$sdk/usr/lib/libc++.tbd" "$shim/libstdc++.tbd"
+        ln -s "$sdk/usr/lib/libc++.tbd" "$shim/libstdc++.dylib"
+        {
+          echo "PKG_CONFIG_PATH=${BREW_PREFIX}/lib/pkgconfig:${BREW_PREFIX}/opt/dav1d/lib/pkgconfig:${BREW_PREFIX}/opt/jpeg-xl/lib/pkgconfig"
+          echo "CPATH=${BREW_PREFIX}/include${CPATH:+:$CPATH}"
+          echo "LIBRARY_PATH=$shim:${BREW_LIBS}${LIBRARY_PATH:+:$LIBRARY_PATH}"
+        } >> "$GITHUB_ENV"
+
+    - name: Build and verify the selected app
+      shell: bash
+      env:
+        CODESIGN_IDENTITY: "-"
+      run: |
+        set -euo pipefail
+        rev=$(cat .github/smart-build-revision)
+        [[ "$rev" =~ ^[0-9a-f]{40}$ ]] || exit 1
+        cargo install --locked --git https://github.com/nowaytouse/smart-build.git --rev "$rev" --root "$RUNNER_TEMP/smart-build" smart-build
+        builder="$RUNNER_TEMP/smart-build/bin/smart-build"
+        version=$("$builder" --version)
+        [[ "$version" == *"($rev)" ]] || { echo "Unexpected Smart Build revision" >&2; exit 1; }
+        "$builder"
+        "$builder" --check --installed "$PWD/Pemia.app" --json |
+          jq -es --arg rev "$rev" '
+            length == 1 and (.[0] |
+              .builder == $rev and .status == "verified" and
+              .inspection == "selected_copy" and .inputs_match == true and .bundle_verified == true)
+          ' >/dev/null
+        codesign --verify --deep --strict Pemia.app

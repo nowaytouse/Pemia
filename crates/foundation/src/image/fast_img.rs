@@ -19669,7 +19669,7 @@ end mfbResolveAlbumComponent
         const NAME: &str = "image::fast_img::tests::tier2_source_drift_reports_exact_cleanup_failure_before_photos_access";
         if std::env::var("MFB_TEST_TIER2_CLEANUP_CHILD").as_deref() != Ok(NAME) {
             let output = std::process::Command::new(std::env::current_exe()?)
-                .args([NAME, "--exact", "--nocapture"])
+                .args([NAME, "--exact", "--nocapture", "--format=terse"])
                 .env("MFB_TEST_TIER2_CLEANUP_CHILD", NAME)
                 .env("MFB_RUN_ID", "synthetic-tier2")
                 .env("MFB_INVOCATION_ID", "synthetic-cleanup")

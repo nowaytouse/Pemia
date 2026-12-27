@@ -165,7 +165,7 @@
     {
       "package": {
         "name": "async-trait",
-        "version": "0.1.92",
+        "version": "0.1.95",
         "source": "registry+https://github.com/rust-lang/crates.io-index",
         "repository": "https://github.com/dtolnay/async-trait"
       },
@@ -1002,7 +1002,7 @@
     {
       "package": {
         "name": "gmp-mpfr-sys",
-        "version": "1.7.1",
+        "version": "1.7.2",
         "source": "registry+https://github.com/rust-lang/crates.io-index",
         "repository": "https://gitlab.com/tspiteri/gmp-mpfr-sys"
       },
@@ -1102,7 +1102,7 @@
       "package": {
         "name": "image",
         "version": "0.25.9",
-        "source": "git+https://github.com/image-rs/image#2811b815cb00f1bdb12f2b81c7cca7532d5e8db3",
+        "source": "git+https://github.com/image-rs/image#4eaa7c8aaf4991461fbe9ffbf68ba79925892897",
         "repository": "https://github.com/image-rs/image"
       },
       "license": "MIT OR Apache-2.0"
@@ -2037,7 +2037,7 @@
     {
       "package": {
         "name": "proc-macro2",
-        "version": "1.0.108",
+        "version": "1.0.112",
         "source": "registry+https://github.com/rust-lang/crates.io-index",
         "repository": "https://github.com/dtolnay/proc-macro2"
       },
@@ -2289,8 +2289,8 @@
     {
       "package": {
         "name": "rug",
-        "version": "1.30.0",
-        "source": "git+https://gitlab.com/tspiteri/rug#53d8156b0e174a200ebcdab42a5a4c64bd900b07",
+        "version": "1.31.0",
+        "source": "git+https://gitlab.com/tspiteri/rug#c59a0b4933f444230133ce5d2fc67fa082341d04",
         "repository": "https://gitlab.com/tspiteri/rug"
       },
       "license": "LGPL-3.0+"
@@ -4829,7 +4829,7 @@
         {
           "crate": {
             "name": "gmp-mpfr-sys",
-            "version": "1.7.1",
+            "version": "1.7.2",
             "source": "registry+https://github.com/rust-lang/crates.io-index",
             "repository": "https://gitlab.com/tspiteri/gmp-mpfr-sys"
           }
@@ -4837,8 +4837,8 @@
         {
           "crate": {
             "name": "rug",
-            "version": "1.30.0",
-            "source": "git+https://gitlab.com/tspiteri/rug#53d8156b0e174a200ebcdab42a5a4c64bd900b07",
+            "version": "1.31.0",
+            "source": "git+https://gitlab.com/tspiteri/rug#c59a0b4933f444230133ce5d2fc67fa082341d04",
             "repository": "https://gitlab.com/tspiteri/rug"
           }
         }
@@ -7737,7 +7737,7 @@
           "crate": {
             "name": "image",
             "version": "0.25.9",
-            "source": "git+https://github.com/image-rs/image#2811b815cb00f1bdb12f2b81c7cca7532d5e8db3",
+            "source": "git+https://github.com/image-rs/image#4eaa7c8aaf4991461fbe9ffbf68ba79925892897",
             "repository": "https://github.com/image-rs/image"
           }
         },
@@ -7798,7 +7798,7 @@
         {
           "crate": {
             "name": "async-trait",
-            "version": "0.1.92",
+            "version": "0.1.95",
             "source": "registry+https://github.com/rust-lang/crates.io-index",
             "repository": "https://github.com/dtolnay/async-trait"
           }
@@ -8006,7 +8006,7 @@
         {
           "crate": {
             "name": "proc-macro2",
-            "version": "1.0.108",
+            "version": "1.0.112",
             "source": "registry+https://github.com/rust-lang/crates.io-index",
             "repository": "https://github.com/dtolnay/proc-macro2"
           }

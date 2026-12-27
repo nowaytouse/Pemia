@@ -172,9 +172,9 @@ dependencies = [
 
 [[package]]
 name = "async-trait"
-version = "0.1.92"
+version = "0.1.95"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82f6aeea286b8eb4dd3431a1be1b59d290ace00f5bfd8e2a159bc2a05e2c1667"
+checksum = "1e479a42d1e9018dfd6bc42c7c719078ec5a9f697a53520cbdf076569af6fcf9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1080,9 +1080,9 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "gmp-mpfr-sys"
-version = "1.7.1"
+version = "1.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7db155b537cb791b133341f99f68371d86ee7fa4c79aacfbc376d72d23c70531"
+checksum = "9ccedb3765adcd0183f2c4f39d9c9aae658907dd2b0bf29aedb07c66924763db"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -1185,7 +1185,7 @@ checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
 [[package]]
 name = "image"
 version = "0.25.9"
-source = "git+https://github.com/image-rs/image#2811b815cb00f1bdb12f2b81c7cca7532d5e8db3"
+source = "git+https://github.com/image-rs/image#4eaa7c8aaf4991461fbe9ffbf68ba79925892897"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
@@ -2230,9 +2230,9 @@ dependencies = [
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.108"
+version = "1.0.112"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1963008aae6e8f70ab88410a96388f7c8b11b0e49e6bc8f346fbb2fb4f25985c"
+checksum = "98498feb02bb59e43915480cf71e8e2f2fa2e787c29705f563aab7b4a7916263"
 dependencies = [
  "unicode-ident",
 ]
@@ -2504,8 +2504,8 @@ dependencies = [
 
 [[package]]
 name = "rug"
-version = "1.30.0"
-source = "git+https://gitlab.com/tspiteri/rug#53d8156b0e174a200ebcdab42a5a4c64bd900b07"
+version = "1.31.0"
+source = "git+https://gitlab.com/tspiteri/rug#c59a0b4933f444230133ce5d2fc67fa082341d04"
 dependencies = [
  "az",
  "gmp-mpfr-sys",

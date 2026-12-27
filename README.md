@@ -24,7 +24,9 @@ for adjacent `.c2pa` files and XMP provenance references before merging metadata
 On macOS 27 with an eligible build, it also checks files for Apple Reference
 Image data. These checks cannot establish authenticity. Leave source deletion
 off for material that needs a signed original. AV2 sources have no verified
-delivery route, including in Apple compatibility mode.
+delivery route, including in Apple compatibility mode. VID also keeps the
+original when it detects multiple VVC layers or lacks a layer-aware probe.
+A playable first layer can hide a second view.
 
 Already processed a collection? In Advanced mode, **Skip files covered by regular processing** excludes files by content, even those never processed or previously failed. To retry regular failures, select those files separately and clear the exclusion. Start a new task when changing scope.
 
@@ -70,10 +72,10 @@ Choose **Pemia → Archive Health Check…** to inspect a folder or the local or
 
 Install Rust, the macOS development tools and required media libraries including x264, vvenc, vvdec and libheif. Media operations use tools such as cjxl, djxl, [FFmpeg](docs/FFMPEG_SETUP.md) and ExifTool. The optional Photos helper can live at `~/.local/share/pemia/tools/bin/osxphotos`, outside the task data directory.
 
-Run these commands from the project root. The [build recipe](SmartBuild.toml) requires [Smart Build](https://github.com/nowaytouse/smart-build) 0.10.0 or newer.
+Run these commands from the project root. The [build recipe](SmartBuild.toml) requires [Smart Build](https://github.com/nowaytouse/smart-build) 0.12.1 or newer.
 
 ```sh
-cargo install --git https://github.com/nowaytouse/smart-build.git smart-build
+cargo install --locked --git https://github.com/nowaytouse/smart-build.git smart-build
 smart-build
 smart-build --check --installed "$PWD/Pemia.app"
 ```

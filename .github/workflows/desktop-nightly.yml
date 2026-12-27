@@ -30,80 +30,13 @@ jobs:
           toolchain: nightly
           targets: aarch64-apple-darwin
 
-      - name: Install dependencies (Homebrew)
-        shell: bash
-        env:
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
-        run: |
-          set -euo pipefail
-          # The disposable runner needs dependencies, not whole-image package cleanup.
-          BREW_PREFIX=$(brew --prefix)
-          # The hosted image installs an OpenSSL 1.1 shim outside brew link.
-          # Preserve only that known shim before OpenSSL 3 claims the command.
-          OPENSSL_SHIM="${BREW_PREFIX}/bin/openssl"
-          if [[ -L "$OPENSSL_SHIM" && "$(readlink "$OPENSSL_SHIM")" == "${BREW_PREFIX}/opt/openssl@1.1/bin/openssl" ]]; then
-            OPENSSL_BACKUP=$(mktemp -d "${RUNNER_TEMP}/mfb-openssl-shim.XXXXXX")
-            mv "$OPENSSL_SHIM" "$OPENSSL_BACKUP/openssl"
-            echo "Preserved legacy OpenSSL shim in $OPENSSL_BACKUP"
-          fi
-
-          BREW_FORMULAS=(
-            ffmpeg jpeg-xl exiftool exiv2 jpeginfo pngcheck jhead jpeg-turbo libavif imagemagick webp libheif nasm dav1d
-            gmp mpfr libmpc vvdec vvenc
-          )
-          MISSING=()
-          for formula in "${BREW_FORMULAS[@]}"; do
-            # Only official formulas: no global trust bypass or third-party taps.
-            if ! brew list --formula "homebrew/core/${formula}" &>/dev/null; then
-              MISSING+=("homebrew/core/${formula}")
-            fi
-          done
-          if ((${#MISSING[@]} > 0)); then
-            brew update
-            brew install --formula "${MISSING[@]}"
-          else
-            echo "All required Homebrew formulas already installed."
-          fi
-
-          if ! pkg-config --atleast-version=1.23.5 libheif; then
-            brew update
-            brew upgrade --formula homebrew/core/libheif
-          fi
-          pkg-config --atleast-version=1.23.5 libheif
-
-          BREW_LIBS="${BREW_PREFIX}/lib"
-          for pkg in x264 vvdec vvenc; do
-            if [ -d "${BREW_PREFIX}/opt/${pkg}/lib" ]; then
-              BREW_LIBS="${BREW_PREFIX}/opt/${pkg}/lib:${BREW_LIBS}"
-            fi
-          done
-          {
-            echo "PKG_CONFIG_PATH=${BREW_PREFIX}/lib/pkgconfig:${BREW_PREFIX}/opt/dav1d/lib/pkgconfig:${BREW_PREFIX}/opt/jpeg-xl/lib/pkgconfig"
-            echo "CPATH=${BREW_PREFIX}/include${CPATH:+:$CPATH}"
-            echo "LIBRARY_PATH=${BREW_LIBS}${LIBRARY_PATH:+:$LIBRARY_PATH}"
-          } >> "$GITHUB_ENV"
-
-      - name: Workaround for stdc++ on macOS
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p target/.tmp_lib
-          SDK_PATH=$(xcrun --show-sdk-path)
-          ln -sf "${SDK_PATH}/usr/lib/libc++.tbd" target/.tmp_lib/libstdc++.tbd
-          ln -sf "${SDK_PATH}/usr/lib/libc++.tbd" target/.tmp_lib/libstdc++.dylib
-          echo "LIBRARY_PATH=$(pwd)/target/.tmp_lib${LIBRARY_PATH:+:$LIBRARY_PATH}" >> "$GITHUB_ENV"
-
       - name: Build and verify the native app
-        env:
-          CODESIGN_IDENTITY: "-"
+        uses: ./.github/actions/build-desktop
+
+      - name: Archive the verified app
+        shell: bash
         run: |
           set -euo pipefail
-          rev=$(cat .github/smart-build-revision)
-          [[ "$rev" =~ ^[0-9a-f]{40}$ ]]
-          cargo install --locked --git https://github.com/nowaytouse/smart-build.git --rev "$rev" --root "$RUNNER_TEMP/smart-build" smart-build
-          "$RUNNER_TEMP/smart-build/bin/smart-build"
-          "$RUNNER_TEMP/smart-build/bin/smart-build" --check
-          codesign --verify --deep --strict Pemia.app
           ditto -c -k --sequesterRsrc --keepParent Pemia.app "$RELEASE_ARCHIVE"
 
       - name: Upload artifact

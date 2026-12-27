@@ -329,7 +329,9 @@ pub use video_detection::{
 
 // Deliberate public surface from `algorithm_*` (do not widen without contract
 // review):
-pub use algorithm_runtime::static_quality_db_lookup_enabled;
+pub use algorithm_runtime::{
+    image_quality_heuristic_enabled as png_heuristic_enabled, static_quality_db_lookup_enabled,
+};
 /// Quality-preserving video conversion recommender.
 pub use database::{SampleMatch, lookup_similar_samples};
 #[cfg(feature = "jpegxl-ffi")]
@@ -556,7 +558,7 @@ pub use image::modern_lossy_static::{
     ModernLossyStaticCandidate, ModernLossyStaticScan, probe_fast_img_lossless_static,
     scan_fast_img_static_candidates, scan_modern_lossy_static_candidates,
 };
-pub use image::png_validation::{PNG_LOSSLESS_JXL_EFFORT, is_true_png, png_heuristic_enabled};
+pub use image::png_validation::{PNG_LOSSLESS_JXL_EFFORT, is_true_png};
 pub use live_photo::is_live as is_live_photo;
 pub use process_lock::{acquire_dir_lock, get_mfb_tmp_dir, hash_path_to_hex, init_ghost_mode};
 

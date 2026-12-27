@@ -403,25 +403,22 @@ pub(crate) fn align_staged_presentation(source: &Path, candidate: &Path) -> io::
     Ok(())
 }
 
-/// Runs `FFprobe` with `JSON` output for detailed media analysis.
-///
-/// Executes `FFprobe` with comprehensive options to extract format,
-/// stream, and frame information in JSON format.
-///
-/// # Arguments
-/// * `path` - The media file to probe
-///
-/// # Returns
-/// `JSON` output from `FFprobe`, or `FFprobeError` if execution fails
+fn probe_executable() -> Result<std::path::PathBuf, FFprobeError> {
+    crate::common_utils::checked_tool_path(crate::constants::TOOL_FFPROBE).ok_or_else(|| {
+        FFprobeError::ToolNotFound(
+            crate::infra::static_logs::messages::MSG_PROBE_TOOL_MISSING.to_string(),
+        )
+    })
+}
+
+/// Probe stream declarations and a bounded sample of frames from the selected tool.
 fn run_ffprobe_json(path: &Path) -> Result<serde_json::Value, FFprobeError> {
     let run = |groups, query| {
-        let tool = crate::common_utils::checked_tool_path(crate::constants::TOOL_FFPROBE)
-            .ok_or_else(|| {
-                FFprobeError::ToolNotFound(
-                    crate::infra::static_logs::messages::MSG_PROBE_TOOL_MISSING.to_string(),
-                )
-            })?;
-        run_ffprobe_command(&mut presentation_command(path, groups, &tool), path, query)
+        run_ffprobe_command(
+            &mut presentation_command(path, groups, &probe_executable()?),
+            path,
+            query,
+        )
     };
     let mut output = run(true, "json")?;
     // Older ffprobe releases lack group inventory. Only retry that exact option error.
@@ -791,7 +788,16 @@ pub fn probe_single_frame_video_still(
         Err(reason) => return Ok(SingleFrameVideoStillProbe::Ineligible(reason)),
     };
 
-    let mut probe = probe_video(path)?;
+    // A single output picture can still be one selected view. Keep the
+    // inventory decision instead of discarding it in the frame-count probe.
+    let (mut probe, reason) = probe_presentation(path)?;
+    if let Some(reason) = reason
+        && stream_codec_is(&json["streams"][0], |label| {
+            super::codecs::is_vvc(label) || super::codecs::is_av2(label)
+        })
+    {
+        return Ok(SingleFrameVideoStillProbe::Ineligible(reason.to_string()));
+    }
     probe.duration = Some(duration);
     probe.frame_count = Some(1);
     Ok(SingleFrameVideoStillProbe::Eligible(Box::new(probe)))
@@ -2069,6 +2075,14 @@ fn probe_inventory(
             "Combined non-square display and HE-AAC priming require original playback. Original retained",
         );
     }
+    // Independent re-verification (including an older delivery receipt)
+    // must prove layer visibility with the decoder selected *now*.
+    if reason.is_none()
+        && stream_codec_is(video_stream, super::codecs::is_vvc)
+        && (sampled_video_count(&json, video_stream) == 0 || !vvc_layers_available(path)?)
+    {
+        reason = Some("VVC layer inventory is unverified. Original retained");
+    }
     Ok((result, reason, json))
 }
 
@@ -2450,15 +2464,39 @@ fn non_square(video: &serde_json::Value) -> bool {
 // title or nominal frame rate is sufficient evidence for these exclusions.
 pub(crate) const EXPERIMENTAL_VIDEO: &str = "AV2 source lacks verified independent decoding, color and timeline evidence. Original retained";
 
+const VVC_LAYERS: &str =
+    "Multilayer VVC cannot be reduced to a single output layer. Original retained";
+
+fn stream_codec_is(video: &serde_json::Value, matches: fn(&str) -> bool) -> bool {
+    ["codec_name", "codec_tag_string"]
+        .iter()
+        .filter_map(|key| video[key].as_str())
+        .any(matches)
+}
+
+fn reports_vvc_layers(help: &str) -> bool {
+    // FFmpeg 5fda96aae7 added these decoder options with the frame tag.
+    // An unknown decoder can print a message and exit successfully.
+    ["-target_ols", "-output_layer"].into_iter().all(|option| {
+        help.lines()
+            .any(|line| line.split_whitespace().next() == Some(option))
+    })
+}
+
+fn vvc_layers_available(path: &Path) -> Result<bool, FFprobeError> {
+    let result = run_ffprobe_command(
+        Command::new(probe_executable()?).args(["-hide_banner", "-h", "decoder=vvc"]),
+        path,
+        "VVC layer support",
+    )?;
+    Ok(result.status.success() && reports_vvc_layers(&result.stdout))
+}
+
 fn protected_video_layout(
     video: &serde_json::Value,
     confirmed_display: bool,
 ) -> Option<&'static str> {
-    if ["codec_name", "codec_tag_string"]
-        .iter()
-        .filter_map(|key| video[key].as_str())
-        .any(super::codecs::is_av2)
-    {
+    if stream_codec_is(video, super::codecs::is_av2) {
         return Some(EXPERIMENTAL_VIDEO);
     }
     if let Some(fmt) = video["pix_fmt"].as_str() {
@@ -2864,6 +2902,7 @@ fn presentation_reason_with_display(
     }
     // Flushing a packet-limited decode can emit future reference frames
     // without intervening B frames. The full verifier checks all of them.
+    let is_vvc = stream_codec_is(video, super::codecs::is_vvc);
     let mut remaining = sampled_video_count(json, video);
     let complete = parse_u64_string_field(&video["nb_frames"])
         == Some(crate::numeric_cast::usize_to_u64(remaining));
@@ -2884,6 +2923,11 @@ fn presentation_reason_with_display(
         // PTS is measured in integer ticks. A fixed rate can alternate
         // between adjacent tick counts as a result of rational rounding.
         if !std::ptr::eq(item, video) {
+            // The decoder emits this only for a multilayer VPS. The default
+            // output layer set may expose nothing except layer zero.
+            if is_vvc && item["tags"].get("vvc_layer_id").is_some() {
+                return Some(VVC_LAYERS);
+            }
             remaining = remaining.saturating_sub(1);
             let first = *first_frame.get_or_insert(item);
             if ["width", "height", "sample_aspect_ratio", "pix_fmt"]
@@ -4502,6 +4546,39 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn multilayer_vvc_requires_a_layer_aware_probe() {
+        assert!(!reports_vvc_layers("Codec 'vvc' is not recognized"));
+        assert!(!reports_vvc_layers("  -output_layer <int>"));
+        assert!(reports_vvc_layers(
+            "  -target_ols <int>\n  -output_layer <int>"
+        ));
+    }
+
+    #[test]
+    fn multilayer_vvc_may_only_reveal_the_selected_layer_zero() {
+        use serde_json::json;
+        let mut info = json!({
+            "streams":[{"index":0,"codec_type":"video","codec_name":"vvc",
+                "codec_tag_string":"vvc1","pix_fmt":"yuv420p10le"}],
+            "frames":[{"stream_index":0,"pts":0,"duration":512}]
+        });
+        let reason =
+            |data: &serde_json::Value| presentation_reason(data).is_some_and(|r| r.contains("VVC"));
+        assert!(presentation_reason(&info).is_none());
+        for id in [json!("0"), json!(0), json!("1")] {
+            info["frames"][0]["tags"] = json!({"vvc_layer_id":id});
+            assert!(reason(&info));
+        }
+        info["streams"][0]["codec_name"] = json!("unknown");
+        assert!(reason(&info));
+        info["frames"][0]["stream_index"] = json!(1);
+        assert!(!reason(&info));
+        info["frames"][0]["stream_index"] = json!(0);
+        info["streams"][0]["codec_tag_string"] = json!("av01");
+        assert!(!reason(&info));
     }
 
     #[test]

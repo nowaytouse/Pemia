@@ -1,7 +1,7 @@
 //! PNG genuineness validation and heuristic policy.
 //!
 //! Genuine PNGs are treated as lossless regardless of file size.
-//! PNG quantization heuristics are disabled by default (`MFB_ENABLE_PNG_HEURISTIC`).
+//! The retired environment flag cannot override structural PNG validation.
 
 use crate::unified_error::{ImgQualityError, Result};
 use std::io::BufReader;
@@ -9,8 +9,9 @@ use std::path::Path;
 
 use super::format_detect::{FormatKind, detect_true_format, validate_format_forensic};
 
-/// When set to `1`/`true`/`yes`, re-enable PNG quantization heuristics for
-/// content-level lossy detection (256-color art, palette logos, etc.).
+pub use crate::png_heuristic_enabled;
+
+/// Legacy key retained for callers that recognize old settings. It has no effect.
 pub const ENV_ENABLE_PNG_HEURISTIC: &str = "MFB_ENABLE_PNG_HEURISTIC";
 
 /// Default effort for genuine PNG → lossless JXL encoding.
@@ -1245,11 +1246,6 @@ enum PngValidationOutcome {
     ToolUnavailable,
 }
 
-#[must_use]
-pub const fn png_heuristic_enabled() -> bool {
-    crate::algorithm_runtime::image_quality_heuristic_enabled()
-}
-
 /// Hierarchical PNG validation: pngcheck → libpng/image decode.
 ///
 /// Returns `false` when magic indicates PNG but authoritative validation
@@ -1322,7 +1318,7 @@ fn try_pngcheck_validation(path: &Path) -> PngValidationOutcome {
 /// Structural decode probe: `Ok(())` when the PNG decodes, `Err` with the
 /// decoder failure otherwise. There is no "decoded but invalid" middle state.
 fn png_libpng_decode_probe(path: &Path) -> Result<()> {
-    super::image_detection::open_image_with_limits_without_png_heuristic(path)
+    super::image_detection::open_image_with_limits(path)
         .map(|_| ())
         .map_err(|err| {
             ImgQualityError::AnalysisError(format!(
@@ -1884,19 +1880,30 @@ mod tests {
     }
 
     #[test]
-    #[serial]
     fn png_heuristic_disabled_by_default() {
-        unsafe {
-            std::env::remove_var(ENV_ENABLE_PNG_HEURISTIC);
-        }
-        assert!(!png_heuristic_enabled());
+        assert!(!crate::png_heuristic_enabled());
     }
 
     #[test]
     #[serial]
-    fn retired_png_opt_in_cannot_override_format_proof() {
+    fn retired_png_opt_in_cannot_override_format_proof() -> Result<()> {
+        use crate::image::image_detection::{CompressionType, DetectedFormat, detect_compression};
+
         let _guard = crate::common_utils::EnvGuard::set(ENV_ENABLE_PNG_HEURISTIC, "1");
         assert!(!png_heuristic_enabled());
+        let mut file = NamedTempFile::new()?;
+        file.write_all(ONE_BY_ONE_RGBA_PNG)?;
+        assert_eq!(
+            detect_compression(&DetectedFormat::PNG, file.path())?,
+            CompressionType::Lossless
+        );
+        assert_eq!(
+            crate::image::image_detection::open_image_with_limits(file.path())?
+                .to_rgba8()
+                .as_raw(),
+            &[0, 0, 0, 0]
+        );
+        Ok(())
     }
 
     #[test]
