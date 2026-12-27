@@ -2246,6 +2246,7 @@ pub(crate) fn movie_presentation_reason(
 #[derive(Debug)]
 pub(crate) struct SampleCounts {
     pub(crate) pictures: u64,
+    pub(crate) continuous_video: bool,
     pub(crate) audio: Vec<u64>,
 }
 

@@ -756,6 +756,7 @@ impl<'a> Movie<'a> {
     fn sample_counts(&self) -> SampleCounts {
         SampleCounts {
             pictures: self.picture_track().count,
+            continuous_video: self.picture_track().continuous,
             audio: self
                 .tracks
                 .iter()
@@ -1460,6 +1461,32 @@ mod tests {
         )
         .map(|(count, _)| count)
     }
+    #[test]
+    fn matroska_frame_ends_distinguish_rounding_from_contiguous_vfr() -> Result<()> {
+        let check = |durations: [i64; 8]| -> Result<bool> {
+            let pts = [0, 42, 83, 125, 167, 208, 250, 292];
+            let records = frames(8, 42, |i, frame| {
+                frame
+                    .replace(&format!("pts={}", i * 42), &format!("pts={}", pts[i]))
+                    .replace("duration=42", &format!("duration={}", durations[i]))
+            });
+            let info = inventory("1/1000");
+            let mut input = records.as_bytes();
+            let mut movie = Movie::new(&mut input, &info)?;
+            let progress = AtomicU64::new(0);
+            while movie.next_picture(&progress)?.is_some() {}
+            let counts = movie.sample_counts();
+            assert_eq!(counts.pictures, 8);
+            Ok(counts.continuous_video)
+        };
+        assert!(check([42, 41, 42, 42, 41, 42, 42, 42])?);
+        assert!(!check([42; 8])?);
+        assert!(!check([42, 41, 42, 42, 41, 42, 41, 42])?);
+        assert!(check([42, 42, 42, 42, 42, 42, 42, 0]).is_err());
+        assert!(check([42, 39, 42, 42, 41, 42, 42, 42]).is_err());
+        Ok(())
+    }
+
     #[test]
     fn non_square_display_must_match_the_track_and_every_frame() -> Result<()> {
         let mut meta = inventory("1/24");

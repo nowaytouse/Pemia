@@ -1362,6 +1362,7 @@ mod tests {
                 s.as_bytes(),
                 MovieHash::VerifySamples(&crate::ffprobe::SampleCounts {
                     pictures,
+                    continuous_video: true,
                     audio: samples.to_vec(),
                 }),
             )

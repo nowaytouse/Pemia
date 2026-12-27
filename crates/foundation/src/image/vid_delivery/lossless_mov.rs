@@ -204,9 +204,9 @@ fn search(
     archive: bool,
     restore_quicktime: bool,
     basis: PresetSize,
+    counts: &crate::ffprobe::SampleCounts,
 ) -> Result<(&'static str, std::path::PathBuf)> {
-    let counts = crate::ffprobe::movie_sample_counts(source, &simple_movie(source)?)?;
-    let proof = MovieHash::VerifySamples(&counts);
+    let proof = MovieHash::VerifySamples(counts);
     let reference = movie_frame_hash(source, work, "reference.hash", proof)?;
     let mut winner = None;
     let mut best = u64::MAX;
@@ -322,6 +322,7 @@ pub fn encode_exact_movie(
         archive,
         quicktime,
         PresetSize::MediaPayload,
+        &crate::ffprobe::movie_sample_counts(source, &info)?,
     )?;
     crate::batch_control::checkpoint()?;
     fs::hard_link(winner, output)?;
@@ -357,6 +358,19 @@ pub fn prepare(
         !output.try_exists()?,
         "MOV staging destination already exists"
     );
+    let counts = crate::ffprobe::movie_sample_counts(source, &simple_movie(source)?)?;
+    // Matroska can round frame starts and durations independently to milliseconds.
+    // A MOV that derives durations from adjacent starts would change frame ends.
+    if kind == FormatKind::Mkv && !counts.continuous_video {
+        ensure!(
+            calculate_blake3_hash(source)? == expected,
+            "Lossless video source changed during timing checks"
+        );
+        tracing::warn!(
+            "Matroska frame ends do not match the following timestamps. Skipping lossless MOV conversion to preserve the original timing"
+        );
+        return Ok(None);
+    }
     let work = tempfile::tempdir_in(output.parent().context("Missing MOV destination parent")?)?;
     let (preset, path) = search(
         source,
@@ -365,6 +379,7 @@ pub fn prepare(
         false,
         matches!(kind, FormatKind::Mov | FormatKind::Mp4),
         PresetSize::CompleteFile,
+        &counts,
     )?;
     let size = fs::metadata(&path)?.len();
     let original = fs::metadata(source)?.len();
@@ -728,6 +743,14 @@ mod tests {
         create("color=blue:s=192x128:r=10")?;
         assert!(super::super::advanced::verify_lossless_samples(&source, merged.path()).is_err());
         assert!(verify(&source, merged.path()).is_err());
+
+        // At 24 fps, Matroska's millisecond clock can overlap frame ends by one tick.
+        create("testsrc2=s=192x128:r=24")?;
+        let original = FinalInputObservation::capture(&source)?;
+        let rounded = root.path().join("rounded.mov");
+        assert!(prepare(&source, original.blake3(), &rounded, None)?.is_none());
+        assert!(!rounded.try_exists()?);
+        original.verify_unchanged()?;
         Ok(())
     }
 }
