@@ -267,6 +267,12 @@ impl ConversionOutput {
 }
 
 impl crate::cli_runner::CliProcessingResult for ConversionOutput {
+    fn handled_retention(&self) -> bool {
+        // An explicit VID skip already applied the immutable or merged-copy
+        // policy, or verified a saved Photos receipt. Other skips need fallback.
+        self.success && self.strategy.target == TargetVideoFormat::Skip
+    }
+
     fn is_skipped(&self) -> bool {
         self.outcome() == crate::conversion::Outcome::Skipped
     }
@@ -373,6 +379,8 @@ mod smoke_tests {
 
     #[test]
     fn smoke_conversion_output_outcome() {
+        use crate::cli_runner::CliProcessingResult as _;
+
         let strategy = ConversionStrategy {
             target: TargetVideoFormat::Av1Mp4,
             reason: String::new(),
@@ -409,6 +417,7 @@ mod smoke_tests {
         output.success = true;
         output.message = "Skipped: size gate".to_string();
         assert_eq!(output.outcome(), crate::conversion::Outcome::Skipped);
+        assert!(output.handled_retention());
 
         output.strategy.target = TargetVideoFormat::HevcLosslessMkv;
         output.success = false;
@@ -421,6 +430,7 @@ mod smoke_tests {
         output.success = true;
         output.output_size = 0;
         assert_eq!(output.outcome(), crate::conversion::Outcome::Skipped);
+        assert!(!output.handled_retention());
 
         output.output_size = 50;
         output.strategy.target = TargetVideoFormat::Skip;

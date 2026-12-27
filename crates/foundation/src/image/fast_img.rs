@@ -5058,7 +5058,11 @@ fn stage_original_with_xmp(
 ) -> Result<()> {
     require_safe_original_rewrite(source)?;
     let source_image_data_hash = image_data_sha256(source)?;
-    let copied = std::fs::copy(source, staged_path).map_err(|error| {
+    let copied = std::io::copy(
+        &mut crate::io_utils::open_regular_nofollow(source)?,
+        &mut File::create_new(staged_path)?,
+    )
+    .map_err(|error| {
         ImgQualityError::AnalysisError(format!(
             "tier-2 XMP staging copy failed for {rel_path}: {error}"
         ))

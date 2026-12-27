@@ -766,6 +766,34 @@ class ImageCorpus(unittest.TestCase):
     @unittest.skipUnless(
         (RESOURCES / "drag_and_drop_processor").exists(), "Pemia launcher unavailable"
     )
+    def test_advanced_vid_retains_readonly_pair_without_second_merge(self):
+        with tempfile.TemporaryDirectory() as work, repair_database() as database:
+            source, output = Path(work) / "input", Path(work) / "delivery"
+            source.mkdir()
+            movie = source / "clip.mp4"
+            run(
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=8:d=1",
+                "-c:v", "libx264", "-threads", "1", movie,
+            )
+            movie.with_suffix(".xmp").write_bytes(XMP.encode())
+            originals = {p.name: p.read_bytes() for p in source.iterdir()}
+            for p in source.iterdir():
+                p.chmod(0o400)
+            run(
+                RESOURCES / "drag_and_drop_processor", "--videos-only", "--gui-exploration=true",
+                "--output", output, source,
+                env=dict(self.env, MFB_PG_CONNSTR=database, PEMIA_DELIVERY_INTENT="local",
+                         PEMIA_ADVANCED_MERGE_XMP="1", PEMIA_ADVANCED_ALLOW_LOSSY="0",
+                         PEMIA_ADVANCED_EXCLUDE_REGULAR="1"),
+            )
+            for directory in (source, output):
+                for name, data in originals.items():
+                    self.assertEqual((directory / name).read_bytes(), data)
+                    self.assertEqual((directory / name).stat().st_mode & 0o777, 0o400)
+
+    @unittest.skipUnless(
+        (RESOURCES / "drag_and_drop_processor").exists(), "Pemia launcher unavailable"
+    )
     def test_product_image_and_video_ownership(self):
         def snapshot():
             return {f.name: f.read_bytes() for f in self.root.iterdir()}

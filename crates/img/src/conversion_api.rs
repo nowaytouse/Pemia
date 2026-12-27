@@ -322,7 +322,7 @@ fn validate_conversion_preflight(
             config.base_dir.as_deref(),
             false,
         )
-        .map_err(|e| ImgQualityError::ConversionError(e.to_string()))?;
+        .map_err(ImgQualityError::verification_io_error)?;
 
         return Ok(Some(ConversionOutput {
             original_path: detection.file_path.clone(),
@@ -494,7 +494,7 @@ fn finalize_conversion_output(
                     config.base_dir.as_deref(),
                     false,
                 )
-                .map_err(|error| std::io::Error::other(error.to_string()))?;
+                .map_err(ImgQualityError::verification_io_error)?;
                 return Ok(false);
             }
             if detection.format == DetectedFormat::JPEG {

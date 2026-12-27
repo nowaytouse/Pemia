@@ -2290,12 +2290,16 @@ HEVC trials with the effective slow, slower or veryslow preset default to
 `mcstf=0:selective-mcstf=0` from the first encode. On x265 4.4 the default
 temporal prefilter can produce near-black frames even at CRF 5.
 
-If all ordinary finalists fail in extended search, a smaller SDR HEVC movie
-rejected for new luma steps may try the same final CRF once with
-`aq-mode=3:qg-size=8:aq-strength=1.2` (history phase `gradient_aq`). This
-trial keeps the preset, skips explicit quantization overrides and must pass
-the same delivery checks. Neither a passing candidate nor a peer limit
-failure enables it.
+After the ordinary finalists and CRF retries fail, a smaller 8-bit SDR HEVC
+movie with new luma steps or local detail loss can get a bounded retry,
+including when banding was the first reported defect.
+Any frame with new steps enables `aq-mode=3:qg-size=8:aq-strength=1.2`
+(`gradient_aq`), even if an earlier frame lost detail. If there is still no
+winner, measured detail loss selects `aq-mode=3:qg-size=8:aq-strength=1.0:no-sao=1`
+(`texture_aq`). Steps alone select `aq-mode=1:qg-size=8:aq-strength=1.0:psy-rd=1.2`
+(`ramp_aq`). Each runs at most once at the same final CRF and preset,
+respects explicit encoder options and must pass the same size, quality and
+delivery checks. Missing evidence and peer-limit failures do not enable retries.
 
 The VID worker returns fixed status and reason codes. For errors or a second
 attempt it can also emit `PEMIA_REHEARSAL_EVIDENCE` with available technical

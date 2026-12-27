@@ -53,6 +53,23 @@ fn chroma_patch(a: &[u8], b: &[u8], width: usize, limit: f64) -> Option<f64> {
     None
 }
 
+// Each partial sum is bounded by 65536 * 255. Keep the inner loop vectorizable
+// even with overflow checks enabled, and widen before summing a whole plane.
+fn plane_error(src: &[u8], dst: &[u8]) -> (i64, usize) {
+    const BLOCK: usize = 65536;
+    let (mut signed, mut absolute) = (0i64, 0usize);
+    for (a, b) in src.chunks(BLOCK).zip(dst.chunks(BLOCK)) {
+        let (mut bias, mut error) = (0i32, 0u32);
+        for (&before, &after) in a.iter().zip(b) {
+            bias = bias.wrapping_add(i32::from(after) - i32::from(before));
+            error = error.wrapping_add(u32::from(before.abs_diff(after)));
+        }
+        signed += i64::from(bias);
+        absolute += crate::numeric_cast::u32_to_usize_sat(error);
+    }
+    (signed, absolute)
+}
+
 fn scan(
     mut reader: impl BufRead,
     w: usize,
@@ -110,11 +127,8 @@ fn scan(
                 continue;
             }
             chroma_changed |= offset != 0;
-            let mut signed = 0i64;
-            for (&before, &after) in src.iter().zip(dst) {
-                signed += i64::from(after) - i64::from(before);
-                error += usize::from(before.abs_diff(after));
-            }
+            let (signed, delta) = plane_error(src, dst);
+            error += delta;
             let signed = crate::numeric_cast::i64_to_f64(signed);
             *sum += signed;
             shift = shift.max(signed.abs() / usize_to_f64(n));
@@ -392,6 +406,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn plane_error_keeps_signed_and_absolute_totals_across_blocks() {
+        let mut a = vec![0; 131_073];
+        let mut b = vec![255; a.len()];
+        a[65_536..].fill(255);
+        b[65_536..].fill(0);
+        assert_eq!(plane_error(&a, &b), (-255, 131_073 * 255));
+        assert_eq!(plane_error(&b, &a), (255, 131_073 * 255));
+    }
+
+    #[test]
     fn rescore_is_bound_to_luma_and_chroma_of_every_pair() -> Result<()> {
         let mut pair = vec![128u8; 16 * 18 * 3];
         pair[16 * 16] = 16;
@@ -430,6 +454,14 @@ mod tests {
         let noisy = |x: u8, y: u8| 99 + (x.wrapping_mul(13) ^ y.wrapping_mul(29)) % 3;
         assert_eq!(check(ramp, ramp)?, None);
         assert_eq!(check(steps, steps)?, None);
+        // Same error magnitude and histogram, but only the aligned plateaus
+        // introduce sustained two-level contours.
+        let flat = |_, _| 128;
+        assert_eq!(check(flat, |x, y| 127 + 2 * ((x + y) % 2))?, None);
+        assert_eq!(
+            check(flat, |x, y| 127 + 2 * (((x + y) / 8) % 2))?,
+            Some("ramp_steps")
+        );
         assert_eq!(check(steps, |x, y| 65 + (x + y) / 8 * 4)?, None);
         assert_eq!(check(ramp, |x, y| 64 + u8::midpoint(x, y) + (y % 2))?, None);
         assert_eq!(check(lines, |x, y| 96 + 8 * (x % 2) + (y % 2))?, None);

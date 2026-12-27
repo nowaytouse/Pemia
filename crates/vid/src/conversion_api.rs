@@ -1357,7 +1357,7 @@ fn convert_inner(
             config.base_dir.as_deref(),
             false,
         )
-        .map_err(|e| VidQualityError::GeneralError(e.to_string()))?;
+        .map_err(VidQualityError::verification_io_error)?;
 
         return Ok(ConversionOutput {
             input_path: input.display().to_string(),
@@ -1391,7 +1391,7 @@ fn convert_inner(
             config.output_dir.as_deref(),
             config.base_dir.as_deref(),
         )
-        .map_err(|err| VidQualityError::GeneralError(err.to_string()))?;
+        .map_err(VidQualityError::verification_io_error)?;
         retained_output(input, copied.as_deref().or(Some(input)), reason)
     };
     if let OriginalProbe::Eligible(kind) | OriginalProbe::Lossless(kind) = regular {
@@ -2249,17 +2249,17 @@ fn convert_inner(
             let (predicted_crf, source) = measured_crf(input, &detection, config.codec)?;
             let warm_start_crf = if let Some(hint) = detection.precision.last_best_crf {
                 foundation::log_hint!(&format!(
-                    "Warm Start: Utilizing cached CRF hint ({hint:.1}) for accelerated anchor search"
+                    "Warm Start: Utilizing cached CRF hint ({hint:.2}) for accelerated anchor search"
                 ));
                 Some(hint)
             } else if let Some(hint) = detection.precision.last_best_effort_crf {
                 foundation::log_hint!(&format!(
-                    "Warm Start: Utilizing best-effort CRF hint ({hint:.1}) for accelerated anchor search"
+                    "Warm Start: Utilizing best-effort CRF hint ({hint:.2}) for accelerated anchor search"
                 ));
                 Some(hint)
             } else if let Some(hint) = config.codec.warm_start_crf_hint() {
                 foundation::log_hint!(&format!(
-                    "Warm Start: Utilizing global {} success CRF ({hint:.1}) for anchor convergence",
+                    "Warm Start: Utilizing global {} success CRF ({hint:.2}) for anchor convergence",
                     config.codec.as_str().to_uppercase()
                 ));
                 Some(foundation::numeric_cast::f64_to_f32_lossy(hint))
@@ -2273,7 +2273,7 @@ fn convert_inner(
                 config.codec.as_str(),
             );
             foundation::log_detail!(&format!(
-                "{} {}: base CRF {:.1} → search anchor {:.1}",
+                "{} {}: base CRF {:.2} → search anchor {:.2}",
                 if ultimate { "[Ultimate]" } else { "[Precise]" },
                 flag_mode.description_en(),
                 predicted_crf,
@@ -2416,7 +2416,7 @@ fn convert_inner(
                         "apple_compat_hevc_quality",
                         input,
                         format!(
-                            "checking best-effort HEVC (CRF {:.1}, {} iters) against the delivery policy",
+                            "checking best-effort HEVC (CRF {:.2}, {} iters) against the delivery policy",
                             explore_result.optimal_crf, explore_result.iterations
                         ),
                     );
@@ -2464,7 +2464,7 @@ fn convert_inner(
                         },
                         success: true,
                         message: format!(
-                            "Apple compat fallback: kept best-effort output (CRF {:.1}, {} iters); quality and payload checks passed",
+                            "Apple compat fallback: kept best-effort output (CRF {:.2}, {} iters); quality and payload checks passed",
                             explore_result.optimal_crf, explore_result.iterations
                         ),
                         final_crf: explore_result.optimal_crf,
@@ -2492,7 +2492,7 @@ fn convert_inner(
                     config.base_dir.as_deref(),
                     false,
                 )
-                .map_err(|e| VidQualityError::GeneralError(e.to_string()))?;
+                .map_err(VidQualityError::verification_io_error)?;
 
                 if !decision.failed {
                     record_no_candidate(
@@ -2622,7 +2622,7 @@ fn convert_inner(
             );
         } else {
             log_detail!(&format!(
-                "Updated video cache with {} CRF hint: {:.1}",
+                "Updated video cache with {} CRF hint: {:.2}",
                 if cache_exact_hint {
                     "exact"
                 } else {
@@ -2657,8 +2657,9 @@ fn convert_inner(
     }
 
     foundation::log_detail!(&format!(
-        "Complete: {:.1}% of original",
-        size_ratio * 100.0_f64
+        "Complete file including metadata: {} → {output_size} bytes ({:+} bytes)",
+        detection.file_size,
+        i128::from(output_size) - i128::from(detection.file_size)
     ));
 
     Ok(ConversionOutput {

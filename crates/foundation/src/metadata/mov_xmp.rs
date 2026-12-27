@@ -191,6 +191,23 @@ mod tests {
         assert_eq!(fs::read(&src)?, source);
         packet.verify_unchanged()?;
 
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let root = dir.path().join("retained");
+            xattr::set(&src, "org.pemia.synthetic", b"test")?;
+            let mode = fs::metadata(&src)?.permissions();
+            fs::set_permissions(&src, fs::Permissions::from_mode(0o400))?;
+            let copy = crate::copy_on_skip_or_fail(&src, Some(&root), None, false)?.unwrap();
+            assert!(fs::read(&copy)?.starts_with(&source));
+            assert!(has_exact_embedded_xmp(&copy, &packet)?);
+            crate::metadata::verify_exact_metadata_copy(&src, &copy)?;
+            assert_eq!(fs::metadata(&src)?.permissions().mode() & 0o777, 0o400);
+            assert_eq!(fs::read(&src)?, source);
+            packet.verify_unchanged()?;
+            fs::set_permissions(&src, mode)?;
+        }
+
         // An existing packet must not be overwritten, or combined with a second one.
         fs::write(
             &xmp,

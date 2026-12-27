@@ -239,7 +239,7 @@ impl CheckpointHeader {
         Ok(Self {
             format_version: CHECKPOINT_FORMAT_VERSION,
             target_dir: Manager::normalize_path(target_dir),
-            output_root: output_root.map(Manager::normalize_path),
+            output_root: output_root.map(Manager::output_root_key),
             cache_algorithm_version: cache_algorithm(),
             cache_schema_version: CACHE_SCHEMA_VERSION,
             created_at: current_unix_secs()?,
@@ -691,7 +691,7 @@ impl Manager {
         let Some(header) = loaded.header else {
             return Ok(None);
         };
-        if loaded.entries.is_empty() || header.output_root != output_root.map(Self::normalize_path)
+        if loaded.entries.is_empty() || header.output_root != output_root.map(Self::output_root_key)
         {
             return Ok(None);
         }
@@ -1281,6 +1281,21 @@ impl Manager {
             },
             None,
         ))
+    }
+
+    fn output_root_key(path: &Path) -> String {
+        // The checkpoint can precede the first write. Bind a pending directory
+        // to the same real parent as the output lock, without creating it.
+        if path
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+            && let Ok(root) = std::path::absolute(path)
+                .and_then(|p| crate::pipeline::verification::canonical_working_copy_path(&p))
+            && let Some(key) = root.to_str()
+        {
+            return key.to_owned();
+        }
+        Self::normalize_path(path)
     }
 
     fn normalize_path(path: &Path) -> String {
@@ -2769,6 +2784,35 @@ mod tests {
             "checkpoint SQLite blob should be cleared after output-root reset"
         );
         teardown_test_env(guard);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_output_keeps_its_checkpoint_identity_when_created() -> anyhow::Result<()> {
+        let (target, _progress, _guard) = setup_test_env()?;
+        let parent = TempDir::new()?;
+        let alias = parent.path().join("alias");
+        let real = parent.path().join("real");
+        fs::create_dir(&real)?;
+        std::os::unix::fs::symlink(&real, &alias)?;
+        let planned = alias.join("output");
+        let input = target.path().join("input.mp4");
+        create_test_file(&input)?;
+        let manager = Manager::new_with_context(target.path(), Some(&planned))?;
+        assert!(!planned.exists());
+        fs::create_dir(&planned)?;
+        manager.mark_completed(&input)?;
+        drop(manager);
+
+        let count = |root: &Path| Manager::saved_entry_count(target.path(), Some(root));
+        assert_eq!(count(&real.join("output"))?, 1);
+        assert_eq!(count(&planned)?, 1);
+        fs::remove_file(&alias)?;
+        std::os::unix::fs::symlink(parent.path(), &alias)?;
+        fs::create_dir(&planned)?;
+        assert_eq!(count(&planned)?, 0);
+        assert_eq!(count(&real.join("output"))?, 1);
         Ok(())
     }
 

@@ -262,7 +262,7 @@ fn smart_copy_with_policy(
         crate::XmpMerger::stage_gif_copy(source, packet, &staged, &original_hash)?;
         true
     } else {
-        let copied = fs::copy(source, staged.path()).with_context(|| {
+        let copied = crate::metadata::stage_payload(source, &staged).with_context(|| {
             format!(
                 "Failed to stage copy {} for {}",
                 source.display(),
@@ -277,7 +277,10 @@ fn smart_copy_with_policy(
             "Staged copy length mismatch for {}: expected {source_size}, copied {copied}",
             source.display()
         );
-        if !immutable && crate::common_utils::calculate_blake3_hash(staged.path())? != original_hash
+        // Without an overlay the final post-metadata digest covers this exact copy.
+        if !immutable
+            && sidecar.is_some()
+            && crate::common_utils::calculate_blake3_hash(staged.path())? != original_hash
         {
             anyhow::bail!("Archive payload changed while copying {}", source.display());
         }
@@ -403,10 +406,10 @@ fn verify_existing_archive_copy(staged: &Path, destination: &Path) -> Result<()>
     if crate::common_utils::calculate_blake3_hash(staged)?
         != crate::common_utils::calculate_blake3_hash(destination)?
     {
-        return Err(anyhow::anyhow!(
-            "Refusing to reuse archive destination with a different payload: {}",
-            destination.display()
-        ));
+        return Err(crate::UnifiedError::analysis_error(
+            "Refusing to reuse archive destination with a different payload",
+        )
+        .into());
     }
     crate::metadata::verify_exact_metadata_copy(staged, destination).with_context(|| {
         format!(
@@ -521,9 +524,10 @@ fn ensure_unique_companion_owner(source: &Path) -> Result<()> {
             .and_then(|v| v.to_str())
             .is_some_and(|other| other.eq_ignore_ascii_case(stem))
         {
-            anyhow::bail!(
-                "ambiguous sidecar ownership: another source has the same stem; originals retained"
-            );
+            return Err(crate::UnifiedError::analysis_error(
+                "ambiguous sidecar ownership: another source has the same stem; originals retained",
+            )
+            .into());
         }
     }
     Ok(())
@@ -828,6 +832,8 @@ mod tests {
             .expect_err("a conflicting archive destination must fail closed");
 
         assert!(error.to_string().contains("different payload"));
+        assert!(!crate::BatchErrorMode::LogAndContinue.should_abort_error(&error));
+        assert!(crate::BatchErrorMode::FailFast.should_abort_error(&error));
         assert_eq!(fs::read(&source).unwrap(), b"source archive payload");
         assert_eq!(
             fs::read(&destination).unwrap(),
@@ -957,6 +963,39 @@ mod tests {
             smart_copy_with_structure(&source, &output, None, false)?,
             dest
         );
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn readonly_pair_keeps_permissions_and_attributes_after_staging() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TempDir::new()?;
+        let original = root.path().join("still.gif");
+        let packet = original.with_extension("xmp");
+        fs::write(&original, b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0;")?;
+        fs::write(&packet, b"<xmp>private pair</xmp>")?;
+        for path in [&original, &packet] {
+            xattr::set(path, "user.pemia-test", b"preserve")?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o400))?;
+        }
+        let output = root.path().join("archive");
+        for _ in 0..2 {
+            let copy = copy_original_on_skip(&original, Some(&output), None)?.unwrap();
+            for (src, dst) in [
+                (&original, copy.clone()),
+                (&packet, copy.with_extension("xmp")),
+            ] {
+                assert_eq!(fs::read(src)?, fs::read(&dst)?);
+                assert_eq!(fs::metadata(src)?.permissions().mode() & 0o777, 0o400);
+                crate::metadata::verify_exact_metadata_copy(src, &dst)?;
+                assert_eq!(
+                    xattr::get(dst, "user.pemia-test")?.as_deref(),
+                    Some(&b"preserve"[..])
+                );
+            }
+        }
         Ok(())
     }
 

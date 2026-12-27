@@ -1131,9 +1131,9 @@ $mm->{Pantry}{Struct}{History} //= { %{$mm->{History}}, Namespace => 'xmpMM' };
             ".mfb-modern-xmp-",
             ".tmp",
         )?;
-        let staged_path = staged.into_temp_path();
-        let copied = std::fs::copy(media_path, &staged_path)
+        let copied = crate::metadata::stage_payload(media_path, &staged)
             .context("failed to stage modern container for native XMP merge")?;
+        let staged_path = staged.into_temp_path();
         if copied != source_identity.len {
             bail!(
                 "modern container staging length mismatch: expected={} actual={}",
@@ -1376,8 +1376,8 @@ $mm->{Pantry}{Struct}{History} //= { %{$mm->{History}}, Namespace => 'xmpMM' };
             ".mfb-jxl-xmp-",
             ".tmp",
         )?;
+        let copied = crate::metadata::stage_payload(media_path, &staged)?;
         let staged_path = staged.into_temp_path();
-        let copied = std::fs::copy(media_path, &staged_path)?;
         if copied != source_size {
             bail!(
                 "JXL staging copy changed length before XMP merge for {}: expected={source_size} actual={copied}",
@@ -1984,8 +1984,8 @@ pub(crate) fn merge_selected_xmp(input: &Path, dest: &Path, xmp_path: &Path) -> 
             );
             staged.into_temp_path()
         } else {
+            crate::metadata::stage_payload(dest, &staged)?;
             let staged = staged.into_temp_path();
-            std::fs::copy(dest, &staged)?;
             ensure!(
                 crate::common_utils::calculate_blake3_hash(&staged)? == destination_hash,
                 "copied-file destination changed while staging XMP merge"

@@ -4111,18 +4111,12 @@ impl ImageBatchWorker<'_> {
                         .err()
                     });
                     if let Some(copy_error) = copy_error {
-                        log_fatal!(
-                            "Fatal Integrity Violation",
-                            &format!(
-                                "Critical Data Link failure after skip ({}): {}. DATA LOSS RISK!",
-                                path.display(),
-                                copy_error
-                            )
-                        );
+                        let reason = format!("failed to preserve skipped source: {copy_error}");
+                        log_failure!(label = "Original retention", "{reason}");
                         self.record_failure(
                             path,
-                            &format!("failed to preserve skipped source: {copy_error}"),
-                            true,
+                            &reason,
+                            image_batch_should_abort(self.config.error_mode, &copy_error),
                         );
                     } else {
                         foundation::progress_mode::image_skipped(path, &error_text);

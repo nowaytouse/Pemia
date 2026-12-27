@@ -1534,6 +1534,21 @@ fn copy_macos_delivery_xattrs(src: &Path, dst: &Path, report: &mut MetadataDeliv
     record_xattr_delivery_result(copy_macos_exact_copy_xattrs(src, dst), report);
 }
 
+/// Copy only bytes to a fresh private stage. `fs::copy` also installs source
+/// permissions, which can block the XMP writer and filesystem metadata pass.
+pub(crate) fn stage_payload(src: &Path, stage: &tempfile::NamedTempFile) -> io::Result<u64> {
+    io::copy(
+        &mut crate::io_utils::open_regular_input_leaf(src)?,
+        &mut stage.as_file(),
+    )
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn defer_source_permissions(source: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    source.permissions().mode() & 0o200 == 0
+}
+
 /// Keep the new candidate private and writable until sidecars and xattrs are complete.
 #[cfg(target_os = "macos")]
 pub(crate) fn prepare_readonly_delivery(

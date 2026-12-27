@@ -627,7 +627,7 @@ fn copy_xmp_sidecar_if_exists(
             ".tmp",
         )
         .map_err(|error| error.to_string())?;
-        std::fs::copy(&sidecar, staged.path()).map_err(|error| error.to_string())?;
+        crate::metadata::stage_payload(&sidecar, &staged).map_err(|error| error.to_string())?;
         preserve_xmp_filesystem(&sidecar, staged.path())?;
         verify_xmp_copy(&sidecar, staged.path(), &hash)?;
         if crate::metadata::find_xmp_sidecar(source)

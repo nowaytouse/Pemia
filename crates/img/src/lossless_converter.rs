@@ -134,7 +134,7 @@ fn retain_rejected_image(
         options.base_dir.as_deref(),
         options.verbose(),
     )
-    .map_err(|e| ImgQualityError::ConversionError(e.to_string()))?;
+    .map_err(ImgQualityError::verification_io_error)?;
     trace::no_candidate();
     mark_as_processed(input);
     Ok(TaskResult::skipped_custom(

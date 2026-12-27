@@ -2080,10 +2080,12 @@ fn commit_validated_candidate(
         parent,
         ".mfb-delivery-",
         &suffix,
-    )?
-    .into_temp_path();
+    )?;
     if in_place_commit {
-        fs::copy(temp, &staged)?;
+        crate::metadata::stage_payload(temp, &staged)?;
+    }
+    let staged = staged.into_temp_path();
+    if in_place_commit {
         let report = crate::metadata::preserve_filesystem_for_delivery(temp, &staged)?;
         if [report.xattr, report.timestamps]
             .contains(&crate::metadata::MetadataLayerOutcome::PartialAudit)
@@ -2171,10 +2173,9 @@ fn prepare_output_metadata(
 
         let src_exists = src_metadata.is_some();
         #[cfg(target_os = "macos")]
-        let defer_access = src_metadata.is_some_and(|m| {
-            use std::os::unix::fs::PermissionsExt as _;
-            m.permissions().mode() & 0o200 == 0
-        });
+        let defer_access = src_metadata
+            .as_ref()
+            .is_some_and(crate::metadata::defer_source_permissions);
         // Applying read-only source permissions now blocks later Spotlight and XMP writes.
         let metadata_result = match preserve_codec_embedded_metadata {
             #[cfg(target_os = "macos")]

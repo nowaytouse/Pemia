@@ -142,6 +142,13 @@ fn preserve_for_delivery_inner(
     let mut report = MetadataDeliveryReport::default();
 
     match std::fs::metadata(src) {
+        #[cfg(target_os = "macos")]
+        Ok(metadata) if super::defer_source_permissions(&metadata) => {
+            let mut report = super::prepare_readonly_delivery(src, dst, copy_internal_metadata)?;
+            apply_file_timestamps_for_delivery(src, dst, &mut report)?;
+            super::seal_private_delivery(src, dst)?;
+            return Ok(report);
+        }
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             crate::media_conversion_gate::delivery_metadata_batch_audit(

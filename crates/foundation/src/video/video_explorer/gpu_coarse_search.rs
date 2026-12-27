@@ -809,7 +809,7 @@ impl<'a> ExploreSession<'a> {
         let (crf, payload) = session.search()?;
         let (mut result, mut reason) =
             session.verify_selection(crf, payload, self.payload_source, &verifier)?;
-        if let Some(retry) = session.retry_gradient(&result, self.payload_source, &verifier)? {
+        if let Some(retry) = session.retry_spatial(&result, self.payload_source, &verifier)? {
             result = retry;
             reason = "measured_fallback";
         }
@@ -819,7 +819,6 @@ impl<'a> ExploreSession<'a> {
             result.output_pure_media_size,
             result.ssim,
         );
-        let _early_insight = Self::handle_early_insight(&result, session.tracking);
         self.append_result_log_lines(&mut result)?;
         self.log_gpu_mapping(&result);
         if result.quality_passed.is_passed()
@@ -1374,59 +1373,6 @@ impl<'a> ExploreSession<'a> {
         }
     }
 
-    fn handle_early_insight(result: &ExploreResult, tracking: &TrackingState) -> bool {
-        if !result.early_insight_triggered {
-            return false;
-        }
-
-        crate::log_info!(
-            crate::infra::static_logs::messages::LABEL_PHASE_2,
-            &format!(
-                "{} Early Insight Triggered: Quality Plateau Detected",
-                crate::media_conversion_gate::ui_icon_pick(
-                    crate::modern_ui::symbols::WARNING,
-                    crate::modern_ui::symbols::plain::WARNING,
-                )
-            )
-        );
-        crate::log_info!(
-            crate::infra::static_logs::messages::LABEL_PHASE_2,
-            "No measured quality improvement over 3 consecutive iterations"
-        );
-        if let Some(vmaf) = tracking.best_vmaf {
-            let vmaf_pass = vmaf >= crate::constants::EXPLORATION_VMAF_Y_SANITY_FLOOR;
-            crate::log_info!(
-                crate::infra::static_logs::messages::LABEL_PHASE_2,
-                &format!(
-                    "VMAF-Y: {vmaf:.2} {op} {floor:.1} {icon} (sanity floor)",
-                    op = if vmaf_pass { "≥" } else { "<" },
-                    floor = crate::constants::EXPLORATION_VMAF_Y_SANITY_FLOOR,
-                    icon = crate::modern_ui::symbols::ok_fail_icon(vmaf_pass)
-                )
-            );
-        }
-        if let Some((u, v)) = tracking.best_psnr_uv {
-            let u_pass = u >= crate::constants::EXPLORATION_PSNR_UV_SANITY_FLOOR;
-            let v_pass = v >= crate::constants::EXPLORATION_PSNR_UV_SANITY_FLOOR;
-            crate::log_info!(
-                crate::infra::static_logs::messages::LABEL_PHASE_2,
-                &format!(
-                    "PSNR-UV: U={u:.2} dB {u_icon}, V={v:.2} dB {v_icon} (sanity floor ≥ \
-                     {floor:.1} dB)",
-                    u_icon = crate::modern_ui::symbols::ok_fail_icon(u_pass),
-                    v_icon = crate::modern_ui::symbols::ok_fail_icon(v_pass),
-                    floor = crate::constants::EXPLORATION_PSNR_UV_SANITY_FLOOR
-                )
-            );
-        }
-
-        crate::log_info!(
-            crate::infra::static_logs::messages::LABEL_PHASE_2,
-            "Quality plateau detected — Phase 3 verification still runs (3D quality gate applies)"
-        );
-        false
-    }
-
     fn append_result_log_lines(&self, result: &mut ExploreResult) -> Result<()> {
         let output_size_actual = fs::metadata(self.output)
             .with_context(|| {
@@ -1442,11 +1388,14 @@ impl<'a> ExploreSession<'a> {
             let ratio = crate::numeric_cast::u64_to_f64(result.output_pure_media_size)
                 / crate::numeric_cast::u64_to_f64(result.input_pure_media_size);
             let pct = (ratio - 1.0_f64) * 100.0_f64;
-            format!("   PureMediaChange: {ratio:.2}x ({pct:+.1}%) vs original payload")
+            let before = result.input_pure_media_size;
+            let after = result.output_pure_media_size;
+            let delta = i128::from(after) - i128::from(before);
+            format!("   PureMediaChange: {before} → {after} bytes ({delta:+} bytes, {pct:+.2}%)")
         };
         result.log.push(size_change_line);
         result.log.push(format!(
-            "   TotalFile: {} → {}",
+            "   TotalFile (before metadata transfer): {} → {}",
             crate::format_bytes(self.input_size),
             crate::format_bytes(output_size_actual)
         ));
@@ -3049,7 +2998,7 @@ impl FineTuneEncoder<'_> {
             let error_detail = Self::read_ffmpeg_error_detail(&stderr_path);
             Self::cleanup_stderr_log(&stderr_path, "after failure");
             return Err(anyhow::Error::msg(status).context(format!(
-                "{} Encoding failed at CRF {crf:.1}{error_detail}",
+                "{} Encoding failed at CRF {crf:.2}{error_detail}",
                 crf_fail_tag()
             )));
         }
@@ -3350,7 +3299,7 @@ impl FineTuneEncoder<'_> {
         if progress_duration_secs > 0.0_f64 {
             let pct = (current_secs / progress_duration_secs * 100.0).min(100.0);
             let stage = format!(
-                "CRF {crf:.1} | {pct:.1}% | {current_secs:.1}s/{progress_duration_secs:.1}s | \
+                "CRF {crf:.2} | {pct:.1}% | {current_secs:.1}s/{progress_duration_secs:.1}s | \
                  {last_fps:.0}fps | {last_speed}"
             );
             if let Some(progress_host) = &self.progress_host {
@@ -4352,8 +4301,9 @@ impl<'a> CpuFineTuneSession<'a> {
                         if !vmaf_improved && !psnr_improved {
                             failure_credibility += 1.0_f64;
                             if failure_credibility >= 3.0_f64 {
-                                crate::log_detail!(
-                                    "Quality plateau reached after 3 probes. Stopping refinement."
+                                crate::log_info!(
+                                    crate::infra::static_logs::messages::LABEL_PHASE_2,
+                                    "No quality gain across three probes. Ending coarse search."
                                 );
                                 self.early_insight_triggered = true;
                                 break;
@@ -4625,7 +4575,7 @@ impl<'a> CpuFineTuneSession<'a> {
         } else if wall_hits > 0 {
             crate::log_info!(
                 crate::infra::static_logs::messages::LABEL_PHASE_2,
-                &format!("[CPU] Size wall hit: overshoot at CRF < {last_good_crf:.1}")
+                &format!("[CPU] Size wall hit: overshoot at CRF < {last_good_crf:.2}")
             );
             crate::log_info!(
                 crate::infra::static_logs::messages::LABEL_PHASE_2,
@@ -4694,8 +4644,9 @@ impl<'a> CpuFineTuneSession<'a> {
             let ceiling_pct = self.pure_media_size_pct(ceiling_size);
 
             if ceiling_pct >= 0.0_f64 {
-                crate::log_detail!(
-                    "No size reduction at maximum CRF {max_crf:.2} ({ceiling_pct:+.1}%)."
+                crate::log_info!(
+                    crate::infra::static_logs::messages::LABEL_PHASE_2,
+                    &format!("No size reduction at maximum CRF {max_crf:.2} ({ceiling_pct:+.1}%).")
                 );
                 self.best_crf = Some(max_crf);
                 self.best_size = Some(ceiling_size);
@@ -4817,7 +4768,10 @@ impl<'a> CpuFineTuneSession<'a> {
                     }
 
                     if stagnation_count >= 6 && pure_media_size_pct > 110.0_f64 && test_crf > 30.0 {
-                        crate::log_detail!("Size plateau reached. Stopping search.");
+                        crate::log_info!(
+                            crate::infra::static_logs::messages::LABEL_PHASE_2,
+                            "Size reduction stalled. Ending coarse search."
+                        );
                         if self.best_crf.is_none() {
                             self.best_crf = Some(best_tested_crf);
                             self.best_size = Some(best_tested_size);
@@ -4908,8 +4862,9 @@ impl<'a> CpuFineTuneSession<'a> {
                     if !vmaf_improved && !psnr_improved {
                         failure_credibility += 1.0_f64;
                         if failure_credibility >= 3.0_f64 {
-                            crate::log_detail!(
-                                "Quality plateau reached after 3 probes. Stopping refinement."
+                            crate::log_info!(
+                                crate::infra::static_logs::messages::LABEL_PHASE_2,
+                                "No quality gain across three probes. Ending coarse search."
                             );
                             if self.best_crf.is_none() {
                                 self.best_crf = Some(best_tested_crf);
@@ -6190,45 +6145,92 @@ impl<'a> CpuFineTuneSession<'a> {
         Ok(result)
     }
 
-    // A finer quantization grid can retain shallow ramps at the same CRF.
-    // Try it only after the normal finalists and all CRF retries have failed.
-    fn retry_gradient(
+    // The first veto can hide later contours. Use the full scan only after
+    // both finalists and the ordinary CRF retries have failed.
+    fn retry_spatial(
         &mut self,
         result: &ExploreResult,
         source: &Path,
         verifier: &ExploreQualityVerifier<'_>,
     ) -> Result<Option<ExploreResult>> {
+        let Some(local) = result.local_frames else {
+            return Ok(None);
+        };
+        let measured_defect = match result.quality_rejection_code {
+            Some("ramp_steps") => local.steps > 0,
+            Some("detail_loss") => local.detail > 0,
+            Some("added_banding" | "banding" | "contour") => local.detail > 0 || local.steps > 0,
+            _ => false,
+        };
         if !self.ultimate_mode
             || self.encoder != VideoEncoder::Hevc
             || self.input_is_animated_image_like
-            || result.quality_rejection_code != Some("ramp_steps")
-            || result.local_frames.is_none_or(|f| f.steps == 0)
+            || !measured_defect
             || !result.measured_quality_rejection()
             || !self.candidate_fits(result.output_pure_media_size)
             || crate::float_compare::approx_eq_crf(result.optimal_crf, 0.0)
             || verifier
                 .probe_result
-                .is_none_or(|p| pick_pix_fmt(p) != "yuv420p")
+                .is_none_or(|p| p.is_hdr() || pick_pix_fmt(p) != "yuv420p")
         {
             return Ok(None);
         }
-        let mut encoder = self.fine_tune_encoder.clone();
-        let params = encoder.hdr_x265_params.get_or_insert_with(String::new);
+        let params = self
+            .fine_tune_encoder
+            .hdr_x265_params
+            .as_deref()
+            .unwrap_or_default();
         if ["aq-mode", "aq-strength", "qg-size", "no-aq"]
             .iter()
             .any(|key| crate::x265_params::contains_param_key(params, key))
         {
             return Ok(None);
         }
-        crate::x265_params::push_param(params, "aq-mode=3:qg-size=8:aq-strength=1.2");
+        let fallback = if local.detail > 0 {
+            (
+                ![
+                    "sao",
+                    "no-sao",
+                    "selective-sao",
+                    "limit-sao",
+                    "no-limit-sao",
+                ]
+                .iter()
+                .any(|key| crate::x265_params::contains_param_key(params, key)),
+                "texture_aq",
+                "aq-mode=3:qg-size=8:aq-strength=1.0:no-sao=1",
+            )
+        } else {
+            (
+                !["psy-rd", "no-psy-rd"]
+                    .iter()
+                    .any(|key| crate::x265_params::contains_param_key(params, key)),
+                "ramp_aq",
+                "aq-mode=1:qg-size=8:aq-strength=1.0:psy-rd=1.2",
+            )
+        };
         let backup = crate::path_safety::isolated_temp_path_for_search(self.output)?;
-        self.try_quality_alternative(
-            result.optimal_crf,
-            &backup,
-            source,
-            verifier,
-            Some(&encoder),
-        )
+        for (enabled, phase, options) in [
+            (
+                local.steps > 0,
+                "gradient_aq",
+                "aq-mode=3:qg-size=8:aq-strength=1.2",
+            ),
+            fallback,
+        ] {
+            if enabled
+                && let Some(winner) = self.try_quality_alternative(
+                    result.optimal_crf,
+                    &backup,
+                    source,
+                    verifier,
+                    Some((phase, options)),
+                )?
+            {
+                return Ok(Some(winner));
+            }
+        }
+        Ok(None)
     }
 
     fn try_quality_alternative(
@@ -6237,14 +6239,14 @@ impl<'a> CpuFineTuneSession<'a> {
         backup: &Path,
         source: &Path,
         verifier: &ExploreQualityVerifier<'_>,
-        gradient: Option<&FineTuneEncoder<'_>>,
+        spatial: Option<(&'static str, &'static str)>,
     ) -> Result<Option<ExploreResult>> {
         crate::batch_control::checkpoint()?;
         crate::log_info!(
             crate::infra::static_logs::messages::LABEL_PHASE_5,
             &format!("Visual quality retry at CRF {crf:.2} with unchanged quality gates")
         );
-        if gradient.is_none()
+        if spatial.is_none()
             && let Some(candidate) = self.finalist.take_if(|f| {
                 f.product.matches(
                     crf,
@@ -6268,16 +6270,21 @@ impl<'a> CpuFineTuneSession<'a> {
         let saved = self.rendered_candidate;
         fs::rename(self.output, backup)?;
         let _guard = crate::conversion::TempOutputGuard::new(backup.to_owned());
-        let trial = if let Some(encoder) = gradient {
+        let trial = if let Some((phase, options)) = spatial {
+            let mut encoder = self.fine_tune_encoder.clone();
+            crate::x265_params::push_param(
+                encoder.hdr_x265_params.get_or_insert_with(String::new),
+                options,
+            );
             crate::log_info!(
                 crate::infra::static_logs::messages::LABEL_PHASE_5,
-                "New luma steps after CRF search. Retrying once with aq-mode=3:qg-size=8:aq-strength=1.2"
+                &format!("Spatial retry {phase} at CRF {crf:.2} with {options}")
             );
             let trial = encoder.render(
                 crf,
                 AnimatedExplorationEncodeMode::FullTimeline,
                 self.final_output_preset,
-                "gradient_aq",
+                phase,
             )?;
             self.iterations = self.iterations.saturating_add(1);
             trial
@@ -8363,21 +8370,43 @@ mod tests {
 
     #[test]
     #[ignore = "requires FFmpeg with libx264, x265 4.4 and libvmaf"]
-    fn slow_hevc_preserves_dither_and_rechecks_gradient_retry() -> anyhow::Result<()> {
-        for (filter, gop, quality, crf, retry) in [
+    fn slow_hevc_preserves_dither_and_rechecks_spatial_retries() -> anyhow::Result<()> {
+        for (size, filter, gop, quality, crf, retry, encodes) in [
             (
+                "320x240",
                 r"geq=lum=56+floor((X+Y+N)/4)+mod(X+Y\,2)*2:cb=128:cr=128",
                 "1",
                 "5",
                 5.0,
-                false,
+                None,
+                1,
             ),
             (
+                "320x240",
                 "geq=lum=32+floor(Y/2)+2*floor(N/4):cb=128:cr=128",
                 "12",
                 "24",
                 23.0,
-                true,
+                Some("ramp_steps"),
+                2,
+            ),
+            (
+                "352x272",
+                "geq=lum=32+floor(Y/2)+2*floor(N/4):cb=128:cr=128",
+                "12",
+                "24",
+                23.0,
+                Some("ramp_steps"),
+                3,
+            ),
+            (
+                "320x240",
+                r"geq=lum=40+floor((X+Y)/4)+mod(Y+X\,2)*2:cb=128:cr=128",
+                "12",
+                "24",
+                23.0,
+                Some("added_banding"),
+                2,
             ),
         ] {
             let dir = tempfile::tempdir()?;
@@ -8391,11 +8420,11 @@ mod tests {
                     "-f",
                     "lavfi",
                     "-i",
-                    "nullsrc=s=320x240:r=24:d=1",
+                    &format!("nullsrc=s={size}:r=24:d=1"),
                     "-vf",
                     filter,
                     "-frames:v",
-                    if retry { "12" } else { "24" },
+                    if retry.is_some() { "12" } else { "24" },
                     "-c:v",
                     "libx264",
                     "-g",
@@ -8430,18 +8459,19 @@ mod tests {
             let mut session = super::CpuFineTuneSession::new(args, &mut tracking)?;
             let bytes = session.encode_final_domain(crf)?;
             let (first, _) = session.verify_selection(crf, bytes, &input, &verifier)?;
-            let winner = if retry {
-                assert_eq!(
-                    first.quality_rejection_code,
-                    Some("ramp_steps"),
-                    "{first:?}"
-                );
+            let winner = if let Some(reason) = retry {
+                assert_eq!(first.quality_rejection_code, Some(reason), "{first:?}");
+                if reason == "added_banding" {
+                    assert_eq!(first.local_frames.unwrap().detail, 12);
+                    session.fine_tune_encoder.hdr_x265_params = Some("sao=1".into());
+                    assert!(session.retry_spatial(&first, &input, &verifier)?.is_none());
+                }
                 session.fine_tune_encoder.hdr_x265_params = Some("aq-mode=1".into());
-                assert!(session.retry_gradient(&first, &input, &verifier)?.is_none());
+                assert!(session.retry_spatial(&first, &input, &verifier)?.is_none());
                 session.fine_tune_encoder.hdr_x265_params = None;
                 session
-                    .retry_gradient(&first, &input, &verifier)?
-                    .expect("independent gradient trial")
+                    .retry_spatial(&first, &input, &verifier)?
+                    .expect("independent spatial trial")
             } else {
                 first
             };
@@ -8451,12 +8481,8 @@ mod tests {
                 winner.output_pure_media_size,
                 crate::stream_size::measure_strict_pure_media(&output)?.pure_media_size()
             );
-            assert!(
-                session
-                    .retry_gradient(&winner, &input, &verifier)?
-                    .is_none()
-            );
-            assert_eq!(session.iterations, 1 + u32::from(retry));
+            assert!(session.retry_spatial(&winner, &input, &verifier)?.is_none());
+            assert_eq!(session.iterations, encodes);
         }
         Ok(())
     }
