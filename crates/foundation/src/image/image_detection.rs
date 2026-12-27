@@ -855,16 +855,7 @@ pub fn animatable_format_confirmed_static_only(
             )
         }
         DetectedFormat::GIF => gif_confirmed_static_only(path),
-        DetectedFormat::PNG => {
-            crate::common_utils::validate_file_size_limit(
-                path,
-                crate::constants::MAX_IMAGE_ANALYSIS_FILE_SIZE,
-            )
-            .map_err(|e| ImgQualityError::AnalysisError(e.to_string()))?;
-            let data = std::fs::read(path)?;
-            Ok(crate::image::png_validation::parse_apng_animation(&data)?
-                .is_none_or(|info| info.frame_count <= 1))
-        }
+        DetectedFormat::PNG => super::png_validation::confirmed_static_only(path),
         DetectedFormat::AVIF | DetectedFormat::HEIC | DetectedFormat::HEIF => {
             isobmff_confirmed_static_only(path)
         }

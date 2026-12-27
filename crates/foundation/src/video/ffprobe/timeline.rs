@@ -2,6 +2,7 @@
 //! budget. Here we drain both decoders to EOF in presentation order, including
 //! audio after the last picture. Storage is bounded by one record per reader
 //! and one clock per stream, independent of the length of the movie.
+use super::SampleCounts;
 use crate::builder_base::ToolBuilder;
 use crate::process_runner::{ManagedProcess, video_process_hard_timeout};
 use anyhow::{Context, Result, ensure};
@@ -318,6 +319,7 @@ struct Track<'a> {
     vvc: bool,
     clock: Clock,
     count: u64,
+    audio_samples: u64,
     end: i64,
     last_pts: i64,
     continuous: bool,
@@ -340,6 +342,7 @@ impl<'a> Track<'a> {
                 && super::stream_codec_is(info, crate::codecs::is_vvc),
             clock: Clock::parse(&info["time_base"])?,
             count: 0,
+            audio_samples: 0,
             end: 0,
             last_pts: 0,
             continuous: true,
@@ -521,10 +524,15 @@ impl<'a> Track<'a> {
                     digest.update(&tick.to_be_bytes());
                 }
             }
+            let channels = number(frame, "channels")?;
             ensure!(
-                self.info["channels"].as_i64() == Some(number(frame, "channels")?),
+                channels > 0 && self.info["channels"].as_i64() == Some(channels),
                 "Audio channel count changed"
             );
+            self.audio_samples = u64::try_from(samples)?
+                .checked_mul(u64::try_from(channels)?)
+                .and_then(|n| self.audio_samples.checked_add(n))
+                .context("Audio sample count overflow")?;
         }
         // Compare the decoded fields too, including a transition to/from
         // unknown. A stream header by itself cannot prove a stable layout.
@@ -745,6 +753,18 @@ impl<'a> Movie<'a> {
         }
     }
 
+    fn sample_counts(&self) -> SampleCounts {
+        SampleCounts {
+            pictures: self.picture_track().count,
+            audio: self
+                .tracks
+                .iter()
+                .filter(|track| track.info["codec_type"] == "audio")
+                .map(|track| track.audio_samples)
+                .collect(),
+        }
+    }
+
     fn picture_track(&self) -> &Track<'_> {
         &self.tracks[self.video]
     }
@@ -760,6 +780,15 @@ impl<'a> Movie<'a> {
     }
 }
 
+pub(super) fn movie_sample_counts(path: &Path, inventory: &Value) -> Result<SampleCounts> {
+    let progress = AtomicU64::new(0);
+    decoded(path, &progress, |input| {
+        let mut movie = Movie::new(input, inventory)?;
+        while movie.next_picture(&progress)?.is_some() {}
+        Ok(movie.sample_counts())
+    })
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum AacProof {
     None,
@@ -768,7 +797,7 @@ enum AacProof {
 }
 
 fn compare(
-    mut src: Movie<'_>,
+    src: &mut Movie<'_>,
     mut dst: Movie<'_>,
     static_fallback: bool,
     progress: &AtomicU64,
@@ -1208,17 +1237,19 @@ pub(super) fn verify(
     original: &Value,
     delivered: &Value,
     static_fallback: bool,
-) -> Result<()> {
+) -> Result<SampleCounts> {
     let start = Instant::now();
     let progress = AtomicU64::new(0);
-    let (total, prove_aac) = decoded(source, &progress, |left| {
+    let (counts, prove_aac) = decoded(source, &progress, |left| {
         decoded(candidate, &progress, |right| {
+            let mut input = Movie::new(left, original)?;
             compare(
-                Movie::new(left, original)?,
+                &mut input,
                 Movie::new(right, delivered)?,
                 static_fallback,
                 &progress,
             )
+            .map(|(_, proof)| (input.sample_counts(), proof))
             .map_err(|error| {
                 if error.is::<std::io::Error>() {
                     error
@@ -1260,11 +1291,11 @@ pub(super) fn verify(
         tracing::info!(proof=?prove_aac,"Verified unchanged AAC timeline, compressed data and decoded samples");
     }
     tracing::info!(
-        frames = total,
+        frames = counts.pictures,
         elapsed_ms = start.elapsed().as_millis(),
         "Full timeline and per-frame presentation verified"
     );
-    Ok(())
+    Ok(counts)
 }
 
 #[cfg(test)]
@@ -1301,7 +1332,7 @@ mod tests {
             let (dst, b) = make(he, 1);
             let check = |output: &str| {
                 compare(
-                    Movie::new(&mut a.as_bytes(), &src)?,
+                    &mut Movie::new(&mut a.as_bytes(), &src)?,
                     Movie::new(&mut output.as_bytes(), &dst)?,
                     false,
                     &AtomicU64::new(0),
@@ -1364,7 +1395,7 @@ mod tests {
         assert_eq!(sampled_audio_retention(&dst), None);
         let check = |s: &Value, left: &str, right: &str| {
             compare(
-                Movie::new(&mut left.as_bytes(), s)?,
+                &mut Movie::new(&mut left.as_bytes(), s)?,
                 Movie::new(&mut right.as_bytes(), &dst)?,
                 false,
                 &AtomicU64::new(0),
@@ -1422,7 +1453,7 @@ mod tests {
     }
     fn verify_records(mut a: &[u8], mut b: &[u8], src: &Value, dst: &Value) -> Result<u64> {
         compare(
-            Movie::new(&mut a, src)?,
+            &mut Movie::new(&mut a, src)?,
             Movie::new(&mut b, dst)?,
             false,
             &AtomicU64::new(0),
@@ -1522,7 +1553,7 @@ mod tests {
         );
         assert_eq!(
             compare(
-                Movie::new(&mut records.as_bytes(), &audio)?,
+                &mut Movie::new(&mut records.as_bytes(), &audio)?,
                 Movie::new(&mut records.as_bytes(), &audio)?,
                 false,
                 &AtomicU64::new(0)
@@ -1726,6 +1757,9 @@ mod tests {
             crate::media_penetration::PenetrationResult::Verified(384)
         );
         let rescaled = render("rescaled.mp4", &["-video_track_timescale", "90000"])?;
+        // A 1/24 clock would round both pictures 178 and 179 to tick 179.
+        crate::image::vid_delivery::advanced::verify_candidate_samples(&jitter, &jitter)?;
+        crate::image::vid_delivery::advanced::verify_candidate_samples(&source, &rescaled)?;
         let gap = render("gap.mp4", &["-vf", r"setpts=PTS+3*gte(N\,375)"])?;
         assert_eq!(super::super::probe_dimensions(&source)?, (48, 32));
         assert_eq!(super::super::probe_for_encode(&source)?.1, None);
@@ -1919,7 +1953,7 @@ mod tests {
         let a = render(1025);
         let check = |left: &str, right: &str| {
             compare(
-                Movie::new(&mut left.as_bytes(), &json)?,
+                &mut Movie::new(&mut left.as_bytes(), &json)?,
                 Movie::new(&mut right.as_bytes(), &json)?,
                 false,
                 &AtomicU64::new(0),

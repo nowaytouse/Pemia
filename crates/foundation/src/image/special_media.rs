@@ -194,6 +194,9 @@ fn retention(path: &Path, jxl: bool) -> Result<Option<&'static str>> {
             jxl,
         )),
         FormatKind::Png => {
+            if let Some(reason) = super::png_validation::poster_retention(path)? {
+                return Ok(Some(reason));
+            }
             let reason = super::png_validation::presentation_reason(path)?;
             if jxl && reason == Some(HDR) && super::png_validation::archival_hdr(path)?.is_some() {
                 return Ok(None);

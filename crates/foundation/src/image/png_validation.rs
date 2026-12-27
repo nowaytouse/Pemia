@@ -433,7 +433,37 @@ fn invalid_png(message: impl Into<String>) -> ImgQualityError {
 /// # Errors
 /// Returns an error when PNG or APNG structure is malformed.
 pub fn parse_apng_animation(data: &[u8]) -> Result<Option<ApngAnimationInfo>> {
-    inspect_png(data, None)
+    Ok(inspect_png(data, None)?.map(|animation| animation.info))
+}
+
+struct ParsedApng {
+    info: ApngAnimationInfo,
+    first_frame_uses_idat: bool,
+}
+
+pub(super) fn confirmed_static_only(path: &Path) -> Result<bool> {
+    let data = super::modern_lossy_static::read_static_probe_input(path)?;
+    Ok(
+        inspect_png(&data, None)?
+            .is_none_or(|a| a.info.frame_count == 1 && a.first_frame_uses_idat),
+    )
+}
+
+// A single fcTL after IDAT means the default image is outside playback.
+// Do not count it as a second timed frame or change the multi-frame VID route.
+pub(super) fn poster_retention(path: &Path) -> Result<Option<&'static str>> {
+    let mut declared = false;
+    has_matching_chunk(path, |kind| {
+        declared = kind == b"acTL";
+        declared || kind == b"IDAT"
+    })?;
+    if !declared {
+        return Ok(None);
+    }
+    let data = super::modern_lossy_static::read_static_probe_input(path)?;
+    Ok(inspect_png(&data, None)?
+        .is_some_and(|a| a.info.frame_count == 1 && !a.first_frame_uses_idat)
+        .then_some("APNG has a separate default image and playback frame. Original retained"))
 }
 
 // Only small, self-contained metadata records qualify. Preserve every
@@ -784,10 +814,7 @@ struct StaticLayout {
 // Only the static pixel encoder can consume a corrected copy. Other callers
 // (including APNG and decoder output verification) retain strict parsing.
 #[allow(clippy::similar_names)]
-fn inspect_png(
-    data: &[u8],
-    mut layout: Option<&mut StaticLayout>,
-) -> Result<Option<ApngAnimationInfo>> {
+fn inspect_png(data: &[u8], mut layout: Option<&mut StaticLayout>) -> Result<Option<ParsedApng>> {
     if data.get(..8) != Some(PNG_SIGNATURE) {
         return Err(invalid_png("Invalid PNG signature"));
     }
@@ -1089,10 +1116,13 @@ fn inspect_png(
             "APNG acTL frame count or final frame data does not match the stream",
         ));
     }
-    Ok(Some(ApngAnimationInfo {
-        frame_count,
-        num_plays,
-        duration_secs,
+    Ok(Some(ParsedApng {
+        info: ApngAnimationInfo {
+            frame_count,
+            num_plays,
+            duration_secs,
+        },
+        first_frame_uses_idat,
     }))
 }
 
@@ -1815,6 +1845,58 @@ mod tests {
             assert!(prepare_static_png(path).is_err());
             assert!(!has_verified_static_trailer(path));
             assert_eq!(std::fs::read(path)?, bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn one_apng_frame_is_static_only_when_it_uses_the_default_image() -> anyhow::Result<()> {
+        use crate::image_detection::{DetectedFormat, animatable_format_confirmed_static_only};
+
+        for separate in [false, true] {
+            let mut bytes = ONE_BY_ONE_RGBA_PNG[..33].to_vec();
+            bytes.extend(chunk(*b"acTL", &[0, 0, 0, 1, 0, 0, 0, 1]));
+            let mut control = [0_u8; 26];
+            control[7] = 1;
+            control[11] = 1;
+            control[21] = 1;
+            control[23] = 10;
+            let default = &ONE_BY_ONE_RGBA_PNG[33..55]; // transparent IDAT
+            if separate {
+                bytes.extend_from_slice(default);
+            }
+            bytes.extend(chunk(*b"fcTL", &control));
+            if separate {
+                let mut frame = flate2::write::ZlibEncoder::new(
+                    1_u32.to_be_bytes().to_vec(),
+                    flate2::Compression::fast(),
+                );
+                frame.write_all(&[0, 0, 0, 255, 255])?; // filter 0, opaque blue
+                bytes.extend(chunk(*b"fdAT", &frame.finish()?));
+            } else {
+                bytes.extend_from_slice(default);
+            }
+            bytes.extend(chunk(*b"IEND", &[]));
+            let info = parse_apng_animation(&bytes)?
+                .ok_or_else(|| anyhow::anyhow!("missing playback frame"))?;
+            assert_eq!(info.frame_count, 1);
+            for suffix in [".png", ".jpg"] {
+                let mut file = NamedTempFile::with_suffix(suffix)?;
+                file.write_all(&bytes)?;
+                let path = file.path();
+                let format = &DetectedFormat::PNG;
+                assert_eq!(
+                    animatable_format_confirmed_static_only(path, format, false, Some(1))?,
+                    !separate
+                );
+                let reason = crate::image_formats::original_archive_reason(path)?;
+                assert_eq!(reason.is_some(), separate);
+                assert_eq!(
+                    super::super::special_media::advanced_jxl_retention(path)?,
+                    reason
+                );
+                assert_eq!(super::super::special_media::original_only(path)?, reason);
+            }
         }
         Ok(())
     }

@@ -84,6 +84,10 @@ fn tool(name: &str) -> Result<Command> {
 }
 
 fn run(command: &mut Command, action: &str) -> Result<String> {
+    Ok(String::from_utf8(run_tool(command, action)?.stdout)?)
+}
+
+fn run_tool(command: &mut Command, action: &str) -> Result<std::process::Output> {
     let out = crate::process_runner::run_command_with_liveness_timeout(
         command,
         Duration::from_secs(120),
@@ -91,7 +95,7 @@ fn run(command: &mut Command, action: &str) -> Result<String> {
         action,
     )?;
     ensure!(out.status.success(), "{action} failed ({})", out.status);
-    Ok(String::from_utf8(out.stdout)?)
+    Ok(out)
 }
 
 // Keep times as reduced fractions of a second through both decode passes.
@@ -809,6 +813,41 @@ pub fn reverify_mov(source: &Path, output: &Path) -> Result<()> {
     verify_stream_copy(source, output, &simple_movie(source)?, mov_hdr(source)?)
 }
 
+fn movie_packet_counts(path: &Path) -> Result<Vec<u64>> {
+    let probe = run_tool(
+        tool("ffprobe")?
+            .args([
+                "-v",
+                "error",
+                "-count_packets",
+                "-show_entries",
+                "stream=nb_read_packets",
+                "-print_format",
+                "json",
+                "-i",
+            ])
+            .arg(path),
+        "compressed movie packet count",
+    )?;
+    ensure!(
+        probe.stderr.trim_ascii().is_empty(),
+        "Movie packet count reported errors"
+    );
+    let data: serde_json::Value = serde_json::from_slice(&probe.stdout)?;
+    data["streams"]
+        .as_array()
+        .context("Missing movie packet inventory")?
+        .iter()
+        .map(|track| {
+            track["nb_read_packets"]
+                .as_str()
+                .and_then(|s| s.parse().ok())
+                .filter(|&n| n > 0)
+                .context("Missing movie packet count")
+        })
+        .collect()
+}
+
 fn verify_stream_copy(
     source: &Path,
     output: &Path,
@@ -818,8 +857,10 @@ fn verify_stream_copy(
     let after = simple_movie(output)?;
     verify_mov_tracks(before, &after)?;
     let hashes = tempfile::tempdir()?;
-    if movie_frame_hash(source, hashes.path(), "source.hash", true)?
-        != movie_frame_hash(output, hashes.path(), "mov.hash", true)?
+    let packets = movie_packet_counts(source)?;
+    let mode = MovieHash::CopyPackets(&packets);
+    if movie_frame_hash(source, hashes.path(), "source.hash", mode)?
+        != movie_frame_hash(output, hashes.path(), "mov.hash", mode)?
     {
         return Err(mov_packet_difference(hashes.path())?.into());
     }
@@ -927,26 +968,128 @@ fn simple_movie(source: &Path) -> Result<serde_json::Value> {
     Ok(serde_json::from_str(&data)?)
 }
 
+#[derive(Clone, Copy)]
+enum MovieHash<'a> {
+    CopyPackets(&'a [u64]),
+    VerifySamples(&'a crate::ffprobe::SampleCounts),
+}
+
+// Both tools may return success with identical truncated manifests. Validate
+// every decoded stream against the independent timeline before comparing hashes.
+fn movie_digest(mut manifest: impl std::io::BufRead, mode: MovieHash<'_>) -> Result<blake3::Hash> {
+    use std::io::{BufRead, Read};
+
+    let mut hash = blake3::Hasher::new();
+    let mut pictures = 0_u64;
+    let mut last_pts = None;
+    let mut totals = match mode {
+        MovieHash::VerifySamples(counts) => vec![0_u64; counts.audio.len()],
+        MovieHash::CopyPackets(packets) => vec![0_u64; packets.len()],
+    };
+    let mut line = String::new();
+    let mut has_data = false;
+    loop {
+        line.clear();
+        if manifest.by_ref().take(8193).read_line(&mut line)? == 0 {
+            break;
+        }
+        ensure!(
+            line.len() <= 8192 && line.ends_with('\n'),
+            "Incomplete movie hash record"
+        );
+        hash.update(line.as_bytes());
+        if line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.splitn(7, ',').map(str::trim);
+        let stream = fields
+            .next()
+            .context("Missing stream index")?
+            .parse::<usize>()?;
+        let pts = fields.nth(1).context("Missing movie timestamp")?;
+        let size = fields
+            .nth(1)
+            .context("Missing movie sample size")?
+            .parse::<u64>()?;
+        let digest = fields.next().unwrap_or_default();
+        ensure!(
+            digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Invalid movie sample hash"
+        );
+        has_data |= size > 0;
+        if matches!(mode, MovieHash::CopyPackets(_)) {
+            // Compressed packets can contain multiple frames, or none.
+            *totals
+                .get_mut(stream)
+                .context("Unexpected movie packet stream")? += 1;
+            continue;
+        }
+        ensure!(size > 0, "Empty decoded movie sample");
+        if stream == 0 {
+            let timestamp = pts.parse::<i64>()?;
+            ensure!(
+                last_pts.is_none_or(|last| last < timestamp),
+                "Repeated or reversed movie timestamp"
+            );
+            last_pts = Some(timestamp);
+            pictures += 1;
+        } else {
+            // The decoder is mapped to interleaved pcm_s32le below.
+            ensure!(size.is_multiple_of(4), "Incomplete PCM sample");
+            let samples = totals
+                .get_mut(stream - 1)
+                .context("Unexpected movie sample stream")?;
+            *samples = samples
+                .checked_add(size / 4)
+                .context("Movie sample count overflow")?;
+        }
+    }
+    ensure!(has_data, "Empty movie hash manifest");
+    match mode {
+        MovieHash::VerifySamples(counts) => {
+            ensure!(
+                pictures > 0 && pictures == counts.pictures,
+                "Incomplete movie samples: expected {} pictures, got {pictures}",
+                counts.pictures
+            );
+            ensure!(totals == counts.audio, "Incomplete decoded audio samples");
+        }
+        MovieHash::CopyPackets(packets) => ensure!(totals == packets, "Incomplete movie packets"),
+    }
+    Ok(hash.finalize())
+}
+
+fn verify_decoded_movie(
+    source: &Path,
+    output: &Path,
+    before: &serde_json::Value,
+    after: &serde_json::Value,
+) -> Result<()> {
+    let counts = crate::ffprobe::verify_movie_timeline(source, output, before, after)?;
+    let mode = MovieHash::VerifySamples(&counts);
+    let work = tempfile::tempdir()?;
+    ensure!(
+        movie_frame_hash(source, work.path(), "input.hash", mode)?
+            == movie_frame_hash(output, work.path(), "encoded.hash", mode)?,
+        "Decoded samples or frame timing changed"
+    );
+    Ok(())
+}
+
 fn movie_frame_hash(
     path: &Path,
     work: &Path,
     name: &str,
-    packet_copy: bool,
+    mode: MovieHash<'_>,
 ) -> Result<blake3::Hash> {
+    let packet_copy = matches!(mode, MovieHash::CopyPackets(_));
     let hashes = work.join(name);
-    run(
+    let proof = run_tool(
         tool("ffmpeg")?
             .args(["-nostdin", "-v", "error", "-xerror", "-copyts", "-i"])
             .arg(path)
             .args(if packet_copy {
-                &[
-                    "-map",
-                    "0",
-                    "-c",
-                    "copy",
-                    "-abort_on",
-                    "empty_output_stream",
-                ][..]
+                &["-map", "0", "-c", "copy"][..]
             } else {
                 &[
                     "-map",
@@ -957,11 +1100,22 @@ fn movie_frame_hash(
                     "rawvideo",
                     "-c:a",
                     "pcm_s32le",
+                    // The default constant-rate clock can round adjacent VFR pictures
+                    // to one timestamp. The probe verifies exact rational times.
+                    "-enc_time_base:v",
+                    "1/1000000",
                     "-fps_mode",
                     "passthrough",
                 ][..]
             })
-            .args(["-f", "framehash"])
+            .args([
+                "-abort_on",
+                "empty_output_stream",
+                "-f",
+                "framehash",
+                "-hash",
+                "sha256",
+            ])
             .arg(&hashes),
         if packet_copy {
             "compressed movie packets and timing"
@@ -970,12 +1124,10 @@ fn movie_frame_hash(
         },
     )?;
     ensure!(
-        fs::metadata(&hashes)?.len() > 0,
-        "empty movie hash manifest"
+        proof.stderr.trim_ascii().is_empty(),
+        "Movie hash tool reported decoding or muxing errors"
     );
-    Ok(blake3::Hasher::new()
-        .update_reader(fs::File::open(hashes)?)?
-        .finalize())
+    movie_digest(BufReader::new(fs::File::open(hashes)?), mode)
 }
 
 #[derive(Debug)]
@@ -1155,12 +1307,7 @@ fn deliver_verified(source: &Path, output: &Path, target: Target) -> Result<bool
         }
         // Framehash protects decoded samples, but carries no per-frame
         // color, field-order or dynamic metadata evidence.
-        crate::ffprobe::verify_movie_timeline(source, &candidate, &a, &b)?;
-        ensure!(
-            movie_frame_hash(source, work.path(), "source.hash", false)?
-                == movie_frame_hash(&candidate, work.path(), "candidate.hash", false)?,
-            "AV1 decoded samples or timing differ"
-        );
+        verify_decoded_movie(source, &candidate, &a, &b)?;
     }
     ensure!(
         crate::common_utils::calculate_blake3_hash(source)? == source_hash,
@@ -1202,6 +1349,46 @@ fn deliver_verified(source: &Path, output: &Path, target: Target) -> Result<bool
 mod tests {
     use super::*;
     use image::codecs::gif::{GifEncoder, Repeat};
+
+    #[test]
+    fn sample_manifest_requires_the_whole_display_timeline() -> Result<()> {
+        let header = "#format: frame checksums\n";
+        let first = format!("0, 0, 0, 1, 64, {}\n", "a".repeat(64));
+        let second = format!("0, 1, 1, 1, 64, {}\n", "b".repeat(64));
+        let audio = format!("1, 0, 0, 24, 96, {}\n", "c".repeat(64));
+        let complete = format!("{header}{first}{audio}{second}");
+        let check = |s: &str, pictures: u64, samples: &[u64]| {
+            movie_digest(
+                s.as_bytes(),
+                MovieHash::VerifySamples(&crate::ffprobe::SampleCounts {
+                    pictures,
+                    audio: samples.to_vec(),
+                }),
+            )
+        };
+        assert_eq!(
+            check(&complete, 2, &[24])?,
+            blake3::hash(complete.as_bytes())
+        );
+        assert!(check(&complete, 2, &[]).is_err());
+        assert!(check(&complete, 3, &[24]).is_err());
+        assert!(check(&complete, 2, &[24, 24]).is_err());
+        assert!(check(&complete, 2, &[48]).is_err());
+        let pair = format!("{complete}{}", audio.replacen("1,", "2,", 1));
+        assert!(check(&pair, 2, &[24, 24]).is_ok());
+        assert!(check(&pair, 2, &[24, 25]).is_err());
+        assert!(check(header, 1, &[]).is_err());
+        assert!(check(&first, 1, &[24]).is_err());
+        assert!(check(&first, 2, &[]).is_err());
+        assert!(check(&first.repeat(2), 2, &[]).is_err());
+        assert!(check(first.trim_end(), 1, &[]).is_err());
+        assert!(check("0, 0, 0, 1, 64, ab\n", 1, &[]).is_err());
+        assert!(movie_digest(header.as_bytes(), MovieHash::CopyPackets(&[1])).is_err());
+        assert!(movie_digest(first.repeat(2).as_bytes(), MovieHash::CopyPackets(&[2])).is_ok());
+        assert!(movie_digest(first.as_bytes(), MovieHash::CopyPackets(&[2])).is_err());
+        assert!(movie_digest(first.as_bytes(), MovieHash::CopyPackets(&[1, 1])).is_err());
+        Ok(())
+    }
 
     #[test]
     fn mov_packet_diagnostics_distinguish_side_data_from_sample_loss() -> Result<()> {

@@ -2241,6 +2241,24 @@ pub(crate) fn movie_presentation_reason(
     Ok(presentation_reason_with_display(inventory, confirmed))
 }
 
+// Audio counts include all channels. A muxer may split a decoded block
+// differently, so its row count need not match the original block count.
+#[derive(Debug)]
+pub(crate) struct SampleCounts {
+    pub(crate) pictures: u64,
+    pub(crate) audio: Vec<u64>,
+}
+
+pub(crate) fn movie_sample_counts(
+    path: &Path,
+    inventory: &serde_json::Value,
+) -> anyhow::Result<SampleCounts> {
+    if let Some(reason) = movie_presentation_reason(path, inventory)? {
+        anyhow::bail!("{reason}");
+    }
+    timeline::movie_sample_counts(path, inventory)
+}
+
 // The sample-preserving AV1 path already captured both stream inventories.
 // Use them directly and forbid any dynamic HDR downgrade on that route.
 pub(crate) fn verify_movie_timeline(
@@ -2248,7 +2266,7 @@ pub(crate) fn verify_movie_timeline(
     candidate: &Path,
     original: &serde_json::Value,
     delivered: &serde_json::Value,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<SampleCounts> {
     for (path, inventory) in [(source, original), (candidate, delivered)] {
         if let Some(reason) = movie_presentation_reason(path, inventory)? {
             anyhow::bail!("{reason}");

@@ -1,5 +1,5 @@
 //! Ordinary VID accepts only intrinsics that prove losslessness, never a codec tag or bitrate hint.
-use super::{FormatKind, movie_frame_hash, run, simple_movie, tool};
+use super::{FormatKind, MovieHash, movie_frame_hash, run, simple_movie, tool};
 use crate::candidate_trace::Trial;
 use crate::common_utils::{UncachedVerificationScope, calculate_blake3_hash};
 use crate::conversion_types::TargetVideoFormat;
@@ -205,7 +205,9 @@ fn search(
     restore_quicktime: bool,
     basis: PresetSize,
 ) -> Result<(&'static str, std::path::PathBuf)> {
-    let reference = movie_frame_hash(source, work, "reference.hash", false)?;
+    let counts = crate::ffprobe::movie_sample_counts(source, &simple_movie(source)?)?;
+    let proof = MovieHash::VerifySamples(&counts);
+    let reference = movie_frame_hash(source, work, "reference.hash", proof)?;
     let mut winner = None;
     let mut best = u64::MAX;
     let av1 = [if archive {
@@ -255,7 +257,7 @@ fn search(
             // A preset name and encoder flags never prove sample identity.
             id.reason("verification_failed");
             let hash_file = format!("{preset}.hash");
-            let samples = movie_frame_hash(&candidate, work, &hash_file, false)?;
+            let samples = movie_frame_hash(&candidate, work, &hash_file, proof)?;
             fs::remove_file(work.join(hash_file))?;
             if samples != reference {
                 tracing::warn!(
@@ -558,14 +560,7 @@ pub(super) fn verify_samples(
             );
         }
     }
-    crate::ffprobe::verify_movie_timeline(source, output, before, after)?;
-    let work = tempfile::tempdir()?;
-    ensure!(
-        movie_frame_hash(source, work.path(), "input.hash", false)?
-            == movie_frame_hash(output, work.path(), "encoded.hash", false)?,
-        "Decoded samples or frame timing changed"
-    );
-    Ok(())
+    super::verify_decoded_movie(source, output, before, after)
 }
 
 #[cfg(test)]
@@ -697,12 +692,16 @@ mod tests {
         create("testsrc2=s=192x128:r=10")?;
         assert_eq!(admit(&source)?, Some(FormatKind::Mkv));
         // A working medium preset must not conceal regressions in slower candidates.
-        let reference = movie_frame_hash(&source, root.path(), "source.hash", false)?;
+        let counts = crate::ffprobe::movie_sample_counts(&source, &simple_movie(&source)?)?;
+        assert_eq!(counts.pictures, 20);
+        assert_eq!(counts.audio, [16000]);
+        let proof = MovieHash::VerifySamples(&counts);
+        let reference = movie_frame_hash(&source, root.path(), "source.hash", proof)?;
         for preset in ["slow", "slower", "veryslow"] {
             let movie = root.path().join(format!("{preset}.mov"));
             encode(&source, &movie, preset, TargetVideoFormat::HevcMov, &[])?;
             assert_eq!(
-                movie_frame_hash(&movie, root.path(), &format!("{preset}.hash"), false)?,
+                movie_frame_hash(&movie, root.path(), &format!("{preset}.hash"), proof)?,
                 reference,
                 "{preset}"
             );
