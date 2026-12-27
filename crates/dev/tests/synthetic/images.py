@@ -779,17 +779,31 @@ class ImageCorpus(unittest.TestCase):
             originals = {p.name: p.read_bytes() for p in source.iterdir()}
             for p in source.iterdir():
                 p.chmod(0o400)
-            run(
+            command = (
                 RESOURCES / "drag_and_drop_processor", "--videos-only", "--gui-exploration=true",
-                "--output", output, source,
-                env=dict(self.env, MFB_PG_CONNSTR=database, PEMIA_DELIVERY_INTENT="local",
-                         PEMIA_ADVANCED_MERGE_XMP="1", PEMIA_ADVANCED_ALLOW_LOSSY="0",
-                         PEMIA_ADVANCED_EXCLUDE_REGULAR="1"),
+                "--output",
             )
+            env = dict(self.env, MFB_PG_CONNSTR=database, PEMIA_DELIVERY_INTENT="local",
+                       PEMIA_ADVANCED_MERGE_XMP="1", PEMIA_ADVANCED_ALLOW_LOSSY="0",
+                       PEMIA_ADVANCED_EXCLUDE_REGULAR="1", MFB_ERROR_MODE="log-and-continue")
+            run(*command, output, source, env=env)
             for directory in (source, output):
                 for name, data in originals.items():
                     self.assertEqual((directory / name).read_bytes(), data)
                     self.assertEqual((directory / name).stat().st_mode & 0o777, 0o400)
+
+            # An ambiguous first item must not suppress the next verified pair.
+            mixed = Path(work) / "mixed"
+            (source / "a.mp4").write_bytes(originals["clip.mp4"])
+            (source / "a.xmp").write_bytes(XMP.encode())
+            (source / "a.other").write_bytes(b"another possible owner")
+            before = {p.name: p.read_bytes() for p in source.iterdir()}
+            report = run(*command, mixed, source, env=env, expect=1)
+            self.assertIn(b"[Summary] succeeded=0 failed=1 skipped=1", report)
+            self.assertEqual(before, {p.name: p.read_bytes() for p in source.iterdir()})
+            self.assertFalse((mixed / "a.mp4").exists())
+            for name, data in originals.items():
+                self.assertEqual((mixed / name).read_bytes(), data)
 
     @unittest.skipUnless(
         (RESOURCES / "drag_and_drop_processor").exists(), "Pemia launcher unavailable"

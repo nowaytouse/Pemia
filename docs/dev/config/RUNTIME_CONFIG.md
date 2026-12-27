@@ -2290,6 +2290,12 @@ HEVC trials with the effective slow, slower or veryslow preset default to
 `mcstf=0:selective-mcstf=0` from the first encode. On x265 4.4 the default
 temporal prefilter can produce near-black frames even at CRF 5.
 
+In addition to the 16×16 tile count, VID follows a new luma edge across a
+flat band 16 to 32 pixels wide. Both edges count only for repeated steps of
+at least three levels in the same direction over an originally smooth,
+monotonic ramp. The same source-dependent limit applies. This uses the
+decoded frame pair already being checked, even when both CAMBI scores are zero.
+
 After the ordinary finalists and CRF retries fail, a smaller 8-bit SDR HEVC
 movie with new luma steps or local detail loss can get a bounded retry,
 including when banding was the first reported defect.

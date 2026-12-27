@@ -88,6 +88,32 @@ fn gradient_row(a: &[u8], b: &[u8], stride: usize, len: usize) -> GradientRow {
     }
 }
 
+// A wide plateau puts only one edge in each tile. Count both edges only if
+// the original rises or falls smoothly through the whole quantized interval.
+fn wide_stair(src: &[u8], dst: &[u8], from: usize, stride: usize, remaining: usize) -> bool {
+    let level = dst[from + stride];
+    let rising = level > dst[from];
+    if remaining < TILE + 2 || level.abs_diff(dst[from]) < 3 {
+        return false;
+    }
+    for i in 1..remaining.min(2 * TILE + 2) {
+        let pos = from + i * stride;
+        let (a, b) = (src[pos - stride], src[pos]);
+        if a.abs_diff(b) > 1 || (b != a && (b > a) != rising) {
+            return false;
+        }
+        if dst[pos] != level {
+            return i > TILE
+                && (dst[pos] > level) == rising
+                && dst[pos].abs_diff(level) >= 3
+                && dst[pos + stride] == dst[pos]
+                && src[pos + stride].abs_diff(b) <= 1
+                && b.abs_diff(src[from]) >= 3;
+        }
+    }
+    false
+}
+
 /// Compare paired 8-bit planes. Return total attenuation for the temporal summary.
 pub(crate) fn luma_gradients(
     a: &[u8],
@@ -106,6 +132,7 @@ pub(crate) fn luma_gradients(
         for left in (0..width).step_by(TILE) {
             let (mut original, mut candidate, mut edges) = (0u32, 0u32, 0u32);
             let mut masks = [0u16; 4 * TILE];
+            let mut wide = [0u16; 4];
             let mut diagonal = [[0u16; 2 * (2 * TILE - 1)]; 2];
             let previous = breaks;
             let mut row = |start: usize, stride: usize, len: usize| {
@@ -136,6 +163,17 @@ pub(crate) fn luma_gradients(
                         breaks += 1;
                         let polarity = usize::from(b[from] > b[to]);
                         masks[slot + polarity * 2 * TILE] |= 1 << line;
+                        // Two edges per scanline cannot raise a peak already this high.
+                        if video && peak_steps < 2 * u16::BITS {
+                            let remaining = if slot < TILE {
+                                width - left - x - 1
+                            } else {
+                                height - y - 1
+                            };
+                            if wide_stair(a, b, from, stride, remaining) {
+                                wide[slot / TILE + 2 * polarity] |= 1 << line;
+                            }
+                        }
                         if slot < TILE {
                             let offset = polarity * (2 * TILE - 1);
                             diagonal[0][offset + slot + line] |= 1 << line;
@@ -176,6 +214,11 @@ pub(crate) fn luma_gradients(
                 scores.tile_loss = Some(drop.max(scores.tile_loss.unwrap_or_default()));
             }
             // Each step contributes at most once per orientation. Only a higher peak matters.
+            if wide != [0; 4] {
+                for lines in wide {
+                    peak_steps = peak_steps.max(2 * aligned_steps(lines));
+                }
+            }
             if breaks - previous > peak_steps.max(3) as usize {
                 peak_steps = peak_steps.max(masks.into_iter().map(aligned_steps).sum::<u32>());
                 for direction in diagonal {

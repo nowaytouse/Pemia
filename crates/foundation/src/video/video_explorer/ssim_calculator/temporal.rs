@@ -473,6 +473,14 @@ mod tests {
         // Even a one-code change can erase fine dither. Retain this candidate veto
         // without inferring whether the missing texture was intentional.
         assert_eq!(check(noisy, |_, _| 100)?, Some("detail_loss"));
+        let wide = |x: u8, _| 64 + 8 * ((x + 8) / 16);
+        assert_eq!(check(|x, _| 64 + x / 2, wide)?, Some("ramp_steps"));
+        assert_eq!(
+            check(|_, y| 96 - y / 2, |_, y| 96 - 8 * ((y + 8) / 16))?,
+            Some("ramp_steps")
+        );
+        assert_eq!(check(wide, wide)?, None);
+        assert_eq!(check(flat, |x, _| if x < 32 { 124 } else { 132 })?, None);
         assert_eq!(check(ramp, steps)?, Some("ramp_steps"));
         assert_eq!(check(lines, |_, _| 100)?, Some("detail_loss"));
         Ok(())
@@ -638,6 +646,19 @@ mod tests {
         assert!(high_score.mean.is_some_and(|v| v > 86.0));
         assert!(high_score.chroma.is_some_and(|(u, v)| u > 30.0 && v > 30.0));
         assert_eq!(high_score.defect, Some(("color_shift", 1)));
+        let smooth = make("smooth.mkv", "32+floor(X/2)", 128, "384x256")?;
+        let wide = make("wide.mkv", "32+8*floor((X+8)/16)", 128, "384x256")?;
+        let coarse = final_quality_pair(&smooth, &wide, 1, Some((384, 256)))?;
+        assert!(coarse.mean.is_some_and(|v| v > 86.0));
+        assert!(coarse.banding.is_some_and(|scores| scores.added <= 1.0));
+        assert_eq!(
+            coarse.defect,
+            Some(("ramp_steps", 1)),
+            "mean={:?}, banding={:?}, steps={:?}",
+            coarse.mean,
+            coarse.banding,
+            coarse.tile_steps
+        );
         let subtle = encode(
             "subtle.mkv",
             "if(lt(X,16)*lt(Y,16),39+2*mod(X+Y,2),40)",
