@@ -1536,7 +1536,10 @@ fn copy_macos_delivery_xattrs(src: &Path, dst: &Path, report: &mut MetadataDeliv
 
 /// Copy only bytes to a fresh private stage. `fs::copy` also installs source
 /// permissions, which can block the XMP writer and filesystem metadata pass.
-pub(crate) fn stage_payload(src: &Path, stage: &tempfile::NamedTempFile) -> io::Result<u64> {
+///
+/// # Errors
+/// Returns an error for a non-regular source, a symlink leaf, or failed I/O.
+pub fn stage_payload(src: &Path, stage: &tempfile::NamedTempFile) -> io::Result<u64> {
     io::copy(
         &mut crate::io_utils::open_regular_input_leaf(src)?,
         &mut stage.as_file(),

@@ -3332,6 +3332,11 @@ mod conversion_result_adapter_tests {
         assert_eq!(std::fs::read(&kept)?, kept_bytes);
 
         kept_job.shortest_path = super::ShortestPathFlag(true);
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o400))?;
+        }
         let photos = super::fast_img_run_encode_job_inner(
             &kept_job,
             &kept_inputs,
@@ -3350,6 +3355,10 @@ mod conversion_result_adapter_tests {
         assert_eq!(proof.out_rel, kept_rel);
         assert_eq!(proof.src_hash, kept_job.src_hash);
         assert_eq!(proof.out_hash, kept_job.src_hash);
+        #[cfg(target_os = "macos")]
+        for path in [&kept, &kept_output] {
+            assert!(std::fs::metadata(path)?.permissions().readonly());
+        }
         assert_eq!(std::fs::read(&kept_output)?, kept_bytes);
         assert_eq!(std::fs::read(&kept)?, kept_bytes);
         foundation::jxl_utils::verify_reconstructed_jpeg_bytes(&kept_output, &source)
@@ -9825,10 +9834,10 @@ fn fast_img_run_encode_job_inner(
                     // the original stays in place until fresh Photos verification.
                     let copy = foundation::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
                         "fast_img_adopt_existing_jxl", None, Some(".JXL"),
-                    )?.into_temp_path();
-                    std::fs::copy(&job.source, &copy)?;
+                    )?;
+                    foundation::metadata::stage_payload(&job.source, &copy)?;
                     adopted_existing_jxl = true;
-                    copy
+                    copy.into_temp_path()
                 }
                 ExistingJxlCandidate::Replace {
                     candidate,
