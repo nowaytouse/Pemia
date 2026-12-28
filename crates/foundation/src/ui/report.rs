@@ -319,6 +319,31 @@ impl BoxStyle {
     }
 }
 
+fn inventory_label(result: &Summary) -> String {
+    result
+        .inventory_total()
+        .map_or_else(|| "unknown".to_owned(), |count| count.to_string())
+}
+
+/// Record one terminal inventory and render the same counts, including empty queues.
+pub fn finish_batch(
+    result: &Summary,
+    duration: Duration,
+    bytes: ConvertedByteTotals,
+    operation_name: &str,
+) {
+    crate::infra::static_logs::log_batch_complete_audit(
+        crate::infra::static_logs::audit_pipeline_from_label(operation_name),
+        result.succeeded,
+        result.skipped,
+        result.ignored,
+        result.failed,
+        result.total,
+        result.unprocessed,
+    );
+    print_summary(result, duration, bytes, operation_name);
+}
+
 pub fn print_summary(
     result: &Summary,
     duration: Duration,
@@ -331,10 +356,11 @@ pub fn print_summary(
     crate::log_info!(
         crate::infra::static_logs::messages::LABEL_REPORT,
         format!(
-            "Summary: {operation_name} | total={total}, succeeded={succ}, failed={fail}, \
+            "Summary: {operation_name} | inventory={inventory}, processed={processed}, succeeded={succ}, failed={fail}, \
              skipped={skip}, ignored={ignored}, unprocessed={unprocessed} | \
              converted_bytes: {comparison} | reduction={reduction_str} | elapsed={dur}",
-            total = result.total,
+            inventory = inventory_label(result),
+            processed = result.total,
             succ = result.succeeded,
             fail = result.failed,
             skip = result.skipped,
@@ -415,6 +441,10 @@ fn print_file_stats(result: &Summary) {
     let chart = crate::media_conversion_gate::ui_icon_pick(symbols::CHART, symbols::plain::CHART);
 
     style.emit_row(&format!(
+        "Inventory incl. pending: {:>10}",
+        inventory_label(result)
+    ));
+    style.emit_row(&format!(
         "{folder} Files Processed:    {:>10}",
         result.total
     ));
@@ -475,7 +505,16 @@ fn print_file_stats(result: &Summary) {
         "Unprocessed:             {:>10}",
         result.unprocessed
     ));
-    let rate_label = rate.map_or_else(|| "N/A".to_owned(), |value| format!("{value:.1}%"));
+    let rate_label = rate.map_or_else(
+        || "N/A".to_owned(),
+        |value| {
+            format!(
+                "{}/{} ({value:.1}%)",
+                result.succeeded,
+                result.succeeded.saturating_add(result.failed)
+            )
+        },
+    );
     if style.plain {
         style.emit_row(&format!("{chart} Conversion Success:  {rate_label:>10}"));
     } else {
@@ -634,17 +673,21 @@ fn print_pause_info(result: &Summary) {
 }
 
 pub fn print_simple_summary(result: &Summary) {
+    let counts = format!(
+        "succeeded={}, failed={}, skipped={}, ignored={}, unprocessed={}, processed={}, inventory={}",
+        result.succeeded,
+        result.failed,
+        result.skipped,
+        result.ignored,
+        result.unprocessed,
+        result.total,
+        inventory_label(result)
+    );
     crate::log_info!(
         crate::infra::static_logs::messages::LABEL_REPORT,
-        format!(
-            "Report: succeeded={}, failed={}, skipped={}, total={}",
-            result.succeeded, result.failed, result.skipped, result.total
-        )
+        format!("Report: {counts}")
     );
-    crate::progress_mode::emit_stderr(&format!(
-        "Report UI: succeeded={}, failed={}, skipped={}, total={}",
-        result.succeeded, result.failed, result.skipped, result.total
-    ));
+    crate::progress_mode::emit_stderr(&format!("Report UI: {counts}"));
 }
 
 pub fn print_health(passed: usize, failed: usize, warnings: usize) {

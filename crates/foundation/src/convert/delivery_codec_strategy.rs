@@ -32,7 +32,6 @@
 //! | Ultimate explore | search preset → slower final HEVC encode | same preset search + final |
 //! | Animated lossless preset | `slower` when ultimate else `medium` | same SVT numeric window (`2` / `6`) |
 //! | CRF mapping | `calculate_hevc_crf` / `CrfMapping::hevc` | `calculate_av1_crf` / `CrfMapping::av1` |
-//! | Warm-start hint | `get_global_last_hit_crf_hevc` | `get_global_last_hit_crf_av1` |
 //! | Lossless archival MKV | yes (lossless sources) | **fail-closed** (skip + message; use `--codec hevc`) |
 
 use anyhow::{Result, bail};
@@ -563,15 +562,6 @@ impl SelectedCodec {
     }
 
     #[must_use]
-    pub fn warm_start_crf_hint(self) -> Option<f64> {
-        match self {
-            Self::Hevc => crate::crf_constants::get_global_last_hit_crf_hevc(),
-            Self::Av1 => crate::crf_constants::get_global_last_hit_crf_av1(),
-            Self::Av2 | Self::Vvc => None,
-        }
-    }
-
-    #[must_use]
     pub const fn cpu_encoder_name(self) -> &'static str {
         match self {
             Self::Hevc => crate::constants::LIB_X265,
@@ -609,23 +599,6 @@ impl SelectedCodec {
                     self.as_str().to_uppercase()
                 );
             }
-        }
-    }
-
-    /// Persist a successful explore hit for warm-start (codec-specific global
-    /// hint).
-    pub fn record_global_crf_hit(self, crf: f32) {
-        if crf <= 0.0 {
-            return;
-        }
-        match self {
-            Self::Hevc => {
-                crate::crf_constants::update_global_last_hit_crf_hevc(f64::from(crf));
-            }
-            Self::Av1 => {
-                crate::crf_constants::update_global_last_hit_crf_av1(f64::from(crf));
-            }
-            Self::Av2 | Self::Vvc => {}
         }
     }
 

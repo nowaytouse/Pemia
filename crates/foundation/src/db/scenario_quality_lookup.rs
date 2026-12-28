@@ -20,9 +20,7 @@
 //!
 //! `lookup_media_quality_by_path` routes animated containers to
 //! `animated_image_quality_db`, everything else to `video_quality_db`.
-//! Detection-layer score fusion defaults on unless
-//! `MODERN_FORMAT_DISABLE_SCENARIO_QUALITY_DB_FUSION` (see
-//! `fuse_quality_regression_prediction_if_enabled`).
+//! Detection-layer score fusion stays off for all saved preferences.
 
 use crate::animated_image_quality_features::AnimatedImageQualityFeatures;
 use crate::image_quality_db::{QualityScore, query_quality_knn_features};

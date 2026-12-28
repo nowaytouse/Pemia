@@ -7,8 +7,7 @@
 //! loop `feature_stats` fail-closed (fail-open opt-in only); loop `inference_log` +
 //! audit-only default **on**; exploration SSIM-presence/threshold/size-target +
 //! confidence gates default **on**; strict corpus maturity default **on**;
-//! quality DB lookup/fusion and HDBSCAN fusion default **on** (disable via
-//! `MODERN_FORMAT_DISABLE_*`).
+//! HDBSCAN fusion defaults on. Quality DB lookup and fusion are frozen off.
 
 #[cfg(not(test))]
 use std::sync::OnceLock;
@@ -296,81 +295,35 @@ pub(crate) const fn loop_feature_stats_fail_open_on_parse_error() -> bool {
     false
 }
 
-/// Inference log writes for static quality when the quality DB stack is fully
-/// disabled.
+/// Quality lookup, fusion and inference logging stay frozen, including for
+/// legacy configurations. Keep measurement and verification independent of this policy.
+pub(crate) const fn quality_db_stack_globally_enabled() -> bool {
+    false
+}
+
 #[must_use]
-pub(crate) fn static_quality_inference_logging_enabled() -> bool {
-    quality_db_stack_globally_enabled() && quality_inference_log_heuristic_fallbacks_enabled()
+pub(crate) const fn static_quality_inference_logging_enabled() -> bool {
+    quality_db_stack_globally_enabled()
 }
 
-/// Immature/fallback heuristic paths may insert into quality `inference_log`
-/// tables only after both explicit heuristic opt-ins are enabled.
 #[must_use]
-pub(crate) fn quality_inference_log_heuristic_fallbacks_enabled() -> bool {
-    image_quality_heuristic_enabled()
-        && env_truthy(crate::constants::QUALITY_INFERENCE_HEURISTIC_LOG_ENV_KEY)
-        && algorithm_gate_enabled(crate::constants::ENV_DISABLE_QUALITY_INFERENCE_HEURISTIC_LOGS)
+pub(crate) const fn quality_inference_log_heuristic_fallbacks_enabled() -> bool {
+    quality_db_stack_globally_enabled()
 }
 
-#[inline]
-pub(crate) fn quality_db_stack_globally_enabled() -> bool {
-    if let Some(config) = crate::runtime_config::active() {
-        return configured_quality_db_enabled(config);
-    }
-    image_quality_heuristic_enabled()
-        && !env_truthy(crate::constants::ENV_DISABLE_DB_FEEDBACK)
-        && !env_truthy(crate::constants::ENV_DISABLE_IMAGE_QUALITY_DB)
-}
-
-const fn configured_quality_db_enabled(config: &crate::runtime_config::RuntimeConfig) -> bool {
-    image_quality_heuristic_enabled() && config.img.quality_heuristic && config.img.allow_database
-}
-
-/// Fuse DB quality scores into detection outputs when heuristic quality is
-/// explicitly enabled.
 #[must_use]
-pub(crate) fn quality_db_fusion_enabled(pipeline: &str) -> bool {
-    if !quality_db_stack_globally_enabled() {
-        return false;
-    }
-    match pipeline {
-        "video_detection" | "video_quality_detector" | "image_detection_animated" => {
-            algorithm_gate_enabled(crate::constants::ENV_DISABLE_SCENARIO_QUALITY_DB_FUSION)
-        }
-        "image_detection_static" => {
-            algorithm_gate_enabled(crate::constants::ENV_DISABLE_STATIC_QUALITY_DB_FUSION)
-        }
-        _ => false,
-    }
+pub(crate) const fn quality_db_fusion_enabled(_pipeline: &str) -> bool {
+    quality_db_stack_globally_enabled()
 }
 
-/// Runtime Postgres quality lookup when heuristic quality is explicitly
-/// enabled; fusion-on pipelines always allow lookup.
 #[must_use]
-pub(crate) fn quality_db_lookup_enabled(pipeline: &str) -> bool {
-    if !quality_db_stack_globally_enabled() {
-        return false;
-    }
-    if quality_db_fusion_enabled(pipeline) {
-        return true;
-    }
-    match pipeline {
-        "img_lossless_convert" | "image_detection_static" => {
-            algorithm_gate_enabled(crate::constants::ENV_DISABLE_STATIC_QUALITY_DB_LOOKUP)
-                || env_truthy(crate::constants::ENV_FORCE_QUALITY_KNN)
-        }
-        "video_detection" | "video_quality_detector" | "image_detection_animated" => {
-            algorithm_gate_enabled(crate::constants::ENV_DISABLE_SCENARIO_QUALITY_DB_LOOKUP)
-        }
-        _ => false,
-    }
+pub(crate) const fn quality_db_lookup_enabled(_pipeline: &str) -> bool {
+    quality_db_stack_globally_enabled()
 }
 
-/// `img` convert path: forensic quality log via static DB (no score fusion at
-/// convert time).
 #[must_use]
-pub fn static_quality_db_lookup_enabled() -> bool {
-    quality_db_lookup_enabled("img_lossless_convert")
+pub const fn static_quality_db_lookup_enabled() -> bool {
+    quality_db_stack_globally_enabled()
 }
 
 /// Frozen product policy shared by quality inference and image classification.
@@ -511,7 +464,7 @@ pub(crate) fn loop_intent_algorithm_seal_enabled() -> bool {
 /// Scenario (animated/video) tables use the same feedback + heuristic-log gates
 /// as static.
 #[must_use]
-pub(crate) fn scenario_quality_inference_logging_enabled(
+pub(crate) const fn scenario_quality_inference_logging_enabled(
     branch_logs_heuristic_fallback: bool,
 ) -> bool {
     static_quality_inference_logging_enabled() && branch_logs_heuristic_fallback
@@ -522,18 +475,6 @@ mod tests {
     use super::*;
     use crate::common_utils::EnvGuard;
     use serial_test::serial;
-
-    #[test]
-    fn configured_quality_database_requires_both_switches() {
-        let mut config = crate::runtime_config::RuntimeConfig::default();
-        assert!(!configured_quality_db_enabled(&config));
-        config.img.quality_heuristic = true;
-        assert!(!configured_quality_db_enabled(&config));
-        config.img.allow_database = true;
-        assert!(!configured_quality_db_enabled(&config));
-        config.img.quality_heuristic = false;
-        assert!(!configured_quality_db_enabled(&config));
-    }
 
     #[test]
     #[serial]

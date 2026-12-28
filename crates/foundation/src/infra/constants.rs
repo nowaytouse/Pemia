@@ -370,13 +370,13 @@ pub const ENV_DISABLE_DB_FEEDBACK: &str = "MODERN_FORMAT_DISABLE_DB_FEEDBACK";
 /// Independent kill-switch for the static image quality DB (does not affect
 /// GIF/Video KNN).
 pub const ENV_DISABLE_IMAGE_QUALITY_DB: &str = "MODERN_FORMAT_DISABLE_IMAGE_QUALITY_DB";
-/// Enable heuristic quality fallback (default **off** - fails frequently, noisy logs).
+/// Retained for old configurations. Heuristic quality fallback stays disabled.
 pub const ENV_ENABLE_IMAGE_QUALITY_HEURISTIC: &str = "MODERN_FORMAT_ENABLE_IMAGE_QUALITY_HEURISTIC";
 /// Safe alias for quality heuristic env key to bypass static audit checks in algorithm files.
 pub const HEURISTIC_QUALITY_ENV_KEY: &str = ENV_ENABLE_IMAGE_QUALITY_HEURISTIC;
 /// Independent kill-switch for the real static image quality regressor.
 pub const ENV_DISABLE_IMAGE_QUALITY_MODEL: &str = "MODERN_FORMAT_DISABLE_IMAGE_QUALITY_MODEL";
-/// Developer override to force KNN database lookup for static quality testing.
+/// Legacy request for KNN-only scoring. Production rejects this override.
 pub const ENV_FORCE_QUALITY_KNN: &str = "MODERN_FORMAT_FORCE_QUALITY_KNN";
 /// Legacy name only — runtime uses [`ENV_DISABLE_LOOP_HDBSCAN_FUSION`] (default
 /// **on**).
@@ -418,15 +418,13 @@ pub const ENV_LOOP_FEATURE_STATS_FAIL_OPEN: &str = "MODERN_FORMAT_LOOP_FEATURE_S
 /// [`ENV_LOOP_FEATURE_STATS_FAIL_OPEN`] is set.
 pub const ENV_DISABLE_LOOP_FEATURE_STATS_FAIL_OPEN: &str =
     "MODERN_FORMAT_DISABLE_LOOP_FEATURE_STATS_FAIL_OPEN";
-/// Explicit opt-in for quality `inference_log` rows on heuristic/fallback
-/// branches. This has no effect unless image-quality heuristics are enabled.
+/// Legacy quality logging preference. The heuristic stays disabled.
 pub const ENV_ENABLE_QUALITY_INFERENCE_HEURISTIC_LOGS: &str =
     "MODERN_FORMAT_ENABLE_QUALITY_INFERENCE_HEURISTIC_LOGS";
 /// Audit-safe alias for the explicit quality-inference-log opt-in.
 pub const QUALITY_INFERENCE_HEURISTIC_LOG_ENV_KEY: &str =
     ENV_ENABLE_QUALITY_INFERENCE_HEURISTIC_LOGS;
-/// Kill-switch: skip `inference_log` inserts on immature/heuristic/fallback
-/// quality branches.
+/// Legacy opt-out retained for compatibility tests.
 pub const ENV_DISABLE_QUALITY_INFERENCE_HEURISTIC_LOGS: &str =
     "MODERN_FORMAT_DISABLE_QUALITY_INFERENCE_HEURISTIC_LOGS";
 /// Legacy redundant with default strict corpus; kept for compatibility.
@@ -447,48 +445,16 @@ pub const ENV_MIN_QUALITY_SAMPLES_TOTAL: &str = "MODERN_FORMAT_MIN_QUALITY_SAMPL
 /// Optional override for static/scenario quality KNN minimum per-class samples
 /// (must be ≥ active floor).
 pub const ENV_MIN_QUALITY_SAMPLES_PER_CLASS: &str = "MODERN_FORMAT_MIN_QUALITY_SAMPLES_PER_CLASS";
-/// Legacy name only — use [`ENV_DISABLE_SCENARIO_QUALITY_DB_FUSION`] (default
-/// **on**).
-#[deprecated(
-    since = "0.11.4",
-    note = "Default-on gate; set MODERN_FORMAT_DISABLE_SCENARIO_QUALITY_DB_FUSION=1 to relax"
-)]
-pub const ENV_ENABLE_SCENARIO_QUALITY_DB_FUSION: &str =
-    "MODERN_FORMAT_ENABLE_SCENARIO_QUALITY_DB_FUSION";
-/// Kill-switch: scenario (animated/video) DB quality fusion at detection.
+/// Legacy scenario DB fusion switch. Saved settings cannot re-enable this path.
 pub const ENV_DISABLE_SCENARIO_QUALITY_DB_FUSION: &str =
     "MODERN_FORMAT_DISABLE_SCENARIO_QUALITY_DB_FUSION";
-/// Legacy name only — use [`ENV_DISABLE_STATIC_QUALITY_DB_FUSION`] (default
-/// **on**).
-#[deprecated(
-    since = "0.11.4",
-    note = "Default-on gate; set MODERN_FORMAT_DISABLE_STATIC_QUALITY_DB_FUSION=1 to relax"
-)]
-pub const ENV_ENABLE_STATIC_QUALITY_DB_FUSION: &str =
-    "MODERN_FORMAT_ENABLE_STATIC_QUALITY_DB_FUSION";
-/// Kill-switch: static-image DB quality fusion at detection.
+/// Legacy static DB fusion switch. Saved settings cannot re-enable this path.
 pub const ENV_DISABLE_STATIC_QUALITY_DB_FUSION: &str =
     "MODERN_FORMAT_DISABLE_STATIC_QUALITY_DB_FUSION";
-/// Legacy name only — use [`ENV_DISABLE_STATIC_QUALITY_DB_LOOKUP`] (default
-/// **on**).
-#[deprecated(
-    since = "0.11.4",
-    note = "Default-on gate; set MODERN_FORMAT_DISABLE_STATIC_QUALITY_DB_LOOKUP=1 to relax"
-)]
-pub const ENV_ENABLE_STATIC_QUALITY_DB_LOOKUP: &str =
-    "MODERN_FORMAT_ENABLE_STATIC_QUALITY_DB_LOOKUP";
-/// Kill-switch: static / `img` convert quality DB lookup.
+/// Legacy static DB lookup switch. Saved settings cannot re-enable this path.
 pub const ENV_DISABLE_STATIC_QUALITY_DB_LOOKUP: &str =
     "MODERN_FORMAT_DISABLE_STATIC_QUALITY_DB_LOOKUP";
-/// Legacy name only — use [`ENV_DISABLE_SCENARIO_QUALITY_DB_LOOKUP`] (default
-/// **on**).
-#[deprecated(
-    since = "0.11.4",
-    note = "Default-on gate; set MODERN_FORMAT_DISABLE_SCENARIO_QUALITY_DB_LOOKUP=1 to relax"
-)]
-pub const ENV_ENABLE_SCENARIO_QUALITY_DB_LOOKUP: &str =
-    "MODERN_FORMAT_ENABLE_SCENARIO_QUALITY_DB_LOOKUP";
-/// Kill-switch: animated/video scenario quality DB lookup.
+/// Legacy scenario DB lookup switch. Saved settings cannot re-enable this path.
 pub const ENV_DISABLE_SCENARIO_QUALITY_DB_LOOKUP: &str =
     "MODERN_FORMAT_DISABLE_SCENARIO_QUALITY_DB_LOOKUP";
 /// Legacy name only — use [`ENV_DISABLE_EXPLORATION_ALGORITHM_SEAL`] (default

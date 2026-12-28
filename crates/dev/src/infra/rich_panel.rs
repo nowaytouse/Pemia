@@ -328,6 +328,9 @@ impl PipelineSummary {
 
     #[must_use]
     pub fn total_unprocessed(&self) -> Option<usize> {
+        if self.img.unprocessed_invalid || self.vid.unprocessed_invalid {
+            return None;
+        }
         let img = if self.image_seen() {
             self.img.unprocessed
         } else {
@@ -339,6 +342,12 @@ impl PipelineSummary {
             Some(0)
         }?;
         img.checked_add(vid)
+    }
+
+    #[must_use]
+    pub fn inventory_total(&self) -> Option<usize> {
+        self.has_file_count_receipt().then_some(())?;
+        totals_as_stats(self).inventory_total()
     }
 
     #[must_use]
@@ -519,10 +528,10 @@ pub fn print_summary_report(summary: &PipelineSummary) {
                 RED
             };
             println!(
-                "   {BOLD}{GRAY}Success Rate:{RESET} [{rate_color}]{bar}{RESET} {success_rate}"
+                "   {BOLD}{GRAY}Conversion attempts:{RESET} [{rate_color}]{bar}{RESET} {success_rate}"
             );
         } else {
-            println!("   {BOLD}{GRAY}Success Rate:{RESET} N/A");
+            println!("   {BOLD}{GRAY}Conversion attempts:{RESET} N/A");
         }
         if let Some(state) = summary.integrity_state {
             let color = if state == "WARNINGS" { YELLOW } else { GREEN };
@@ -549,7 +558,7 @@ pub fn print_summary_report(summary: &PipelineSummary) {
                 .map_or_else(|| "?".to_owned(), |n| n.to_string())
         );
         println!(
-            "Success rate: {}",
+            "Conversion attempts: {}",
             rate.map_or_else(|| "N/A".to_owned(), |rate| rate.to_string())
         );
     }
@@ -559,7 +568,15 @@ pub fn print_summary_report(summary: &PipelineSummary) {
             .total_unprocessed()
             .map_or_else(|| "?".to_owned(), |n| n.to_string())
     );
-    println!("Counts summarize processor outcomes, not unique files or Photos assets.");
+    println!(
+        "Processor inventory including unprocessed: {}",
+        summary
+            .inventory_total()
+            .map_or_else(|| "?".to_owned(), |n| n.to_string())
+    );
+    println!(
+        "Rates cover conversion attempts only. Counts are processor outcomes, not unique files or Photos assets."
+    );
     println!();
     flush();
 }
@@ -813,6 +830,39 @@ mod tests {
             ..ProcessorStats::default()
         });
         assert!(pending.has_file_count_receipt());
+    }
+
+    #[test]
+    fn inventory_counts_all_outcomes_across_workers_without_guessing() {
+        let mut summary = PipelineSummary::default();
+        assert_eq!(summary.inventory_total(), None);
+        summary.add_image_stats(&ProcessorStats {
+            succeeded: 1,
+            skipped: 2,
+            ignored: 3,
+            unprocessed: Some(4),
+            reported: [true; 4],
+            ..ProcessorStats::default()
+        });
+        assert_eq!(summary.inventory_total(), Some(10));
+        assert_eq!(summary.success_rate().map(|rate| rate.attempts), Some(1));
+        summary.add_video_stats(&ProcessorStats {
+            failed: 5,
+            unprocessed: Some(6),
+            reported: [true; 4],
+            ..ProcessorStats::default()
+        });
+        assert_eq!(summary.inventory_total(), Some(21));
+        summary.vid.unprocessed_invalid = true;
+        assert_eq!(summary.inventory_total(), None);
+        summary.vid.unprocessed_invalid = false;
+        summary.vid.unprocessed = Some(usize::MAX);
+        assert_eq!(summary.inventory_total(), None);
+        summary.vid.unprocessed = None;
+        assert_eq!(summary.inventory_total(), None);
+        summary.vid.unprocessed = Some(0);
+        summary.img.reported[1] = false;
+        assert_eq!(summary.inventory_total(), None);
     }
 
     #[test]

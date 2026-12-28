@@ -798,6 +798,11 @@ impl AppSession {
             )?;
             writeln!(
                 file,
+                "Processor inventory including unprocessed: {}",
+                label(summary.inventory_total())
+            )?;
+            writeln!(
+                file,
                 "Count scope: processor outcomes, not unique files or Photos assets"
             )?;
             writeln!(
@@ -1081,12 +1086,7 @@ pub fn run_with_history(
 
 /// Preserve missing/inconsistent processor counts as unknown in application receipts.
 pub fn processor_history_counts(stats: &ProcessorStats, active: bool) -> serde_json::Value {
-    let inventory_valid = !stats.unprocessed_invalid
-        && stats.checked_total().is_some_and(|total| {
-            stats
-                .unprocessed
-                .is_none_or(|pending| total.checked_add(pending).is_some())
-        });
+    let inventory_valid = stats.inventory_consistent();
     let count =
         |index: usize, value| (active && stats.reported[index] && inventory_valid).then_some(value);
     let mut fields = serde_json::json!({

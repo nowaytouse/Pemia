@@ -244,7 +244,10 @@ const MFB_AUDIT_FIELD_ORDER: &[&str] = &[
     "skipped",
     "ignored",
     "failed",
+    "processed",
+    "unprocessed",
     "total",
+    "inventory_valid",
 ];
 
 #[derive(Default)]
@@ -2014,6 +2017,74 @@ mod tests {
             home.to_str().expect("utf-8 path"),
         );
         assert_eq!(LogConfig::unified_log_dir(), expected);
+    }
+
+    #[test]
+    fn terminal_report_records_empty_and_filtered_batches_once() {
+        let output = CaptureWriter::default();
+        let subscriber = tracing_subscriber::registry().with(
+            fmt::layer()
+                .event_format(FileFormatter)
+                .with_writer(output.clone()),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            let mut result = crate::Summary::new();
+            for operation in ["Image Conversion", "HEVC Video"] {
+                crate::report::finish_batch(
+                    &result,
+                    std::time::Duration::ZERO,
+                    crate::report::ConvertedByteTotals::default(),
+                    operation,
+                );
+                result.ignore();
+            }
+        });
+        let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        let mut rows = text
+            .lines()
+            .filter(|line| line.contains("outcome=batch_complete"));
+        let empty = rows.next().unwrap();
+        assert!(empty.contains("pipeline=img"));
+        assert!(empty.contains("processed=0 unprocessed=0 total=0 inventory_valid=true"));
+        let filtered = rows.next().unwrap();
+        assert!(filtered.contains("pipeline=vid"));
+        assert!(filtered.contains("ignored=1 failed=0 processed=1 unprocessed=0 total=1"));
+        assert!(rows.next().is_none());
+    }
+
+    #[test]
+    fn batch_audit_distinguishes_processed_from_inventory_including_pending() {
+        let output = CaptureWriter::default();
+        let subscriber = tracing_subscriber::registry().with(
+            fmt::layer()
+                .event_format(FileFormatter)
+                .with_writer(output.clone()),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            use crate::infra::static_logs::log_batch_complete_audit;
+            log_batch_complete_audit("img", 1, 2, 3, 4, 10, 5);
+            log_batch_complete_audit("vid", 1, 2, 3, 0, 6, 0);
+            log_batch_complete_audit("vid", 1, 2, 3, 0, 5, 0);
+            log_batch_complete_audit("img", usize::MAX, 0, 0, 0, usize::MAX, 1);
+        });
+        let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        let mut rows = text
+            .lines()
+            .filter(|line| line.contains("outcome=batch_complete"));
+        let img = rows.next().unwrap();
+        assert!(img.contains("processed=10 unprocessed=5 total=15"), "{img}");
+        assert!(img.contains("mfb_audit_schema=2"));
+        assert!(
+            rows.next()
+                .unwrap()
+                .contains("processed=6 unprocessed=0 total=6")
+        );
+        for _ in 0..2 {
+            let invalid = rows.next().unwrap();
+            assert!(invalid.contains("inventory_valid=false"));
+            assert!(!invalid.contains(" total="));
+        }
+        assert!(rows.next().is_none());
     }
 
     #[test]

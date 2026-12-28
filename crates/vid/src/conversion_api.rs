@@ -3524,16 +3524,11 @@ mod tests {
     }
 
     #[test]
-    fn delivery_search_is_independent_of_previous_hits() -> Result<()> {
-        for (codec, baseline) in [
-            (SelectedCodec::Hevc, foundation::constants::CRF_HEVC_DEFAULT),
-            (SelectedCodec::Av1, foundation::constants::CRF_AV1_DEFAULT),
-        ] {
+    fn delivery_search_is_independent_of_batch_order() -> Result<()> {
+        let hevc = (SelectedCodec::Hevc, foundation::constants::CRF_HEVC_DEFAULT);
+        let av1 = (SelectedCodec::Av1, foundation::constants::CRF_AV1_DEFAULT);
+        for (codec, baseline) in [hevc, av1, hevc, av1] {
             assert_eq!(search_baseline(codec)?.to_bits(), baseline.to_bits());
-            for earlier in [3.25, 37.5] {
-                codec.record_global_crf_hit(earlier);
-                assert_eq!(search_baseline(codec)?.to_bits(), baseline.to_bits());
-            }
         }
         for codec in [SelectedCodec::Av2, SelectedCodec::Vvc] {
             assert!(search_baseline(codec).is_err());

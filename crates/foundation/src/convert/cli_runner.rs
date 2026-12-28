@@ -4,7 +4,7 @@ use crate::delivery_codec_strategy::{RegularScope, covered_by_regular, exclude_r
 use crate::file_copier::{
     SUPPORTED_VIDEO_EXTENSIONS, VerifyDomain, copy_unsupported_files, verify_output_count,
 };
-use crate::report::{ConvertedByteTotals, print_summary};
+use crate::report::{ConvertedByteTotals, finish_batch};
 use anyhow::{Context, Result};
 
 use rayon::prelude::*;
@@ -188,6 +188,8 @@ where
     let mut files =
         crate::batch::collect_admitted_video_files(input, SUPPORTED_VIDEO_EXTENSIONS, recursive)?;
     let total_files = files.len();
+    let audit_pipeline = crate::infra::static_logs::audit_pipeline_from_label(&config.label);
+    crate::infra::static_logs::log_batch_start_audit(audit_pipeline, &config.label, total_files);
     let filtered = RegularScope::Video.filter(&mut files, config.error_mode)?;
 
     if files.is_empty() {
@@ -203,7 +205,7 @@ where
                 ),
             );
         }
-        print_summary(
+        finish_batch(
             &filtered,
             start_time.elapsed(),
             ConvertedByteTotals::default(),
@@ -370,8 +372,6 @@ where
         }
     };
 
-    let audit_pipeline = crate::infra::static_logs::audit_pipeline_from_label(&config.label);
-    crate::infra::static_logs::log_batch_start_audit(audit_pipeline, &config.label, total_files);
     let request_abort = |file: &Path, reason: &str| {
         if !abort_requested.swap(true, Ordering::SeqCst) {
             *crate::media_conversion_gate::mutex_guard_or_recover(
@@ -823,17 +823,7 @@ where
         progress_bar.finish();
     }
 
-    crate::infra::static_logs::log_batch_complete_audit(
-        audit_pipeline,
-        batch_result.succeeded,
-        batch_result.skipped,
-        batch_result.ignored,
-        batch_result.failed,
-        batch_result.total,
-        batch_result.unprocessed,
-    );
-
-    print_summary(
+    finish_batch(
         &batch_result,
         start_time.elapsed(),
         *crate::media_conversion_gate::mutex_guard_or_recover(

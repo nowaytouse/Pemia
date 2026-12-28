@@ -1055,11 +1055,7 @@ fn reconcile_scheduled_worker_inventory(
         return Ok(());
     }
     let expected = command.sources.len();
-    let accounted = stats
-        .checked_total()
-        .zip(stats.unprocessed)
-        .filter(|_| stats.reported.iter().all(|reported| *reported) && !stats.unprocessed_invalid)
-        .and_then(|(processed, pending)| processed.checked_add(pending));
+    let accounted = stats.inventory_total();
     if accounted == Some(expected) {
         return Ok(());
     }
@@ -11620,6 +11616,7 @@ mod tests {
         });
         session.finish_log(&summary, None).unwrap();
         let log = fs::read_to_string(session.session_log()).unwrap();
+        assert!(log.contains("Processor inventory including unprocessed: unknown"));
         assert!(log.contains("Conversion Success Rate: 1829/1830 (99.95%)"));
     }
 
@@ -11644,6 +11641,7 @@ mod tests {
         session.finish_log(&summary, None).unwrap();
         let log = fs::read_to_string(session.session_log()).unwrap();
         assert!(log.contains("Total: 3 succeeded, 2 skipped, 4 ignored, 1 failed, 5 unprocessed"));
+        assert!(log.contains("Processor inventory including unprocessed: 15"));
         assert!(log.contains("Conversion Success Rate: 3/4 (75.00%)"));
         assert!(log.contains("Integrity: WARNINGS; issues=56"));
         let audit = fs::read_to_string(session.session_audit()).unwrap();

@@ -65,8 +65,10 @@ Rust counterparts (for cross-reference when reading logs):
 Python session + tracing audit:
 - Session log: ``ROUTED pipeline=…`` and ``target: mfb::audit`` run logs
 - Handoff preserve: **never silent**; **only** after img/vid (`phase=post_img_vid`) — scan → ``y``/``n`` → audit
-- Rust log files emit canonical ``MFB_AUDIT k=v`` keys (stable order, ``mfb_audit_schema=1``;
-  optional ``ignore_class`` for vid static-ignore reconciliation)
+- File-level ``MFB_AUDIT`` entries use schema 1, with optional ``ignore_class`` for video.
+  Batch summaries are separate. Schema 2 records ``processed`` and ``unprocessed``;
+  ``total`` is their sum and is omitted when ``inventory_valid=false``. In schema 1,
+  the batch ``total`` counted only processed outcomes.
 - ``preserve_handoff_gaps()`` refuses wrong ``phase`` (no copy)
 """
 

@@ -68,8 +68,8 @@ use foundation::quality_matcher::SourceCodec;
 use foundation::runtime_config::{MediaOperation, RunFeatures};
 use foundation::{
     ModernLossyStaticCandidate, PauseController, Summary, check_dangerous_directory,
-    disk_full_pause_reason, log_detail, log_failure, log_fatal, log_hint, log_skip, log_stat,
-    log_success, log_summary_header, print_summary, scan_fast_img_static_candidates,
+    disk_full_pause_reason, finish_batch, log_detail, log_failure, log_fatal, log_hint, log_skip,
+    log_stat, log_success, log_summary_header, scan_fast_img_static_candidates,
 };
 use img::{
     ConfigFlags, calculate_psnr, calculate_ssim, psnr_quality_description, ssim_quality_description,
@@ -96,7 +96,7 @@ struct Cli {
     command: Commands,
 }
 
-fn command_requires_database(command: &Commands) -> bool {
+const fn command_requires_database(command: &Commands) -> bool {
     match command {
         Commands::Run { .. } => foundation::static_quality_db_lookup_enabled(),
         Commands::CacheStats | Commands::IngestSamples { .. } | Commands::DbHealth => true,
@@ -203,8 +203,7 @@ fn initialize_analysis_cache(command: &Commands) -> Option<Arc<AnalysisCache>> {
         return None;
     }
 
-    // PostgreSQL is mandatory only for explicit database operations or when the
-    // optional static-quality heuristic was enabled by the user.
+    // Only explicit database operations require PostgreSQL.
     if let Err(error) = foundation::database::open_pg_client() {
         foundation::log_fatal!(
             "Infrastructure",
@@ -4338,16 +4337,7 @@ impl ImageBatchFinalization<'_> {
             }
         }
 
-        foundation::infra::static_logs::log_batch_complete_audit(
-            "img",
-            success_count,
-            skipped_count,
-            ignored_count,
-            failed_count,
-            processed_count,
-            result.unprocessed,
-        );
-        print_summary(
+        finish_batch(
             &result,
             self.start_time.elapsed(),
             *foundation::media_conversion_gate::mutex_guard_or_recover(
@@ -4498,9 +4488,10 @@ fn auto_convert_directory(
         recursive,
     )?;
     let total = admitted_files.len();
+    foundation::infra::static_logs::log_batch_start_audit("img", "Image Conversion", total);
     let filtered = RegularScope::Image.filter(&mut admitted_files, config.error_mode)?;
     if total > 0 && admitted_files.is_empty() {
-        print_summary(
+        finish_batch(
             &filtered,
             start_time.elapsed(),
             foundation::report::ConvertedByteTotals::default(),
@@ -4544,7 +4535,6 @@ fn auto_convert_directory(
         tracing::trace!(target: "static_log", path = %path.display(), outcome = "queued", "batch_queue");
     }
 
-    foundation::infra::static_logs::log_batch_start_audit("img", "Image Conversion", total);
     if total == 0 {
         foundation::log_detail!(&format!(
             "{} {}",
@@ -4558,7 +4548,7 @@ fn auto_convert_directory(
             foundation::preserve_directory_with_log(base_dir, output_dir)?;
         }
 
-        print_summary(
+        finish_batch(
             &Summary::new(),
             start_time.elapsed(),
             foundation::report::ConvertedByteTotals::default(),

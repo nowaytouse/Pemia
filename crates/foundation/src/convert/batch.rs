@@ -887,12 +887,24 @@ impl Summary {
         self.unprocessed = remaining;
     }
 
+    fn checked_processed(&self) -> Option<usize> {
+        self.succeeded
+            .checked_add(self.failed)?
+            .checked_add(self.skipped)?
+            .checked_add(self.ignored)
+    }
+
+    /// Processed outcomes plus work that still has no disposition.
+    #[must_use]
+    pub(crate) fn inventory_total(&self) -> Option<usize> {
+        let processed = self.checked_processed()?;
+        (processed == self.total).then_some(())?;
+        processed.checked_add(self.unprocessed)
+    }
+
     pub fn reconcile_inventory(&mut self, discovered: usize) -> anyhow::Result<()> {
         let handled = self
-            .succeeded
-            .checked_add(self.failed)
-            .and_then(|count| count.checked_add(self.skipped))
-            .and_then(|count| count.checked_add(self.ignored))
+            .checked_processed()
             .ok_or_else(|| anyhow::anyhow!("Batch disposition count overflow"))?;
         anyhow::ensure!(
             handled == self.total,
@@ -2114,7 +2126,10 @@ mod tests {
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("admitted image test mode is not UTF-8"))?;
             anyhow::ensure!(
-                matches!(mode.as_str(), "filesystem" | "cache"),
+                matches!(
+                    mode.as_str(),
+                    "filesystem" | "heuristic" | "database" | "cache"
+                ),
                 "unknown admitted image test mode"
             );
             let root = TempDir::new()?;
@@ -2126,11 +2141,26 @@ mod tests {
                 root.path().join("store.sqlite"),
             );
             let mut config = crate::runtime_config::RuntimeConfig::default();
-            config.img.quality_heuristic = mode == "cache";
-            config.img.allow_database = mode == "cache";
+            config.img.quality_heuristic = matches!(mode.as_str(), "heuristic" | "cache");
+            config.img.allow_database = matches!(mode.as_str(), "database" | "cache");
             crate::runtime_config::install(config)?;
-            // Even saved opt-ins cannot reactivate the frozen quality heuristic.
+            // Verify the installed configuration in each child, including both legacy opt-ins.
+            assert!(!crate::algorithm_runtime::image_quality_heuristic_enabled());
             assert!(!crate::algorithm_runtime::static_quality_db_lookup_enabled());
+            assert!(!crate::algorithm_runtime::static_quality_inference_logging_enabled());
+            for pipeline in [
+                "video_detection",
+                "video_quality_detector",
+                "image_detection_static",
+                "image_detection_animated",
+            ] {
+                assert!(!crate::algorithm_runtime::quality_db_fusion_enabled(
+                    pipeline
+                ));
+                assert!(!crate::algorithm_runtime::quality_db_lookup_enabled(
+                    pipeline
+                ));
+            }
             let files = collect_admitted_image_files_for_perceived_speed(&media, &["png"], true)?;
             assert_eq!(files.len(), 1);
             files[0].verify_unchanged()?;
@@ -2162,7 +2192,7 @@ mod tests {
             module_path!()
         );
         let (_, name) = name.split_once("::").context("test module path")?;
-        for mode in ["filesystem", "cache"] {
+        for mode in ["filesystem", "heuristic", "database", "cache"] {
             let root = TempDir::new()?;
             let output = std::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", name])
@@ -2824,6 +2854,23 @@ mod tests {
         result.failed = 1;
         assert!(result.reconcile_inventory(usize::MAX).is_err());
         assert_eq!(result.success_rate(), None);
+    }
+
+    #[test]
+    fn complete_inventory_includes_pending_outcomes_and_refuses_inconsistent_counts() {
+        let mut summary = Summary::new();
+        summary.success();
+        summary.skip();
+        summary.ignore();
+        summary.unprocessed = 4;
+        assert_eq!(summary.inventory_total(), Some(7));
+        summary.total += 1;
+        assert_eq!(summary.inventory_total(), None);
+        summary.total -= 1;
+        summary.unprocessed = usize::MAX;
+        assert_eq!(summary.inventory_total(), None);
+        summary.failed = usize::MAX;
+        assert_eq!(summary.inventory_total(), None);
     }
 
     #[test]

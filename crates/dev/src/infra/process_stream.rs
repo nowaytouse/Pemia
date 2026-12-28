@@ -148,13 +148,26 @@ impl ProcessorStats {
     }
 
     #[must_use]
-    pub fn counts_complete(&self) -> bool {
-        self.reported.iter().all(|reported| *reported)
-            && !self.unprocessed_invalid
+    pub fn inventory_consistent(&self) -> bool {
+        !self.unprocessed_invalid
             && self.checked_total().is_some_and(|total| {
                 self.unprocessed
                     .is_none_or(|pending| total.checked_add(pending).is_some())
             })
+    }
+
+    #[must_use]
+    pub fn counts_complete(&self) -> bool {
+        self.reported.iter().all(|reported| *reported) && self.inventory_consistent()
+    }
+
+    /// Older workers may report all processed outcomes without a pending count.
+    #[must_use]
+    pub fn inventory_total(&self) -> Option<usize> {
+        if !self.reported.iter().all(|reported| *reported) || self.unprocessed_invalid {
+            return None;
+        }
+        self.checked_total()?.checked_add(self.unprocessed?)
     }
 
     #[must_use]

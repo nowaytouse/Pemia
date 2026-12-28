@@ -974,28 +974,40 @@ pub fn log_batch_start_audit(pipeline: &'static str, label: &str, file_count: us
     );
 }
 
-/// End-of-batch summary for cross-layer reconciliation (`verify` / session
-/// logs).
+/// Batch schema 2 separates processed outcomes from the inventory including
+/// pending work. Per-file events keep schema 1. Invalid totals are omitted.
 pub fn log_batch_complete_audit(
     pipeline: &'static str,
     succeeded: usize,
     skipped: usize,
     ignored: usize,
     failed: usize,
-    total: usize,
+    processed: usize,
     unprocessed: usize,
 ) {
+    let inventory = crate::batch::Summary {
+        total: processed,
+        succeeded,
+        skipped,
+        ignored,
+        failed,
+        unprocessed,
+        ..Default::default()
+    }
+    .inventory_total();
     tracing::info!(
         target: "mfb::audit",
-        mfb_audit_schema = 1_u8,
+        mfb_audit_schema = 2_u8,
         outcome = "batch_complete",
         pipeline = pipeline,
         succeeded = succeeded,
         skipped = skipped,
         ignored = ignored,
         failed = failed,
-        total = total,
+        processed = processed,
         unprocessed = unprocessed,
+        total = inventory,
+        inventory_valid = inventory.is_some(),
         "MFB_AUDIT"
     );
 }
