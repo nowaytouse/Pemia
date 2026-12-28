@@ -1071,7 +1071,9 @@ fn verify_decoded_movie(
     ensure!(
         movie_frame_hash(source, work.path(), "input.hash", mode)?
             == movie_frame_hash(output, work.path(), "encoded.hash", mode)?,
-        "Decoded samples or frame timing changed"
+        crate::UnifiedError::analysis_error(
+            "Decoded samples or frame timing changed. Original retained"
+        )
     );
     Ok(())
 }

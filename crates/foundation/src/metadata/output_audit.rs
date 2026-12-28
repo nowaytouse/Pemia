@@ -708,6 +708,30 @@ fn exclude_proven_primary_tiff_strip(
 
 fn map_png_text_to_xmp(src: &Path, src_tags: &mut BTreeMap<String, String>) -> io::Result<()> {
     let extra = super::additional_png_text_fields(src)?;
+    // ExifTool can present distinct user keywords (Field42 and field42)
+    // under the same name. Only the original bounded chunk reader can then
+    // prove which value belongs to which case-sensitive XMP property.
+    let mut names = BTreeSet::new();
+    let collisions: BTreeSet<_> = extra
+        .iter()
+        .filter_map(|(name, _)| {
+            let key = name.to_ascii_lowercase();
+            (!names.insert(key.clone())).then_some(key)
+        })
+        .collect();
+    let ambiguous = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            crate::UnifiedError::analysis_error(
+                "Cannot bind case-distinct PNG text to unique source instances",
+            ),
+        )
+    };
+    let fields = if collisions.is_empty() {
+        None
+    } else {
+        super::exif::png_overlay_fields(src)?.map(|(_, text)| text)
+    };
     for (png, xmp) in super::PNG_TO_XMP
         .iter()
         .copied()
@@ -715,15 +739,37 @@ fn map_png_text_to_xmp(src: &Path, src_tags: &mut BTreeMap<String, String>) -> i
     {
         // Family 4 numbers can also decorate a PNG keyword when it shares its
         // name with a generated field (e.g. PNG:Copy1:FileType vs File:FileType).
-        let Some(keyword) = src_tags
-            .keys()
-            .find(|key| {
-                key.starts_with("PNG:") && metadata_comparison_key(key).eq_ignore_ascii_case(png)
-            })
-            .cloned()
-        else {
+        let required = if !collisions.is_empty() && collisions.contains(&png.to_ascii_lowercase()) {
+            let Some((_, value)) = fields
+                .as_ref()
+                .and_then(|text| text.get(xmp.strip_prefix("XMP-")?))
+            else {
+                return Err(ambiguous());
+            };
+            Some(value)
+        } else {
+            None
+        };
+        let mut matching = src_tags.iter().filter(|(key, value)| {
+            key.starts_with("PNG:")
+                && metadata_comparison_key(key).eq_ignore_ascii_case(png)
+                && required.is_none_or(|original| original == *value)
+        });
+        let Some((keyword, _)) = matching.next() else {
+            if required.is_some() {
+                return Err(ambiguous());
+            }
             continue;
         };
+        if matching.next().is_some() {
+            if required.is_some() {
+                return Err(ambiguous());
+            }
+            // A copy number is local to one dump. Leave every ambiguous
+            // instance for the ordinary multiplicity and value checks.
+            continue;
+        }
+        let keyword = keyword.clone();
         let literal;
         let xmp = if !xmp.starts_with("XMP-pemiaPNG:")
             && (src_tags
@@ -1883,6 +1929,9 @@ fn audit_metadata_records(
                     tag.eq_ignore_ascii_case("Error") || tag.eq_ignore_ascii_case("Warning")
                 })
         }) {
+            if let Some(text) = diagnostic.as_str() {
+                super::verify_brotli_reader(text)?;
+            }
             let file_warning = exiftool_file_warning_key(key)
                 && diagnostic
                     .as_str()
@@ -2458,6 +2507,81 @@ mod tests {
                         .iter()
                         .any(|(name, value)| name.ends_with(":AppName") && value == "Synthetic")
                 );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn png_case_distinct_keywords_bind_by_chunk_value_not_copy_order() -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        let src = dir.path().join("case.png");
+        image::RgbImage::new(16, 16).save(&src)?;
+        let mut bytes = std::fs::read(&src)?;
+        for raw in [b"Field42\0First".as_slice(), b"field42\0Second"] {
+            let mut chunk = u32::try_from(raw.len())?.to_be_bytes().to_vec();
+            chunk.extend_from_slice(b"tEXt");
+            chunk.extend_from_slice(raw);
+            chunk.extend_from_slice(&crc32fast::hash(&chunk[4..]).to_be_bytes());
+            bytes.splice(33..33, chunk);
+        }
+        std::fs::write(&src, bytes)?;
+        let mut tags = BTreeMap::from([
+            ("PNG:Field42".to_owned(), "First".to_owned()),
+            ("PNG:Copy1:Field42".to_owned(), "Second".to_owned()),
+        ]);
+        let mut partial = tags.clone();
+        partial.remove("PNG:Copy1:Field42");
+        assert_eq!(
+            map_png_text_to_xmp(&src, &mut partial).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        map_png_text_to_xmp(&src, &mut tags)?;
+        let a = "XMP-pemiaPNG:TextField42Value";
+        let b = "XMP-pemiaPNG:Textfield42Value";
+        assert_eq!(tags[a], "First");
+        assert_eq!(tags[b], "Second");
+        let swapped = BTreeMap::from([
+            (a.to_owned(), tags[b].clone()),
+            (b.to_owned(), tags[a].clone()),
+        ]);
+        assert_eq!(preserve_mismatches(&tags, &swapped).len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn png_only_maps_unique_keyword_instances_and_keeps_multiplicity() -> anyhow::Result<()> {
+        let temp = TempDir::new()?;
+        let src = temp.path().join("order.png");
+        image::RgbImage::new(16, 16).save(&src)?;
+        for (png, dc) in [
+            ("PNG:Title", "XMP-dc:Copy1:Title"),
+            ("PNG:Copy1:Title", "XMP-dc:Title"),
+        ] {
+            let mut tags = BTreeMap::from([
+                (png.to_owned(), "card".to_owned()),
+                (dc.to_owned(), "camera".to_owned()),
+            ]);
+            map_png_text_to_xmp(&src, &mut tags)?;
+            assert_eq!(tags.len(), 2);
+            assert_eq!(tags[dc], "camera");
+            let literal = "XMP-pemiaPNG:TextTitleValue";
+            assert_eq!(tags[literal], "card");
+            let mut actual = tags.clone();
+            actual.insert(literal.to_owned(), "changed".to_owned());
+            assert_eq!(preserve_mismatches(&tags, &actual).len(), 2);
+            actual.remove(literal);
+            assert_eq!(preserve_mismatches(&tags, &actual).len(), 1);
+            for duplicate in ["card", "other"] {
+                let mut multiple = BTreeMap::from([
+                    (png.to_owned(), "card".to_owned()),
+                    ("PNG:Copy2:Title".to_owned(), duplicate.to_owned()),
+                    (dc.to_owned(), "camera".to_owned()),
+                ]);
+                let original = multiple.clone();
+                map_png_text_to_xmp(&src, &mut multiple)?;
+                assert_eq!(multiple, original);
+                assert_eq!(preserve_mismatches(&multiple, &tags).len(), 3);
             }
         }
         Ok(())
@@ -3124,6 +3248,12 @@ mod tests {
             io::ErrorKind::InvalidData
         );
         assert!(parse(br#"[{"SourceFile":"output"},{"SourceFile":"source"}]"#).is_ok());
+        let unavailable = br#"[{"SourceFile":"source","ExifTool:Warning":"Install IO::Uncompress::Brotli to process Brotli-compressed metadata"},{"SourceFile":"output"}]"#;
+        assert_eq!(
+            parse(unavailable).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(parse(br#"[{"SourceFile":"source","PNG:Warning":"Install IO::Uncompress::Brotli to process Brotli-compressed metadata"},{"SourceFile":"output"}]"#).is_ok());
         // Content-bound extraction failures must retain their own sources
         // without blocking independently verified files in the same batch.
         for warning in [

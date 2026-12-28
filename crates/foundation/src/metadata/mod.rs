@@ -327,6 +327,25 @@ pub(crate) fn maker_note_offset_warning(message: &str) -> bool {
         .is_some_and(|offset| offset.parse::<i32>().is_ok())
 }
 
+// ExifTool may exit successfully with this capability warning. It says
+// nothing about the source payload and cannot authorize an EXIF repair.
+pub(crate) fn verify_brotli_reader(diagnostic: &str) -> std::io::Result<()> {
+    const MISSING: &str = "Install IO::Uncompress::Brotli to process Brotli-compressed metadata";
+    let text = exiftool_warning_text(diagnostic);
+    if text == MISSING {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "ExifTool cannot verify compressed metadata without IO::Uncompress::Brotli",
+        ));
+    }
+    if text.starts_with("Uncompress error. Try updating to IO::Uncompress::Brotli ") {
+        return Err(std::io::Error::other(
+            "ExifTool could not decompress metadata. Check IO::Uncompress::Brotli before retrying",
+        ));
+    }
+    Ok(())
+}
+
 /// `ExifTool` coalesces identical diagnostics by appending an occurrence count.
 pub(crate) fn exiftool_warning_text(warning: &str) -> &str {
     if let Some((message, suffix)) = warning.rsplit_once(" [x")

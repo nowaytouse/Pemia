@@ -114,6 +114,60 @@ fn wide_stair(src: &[u8], dst: &[u8], from: usize, stride: usize, remaining: usi
     false
 }
 
+// An edge split across two tiles may fall below the per-tile floor on
+// both sides. Only extend through consecutive, same-polarity wide stairs
+// at the exact same position. Neither gradient totals nor votes are repeated.
+fn crossing_steps(
+    a: &[u8],
+    b: &[u8],
+    from: usize,
+    stride: usize,
+    remaining: usize,
+    width: usize,
+) -> u32 {
+    let (line, step, lines) = if stride == 1 && width > 1 {
+        (from / width, width, a.len() / width)
+    } else {
+        (from % width, 1, width)
+    };
+    if line == 0 {
+        return 0;
+    }
+    let rising = b[from] < b[from + stride];
+    let same_edge = |i: usize| {
+        (b[i] < b[i + stride]) == rising
+            && has_shoulders(a, b, i, stride)
+            && wide_stair(a, b, i, stride, remaining)
+    };
+    let mut run = 1;
+    while run < TILE && run <= line && same_edge(from - run * step) {
+        run += 1;
+    }
+    if run == 1 {
+        return 0;
+    }
+    for d in 1..(lines - line).min(TILE) {
+        if run == TILE || !same_edge(from + d * step) {
+            break;
+        }
+        run += 1;
+    }
+    if run < 4 {
+        0
+    } else {
+        2 * u32::try_from(run).unwrap_or(u16::BITS)
+    }
+}
+
+#[inline]
+const fn has_shoulders(a: &[u8], b: &[u8], from: usize, stride: usize) -> bool {
+    let to = from + stride;
+    b[from - stride] == b[from]
+        && b[to] == b[to + stride]
+        && a[from - stride].abs_diff(a[from]) <= 1
+        && a[to].abs_diff(a[to + stride]) <= 1
+}
+
 /// Compare paired 8-bit planes. Return total attenuation for the temporal summary.
 pub(crate) fn luma_gradients(
     a: &[u8],
@@ -154,12 +208,7 @@ pub(crate) fn luma_gradients(
                     } else {
                         (TILE + y - top, x, y > 0 && y + 2 < height)
                     };
-                    if shoulders
-                        && b[from - stride] == b[from]
-                        && b[to] == b[to + stride]
-                        && a[from - stride].abs_diff(a[from]) <= 1
-                        && a[to].abs_diff(a[to + stride]) <= 1
-                    {
+                    if shoulders && has_shoulders(a, b, from, stride) {
                         breaks += 1;
                         let polarity = usize::from(b[from] > b[to]);
                         masks[slot + polarity * 2 * TILE] |= 1 << line;
@@ -172,6 +221,10 @@ pub(crate) fn luma_gradients(
                             };
                             if wide_stair(a, b, from, stride, remaining) {
                                 wide[slot / TILE + 2 * polarity] |= 1 << line;
+                                if line == 0 {
+                                    peak_steps = peak_steps
+                                        .max(crossing_steps(a, b, from, stride, remaining, width));
+                                }
                             }
                         }
                         if slot < TILE {
@@ -243,6 +296,17 @@ pub(crate) fn luma_gradients(
 mod diagonal_tests {
     use super::luma_gradients;
     use crate::candidate_trace::Scores;
+
+    #[test]
+    fn one_column_wide_stair_has_no_neighboring_column() {
+        let src: Vec<_> = (0..37u8).map(|y| 100 - y / 2).collect();
+        let mut dst = [84; 37];
+        dst[..2].fill(100);
+        dst[2..18].fill(92);
+        let mut scores = Scores::default();
+        luma_gradients(&src, &dst, 1, true, &mut scores);
+        assert_eq!(scores.tile_steps, Some(0.0));
+    }
 
     #[test]
     fn full_and_partial_rows_keep_cross_tile_edges_and_attenuation() {

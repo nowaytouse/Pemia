@@ -70,6 +70,59 @@ fn plane_error(src: &[u8], dst: &[u8]) -> (i64, usize) {
     (signed, absolute)
 }
 
+// A single missing shot can have zero signed bias, the same gradients and a high VMAF.
+// Compare a grossly mismatched pair with an adjacent frame where the streams agree.
+// Require a hold on one side and a cut on the other. A cut or hold by itself is valid.
+#[derive(Default)]
+struct Transition {
+    source: Vec<u8>,
+    pending: Vec<u8>,
+}
+
+impl Transition {
+    fn inspect(
+        &mut self,
+        src: &[u8],
+        dst: &[u8],
+        error: usize,
+        frame: usize,
+        already_rejected: bool,
+    ) -> Option<usize> {
+        // These are plane totals at the same 8-bit resolution as the spatial checks.
+        // Allow two levels of encoder noise. Require at least 1/8 of full scale
+        // of mean absolute change, not a single bright pixel or a low frame score.
+        let hold = 2 * src.len();
+        let cut = 32 * src.len();
+        let inconsistent = |anchor: &[u8], a: &[u8], b: &[u8]| {
+            let left = plane_error(anchor, a).1;
+            let right = plane_error(anchor, b).1;
+            left.min(right) <= hold && left.max(right) >= cut
+        };
+        if error <= hold {
+            // A bad first frame or the far side of a displaced shot needs its
+            // following neighbor. Never vote a second time on a rejected frame.
+            let previous =
+                !self.pending.is_empty() && inconsistent(src, &self.source, &self.pending);
+            self.pending.clear();
+            self.source.clear();
+            self.source.extend_from_slice(src);
+            return previous.then(|| frame - 1);
+        }
+        let suspect = !already_rejected && error >= cut;
+        let missing = suspect
+            && self.pending.is_empty()
+            && !self.source.is_empty()
+            && inconsistent(&self.source, src, dst);
+        self.source.clear();
+        self.pending.clear();
+        if suspect && !missing {
+            self.source.extend_from_slice(src);
+            self.pending.extend_from_slice(dst);
+        }
+        missing.then_some(frame)
+    }
+}
+
 fn scan(
     mut reader: impl BufRead,
     w: usize,
@@ -83,6 +136,7 @@ fn scan(
         .context("Invalid or excessive frame pair dimensions")?;
     let area = w * h;
     let mut spatial = VideoMeasurements::default();
+    let mut transition = Transition::default();
     let chroma_budget =
         255.0 / 10.0_f64.powf(crate::constants::EXPLORATION_PSNR_UV_SANITY_FLOOR / 20.0);
     let mut pair = vec![0u8; stride * 3];
@@ -119,6 +173,7 @@ fn scan(
             }
         }
         let mut error = 0usize;
+        let mut luma_error = 0;
         let mut shift = 0.0_f64;
         let mut chroma_changed = false;
         for (sum, (offset, n)) in bias.iter_mut().zip(planes) {
@@ -129,10 +184,14 @@ fn scan(
             chroma_changed |= offset != 0;
             let (signed, delta) = plane_error(src, dst);
             error += delta;
+            if offset == 0 {
+                luma_error = delta;
+            }
             let signed = crate::numeric_cast::i64_to_f64(signed);
             *sum += signed;
             shift = shift.max(signed.abs() / usize_to_f64(n));
         }
+        let previous_defects = spatial.defect_frames;
         if error > 0 {
             let mut local = crate::candidate_trace::Scores::default();
             // Ignore weak texture in video. One 16x16 tile must have at least
@@ -195,6 +254,18 @@ fn scan(
                     "detail_loss"
                 };
                 spatial.defect.get_or_insert((reason, count + 1));
+            }
+        }
+        if let Some(frame) = transition.inspect(
+            &a[..area],
+            &b[..area],
+            luma_error,
+            count + 1,
+            spatial.defect_frames != previous_defects,
+        ) {
+            spatial.defect_frames += 1;
+            if spatial.defect.is_none_or(|(_, earlier)| frame < earlier) {
+                spatial.defect = Some(("temporal_change", frame));
             }
         }
         if count.is_multiple_of(step) {
@@ -404,6 +475,125 @@ pub(in super::super) fn final_quality_pair(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adjacent_shots_match_even_when_the_frame_mean_does_not_change() -> Result<()> {
+        const W: usize = 320;
+        const H: usize = 32;
+        let check = |shot: &[usize], output: &[usize], n: usize, step: usize| -> Result<_> {
+            let mut bytes = vec![128; n * W * (H + 2) * 3];
+            for (i, pair) in bytes
+                .as_chunks_mut::<{ W * (H + 2) * 3 }>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                let (a, b) = pair.split_at_mut(W * (H + 2) * 3 / 2);
+                a[W * H] = 16;
+                let level = |x: usize, cuts: &[usize]| {
+                    let x = if cuts.contains(&i) { W - 1 - x } else { x };
+                    40 + u8::try_from(x / 2).unwrap()
+                };
+                for j in 0..W * H {
+                    a[j] = level(j % W, shot);
+                    // Do not depend on bit-identical holds, lossless encodes or frame hashes.
+                    b[j] = level(j % W, output) + u8::from(!i.is_multiple_of(2));
+                }
+            }
+            let (proof, count, _) = scan(&bytes[..], W, H, step, None)?;
+            assert_eq!(count, n);
+            Ok((proof.defect, proof.defect_frames))
+        };
+        for step in [1, 4] {
+            for good in [&[][..], &[5], &[0, 5, 6, 47]] {
+                assert_eq!(check(good, good, 48, step)?, (None, 0));
+            }
+            for (source, output, first, count) in [
+                (&[5][..], &[][..], 6, 1),
+                (&[5], &[6], 6, 2),
+                (&[], &[5], 6, 1),
+                (&[0], &[], 1, 1),
+                (&[47], &[], 48, 1),
+            ] {
+                assert_eq!(
+                    check(source, output, 48, step)?,
+                    (Some(("temporal_change", first)), count)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lookahead_preserves_the_first_bad_frame_without_recounting() -> Result<()> {
+        let mut stream = vec![128; 2 * 64 * 66 * 3];
+        for (i, pair) in stream
+            .as_chunks_mut::<{ 64 * 66 * 3 }>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let (src, dst) = pair.split_at_mut(64 * 66 * 3 / 2);
+            src[64 * 64] = 16;
+            for line in dst[..64 * 64].as_chunks_mut::<64>().0 {
+                line[..32].fill(192);
+                line[32..].fill(64);
+            }
+            src[..64 * 64].copy_from_slice(&dst[..64 * 64]);
+            if i == 0 {
+                src[..64 * 64].reverse();
+            } else {
+                dst[64 * 66..][..32 * 32].fill(136);
+            }
+        }
+        let proof = scan(&stream[..], 64, 64, 1, None)?.0;
+        assert_eq!(proof.defect, Some(("temporal_change", 1)));
+        assert_eq!(proof.defect_frames, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn wide_strip_crossing_tile_rows_preserves_the_same_veto() -> Result<()> {
+        for (w, h) in [(320, 114), (114, 320)] {
+            let check = |top: usize, split: bool| -> Result<_> {
+                let mut pair = vec![128; w * (h + 2) * 3];
+                let (a, b) = pair.split_at_mut(w * (h + 2) * 3 / 2);
+                a[w * h] = 16;
+                for i in 0..w * h {
+                    let (x, line) = if w > h {
+                        (i % w, i / w)
+                    } else {
+                        (i / w, i % w)
+                    };
+                    a[i] = 40 + u8::try_from(x / 2)?;
+                    let offset = top + if split { 16 } else { 8 };
+                    b[i] = if (top..top + 8).contains(&line) || (offset..offset + 8).contains(&line)
+                    {
+                        40 + 8 * u8::try_from((x + 8) / 16)?
+                    } else {
+                        a[i]
+                    };
+                }
+                Ok(scan(&pair[..], w, h, 1, None)?.0)
+            };
+            assert_eq!(
+                check(80, true)?.defect,
+                None,
+                "do not join separated strips"
+            );
+            for top in 80..96 {
+                let proof = check(top, false)?;
+                assert_eq!(
+                    proof.defect,
+                    Some(("ramp_steps", 1)),
+                    "top={top}, peak={}",
+                    proof.tile_steps
+                );
+                assert_eq!(proof.tile_steps, 32.0, "top={top}");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn plane_error_keeps_signed_and_absolute_totals_across_blocks() {

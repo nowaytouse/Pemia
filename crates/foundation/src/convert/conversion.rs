@@ -2428,8 +2428,7 @@ fn repair_corrupt_jxl_brotli_exif_for_delivery(
         ));
     }
 
-    let initial = jxl_exiftool_validate_output(output)?;
-    if !jxl_validate_reports_corrupt_brotli_exif(&initial) {
+    if !jxl_has_corrupt_brotli_exif(output)? {
         return Ok(());
     }
 
@@ -2494,8 +2493,7 @@ fn repair_corrupt_jxl_brotli_exif_for_delivery(
         }
     }
 
-    let repaired = jxl_exiftool_validate_output(output)?;
-    if jxl_validate_reports_corrupt_brotli_exif(&repaired) {
+    if jxl_has_corrupt_brotli_exif(output)? {
         return Err(std::io::Error::other(format!(
             "JXL EXIF metadata repair did not clear corrupt Brotli EXIF for {}",
             output.display()
@@ -2504,11 +2502,12 @@ fn repair_corrupt_jxl_brotli_exif_for_delivery(
     Ok(())
 }
 
-fn jxl_exiftool_validate_output(output: &Path) -> std::io::Result<std::process::Output> {
+fn jxl_has_corrupt_brotli_exif(output: &Path) -> std::io::Result<bool> {
     use crate::builder_base::ToolBuilder;
 
     let mut validate_command = crate::ExiftoolBuilder::new()
         .arg("-validate")
+        .arg("-a")
         .arg("-warning")
         .arg("-error")
         .input(output)
@@ -2526,6 +2525,7 @@ fn jxl_exiftool_validate_output(output: &Path) -> std::io::Result<std::process::
         &String::from_utf8_lossy(&validate.stdout),
         &String::from_utf8_lossy(&validate.stderr),
     );
+    let damaged = check_jxl_reader(&validate.stdout, &validate.stderr)?;
     if !validate.status.success() {
         return Err(std::io::Error::other(format!(
             "JXL metadata validation failed for {}: stdout={} stderr={}",
@@ -2534,14 +2534,37 @@ fn jxl_exiftool_validate_output(output: &Path) -> std::io::Result<std::process::
             String::from_utf8_lossy(&validate.stderr).trim()
         )));
     }
-    Ok(validate)
+    Ok(damaged)
 }
 
-fn jxl_validate_reports_corrupt_brotli_exif(output: &std::process::Output) -> bool {
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    stdout.contains("Corrupted Brotli 'Exif' data")
-        || stderr.contains("Corrupted Brotli 'Exif' data")
+// Validate must have produced a report. Only a diagnostic about this box
+// can authorize repair. In particular, a filename is not a diagnostic.
+fn check_jxl_reader(stdout: &[u8], stderr: &[u8]) -> std::io::Result<bool> {
+    let mut damaged = false;
+    let mut reported = false;
+    for bytes in [stdout, stderr] {
+        for line in String::from_utf8_lossy(bytes).lines() {
+            let Some((label, text)) = line.split_once(':') else {
+                continue;
+            };
+            match label.trim() {
+                "Validate" => reported |= !text.trim().is_empty(),
+                "Warning" | "Error" => {
+                    let message = text.trim().split(" - ").next().unwrap_or_default();
+                    crate::metadata::verify_brotli_reader(message)?;
+                    damaged |= crate::metadata::exiftool_warning_text(message)
+                        == "Corrupted Brotli 'Exif' data";
+                }
+                _ => {}
+            }
+        }
+    }
+    if !reported {
+        return Err(std::io::Error::other(
+            "ExifTool returned no JXL validation report",
+        ));
+    }
+    Ok(damaged)
 }
 
 fn strip_residual_orientation_tag_for_delivery(output: &Path) -> std::io::Result<()> {
@@ -4620,6 +4643,39 @@ mod tests {
             "output must remain after best-effort metadata skip"
         );
         assert_eq!(std::fs::read(&output).unwrap(), b"jxl");
+    }
+
+    #[test]
+    fn missing_brotli_reader_preempts_any_repair() {
+        let absent = b"Warning   : Install IO::Uncompress::Brotli to process Brotli-compressed metadata [x2]";
+        let damaged = b"Warning : Corrupted Brotli 'Exif' data";
+        for (stdout, stderr) in [
+            (absent.as_slice(), damaged.as_slice()),
+            (damaged.as_slice(), absent.as_slice()),
+        ] {
+            assert_eq!(
+                super::check_jxl_reader(stdout, stderr).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+        }
+        assert!(super::check_jxl_reader(b"Validate : 1 Warning", damaged).unwrap());
+        assert!(
+            super::check_jxl_reader(
+                b"Validate : 2 Warnings\nWarning : Corrupted Brotli 'Exif' data [x2]",
+                b""
+            )
+            .unwrap()
+        );
+        assert!(super::check_jxl_reader(b"", b"").is_err());
+        assert!(super::check_jxl_reader(damaged, b"").is_err());
+        assert!(
+            !super::check_jxl_reader(
+                b"Validate : 1 Warning",
+                b"Warning: unrelated - Corrupted Brotli 'Exif' data.jxl",
+            )
+            .unwrap()
+        );
+        assert!(super::check_jxl_reader(b"", b"Warning: Uncompress error. Try updating to IO::Uncompress::Brotli 0.004 or later - example.jxl").is_err());
     }
 
     #[test]

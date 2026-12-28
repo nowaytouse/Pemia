@@ -68,7 +68,7 @@ exec "$REAL_FFMPEG" "$@"
 STRICT_QUALITY = '{"vmaf":100,"psnr":60,"cambi":0,"ssim":1}'
 QUALITY_REASONS = {
     "vmaf_low", "vmaf_dips", "chroma_low", "contour", "banding",
-    "added_banding", "detail_loss", "color_shift", "ramp_steps",
+    "added_banding", "detail_loss", "color_shift", "ramp_steps", "temporal_change",
 }
 FORBIDDEN_TOOL = """#!/bin/sh
 echo forbidden >> "$TRACE"

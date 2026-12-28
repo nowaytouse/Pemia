@@ -451,6 +451,7 @@ class AdvancedPng(unittest.TestCase):
         cases = (
             ("caption", "<d:description>see dc:title</d:description>", "Title", "Card", "Title"),
             ("alias", "<d:title>Camera</d:title>", "Title", "Card", "TextTitleValue"),
+            ("alias-reversed", "<d:title>Camera</d:title>", "Title", "Card", "TextTitleValue"),
             ("filetype", "<d:description>test</d:description>", "FileType", "sample", "TextFileTypeValue"),
         )
         with tempfile.TemporaryDirectory() as work, repair_database() as database:
@@ -471,11 +472,10 @@ class AdvancedPng(unittest.TestCase):
                         '<rdf:Description rdf:about="" xmlns:d="http://purl.org/dc/elements/1.1/">'
                         f'{field}</rdf:Description></rdf:RDF></x:xmpmeta>'
                     ).encode()
-                    png_bytes = (
-                        header(192, 128, color=2)
-                        + chunk(b"iTXt", b"XML:com.adobe.xmp\0\0\0\0\0" + packet)
-                        + chunk(b"tEXt", f"{key}\0{value}".encode()) + data
-                    )
+                    xmp = chunk(b"iTXt", b"XML:com.adobe.xmp\0\0\0\0\0" + packet)
+                    text = chunk(b"tEXt", f"{key}\0{value}".encode())
+                    fields = text + xmp if name == "alias-reversed" else xmp + text
+                    png_bytes = header(192, 128, color=2) + fields + data
                     path = src / f"{name}.png"
                     path.write_bytes(png_bytes)
                     run(
@@ -488,7 +488,7 @@ class AdvancedPng(unittest.TestCase):
                     (delivery,) = [p for p in out.rglob("*") if p.stem == name and p.suffix.lower() == ".jxl"]
                     self.assertEqual(decode(delivery, "rgb24"), row * 128)
                     self.assertEqual(run("exiftool", "-s3", "-u", f"-{tag}", delivery).strip(), value.encode())
-                    if name == "alias":
+                    if name.startswith("alias"):
                         self.assertEqual(run("exiftool", "-s3", "-XMP-dc:Title", delivery).strip(), b"Camera")
 
 

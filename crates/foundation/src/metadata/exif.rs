@@ -598,10 +598,9 @@ fn png_xmp_conflicts(
     Ok(found)
 }
 
-// Keep the complete packet, including unknown namespaces and long lists.
-// Preserve simple companion text in a separate, independently reproducible packet.
-pub(super) fn png_xmp_packets(src: &Path) -> io::Result<Vec<Vec<u8>>> {
-    use std::fmt::Write as _;
+type PngText = std::collections::BTreeMap<String, (String, String)>;
+
+pub(super) fn png_overlay_fields(src: &Path) -> io::Result<Option<(Option<Vec<u8>>, PngText)>> {
     use std::io::Read;
     let mut packet = None;
     let mut text = std::collections::BTreeMap::new();
@@ -669,10 +668,20 @@ pub(super) fn png_xmp_packets(src: &Path) -> io::Result<Vec<Vec<u8>>> {
         Ok(false)
     })
     .map_err(io::Error::other)?;
+    Ok((!mixed).then_some((packet, text)))
+}
+
+// Keep the complete packet, including unknown namespaces and long lists.
+// Preserve simple companion text in a separate, independently reproducible packet.
+pub(super) fn png_xmp_packets(src: &Path) -> io::Result<Vec<Vec<u8>>> {
+    use std::fmt::Write as _;
+    let Some((packet, text)) = png_overlay_fields(src)? else {
+        return Ok(Vec::new());
+    };
     let literal_date = text
         .get("xmp:CreateDate")
         .is_some_and(|(_, v)| png_date_is_literal(v));
-    if mixed || (packet.is_none() && !literal_date) {
+    if packet.is_none() && !literal_date {
         return Ok(Vec::new());
     }
     let mut packets = Vec::new();

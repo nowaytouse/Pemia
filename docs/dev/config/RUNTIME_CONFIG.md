@@ -2289,7 +2289,10 @@ Full search uses the final preset's measured video size to choose its first
 step toward the size boundary. The limit on finding two anchors no longer
 cuts short refinement between them. A bracket is narrowed to adjacent settings
 (0.01 for x265 and 0.25 for SVT-AV1), with nearby checks for size reversals.
-This does not establish a global optimum on a nonmonotonic curve.
+Pemia can reuse a displaced, full-length encode at the final preset when the
+CRF and measured payload match. It verifies the file again before selection.
+Checking these candidates does not establish a global optimum on a
+nonmonotonic curve.
 
 After a measured visual rejection of a smaller payload, advanced VID checks
 consecutive CRFs up to the first verified fit or the end of its retry window.
@@ -2306,8 +2309,14 @@ temporal prefilter can produce near-black frames even at CRF 5.
 In addition to the 16×16 tile count, VID follows a new luma edge across a
 flat band 16 to 32 pixels wide. Both edges count only for repeated steps of
 at least three levels in the same direction over an originally smooth,
-monotonic ramp. The same source-dependent limit applies. This uses the
-decoded frame pair already being checked, even when both CAMBI scores are zero.
+monotonic ramp. A continuous edge at the same position and polarity can span
+a tile boundary. The same source-dependent limit applies.
+
+The paired decode also checks for a missing or inserted scene change
+(`temporal_change`). A strongly mismatched frame is compared with a matching
+neighbor. One timeline must show a near-hold while the other shows a large
+change. A preserved freeze or short cut is valid. These checks use 8-bit
+scoring planes and cannot establish frame-by-frame losslessness.
 
 After the ordinary finalists and CRF retries fail, a smaller 8-bit SDR HEVC
 movie with new luma steps or local detail loss can get a bounded retry,

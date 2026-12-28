@@ -3864,16 +3864,31 @@ impl<'a> CpuFineTuneSession<'a> {
         let size = self.measure_candidate(trial, crf, mode, preset)?;
         // In ultimate mode a failed size probe can displace the exact Phase 5
         // starting product. Keep it separate from the finalist comparison.
-        if self.ultimate_mode {
-            if self.candidate_fits(size) {
-                self.saved_locator = None;
-            } else if saved.is_some() {
-                self.saved_locator = saved;
+        if self.candidate_fits(size) {
+            if let Some(candidate) = saved.or_else(|| self.saved_locator.take()) {
+                self.keep_finalist(candidate);
             }
-        } else if saved.is_some() && self.candidate_fits(size) {
-            self.finalist = saved;
+        } else if self.ultimate_mode && saved.is_some() {
+            self.saved_locator = saved;
         }
         Ok(size)
+    }
+
+    fn keep_finalist(&mut self, candidate: Finalist) {
+        // Normally the displaced product is the nearest fitting neighbor.
+        // Preserve a measured inversion (lower CRF *and* smaller payload)
+        // for independent verification instead of assuming a monotonic curve.
+        if self.rendered_candidate.is_some_and(|current| {
+            candidate
+                .product
+                .matches(current.crf, current.mode, current.preset)
+        }) || self.finalist.as_ref().is_some_and(|old| {
+            old.product.crf < candidate.product.crf
+                && old.product.payload < candidate.product.payload
+        }) {
+            return;
+        }
+        self.finalist = Some(candidate);
     }
 
     fn measure_candidate(
@@ -5622,8 +5637,9 @@ impl<'a> CpuFineTuneSession<'a> {
                 && previous.mode == AnimatedExplorationEncodeMode::FullTimeline
                 && previous.preset == self.final_output_preset
                 && self.candidate_fits(previous.payload)
+                && let Some(saved) = Finalist::retain(backup_path, previous)
             {
-                self.finalist = Finalist::retain(backup_path, previous);
+                self.keep_finalist(saved);
             }
             crate::media_conversion_gate::delivery_remove_file_or_audit(
                 "gpu_coarse_final_domain_backup_discard",
@@ -5754,16 +5770,48 @@ impl<'a> CpuFineTuneSession<'a> {
         } else {
             (self.exploration_mode, self.preset)
         };
-        if let Some(saved) = self.saved_locator.take()
-            && let Some(product) = saved.restore_locator(
+        let selected = |f: &mut Finalist| {
+            f.product.payload == final_pure_media_size
+                && f.product
+                    .matches(final_crf, settlement_mode, settlement_preset)
+        };
+        if !candidate_is_materialized(
+            self.rendered_candidate,
+            final_crf,
+            settlement_mode,
+            settlement_preset,
+        ) && let Some(saved) = self
+            .saved_locator
+            .take_if(selected)
+            .or_else(|| self.finalist.take_if(selected))
+        {
+            // Restoring one retained coordinate must not overwrite a different
+            // fitting full-length product before it can be independently scored.
+            let displaced = self
+                .rendered_candidate
+                .filter(|current| {
+                    current.mode == AnimatedExplorationEncodeMode::FullTimeline
+                        && current.preset == self.final_output_preset
+                        && self.candidate_fits(current.payload)
+                })
+                .and_then(|product| Finalist::retain(self.output, product));
+            self.rendered_candidate = saved.restore_locator(
                 self.output,
                 final_crf,
                 final_pure_media_size,
                 settlement_mode,
                 settlement_preset,
-            )
+            );
+            if let Some(product) = displaced {
+                self.keep_finalist(product);
+            }
+        }
+        if let Some(locator) = self.saved_locator.take()
+            && !locator
+                .product
+                .matches(final_crf, settlement_mode, settlement_preset)
         {
-            self.rendered_candidate = Some(product);
+            self.keep_finalist(locator);
         }
         if !candidate_is_materialized(
             self.rendered_candidate,
@@ -8126,7 +8174,12 @@ mod tests {
         proof.checked_frames = Some(8.0);
         proof.defect = None;
         assert!(!discard(retry, &mut candidate, &proof));
-        for reason in ["detail_loss", "color_shift", "ramp_steps"] {
+        for reason in [
+            "detail_loss",
+            "color_shift",
+            "ramp_steps",
+            "temporal_change",
+        ] {
             proof.defect = Some((reason, 6));
             let mut rejected = candidate.clone();
             assert!(discard(retry, &mut rejected, &proof));
@@ -8223,6 +8276,30 @@ mod tests {
                 super::super::VideoQualityLimits::DEFAULT,
             )
         };
+        // Measured, non-monotonic rate points may be far apart. The smaller
+        // payload wins only with complete evidence and no weaker quality axis.
+        let mut start = ExploreResult {
+            optimal_crf: 9.5,
+            input_pure_media_size: 1200,
+            output_pure_media_size: 1045,
+            vmaf_y_score: Some(98.4251),
+            ..primary.clone()
+        };
+        let mut distant = ExploreResult {
+            optimal_crf: 2.5,
+            output_pure_media_size: 1011,
+            vmaf_y_score: Some(98.5091),
+            ..start.clone()
+        };
+        assert_eq!(
+            peer_check(&mut start, &mut distant),
+            Some((true, "measured_better"))
+        );
+        distant.cambi_added = Some(0.4);
+        assert_eq!(
+            peer_check(&mut start, &mut distant),
+            Some((false, "tradeoff"))
+        );
         let mut shifted = primary.clone();
         let proof = super::super::ssim_calculator::VideoMeasurements {
             defect: Some(("color_shift", 1)),
@@ -8363,6 +8440,24 @@ mod tests {
         assert_eq!(session.iterations, 2);
         assert!(session.saved_locator.is_none() && session.finalist.is_none());
         assert_eq!(std::fs::read(&output)?, original);
+
+        // A further successful full-timeline probe must not throw away an
+        // independently verifiable product just because it ran in ultimate mode.
+        let next = session.encode_cached(31.0)?;
+        assert!(session.candidate_fits(next));
+        let saved = session.finalist.as_ref().expect("previous fitting product");
+        assert_eq!(std::fs::read(&saved.path)?, original);
+        assert_eq!(saved.product.payload, fit);
+        assert_eq!(saved.product.crf, 32.0);
+        session.best_crf = Some(32.0);
+        session.best_size = Some(fit);
+        assert_eq!(session.prepare_final_settlement()?, (32.0, fit, true));
+        assert_eq!(session.iterations, 3);
+        assert_eq!(std::fs::read(&output)?, original);
+        let neighbor = session.finalist.as_ref().expect("displaced alternate");
+        assert_eq!(neighbor.product.crf, 31.0);
+        assert_eq!(neighbor.product.payload, next);
+        assert!(neighbor.path.is_file());
         Ok(())
     }
 

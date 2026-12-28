@@ -5250,7 +5250,7 @@ private struct CandidateTrace: Decodable {
                            "vmaf_low", "chroma_low", "ssim_low", "metrics_missing", "added_banding",
                            "measured_better", "measured_tie", "measured_fallback", "measured_lower",
                            "vmaf_dips", "peer_pass", "peer_low", "tradeoff", "tradeoff_lower", "sample_limit",
-                           "color_shift", "detail_loss", "ramp_steps"]
+                           "color_shift", "detail_loss", "ramp_steps", "temporal_change"]
             let probe = r == "tested" && ["probe", "gpu", "sample"].contains(p)
             let reason = probe ? localized("history.candidates.locator") :
                 (reasons.contains(r) ? localized("history.candidates.reason.\(r)") : localized("history.candidates.no_reason"))

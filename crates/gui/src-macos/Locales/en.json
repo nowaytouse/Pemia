@@ -691,6 +691,7 @@
   "history.candidates.defect_frame": "First rejected frame %@",
   "history.candidates.reason.color_shift": "Rejected · sustained brightness or color shift",
   "history.candidates.reason.detail_loss": "Rejected · lower local contrast",
+  "history.candidates.reason.temporal_change": "Rejected · adjacent frames disagree on a scene change",
   "history.candidates.reason.ramp_steps": "Rejected · new aligned luma steps",
   "history.candidates.luma_ssim": "Luma SSIM",
   "history.candidates.reason.tested": "Tested",

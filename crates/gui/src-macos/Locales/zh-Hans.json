@@ -691,6 +691,7 @@
   "history.candidates.defect_frame": "首次触发淘汰的是第 %@ 帧",
   "history.candidates.reason.color_shift": "淘汰 · 亮度或颜色持续偏移",
   "history.candidates.reason.detail_loss": "淘汰 · 局部对比减弱",
+  "history.candidates.reason.temporal_change": "淘汰 · 相邻帧的场景变化与原片不符",
   "history.candidates.reason.ramp_steps": "淘汰 · 新增连续亮度台阶",
   "history.candidates.luma_ssim": "亮度 SSIM",
   "history.candidates.reason.tested": "已试编",

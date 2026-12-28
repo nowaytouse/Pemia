@@ -691,6 +691,7 @@
   "history.candidates.defect_frame": "最初に除外条件に達したフレーム %@",
   "history.candidates.reason.color_shift": "除外 · 明るさや色の偏り",
   "history.candidates.reason.detail_loss": "除外 · 局所コントラストの低下",
+  "history.candidates.reason.temporal_change": "除外 · 前後フレームの場面転換が元動画と異なります",
   "history.candidates.reason.ramp_steps": "除外 · 連続した輝度の段差が発生",
   "history.candidates.luma_ssim": "輝度 SSIM",
   "history.candidates.reason.tested": "試行済み",

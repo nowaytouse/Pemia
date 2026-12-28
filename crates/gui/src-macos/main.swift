@@ -2106,7 +2106,7 @@ private enum RehearsalResult: String, CaseIterable {
     case candidate, quality, size, retained, paired, ambiguous, excluded, error, busy
     case sampleClear = "sample_clear", sampleQuality = "sample_quality"
 
-    private static let qualityReasons = ["color_shift", "detail_loss", "ramp_steps", "vmaf_low", "vmaf_dips",
+    private static let qualityReasons = ["temporal_change", "color_shift", "detail_loss", "ramp_steps", "vmaf_low", "vmaf_dips",
                                   "chroma_low", "contour", "added_banding", "banding", "peer_low"]
     private static let retentionReasons = ["audio_offset", "video_offset", "frame_timing", "track_end",
                                            "frame_color", "frame_layout", "color_precision", "pixel_aspect",
@@ -6458,6 +6458,7 @@ private final class MediaSettingsPanel: NSObject, NSWindowDelegate, NSTabViewDel
                   request.rehearsalEnvironment?["PEMIA_GPU_SEARCH"] == "cpu",
                   request.rehearsalEnvironment?["PEMIA_SIZE_TOLERANCE_BYTES"] == "0",
                   RehearsalResult.read(Data("PEMIA_REHEARSAL=quality\n".utf8)).status == .quality,
+                  RehearsalResult.read(Data("PEMIA_REHEARSAL=quality\nPEMIA_REHEARSAL_REASON=temporal_change\n".utf8)).detailKey == "history.candidates.reason.temporal_change",
                   RehearsalResult.read(Data("PEMIA_REHEARSAL=quality\nPEMIA_REHEARSAL_REASON=detail_loss\n".utf8)).detailKey == "history.candidates.reason.detail_loss",
                   RehearsalResult.read(Data("PEMIA_REHEARSAL=candidate\nPEMIA_REHEARSAL_REASON=detail_loss\n".utf8)).status == .error,
                   RehearsalResult.read(Data("PEMIA_REHEARSAL=candidate\nPEMIA_REHEARSAL=size\n".utf8)).status == .error else {

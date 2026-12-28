@@ -418,6 +418,7 @@ fn valid_row(row: &Value) -> bool {
                         | "color_shift"
                         | "detail_loss"
                         | "ramp_steps"
+                        | "temporal_change"
                         | "banding"
                         | "verification_failed"
                         | "superseded"

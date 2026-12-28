@@ -664,7 +664,15 @@ mod tests {
                 simple_movie(&delivered)?["format"]["tags"]["title"],
                 "Sample"
             );
-            assert!(super::super::advanced::verify_lossless_samples(&other, &delivered).is_err());
+            let mismatch = super::super::advanced::verify_lossless_samples(&other, &delivered)
+                .expect_err("different decoded picture");
+            assert!(
+                mismatch.to_string().contains("Decoded samples"),
+                "{mismatch:#}"
+            );
+            let gate = crate::UnifiedError::verification_io_error(mismatch);
+            assert_eq!(gate.kind(), std::io::ErrorKind::InvalidData);
+            assert!(crate::UnifiedError::processing_failure(&gate.into()).is_some());
         }
         Ok(())
     }

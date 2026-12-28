@@ -388,10 +388,14 @@ impl<'a> Track<'a> {
         let pts = number(frame, "pts")?;
         let duration = number(frame, "duration")?;
         if self.count == 0 && pts < 0 && !video {
+            ensure!(
+                duration > 0 && number(frame, "nb_samples")? > 0,
+                "Invalid decoded audio preroll record"
+            );
             self.preroll_scale = he_scale(self.info);
             ensure!(
                 self.preroll_scale.is_some() && pts.checked_neg() == Some(duration),
-                "Unverified audio preroll"
+                FrameConflict(AUDIO_PREROLL)
             );
         } else {
             self.continuous &= pts == self.end;
@@ -1929,6 +1933,30 @@ mod tests {
         verify(&source, &source, &original, &original, false)?;
         let error = verify(&source, &other, &original, &changed, false).unwrap_err();
         assert!(error.to_string().contains("AAC packets"), "{error:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn first_decoded_audio_outside_the_probe_has_the_same_preroll_reason() -> Result<()> {
+        let codec = json!({"codec_type":"audio","codec_name":"aac","index":1,
+            "time_base":"1/48000","sample_rate":"48000","start_pts":0});
+        let mut track = Track::new(&codec)?;
+        let observe = |track: &mut Track<'_>, row: &str| {
+            let error = track.observe(row).err().expect("negative audio origin");
+            error
+                .downcast::<FrameConflict>()
+                .ok()
+                .map(|conflict| conflict.0)
+        };
+        assert_eq!(
+            observe(&mut track, "pts=-1024\nduration=1024\nnb_samples=1024\n"),
+            Some(AUDIO_PREROLL)
+        );
+        assert_eq!(
+            observe(&mut track, "pts=-1024\nduration=0\nnb_samples=1024\n"),
+            None
+        );
+        assert_eq!(observe(&mut track, "pts=-1024\nduration=1024\n"), None);
         Ok(())
     }
 
