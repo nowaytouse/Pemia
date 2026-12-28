@@ -2550,9 +2550,6 @@ pub const ICC_D50_STANDARD_BYTES: [u8; 12] = [
     0x00, 0x00, 0xf6, 0xd6, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0xd3, 0x2d,
 ];
 
-// --- Exploration / Iteration Limits ---
-pub const EXPLORATION_ITERATION_LIMIT: u32 = 255;
-
 // --- Video Explorer & Exploration Limits (Wave 11) ---
 pub const ULTIMATE_MIN_WALL_HITS: u32 = 15;
 pub const ULTIMATE_MAX_WALL_HITS: u32 = 100;

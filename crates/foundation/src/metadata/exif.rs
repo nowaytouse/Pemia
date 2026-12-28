@@ -555,6 +555,49 @@ pub(super) fn png_date_is_literal(value: &str) -> bool {
         && chrono::DateTime::parse_from_rfc2822(value).is_err()
 }
 
+// Match the namespace and local property just as the delivery audit does. An
+// RDF prefix is arbitrary, and comments and captions are not field names.
+fn png_xmp_conflicts(
+    src: &Path,
+    packet: &[u8],
+    text: &std::collections::BTreeMap<String, (String, String)>,
+) -> io::Result<std::collections::BTreeSet<String>> {
+    use quick_xml::name::ResolveResult;
+    let mut found = std::collections::BTreeSet::new();
+    let mut property = |ns: ResolveResult<'_>, local: &str| -> io::Result<()> {
+        let ResolveResult::Bound(uri) = ns else {
+            return Ok(());
+        };
+        let prefix = match quick_xml::escape::unescape(uri.as_ref())
+            .map_err(io::Error::other)?
+            .as_ref()
+        {
+            "http://purl.org/dc/elements/1.1/" => "dc",
+            "http://ns.adobe.com/xap/1.0/" => "xmp",
+            "http://ns.adobe.com/exif/1.0/" => "exif",
+            _ => return Ok(()),
+        };
+        if let Some(key) = text
+            .keys()
+            .find(|key| key.split_once(':') == Some((prefix, local)))
+        {
+            found.insert(key.clone());
+        }
+        Ok(())
+    };
+    super::visit_xmp_elements(packet, src, None, |reader, element| {
+        let (ns, name) = reader.resolver().resolve_element(element.name());
+        property(ns, name.as_ref())?;
+        for attr in element.attributes() {
+            let attr = attr.map_err(io::Error::other)?;
+            let (ns, name) = reader.resolver().resolve_attribute(attr.key);
+            property(ns, name.as_ref())?;
+        }
+        Ok(())
+    })?;
+    Ok(found)
+}
+
 // Keep the complete packet, including unknown namespaces and long lists.
 // Preserve simple companion text in a separate, independently reproducible packet.
 pub(super) fn png_xmp_packets(src: &Path) -> io::Result<Vec<Vec<u8>>> {
@@ -639,16 +682,19 @@ pub(super) fn png_xmp_packets(src: &Path) -> io::Result<Vec<Vec<u8>>> {
     if text.is_empty() {
         return Ok(packets);
     }
+    let occupied = packets
+        .first()
+        .map(|raw| png_xmp_conflicts(src, raw, &text))
+        .transpose()?;
     let mut overlay = String::from(
         r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:exif="http://ns.adobe.com/exif/1.0/" xmlns:pemiaPNG="https://github.com/nowaytouse/Pemia/ns/png-text/1.0/">"#,
     );
     for (tag, (literal, value)) in text {
         let tag = if (tag == "xmp:CreateDate" && literal_date)
-            || (!tag.starts_with("pemiaPNG:")
-                && packets.first().is_some_and(|raw| {
-                    raw.windows(tag.len())
-                        .any(|w| w.eq_ignore_ascii_case(tag.as_bytes()))
-                })) {
+            || occupied
+                .as_ref()
+                .is_some_and(|fields| fields.contains(&tag))
+        {
             format!("pemiaPNG:Text{literal}Value")
         } else {
             tag

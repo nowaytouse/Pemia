@@ -1530,26 +1530,12 @@ pub fn convert_to_mp4_matched(
         );
     }
 
-    let actual_initial_crf = if let Some(hint) = options.codec.warm_start_crf_hint() {
-        if options.verbose() {
-            log_detail!(
-                "  Warm Start: Utilizing global {} success CRF ({hint:.1}) for anchor convergence",
-                options.codec.as_str().to_uppercase()
-            );
-        }
-        foundation::numeric_cast::f64_to_f32_lossy(hint)
-    } else {
-        initial_crf
-    };
-
     if options.verbose() {
         log_detail!(
-            "   {} Mode: CRF {:.1} (based on input analysis/cache)",
+            "   {} Mode: initial CRF {initial_crf:.2}",
             flag_mode.description_en(),
-            actual_initial_crf,
         );
     }
-
     let ultimate = flag_mode.is_ultimate();
     if ultimate
         && let Some(reason) =
@@ -1577,7 +1563,7 @@ pub fn convert_to_mp4_matched(
             prepared_input: (final_input != input).then_some(final_input),
             output: temp_output.clone(),
             vf_args: vf_args.clone(),
-            baseline_crf: actual_initial_crf,
+            baseline_crf: initial_crf,
             warm_start_crf: None,
             flags: foundation::delivery_codec_strategy::gpu_search_flags_for_codec(
                 options.codec,
@@ -1647,12 +1633,6 @@ pub fn convert_to_mp4_matched(
         return Ok(skip);
     }
     let output_size = fs::metadata(&output)?.len();
-    if pipeline_ok {
-        options
-            .codec
-            .record_global_crf_hit(explore_result.optimal_crf);
-    }
-
     mark_as_processed(input);
 
     if options.should_delete_original()
@@ -1688,7 +1668,7 @@ pub fn convert_to_mp4_matched(
                     ),
             iterations: explore_result.iterations,
             ssim: explore_result.ssim,
-            explored_from_crf: Some(actual_initial_crf),
+            explored_from_crf: Some(initial_crf),
             quality_label: options.quality_label.as_deref(),
         },
     ))

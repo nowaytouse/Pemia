@@ -236,7 +236,7 @@ pub struct ConversionOutput {
     pub success: bool,
     pub message: String,
     pub final_crf: f32,
-    pub exploration_attempts: u8,
+    pub exploration_attempts: u32,
     pub blake3: Option<String>,
     /// Intentional domain ignore. Ignored results must NOT be copied to the
     /// output tree by the orchestrator.
@@ -406,6 +406,15 @@ mod smoke_tests {
         };
 
         assert_eq!(output.outcome(), crate::conversion::Outcome::Converted);
+        // Older JSON receipts use the same integer field. A long grid must
+        // remain representable on both success and retention paths.
+        for attempts in [1, 255, 256, 418] {
+            output.exploration_attempts = attempts;
+            let encoded = serde_json::to_vec(&output).unwrap();
+            let read: ConversionOutput = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(read.exploration_attempts, attempts);
+            assert_eq!(read.outcome(), crate::conversion::Outcome::Converted);
+        }
 
         output.success = false;
         assert_eq!(output.outcome(), crate::conversion::Outcome::Failed);

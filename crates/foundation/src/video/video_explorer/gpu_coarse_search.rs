@@ -1076,7 +1076,13 @@ impl<'a> ExploreSession<'a> {
 
         let calibration = self.calibrate_cpu_start(gpu_result, gpu_encoder, gpu_crf, gpu_size)?;
         Self::log_gpu_boundary_details(gpu_result, gpu_crf, calibration.start_crf);
-        let (cpu_min, cpu_max) = self.derive_cpu_range(gpu_result, calibration.start_crf);
+        let (cpu_min, cpu_max) = Self::derive_cpu_range(
+            self.flags.features.ultimate_mode,
+            self.max_crf,
+            gpu_result.gpu_best_ssim,
+            gpu_result.fine_tuned,
+            calibration.start_crf,
+        );
         crate::log_info!(
             crate::infra::static_logs::messages::LABEL_PHASE_1,
             &format!(
@@ -1225,33 +1231,20 @@ impl<'a> ExploreSession<'a> {
     }
 
     fn derive_cpu_range(
-        &self,
-        gpu_result: &crate::gpu_accel::GpuCoarseResult,
+        ultimate: bool,
+        max_crf: f32,
+        gpu_best_ssim: Option<f64>,
+        fine_tuned: bool,
         cpu_start: f32,
     ) -> (f32, f32) {
-        // Ultimate contract: CPU range from GPU CRF/size only — never GPU SSIM.
-        if self.flags.features.ultimate_mode {
-            if gpu_result.fine_tuned {
-                crate::log_info!(
-                    crate::infra::static_logs::messages::LABEL_PHASE_1,
-                    "Ultimate mode: GPU fine-tuned — narrow CPU search (SSIM ignored)"
-                );
-                return (
-                    (cpu_start - crate::constants::CPU_SEARCH_NARROW_RANGE).max(ABSOLUTE_MIN_CRF),
-                    (cpu_start + crate::constants::CPU_SEARCH_NARROW_RANGE).min(self.max_crf),
-                );
-            }
-            crate::log_info!(
-                crate::infra::static_logs::messages::LABEL_PHASE_1,
-                "Ultimate mode: CPU search from GPU boundary (VMAF-driven explore; SSIM ignored)"
-            );
-            return (
-                (cpu_start - crate::constants::CPU_SEARCH_NORMAL_RANGE).max(ABSOLUTE_MIN_CRF),
-                (cpu_start + 5.0).min(self.max_crf),
-            );
+        // A GPU encode may locate a starting point. It cannot prove that
+        // another point on the CPU preset's grid is ineligible.
+        if ultimate {
+            return (ABSOLUTE_MIN_CRF, max_crf);
         }
+        let cpu_start = cpu_start.clamp(ABSOLUTE_MIN_CRF, max_crf);
 
-        if let Some(ssim) = gpu_result.gpu_best_ssim {
+        if let Some(ssim) = gpu_best_ssim {
             let quality_hint = if ssim >= crate::constants::GPU_SEARCH_CEILING_SSIM_THRESHOLD {
                 "Near GPU ceiling"
             } else if ssim >= crate::constants::GPU_SEARCH_GOOD_SSIM_THRESHOLD {
@@ -1271,17 +1264,17 @@ impl<'a> ExploreSession<'a> {
                 );
                 return (
                     ABSOLUTE_MIN_CRF,
-                    (cpu_start + crate::constants::CPU_SEARCH_EXTENSION_RANGE).min(self.max_crf),
+                    (cpu_start + crate::constants::CPU_SEARCH_EXTENSION_RANGE).min(max_crf),
                 );
             }
-            if gpu_result.fine_tuned {
+            if fine_tuned {
                 crate::log_info!(
                     crate::infra::static_logs::messages::LABEL_PHASE_1,
                     crate::infra::static_logs::messages::MSG_GPU_FINE_TUNED_NARROW
                 );
                 return (
                     (cpu_start - crate::constants::CPU_SEARCH_NARROW_RANGE).max(ABSOLUTE_MIN_CRF),
-                    (cpu_start + crate::constants::CPU_SEARCH_NARROW_RANGE).min(self.max_crf),
+                    (cpu_start + crate::constants::CPU_SEARCH_NARROW_RANGE).min(max_crf),
                 );
             }
 
@@ -1295,23 +1288,23 @@ impl<'a> ExploreSession<'a> {
             );
             return (
                 (cpu_start - crate::constants::CPU_SEARCH_NORMAL_RANGE).max(ABSOLUTE_MIN_CRF),
-                (cpu_start + 5.0).min(self.max_crf),
+                (cpu_start + 5.0).min(max_crf),
             );
         }
 
-        if gpu_result.fine_tuned {
+        if fine_tuned {
             crate::log_info!(
                 crate::infra::static_logs::messages::LABEL_STRATEGY,
                 crate::infra::static_logs::messages::MSG_GPU_FINE_TUNED_NARROW
             );
             (
                 (cpu_start - 3.0).max(ABSOLUTE_MIN_CRF),
-                (cpu_start + 3.0).min(self.max_crf),
+                (cpu_start + 3.0).min(max_crf),
             )
         } else {
             (
                 (cpu_start - 15.0).max(ABSOLUTE_MIN_CRF),
-                (cpu_start + 5.0).min(self.max_crf),
+                (cpu_start + 5.0).min(max_crf),
             )
         }
     }
@@ -2849,6 +2842,26 @@ fn measured_retry(
         crate::constants::CRF_EPSILON + crf_value(1),
     )?;
     Some(RehearsalTarget { reason, crf })
+}
+
+// The correction window is expressed in encoder ticks. For advanced delivery
+// every point up to the first verified fit must be tried: visual acceptance
+// can reverse even when payload size increases monotonically.
+fn quality_retry_offsets(
+    encoder: VideoEncoder,
+    small: bool,
+    duration: f32,
+    ultimate: bool,
+) -> (u32, &'static [u32]) {
+    match (encoder, small) {
+        (VideoEncoder::Av1, true) => (8, &[]),
+        (VideoEncoder::Av1, false) => (3, &[]),
+        (_, true) if ultimate => (400, &[]),
+        (_, false) if ultimate => (25, &[]),
+        (_, true) if duration <= 3.0 => (25, &[50, 100, 200, 400]),
+        (_, true) => (4, &[8, 16, 25, 50, 100, 200, 400]),
+        (_, false) => (1, &[10, 25]),
+    }
 }
 
 // A local size reversal can hide a better point just beyond the binary boundary.
@@ -6090,13 +6103,12 @@ impl<'a> CpuFineTuneSession<'a> {
         let small = verifier.probe_result.is_some_and(|p| {
             super::ssim_calculator::small_movie_guard_supported(p.width, p.height)
         });
-        let (dense, extra): (u32, &[u32]) = match (self.encoder, small) {
-            (VideoEncoder::Av1, true) => (8, &[]),
-            (VideoEncoder::Av1, false) => (3, &[]),
-            (_, true) if self.duration <= 3.0 => (25, &[50, 100, 200, 400]),
-            (_, true) => (4, &[8, 16, 25, 50, 100, 200, 400]),
-            (_, false) => (1, &[10, 25]),
-        };
+        let (dense, extra) = quality_retry_offsets(
+            self.encoder,
+            small,
+            self.duration,
+            verifier.flags.features.ultimate_mode,
+        );
         let origin = CrfCache::<u64>::key(crf).context("Invalid rejected CRF")?;
         let mut lower = crf;
         let backup = crate::path_safety::isolated_temp_path_for_search(self.output)?;
@@ -7122,6 +7134,50 @@ mod tests {
         first.local_frames = next.local_frames;
         next.vmaf_y_score = first.vmaf_y_score;
         assert!(predict(&first, &next).is_none());
+    }
+
+    #[test]
+    fn advanced_quality_retries_cover_isolated_passing_ticks() {
+        for (encoder, small, last) in [
+            (VideoEncoder::Hevc, true, 400),
+            (VideoEncoder::Hevc, false, 25),
+            (VideoEncoder::Av1, true, 8),
+            (VideoEncoder::Av1, false, 3),
+        ] {
+            for duration in [1.0, 12.0] {
+                let (dense, extra) = super::quality_retry_offsets(encoder, small, duration, true);
+                assert_eq!(extra, &[0_u32; 0]);
+                let stride = super::crf_stride(encoder);
+                let trials = (1..=dense).map(|offset| super::crf_value(1000 + offset * stride));
+                for island in 1..=last {
+                    let wanted = 1000 + stride * island;
+                    assert_eq!(
+                        trials
+                            .clone()
+                            .position(|v| super::CrfCache::<u64>::key(v) == Some(wanted)),
+                        usize::try_from(island - 1).ok()
+                    );
+                }
+                assert_eq!(dense, last);
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_estimates_cannot_prune_ultimate_cpu_candidates() {
+        for hint in [0.25, 20.0, 48.0] {
+            for score in [None, Some(0.5), Some(0.995)] {
+                for tuned in [false, true] {
+                    let (lo, hi) =
+                        super::ExploreSession::derive_cpu_range(true, 32.0, score, tuned, hint);
+                    assert_eq!(lo.to_bits(), super::ABSOLUTE_MIN_CRF.to_bits());
+                    assert_eq!(hi.to_bits(), 32.0_f32.to_bits());
+                    let (lo, hi) =
+                        super::ExploreSession::derive_cpu_range(false, 32.0, score, tuned, hint);
+                    assert!(lo <= hi && hi <= 32.0);
+                }
+            }
+        }
     }
 
     #[test]

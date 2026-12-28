@@ -2974,7 +2974,16 @@ fn presentation_reason_with_display(
             if previous_end.is_some_and(|end| pts.abs_diff(end) > 1) {
                 return Some(INVALID_STEPS);
             }
-            previous_end = item["duration"].as_i64().and_then(|d| pts.checked_add(d));
+            let duration = item["duration"].as_i64();
+            if complete && let Some(ticks) = duration {
+                if ticks <= 0 {
+                    return Some(INVALID_STEPS);
+                }
+                // Include the tail even when every adjacent PTS delta agrees.
+                shortest = shortest.min(ticks);
+                longest = longest.max(ticks);
+            }
+            previous_end = duration.and_then(|d| pts.checked_add(d));
         }
         if let Some(pts) = sampled_pts
             && let Some(previous) = previous_pts.replace(pts)

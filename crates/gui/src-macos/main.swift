@@ -2259,7 +2259,15 @@ private enum RehearsalResult: String, CaseIterable {
             throw HostError(message: "Rehearsal input enumeration mismatch")
         }
         let header = "PEMIA_REHEARSAL=error\nPEMIA_REHEARSAL_REASON=encode\nPEMIA_REHEARSAL_EVIDENCE="
-        let payload = #"{"toolExit":9,"comparison":{"reason":"detail_loss","first":22,"second":19},"path":"canary"}"#
+        let token = UUID().uuidString
+        let privateFields = #""path":"\#(token).mp4","title":"tag-\#(token)","gps":"+12.3456-098.7654/","stderr":"stderr-\#(token)""#
+        let pair = #""comparison":{"reason":"detail_loss","first":22,"second":19,\#(privateFields)}"#
+        let payload = #"{"toolExit":9,\#(pair),\#(privateFields)}"#
+        let candidate = read(Data(("PEMIA_REHEARSAL=candidate\nPEMIA_REHEARSAL_EVIDENCE=" +
+            #"{\#(pair),\#(privateFields)}"#).utf8))
+        guard candidate.status == .candidate, let evidence = candidate.evidence, evidence.comparison?.second == 19
+        else { throw HostError(message: "Missing rehearsal comparison") }
+        let encoded = String(decoding: try JSONEncoder().encode(evidence), as: UTF8.self)
         let receipt = read(Data((header + payload).utf8))
         let extended = #"{"comparison":{"reason":"detail_loss","first":22,"second":19,"extra":{"reason":"ramp_steps","crf":14.5}}}"#
         let noSaving = "\nPEMIA_REHEARSAL_EVIDENCE={\"noSaving\":true}"
@@ -2290,6 +2298,7 @@ private enum RehearsalResult: String, CaseIterable {
         let mode = try FileManager.default.attributesOfItem(atPath: saved.path)[.posixPermissions] as? NSNumber
         guard receipt.detailKey == "rehearse.failure.encode", receipt.evidence?.comparison?.second == 19,
               mode?.intValue == 0o600, content.contains("detail_loss"), content.contains("vmaf"), !content.contains("canary"),
+              [content, encoded].allSatisfy({ !$0.contains(token) && !$0.contains("12.3456") && !$0.contains("98.7654") }),
               read(Data((header + payload.replacingOccurrences(of: "detail_loss", with: "canary")).utf8)).detailKey == "rehearse.failure.invalid",
               read(Data("PEMIA_REHEARSAL=error\nPEMIA_REHEARSAL_REASON=canary".utf8)).detailKey == "rehearse.failure.invalid"
         else { throw HostError(message: "Invalid or identifying rehearsal fault record") }

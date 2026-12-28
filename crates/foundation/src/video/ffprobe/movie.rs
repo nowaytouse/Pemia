@@ -107,6 +107,13 @@ impl TrackAtoms {
         if self.ambiguous || x == 0 || y == 0 || x == y {
             return Ok(None);
         }
+        // pasp stores two positive integers. FFprobe and muxers may reduce the same
+        // rational by different factors. Never compare those factors as geometry.
+        let (mut divisor, mut remainder) = (x, y);
+        while remainder != 0 {
+            (divisor, remainder) = (remainder, divisor % remainder);
+        }
+        let (x, y) = (x / divisor, y / divisor);
         let width = u16::from_be_bytes(read_at(file, raster)?);
         let height = u16::from_be_bytes(read_at(file, raster + 2)?);
         let shape = Geometry {
@@ -1126,9 +1133,17 @@ mod tests {
             )? {
                 return Ok(());
             }
-            let bytes = std::fs::read(&source)?;
+            // FFprobe reduces the ratio even when the file stores larger equivalent integers.
             let original = original_geometry(&source)?;
             assert!(original.is_some());
+            let mut bytes = std::fs::read(&source)?;
+            let start = bytes.windows(4).position(|b| b == b"pasp").unwrap() + 4;
+            for offset in [start, start + 4] {
+                let value = u32::from_be_bytes(bytes[offset..offset + 4].try_into()?);
+                bytes[offset..offset + 4].copy_from_slice(&(2 * value).to_be_bytes());
+            }
+            std::fs::write(&source, &bytes)?;
+            assert!(original_geometry(&source)? == original);
             align_staged_presentation(&source, &staged)?;
             assert!(original_geometry(&staged)? == original);
             assert_eq!(std::fs::read(&source)?, bytes);

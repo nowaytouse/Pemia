@@ -406,7 +406,11 @@ impl<'a> Track<'a> {
         if self.count == 0 {
             ensure!(
                 pts == 0 || self.preroll_scale.is_some(),
-                "Nonzero track origin prevents offset verification"
+                FrameConflict(if video {
+                    super::VIDEO_OFFSET
+                } else {
+                    super::AUDIO_OFFSET
+                })
             );
         } else if pts <= self.last_pts || pts.abs_diff(self.end) > 1 || end <= self.end {
             if video {
@@ -653,7 +657,7 @@ fn side_data(frame: &str) -> Result<(u8, Option<blake3::Hash>)> {
             &name,
             matches!(field(body, "el_present_flag"), Some("1" | "true")),
         ) {
-            anyhow::bail!("{reason}");
+            anyhow::bail!(FrameConflict(reason));
         }
         ensure!(
             !super::spatial_audio_metadata(&name),
@@ -969,7 +973,12 @@ pub(super) fn source_retention(path: &Path, inventory: &Value) -> Result<Option<
         .and_then(|streams| streams.iter().find(|t| t["codec_type"] == "video"))
         .context("Missing video track")?;
     let sampled = super::sampled_video_count(inventory, video);
+    // The packet budget can exhaust after the last picture but before the
+    // last audio frame. Sampled audio also cannot prove cumulative AAC drift.
     if sampled > 0
+        && inventory["streams"]
+            .as_array()
+            .is_some_and(|streams| streams.len() == 1)
         && super::parse_u64_string_field(&video["nb_frames"])
             == Some(crate::numeric_cast::usize_to_u64(sampled))
     {
@@ -1462,6 +1471,38 @@ mod tests {
         .map(|(count, _)| count)
     }
     #[test]
+    fn late_presentation_conflicts_are_retention_not_decoder_errors() -> Result<()> {
+        let meta = inventory("1/1000");
+        let records = frames(380, 40, |i, row| {
+            if i == 379 {
+                row.replace(
+                    "[/FRAME]",
+                    "[SIDE_DATA]\nside_data_type=Display Matrix\n[/SIDE_DATA]\n[/FRAME]",
+                )
+            } else {
+                row
+            }
+        });
+        let classify = |text: &str| -> Result<_> {
+            let mut input = text.as_bytes();
+            let mut movie = Movie::new(&mut input, &meta)?;
+            let error = movie.check_source(&AtomicU64::new(0)).unwrap_err();
+            Ok(error.downcast_ref::<FrameConflict>().map(|issue| issue.0))
+        };
+        assert_eq!(
+            classify(&records)?,
+            super::super::unsupported_side_data("display matrix", false)
+        );
+        assert_eq!(
+            classify(&records.replace("pts=0\n", "pts=1\n"))?,
+            Some(super::super::VIDEO_OFFSET)
+        );
+        assert_eq!(classify(&records.replace("[/SIDE_DATA]", ""))?, None);
+        assert_eq!(classify(&records.replace("pts=0\n", "pts=bad\n"))?, None);
+        Ok(())
+    }
+
+    #[test]
     fn matroska_frame_ends_distinguish_rounding_from_contiguous_vfr() -> Result<()> {
         let check = |durations: [i64; 8]| -> Result<bool> {
             let pts = [0, 42, 83, 125, 167, 208, 250, 292];
@@ -1907,6 +1948,27 @@ mod tests {
         assert!(reason(&movie).is_some_and(|s| s.contains("audio preroll")));
         movie["frames"].as_array_mut().unwrap().remove(1);
         assert_eq!(reason(&movie), None);
+    }
+
+    #[test]
+    fn complete_duration_sample_includes_the_last_frame() {
+        let mut movie = inventory("1/1000");
+        movie["format"] = json!({"format_name":"mov,mp4"});
+        movie["streams"][0]["nb_frames"] = json!("4");
+        movie["streams"][0]["duration_ts"] = json!(420);
+        movie["frames"] = json!([
+            {"stream_index":0,"pts":0,"duration":40},
+            {"stream_index":0,"pts":40,"duration":40},
+            {"stream_index":0,"pts":80,"duration":40},
+            {"stream_index":0,"pts":120,"duration":300}
+        ]);
+        assert_eq!(
+            super::super::presentation_reason(&movie),
+            Some(super::super::INVALID_STEPS)
+        );
+        movie["frames"][3]["duration"] = json!(40);
+        movie["streams"][0]["duration_ts"] = json!(160);
+        assert_eq!(super::super::presentation_reason(&movie), None);
     }
 
     #[test]

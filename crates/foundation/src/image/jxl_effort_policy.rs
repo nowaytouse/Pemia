@@ -189,6 +189,7 @@ pub fn run_effort_search_observed<T>(
             std::fs::symlink_metadata(&candidate)?.file_type().is_file(),
             "effort search candidate is not a regular file"
         );
+        let candidate_hash = crate::common_utils::calculate_blake3_hash(&candidate)?;
         let verified = verify_payload(&candidate);
         let id = trial.finish(
             verified.as_ref().ok().copied(),
@@ -199,6 +200,11 @@ pub fn run_effort_search_observed<T>(
             .with_context(|| format!("effort search candidate e{effort} verification failed"))?;
         anyhow::ensure!(size > 0, "effort search candidate has no media payload");
         anyhow::ensure!(
+            std::fs::symlink_metadata(&candidate)?.file_type().is_file()
+                && crate::common_utils::calculate_blake3_hash(&candidate)? == candidate_hash,
+            "effort search candidate changed during verification"
+        );
+        anyhow::ensure!(
             crate::common_utils::calculate_blake3_hash(input)? == identity,
             "effort search input changed"
         );
@@ -208,17 +214,17 @@ pub fn run_effort_search_observed<T>(
         ));
         if best
             .as_ref()
-            .is_none_or(|(_, _, previous_size, _)| size < *previous_size)
+            .is_none_or(|(_, _, previous_size, _, _)| size < *previous_size)
         {
-            if let Some((_, _, _, previous)) = best.take() {
+            if let Some((_, _, _, previous, _)) = best.take() {
                 best_id.reason("larger");
                 std::fs::remove_file(previous).context("remove superseded effort candidate")?;
             }
             id.reason("tested");
             best_id = id;
-            best = Some((observation, *effort, size, candidate));
+            best = Some((observation, *effort, size, candidate, candidate_hash));
         } else {
-            id.reason(if best.as_ref().is_some_and(|(_, _, n, _)| *n == size) {
+            id.reason(if best.as_ref().is_some_and(|(_, _, n, _, _)| *n == size) {
                 "tie_higher_effort"
             } else {
                 "larger"
@@ -226,8 +232,17 @@ pub fn run_effort_search_observed<T>(
             std::fs::remove_file(candidate).context("remove larger effort candidate")?;
         }
     }
-    let (observation, effort, size, candidate) =
+    let (observation, effort, size, candidate, verified_hash) =
         best.context("effort search has no verified candidate")?;
+    anyhow::ensure!(
+        !crate::batch_control::is_cancelled()?,
+        "effort search cancelled before publication"
+    );
+    anyhow::ensure!(
+        std::fs::symlink_metadata(&candidate)?.file_type().is_file()
+            && crate::common_utils::calculate_blake3_hash(&candidate)? == verified_hash,
+        "effort search winner changed before selection"
+    );
     anyhow::ensure!(
         crate::common_utils::calculate_blake3_hash(input)? == identity,
         "effort search input changed before selection"
@@ -1126,6 +1141,44 @@ mod tests {
             status.success(),
             "isolated JPEG full search config test failed"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn effort_search_rejects_a_changed_winner_before_publication() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("source");
+        let output = root.path().join("output");
+        std::fs::write(&source, b"original")?;
+        for phase in ["verification", "later trial"] {
+            std::fs::write(&output, b"existing")?;
+            let result = run_effort_search(
+                &source,
+                &output,
+                &[1, 2],
+                |effort, candidate| {
+                    if effort == 2 && phase == "later trial" {
+                        std::fs::write(candidate.with_file_name("e1.jxl"), b"BBBB")?;
+                    }
+                    std::fs::write(candidate, if effort == 1 { "AAAA" } else { "larger" })?;
+                    Ok(effort)
+                },
+                |_| true,
+                |candidate| {
+                    let size = std::fs::metadata(candidate)?.len();
+                    if phase == "verification" && size == 4 {
+                        std::fs::write(candidate, b"CCCC")?;
+                    }
+                    Ok(size)
+                },
+            );
+            assert!(
+                result.is_err(),
+                "{phase} must not change the selected bytes"
+            );
+            assert_eq!(std::fs::read(&output)?, b"existing");
+            assert_eq!(std::fs::read(&source)?, b"original");
+        }
         Ok(())
     }
 

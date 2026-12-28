@@ -54,7 +54,8 @@ if [ -n "$encoder" ]; then
     fail=
     if [ -s "$TRACE" ]; then fail="$FAIL_SECOND"; fi
     if [ -n "$FAIL_THIRD" ] && [ "$(wc -l < "$TRACE")" -eq 2 ]; then fail="$FAIL_THIRD"; fi
-    echo "$encoder $crf" >> "$TRACE"
+    if [ -n "$TOOL_NOTICE" ]; then echo "$TOOL_NOTICE" >&2; fi
+    echo "$encoder $crf${TOOL_NOTICE:+ notice}" >> "$TRACE"
     if [ -n "$FAIL_SAMPLE" ]; then echo "canary encode" >&2; exit "$FAIL_SAMPLE"; fi
     if [ -n "$fail" ]; then echo "canary failed encode" >&2; exit "$fail"; fi
     if [ -n "$SAVE_REFERENCE" ]; then
@@ -147,7 +148,7 @@ class VideoRehearsal(unittest.TestCase):
 
     def check_probe(
         self, source, expected, encoder=None, *, reasons=None, comparison=False,
-        tool_exit=None, third=False, no_saving=False, sample=False, **settings
+        tool_exit=None, third=False, no_saving=False, sample=False, markers=(), expected_media=None, **settings
     ):
         self.trace.write_bytes(b"")
         before = snapshot(self.media)
@@ -175,13 +176,15 @@ class VideoRehearsal(unittest.TestCase):
                 ),
                 "Unexpected media, receipt, or cache file",
             )
-        for token in (os.fsencode(self.root), b"canary"):
+        for token in (os.fsencode(self.root), b"canary", *map(os.fsencode, markers)):
             self.assertFalse(
                 token in result.stdout + result.stderr, "Source identity exposed"
             )
         calls = [line.split() for line in self.trace.read_text().splitlines()]
         expected_calls = [encoder] * (1 + int(comparison) + int(third)) if encoder else []
         self.assertEqual([c[0] for c in calls], expected_calls)
+        if markers:
+            self.assertEqual([c[2:] for c in calls], [["notice"]])
         if encoder == "libsvtav1":
             for _, crf in calls:
                 self.assertTrue((4 * float(crf)).is_integer(), "Off-grid AV1 trial")
@@ -222,7 +225,7 @@ class VideoRehearsal(unittest.TestCase):
             if reasons == {"presentation_check"}:
                 self.assertEqual(receipt["media"]["codec"], "H.264")
             else:
-                self.assertIsNone(receipt["media"])
+                self.assertEqual(receipt["media"], expected_media)
             return
         media = receipt["media"]
         self.assertTrue(media == {
@@ -243,6 +246,32 @@ class VideoRehearsal(unittest.TestCase):
         for call, key in zip(calls, ("first", "second"), strict=True):
             # JSON may expand a Rust f32 while FFmpeg receives two decimals.
             self.assertAlmostEqual(float(call[1]), pair[key], places=4)
+
+    def test_diagnostic_receipts_never_copy_identity_or_tool_output(self):
+        name, title, stderr = (os.urandom(12).hex() for _ in range(3))
+        point = "+12.3456-098.7654/"
+        path = movie(
+            self.media / f"{name}.mp4",
+            "-f", "lavfi", "-i", "color=black:s=320x240:r=24:d=1",
+            "-c:v", "libx264", "-g", "1", "-preset", "ultrafast", "-crf", "1",
+            "-metadata", f"title={title}", "-metadata", f"location={point}",
+        )
+        tags = json.loads(subprocess.check_output([
+            "ffprobe", "-v", "error", "-show_entries", "format_tags=title,location",
+            "-of", "json", path,
+        ]))["format"]["tags"]
+        self.assertEqual(tags["title"], title)
+        self.assertIn(tags["location"], {point, point[:-1] + "+000.000/"})
+        markers = (name, title, "12.3456", "98.7654", stderr)
+        self.check_probe(path, "candidate", "libx265", markers=markers, TOOL_NOTICE=stderr)
+        self.check_probe(
+            path, "error", "libx265", reasons={"encode"}, tool_exit=73,
+            markers=markers, TOOL_NOTICE=stderr, FAIL_SAMPLE="73",
+            expected_media={
+                "codec": "H.264", "width": 320, "height": 240, "depth": 8,
+                "frames": 24, "audio": False, "hdr": False,
+            },
+        )
 
     def test_single_frame_exclusion_keeps_staging_path_private(self):
         source = self.source("single", "testsrc2=s=320x240", "-frames:v 1 -crf 10")
@@ -362,15 +391,18 @@ class VideoRehearsal(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "darwin", "Requires the native AAC timing path")
     def test_late_aac_drift_never_reaches_encoder(self):
         # Two delayed discontinuities add up to exactly one missing AAC frame.
-        source = movie(
-            self.media / "canary drift.mp4",
-            "-f", "lavfi", "-i", "testsrc2=s=128x128:r=30:d=13",
-            "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo:d=13",
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "11",
-            "-c:a", "aac", "-bsf:a", r"setts=ts=TS+1024-1023*gte(N\,310)-gte(N\,327)",
-            "-use_editlist", "0",
-        )
-        self.check_probe(source, "retained", reasons={"audio_drift"})
+        # The bounded inventory can contain the whole picture track but only part of the audio.
+        for seconds in (1, 13):
+            with self.subTest(seconds=seconds):
+                source = movie(
+                    self.media / f"canary drift {seconds}.mp4",
+                    "-f", "lavfi", "-i", f"testsrc2=s=128x128:r=30:d={seconds}",
+                    "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo:d=13",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "11",
+                    "-c:a", "aac", "-bsf:a", r"setts=ts=TS+1024-1023*gte(N\,310)-gte(N\,327)",
+                    "-use_editlist", "0",
+                )
+                self.check_probe(source, "retained", reasons={"audio_drift"})
 
     def test_color_change_beyond_probe_budget_never_reaches_encoder(self):
         for name, count, color in (("first", 325, "unknown"), ("last", 36, "bt709")):

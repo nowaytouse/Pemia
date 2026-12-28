@@ -2286,6 +2286,18 @@ fn validate_xmp_events(
     path: &Path,
     preview: Option<xmp_preview::Encoding>,
 ) -> io::Result<()> {
+    visit_xmp_elements(input, path, preview, |_, _| Ok(()))
+}
+
+fn visit_xmp_elements<R: std::io::BufRead>(
+    input: R,
+    path: &Path,
+    preview: Option<xmp_preview::Encoding>,
+    mut visit: impl FnMut(
+        &quick_xml::reader::NsReader<R>,
+        &quick_xml::events::BytesStart<'_>,
+    ) -> io::Result<()>,
+) -> io::Result<()> {
     let mut reader = quick_xml::reader::NsReader::from_reader(input);
     reader.config_mut().check_comments = preview.is_some();
     let mut version = quick_xml::XmlVersion::Implicit1_0;
@@ -2297,6 +2309,11 @@ fn validate_xmp_events(
         let event = reader.read_event_into(&mut buffer);
         if let (Some(encoding), Ok(event)) = (preview, &event) {
             xmp_preview::validate_event(event, depth, event_count, encoding, &mut version)?;
+        }
+        if let Ok(quick_xml::events::Event::Start(el) | quick_xml::events::Event::Empty(el)) =
+            &event
+        {
+            visit(&reader, el)?;
         }
         match event {
             Ok(

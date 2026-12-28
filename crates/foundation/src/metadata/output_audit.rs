@@ -713,6 +713,17 @@ fn map_png_text_to_xmp(src: &Path, src_tags: &mut BTreeMap<String, String>) -> i
         .copied()
         .chain(extra.iter().map(|(png, xmp)| (png.as_str(), xmp.as_str())))
     {
+        // Family 4 numbers can also decorate a PNG keyword when it shares its
+        // name with a generated field (e.g. PNG:Copy1:FileType vs File:FileType).
+        let Some(keyword) = src_tags
+            .keys()
+            .find(|key| {
+                key.starts_with("PNG:") && metadata_comparison_key(key).eq_ignore_ascii_case(png)
+            })
+            .cloned()
+        else {
+            continue;
+        };
         let literal;
         let xmp = if !xmp.starts_with("XMP-pemiaPNG:")
             && (src_tags
@@ -720,7 +731,7 @@ fn map_png_text_to_xmp(src: &Path, src_tags: &mut BTreeMap<String, String>) -> i
                 .any(|key| metadata_comparison_key(key) == xmp)
                 || (png == "PNG:CreationTime"
                     && src_tags
-                        .get(png)
+                        .get(&keyword)
                         .is_some_and(|v| super::exif::png_date_is_literal(v))))
         {
             literal = format!("XMP-pemiaPNG:Text{}Value", png.trim_start_matches("PNG:"));
@@ -731,13 +742,9 @@ fn map_png_text_to_xmp(src: &Path, src_tags: &mut BTreeMap<String, String>) -> i
         // Two independent source fields cannot be proved by a single destination field.
         // ExifTool copies tags case-insensitively, but preserves the keyword's
         // spelling in JSON (for example EXIFDateTime vs ExifDateTime).
-        if let Some(keyword) = src_tags
+        if !src_tags
             .keys()
-            .find(|key| key.eq_ignore_ascii_case(png))
-            .cloned()
-            && !src_tags
-                .keys()
-                .any(|key| metadata_comparison_key(key) == xmp)
+            .any(|key| metadata_comparison_key(key) == xmp)
             && let Some(value) = src_tags.remove(&keyword)
         {
             let value = if png == "PNG:CreationTime" && xmp == "XMP-xmp:CreateDate" {
@@ -2452,6 +2459,93 @@ mod tests {
                         .any(|(name, value)| name.ends_with(":AppName") && value == "Synthetic")
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn png_filetype_text_is_not_the_generated_filetype() -> anyhow::Result<()> {
+        let temp = TempDir::new()?;
+        let src = temp.path().join("literal.png");
+        image::RgbImage::new(16, 16).save(&src)?;
+        let mut png = std::fs::read(&src)?;
+        let text = b"FileType\0synthetic-tag";
+        let mut chunk = u32::try_from(text.len())?.to_be_bytes().to_vec();
+        chunk.extend_from_slice(b"tEXt");
+        chunk.extend_from_slice(text);
+        chunk.extend_from_slice(&crc32fast::hash(&chunk[4..]).to_be_bytes());
+        png.splice(33..33, chunk);
+        std::fs::write(&src, png)?;
+        let mut tags = BTreeMap::from([
+            ("PNG:Copy1:FileType".to_owned(), "synthetic-tag".to_owned()),
+            ("File:FileType".to_owned(), "PNG".to_owned()),
+        ]);
+        map_png_text_to_xmp(&src, &mut tags)?;
+        assert_eq!(tags["XMP-pemiaPNG:TextFileTypeValue"], "synthetic-tag");
+        assert_eq!(tags["File:FileType"], "PNG");
+        assert_eq!(tags.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn png_text_conflicts_require_an_actual_xmp_property() -> anyhow::Result<()> {
+        let temp = TempDir::new()?;
+        let src = temp.path().join("caption.png");
+        image::RgbImage::new(16, 16).save(&src)?;
+        let blank = std::fs::read(&src)?;
+        for (namespace, attributes, body, conflict) in [
+            (
+                "http://purl.org/dc/elements/1.1/",
+                "",
+                "<d:description>see dc:title</d:description>",
+                false,
+            ),
+            (
+                "https://example.org/custom/",
+                "",
+                "<d:title>Other</d:title>",
+                false,
+            ),
+            (
+                "http://purl.org/dc/elements/1.1/",
+                "",
+                "<d:title>Camera</d:title>",
+                true,
+            ),
+            (
+                "http://purl.org/dc/elements/1.1/",
+                r#"d:title="Camera""#,
+                "",
+                true,
+            ),
+        ] {
+            let packet = format!(
+                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:d="{namespace}" {attributes}>{body}</rdf:Description></rdf:RDF></x:xmpmeta>"#
+            );
+            let mut png = blank.clone();
+            for (kind, data) in [
+                (
+                    b"iTXt",
+                    [b"XML:com.adobe.xmp\0\0\0\0\0".as_slice(), packet.as_bytes()].concat(),
+                ),
+                (b"tEXt", b"Title\0Card".to_vec()),
+            ] {
+                let mut chunk = u32::try_from(data.len())?.to_be_bytes().to_vec();
+                chunk.extend_from_slice(kind);
+                chunk.extend_from_slice(&data);
+                chunk.extend_from_slice(&crc32fast::hash(&chunk[4..]).to_be_bytes());
+                png.splice(33..33, chunk);
+            }
+            std::fs::write(&src, png)?;
+            let packets = crate::metadata::exif::png_xmp_packets(&src)?;
+            assert_eq!(packets.len(), 2);
+            assert_eq!(packets[0], packet.as_bytes());
+            let overlay = std::str::from_utf8(&packets[1])?;
+            assert_eq!(overlay.contains("<dc:title>Card</dc:title>"), !conflict);
+            assert_eq!(
+                overlay.contains("<pemiaPNG:TextTitleValue>Card</pemiaPNG:TextTitleValue>"),
+                conflict
+            );
         }
         Ok(())
     }

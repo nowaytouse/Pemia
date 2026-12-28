@@ -1,7 +1,7 @@
 """Opt-in image corpus. Run python3 -B crates/dev/tests/synthetic/images.py -v.
 
 build(empty_directory) makes fresh media for local QA, never from a user file.
-The product checks only request routing, XMP matching and local archive health.
+Product checks cover routing, archive health and advanced metadata delivery.
 Codec checks independently validate fixtures without importing or deleting media.
 """
 
@@ -437,6 +437,59 @@ def decode(path, fmt):
         "rawvideo",
         "-",
     )
+
+
+@unittest.skipUnless(
+    (RESOURCES / "drag_and_drop_processor").is_file() and shutil.which("exiftool"),
+    "Staged launcher and ExifTool required",
+)
+class AdvancedPng(unittest.TestCase):
+    def test_advanced_png_keeps_independent_text_and_packet_fields(self):
+        # Use literal rows without compression so the size gate can be proved independently.
+        row = bytes([34, 52, 86]) * 192
+        data = chunk(b"IDAT", zlib.compress((b"\0" + row) * 128, 0)) + chunk(b"IEND")
+        cases = (
+            ("caption", "<d:description>see dc:title</d:description>", "Title", "Card", "Title"),
+            ("alias", "<d:title>Camera</d:title>", "Title", "Card", "TextTitleValue"),
+            ("filetype", "<d:description>test</d:description>", "FileType", "sample", "TextFileTypeValue"),
+        )
+        with tempfile.TemporaryDirectory() as work, repair_database() as database:
+            root = Path(work)
+            src, out = root / "input", root / "delivery"
+            src.mkdir()
+            env = {
+                "PATH": os.environ["PATH"], "HOME": work, "TMPDIR": work,
+                "MFB_HOME_ROOT": str(root / "state"), "MFB_LOG_DIR": str(root / "logs"),
+                "MFB_PG_CONNSTR": database, "FROM_APP": "1", "PEMIA_DELIVERY_INTENT": "local",
+                "PEMIA_ADVANCED_ALLOW_LOSSY": "0", "PEMIA_ADVANCED_MERGE_XMP": "1",
+            }
+            for name, field, key, value, tag in cases:
+                with self.subTest(case=name):
+                    packet = (
+                        '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF '
+                        'xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+                        '<rdf:Description rdf:about="" xmlns:d="http://purl.org/dc/elements/1.1/">'
+                        f'{field}</rdf:Description></rdf:RDF></x:xmpmeta>'
+                    ).encode()
+                    png_bytes = (
+                        header(192, 128, color=2)
+                        + chunk(b"iTXt", b"XML:com.adobe.xmp\0\0\0\0\0" + packet)
+                        + chunk(b"tEXt", f"{key}\0{value}".encode()) + data
+                    )
+                    path = src / f"{name}.png"
+                    path.write_bytes(png_bytes)
+                    run(
+                        RESOURCES / "drag_and_drop_processor", "--images-only",
+                        "--gui-exploration=true", "--img-allow-database=false",
+                        "--img-quality-heuristic=false", "--img-jxl-distance", "0",
+                        "--output", out, path, env=env,
+                    )
+                    self.assertEqual(path.read_bytes(), png_bytes)
+                    (delivery,) = [p for p in out.rglob("*") if p.stem == name and p.suffix.lower() == ".jxl"]
+                    self.assertEqual(decode(delivery, "rgb24"), row * 128)
+                    self.assertEqual(run("exiftool", "-s3", "-u", f"-{tag}", delivery).strip(), value.encode())
+                    if name == "alias":
+                        self.assertEqual(run("exiftool", "-s3", "-XMP-dc:Title", delivery).strip(), b"Camera")
 
 
 class ImageCorpus(unittest.TestCase):

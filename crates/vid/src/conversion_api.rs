@@ -80,7 +80,7 @@ fn task_result_to_conversion_output(
     strategy: ConversionStrategy,
     result: foundation::conversion::TaskResult,
     final_crf: f32,
-    exploration_attempts: u8,
+    exploration_attempts: u32,
     cache: Option<&AnalysisCache>,
 ) -> Result<ConversionOutput> {
     if result.ignored {
@@ -313,8 +313,8 @@ impl ExploreGateRejectionDecision {
         input: &Path,
         detection: &Detection,
         explore_result: &foundation::ExploreResult,
-    ) -> Result<ConversionOutput> {
-        Ok(ConversionOutput {
+    ) -> ConversionOutput {
+        ConversionOutput {
             input_path: input.display().to_string(),
             output_path: input.display().to_string(),
             strategy: ConversionStrategy {
@@ -331,18 +331,10 @@ impl ExploreGateRejectionDecision {
             success: !self.failed,
             message: self.message,
             final_crf: explore_result.optimal_crf,
-            exploration_attempts: u8::try_from(explore_result.iterations).map_err(|_| {
-                foundation::unified_error::UnifiedError::IterationLimitExceeded(
-                    foundation::IterationError {
-                        current: explore_result.iterations,
-                        max: foundation::constants::EXPLORATION_ITERATION_LIMIT,
-                        context: format!("Exploration attempts overflow for {}", input.display()),
-                    },
-                )
-            })?,
+            exploration_attempts: explore_result.iterations,
             blake3: None,
             ignored: false,
-        })
+        }
     }
 }
 
@@ -2137,7 +2129,7 @@ fn convert_inner(
                         input.display()
                     ),
                 );
-                let (initial_crf, source) = measured_crf(input, &detection, config.codec)?;
+                let (initial_crf, source) = search_inputs(input, config.codec)?;
                 let task = crate::animated_image::convert_to_mp4_matched(
                     input,
                     &convert_options,
@@ -2146,7 +2138,7 @@ fn convert_inner(
                     animated_raster_has_alpha(input),
                 )?;
                 let (final_crf, exploration_attempts) = if task.skipped || !task.success {
-                    (0.0_f32, 0_u8)
+                    (0.0_f32, 0_u32)
                 } else {
                     let final_crf = task.explore_final_crf.ok_or_else(|| {
                         VidQualityError::ConversionError(format!(
@@ -2160,13 +2152,7 @@ fn convert_inner(
                             input.display()
                         ))
                     })?;
-                    let exploration_attempts = u8::try_from(iterations).map_err(|_| {
-                        VidQualityError::ConversionError(format!(
-                            "Exploration iteration limit exceeded ({iterations} > 255) for {}",
-                            input.display()
-                        ))
-                    })?;
-                    (final_crf, exploration_attempts)
+                    (final_crf, iterations)
                 };
                 return task_result_to_conversion_output(
                     input,
@@ -2246,38 +2232,11 @@ fn convert_inner(
                 }
             }
 
-            let (predicted_crf, source) = measured_crf(input, &detection, config.codec)?;
-            let warm_start_crf = if let Some(hint) = detection.precision.last_best_crf {
-                foundation::log_hint!(&format!(
-                    "Warm Start: Utilizing cached CRF hint ({hint:.2}) for accelerated anchor search"
-                ));
-                Some(hint)
-            } else if let Some(hint) = detection.precision.last_best_effort_crf {
-                foundation::log_hint!(&format!(
-                    "Warm Start: Utilizing best-effort CRF hint ({hint:.2}) for accelerated anchor search"
-                ));
-                Some(hint)
-            } else if let Some(hint) = config.codec.warm_start_crf_hint() {
-                foundation::log_hint!(&format!(
-                    "Warm Start: Utilizing global {} success CRF ({hint:.2}) for anchor convergence",
-                    config.codec.as_str().to_uppercase()
-                ));
-                Some(foundation::numeric_cast::f64_to_f32_lossy(hint))
-            } else {
-                None
-            };
-            let search_crf = foundation::media_conversion_gate::warm_start_crf_or_predicted(
-                warm_start_crf,
-                predicted_crf,
-                input,
-                config.codec.as_str(),
-            );
+            let (search_crf, source) = search_inputs(input, config.codec)?;
             foundation::log_detail!(&format!(
-                "{} {}: base CRF {:.2} → search anchor {:.2}",
+                "{} {}: fixed codec baseline CRF {search_crf:.2}",
                 if ultimate { "[Ultimate]" } else { "[Precise]" },
-                flag_mode.description_en(),
-                predicted_crf,
-                search_crf
+                flag_mode.description_en()
             ));
             let dv_rpu = prepare_dv_rpu(&detection)?;
             let hdr10plus = prepare_hdr10plus_metadata(&detection, allow_static)?;
@@ -2309,7 +2268,7 @@ fn convert_inner(
                 output: temp_path.clone(),
                 vf_args,
                 baseline_crf: search_crf,
-                warm_start_crf,
+                warm_start_crf: None,
                 flags: foundation::delivery_codec_strategy::gpu_search_flags_for_codec(
                     config.codec,
                     foundation::GpuSearchFeatures {
@@ -2468,15 +2427,7 @@ fn convert_inner(
                             explore_result.optimal_crf, explore_result.iterations
                         ),
                         final_crf: explore_result.optimal_crf,
-                        exploration_attempts: u8::try_from(explore_result.iterations).map_err(
-                            |_| {
-                                VidQualityError::ConversionError(format!(
-                                    "Exploration iteration limit exceeded ({} > 255) for {}",
-                                    explore_result.iterations,
-                                    input.display()
-                                ))
-                            },
-                        )?,
+                        exploration_attempts: explore_result.iterations,
                         blake3: None,
                         ignored: false,
                     });
@@ -2503,19 +2454,13 @@ fn convert_inner(
                     foundation::progress_mode::video_skipped(input, &decision.message);
                 }
                 decision.emit_summary();
-                return decision.into_output(input, &detection, &explore_result);
+                return Ok(decision.into_output(input, &detection, &explore_result));
             }
 
             (
                 explore_result.output_size,
                 explore_result.optimal_crf,
-                u8::try_from(explore_result.iterations).map_err(|_| {
-                    VidQualityError::ConversionError(format!(
-                        "Exploration iteration limit exceeded ({} > 255) for {}",
-                        explore_result.iterations,
-                        input.display()
-                    ))
-                })?,
+                explore_result.iterations,
                 Some(explore_result),
             )
         }
@@ -2587,7 +2532,7 @@ fn convert_inner(
         ratio.to_f64()
     };
 
-    // Only published and verified candidates may seed the next search.
+    // Keep compatible analysis records. Neither success nor best-effort CRFs seed another search.
     let cache_exact_hint = success_status_for_cache(
         strategy.target,
         explore_result_opt.as_ref(),
@@ -2602,9 +2547,6 @@ fn convert_inner(
         config.explore_smaller(),
     );
 
-    if cache_exact_hint && rehearsal.is_none() {
-        config.codec.record_global_crf_hit(final_crf);
-    }
     if let Some(cache) = cache
         && (cache_exact_hint || cache_best_effort_hint)
     {
@@ -2721,23 +2663,28 @@ fn best_effort_status_for_cache(
         })
 }
 
-// Use the same packet measurement for the initial estimate and the search.
-// A container bitrate includes tags, artwork, audio and mux overhead.
-fn measured_crf(
+// This value determines both the search domain and the quality thresholds.
+// Use the same codec baseline regardless of batch order or cached analysis.
+fn search_baseline(codec: SelectedCodec) -> Result<f32> {
+    match codec {
+        SelectedCodec::Hevc => Ok(foundation::constants::CRF_HEVC_DEFAULT),
+        SelectedCodec::Av1 => Ok(foundation::constants::CRF_AV1_DEFAULT),
+        SelectedCodec::Av2 | SelectedCodec::Vvc => Err(VidQualityError::GeneralError(format!(
+            "{} search is not supported",
+            codec.as_str()
+        ))),
+    }
+}
+
+// Keep the actual stream budget independent of metadata and container overhead.
+fn search_inputs(
     input: &Path,
-    detection: &Detection,
     codec: SelectedCodec,
 ) -> Result<(f32, foundation::StrictPureMediaMeasurement)> {
-    let source = foundation::measure_strict_pure_media(input)?;
-    let mut media = detection.clone();
-    media.file_size = source.video_packet_bytes;
-    media.bitrate = foundation::media_conversion_gate::probe_ffprobe_bit_rate_or_derived_from_size(
-        None,
-        media.file_size,
-        media.duration_secs,
-    );
-    media.video_bitrate = media.bitrate.or(detection.video_bitrate);
-    Ok((calculate_matched_crf(&media, &codec)?, source))
+    Ok((
+        search_baseline(codec)?,
+        foundation::measure_strict_pure_media(input)?,
+    ))
 }
 
 /// Calculate matched CRF based on detection results and selected codec.
@@ -3577,6 +3524,24 @@ mod tests {
     }
 
     #[test]
+    fn delivery_search_is_independent_of_previous_hits() -> Result<()> {
+        for (codec, baseline) in [
+            (SelectedCodec::Hevc, foundation::constants::CRF_HEVC_DEFAULT),
+            (SelectedCodec::Av1, foundation::constants::CRF_AV1_DEFAULT),
+        ] {
+            assert_eq!(search_baseline(codec)?.to_bits(), baseline.to_bits());
+            for earlier in [3.25, 37.5] {
+                codec.record_global_crf_hit(earlier);
+                assert_eq!(search_baseline(codec)?.to_bits(), baseline.to_bits());
+            }
+        }
+        for codec in [SelectedCodec::Av2, SelectedCodec::Vvc] {
+            assert!(search_baseline(codec).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_apple_compat_crf_precision_vp9() {
         use crate::detection_api::{ColorSpace, CompressionType, DetectedCodec};
         let det = crate::detection_api::Detection {
@@ -4222,16 +4187,14 @@ mod tests {
         );
         assert!(!decision.failed);
         assert!(!decision.message.contains("total file"));
-        let output = decision
-            .into_output(
-                Path::new("/tmp/test.mov"),
-                &Detection {
-                    file_size: 1_000_000,
-                    ..Default::default()
-                },
-                &explore_result,
-            )
-            .expect("size gate output");
+        let output = decision.into_output(
+            Path::new("/tmp/test.mov"),
+            &Detection {
+                file_size: 1_000_000,
+                ..Default::default()
+            },
+            &explore_result,
+        );
         assert_eq!(output.outcome(), foundation::conversion::Outcome::Skipped);
     }
 
@@ -4310,16 +4273,14 @@ mod tests {
 
         assert!(decision.failed);
         assert!(decision.message.starts_with("Failed:"));
-        let output = decision
-            .into_output(
-                Path::new("/tmp/test.mov"),
-                &Detection {
-                    file_size: 1_000_000,
-                    ..Default::default()
-                },
-                &explore_result,
-            )
-            .expect("quality failure output");
+        let output = decision.into_output(
+            Path::new("/tmp/test.mov"),
+            &Detection {
+                file_size: 1_000_000,
+                ..Default::default()
+            },
+            &explore_result,
+        );
         assert_eq!(output.outcome(), foundation::conversion::Outcome::Failed);
     }
 

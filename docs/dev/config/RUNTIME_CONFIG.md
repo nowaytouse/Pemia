@@ -2280,11 +2280,24 @@ startup check for up to five seconds while the executable identity matches.
 All media probes and scores still run. Uncached final verification bypasses
 both successful and failed tool checks and probes the tool afresh.
 
+Production search starts at the codec baseline (HEVC 23 or AV1 30).
+Previous files and cached CRF records cannot set the anchor or its limits.
+A GPU coarse pass can locate a starting point for advanced VID while the
+CPU keeps the full permitted interval. Rehearsals remain CPU-only.
+
 Full search uses the final preset's measured video size to choose its first
 step toward the size boundary. The limit on finding two anchors no longer
 cuts short refinement between them. A bracket is narrowed to adjacent settings
 (0.01 for x265 and 0.25 for SVT-AV1), with nearby checks for size reversals.
 This does not establish a global optimum on a nonmonotonic curve.
+
+After a measured visual rejection of a smaller payload, advanced VID checks
+consecutive CRFs up to the first verified fit or the end of its retry window.
+The window is 25 x265 ticks or three SVT-AV1 ticks, capped by the codec search
+limit. For the small-movie check (both dimensions even and 32–214), it is
+400 or eight ticks respectively. A rejected item can take longer than a sparse
+probe. Only fresh verification can qualify the replacement. A failed search
+retains the original.
 
 HEVC trials with the effective slow, slower or veryslow preset default to
 `mcstf=0:selective-mcstf=0` from the first encode. On x265 4.4 the default
