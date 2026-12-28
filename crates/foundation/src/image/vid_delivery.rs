@@ -47,7 +47,10 @@ pub fn target(path: &Path, distribution: bool) -> Result<Option<Target>> {
     let kind = detect_regular_file_format(path)?;
     let animate = match kind {
         FormatKind::Gif if distribution => crate::media_meta_utils::gif_has_displayed_motion(path)?,
-        FormatKind::Png => super::png_validation::is_apng_file(path)?,
+        FormatKind::Png => {
+            super::png_validation::is_apng_file(path)?
+                && super::png_validation::separate_default(path)?.is_none()
+        }
         FormatKind::WebP => {
             crate::image_formats::webp::is_animated(path)?
                 && (!distribution || crate::image_formats::webp::is_lossless(path)?)
@@ -180,11 +183,15 @@ fn animation(
                 KeepSource("APNG bit depth or color fidelity cannot be verified after preprocessing. Original retained").into(),
             );
         }
-        // Includes IEND, sequence order, acTL/fcTL consistency and every chunk CRC.
-        ensure!(
-            super::png_validation::parse_apng_animation(&fs::read(path)?)?.is_some(),
-            "invalid APNG"
-        );
+        // A playback decoder omits a separate default image even when its pixels
+        // happen to match frame zero. Only the APNG repacker can preserve both.
+        let info = super::png_validation::parse_apng_animation(
+            &super::modern_lossy_static::read_static_probe_input(path)?,
+        )?
+        .context("invalid APNG")?;
+        if !info.first_frame_uses_idat {
+            return Err(KeepSource(super::png_validation::SEPARATE_DEFAULT).into());
+        }
     }
     let stream = BufReader::new(crate::io_utils::open_regular_nofollow(path)?);
     let mut reader = if format == ImageFormat::Png {
@@ -1348,7 +1355,7 @@ fn deliver_verified(source: &Path, output: &Path, target: Target) -> Result<bool
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use image::codecs::gif::{GifEncoder, Repeat};
 
@@ -1673,6 +1680,15 @@ mod tests {
     }
 
     pub(super) fn apng_at_depth(alpha: u8, depth: u8) -> Result<Vec<u8>> {
+        apng_with_default(alpha, depth, None, 3)
+    }
+
+    pub(in crate::image) fn apng_with_default(
+        alpha: u8,
+        depth: u8,
+        poster: Option<[u8; 4]>,
+        plays: u8,
+    ) -> Result<Vec<u8>> {
         use flate2::write::ZlibEncoder;
         use std::io::Write as _;
         let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
@@ -1691,14 +1707,11 @@ mod tests {
         header[4..8].copy_from_slice(&64_u32.to_be_bytes());
         header[8..10].copy_from_slice(&[depth, 6]);
         chunk(b"IHDR", &header)?;
-        chunk(b"acTL", &[0, 0, 0, 2, 0, 0, 0, 3])?;
-        for (index, color) in [(0_u32, [255, 0, 0, 255]), (1, [0, 64, 200, alpha])] {
-            let mut control = [0_u8; 26];
-            control[..4].copy_from_slice(&index.to_be_bytes());
-            control[4..8].copy_from_slice(&64_u32.to_be_bytes());
-            control[8..12].copy_from_slice(&64_u32.to_be_bytes());
-            control[20..24].copy_from_slice(&[0, 7, 0, 100]);
-            chunk(b"fcTL", &control)?;
+        let mut control = [0_u8; 8];
+        control[3] = 2;
+        control[7] = plays;
+        chunk(b"acTL", &control)?;
+        let pixels = |color: [u8; 4]| -> Result<Vec<u8>> {
             let mut encoder = ZlibEncoder::new(Vec::new(), flate2::Compression::none());
             let row = if depth == 16 {
                 color
@@ -1713,17 +1726,103 @@ mod tests {
                 encoder.write_all(&[0])?;
                 encoder.write_all(&row)?;
             }
-            let compressed = encoder.finish()?;
-            if index == 0 {
-                chunk(b"IDAT", &compressed)?;
+            Ok(encoder.finish()?)
+        };
+        if let Some(default) = poster {
+            chunk(b"IDAT", &pixels(default)?)?;
+        }
+        let mut seq = 0_u32;
+        for color in [[255, 0, 0, 255], [0, 64, 200, alpha]] {
+            let mut control = [0_u8; 26];
+            control[..4].copy_from_slice(&seq.to_be_bytes());
+            control[4..8].copy_from_slice(&64_u32.to_be_bytes());
+            control[8..12].copy_from_slice(&64_u32.to_be_bytes());
+            control[20..24].copy_from_slice(&[0, 7, 0, 100]);
+            chunk(b"fcTL", &control)?;
+            seq += 1;
+            if seq == 1 && poster.is_none() {
+                chunk(b"IDAT", &pixels(color)?)?;
             } else {
-                let mut data = 2_u32.to_be_bytes().to_vec();
-                data.extend(compressed);
+                let mut data = seq.to_be_bytes().to_vec();
+                data.extend(pixels(color)?);
                 chunk(b"fdAT", &data)?;
+                seq += 1;
             }
         }
         chunk(b"IEND", &[])?;
         Ok(bytes)
+    }
+
+    #[test]
+    fn apng_repack_separate_default_is_not_a_playback_sample() -> Result<()> {
+        use crate::image::special_media;
+        let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)?;
+        let input = dir.path().join("source.bin");
+        let common = dir.path().join("common.gif");
+        // The default image participates here, so this conversion remains valid.
+        fs::write(&input, apng_with_default(255, 8, None, 0)?)?;
+        let expected = encode_animation(&input, &common, Target::Gif, dir.path())?;
+        verify_animation(&expected, &common, Target::Gif, dir.path())?;
+        special_media::verify_delivery(&input, &common, false)?;
+        assert_eq!(flat_animation_playback(&input)?.gif_delay_ms(), Some(70));
+
+        let participating = dir.path().join("participating.png");
+        assert!(apng::optimize(&input, &participating)?);
+        let blue = dir.path().join("blue.png");
+        // Same playback, different posters. The last one is pixel-identical
+        // to frame zero but has a distinct role in the source container.
+        for poster in [[0, 0, 255, 255], [0, 0, 0, 0], [255, 0, 0, 255]] {
+            let source = apng_with_default(255, 8, Some(poster), 0)?;
+            fs::write(&input, &source)?;
+            assert!(special_media::original_only(&input)?.is_none());
+            assert!(special_media::verify_delivery(&input, &participating, false).is_err());
+            if poster == [0, 0, 255, 255] {
+                assert!(apng::optimize(&input, &blue)?);
+                special_media::verify_delivery(&input, &blue, false)?;
+            } else {
+                assert!(special_media::verify_delivery(&input, &blue, false).is_err());
+            }
+            assert!(special_media::verify_delivery(&input, &common, false).is_err());
+            assert!(special_media::require_verified_replacement(&input, &common).is_err());
+            assert!(crate::image_formats::original_archive_reason(&input)?.is_some());
+            assert!(special_media::jxl_retention(&input)?.is_some());
+            assert!(flat_animation_retention(&input)?.is_some_and(|s| s.contains("default image")));
+            for target_kind in [Target::Gif, Target::Avif] {
+                assert_eq!(target(&input, target_kind == Target::Avif)?, None);
+                let work = tempfile::tempdir_in(dir.path())?;
+                let file = work.path().join(format!("out.{}", target_kind.extension()));
+                let err = encode_animation(&input, &file, target_kind, work.path())
+                    .err()
+                    .context("unexpected flat candidate")?;
+                assert!(err.is::<KeepSource>());
+                assert!(fs::read_dir(work.path())?.next().is_none());
+                assert!(!deliver_local(&input, &file, target_kind)?);
+                assert!(!file.exists());
+            }
+            assert_eq!(fs::read(&input)?, source);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn apng_repack_checks_the_default_canvas_only_if_it_participates() -> Result<()> {
+        use crate::image::png_validation::parse_apng_animation;
+        for poster in [None, Some([0, 0, 255, 255])] {
+            let data = apng_with_default(255, 8, poster, 0)?;
+            for (start, value) in [(4, 63_u32), (8, 63)] {
+                let mut bytes = data.clone();
+                let tag = bytes
+                    .windows(4)
+                    .position(|tag| tag == b"fcTL")
+                    .context("no fcTL")?;
+                bytes[tag + 4 + start..tag + 8 + start].copy_from_slice(&value.to_be_bytes());
+                let crc = crc32fast::hash(&bytes[tag..tag + 30]);
+                bytes[tag + 30..tag + 34].copy_from_slice(&crc.to_be_bytes());
+                // This tests only structural validation, before decompressing scanlines.
+                assert_eq!(parse_apng_animation(&bytes).is_ok(), poster.is_some());
+            }
+        }
+        Ok(())
     }
 
     #[test]

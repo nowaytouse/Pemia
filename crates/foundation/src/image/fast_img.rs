@@ -11448,6 +11448,29 @@ mod tests {
     }
 
     #[test]
+    fn apng_repack_tier2_requires_the_original_when_only_a_hash_is_available() -> anyhow::Result<()>
+    {
+        use crate::image::vid_delivery::tests::apng_with_default;
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("poster.png");
+        let bytes = apng_with_default(255, 8, Some([255, 0, 0, 255]), 0)?;
+        std::fs::write(&source, &bytes)?;
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+        let mut receipt = LibraryAssetRecord {
+            rel_path: "poster.png".into(),
+            blake3: hash.clone(),
+            library_blake3: Some(hash),
+            ..Default::default()
+        };
+        verify_tier2_rewrite(&source, &receipt)?;
+        let played = apng_with_default(255, 8, None, 0)?;
+        receipt.library_blake3 = Some(blake3::hash(&played).to_hex().to_string());
+        assert!(verify_tier2_rewrite(&source, &receipt).is_err());
+        assert_eq!(std::fs::read(&source)?, bytes);
+        Ok(())
+    }
+
+    #[test]
     fn tier2_image_data_hash_parser_is_exact() {
         let hash = b"3C38ABF1811E7F27F6FB26331B5068E5A0BB901117A28D79A12D2D4B4AC52244\n";
         assert_eq!(

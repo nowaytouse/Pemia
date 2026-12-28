@@ -61,8 +61,6 @@ fn parts(data: &[u8]) -> Result<Option<Vec<Part<'_>>>> {
     let mut rest = &data[8..];
     let mut output = Vec::new();
     let mut stream_count = 0_u32;
-    let mut separate_poster = false;
-    let mut controlled = false;
     let mut remaining = 512_usize * 1024 * 1024;
     let mut chunk_count = 0;
     while !rest.is_empty() {
@@ -75,7 +73,6 @@ fn parts(data: &[u8]) -> Result<Option<Vec<Part<'_>>>> {
         let kind = &chunk[4..8];
         match kind {
             b"fcTL" => {
-                controlled = true;
                 dimensions = &chunk[12..20];
             }
             b"IDAT" | b"fdAT" => {
@@ -83,12 +80,6 @@ fn parts(data: &[u8]) -> Result<Option<Vec<Part<'_>>>> {
                     ensure!(&last.chunks[0][4..8] == kind, "Mixed APNG frame chunks");
                     last.chunks.push(chunk);
                     continue;
-                }
-                if kind == b"IDAT" {
-                    if dimensions != &data[16..24] {
-                        return Ok(None);
-                    }
-                    separate_poster = !controlled;
                 }
                 stream_count += 1;
                 let Some(stride) = length(dimensions)?
@@ -120,7 +111,10 @@ fn parts(data: &[u8]) -> Result<Option<Vec<Part<'_>>>> {
         output.push(Part::Keep(chunk));
     }
     // A frame split by unrelated ancillary chunks has no contiguous stream to rewrite.
-    Ok((stream_count == info.frame_count + u32::from(separate_poster)).then_some(output))
+    Ok(
+        (stream_count == info.frame_count + u32::from(!info.first_frame_uses_idat))
+            .then_some(output),
+    )
 }
 
 impl Frame<'_> {

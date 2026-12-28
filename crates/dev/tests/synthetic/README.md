@@ -17,7 +17,7 @@ The regular video repair test runs the launcher's database health check. It need
 | Priority | Boundary | Expected evidence |
 | --- | --- | --- |
 | P0 | Restorable JPEG, PNG precision, HDR and alpha | Exact JPEG reconstruction, decoded sample controls and separate metadata verdicts. Unknown HDR equivalence cannot establish preservation. |
-| P0 | GIF, WebP and APNG | Match display frames, rational delays, poster handling and loop controls. Refuse ambiguous repairs, signatures or unexpected trailing data. |
+| P0 | GIF, WebP and APNG | Match display frames, rational delays and loop controls. A separate APNG default image requires exact same-container repacking or original retention, even when it matches the first displayed frame. Refuse ambiguous repairs, signatures or unexpected trailing data. |
 | P0 | Photos, recovery and deletion | Simulated library, unique receipts, rechecked bytes, interruption, stale or shared XMP, AAE, quarantine and changes before deletion. Never connect to a real Photos library. |
 | P0 | Audio and timing | Flash and pulse alignment, AAC padding, HE-AAC playback, track offsets, one-frame shift, variable frame duration and a sparse long clock. Native HE-AAC self-match counts are diagnostics. Any inconsistency prevents an equivalence claim. |
 | P0 | Advanced VID Quick check | Compare up to three actual encoder CRFs with the anonymous receipt, including the AV1 quarter-step grid. Count a simultaneous size and quality rejection once. Preserve both earlier rejections if a third encode fails. Catch late color changes and decoder errors before encoding. A proven offset should skip a long movie's full recount. Reject import and deletion, preserve sources and continue after errors. A zero exit without an output must fail. |

@@ -159,17 +159,25 @@ fn adjacent_reason(source: &Path) -> Result<Option<&'static str>> {
 /// # Errors
 /// Returns an error if required structural evidence cannot be read.
 pub fn original_only(path: &Path) -> Result<Option<&'static str>> {
-    retention(path, false)
+    retention(path, Protection::Original)
 }
 
 /// Admit only HDR representations with a matching final JXL proof.
 /// # Errors
 /// Returns an error when the source cannot be inspected.
 pub fn jxl_retention(path: &Path) -> Result<Option<&'static str>> {
-    retention(path, true)
+    retention(path, Protection::Jxl)
 }
 
-fn retention(path: &Path, jxl: bool) -> Result<Option<&'static str>> {
+#[derive(Clone, Copy)]
+enum Protection {
+    Original,
+    Jxl,
+    Replacement,
+}
+
+fn retention(path: &Path, proof: Protection) -> Result<Option<&'static str>> {
+    let jxl = matches!(proof, Protection::Jxl);
     let kind = detect_true_format(path)?;
     if kind == FormatKind::Jpeg
         && let Some(reason) = crate::xmp_merger::reference_image_reason(path)?
@@ -194,8 +202,12 @@ fn retention(path: &Path, jxl: bool) -> Result<Option<&'static str>> {
             jxl,
         )),
         FormatKind::Png => {
-            if let Some(reason) = super::png_validation::poster_retention(path)? {
-                return Ok(Some(reason));
+            // Multi-frame posters can still take the exact APNG repack path.
+            // A flat replacement or a static JXL cannot prove both roles.
+            if let Some(info) = super::png_validation::separate_default(path)?
+                && (info.frame_count == 1 || !matches!(proof, Protection::Original))
+            {
+                return Ok(Some(super::png_validation::SEPARATE_DEFAULT));
             }
             let reason = super::png_validation::presentation_reason(path)?;
             if jxl && reason == Some(HDR) && super::png_validation::archival_hdr(path)?.is_some() {
@@ -437,7 +449,7 @@ fn verify_with_companion(
 /// Rejects a change of representation without a complete matching proof.
 pub fn require_verified_replacement(source: &Path, output: &Path) -> Result<()> {
     use super::orientation::{self, DiffTolerance, PixelDiffResult};
-    let Some(reason) = original_only(source)? else {
+    let Some(reason) = retention(source, Protection::Replacement)? else {
         return Ok(());
     };
     let _uncached = crate::common_utils::UncachedVerificationScope::new()?;
@@ -478,7 +490,8 @@ pub fn require_verified_replacement(source: &Path, output: &Path) -> Result<()> 
 /// # Errors
 /// Rejects replacing a protected original with a previously generated derivative.
 pub fn require_replaceable(path: &Path) -> Result<()> {
-    if let Some(reason) = original_only(path)? {
+    // A changed digest alone cannot establish exact same-container repacking.
+    if let Some(reason) = retention(path, Protection::Replacement)? {
         anyhow::bail!("{reason}. This derivative cannot authorize delivery or source deletion");
     }
     Ok(())

@@ -26,7 +26,8 @@ pub fn original_archive_reason(
         return Ok(Some(reason));
     }
     match format {
-        FormatKind::Png => super::png_validation::poster_retention(path),
+        FormatKind::Png => Ok(super::png_validation::separate_default(path)?
+            .map(|_| super::png_validation::SEPARATE_DEFAULT)),
         FormatKind::Tiff if tiff_family::requires_original_archive(path)? => Ok(Some(
             "TIFF sample, channel or directory semantics require original-container archival",
         )),

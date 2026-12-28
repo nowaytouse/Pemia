@@ -421,6 +421,9 @@ pub struct ApngAnimationInfo {
     pub num_plays: u32,
     /// Sum of validated `fcTL` frame delays.
     pub duration_secs: f64,
+    /// True only if the first fcTL precedes IDAT. Otherwise the full default
+    /// image is an independent presentation, outside all timed frames.
+    pub first_frame_uses_idat: bool,
 }
 
 fn invalid_png(message: impl Into<String>) -> ImgQualityError {
@@ -433,25 +436,18 @@ fn invalid_png(message: impl Into<String>) -> ImgQualityError {
 /// # Errors
 /// Returns an error when PNG or APNG structure is malformed.
 pub fn parse_apng_animation(data: &[u8]) -> Result<Option<ApngAnimationInfo>> {
-    Ok(inspect_png(data, None)?.map(|animation| animation.info))
-}
-
-struct ParsedApng {
-    info: ApngAnimationInfo,
-    first_frame_uses_idat: bool,
+    inspect_png(data, None)
 }
 
 pub(super) fn confirmed_static_only(path: &Path) -> Result<bool> {
     let data = super::modern_lossy_static::read_static_probe_input(path)?;
-    Ok(
-        inspect_png(&data, None)?
-            .is_none_or(|a| a.info.frame_count == 1 && a.first_frame_uses_idat),
-    )
+    Ok(inspect_png(&data, None)?.is_none_or(|a| a.frame_count == 1 && a.first_frame_uses_idat))
 }
 
-// A single fcTL after IDAT means the default image is outside playback.
-// Do not count it as a second timed frame or change the multi-frame VID route.
-pub(super) fn poster_retention(path: &Path) -> Result<Option<&'static str>> {
+pub(super) const SEPARATE_DEFAULT: &str =
+    "APNG has a separate default image outside playback. Preserve the original container";
+
+pub(super) fn separate_default(path: &Path) -> Result<Option<ApngAnimationInfo>> {
     let mut declared = false;
     has_matching_chunk(path, |kind| {
         declared = kind == b"acTL";
@@ -461,9 +457,7 @@ pub(super) fn poster_retention(path: &Path) -> Result<Option<&'static str>> {
         return Ok(None);
     }
     let data = super::modern_lossy_static::read_static_probe_input(path)?;
-    Ok(inspect_png(&data, None)?
-        .is_some_and(|a| a.info.frame_count == 1 && !a.first_frame_uses_idat)
-        .then_some("APNG has a separate default image and playback frame. Original retained"))
+    Ok(parse_apng_animation(&data)?.filter(|info| !info.first_frame_uses_idat))
 }
 
 // Only small, self-contained metadata records qualify. Preserve every
@@ -814,7 +808,10 @@ struct StaticLayout {
 // Only the static pixel encoder can consume a corrected copy. Other callers
 // (including APNG and decoder output verification) retain strict parsing.
 #[allow(clippy::similar_names)]
-fn inspect_png(data: &[u8], mut layout: Option<&mut StaticLayout>) -> Result<Option<ParsedApng>> {
+fn inspect_png(
+    data: &[u8],
+    mut layout: Option<&mut StaticLayout>,
+) -> Result<Option<ApngAnimationInfo>> {
     if data.get(..8) != Some(PNG_SIGNATURE) {
         return Err(invalid_png("Invalid PNG signature"));
     }
@@ -1015,6 +1012,13 @@ fn inspect_png(data: &[u8], mut layout: Option<&mut StaticLayout>) -> Result<Opt
                         "APNG fcTL contains invalid frame geometry or mode",
                     ));
                 }
+                // IDAT describes the full IHDR canvas. The first fdAT frame
+                // following a separate default image may use a subrect.
+                if !saw_idat && (width, height, x, y) != (canvas_width, canvas_height, 0, 0) {
+                    return Err(invalid_png(
+                        "APNG fcTL before IDAT must cover the full canvas",
+                    ));
+                }
                 let delay_num = u16::from_be_bytes([payload[20], payload[21]]);
                 let delay_den = u16::from_be_bytes([payload[22], payload[23]]);
                 duration_secs +=
@@ -1116,12 +1120,10 @@ fn inspect_png(data: &[u8], mut layout: Option<&mut StaticLayout>) -> Result<Opt
             "APNG acTL frame count or final frame data does not match the stream",
         ));
     }
-    Ok(Some(ParsedApng {
-        info: ApngAnimationInfo {
-            frame_count,
-            num_plays,
-            duration_secs,
-        },
+    Ok(Some(ApngAnimationInfo {
+        frame_count,
+        num_plays,
+        duration_secs,
         first_frame_uses_idat,
     }))
 }
@@ -1880,6 +1882,7 @@ mod tests {
             let info = parse_apng_animation(&bytes)?
                 .ok_or_else(|| anyhow::anyhow!("missing playback frame"))?;
             assert_eq!(info.frame_count, 1);
+            assert_eq!(info.first_frame_uses_idat, !separate);
             for suffix in [".png", ".jpg"] {
                 let mut file = NamedTempFile::with_suffix(suffix)?;
                 file.write_all(&bytes)?;

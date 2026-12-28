@@ -444,6 +444,70 @@ def decode(path, fmt):
     "Staged launcher and ExifTool required",
 )
 class AdvancedPng(unittest.TestCase):
+    def test_advanced_apng_repack_keeps_default_image_outside_playback(self):
+        # An animation decoder only returns the two timed frames. Check the native
+        # streams separately so 16-bit low bits and RGB at zero alpha are covered.
+        def fixture(depth, poster, inset):
+            def raster(pixel, size):
+                return zlib.compress((b"\0" + pixel * size) * size, 0)
+
+            data = header(64, 64, depth) + chunk(b"acTL", pack(">II", 2, 0))
+            data += chunk(b"IDAT", raster(poster, 64))
+            for i, pixel in enumerate([b"\xff\0\0\xff", b"\0\xff\0\xff"]):
+                offset = inset if not i else 0
+                size = 64 - offset
+                if depth == 16:
+                    pixel = b"".join(bytes([v, v]) for v in pixel)
+                data += chunk(b"fcTL", pack(">5IHHBB", i * 2, size, size, offset, offset, 7, 100, 0, 0))
+                data += chunk(b"fdAT", pack(">I", i * 2 + 1) + raster(pixel, size))
+            return data + chunk(b"IEND")
+
+        def streams(data):
+            self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+            data = data[8:]
+            result = []
+            while data:
+                n = int.from_bytes(data[:4], "big")
+                tag, value = data[4:8], data[8:8 + n]
+                self.assertEqual(data[:12 + n], chunk(tag, value))
+                if tag in (b"IDAT", b"fdAT"):
+                    prefix = 4 if tag == b"fdAT" else 0
+                    value = value[:prefix] + zlib.decompress(value[prefix:])
+                result.append((tag, value))
+                data = data[12 + n:]
+            return result
+
+        inputs = {
+            "same.png": fixture(8, b"\xff\0\0\xff", 0),
+            "hidden.png": fixture(8, b"\x17\x44\xaa\0", 0),
+            "sixteen.png": fixture(16, bytes.fromhex("fffe 0102 0203 ffff"), 0),
+            "inset.png": fixture(8, b"\0\0\xff\xff", 5),
+        }
+        with tempfile.TemporaryDirectory() as temp, repair_database() as database:
+            root = Path(temp)
+            source, output = root / "input", root / "delivery"
+            source.mkdir()
+            for name, data in inputs.items():
+                (source / name).write_bytes(data)
+            run(
+                RESOURCES / "drag_and_drop_processor", "--videos-only", "--gui-exploration=true",
+                "--output", output, source,
+                env=dict(PATH=os.environ["PATH"], HOME=temp, TMPDIR=temp, FROM_APP="1",
+                         MFB_HOME_ROOT=str(root / "state"), MFB_LOG_DIR=str(root / "logs"),
+                         MFB_PG_CONNSTR=database, PEMIA_DELIVERY_INTENT="local",
+                         PEMIA_ADVANCED_ALLOW_LOSSY="1", PEMIA_ADVANCED_SPECIAL_MEDIA="1",
+                         PEMIA_GPU_SEARCH="cpu", PEMIA_ADVANCED_EXCLUDE_REGULAR="1",
+                         MODERN_FORMAT_ENABLE_IMAGE_QUALITY_HEURISTIC="false",
+                         MODERN_FORMAT_DISABLE_QUALITY_DB="1"),
+            )
+            self.assertEqual({p.name for p in output.iterdir()}, set(inputs))
+            for name, data in inputs.items():
+                with self.subTest(name=name):
+                    self.assertEqual((source / name).read_bytes(), data)
+                    delivered = (output / name).read_bytes()
+                    self.assertLess(len(delivered), len(data))
+                    self.assertEqual(streams(delivered), streams(data))
+
     def test_advanced_png_keeps_independent_text_and_packet_fields(self):
         # Use literal rows without compression so the size gate can be proved independently.
         row = bytes([34, 52, 86]) * 192

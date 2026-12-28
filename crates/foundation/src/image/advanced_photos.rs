@@ -940,6 +940,101 @@ mod tests {
     use super::*;
 
     #[test]
+    fn apng_repack_old_receipt_requires_both_default_image_and_playback() -> Result<()> {
+        use crate::advanced_local_delete::{open, prepare_locked};
+        use crate::image::vid_delivery::{advanced, tests::apng_with_default};
+        use image::codecs::gif::{GifEncoder, Repeat};
+        use std::fs;
+
+        if crate::common_utils::isolated_test_process() {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let _home = crate::common_utils::EnvGuard::set(
+            crate::constants::ENV_MFB_HOME_ROOT,
+            root.join("state").to_str().unwrap(),
+        );
+        let source = root.join("source");
+        fs::create_dir(&source)?;
+        let input = source.join("example.png");
+        let bytes = apng_with_default(255, 8, Some([0, 0, 255, 255]), 0)?;
+        fs::write(&input, &bytes)?;
+        for exact in [false, true] {
+            let output = root.join(if exact { "repack" } else { "legacy" });
+            fs::create_dir(&output)?;
+            open(&source, &output, &source, true)?;
+            let snapshot = |run, resume| {
+                SourceSnapshot::capture(
+                    &input,
+                    &source,
+                    &output,
+                    run,
+                    resume,
+                    Some(("VID", "synthetic".into())),
+                    false,
+                )
+            };
+            let first = snapshot("saved", false)?;
+            let file = if exact {
+                let config = crate::conversion_types::ConversionConfig {
+                    output_dir: Some(output.clone()),
+                    ..Default::default()
+                };
+                let repacked =
+                    advanced::repack_animation(&input, &config)?.context("missing APNG")?;
+                PathBuf::from(repacked.output_path)
+            } else {
+                // A valid legacy GIF with the same playback but without the default image.
+                let path = output.join("example.gif");
+                let mut encoder = GifEncoder::new(fs::File::create(&path)?);
+                encoder.set_repeat(Repeat::Infinite)?;
+                for rgba in [[255, 0, 0, 255], [0, 64, 200, 255]] {
+                    encoder.encode_frame(image::Frame::from_parts(
+                        image::RgbaImage::from_pixel(64, 64, image::Rgba(rgba)),
+                        0,
+                        0,
+                        image::Delay::from_millis(70),
+                    ))?;
+                }
+                drop(encoder);
+                crate::metadata::preserve_filesystem_for_delivery(&input, &path)?;
+                path
+            };
+            first.record(&file)?;
+            let saved = read_marker(&output)?;
+            let pending = verify_sources(&saved, "saved", None);
+            let resume = snapshot("resume", true)?.reuse_recorded();
+            let prepared = prepare_locked(&saved, "saved", &|_, _| {
+                anyhow::bail!("unexpected fallback")
+            });
+            if exact {
+                pending?;
+                assert!(resume?);
+                assert_eq!(prepared?.len(), 1);
+            } else {
+                assert!(
+                    pending.is_err() && resume.is_err(),
+                    "legacy reimport admitted={}, resume admitted={}",
+                    pending.is_ok(),
+                    resume.is_ok()
+                );
+                for error in [pending.err(), resume.err(), prepared.err()] {
+                    let denied = error.context("accepted a playback-only receipt")?;
+                    assert!(denied.to_string().contains("default image"), "{denied:#}");
+                }
+                assert_eq!(
+                    read_marker(&output)?.advanced_source_inputs["example.png"].0,
+                    "saved"
+                );
+            }
+            assert_eq!(fs::read(&input)?, bytes);
+            assert!(file.is_file());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn gif_recovery_requires_cleanup_consent_and_exact_custody() -> Result<()> {
         if crate::common_utils::isolated_test_process() {
             return Ok(());
