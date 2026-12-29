@@ -12,6 +12,8 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+pub mod batch_history;
+
 pub const PIPELINE_IMAGE: &str = "image";
 pub const PIPELINE_VIDEO: &str = "video";
 pub const HANDOFF_PRESERVE_PHASE_POST_IMG_VID: &str = "post_img_vid";
