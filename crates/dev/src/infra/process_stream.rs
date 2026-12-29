@@ -39,7 +39,7 @@ pub struct ProcessorStats {
     pub reported: [bool; 4],
     /// Files still awaiting a terminal outcome, when the child reported it.
     pub unprocessed: Option<usize>,
-    /// Distinguish a malformed pending count from a legacy report without it.
+    /// A malformed or conflicting inventory is distinct from a legacy missing count.
     pub unprocessed_invalid: bool,
     /// Exact current-run measurements; absence is not a zero-byte result.
     pub converted_bytes: Option<ProcessorByteTotals>,
@@ -128,6 +128,17 @@ impl ProcessorStats {
         }
     }
 
+    /// An ambiguous result must never be repaired by later lines from the same process.
+    pub fn invalidate_inventory(&mut self) {
+        *self = Self {
+            exit_code: self.exit_code,
+            stop: self.stop,
+            unprocessed_invalid: true,
+            converted_bytes_invalid: true,
+            ..Self::default()
+        };
+    }
+
     /// Only a normal early worker stop can explain a wholly absent count receipt.
     #[must_use]
     pub fn no_counts_stop_reason(&self) -> Option<&'static str> {
@@ -183,7 +194,7 @@ fn parse_stats_count(token: &str) -> Option<usize> {
     match token.parse::<usize>() {
         Ok(n) => Some(n),
         Err(err) => {
-            eprintln!("[PROCESS] stats count parse failed for {token:?}: {err}");
+            eprintln!("[PROCESS] stats count parse failed: {err}");
             None
         }
     }
@@ -290,6 +301,9 @@ pub fn ingest_stats_line(stats: &mut ProcessorStats, line: &str) {
         };
         return;
     }
+    if stats.unprocessed_invalid {
+        return;
+    }
     if let Some(payload) = text.strip_prefix("MFB_CONVERTED_BYTES=") {
         if stats.converted_bytes_invalid {
             return;
@@ -320,33 +334,33 @@ pub fn ingest_stats_line(stats: &mut ProcessorStats, line: &str) {
     }
     let parts: Vec<&str> = text.split_whitespace().collect();
     if let Some(label) = parts.first() {
-        let index = match *label {
-            "Succeeded:" => Some(0),
-            "Skipped:" => Some(1),
-            "Ignored:" => Some(2),
-            "Failed:" => Some(3),
-            _ => None,
-        };
-        if let Some(index) = index {
-            if parts.len() < 2 || !is_valid_counter_suffix(&parts[2..]) {
-                stats.reported[index] = false;
-            } else if let Some(value) = parse_stats_count(parts[1]) {
-                stats.reported[index] = true;
-                match index {
-                    0 => stats.succeeded = value,
-                    1 => stats.skipped = value,
-                    2 => stats.ignored = value,
-                    3 => stats.failed = value,
-                    _ => unreachable!(),
-                }
-            } else {
-                stats.reported[index] = false;
-            }
-        } else if *label == "Unprocessed:" {
-            stats.unprocessed = (parts.len() >= 2 && is_valid_counter_suffix(&parts[2..]))
+        let count = || {
+            (parts.len() >= 2 && is_valid_counter_suffix(&parts[2..]))
                 .then(|| parse_stats_count(parts[1]))
-                .flatten();
-            stats.unprocessed_invalid = stats.unprocessed.is_none();
+                .flatten()
+        };
+        let (index, counter) = match *label {
+            "Succeeded:" => (0, &mut stats.succeeded),
+            "Skipped:" => (1, &mut stats.skipped),
+            "Ignored:" => (2, &mut stats.ignored),
+            "Failed:" => (3, &mut stats.failed),
+            "Unprocessed:" => {
+                let pending = count();
+                if pending.is_none() || stats.unprocessed.is_some_and(|old| Some(old) != pending) {
+                    stats.invalidate_inventory();
+                } else {
+                    stats.unprocessed = pending;
+                }
+                return;
+            }
+            _ => return,
+        };
+        let value = count();
+        if stats.reported[index] && value != Some(*counter) {
+            stats.invalidate_inventory();
+        } else if let Some(value) = value {
+            *counter = value;
+            stats.reported[index] = true;
         }
     }
 }
@@ -854,6 +868,24 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conflicting_worker_counts_do_not_become_a_complete_receipt() {
+        let summary = "Succeeded: 0\nSkipped: 1\nIgnored: 0\nFailed: 0\nUnprocessed: 0";
+        let replay = parse_stats_from_output(&format!("{summary}\n{summary}"));
+        assert_eq!(replay.inventory_total(), Some(1));
+        for conflict in [
+            "Succeeded: 1",
+            "Skipped: 0",
+            "Ignored: 1",
+            "Failed: 1",
+            "Unprocessed: 1",
+        ] {
+            let stats = parse_stats_from_output(&format!("{summary}\n{conflict}\n{summary}"));
+            assert!(!stats.counts_complete(), "{conflict}");
+            assert_eq!(stats.inventory_total(), None);
+        }
+    }
 
     #[test]
     fn test_parse_stats_extracts_numbers() {

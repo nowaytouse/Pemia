@@ -1059,12 +1059,7 @@ fn reconcile_scheduled_worker_inventory(
     if accounted == Some(expected) {
         return Ok(());
     }
-    *stats = ProcessorStats {
-        exit_code: stats.exit_code,
-        unprocessed_invalid: true,
-        converted_bytes_invalid: true,
-        ..ProcessorStats::default()
-    };
+    stats.invalidate_inventory();
     match accounted {
         Some(count) => bail!(
             "{} worker reported {count} file outcomes for {expected} admitted file(s)",
