@@ -233,25 +233,46 @@ impl Destination {
         source: &FinalInputObservation,
         output: &FinalInputObservation,
     ) -> anyhow::Result<()> {
-        let _fresh = crate::common_utils::UncachedVerificationScope::new()?;
-        let work = tempfile::tempdir()?;
-        let (expected, packet) = stage(
-            source.path(),
-            source.blake3(),
-            source.metadata().len(),
-            work.path(),
-        )
-        .map_err(anyhow::Error::msg)?;
-        anyhow::ensure!(
-            expected.blake3() == output.blake3(),
-            "GIF differs from its independently reconstructed delivery"
-        );
-        self.check_metadata(source.path(), output.path())?;
-        check_sidecar(source.path(), packet.as_ref()).map_err(anyhow::Error::msg)?;
-        source.verify_unchanged()?;
-        output.verify_unchanged()?;
-        Ok(())
+        verify_reconstruction(source, output, || {
+            self.check_metadata(source.path(), output.path())
+        })
     }
+}
+
+// An incomplete GIF may be unreadable to the normal header parser. Only a
+// byte-exact reconstruction can attest the controls of such a source. This
+// content proof does not replace destination-specific custody checks.
+pub(crate) fn verify_repair_content(source: &Path, output: &Path) -> anyhow::Result<()> {
+    verify_reconstruction(
+        &FinalInputObservation::capture(source)?,
+        &FinalInputObservation::capture(output)?,
+        || Ok(()),
+    )
+}
+
+fn verify_reconstruction(
+    source: &FinalInputObservation,
+    output: &FinalInputObservation,
+    check_metadata: impl FnOnce() -> io::Result<()>,
+) -> anyhow::Result<()> {
+    let _fresh = crate::common_utils::UncachedVerificationScope::new()?;
+    let work = tempfile::tempdir()?;
+    let (expected, packet) = stage(
+        source.path(),
+        source.blake3(),
+        source.metadata().len(),
+        work.path(),
+    )
+    .map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(
+        expected.blake3() == output.blake3(),
+        "GIF differs from its independently reconstructed delivery"
+    );
+    check_metadata()?;
+    check_sidecar(source.path(), packet.as_ref()).map_err(anyhow::Error::msg)?;
+    source.verify_unchanged()?;
+    output.verify_unchanged()?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -266,6 +287,30 @@ mod tests {
     fn sample(path: &Path) -> io::Result<DiscoveredSource> {
         fs::write(path, ORIGINAL)?;
         DiscoveredSource::from_metadata(path, &fs::metadata(path)?)
+    }
+
+    #[test]
+    fn truncated_gif_requires_the_exact_control_preserving_repair() -> anyhow::Result<()> {
+        use crate::image::special_media::{require_replaceable, require_verified_replacement};
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("input.gif");
+        let output = dir.path().join("output.gif");
+        for raw in [ORIGINAL, &ORIGINAL[..ORIGINAL.len() - 1]] {
+            let mut bytes = raw.to_vec();
+            bytes.splice(19..19, *b"!\xf9\x04\x02\0\0\0\0");
+            fs::write(&source, &bytes)?;
+            assert!(require_replaceable(&source).is_err());
+            let mut repaired =
+                crate::media_meta_utils::repair_gif(&bytes).map_err(anyhow::Error::msg)?;
+            fs::write(&output, &repaired)?;
+            assert!(crate::media_meta_utils::scan_gif_headers(&output)?.waits_for_input);
+            require_verified_replacement(&source, &output)?;
+            repaired[22] &= !2;
+            fs::write(&output, &repaired)?;
+            assert!(require_verified_replacement(&source, &output).is_err());
+            assert_eq!(fs::read(&source)?, bytes);
+        }
+        Ok(())
     }
 
     #[test]

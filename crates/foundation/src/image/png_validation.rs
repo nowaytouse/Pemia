@@ -142,7 +142,7 @@ pub fn archival_hdr(path: &Path) -> Result<Option<[u8; 4]>> {
                 pixels = true;
                 false
             }
-            b"IEND" | b"pHYs" | b"tIME" => false,
+            b"IEND" | b"tIME" => false,
             _ => true,
         })
     })?;
@@ -227,7 +227,14 @@ pub(crate) fn xmp_payload<'a>(
 }
 
 /// Inspect bounded declarations without inflating IDAT, including for APNG.
-pub(crate) fn presentation_reason(path: &Path) -> Result<Option<&'static str>> {
+pub(crate) fn presentation_reason(path: &Path, pixel_jxl: bool) -> Result<Option<&'static str>> {
+    // The JXL pixel route cannot prove the declared density or aspect ratio.
+    // Exact PNG/APNG delivery still has its own container verification.
+    if pixel_jxl && has_matching_chunk(path, |kind| kind == b"pHYs")? {
+        return Ok(Some(
+            "PNG pHYs density or pixel aspect ratio is unverified in JXL. Original retained",
+        ));
+    }
     inspect_declarations(path, false)
 }
 

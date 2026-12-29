@@ -226,15 +226,25 @@ pub(super) fn verify(source: &Path, candidate: &Path) -> Result<()> {
     for (before, after) in original.iter().zip(&result) {
         match (before, after) {
             (Part::Keep(x), Part::Keep(y)) => ensure!(x == y, "APNG metadata or control changed"),
-            (Part::Repack(x), Part::Repack(y)) => ensure!(
-                x.chunks.len() == y.chunks.len()
-                    && x.chunks
-                        .iter()
-                        .zip(&y.chunks)
-                        .all(|(l, r)| l[4..x.prefix()] == r[4..y.prefix()])
-                    && x.inflate()? == y.inflate()?,
-                "APNG sequence or decoded scanlines changed"
-            ),
+            (Part::Repack(x), Part::Repack(y)) => {
+                ensure!(
+                    x.stride == y.stride
+                        && x.size == y.size
+                        && x.chunks.len() == y.chunks.len()
+                        && x.chunks
+                            .iter()
+                            .zip(&y.chunks)
+                            .all(|(l, r)| l[4..x.prefix()] == r[4..y.prefix()]),
+                    "APNG frame layout or sequence changed"
+                );
+                // Both chunk lists borrow the already parsed, immutable snapshots.
+                // Check even identical streams for invalid deflate data and filters.
+                let raw = x.inflate()?;
+                ensure!(
+                    x.chunks == y.chunks || raw == y.inflate()?,
+                    "APNG decoded scanlines changed"
+                );
+            }
             _ => anyhow::bail!("APNG chunk order changed"),
         }
     }
@@ -255,11 +265,12 @@ mod tests {
         Ok(bytes)
     }
 
-    fn frame_delay(bytes: &mut [u8], denominator: u16) -> Result<()> {
+    fn frame_delay(bytes: &mut [u8], numerator: u16, denominator: u16) -> Result<()> {
         let start = bytes
             .windows(4)
             .position(|tag| tag == b"fcTL")
             .context("Missing first frame")?;
+        bytes[start + 24..start + 26].copy_from_slice(&numerator.to_be_bytes());
         bytes[start + 26..start + 28].copy_from_slice(&denominator.to_be_bytes());
         let crc = crc32fast::hash(&bytes[start..start + 30]);
         bytes[start + 30..start + 34].copy_from_slice(&crc.to_be_bytes());
@@ -272,7 +283,7 @@ mod tests {
         let src = dir.path().join("source.png");
         let dst = dir.path().join("result.png");
         let mut original = apng_at_depth(93, 16)?;
-        frame_delay(&mut original, 120)?;
+        frame_delay(&mut original, 1, 120)?;
         original.splice(33..33, chunk(*b"gAMA", &45_455_u32.to_be_bytes())?);
         let at = original
             .windows(4)
@@ -291,10 +302,26 @@ mod tests {
         verify(&src, &dst)?;
         assert!(optimize(&src, &dst).is_err());
         assert_eq!(fs::read(&dst)?, result);
-        frame_delay(&mut result, 121)?;
+        frame_delay(&mut result, 1, 121)?;
         fs::write(&dst, result)?;
         assert!(verify(&src, &dst).is_err());
         assert_eq!(fs::read(src)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn apng_repack_rejects_different_delays_that_round_to_the_same_millisecond() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("source.png");
+        let dst = dir.path().join("output.png");
+        let mut bytes = apng_at_depth(255, 8)?;
+        frame_delay(&mut bytes, 1, 60)?;
+        fs::write(&src, &bytes)?;
+        fs::write(&dst, &bytes)?;
+        verify(&src, &dst)?;
+        frame_delay(&mut bytes, 167, 10_000)?;
+        fs::write(&dst, &bytes)?;
+        assert!(verify(&src, &dst).is_err());
         Ok(())
     }
 
@@ -322,9 +349,12 @@ mod tests {
             .context("Missing IDAT")?;
         let end = at + 4 + length(&bytes[at - 4..])?;
         bytes.splice(end + 4..end + 4, chunk(*b"IDAT", b"extra")?);
-        fs::write(&src, bytes)?;
+        fs::write(&src, &bytes)?;
         assert!(optimize(&src, &dst).is_err());
         assert!(!dst.exists());
+        fs::write(&dst, &bytes)?;
+        // Equal invalid streams still need a complete inflation and filter check.
+        assert!(verify(&src, &dst).is_err());
         Ok(())
     }
 }

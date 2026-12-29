@@ -2633,7 +2633,7 @@ fn audit_lossless_jxl_samples_for_delivery(source: &Path, output: &Path) -> std:
             return Ok(());
         }
         if format == DetectedFormat::PNG
-            && crate::image::png_validation::presentation_reason(source)?.is_some()
+            && crate::image::png_validation::presentation_reason(source, true)?.is_some()
         {
             return crate::image::special_media::require_verified_replacement(source, output)
                 .map_err(|error| {

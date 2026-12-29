@@ -34,9 +34,15 @@ fn png_header(path: &Path, source_png: bool) -> Result<(png::Info<'static>, bool
     // notably a broken deflate stream in iCCP. Absence must be proven separately.
     let mut missing = None;
     let mut saw_idat = false;
+    let mut saw_phys = false;
     foundation::image::png_validation::has_matching_chunk(path, |kind| {
         saw_idat |= kind == b"IDAT";
         missing = match kind {
+            b"pHYs" if saw_phys || saw_idat || info.pixel_dims.is_none() => Some("pHYs"),
+            b"pHYs" => {
+                saw_phys = true;
+                None
+            }
             b"iCCP" if saw_idat => Some("iCCP (after image data)"),
             b"iCCP" if info.icc_profile.is_none() => {
                 recover_icc = true;
@@ -54,7 +60,7 @@ fn png_header(path: &Path, source_png: bool) -> Result<(png::Info<'static>, bool
         missing.is_some()
     })?;
     if let Some(field) = missing {
-        anyhow::bail!("could not read declared PNG {field} color field");
+        anyhow::bail!("could not read declared PNG {field} field");
     }
     if recover_icc {
         ensure!(
@@ -262,6 +268,10 @@ impl SourceRaster {
             }
             result => result?,
         };
+        // An intermediate renderer's default DPI is not a source declaration.
+        if format != FormatKind::Png {
+            color.pixel_dims = None;
+        }
         if let Some(intent) = bmp_intent {
             color.srgb = Some(intent);
         } else if format == FormatKind::WebP {
@@ -321,6 +331,15 @@ impl SourceRaster {
         codestream_cicp: Option<[u8; 4]>,
     ) -> Result<()> {
         let source = &self.color;
+        if let Some(before) = source.pixel_dims {
+            ensure!(
+                output
+                    .pixel_dims
+                    .is_some_and(|after| (before.xppu, before.yppu, before.unit)
+                        == (after.xppu, after.yppu, after.unit)),
+                "JXL does not preserve PNG pHYs density or pixel aspect ratio"
+            );
+        }
         if let Some(profile) = source.icc_profile.as_deref() {
             ensure!(
                 !profile.is_empty()
@@ -607,6 +626,64 @@ pub fn encode_fast_lossless_jxl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn png_density_and_pixel_aspect_are_not_disposable_color_hints() -> Result<()> {
+        use foundation::image::special_media::{jxl_retention, original_only, require_replaceable};
+        use png::{PixelDimensions, Unit};
+
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("dimensions.png");
+        for (xppu, yppu, unit) in [
+            (4, 3, Unit::Unspecified),
+            (3, 4, Unit::Unspecified),
+            (1, 1, Unit::Unspecified),
+            (3780, 3780, Unit::Meter),
+            (1000, 2000, Unit::Meter),
+        ] {
+            let mut png = png::Encoder::new(File::create(&source)?, 1, 1);
+            png.set_color(png::ColorType::Rgb);
+            png.set_pixel_dims(Some(PixelDimensions { xppu, yppu, unit }));
+            let mut writer = png.write_header()?;
+            writer.write_image_data(b"RGB")?;
+            writer.finish()?;
+
+            assert!(original_only(&source)?.is_none());
+            assert!(jxl_retention(&source)?.is_some_and(|reason| reason.contains("pHYs")));
+            assert!(require_replaceable(&source).is_err());
+
+            let raster = SourceRaster::read(&source)?;
+            let mut decoded = raster.color.clone();
+            decoded.srgb = Some(png::SrgbRenderingIntent::Perceptual);
+            raster.check_color(&decoded, None, None)?;
+            for dims in [
+                None,
+                Some(PixelDimensions {
+                    xppu: xppu + 1,
+                    yppu,
+                    unit,
+                }),
+                Some(PixelDimensions {
+                    xppu,
+                    yppu: yppu + 1,
+                    unit,
+                }),
+                Some(PixelDimensions {
+                    xppu,
+                    yppu,
+                    unit: if unit == Unit::Meter {
+                        Unit::Unspecified
+                    } else {
+                        Unit::Meter
+                    },
+                }),
+            ] {
+                decoded.pixel_dims = dims;
+                assert!(raster.check_color(&decoded, None, None).is_err());
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn bgrx_proves_reserved_bytes_and_both_row_orders() -> Result<()> {

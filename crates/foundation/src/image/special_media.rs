@@ -10,6 +10,8 @@ use std::path::Path;
 pub(super) const SPATIAL: &str = "Panorama, stereo or spatial calibration cannot be verified after conversion. Original retained";
 pub(super) const HDR: &str =
     "HDR brightness or color declarations require verified HDR delivery. Original retained";
+pub(super) const GIF_INPUT: &str =
+    "GIF user input cannot be verified by a timed animation. Original retained";
 const GAIN_MAP: &str =
     "HDR gain map or tone mapping cannot be verified after conversion. Original retained";
 const AUXILIARY: &str = "Source contains depth or other auxiliary layers. Original retained";
@@ -170,13 +172,13 @@ pub fn jxl_retention(path: &Path) -> Result<Option<&'static str>> {
 }
 
 #[derive(Clone, Copy)]
-enum Protection {
+enum Protection<'a> {
     Original,
     Jxl,
-    Replacement,
+    Replacement(Option<&'a Path>),
 }
 
-fn retention(path: &Path, proof: Protection) -> Result<Option<&'static str>> {
+fn retention(path: &Path, proof: Protection<'_>) -> Result<Option<&'static str>> {
     let jxl = matches!(proof, Protection::Jxl);
     let kind = detect_true_format(path)?;
     if kind == FormatKind::Jpeg
@@ -197,6 +199,20 @@ fn retention(path: &Path, proof: Protection) -> Result<Option<&'static str>> {
         return Ok(Some(reason));
     }
     match kind {
+        FormatKind::Gif if let Protection::Replacement(destination) = proof => {
+            let protected = match crate::media_meta_utils::scan_gif_headers(path) {
+                Ok(scan) if !scan.waits_for_input => return Ok(None),
+                Ok(_) => Ok(Some(GIF_INPUT)),
+                Err(error) => Err(error.into()),
+            };
+            if let Some(output) = destination
+                && detect_true_format(output)? == FormatKind::Gif
+            {
+                crate::gif_recovery::verify_repair_content(path, output)?;
+                return Ok(None);
+            }
+            protected
+        }
         FormatKind::Jpeg => Ok(super::image_jpeg_analysis::presentation_reason(
             &read_static_probe_input(path)?,
             jxl,
@@ -209,7 +225,14 @@ fn retention(path: &Path, proof: Protection) -> Result<Option<&'static str>> {
             {
                 return Ok(Some(super::png_validation::SEPARATE_DEFAULT));
             }
-            let reason = super::png_validation::presentation_reason(path)?;
+            let pixel_jxl = match proof {
+                Protection::Original => false,
+                Protection::Replacement(Some(output)) => {
+                    detect_true_format(output)? == FormatKind::Jxl
+                }
+                Protection::Jxl | Protection::Replacement(None) => true,
+            };
+            let reason = super::png_validation::presentation_reason(path, pixel_jxl)?;
             if jxl && reason == Some(HDR) && super::png_validation::archival_hdr(path)?.is_some() {
                 return Ok(None);
             }
@@ -429,16 +452,14 @@ fn verify_with_companion(
         }
     } else {
         require_verified_replacement(source, output)?;
-        let animation = super::vid_delivery::flat_animation_playback(source)?;
-        if let Some(reason) = animation.retention() {
-            anyhow::bail!("{reason}");
-        }
-        if matches!(
-            animation,
-            super::vid_delivery::FlatAnimation::Infinite { .. }
-        ) && detect_true_format(output)? == FormatKind::Gif
+        let gif = (matches!(
+            format,
+            FormatKind::Png | FormatKind::WebP | FormatKind::Avif
+        ) && detect_true_format(output)? == FormatKind::Gif)
+            .then_some(output);
+        if let Some(reason) = super::vid_delivery::checked_flat_animation(source, gif)?.retention()
         {
-            animation.verify_gif(output)?;
+            anyhow::bail!("{reason}");
         }
     }
     Ok(ReplacementProof::Presentation)
@@ -449,7 +470,7 @@ fn verify_with_companion(
 /// Rejects a change of representation without a complete matching proof.
 pub fn require_verified_replacement(source: &Path, output: &Path) -> Result<()> {
     use super::orientation::{self, DiffTolerance, PixelDiffResult};
-    let Some(reason) = retention(source, Protection::Replacement)? else {
+    let Some(reason) = retention(source, Protection::Replacement(Some(output)))? else {
         return Ok(());
     };
     let _uncached = crate::common_utils::UncachedVerificationScope::new()?;
@@ -491,7 +512,7 @@ pub fn require_verified_replacement(source: &Path, output: &Path) -> Result<()> 
 /// Rejects replacing a protected original with a previously generated derivative.
 pub fn require_replaceable(path: &Path) -> Result<()> {
     // A changed digest alone cannot establish exact same-container repacking.
-    if let Some(reason) = retention(path, Protection::Replacement)? {
+    if let Some(reason) = retention(path, Protection::Replacement(None))? {
         anyhow::bail!("{reason}. This derivative cannot authorize delivery or source deletion");
     }
     Ok(())

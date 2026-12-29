@@ -394,6 +394,8 @@ fn gif_md5_matches(
 pub struct GifHeaderScan {
     /// A single raster cannot carry plain text, application data or interactive controls.
     pub needs_original_container: bool,
+    /// A graphic may advance on user input, independently of its delay.
+    pub waits_for_input: bool,
     pub palette_size: Option<u32>,
     pub app_extensions: Option<Vec<String>>,
     pub has_transparency: bool,
@@ -473,6 +475,7 @@ pub(crate) fn scan_gif_applications(
 
     // A non-square pixel aspect ratio also changes the displayed canvas.
     let mut needs_original_container = !matches!(buf[12], 0 | 49);
+    let mut waits_for_input = false;
     let mut app_extensions: Vec<String> = Vec::new();
     let mut has_transparency = false;
     let mut loop_count: Option<u16> = None;
@@ -544,7 +547,7 @@ pub(crate) fn scan_gif_applications(
                             ));
                         }
                         let flags = buf[pos + 3];
-                        needs_original_container |= flags & 2 != 0;
+                        waits_for_input |= flags & 2 != 0;
                         has_transparency |= flags & 1 != 0;
                         frame_delays_cs.push(u16::from_le_bytes([buf[pos + 4], buf[pos + 5]]));
                         pos += 8;
@@ -676,7 +679,8 @@ pub(crate) fn scan_gif_applications(
         )
     })?;
     Ok(GifHeaderScan {
-        needs_original_container,
+        needs_original_container: needs_original_container || waits_for_input,
+        waits_for_input,
         palette_size,
         app_extensions,
         has_transparency,

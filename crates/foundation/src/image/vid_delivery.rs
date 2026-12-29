@@ -46,7 +46,10 @@ pub(crate) fn is_animation(path: &Path, kind: FormatKind) -> Result<bool> {
 pub fn target(path: &Path, distribution: bool) -> Result<Option<Target>> {
     let kind = detect_regular_file_format(path)?;
     let animate = match kind {
-        FormatKind::Gif if distribution => crate::media_meta_utils::gif_has_displayed_motion(path)?,
+        FormatKind::Gif if distribution => {
+            !crate::media_meta_utils::scan_gif_headers(path)?.waits_for_input
+                && crate::media_meta_utils::gif_has_displayed_motion(path)?
+        }
         FormatKind::Png => {
             super::png_validation::is_apng_file(path)?
                 && super::png_validation::separate_default(path)?.is_none()
@@ -204,7 +207,11 @@ fn animation(
         return Err(KeepSource("Animation has an embedded color profile that cannot be verified after conversion. Original retained").into());
     }
     let repeats = if format == ImageFormat::Gif {
-        match crate::media_meta_utils::scan_gif_headers(path)?.loop_count {
+        let control = crate::media_meta_utils::scan_gif_headers(path)?;
+        if control.waits_for_input {
+            return Err(KeepSource(super::special_media::GIF_INPUT).into());
+        }
+        match control.loop_count {
             Some(0) => None,
             Some(n) => Some(u32::from(n)),
             None => Some(0),
@@ -284,14 +291,22 @@ impl FlatAnimation {
         Some(u32::from(u16::try_from(ticks / timescale).ok()?) * 10)
     }
 
-    pub(super) fn verify_gif(self, path: &Path) -> Result<()> {
+    fn verify_gif(self, path: &Path, source: &Timeline) -> Result<()> {
         let Self::Infinite { frames, .. } = self else {
             anyhow::bail!("Source has no verified infinite animation timeline");
         };
         let milliseconds = self.gif_delay_ms().context("Unrepresentable GIF delay")?;
-        let actual = animation(path, ImageFormat::Gif, |_, _| Ok(()))?;
+        let actual = animation(path, ImageFormat::Gif, |_, frame| {
+            // Transparent delta pixels are legal. Check the displayed canvas.
+            ensure!(
+                frame.buffer().pixels().iter().all(|p| p.0[3] == 255),
+                "GIF introduced transparency on an opaque canvas"
+            );
+            Ok(())
+        })?;
         ensure!(
-            actual.repeats.is_none()
+            source.frames.len() == frames
+                && actual.repeats.is_none()
                 && actual.frames.len() == frames
                 && actual
                     .frames
@@ -299,6 +314,20 @@ impl FlatAnimation {
                     .all(|f| f.delay.at(1000) == Some(milliseconds)),
             "GIF frame count, timing or repetitions differ from source"
         );
+        // Palette quantization can change pixels. An exact copy of a different
+        // source frame is positive evidence of a displaced or lost image.
+        let originals: std::collections::HashSet<_> =
+            source.frames.iter().map(|f| f.digest).collect();
+        for (before, after) in source.frames.iter().zip(&actual.frames) {
+            ensure!(
+                (before.width, before.height) == (after.width, after.height),
+                "GIF canvas dimensions changed"
+            );
+            ensure!(
+                before.digest == after.digest || !originals.contains(&after.digest),
+                "GIF substituted another source frame"
+            );
+        }
         Ok(())
     }
 }
@@ -315,6 +344,10 @@ pub fn flat_animation_retention(path: &Path) -> Result<Option<&'static str>> {
 /// # Errors
 /// Returns an error on unreadable media or an incomplete frame sequence.
 pub fn flat_animation_playback(path: &Path) -> Result<FlatAnimation> {
+    checked_flat_animation(path, None)
+}
+
+pub(super) fn checked_flat_animation(path: &Path, gif: Option<&Path>) -> Result<FlatAnimation> {
     let format = match detect_regular_file_format(path)? {
         FormatKind::Png if super::png_validation::is_apng_file(path)? => ImageFormat::Png,
         FormatKind::WebP if crate::image_formats::webp::is_animated(path)? => ImageFormat::WebP,
@@ -325,7 +358,14 @@ pub fn flat_animation_playback(path: &Path) -> Result<FlatAnimation> {
             )?
             .0 =>
         {
-            return flat_avif_playback(&avif_info(path)?);
+            let playback = flat_avif_playback(&avif_info(path)?)?;
+            if let Some(output) = gif
+                && matches!(playback, FlatAnimation::Infinite { .. })
+            {
+                let work = tempfile::tempdir()?;
+                playback.verify_gif(output, &avif_timeline(path, work.path(), false)?)?;
+            }
+            return Ok(playback);
         }
         _ => return Ok(FlatAnimation::Other),
     };
@@ -361,11 +401,15 @@ pub fn flat_animation_playback(path: &Path) -> Result<FlatAnimation> {
             "Animation has variable frame durations. Original retained",
         ));
     }
-    Ok(FlatAnimation::Infinite {
+    let playback = FlatAnimation::Infinite {
         frames: timeline.frames.len(),
         frame_ticks: delay.ticks,
         timescale: delay.scale,
-    })
+    };
+    if let Some(output) = gif {
+        playback.verify_gif(output, &timeline)?;
+    }
+    Ok(playback)
 }
 
 fn png_frame(root: &Path, index: usize) -> PathBuf {
@@ -1842,6 +1886,89 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn flat_gif_delivery_rechecks_composited_canvas_and_frame_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("source.png");
+        let output = dir.path().join("delivery.gif");
+        fs::write(&input, apng_with_default(255, 8, None, 0)?)?;
+        let red = [255, 0, 0, 255];
+        let blue = [0, 64, 200, 255];
+        for (width, colors, accept) in [
+            (64, [red, blue], true),
+            (64, [[254, 1, 1, 255], [0, 65, 200, 255]], true),
+            (32, [red, blue], false),
+            (64, [blue, red], false),
+            (64, [[0; 4], blue], false),
+        ] {
+            let mut gif = GifEncoder::new(fs::File::create(&output)?);
+            gif.set_repeat(Repeat::Infinite)?;
+            for color in colors {
+                gif.encode_frame(image::Frame::from_parts(
+                    image::RgbaImage::from_pixel(width, 64, image::Rgba(color)),
+                    0,
+                    0,
+                    image::Delay::from_millis(70),
+                ))?;
+            }
+            drop(gif);
+            assert_eq!(
+                super::super::special_media::verify_delivery(&input, &output, false).is_ok(),
+                accept,
+                "{width} x 64, {colors:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gif_user_input_is_not_a_timed_frame() -> Result<()> {
+        use super::super::special_media;
+        let work = tempfile::tempdir()?;
+        let png = work.path().join("source.png");
+        fs::write(&png, apng_with_default(255, 8, None, 0)?)?;
+        let plain = work.path().join("timed.gif");
+        let mut bytes = Vec::new();
+        {
+            let mut gif = GifEncoder::new(&mut bytes);
+            gif.set_repeat(Repeat::Infinite)?;
+            for color in [[255, 0, 0, 255], [0, 64, 200, 255]] {
+                gif.encode_frame(image::Frame::from_parts(
+                    image::RgbaImage::from_pixel(64, 64, image::Rgba(color)),
+                    0,
+                    0,
+                    image::Delay::from_millis(70),
+                ))?;
+            }
+        }
+        fs::write(&plain, &bytes)?;
+        assert_eq!(target(&plain, true)?, Some(Target::Avif));
+        special_media::verify_delivery(&png, &plain, false)?;
+        let interactive = work.path().join("wait.gif");
+        let controls: Vec<_> = bytes
+            .windows(3)
+            .enumerate()
+            .filter_map(|(index, w)| (w == b"\x21\xf9\x04").then_some(index))
+            .collect();
+        assert_eq!(controls.len(), 2);
+        for index in controls {
+            let mut altered = bytes.clone();
+            altered[index + 3] |= 2;
+            fs::write(&interactive, &altered)?;
+            assert!(
+                crate::media_meta_utils::scan_gif_headers(&interactive)?.needs_original_container
+            );
+            assert!(special_media::verify_delivery(&png, &interactive, false).is_err());
+            assert!(target(&interactive, true)?.is_none());
+            let output = work.path().join("result.avif");
+            assert!(!deliver_local(&interactive, &output, Target::Avif)?);
+            assert!(!output.exists());
+            assert!(special_media::require_verified_replacement(&interactive, &png).is_err());
+            assert_eq!(fs::read(&interactive)?, altered);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn flat_animation_preserves_alpha_finite_loops_and_variable_delays() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let input = dir.path().join("input");
@@ -1875,7 +2002,10 @@ pub(super) mod tests {
                 ))?;
             }
             drop(gif);
-            assert_eq!(playback.verify_gif(&output).is_ok(), expected);
+            assert_eq!(
+                checked_flat_animation(&input, Some(&output)).is_ok(),
+                expected
+            );
         }
         let fractional = FlatAnimation::Infinite {
             frames: 2,
