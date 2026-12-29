@@ -1065,17 +1065,22 @@ pub mod gif {
 pub(super) mod heif_items {
     use std::collections::{HashMap, HashSet};
 
-    fn unique_child(mut data: &[u8], kind: [u8; 4]) -> Option<&[u8]> {
+    fn unique_child(data: &[u8], kind: [u8; 4]) -> Option<&[u8]> {
+        optional_child(data, kind).ok()?
+    }
+
+    // An omitted optional box is distinct from conflicting duplicates.
+    fn optional_child(mut data: &[u8], kind: [u8; 4]) -> Result<Option<&[u8]>, ()> {
         let mut found = None;
         while !data.is_empty() {
             // A malformed trailing sibling cannot prove a unique association.
-            let (tag, payload, next) = crate::common_utils::parse_isobmff_box(data, 0)?;
+            let (tag, payload, next) = crate::common_utils::parse_isobmff_box(data, 0).ok_or(())?;
             data = &data[next..];
             if tag == kind && found.replace(payload).is_some() {
-                return None;
+                return Err(());
             }
         }
-        found
+        Ok(found)
     }
 
     fn read_item_id(data: &mut &[u8], wide: bool) -> Option<u32> {
@@ -1225,6 +1230,14 @@ pub(super) mod heif_items {
         meta: &[u8],
         media: &[std::ops::Range<u64>],
     ) -> Option<u64> {
+        coded_extents(meta, media, |_, _, _, _| Some(()))
+    }
+
+    fn coded_extents(
+        meta: &[u8],
+        media: &[std::ops::Range<u64>],
+        mut visit: impl FnMut(u32, u64, u64, u64) -> Option<()>,
+    ) -> Option<u64> {
         fn number(bytes: &mut &[u8], width: u8) -> Option<u64> {
             if !matches!(width, 0 | 2 | 4 | 8) {
                 return None;
@@ -1300,6 +1313,7 @@ pub(super) mod heif_items {
                 }
                 extents.push((method, offset, end));
                 if coded {
+                    visit(id, method, offset, length)?;
                     bytes = bytes.checked_add(length)?;
                 }
             }
@@ -1309,6 +1323,180 @@ pub(super) mod heif_items {
             .windows(2)
             .all(|pair| pair[0].0 != pair[1].0 || pair[0].2 <= pair[1].1);
         (disjoint && loc.is_empty() && wanted.is_empty() && bytes > 0).then_some(bytes)
+    }
+
+    // A player can apply movie and track matrices that the AVIF raster
+    // decoder never reports. Return the fields after an identity matrix.
+    fn untransformed_header(parent: &[u8], kind: [u8; 4]) -> Option<&[u8]> {
+        let bytes = unique_child(parent, kind)?;
+        let offset = match (&kind, *bytes.first()?, bytes.len()) {
+            (b"mvhd", 0, 100) => 36,
+            (b"mvhd", 1, 112) => 48,
+            (b"tkhd", 0, 84) => 40,
+            (b"tkhd", 1, 96) => 52,
+            _ => return None,
+        };
+        bytes[offset..].strip_prefix(&crate::common_utils::ISOBMFF_IDENTITY_MATRIX)
+    }
+
+    // The cover is a HEIF item. The sequence is a separate track, even if
+    // their numeric IDs coincide. Match byte ranges, including auxiliary alpha.
+    pub(in crate::image) fn primary_starts_sequence(data: &[u8]) -> Option<()> {
+        let meta = unique_child(data, *b"meta")?.strip_prefix(&[0; 4])?;
+        let primary = primary_id(meta)?;
+        let mut movie = unique_child(data, *b"moov")?;
+        untransformed_header(movie, *b"mvhd")?;
+        let mut media = Vec::new();
+        let mut pos = 0;
+        while pos < data.len() {
+            let (kind, payload, next) = crate::common_utils::parse_isobmff_box(data, pos)?;
+            if kind == *b"mdat" {
+                if media.len() >= usize::try_from(crate::constants::MAX_AVIF_BOXES).ok()? {
+                    return None;
+                }
+                media.push(u64::try_from(next - payload.len()).ok()?..u64::try_from(next).ok()?);
+            }
+            pos = next;
+        }
+        let mut planes = [None, None];
+        coded_extents(meta, &media, |id, method, offset, length| {
+            let plane = &mut planes[usize::from(id != primary)];
+            (method == 0 && plane.replace((id, offset, length)).is_none()).then_some(())
+        })?;
+        planes[0]?;
+        while !movie.is_empty() {
+            let (tag, track, next) = crate::common_utils::parse_isobmff_box(movie, 0)?;
+            movie = &movie[next..];
+            if tag != *b"trak" {
+                continue;
+            }
+            // AVIF loop edits start at media time zero. A cut may instead
+            // present a later sample first, which is outside this proof.
+            if let Some(edits) = optional_child(track, *b"edts").ok()? {
+                let list = unique_child(edits, *b"elst")?;
+                let width = match list.first()? {
+                    0 => 4,
+                    1 => 8,
+                    _ => return None,
+                };
+                if !matches!(list.get(1..4)?, [0, 0, 0 | 1])
+                    || list.get(4..8)? != 1_u32.to_be_bytes()
+                    || list.get(8 + width..8 + 2 * width)?.iter().any(|&v| v != 0)
+                    || list.get(8 + 2 * width..)? != [0, 1, 0, 0]
+                {
+                    return None;
+                }
+            }
+            let stream = unique_child(track, *b"mdia")?;
+            let index = match unique_child(stream, *b"hdlr")?.get(8..12)? {
+                b"pict" | b"vide" => 0,
+                b"auxv" => 1,
+                _ => return None,
+            };
+            let table = unique_child(unique_child(stream, *b"minf")?, *b"stbl")?;
+            let (id, offset, length) = planes[index].take()?;
+            if (offset, length) != first_sample(table)? {
+                return None;
+            }
+            let display = untransformed_header(track, *b"tkhd")?;
+            matches_sample_description(meta, id, table, display)?;
+        }
+        (planes == [None, None]).then_some(())
+    }
+
+    // A still can rotate, crop or recolor bytes that the animation displays
+    // unchanged. Check only properties associated with this item, never stray
+    // records belonging to other pictures or thumbnails.
+    fn matches_sample_description(
+        meta: &[u8],
+        id: u32,
+        table: &[u8],
+        display: &[u8],
+    ) -> Option<()> {
+        let entries = unique_child(table, *b"stsd")?.strip_prefix(&[0, 0, 0, 0, 0, 0, 0, 1])?;
+        let sample = unique_child(entries, *b"av01")?;
+        let properties = sample.get(78..)?; // ISO VisualSampleEntry
+        // Track dimensions are 16.16. The sample entry uses whole pixels.
+        if display != [sample[24], sample[25], 0, 0, sample[26], sample[27], 0, 0] {
+            return None;
+        }
+        let mut codec = Some(unique_child(properties, *b"av1C")?);
+        let mut color = optional_child(properties, *b"colr").ok()?;
+        let mut extent = [0_u8; 12]; // ImageSpatialExtentsProperty uses u32 dimensions.
+        extent[6..8].copy_from_slice(&sample[24..26]);
+        extent[10..12].copy_from_slice(&sample[26..28]);
+        let mut size = Some(extent.as_slice());
+        visit_properties(
+            meta,
+            |candidate| candidate == id,
+            |_, values| {
+                for &(_, kind, bytes) in values {
+                    match &kind {
+                        b"av1C" if codec.take()? != bytes => return None,
+                        b"colr" if color.take()? != bytes => return None,
+                        b"ispe" if size.take()? != bytes => return None,
+                        b"irot" | b"imir" | b"clap" => return None,
+                        b"pasp"
+                            if bytes.len() != 8
+                                || bytes[..4] == [0; 4]
+                                || bytes[..4] != bytes[4..] =>
+                        {
+                            return None;
+                        }
+                        _ => (),
+                    }
+                }
+                Some(())
+            },
+        )?;
+        (size.is_none() && codec.is_none() && color.is_none()).then_some(())
+    }
+
+    fn first_sample(table: &[u8]) -> Option<(u64, u64)> {
+        fn word(bytes: &[u8], start: usize) -> Option<u32> {
+            Some(u32::from_be_bytes(
+                bytes.get(start..start + 4)?.try_into().ok()?,
+            ))
+        }
+        let (offsets, width) = match (
+            optional_child(table, *b"stco").ok()?,
+            optional_child(table, *b"co64").ok()?,
+        ) {
+            (Some(short), None) => (short, 4_usize),
+            (None, Some(long)) => (long, 8),
+            _ => return None,
+        };
+        let table_len = offsets.strip_prefix(&[0; 4])?.get(4..)?.len();
+        let chunks = usize::try_from(word(offsets, 4)?).ok()?;
+        if chunks == 0 || chunks.checked_mul(width)? != table_len {
+            return None;
+        }
+        let offset = if width == 4 {
+            u64::from(word(offsets, 8)?)
+        } else {
+            u64::from_be_bytes(offsets.get(8..16)?.try_into().ok()?)
+        };
+        let mapping = unique_child(table, *b"stsc")?.strip_prefix(&[0; 4])?;
+        let runs = usize::try_from(word(mapping, 0)?).ok()?;
+        if runs == 0
+            || runs > chunks
+            || mapping.get(4..)?.len() != runs.checked_mul(12)?
+            || word(mapping, 4)? != 1
+            || word(mapping, 8)? == 0
+            || word(mapping, 12)? != 1
+            || optional_child(table, *b"ctts").ok()?.is_some()
+            || optional_child(table, *b"stz2").ok()?.is_some()
+        {
+            return None;
+        }
+        let sizes = unique_child(table, *b"stsz")?.strip_prefix(&[0; 4])?;
+        let count = usize::try_from(word(sizes, 4)?).ok()?;
+        let len = match word(sizes, 0)? {
+            0 if sizes.len().checked_sub(8)? == count.checked_mul(4)? => word(sizes, 8)?,
+            fixed if sizes.len() == 8 => fixed,
+            _ => return None,
+        };
+        (len > 0 && count > 0).then_some((offset, u64::from(len)))
     }
 
     fn coded_image_items(meta: &[u8], primary: u32, coded: [u8; 4]) -> Option<HashSet<u32>> {
@@ -1363,22 +1551,13 @@ pub(super) mod heif_items {
         primary_codec(data, codec).map(|(property, _)| property)
     }
 
-    // Require exactly one matching association for each contributing item.
-    // Extra configurations belonging to thumbnails do not affect the verdict.
-    pub(in crate::image) fn primary_codec(
-        data: &[u8],
-        codec: [u8; 4],
-    ) -> Option<(&[u8], Vec<u32>)> {
-        let meta = unique_child(data, *b"meta")?.strip_prefix(&[0; 4])?;
-        let primary = primary_id(meta)?;
-        let item_type = match &codec {
-            b"hvcC" => *b"hvc1",
-            b"av1C" => *b"av01",
-            _ => return None,
-        };
-        let mut wanted = coded_image_items(meta, primary, item_type)?;
-        let grid = !wanted.contains(&primary);
-        let mut tiles = Vec::new();
+    type ItemProperty<'a> = (usize, [u8; 4], &'a [u8]);
+
+    fn visit_properties<'a>(
+        meta: &'a [u8],
+        mut select: impl FnMut(u32) -> bool,
+        mut visit: impl FnMut(u32, &[ItemProperty<'a>]) -> Option<()>,
+    ) -> Option<()> {
         let properties = unique_child(meta, *b"iprp")?;
         let mut ipco = unique_child(properties, *b"ipco")?;
         let mut records = Vec::new();
@@ -1398,8 +1577,7 @@ pub(super) mod heif_items {
         if rows > 4096 {
             return None;
         }
-        let mut common = None;
-        let mut checked = HashSet::new();
+        let mut values = Vec::new();
         let mut seen = HashSet::new();
         for _ in 0..rows {
             let id = read_item_id(&mut ipma, version == 1)?;
@@ -1409,11 +1587,10 @@ pub(super) mod heif_items {
             if !seen.insert(id) {
                 return None;
             }
-            // A derived grid cannot supply a codec property on behalf of its tiles.
-            if !(wanted.remove(&id) || grid && id == primary) {
+            if !select(id) {
                 continue;
             }
-            let mut item_codec = None;
+            values.clear();
             for entry in entries.chunks_exact(width) {
                 let index = match *entry {
                     [n] => usize::from(n & 0x7f),
@@ -1424,32 +1601,68 @@ pub(super) mod heif_items {
                     continue;
                 }
                 let (kind, bytes) = *records.get(index - 1)?;
-                if kind == codec {
-                    if item_codec.replace((index, bytes)).is_some() {
+                values.push((index, kind, bytes));
+            }
+            visit(id, &values)?;
+        }
+        ipma.is_empty().then_some(())
+    }
+
+    // Require exactly one matching association for each contributing item.
+    // Extra configurations belonging to thumbnails do not affect the verdict.
+    pub(in crate::image) fn primary_codec(
+        data: &[u8],
+        codec: [u8; 4],
+    ) -> Option<(&[u8], Vec<u32>)> {
+        let meta = unique_child(data, *b"meta")?.strip_prefix(&[0; 4])?;
+        let primary = primary_id(meta)?;
+        let item_type = match &codec {
+            b"hvcC" => *b"hvc1",
+            b"av1C" => *b"av01",
+            _ => return None,
+        };
+        let mut wanted = coded_image_items(meta, primary, item_type)?;
+        let grid = !wanted.contains(&primary);
+        let mut tiles = Vec::new();
+        let mut common = None;
+        let mut checked = HashSet::new();
+        // A derived grid cannot supply a codec property on behalf of its tiles.
+        visit_properties(
+            meta,
+            |id| wanted.remove(&id) || grid && id == primary,
+            |id, values| {
+                let mut item_codec = None;
+                for &(index, kind, bytes) in values {
+                    if kind == codec {
+                        if item_codec.replace((index, bytes)).is_some() {
+                            return None;
+                        }
+                    } else if matches!(&kind, b"hvcC" | b"av1C" | b"vvcC" | b"avcC" | b"uncC") {
+                        // Do not choose one of two conflicting codec descriptions.
                         return None;
                     }
-                } else if matches!(&kind, b"hvcC" | b"av1C" | b"vvcC" | b"avcC" | b"uncC") {
-                    // Do not choose one of two conflicting codec descriptions.
+                }
+                if grid && id == primary {
+                    if item_codec.is_some() {
+                        return None;
+                    }
+                    return Some(());
+                }
+                if grid {
+                    tiles.push(id);
+                }
+                // Separate property indices can describe identical tiles. Compare
+                // each distinct payload once, even when the same index is reused.
+                let (index, bytes) = item_codec?;
+                if checked.insert(index)
+                    && common.replace(bytes).is_some_and(|prior| prior != bytes)
+                {
                     return None;
                 }
-            }
-            if grid && id == primary {
-                if item_codec.is_some() {
-                    return None;
-                }
-                continue;
-            }
-            if grid {
-                tiles.push(id);
-            }
-            // Separate property indices can describe identical tiles. Compare
-            // each distinct payload once, even when the same index is reused.
-            let (index, bytes) = item_codec?;
-            if checked.insert(index) && common.replace(bytes).is_some_and(|prior| prior != bytes) {
-                return None;
-            }
-        }
-        if !wanted.is_empty() || !ipma.is_empty() {
+                Some(())
+            },
+        )?;
+        if !wanted.is_empty() {
             return None;
         }
         Some((common?, tiles))

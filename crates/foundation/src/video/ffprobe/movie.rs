@@ -126,10 +126,7 @@ impl TrackAtoms {
             return Ok(None);
         };
         // Both movie and track transforms must be identity in QuickTime fixed point.
-        let mut identity = [0; 36];
-        identity[1] = 1;
-        identity[17] = 1;
-        identity[32] = 64;
+        let identity = crate::common_utils::ISOBMFF_IDENTITY_MATRIX;
         let raw = u32::from(width) << 16;
         let h = u32::from(height) << 16;
         if width == 0

@@ -69,7 +69,7 @@ pub fn target(path: &Path, distribution: bool) -> Result<Option<Target>> {
             if animated && distribution {
                 return Ok(Some(Target::ExistingAvif));
             }
-            animated
+            animated && super::special_media::original_only(path)?.is_none()
         }
         FormatKind::Mov | FormatKind::Mp4
             if distribution && crate::ffprobe::validate_hvc1_video(path)?.is_some() =>
@@ -339,6 +339,9 @@ pub(super) fn checked_flat_animation(path: &Path, gif: Option<&Path>) -> Result<
             )?
             .0 =>
         {
+            if let Some(reason) = super::special_media::original_only(path)? {
+                return Ok(FlatAnimation::Retain(reason));
+            }
             let playback = flat_avif_playback(&avif_info(path)?)?;
             if let Some(output) = gif
                 && matches!(playback, FlatAnimation::Infinite { .. })
@@ -501,6 +504,9 @@ fn verify_animation(expected: &Timeline, output: &Path, target: Target, work: &P
             "GIF playback differs from source"
         );
         return Ok(());
+    }
+    if let Some(reason) = super::special_media::original_only(output)? {
+        return Err(KeepSource(reason).into());
     }
     let actual = avif_timeline(output, work, false)?;
     ensure!(

@@ -640,6 +640,15 @@ pub fn find_all_box_data_recursive(data: &[u8], box_type: [u8; 4]) -> Vec<&[u8]>
     }
 }
 
+// ISO BMFF uses 16.16 for a and d, and 2.30 for w.
+pub(crate) const ISOBMFF_IDENTITY_MATRIX: [u8; 36] = {
+    let mut bytes = [0; 36];
+    bytes[1] = 1;
+    bytes[17] = 1;
+    bytes[32] = 64;
+    bytes
+};
+
 pub(crate) fn parse_isobmff_box(data: &[u8], pos: usize) -> Option<([u8; 4], &[u8], usize)> {
     if data.len().checked_sub(pos)? < 8 {
         return None;

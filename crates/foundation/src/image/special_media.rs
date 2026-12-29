@@ -245,7 +245,18 @@ fn retention(path: &Path, proof: Protection<'_>) -> Result<Option<&'static str>>
             Ok(super::image_formats::webp::xmp_reason(&bytes)?)
         }
         FormatKind::Heic | FormatKind::Heif | FormatKind::Avif => {
-            heif_reason(&read_static_probe_input(path)?)
+            let data = read_static_probe_input(path)?;
+            let reason = heif_reason(&data)?;
+            if reason.is_none()
+                && kind == FormatKind::Avif
+                && crate::common_utils::find_any_box_recursive(&data, *b"moov")
+                && super::image_formats::heif_items::primary_starts_sequence(&data).is_none()
+            {
+                return Ok(Some(
+                    "AVIF primary image or its display properties differ from playback or are unverified. Original retained",
+                ));
+            }
+            Ok(reason)
         }
         FormatKind::Jxl => jxl_reason(path),
         FormatKind::Tiff | FormatKind::Ico => {
@@ -716,6 +727,95 @@ mod tests {
     fn boxed(tag: &[u8], payload: &[u8]) -> Vec<u8> {
         let size = u32::try_from(payload.len() + 8).unwrap();
         [&size.to_be_bytes()[..], tag, payload].concat()
+    }
+
+    #[test]
+    fn avif_cover_must_reference_the_first_coded_sample() {
+        use crate::image::image_formats::heif_items::primary_starts_sequence;
+        let movie = |item_start: u32, item_length: u32, wide: bool| {
+            // Two identical payloads, so even comparing pixels cannot prove
+            // that the primary item and the timed first sample share a role.
+            let mut items = vec![0, 0, 0, 0, 0, 1];
+            items.extend(boxed(b"infe", b"\x02\0\0\0\0\x01\0\0av01\0"));
+            let mut locations = vec![0, 0, 0, 0, 0x44, 0, 0, 1, 0, 1, 0, 0, 0, 1];
+            locations.extend(item_start.to_be_bytes());
+            locations.extend(item_length.to_be_bytes());
+            let mut meta = vec![0; 4];
+            meta.extend(boxed(b"pitm", &[0, 0, 0, 0, 0, 1]));
+            meta.extend(boxed(b"iinf", &items));
+            meta.extend(boxed(b"iloc", &locations));
+            let config = boxed(b"av1C", &[129, 32, 0, 0]);
+            let mut props = boxed(b"ispe", &[0, 0, 0, 0, 0, 0, 0, 32, 0, 0, 0, 24]);
+            props.extend_from_slice(&config);
+            props.extend(boxed(b"irot", &[1]));
+            let mut associations = boxed(b"ipco", &props);
+            // Property 3 is unused until the rotation negative control below.
+            associations.extend(boxed(b"ipma", &[0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 3, 1, 2, 0]));
+            meta.extend(boxed(b"iprp", &associations));
+            let mut offsets = vec![0, 0, 0, 0, 0, 0, 0, 1];
+            if wide {
+                offsets.extend([0; 4]);
+            }
+            offsets.extend(8_u32.to_be_bytes());
+            let mut table = boxed(if wide { b"co64" } else { b"stco" }, &offsets);
+            table.extend(boxed(b"stsz", &[0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 2]));
+            table.extend(boxed(
+                b"stsc",
+                &[0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 1],
+            ));
+            let mut entry = vec![0; 78];
+            entry[24..28].copy_from_slice(&[0, 32, 0, 24]);
+            entry.extend(config);
+            let mut descriptions = vec![0, 0, 0, 0, 0, 0, 0, 1];
+            descriptions.extend(boxed(b"av01", &entry));
+            table.extend(boxed(b"stsd", &descriptions));
+            let mut media = boxed(b"hdlr", b"\0\0\0\0\0\0\0\0pict");
+            media.extend(boxed(b"minf", &boxed(b"stbl", &table)));
+            // v1 expands both timestamps and the duration by four bytes each.
+            let extra = usize::from(wide) * 12;
+            let mut mvhd = vec![0; 100 + extra];
+            let mut tkhd = vec![0; 84 + extra];
+            for (header, start) in [(&mut mvhd, 36 + extra), (&mut tkhd, 40 + extra)] {
+                header[0] = u8::from(wide);
+                header[start + 1] = 1;
+                header[start + 17] = 1;
+                header[start + 32] = 64;
+            }
+            tkhd[76 + extra..].copy_from_slice(&[0, 32, 0, 0, 0, 24, 0, 0]);
+            let mut track = boxed(b"tkhd", &tkhd);
+            track.extend(boxed(b"mdia", &media));
+            let mut movie = boxed(b"mvhd", &mvhd);
+            movie.extend(boxed(b"trak", &track));
+            [
+                boxed(b"mdat", b"abcdabcd"),
+                boxed(b"meta", &meta),
+                boxed(b"moov", &movie),
+            ]
+            .concat()
+        };
+        for wide in [false, true] {
+            let sample = movie(8, 4, wide);
+            assert!(primary_starts_sequence(&sample).is_some());
+            let extra = usize::from(wide) * 12;
+            for (kind, byte, replacement) in [
+                (b"mvhd", 37 + extra, 0),
+                (b"tkhd", 41 + extra, 0),
+                (b"tkhd", 77 + extra, 64),
+                (b"tkhd", 0, 2),
+                (b"ipma", 13, 3),
+                (b"ispe", 7, 31),
+                (b"av1C", 1, 33),
+                (b"stsc", 11, 2),
+            ] {
+                let mut altered = sample.clone();
+                let payload = altered.windows(4).position(|tag| tag == kind).unwrap() + 4;
+                altered[payload + byte] = replacement;
+                assert!(primary_starts_sequence(&altered).is_none());
+            }
+            for (start, length) in [(12, 4), (8, 3), (9, 4), (0, 4), (8, 0), (u32::MAX, 4)] {
+                assert!(primary_starts_sequence(&movie(start, length, wide)).is_none());
+            }
+        }
     }
 
     #[test]
