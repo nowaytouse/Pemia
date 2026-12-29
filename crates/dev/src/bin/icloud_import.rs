@@ -570,11 +570,10 @@ mod tests {
 
     #[test]
     fn test_lock_path_uses_mfb_home_root() {
-        // SAFETY: single-threaded test setup.
-        unsafe { std::env::set_var("MFB_HOME_ROOT", "/tmp/mfb_test") };
-        let p = lock_path();
-        assert!(p.to_string_lossy().contains("mfb_test"));
-        assert_eq!(p.file_name().unwrap(), "photos_import.lock");
+        let root = tempfile::tempdir().unwrap();
+        let _root =
+            foundation::common_utils::EnvGuard::set("MFB_HOME_ROOT", root.path().to_str().unwrap());
+        assert_eq!(lock_path(), root.path().join("locks/photos_import.lock"));
     }
 
     #[test]

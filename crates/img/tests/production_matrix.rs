@@ -264,9 +264,10 @@ fn tiff_archive_retains_compound_and_associated_alpha_sources() -> Result<()> {
 fn isolate_conversion_tools(command: &mut Command, root: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    // Unlike GNU true, this no-op has no --version output on either platform.
-    let no_op = root.join("versionless-conversion-tool");
-    fs::write(&no_op, "#!/bin/sh\nexit 0\n")?;
+    // A successful ExifTool with empty stdout is a failed metadata audit,
+    // not an absent tool. Report unavailability for every invocation.
+    let no_op = root.join("unavailable-conversion-tool");
+    fs::write(&no_op, "#!/bin/sh\nexit 127\n")?;
     fs::set_permissions(&no_op, fs::Permissions::from_mode(0o700))?;
     for tool in ["CJXL", "DJXL", "EXIFTOOL", "FFMPEG"] {
         command.env(format!("MFB_TOOL_{tool}"), &no_op);
@@ -289,7 +290,7 @@ fn verify_original_archive_cli(source: &Path, root: &Path) -> Result<()> {
     let sidecar = source.with_extension("xmp");
     fs::write(&sidecar, MATRIX_XMP)?;
     let mut command = Command::new(env!("CARGO_BIN_EXE_img"));
-    // Native custody needs no codec or metadata rewrite. A versionless no-op
+    // Native custody needs no codec or metadata rewrite. A failing stub
     // executable prevents host tool installations from hiding a codec preflight.
     #[cfg(unix)]
     isolate_conversion_tools(&mut command, root)?;
@@ -470,15 +471,22 @@ fn provenance_png_and_cursor_use_byte_preserving_archive_delivery() -> Result<()
     Ok(())
 }
 
+// Allow enough image data for jbrd and sidecar overhead. Even --force
+// cannot publish a larger archive. Avoid a random outcome from plasma.
+const JPEG_FIXTURE: [&str; 7] = [
+    "-seed",
+    "4271",
+    "-size",
+    "384x256",
+    "plasma:fractal",
+    "-quality",
+    "82",
+];
+
 fn write_jpeg_variant(path: &Path, variant: &str) -> Result<()> {
     let magick = tool_path("magick")?;
     let mut command = Command::new(magick);
-    command
-        .arg("-size")
-        .arg("96x64")
-        .arg("plasma:fractal")
-        .arg("-quality")
-        .arg("82");
+    command.args(JPEG_FIXTURE);
     match variant {
         "baseline" => {
             command.arg("-interlace").arg("none");
@@ -978,7 +986,7 @@ fn jpeg_metadata_matrix_preserves_xmp_and_icc_without_breaking_jbrd() -> Result<
     let source = input_root.join("with-icc.jpg");
     let mut command = Command::new(tool_path("magick")?);
     command
-        .args(["-size", "96x64", "plasma:fractal", "-quality", "82"])
+        .args(JPEG_FIXTURE)
         .arg("-profile")
         .arg(profile)
         .arg(&source);
@@ -1084,6 +1092,20 @@ fn float32_display_p3_tiff_to_jxl_preserves_samples_icc_and_xmp() -> Result<()> 
         options.flags.set(ConvertFlags::ULTIMATE, true);
         let conversion = convert_to_jxl(&source, &options, 0.0, None);
         let result = match conversion {
+            // A float TIFF needs native custody until the delivery verifier can
+            // prove its full sample range. Retain the precision checks below for
+            // any future encoder path which actually accepts these inputs.
+            Err(error)
+                if error
+                    .to_string()
+                    .contains("TIFF sample, channel or directory semantics") =>
+            {
+                ensure!(foundation::image_formats::original_archive_reason(&source)?.is_some());
+                ensure!(fs::read(&source)? == source_before && fs::read(&sidecar)? == MATRIX_XMP);
+                ensure!(fs::read_dir(&output_root)?.next().is_none());
+                verify_original_archive_cli(&source, root.path())?;
+                continue;
+            }
             // Some libjxl versions reject valid negative float32 samples. Preserve
             // them unchanged on failure; a supporting encoder must pass exact proof.
             Err(error) if negative => {
@@ -1518,18 +1540,31 @@ fn add_avif_lossless_fixture(
     Ok(())
 }
 
+// Keep the positive pixel/XMP cases independent of PNG encoder compression.
+// The small-file rejection contract is checked separately below.
+fn uncompressed_png(path: &Path) -> Result<image::codecs::png::PngEncoder<fs::File>> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    Ok(PngEncoder::new_with_quality(
+        fs::File::create(path)?,
+        CompressionType::Uncompressed,
+        FilterType::NoFilter,
+    ))
+}
+
 fn create_lossless_raster_fixtures(root: &Path) -> Result<Vec<(PathBuf, FormatKind)>> {
     let fixture_root = root.join("lossless-input");
     fs::create_dir_all(&fixture_root)?;
     let png = fixture_root.join("pattern.png");
-    image::RgbImage::from_fn(96, 64, |x, y| {
+    // A linear ramp compresses to under 100 bytes in WebP, smaller than
+    // the XMP alone. Use a reproducible non-linear input for this matrix.
+    image::RgbImage::from_fn(192, 128, |x, y| {
         image::Rgb([
-            (x * 5 + y * 3).to_le_bytes()[0],
+            (x * y).to_le_bytes()[0],
             (x * 7 + y * 11).to_le_bytes()[0],
-            (x * 13 + y * 17).to_le_bytes()[0],
+            ((x ^ y) * 13).to_le_bytes()[0],
         ])
     })
-    .save(&png)?;
+    .write_with_encoder(uncompressed_png(&png)?)?;
     fs::write(png.with_extension("xmp"), MATRIX_XMP)?;
 
     let mut fixtures = vec![(png.clone(), FormatKind::Png)];
@@ -1537,14 +1572,14 @@ fn create_lossless_raster_fixtures(root: &Path) -> Result<Vec<(PathBuf, FormatKi
     image::ImageBuffer::from_fn(16, 16, |x, y| {
         image::LumaA([low_u16(x * 257 + y * 31 + 1), low_u16(x * 4093 + y * 17)])
     })
-    .save(&gray_alpha)?;
+    .write_with_encoder(uncompressed_png(&gray_alpha)?)?;
     fs::write(gray_alpha.with_extension("xmp"), MATRIX_XMP)?;
     fixtures.push((gray_alpha, FormatKind::Png));
     let transparent = fixture_root.join("hidden-rgb.png");
     image::RgbaImage::from_fn(16, 16, |x, y| {
         image::Rgba([(x * 13).to_le_bytes()[0], (y * 17).to_le_bytes()[0], 91, 0])
     })
-    .save(&transparent)?;
+    .write_with_encoder(uncompressed_png(&transparent)?)?;
     fs::write(transparent.with_extension("xmp"), MATRIX_XMP)?;
     fixtures.push((transparent, FormatKind::Png));
     let high_bit_depth =
@@ -1556,7 +1591,7 @@ fn create_lossless_raster_fixtures(root: &Path) -> Result<Vec<(PathBuf, FormatKi
             image::Rgba([low_u16(red), low_u16(green), low_u16(blue), low_u16(alpha)])
         });
     let high_bit_png = fixture_root.join("pattern-16.png");
-    high_bit_depth.save(&high_bit_png)?;
+    high_bit_depth.write_with_encoder(uncompressed_png(&high_bit_png)?)?;
     fs::write(high_bit_png.with_extension("xmp"), MATRIX_XMP)?;
     fixtures.push((high_bit_png, FormatKind::Png));
     if magick_supports_format("TIFF") {
@@ -1800,6 +1835,55 @@ fn read_numeric_print_resolution(path: &Path) -> Result<(f64, f64, u64)> {
         .ok_or_else(|| anyhow!("ResolutionUnit is unavailable"))?
         .parse::<u64>()?;
     Ok((x, y, unit))
+}
+
+#[test]
+fn force_keeps_tiny_png_and_sidecar_if_jxl_would_grow() -> Result<()> {
+    if let Some(tool) = ["cjxl", "djxl", "jxlinfo", "exiftool", "magick"]
+        .into_iter()
+        .find(|tool| !tool_available(tool))
+    {
+        eprintln!("Skipping tiny file retention: {tool} is unavailable");
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let src = dir.path().join("tiny.png");
+    let xmp = src.with_extension("xmp");
+    image::RgbImage::from_pixel(16, 16, image::Rgb([12, 34, 56])).save(&src)?;
+    fs::write(&xmp, MATRIX_XMP)?;
+    let before = fs::read(&src)?;
+    let out = dir.path().join("output");
+    fs::create_dir_all(&out)?;
+    let mut options = ConvertOptions {
+        output_dir: Some(out.clone()),
+        child_threads: 1,
+        ..ConvertOptions::default()
+    };
+    options.flags.set(ConvertFlags::FORCE, true);
+    options.flags.set(ConvertFlags::ULTIMATE, true);
+    let result = convert_to_jxl(&src, &options, 0.0, None)?;
+    ensure!(
+        result.skipped && result.skip_reason.as_deref() == Some("size_increase"),
+        "unexpected size verdict: {}",
+        result.message
+    );
+    ensure!(fs::read(&src)? == before && fs::read(&xmp)? == MATRIX_XMP);
+    // An explicit output directory receives a preservation copy. The XMP
+    // packet can be merged into the copy or kept alongside it.
+    let preserved = out.join("tiny.png");
+    ensure!(image::open(&preserved)?.to_rgba16() == image::open(&src)?.to_rgba16());
+    let marker = b"production-matrix";
+    ensure!(
+        fs::read(&preserved)?
+            .windows(marker.len())
+            .any(|data| data == marker)
+            || fs::read(preserved.with_extension("xmp"))? == MATRIX_XMP
+    );
+    for entry in fs::read_dir(&out)? {
+        let path = entry?.path();
+        ensure!(path == preserved || path == preserved.with_extension("xmp"));
+    }
+    Ok(())
 }
 
 #[test]
