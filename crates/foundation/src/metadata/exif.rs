@@ -258,6 +258,18 @@ pub(super) fn rehydrate_jxl_internal_metadata_without_orientation(
     Err(exiftool_failure("JXL metadata rehydrate", &output))
 }
 
+// Neither a known suffix nor a dangling link establishes ownership.
+fn require_free_metadata_path(path: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "Metadata work path is occupied. Check for an unfinished write before retrying.",
+        )),
+    }
+}
+
 fn preserve_internal_fallback(src: &Path, dst: &Path, hint_ext: Option<&str>) -> io::Result<()> {
     let detected_ext = if let Some(hint) = hint_ext {
         hint.to_string()
@@ -289,17 +301,12 @@ fn preserve_internal_fallback(src: &Path, dst: &Path, hint_ext: Option<&str>) ->
     ));
 
     let temp_path = dst.with_extension(&detected_ext);
-    if temp_path.exists() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("Temporary fallback path exists: {}", temp_path.display()),
-        ));
-    }
-
+    require_free_metadata_path(&temp_path)?;
     std::fs::rename(dst, &temp_path)?;
 
     let result = preserve_internal_core(src, &temp_path);
 
+    require_free_metadata_path(dst)?;
     if let Err(e) = std::fs::rename(&temp_path, dst) {
         crate::media_conversion_gate::delivery_metadata_path_audit(
             "delivery_metadata",
@@ -311,7 +318,7 @@ fn preserve_internal_fallback(src: &Path, dst: &Path, hint_ext: Option<&str>) ->
                 dst_display = dst.display(),
             ),
         );
-        if temp_path.exists() && !dst.exists() {
+        if temp_path.exists() && require_free_metadata_path(dst).is_ok() {
             crate::log_info!(
                 crate::infra::static_logs::messages::LABEL_METADATA,
                 crate::infra::static_logs::messages::MSG_METADATA_EMERGENCY_RECOVERY
@@ -748,15 +755,9 @@ fn preserve_internal_core(src: &Path, dst: &Path) -> io::Result<()> {
         ));
     }
 
-    // ExifTool writes to <path>_exiftool_tmp then renames; remove leftover from
-    // prior run.
-    if let Some(name) = dst.file_name() {
-        let tmp_path = dst.with_file_name(format!("{}_exiftool_tmp", name.to_string_lossy()));
-        crate::media_conversion_gate::delivery_remove_file_or_audit(
-            "metadata_exiftool_stale_tmp",
-            &tmp_path,
-        );
-    }
+    let mut work = dst.as_os_str().to_owned();
+    work.push("_exiftool_tmp");
+    require_free_metadata_path(Path::new(&work))?;
 
     let ext = match dst.extension() {
         None => String::new(),
@@ -868,10 +869,9 @@ fn preserve_internal_core(src: &Path, dst: &Path) -> io::Result<()> {
     if let Some(bytes) = iptc {
         iptc_file = tempfile::NamedTempFile::new()?;
         std::io::Write::write_all(&mut iptc_file, &bytes)?;
-        builder.arg(format!(
-            "-IFD0:PhotoshopSettings<={}",
-            iptc_file.path().display()
-        ));
+        let mut argument = std::ffi::OsString::from("-IFD0:PhotoshopSettings<=");
+        argument.push(iptc_file.path());
+        builder.arg(argument);
     }
     let strip_png_orientation =
         png_exif && crate::image::orientation::verify_pixel_jxl_orientation_metadata(src).is_err();
@@ -930,7 +930,7 @@ fn preserve_internal_core(src: &Path, dst: &Path) -> io::Result<()> {
         // ImageMagick repair requires proper protocol shielding for input
         magick_builder
             .arg(crate::path_safety::magick_safe_path(dst))
-            .arg(&*dst.to_string_lossy()); // Output path must NOT have file:/// prefix
+            .arg(crate::path_safety::property_safe_path(dst));
 
         let magick_result = magick_builder.build().output();
 
@@ -1010,20 +1010,8 @@ fn preserve_internal_core(src: &Path, dst: &Path) -> io::Result<()> {
         return Err(exiftool_failure("ExifTool metadata preservation", &output));
     }
 
-    let file_name = dst.file_name().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("Failed to get filename for backup: {}", dst.display()),
-        )
-    })?;
-    let mut backup_name = file_name.to_os_string();
-    backup_name.push("_original");
-    let backup_path = dst.with_file_name(backup_name);
-    crate::media_conversion_gate::delivery_remove_file_or_audit(
-        "metadata_forensic_backup",
-        &backup_path,
-    );
-
+    // All copy and repair commands use -overwrite_original. A neighboring
+    // _original file may be the user's only backup and is never ours to remove.
     if is_video_file(dst) {
         fix_quicktime_dates(src, dst)?;
     }
@@ -1128,11 +1116,100 @@ mod tests {
     /// Breaking these tests WILL cause file-not-found errors for user files.
     #[test]
     fn test_safe_path_arg_prefixes() {
-        if !crate::test_ci_contract::exiftool_available_or_ci_panic() {
-            return;
+        use crate::path_safety::{exiftool_path_arg, property_safe_path};
+        for prefix in ["-", "@"] {
+            let path = format!("{prefix}photo%03d.jpg");
+            assert_eq!(
+                &*exiftool_path_arg(Path::new(&path)),
+                std::ffi::OsStr::new(&format!("./{path}"))
+            );
+            assert_eq!(
+                &*property_safe_path(Path::new(&path)),
+                std::ffi::OsStr::new(&format!("./{prefix}photo%%03d.jpg"))
+            );
         }
-        let _temp = TempDir::new().unwrap_or_else(|e| panic!("error: {e:?}"));
-        // ... (rest of test implementation)
+    }
+
+    fn metadata_copy_fixture(
+        root: &Path,
+    ) -> anyhow::Result<(std::path::PathBuf, std::path::PathBuf)> {
+        let src = root.join("input.jpg");
+        let dst = root.join("photo 1.jpg");
+        ::image::RgbImage::new(2, 2).save(&src)?;
+        fs::copy(&src, &dst)?;
+        command_status_success(
+            Command::new(crate::constants::TOOL_EXIFTOOL)
+                .args(["-overwrite_original", "-Comment=synthetic"])
+                .arg(&src),
+            "seed comment",
+        );
+        Ok((src, dst))
+    }
+
+    #[test]
+    fn metadata_copy_never_removes_an_occupied_exiftool_path() -> anyhow::Result<()> {
+        if !crate::test_ci_contract::exiftool_available_or_ci_panic() {
+            return Ok(());
+        }
+        let temp = TempDir::new()?;
+        let (src, dst) = metadata_copy_fixture(temp.path())?;
+        let occupied = temp.path().join("photo 1.jpg_exiftool_tmp");
+        let original = fs::read(&dst)?;
+        let untouched = b"unrelated or in progress";
+        fs::write(&occupied, untouched)?;
+        let result = preserve_internal(&src, &dst);
+        assert_eq!(
+            fs::read(&occupied).as_deref().ok(),
+            Some(untouched.as_slice())
+        );
+        assert_eq!(fs::read(&dst)?, original);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+
+        fs::rename(&occupied, temp.path().join("kept"))?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("missing", &occupied)?;
+            let err = preserve_internal(&src, &dst).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read_link(&occupied)?, Path::new("missing"));
+            assert_eq!(fs::read(&dst)?, original);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_copy_never_removes_an_existing_original_backup() -> anyhow::Result<()> {
+        if !crate::test_ci_contract::exiftool_available_or_ci_panic() {
+            return Ok(());
+        }
+        let temp = TempDir::new()?;
+        let (src, dst) = metadata_copy_fixture(temp.path())?;
+        let occupied = temp.path().join("photo 1.jpg_original");
+        let untouched = b"independent backup";
+        fs::write(&occupied, untouched)?;
+        preserve_internal(&src, &dst)?;
+        assert_eq!(exiftool_tag_value(&dst, "-Comment"), "synthetic");
+        assert_eq!(
+            fs::read(&occupied).as_deref().ok(),
+            Some(untouched.as_slice())
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn metadata_fallback_does_not_claim_a_dangling_symlink() -> anyhow::Result<()> {
+        let temp = TempDir::new()?;
+        let dst = temp.path().join("candidate.tmp");
+        let occupied = dst.with_extension("jpg");
+        let untouched = b"candidate bytes";
+        fs::write(&dst, untouched)?;
+        std::os::unix::fs::symlink("missing", &occupied)?;
+        let result = preserve_internal_fallback(&dst, &dst, Some("jpg"));
+        assert_eq!(fs::read_link(&occupied)?, Path::new("missing"));
+        assert_eq!(fs::read(&dst)?, untouched);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        Ok(())
     }
 
     #[test]
