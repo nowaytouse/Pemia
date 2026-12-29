@@ -3292,7 +3292,10 @@ mod conversion_result_adapter_tests {
             foundation::common_utils::calculate_blake3_hash(&cjxl)?,
         );
         assert_eq!(execution.encoder.exit_code, 0);
-        assert_ne!(execution.encoder.argv[0], foundation::safe_path_arg(&input));
+        assert_ne!(
+            foundation::safe_path_arg(&input),
+            std::ffi::OsStr::new(&execution.encoder.argv[0])
+        );
         assert_eq!(replacement.out_rel, fixture_rel);
         foundation::jxl_utils::verify_reconstructed_jpeg_bytes(&replacement_output, &source)
             .map_err(anyhow::Error::msg)?;
@@ -22888,14 +22891,16 @@ mod fast_img_hardening_tests {
             .join(OsString::from_vec(b"synthetic\xff.jpg".to_vec()));
         write_jpeg(&replacement_spelling, b"synthetic source")?;
         let metadata = std::fs::symlink_metadata(&replacement_spelling)?;
-        let observed = super::AdmittedImageFile::from_metadata(&invalid_spelling, &metadata)?;
-        let error = super::fast_img_observed_source_hashes(
+        let error =
+            super::AdmittedImageFile::from_metadata(&invalid_spelling, &metadata).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        let key_error = foundation::pipeline::verification::fast_img_relative_key(
+            &invalid_spelling,
             root.path(),
-            [&observed].into_iter(),
-            &BTreeMap::new(),
+            "source",
         )
         .unwrap_err();
-        assert!(error.to_string().contains("source path is not UTF-8"));
+        assert!(key_error.contains("source path is not UTF-8"));
         assert!(
             fast_img_source_hash_set(root.path(), std::slice::from_ref(&replacement_spelling))?
                 .contains_key("synthetic\u{fffd}.jpg")

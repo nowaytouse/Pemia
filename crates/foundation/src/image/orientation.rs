@@ -1387,7 +1387,7 @@ fn orientation_record(
             .get("SourceFile")
             .and_then(serde_json::Value::as_str)
             .map(Path::new)
-            != Some(Path::new(expected_source.as_ref()))
+            != Some(Path::new(&expected_source))
     {
         return Err(invalid(
             "SourceFile identity differs from the requested file",

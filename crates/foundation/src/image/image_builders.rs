@@ -117,9 +117,9 @@ impl ToolBuilder for MagickBuilder {
         if let Some(input) = self.base.inputs.first() {
             let safe_input = crate::path_safety::magick_safe_path(input);
             if uses_magick7 {
-                cmd.arg("--").arg(safe_input.as_ref());
+                cmd.arg("--").arg(safe_input);
             } else {
-                cmd.arg(safe_input.as_ref());
+                cmd.arg(safe_input);
             }
         }
 
@@ -151,7 +151,12 @@ impl ToolBuilder for MagickBuilder {
         }
 
         if self.use_stdout {
-            if !self.base.extra_args.iter().any(|a| a.ends_with(":-")) {
+            if !self
+                .base
+                .extra_args
+                .iter()
+                .any(|a| a.as_encoded_bytes().ends_with(b":-"))
+            {
                 cmd.arg("png:-");
             }
             cmd.stdin(Stdio::null()); // Default for IM piped
@@ -352,7 +357,7 @@ impl ToolBuilder for WebpmuxBuilder {
         for (path, dur, x, y, blend) in &self.frames {
             let blend_str = if *blend { "+b" } else { "-b" };
             cmd.arg("-frame")
-                .arg(crate::safe_path_arg(path).as_ref())
+                .arg(crate::safe_path_arg(path))
                 .arg(format!("+{dur}+{x}+{y}+{blend_str}"));
         }
 

@@ -135,7 +135,7 @@ fn try_heif_info_validation(path: &Path) -> Option<bool> {
     let tool_path = crate::common_utils::resolve_tool_path(crate::constants::TOOL_HEIF_INFO)?;
 
     let output = match std::process::Command::new(&tool_path)
-        .arg(crate::safe_path_arg(path).as_ref())
+        .arg(crate::safe_path_arg(path))
         .output()
     {
         Ok(out) => out,

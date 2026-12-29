@@ -932,7 +932,7 @@ impl XmpMerger {
             .arg("-ImageHeight")
             .arg("-FrameCount")
             .arg("-HasXMP")
-            .arg(safe_path_arg(path).as_ref());
+            .arg(safe_path_arg(path));
         let mut command = builder.build();
         let output = crate::convert::process_runner::ManagedProcess::spawn_captured(&mut command)?
             .wait_liveness_timeout(
@@ -1154,7 +1154,7 @@ $mm->{Pantry}{Struct}{History} //= { %{$mm->{History}}, Namespace => 'xmpMM' };
             .arg("-n")
             .preserve_date()
             .overwrite_original()
-            .arg(safe_path_arg(&staged_path).as_ref());
+            .arg(safe_path_arg(&staged_path));
         let mut command = builder.build();
         let output = crate::convert::process_runner::ManagedProcess::spawn_captured(&mut command)?
             .wait_liveness_timeout(
@@ -1526,7 +1526,7 @@ $mm->{Pantry}{Struct}{History} //= { %{$mm->{History}}, Namespace => 'xmpMM' };
             .arg("-all:all")
             .unsafe_tags()
             .arg("-FileModifyDate<FileModifyDate")
-            .arg(safe_path_arg(media_path).as_ref());
+            .arg(safe_path_arg(media_path));
 
         if matches!(self.config.overwrite_mode, OverwriteMode::Original) {
             builder.overwrite_original();

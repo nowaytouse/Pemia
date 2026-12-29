@@ -253,7 +253,7 @@ fn log_negative_video_cache_rejected(path: &Path, analysis: &Detection, phase: &
 }
 
 fn purge_path_index_for_path(client: &mut Client, path: &Path) -> Result<()> {
-    let path_str = path.to_string_lossy().to_string();
+    let path_str = crate::path_safety::text_path(path)?;
     let removed = client.execute("DELETE FROM path_index WHERE file_path = $1", &[&path_str])?;
     tracing::debug!(
         path = %path.display(),
@@ -719,7 +719,7 @@ impl AnalysisCache {
     pub fn get_analysis(&self, path: &Path) -> Result<Option<ImageAnalysis>> {
         let mut client = open_pg_client()?;
         let sig = FileSignature::from_path(path)?;
-        let path_str = path.to_string_lossy();
+        let path_str = crate::path_safety::text_path(path)?;
 
         // 1. Path Index
         let row = client.query_opt(
@@ -727,7 +727,7 @@ impl AnalysisCache {
              p.content_hash, r.content_fingerprint_hash, r.file_size FROM path_index p 
              JOIN analysis_records r ON p.content_hash = r.content_hash
              WHERE p.file_path = $1 AND p.mtime = $2 AND p.file_size = $3",
-            &[&path_str.to_string(), &sig.mtime, &sig.size],
+            &[&path_str, &sig.mtime, &sig.size],
         )?;
 
         if let Some(row) = row {
@@ -824,7 +824,7 @@ impl AnalysisCache {
                 else {
                     return Ok(None);
                 };
-                analysis.file_path = path.display().to_string();
+                path_str.clone_into(&mut analysis.file_path);
                 if !image_analysis_cache_version_compatible(path, &analysis) {
                     tracing::debug!(path = %path.display(), version = analysis.cache_version, "Ignoring incompatible JXL analysis cache version (path hit)");
                     return Ok(None);
@@ -925,7 +925,7 @@ impl AnalysisCache {
             else {
                 return Ok(None);
             };
-            analysis.file_path = path.display().to_string();
+            path_str.clone_into(&mut analysis.file_path);
             if !image_analysis_cache_version_compatible(path, &analysis) {
                 tracing::debug!(path = %path.display(), version = analysis.cache_version, "Ignoring incompatible JXL analysis cache version (hash hit)");
                 return Ok(None);
@@ -945,7 +945,7 @@ impl AnalysisCache {
                  = EXCLUDED.mtime, file_size = EXCLUDED.file_size, atime = EXCLUDED.atime, ctime \
                  = EXCLUDED.ctime, btime = EXCLUDED.btime",
                 &[
-                    &path_str.to_string(),
+                    &path_str,
                     &content_hash.as_bytes().as_slice(),
                     &sig.mtime,
                     &sig.size,
@@ -976,7 +976,7 @@ impl AnalysisCache {
     pub fn get_quality_analysis(&self, path: &Path) -> Result<Option<ImageQualityAnalysis>> {
         let mut client = open_pg_client()?;
         let sig = FileSignature::from_path(path)?;
-        let path_str = path.to_string_lossy();
+        let path_str = crate::path_safety::text_path(path)?;
 
         // 1. Path Index
         let row = client.query_opt(
@@ -984,7 +984,7 @@ impl AnalysisCache {
              p.content_hash, r.content_fingerprint_hash, r.file_size FROM path_index p 
              JOIN quality_records r ON p.content_hash = r.content_hash
              WHERE p.file_path = $1 AND p.mtime = $2 AND p.file_size = $3",
-            &[&path_str.to_string(), &sig.mtime, &sig.size],
+            &[&path_str, &sig.mtime, &sig.size],
         )?;
 
         if let Some(row) = row {
@@ -1194,7 +1194,7 @@ impl AnalysisCache {
                  = EXCLUDED.mtime, file_size = EXCLUDED.file_size, atime = EXCLUDED.atime, ctime \
                  = EXCLUDED.ctime, btime = EXCLUDED.btime",
                 &[
-                    &path_str.to_string(),
+                    &path_str,
                     &content_hash.as_bytes().as_slice(),
                     &sig.mtime,
                     &sig.size,
@@ -1229,7 +1229,7 @@ impl AnalysisCache {
 
         let mut client = open_pg_client()?;
         let sig = FileSignature::from_path(path)?;
-        let path_str = path.to_string_lossy();
+        let path_str = crate::path_safety::text_path(path)?;
         let content_hash = calculate_blake3(path)?;
         let content_fingerprint = calculate_content_fingerprint(path)?;
         let packed_data = rmp_serde::to_vec(analysis).context("Failed to pack analysis data")?;
@@ -1272,7 +1272,7 @@ impl AnalysisCache {
              EXCLUDED.mtime, file_size = EXCLUDED.file_size, atime = EXCLUDED.atime, ctime = \
              EXCLUDED.ctime, btime = EXCLUDED.btime",
             &[
-                &path_str.to_string(),
+                &path_str,
                 &content_hash.as_bytes().as_slice(),
                 &sig.mtime,
                 &sig.size,
@@ -1306,7 +1306,7 @@ impl AnalysisCache {
 
         let mut client = open_pg_client()?;
         let sig = FileSignature::from_path(path)?;
-        let path_str = path.to_string_lossy();
+        let path_str = crate::path_safety::text_path(path)?;
         let content_hash = calculate_blake3(path)?;
         let content_fingerprint = calculate_content_fingerprint(path)?;
         let packed_data = rmp_serde::to_vec(analysis).context("Failed to pack quality data")?;
@@ -1349,7 +1349,7 @@ impl AnalysisCache {
              EXCLUDED.mtime, file_size = EXCLUDED.file_size, atime = EXCLUDED.atime, ctime = \
              EXCLUDED.ctime, btime = EXCLUDED.btime",
             &[
-                &path_str.to_string(),
+                &path_str,
                 &content_hash.as_bytes().as_slice(),
                 &sig.mtime,
                 &sig.size,
@@ -1378,7 +1378,7 @@ impl AnalysisCache {
     pub fn get_video_analysis(&self, path: &Path) -> Result<Option<Detection>> {
         let mut client = open_pg_client()?;
         let sig = FileSignature::from_path(path)?;
-        let path_str = path.to_string_lossy();
+        let path_str = crate::path_safety::text_path(path)?;
 
         // 1. Path Index
         let row = client.query_opt(
@@ -1386,7 +1386,7 @@ impl AnalysisCache {
              p.content_hash, r.content_fingerprint_hash, r.file_size FROM path_index p 
              JOIN video_records r ON p.content_hash = r.content_hash
              WHERE p.file_path = $1 AND p.mtime = $2 AND p.file_size = $3",
-            &[&path_str.to_string(), &sig.mtime, &sig.size],
+            &[&path_str, &sig.mtime, &sig.size],
         )?;
 
         if let Some(row) = row {
@@ -1481,7 +1481,7 @@ impl AnalysisCache {
                 else {
                     return Ok(None);
                 };
-                analysis.file_path = path.display().to_string();
+                path_str.clone_into(&mut analysis.file_path);
                 if !video_analysis_is_positive_cache_entry(path, &analysis) {
                     log_negative_video_cache_rejected(path, &analysis, "path-hit");
                     purge_negative_video_cache(&mut client, path, content_hash.as_slice())?;
@@ -1574,7 +1574,7 @@ impl AnalysisCache {
             else {
                 return Ok(None);
             };
-            analysis.file_path = path.display().to_string();
+            path_str.clone_into(&mut analysis.file_path);
             if !video_analysis_is_positive_cache_entry(path, &analysis) {
                 log_negative_video_cache_rejected(path, &analysis, "hash-hit");
                 purge_negative_video_cache(&mut client, path, content_hash.as_bytes().as_slice())?;
@@ -1590,7 +1590,7 @@ impl AnalysisCache {
                  = EXCLUDED.mtime, file_size = EXCLUDED.file_size, atime = EXCLUDED.atime, ctime \
                  = EXCLUDED.ctime, btime = EXCLUDED.btime",
                 &[
-                    &path_str.to_string(),
+                    &path_str,
                     &content_hash.as_bytes().as_slice(),
                     &sig.mtime,
                     &sig.size,
@@ -1618,7 +1618,7 @@ impl AnalysisCache {
 
         let mut client = open_pg_client()?;
         let sig = FileSignature::from_path(path)?;
-        let path_str = path.to_string_lossy();
+        let path_str = crate::path_safety::text_path(path)?;
         let content_hash = calculate_blake3(path)?;
         let content_fingerprint = calculate_content_fingerprint(path)?;
         let packed_data = rmp_serde::to_vec(analysis).context("Failed to pack video data")?;
@@ -1661,7 +1661,7 @@ impl AnalysisCache {
              EXCLUDED.mtime, file_size = EXCLUDED.file_size, atime = EXCLUDED.atime, ctime = \
              EXCLUDED.ctime, btime = EXCLUDED.btime",
             &[
-                &path_str.to_string(),
+                &path_str,
                 &content_hash.as_bytes().as_slice(),
                 &sig.mtime,
                 &sig.size,

@@ -54,7 +54,7 @@ pub(super) fn proven_static_compression(
             "mov",
             "-i",
         ])
-        .arg(crate::safe_path_arg(path).as_ref());
+        .arg(crate::safe_path_arg(path));
     let mut streams = Vec::with_capacity(item_ids.len());
     for id in &item_ids {
         let target = scratch.path().join(format!("{id}.obu"));

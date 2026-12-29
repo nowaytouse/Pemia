@@ -241,7 +241,8 @@ fn validate_receipt(
             match (receipt.schema_version, &receipt.reconstructed_jpeg_blake3) {
                 (1, None) => ensure!(
                     receipt.candidate_blake3.is_none()
-                        && crate::safe_path_arg(&source) == receipt.encoder.argv[0],
+                        && crate::safe_path_arg(&source)
+                            == std::ffi::OsStr::new(&receipt.encoder.argv[0]),
                     "Fast IMG JPEG execution command does not match its admitted source"
                 ),
                 (2, Some(reconstructed_blake3)) => {
@@ -255,7 +256,8 @@ fn validate_receipt(
                     ensure!(
                         receipt.candidate_blake3.as_ref() == Some(&receipt.output_blake3)
                             && input.is_absolute()
-                            && crate::safe_path_arg(&source) != receipt.encoder.argv[0]
+                            && crate::safe_path_arg(&source)
+                                != std::ffi::OsStr::new(&receipt.encoder.argv[0])
                             && input.parent() == scratch.parent()
                             && input
                                 .file_name()

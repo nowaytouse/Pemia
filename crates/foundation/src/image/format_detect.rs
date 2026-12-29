@@ -664,7 +664,7 @@ fn validate_format_with_tool(
     let mut command = std::process::Command::new(tool);
     command
         .args(policy.args_before_path)
-        .arg(crate::safe_path_arg(path).as_ref());
+        .arg(crate::safe_path_arg(path));
     let output = crate::process_runner::run_command_with_liveness_timeout(
         &mut command,
         FORENSIC_SOFT_TIMEOUT,

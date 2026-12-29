@@ -271,10 +271,10 @@ impl JxlProbeIdentity {
             .get_args()
             .map(OsStr::to_os_string)
             .collect::<Vec<_>>();
-        if let Some(output_arg) = &output_arg
+        if let Some(output_arg) = output_arg.as_deref()
             && args
                 .iter()
-                .filter(|arg| arg.as_os_str() == OsStr::new(output_arg.as_ref()))
+                .filter(|arg| arg.as_os_str() == output_arg)
                 .count()
                 != 1
         {
@@ -286,9 +286,7 @@ impl JxlProbeIdentity {
         field(&mut key, tool.state.resolved.as_os_str().as_encoded_bytes());
         field(&mut key, cwd.as_os_str().as_encoded_bytes());
         for arg in &args {
-            let transport_output = output_arg
-                .as_ref()
-                .is_some_and(|output| arg.as_os_str() == OsStr::new(output.as_ref()));
+            let transport_output = output_arg.as_deref() == Some(arg.as_os_str());
             field(
                 &mut key,
                 if transport_output {
@@ -441,8 +439,8 @@ mod tests {
     fn command(tool: &Path, source: &Path, output: &Path, distance: &str) -> Command {
         let mut command = Command::new(tool);
         command
-            .arg(foundation::safe_path_arg(source).as_ref())
-            .arg(foundation::safe_path_arg(output).as_ref())
+            .arg(foundation::safe_path_arg(source))
+            .arg(foundation::safe_path_arg(output))
             .args(["-d", distance, "-e", "10"]);
         command
     }
@@ -507,7 +505,7 @@ mod tests {
             assert_ne!(key, identity.prepare_and_key(&mut changed, &output)?);
         }
         let mut ambiguous = command(&tool, &source, &output, "0.125");
-        ambiguous.arg(foundation::safe_path_arg(&output).as_ref());
+        ambiguous.arg(foundation::safe_path_arg(&output));
         assert!(identity.prepare_and_key(&mut ambiguous, &output).is_err());
         Ok(())
     }
@@ -584,7 +582,7 @@ mod tests {
         let cwd = fs::canonicalize(root.path())?;
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "test \"$MFB_JXL_IDENTITY_VALUE\" = frozen && test -z \"${HOME+x}\" && test \"$PWD\" = \"$1\""])
-            .arg(foundation::safe_path_arg(&output).as_ref()).arg(&cwd)
+            .arg(foundation::safe_path_arg(&output)).arg(&cwd)
             .env("MFB_JXL_IDENTITY_VALUE", "frozen").env_remove("HOME").current_dir(&cwd);
         let identity = JxlProbeIdentity::new(&source, &source, None, &command)?;
         identity.prepare_and_key(&mut command, &output)?;

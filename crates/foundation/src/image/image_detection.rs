@@ -3540,6 +3540,7 @@ fn calculate_rgb_entropy(img: &DynamicImage) -> f64 {
 /// Panics if the frame count logic encounters an internal consistency error or
 /// if certain numeric conversions fail unexpectedly during metadata extraction.
 pub fn detect_image(path: &Path) -> Result<DetectionResult> {
+    let file_path = crate::path_safety::text_path(path)?;
     let file_size = std::fs::metadata(path)?.len();
 
     let format = detect_format_from_bytes(path)?;
@@ -3784,7 +3785,7 @@ pub fn detect_image(path: &Path) -> Result<DetectionResult> {
     };
 
     let mut result = DetectionResult {
-        file_path: path.display().to_string(),
+        file_path: file_path.to_owned(),
         format,
         image_type: if is_animated {
             ImageType::Animated

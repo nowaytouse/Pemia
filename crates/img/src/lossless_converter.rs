@@ -2827,8 +2827,8 @@ fn run_jpegtran_layer(
     }
     command
         .arg("-outfile")
-        .arg(foundation::safe_path_arg(output).as_ref())
-        .arg(foundation::safe_path_arg(input).as_ref());
+        .arg(foundation::safe_path_arg(output))
+        .arg(foundation::safe_path_arg(input));
     foundation::process_runner::ManagedProcess::spawn(&mut command)?.wait_liveness_timeout(
         cjxl_timeout()?,
         foundation::process_runner::image_process_hard_timeout(),
@@ -7428,7 +7428,7 @@ fn read_avif_info(input: &Path) -> Result<String> {
     let mut info_command = Command::new(avifdec);
     info_command
         .arg("--info")
-        .arg(foundation::safe_path_arg(input).as_ref());
+        .arg(foundation::safe_path_arg(input));
     let info = run_image_process(info_command).map_err(ImgQualityError::IoError)?;
     if !info.status.success() {
         return Err(ImgQualityError::ConversionError(format!(

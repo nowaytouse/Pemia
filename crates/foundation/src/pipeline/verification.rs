@@ -2240,7 +2240,7 @@ fn orientation_tags_batch(files: &[PathBuf]) -> std::io::Result<BTreeMap<PathBuf
         command.args(["-j", "-s", "-Orientation"]);
         let paths: Vec<_> = batch
             .iter()
-            .map(|path| PathBuf::from(crate::path_safety::exiftool_path_arg(path).as_ref()))
+            .map(|path| PathBuf::from(crate::path_safety::exiftool_path_arg(path).into_owned()))
             .collect();
         command.args(&paths);
         let output = crate::process_runner::run_command_with_liveness_timeout(
@@ -2450,7 +2450,7 @@ mod tests {
         let tags = crate::ExiftoolBuilder::new()
             .arg("-overwrite_original")
             .arg("-EXIF:Orientation#=6")
-            .arg(crate::path_safety::exiftool_path_arg(&source).as_ref())
+            .arg(crate::path_safety::exiftool_path_arg(&source))
             .build()
             .output()
             .unwrap();
@@ -3400,7 +3400,7 @@ mod tests {
         }
         let output = crate::ExiftoolBuilder::new()
             .arg("-Orientation#=6")
-            .arg(crate::path_safety::exiftool_path_arg(&paths[0]).as_ref())
+            .arg(crate::path_safety::exiftool_path_arg(&paths[0]))
             .build()
             .output()
             .unwrap();
@@ -3413,7 +3413,7 @@ mod tests {
             let output = crate::ExiftoolBuilder::new()
                 .arg("-s3")
                 .arg("-Orientation")
-                .arg(crate::path_safety::exiftool_path_arg(path).as_ref())
+                .arg(crate::path_safety::exiftool_path_arg(path))
                 .build()
                 .output()
                 .unwrap();
@@ -4080,7 +4080,7 @@ mod tests {
         for (path, description) in [(&src, "source product"), (&out, "other product")] {
             let result = crate::ExiftoolBuilder::new()
                 .arg(format!("-XMP-dc:Description={description}"))
-                .arg(crate::path_safety::exiftool_path_arg(path).as_ref())
+                .arg(crate::path_safety::exiftool_path_arg(path))
                 .build()
                 .output()
                 .unwrap();
@@ -4222,7 +4222,7 @@ mod tests {
         std::fs::copy(&fixture, &src).expect("copy AVIF fixture");
         let metadata = crate::ExiftoolBuilder::new()
             .arg("-XMP-dc:Description=private source metadata")
-            .arg(crate::path_safety::exiftool_path_arg(&src).as_ref())
+            .arg(crate::path_safety::exiftool_path_arg(&src))
             .build()
             .output()
             .expect("write AVIF metadata");

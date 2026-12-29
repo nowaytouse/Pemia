@@ -7139,23 +7139,14 @@ pub fn delivery_log_dir_from_env_or_temp(context: &str) -> PathBuf {
 
 /// Relativize an absolute path for `ImageMagick` when cwd is available (M45).
 #[must_use]
-pub fn path_magick_relativized_lossy(path: &Path) -> Cow<'_, str> {
-    let selected = if path.is_absolute() {
+pub fn path_magick_relativized(path: &Path) -> &Path {
+    if path.is_absolute() {
         delivery_cwd_or_audit("path_magick_relativized")
             .and_then(|cwd| path.strip_prefix(cwd).ok())
             .unwrap_or(path)
     } else {
         path
-    };
-    let text = selected.to_string_lossy();
-    if matches!(text, Cow::Owned(_)) {
-        delivery_runtime_path_audit(
-            "magick_path_encoding",
-            path,
-            "path contains bytes that cannot be represented as UTF-8",
-        );
     }
-    text
 }
 
 /// Isolated search temp stem when `file_stem` is missing (M45).

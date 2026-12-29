@@ -87,7 +87,7 @@ impl FinalDecodeReceipt {
                 && proof.source_blake3 == proof.reconstructed_blake3
                 && super::cleanup::hash_is_valid(&proof.source_blake3)
                 && super::cleanup::hash_is_valid(&proof.output_blake3)
-                && argv[0] == crate::safe_path_arg(&expected_input)
+                && crate::safe_path_arg(&expected_input) == std::ffi::OsStr::new(&argv[0])
                 && temp.is_absolute()
                 && temp
                     .extension()

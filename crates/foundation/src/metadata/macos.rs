@@ -532,7 +532,7 @@ fn exif_original_date_command(src: &Path) -> std::process::Command {
         .arg("-j")
         .arg("-EXIF:DateTimeOriginal")
         .arg("-EXIF:OffsetTimeOriginal")
-        .arg(crate::path_safety::exiftool_path_arg(src).as_ref())
+        .arg(crate::path_safety::exiftool_path_arg(src))
         .build()
 }
 
@@ -1074,7 +1074,7 @@ mod tests {
                 .overwrite_original()
                 .arg("-EXIF:DateTimeOriginal=2024:04:06 07:53:35")
                 .arg(format!("-EXIF:OffsetTimeOriginal={offset}"))
-                .arg(crate::path_safety::exiftool_path_arg(&jpeg).as_ref())
+                .arg(crate::path_safety::exiftool_path_arg(&jpeg))
                 .build()
                 .output()?;
             anyhow::ensure!(write.status.success(), "synthetic EXIF write failed");

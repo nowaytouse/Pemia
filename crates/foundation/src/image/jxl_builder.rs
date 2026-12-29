@@ -109,11 +109,11 @@ impl ToolBuilder for CjxlBuilder {
         if self.use_stdin {
             cmd.arg("-");
         } else if let Some(input) = self.base.inputs.first() {
-            cmd.arg(crate::safe_path_arg(input).as_ref());
+            cmd.arg(crate::safe_path_arg(input));
         }
 
         if let Some(output) = &self.base.output {
-            cmd.arg(crate::safe_path_arg(output).as_ref());
+            cmd.arg(crate::safe_path_arg(output));
         } else {
             cmd.arg("-");
         }

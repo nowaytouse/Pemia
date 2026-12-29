@@ -786,7 +786,7 @@ fn restore_mov_metadata(source: &Path, staged: &Path) -> Result<()> {
             .arg("-overwrite_original")
             .args(copyright.clear_mirror())
             .arg("-tagsfromfile")
-            .arg(crate::path_safety::exiftool_source_path(source).as_ref())
+            .arg(crate::path_safety::exiftool_source_path(source))
             .args(["-ItemList:all", "-Keys:all", "-UserData:all"])
             .args(crate::metadata::QUICKTIME_TEXT_COPY)
             .args(&copyright.args)

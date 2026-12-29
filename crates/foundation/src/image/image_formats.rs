@@ -2189,7 +2189,7 @@ pub mod tiff_family {
             .arg("-StripByteCounts")
             .arg("-TileOffsets")
             .arg("-TileByteCounts")
-            .arg(crate::path_safety::exiftool_path_arg(path).as_ref())
+            .arg(crate::path_safety::exiftool_path_arg(path))
             .output()
             .map_err(|e| {
                 ImgQualityError::AnalysisError(format!("Failed to execute exiftool: {e}"))

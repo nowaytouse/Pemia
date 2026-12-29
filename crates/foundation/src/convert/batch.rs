@@ -109,7 +109,9 @@ impl DiscoveredSource {
     }
 
     fn observe(path: &Path, metadata: &fs::Metadata, probe_format: bool) -> io::Result<Self> {
+        crate::path_safety::text_path(path)?;
         let resolved = fs::canonicalize(path)?;
+        crate::path_safety::text_path(&resolved)?;
         let identity = CachedFileIdentity::from_metadata(metadata)?;
         let (content_blake3, format) =
             Self::read_content(path, &resolved, &identity, probe_format)?;
@@ -264,6 +266,7 @@ impl AdmittedMediaFile {
     /// # Errors
     /// Returns an error for non-regular files or incomplete metadata.
     pub fn from_metadata(path: &Path, metadata: &fs::Metadata) -> io::Result<Self> {
+        crate::path_safety::text_path(path)?;
         Ok(Self {
             path: path.to_path_buf(),
             identity: CachedFileIdentity::from_metadata(metadata)?,
@@ -1028,6 +1031,7 @@ fn cached_directories_are_current(directories: &[CachedDirectoryState], root: &P
 }
 
 fn cache_file_metadata(path: &Path) -> crate::unified_error::Result<fs::Metadata> {
+    crate::path_safety::text_path(path)?;
     fs::metadata(path).map_err(|source| {
         crate::media_conversion_gate::delivery_pipeline_path_audit(
             "delivery_pipeline_batch",

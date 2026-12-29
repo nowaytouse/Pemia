@@ -584,6 +584,7 @@ pub fn detect_video_with_cache(
     path: &Path,
     cache: Option<&crate::analysis_cache::AnalysisCache>,
 ) -> std::result::Result<Detection, FFprobeError> {
+    let file_path = crate::path_safety::text_path(path)?;
     let should_refresh_cached_result = |cached: &Detection| -> bool {
         if cached.codec == DetectedCodec::VP8
             && cached.frame_count.is_none()
@@ -724,7 +725,7 @@ pub fn detect_video_with_cache(
                         }
                         // Older cache entries may have classified silent audio as absent.
                         repair_cached_audio(path, &mut cached)?;
-                        cached.file_path = path.display().to_string();
+                        file_path.clone_into(&mut cached.file_path);
                         apply_video_quality_db_fusion(&mut cached, path);
                         return Ok(cached);
                     }
@@ -1566,6 +1567,7 @@ fn try_animated_header_preflight(
 
 /// Core ffprobe detection without scenario DB fusion (cache stores this layer).
 fn detect_video_impl(path: &Path) -> std::result::Result<Detection, FFprobeError> {
+    let file_path = crate::path_safety::text_path(path)?;
     let preflight = try_animated_header_preflight(path)?;
     let (probe, retention) = if let Some((branch, label, probe)) = preflight {
         crate::media_conversion_gate::probe_layer_audit(
@@ -1661,7 +1663,7 @@ fn detect_video_impl(path: &Path) -> std::result::Result<Detection, FFprobeError
     ) || codec.can_be_lossless();
 
     let mut result = Detection {
-        file_path: path.display().to_string(),
+        file_path: file_path.to_owned(),
         format: probe.format_name,
         codec,
         codec_long: probe.video_codec_long,

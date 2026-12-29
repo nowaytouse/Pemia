@@ -89,7 +89,7 @@ pub(crate) fn preflight_metadata_output(
     let mut command = std::process::Command::new(executable);
     command.args(["-config", ""]).args(args);
     for path in paths {
-        command.arg(crate::safe_path_arg(path).as_ref());
+        command.arg(crate::safe_path_arg(path));
     }
     let timeout = deadline
         .checked_duration_since(std::time::Instant::now())?

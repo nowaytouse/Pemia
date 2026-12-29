@@ -2815,19 +2815,11 @@ fn execute_lossless(
         false,
     );
 
-    let input_arg = foundation::safe_path_arg(Path::new(&detection.file_path))
-        .as_ref()
-        .to_string();
     let ultimate =
         encoder_modes.contains(foundation::delivery_codec_strategy::EncoderModeFlags::ULTIMATE);
     let archive =
         encoder_modes.contains(foundation::delivery_codec_strategy::EncoderModeFlags::ARCHIVE);
     let mut args = vec![
-        "-y".to_string(),
-        "-threads".to_string(),
-        max_threads.to_string(),
-        "-i".to_string(),
-        input_arg,
         "-c:v".to_string(),
         foundation::constants::LIB_X265.to_string(),
         "-pix_fmt".to_string(),
@@ -2875,7 +2867,12 @@ fn execute_lossless(
     ));
 
     let mut builder = foundation::FfmpegBuilder::new();
-    builder.args(args).output(output);
+    builder
+        .overwrite()
+        .threads(max_threads)
+        .input(&detection.file_path)
+        .args(args)
+        .output(output);
     let (status, stderr) = builder.spawn()?.wait_with_output()?;
 
     if !status.success() {

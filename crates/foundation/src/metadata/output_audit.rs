@@ -1383,7 +1383,7 @@ fn metadata_tag_maps_with_exif_custody<const N: usize>(
         let format = detect_true_format(path).map_err(io::Error::other)?;
         has_png |= format == FormatKind::Png;
         if format != FormatKind::Pnm {
-            let arg = PathBuf::from(exiftool_path_arg(path).as_ref());
+            let arg = PathBuf::from(exiftool_path_arg(path).into_owned());
             if pair.is_some() && format == FormatKind::Jxl && !requested.contains_key(&arg) {
                 let identity = super::jxl_file_identity(path)?;
                 if let Some(view) =
@@ -1530,7 +1530,7 @@ fn metadata_tag_maps_with_exif_custody<const N: usize>(
                     .get("SourceFile")
                     .and_then(Value::as_str)
                     .map(Path::new)
-                    == Some(Path::new(source_arg.as_ref()));
+                    == Some(Path::new(&source_arg));
             normalize_located_metadata(
                 object,
                 collect.then_some(&mut observed.jpeg_source_fields),
@@ -1543,10 +1543,10 @@ fn metadata_tag_maps_with_exif_custody<const N: usize>(
         audit_metadata_records(
             records,
             Some([
-                Path::new(exiftool_path_arg(src).as_ref()),
-                Path::new(exiftool_path_arg(dst).as_ref()),
+                Path::new(&exiftool_path_arg(src)),
+                Path::new(&exiftool_path_arg(dst)),
             ]),
-            sidecar.as_ref().map(|path| Path::new(path.as_ref())),
+            sidecar.as_deref().map(Path::new),
             Some(&requested_paths),
         )?
     } else {
@@ -1642,7 +1642,7 @@ pub(super) fn stripped_embedded_metadata_size(path: &Path) -> io::Result<u64> {
         .strip_all()
         .arg("-o")
         .arg("-")
-        .arg(exiftool_path_arg(path).as_ref())
+        .arg(exiftool_path_arg(path))
         .build()
         .output()
         .map_err(|e| {
@@ -2956,7 +2956,7 @@ mod tests {
                 .arg("-overwrite_original")
                 .arg("-PNG:Comment=Synthetic animation")
                 .arg("-PNG:Software=Synthetic editor")
-                .arg(exiftool_path_arg(&src).as_ref())
+                .arg(exiftool_path_arg(&src))
                 .build()
                 .output()?
                 .status
@@ -4167,7 +4167,7 @@ mod tests {
     fn write_metadata_tag(path: &Path, assignment: &str) {
         let output = crate::ExiftoolBuilder::new()
             .arg(assignment)
-            .arg(exiftool_path_arg(path).as_ref())
+            .arg(exiftool_path_arg(path))
             .build()
             .output()
             .expect("run exiftool");

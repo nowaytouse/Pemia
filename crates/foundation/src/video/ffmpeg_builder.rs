@@ -596,7 +596,7 @@ impl ToolBuilder for FfmpegBuilder {
                 cmd.arg("-");
             }
             Some(output) => {
-                cmd.arg(crate::safe_path_arg(output).as_ref());
+                cmd.arg(crate::safe_path_arg(output));
             }
         }
 
@@ -786,7 +786,7 @@ impl FfprobeBuilder {
         }
 
         if let Some(input) = &self.input {
-            cmd.arg("--").arg(crate::safe_path_arg(input).as_ref());
+            cmd.arg("--").arg(crate::safe_path_arg(input));
         }
 
         cmd

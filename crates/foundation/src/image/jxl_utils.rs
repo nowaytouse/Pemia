@@ -1996,8 +1996,14 @@ mod tests {
             .invocation
             .as_ref()
             .context("missing decoder invocation")?;
-        assert_eq!(decoder.argv[0], crate::safe_path_arg(&input));
-        assert_eq!(decoder.argv[1], crate::safe_path_arg(&output));
+        assert_eq!(
+            crate::safe_path_arg(&input),
+            std::ffi::OsStr::new(&decoder.argv[0])
+        );
+        assert_eq!(
+            crate::safe_path_arg(&output),
+            std::ffi::OsStr::new(&decoder.argv[1])
+        );
         assert!(decoder.argv.len() == 2 || decoder.argv[2..] == ["--reconstruct_jpeg"]);
         assert_eq!(
             decoder.executable_blake3,

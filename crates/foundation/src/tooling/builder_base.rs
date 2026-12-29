@@ -56,7 +56,7 @@ pub trait ToolBuilder {
 pub struct BaseBuilder {
     pub inputs: Vec<PathBuf>,
     pub output: Option<PathBuf>,
-    pub extra_args: Vec<String>,
+    pub extra_args: Vec<std::ffi::OsString>,
 }
 
 impl BaseBuilder {
@@ -75,8 +75,8 @@ impl BaseBuilder {
         self
     }
 
-    pub fn arg<S: AsRef<str>>(&mut self, arg: S) -> &mut Self {
-        self.extra_args.push(arg.as_ref().to_string());
+    pub fn arg<S: AsRef<std::ffi::OsStr>>(&mut self, arg: S) -> &mut Self {
+        self.extra_args.push(arg.as_ref().into());
         self
     }
 
@@ -86,15 +86,13 @@ impl BaseBuilder {
         S: AsRef<str>,
     {
         for arg in args {
-            self.extra_args.push(arg.as_ref().to_string());
+            self.extra_args.push(arg.as_ref().into());
         }
         self
     }
 
     pub fn apply_to_command(&self, cmd: &mut Command) {
-        for arg in &self.extra_args {
-            cmd.arg(arg);
-        }
+        cmd.args(&self.extra_args);
     }
 
     /// Safely applies the first input to the command, optionally with a
@@ -104,7 +102,7 @@ impl BaseBuilder {
             if let Some(f) = flag {
                 cmd.arg(f);
             }
-            cmd.arg(crate::safe_path_arg(input).as_ref());
+            cmd.arg(crate::safe_path_arg(input));
         }
     }
 
@@ -115,7 +113,7 @@ impl BaseBuilder {
             if let Some(f) = flag {
                 cmd.arg(f);
             }
-            cmd.arg(crate::safe_path_arg(input).as_ref());
+            cmd.arg(crate::safe_path_arg(input));
         }
     }
 
@@ -126,7 +124,7 @@ impl BaseBuilder {
             if let Some(f) = flag {
                 cmd.arg(f);
             }
-            cmd.arg(crate::safe_path_arg(output).as_ref());
+            cmd.arg(crate::safe_path_arg(output));
         }
     }
 }
@@ -142,7 +140,7 @@ macro_rules! impl_base_builder_accessors {
                 self
             }
 
-            pub fn arg<S: AsRef<str>>(&mut self, arg: S) -> &mut Self {
+            pub fn arg<S: AsRef<std::ffi::OsStr>>(&mut self, arg: S) -> &mut Self {
                 self.base.arg(arg);
                 self
             }
@@ -251,6 +249,36 @@ mod tests {
         builder.apply_to_command(&mut cmd);
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
         assert_eq!(args, vec!["-v", "-y"]);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn builder_preserves_native_path_identity_for_each_argument() {
+        use std::ffi::{OsStr, OsString};
+        #[cfg(unix)]
+        let invalid = |i| {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(vec![b'a', 0xff - i])
+        };
+        #[cfg(windows)]
+        let invalid = |i: u8| {
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&[97, 0xd800 + u16::from(i)])
+        };
+        let (first, other) = (invalid(0_u8), invalid(1));
+        let mut dest = OsString::from("-out");
+        dest.push(&other);
+        let mut builder = BaseBuilder::new();
+        builder.input(&first).input(&other).output(&dest);
+        let mut cmd = Command::new("fixture");
+        builder.apply_first_input(&mut cmd, None);
+        builder.apply_all_inputs(&mut cmd, Some("-i"));
+        builder.apply_output(&mut cmd, None);
+        let mut expected = OsString::from("./");
+        expected.push(&dest);
+        let flag = OsStr::new("-i");
+        let args: [&OsStr; 6] = [&first, flag, &first, flag, &other, &expected];
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), args);
     }
 
     #[test]

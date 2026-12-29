@@ -2208,7 +2208,6 @@ pub mod messages {
     pub const MSG_GPU_START_TIME: &str = "GPU Audit: Hardware acceleration probe initiated at {}";
     pub const MSG_GPU_VT_INFO: &str = "GPU Audit: VideoToolbox hardware acceleration discovered";
     pub const MSG_HOME_DETERMINE_FAIL: &str = "Audit: Failed to determine user home directory: {}";
-    pub const MSG_PATH_NON_UTF8: &str = "Audit: Path is not valid UTF-8: {}";
     pub const MSG_PHASE_2_SSIM: &str = "Phase 2 Audit: SSIM-based refinement active";
     pub const MSG_PHASE_2_ULTIMATE: &str = "Phase 2 Audit: Ultimate quality refinement active";
     pub const MSG_PHASE_2_UPWARD: &str = "Phase 2 Audit: Upward quality refinement active";

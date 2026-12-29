@@ -366,6 +366,7 @@ pub fn analyze_image_with_cache(
     path: &Path,
     cache: Option<&crate::analysis_cache::AnalysisCache>,
 ) -> Result<ImageAnalysis> {
+    crate::path_safety::text_path(path)?;
     // Fast-path for JPEGs: Bypass the SQLite cache entirely because:
     // 1. JPEG analysis (DQT markers only) is faster than SQLite/Hashing overhead.
     // 2. We don't need pixel-level features for JPEG->JXL lossless transcoding.
