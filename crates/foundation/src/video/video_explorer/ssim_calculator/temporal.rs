@@ -19,33 +19,61 @@ fn observe(peak: &mut f64, limit: &mut Option<f64>, value: f64, threshold: f64) 
 
 // A small chroma patch can disappear in a frame mean. Require the entire
 // 4:2:0 footprint of one 16x16 block to shift together beyond the noise budget.
+// Signed run lengths test every origin in one pass with one byte per column.
 fn chroma_patch(a: &[u8], b: &[u8], width: usize, limit: f64) -> Option<f64> {
-    let height = a.len() / width;
-    if height < 8 || width < 8 {
+    if width < 8 || a.len() / width < 8 {
         return None;
     }
-    for top in (0..height).step_by(8) {
-        for left in (0..width).step_by(8) {
-            let i = top.min(height - 8) * width + left.min(width - 8);
-            let rising = b[i] > a[i];
-            if f64::from(b[i].abs_diff(a[i])) < limit {
-                continue;
-            }
-            let mut floor = 255;
-            for row in (i..i + 8 * width).step_by(width) {
-                for j in row..row + 8 {
-                    let delta = if rising {
-                        b[j].saturating_sub(a[j])
-                    } else {
-                        a[j].saturating_sub(b[j])
-                    };
-                    floor = floor.min(delta);
-                }
-                if f64::from(floor) < limit {
-                    break;
+    // Every 8-row window intersects one of these rows. Ordinary encoder
+    // noise rarely crosses the threshold for eight adjacent samples.
+    let possible = a
+        .chunks_exact(width)
+        .zip(b.chunks_exact(width))
+        .skip(7)
+        .step_by(8)
+        .any(|(before, after)| {
+            let mut run = 0;
+            for (&x, &y) in before.iter().zip(after) {
+                if f64::from(x.abs_diff(y)) < limit {
+                    run = 0;
+                } else {
+                    run += 1;
+                    if run == 8 {
+                        return true;
+                    }
                 }
             }
-            if f64::from(floor) >= limit {
+            false
+        });
+    if !possible {
+        return None;
+    }
+    let mut columns = vec![0_i8; width];
+    for (y, (before, after)) in a.chunks_exact(width).zip(b.chunks_exact(width)).enumerate() {
+        let mut run = 0_i8;
+        for (x, column) in columns.iter_mut().enumerate() {
+            let delta = f64::from(after[x]) - f64::from(before[x]);
+            *column = if delta >= limit {
+                (*column).max(0).saturating_add(1)
+            } else if delta <= -limit {
+                (*column).min(0).saturating_sub(1)
+            } else {
+                0
+            };
+            run = match *column {
+                8.. => run.max(0) + 1,
+                ..=-8 => run.min(0) - 1,
+                _ => 0,
+            };
+            if run.abs() == 8 {
+                // Only the first qualifying window needs its exact minimum.
+                let mut floor = u8::MAX;
+                for row in y - 7..=y {
+                    let end = row * width + x;
+                    for i in end - 7..=end {
+                        floor = floor.min(a[i].abs_diff(b[i]));
+                    }
+                }
                 return Some(f64::from(floor));
             }
         }
@@ -72,7 +100,7 @@ fn plane_error(src: &[u8], dst: &[u8]) -> (i64, usize) {
 
 // A single missing shot can have zero signed bias, the same gradients and a high VMAF.
 // Compare a grossly mismatched pair with an adjacent frame where the streams agree.
-// Require a hold on one side and a cut on the other. A cut or hold by itself is valid.
+// A hold across a cut or a reciprocal frame swap is evidence of changed order.
 #[derive(Default)]
 struct Transition {
     source: Vec<u8>,
@@ -87,7 +115,7 @@ impl Transition {
         error: usize,
         frame: usize,
         already_rejected: bool,
-    ) -> Option<usize> {
+    ) -> Option<(usize, usize)> {
         // These are plane totals at the same 8-bit resolution as the spatial checks.
         // Allow two levels of encoder noise. Require at least 1/8 of full scale
         // of mean absolute change, not a single bright pixel or a low frame score.
@@ -106,9 +134,20 @@ impl Transition {
             self.pending.clear();
             self.source.clear();
             self.source.extend_from_slice(src);
-            return previous.then(|| frame - 1);
+            return previous.then(|| (frame - 1, 1));
         }
         let suspect = !already_rejected && error >= cut;
+        // Two distinct shots between unrelated neighbors have no hold to
+        // compare against. Require both cross-matches, not just a large error.
+        if suspect
+            && !self.pending.is_empty()
+            && plane_error(&self.pending, src).1 <= hold
+            && plane_error(&self.source, dst).1 <= hold
+        {
+            self.source.clear();
+            self.pending.clear();
+            return Some((frame - 1, 2));
+        }
         let missing = suspect
             && self.pending.is_empty()
             && !self.source.is_empty()
@@ -119,7 +158,7 @@ impl Transition {
             self.source.extend_from_slice(src);
             self.pending.extend_from_slice(dst);
         }
-        missing.then_some(frame)
+        missing.then_some((frame, 1))
     }
 }
 
@@ -256,14 +295,14 @@ fn scan(
                 spatial.defect.get_or_insert((reason, count + 1));
             }
         }
-        if let Some(frame) = transition.inspect(
+        if let Some((frame, affected)) = transition.inspect(
             &a[..area],
             &b[..area],
             luma_error,
             count + 1,
             spatial.defect_frames != previous_defects,
         ) {
-            spatial.defect_frames += 1;
+            spatial.defect_frames += affected;
             if spatial.defect.is_none_or(|(_, earlier)| frame < earlier) {
                 spatial.defect = Some(("temporal_change", frame));
             }
@@ -475,6 +514,79 @@ pub(in super::super) fn final_quality_pair(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adjacent_distinct_shots_cannot_trade_places() -> Result<()> {
+        const W: usize = 64;
+        const PAIR: usize = W * (W + 2) * 3;
+        let mut stream = vec![128; 4 * PAIR];
+        for (index, pair) in stream.as_chunks_mut::<PAIR>().0.iter_mut().enumerate() {
+            let (src, dst) = pair.split_at_mut(PAIR / 2);
+            src[W * W] = 16;
+            if index == 1 || index == 2 {
+                for (x, value) in src[..W * W].iter_mut().enumerate() {
+                    *value = if (x % W < W / 2) == (index == 1) {
+                        64
+                    } else {
+                        192
+                    };
+                }
+                dst[..W * W].copy_from_slice(&src[..W * W]);
+            }
+        }
+        let check = |data: &[u8]| -> Result<_> {
+            let proof = scan(data, W, W, 4, None)?.0;
+            Ok((proof.defect, proof.defect_frames))
+        };
+        assert_eq!(check(&stream)?, (None, 0));
+        // The surrounding gray frames match neither shot. Both cuts and the
+        // per-frame means survive, but the two images are in the wrong order.
+        for pair in stream[PAIR..3 * PAIR].as_chunks_mut::<PAIR>().0 {
+            for value in &mut pair[PAIR / 2..PAIR / 2 + W * W] {
+                *value = 255 - *value;
+            }
+        }
+        assert_eq!(check(&stream)?, (Some(("temporal_change", 2)), 2));
+        Ok(())
+    }
+
+    fn synthetic_ffv1(path: std::path::PathBuf, filter: &str) -> Result<std::path::PathBuf> {
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin", "-v", "error", "-f", "lavfi", "-i", filter, "-c:v", "ffv1", "-threads",
+                "1",
+            ])
+            .arg(&path)
+            .status()?;
+        ensure!(status.success(), "Synthetic movie generation failed");
+        Ok(path)
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libvmaf"]
+    fn paired_alternating_shots_keep_native_frame_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let movie = |name: &str, a: usize, b: usize| -> Result<_> {
+            let path = dir.path().join(name);
+            let filter = format!(
+                "nullsrc=s=320x320:r=24:d=2,format=yuv420p,geq=lum='40+floor(if(eq(N,{a}),X,if(eq(N,{b}),319-X,Y))/2)':cb=128:cr=128"
+            );
+            synthetic_ffv1(path, &filter)
+        };
+        let src = movie("source.mkv", 5, 6)?;
+        let dst = movie("swap.mkv", 6, 5)?;
+        let control = final_quality_pair(&src, &src, 4, Some((320, 320)))?;
+        assert_eq!(control.defect, None);
+        for step in [1, 4] {
+            let proof = final_quality_pair(&src, &dst, step, Some((320, 320)))?;
+            assert_eq!(proof.checked_frames, Some(48.0));
+            assert_eq!(
+                (proof.defect, proof.defect_frames),
+                (Some(("temporal_change", 6)), 2)
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn adjacent_shots_match_even_when_the_frame_mean_does_not_change() -> Result<()> {
@@ -740,6 +852,40 @@ mod tests {
     }
 
     #[test]
+    fn chroma_patch_has_no_grid_alignment_blind_spots() -> Result<()> {
+        let (w, h) = (66, 50);
+        let stride = w * (h + 2);
+        let mut pair = vec![128; stride * 3];
+        pair[w * h] = 16;
+        let half = pair.len() / 2;
+        for offset in [stride, stride + stride / 4] {
+            for value in [118, 138] {
+                for (x, y) in [(0, 0), (1, 5), (7, 7), (w / 2 - 8, h / 2 - 8)] {
+                    pair[half..].fill(128);
+                    let first = half + offset + y * (w / 2) + x;
+                    for row in 0..8 {
+                        let start = first + row * w / 2;
+                        pair[start..start + 8].fill(value);
+                    }
+                    let check = |frame: &[u8]| scan(frame, w, h, 4, None).map(|m| m.0);
+                    let proof = check(&pair)?;
+                    assert_eq!(
+                        proof.defect,
+                        Some(("color_shift", 1)),
+                        "{offset} {value} {x} {y}"
+                    );
+                    assert_eq!(proof.patch_bias, Some(10.0));
+                    for opposite in [128, if value == 118 { 138 } else { 118 }] {
+                        pair[first + 4 * (w / 2) + 3] = opposite;
+                        assert!(check(&pair)?.defect.is_none());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn local_chroma_shift_can_hide_in_a_passing_frame_mean() -> Result<()> {
         let (w, h) = (64, 64);
         let stride = w * (h + 2);
@@ -791,15 +937,7 @@ mod tests {
             let filter = format!(
                 "nullsrc=s={size}:r=2:d=1,format=yuv420p,geq=lum='{luma}':cb={chroma}:cr=128"
             );
-            let status = std::process::Command::new("ffmpeg")
-                .args([
-                    "-nostdin", "-v", "error", "-f", "lavfi", "-i", &filter, "-c:v", "ffv1",
-                    "-threads", "1",
-                ])
-                .arg(&path)
-                .status()?;
-            ensure!(status.success(), "Synthetic movie generation failed");
-            Ok(path)
+            synthetic_ffv1(path, &filter)
         };
         let fine_hd = make(
             "fine_hd.mkv",
@@ -832,6 +970,13 @@ mod tests {
             assert_eq!(proof.defect.map(|d| d.0), reason);
             assert_eq!(proof.checked_frames, Some(2.0));
         }
+        let off_grid = synthetic_ffv1(
+            dir.path().join("chroma.mkv"),
+            "nullsrc=s=256x224:r=2:d=1,format=yuv420p,geq=lum='32+floor(X/2)':cb='128+10*between(X,1,8)*between(Y,3,10)':cr=128",
+        )?;
+        let patch = final_quality_pair(&ramp, &off_grid, 1, None)?;
+        assert_eq!(patch.defect, Some(("color_shift", 1)));
+        assert_eq!(patch.defect_frames, 2);
         let high_score = final_quality_pair(&ramp, &shifted, 1, None)?;
         assert!(high_score.mean.is_some_and(|v| v > 86.0));
         assert!(high_score.chroma.is_some_and(|(u, v)| u > 30.0 && v > 30.0));
