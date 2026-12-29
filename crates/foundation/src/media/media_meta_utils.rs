@@ -396,6 +396,8 @@ pub struct GifHeaderScan {
     pub needs_original_container: bool,
     /// A graphic may advance on user input, independently of its delay.
     pub waits_for_input: bool,
+    /// Presentation semantics unavailable to a timed raster sequence.
+    pub flat_limit: Option<&'static str>,
     pub palette_size: Option<u32>,
     pub app_extensions: Option<Vec<String>>,
     pub has_transparency: bool,
@@ -473,8 +475,8 @@ pub(crate) fn scan_gif_applications(
         None
     };
 
-    // A non-square pixel aspect ratio also changes the displayed canvas.
-    let mut needs_original_container = !matches!(buf[12], 0 | 49);
+    let mut display_extension = false;
+    let mut needs_original_container = false;
     let mut waits_for_input = false;
     let mut app_extensions: Vec<String> = Vec::new();
     let mut has_transparency = false;
@@ -523,6 +525,11 @@ pub(crate) fn scan_gif_applications(
                             }
                         } else {
                             needs_original_container = true;
+                            // These known metadata carriers have separate verification.
+                            display_extension |= !matches!(
+                                vendor_bytes,
+                                b"XMP DataXMP" | b"PEMIAXMP001" | b"ICCRGBG1012"
+                            );
                         }
                         if block_size == 11 {
                             match std::str::from_utf8(vendor_bytes) {
@@ -554,6 +561,7 @@ pub(crate) fn scan_gif_applications(
                     }
                     _ => {
                         needs_original_container = true;
+                        display_extension |= ext_type != 0xfe; // comments are not rendered
                         pos = skip_sub_blocks(buf, pos + 2)?;
                     }
                 }
@@ -678,9 +686,20 @@ pub(crate) fn scan_gif_applications(
             ),
         )
     })?;
+    let flat_limit = if waits_for_input {
+        Some("GIF user input cannot be verified by a timed animation. Original retained")
+    } else if !matches!(buf[12], 0 | 49) {
+        // GIF89a stores (aspect * 64) - 15, with zero meaning unspecified.
+        Some("GIF non-square pixel aspect requires the original container. Original retained")
+    } else if display_extension {
+        Some("GIF text or display extension requires the original container. Original retained")
+    } else {
+        None
+    };
     Ok(GifHeaderScan {
-        needs_original_container: needs_original_container || waits_for_input,
+        needs_original_container: needs_original_container || flat_limit.is_some(),
         waits_for_input,
+        flat_limit,
         palette_size,
         app_extensions,
         has_transparency,

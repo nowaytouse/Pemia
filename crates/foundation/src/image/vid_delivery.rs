@@ -47,12 +47,15 @@ pub fn target(path: &Path, distribution: bool) -> Result<Option<Target>> {
     let kind = detect_regular_file_format(path)?;
     let animate = match kind {
         FormatKind::Gif if distribution => {
-            !crate::media_meta_utils::scan_gif_headers(path)?.waits_for_input
+            crate::media_meta_utils::scan_gif_headers(path)?
+                .flat_limit
+                .is_none()
                 && crate::media_meta_utils::gif_has_displayed_motion(path)?
         }
         FormatKind::Png => {
             super::png_validation::is_apng_file(path)?
-                && super::png_validation::separate_default(path)?.is_none()
+                && super::png_validation::apng_presentation(path)?
+                    .is_some_and(|p| p.flat_limit.is_none())
         }
         FormatKind::WebP => {
             crate::image_formats::webp::is_animated(path)?
@@ -167,34 +170,12 @@ fn animation(
     format: ImageFormat,
     mut visit: impl FnMut(usize, image::Frame) -> Result<()>,
 ) -> Result<Timeline> {
-    if format == ImageFormat::Png {
-        // Decoding into RGBA8 cannot establish losslessness for 16-bit APNG or transformed color.
-        let mut header = [0u8; 25];
-        std::io::Read::read_exact(
-            &mut crate::io_utils::open_regular_nofollow(path)?,
-            &mut header,
-        )?;
-        if header[24] > 8
-            || super::png_validation::has_matching_chunk(path, |chunk| {
-                matches!(
-                    chunk,
-                    b"cICP" | b"gAMA" | b"cHRM" | b"iCCP" | b"cLLI" | b"mDCV"
-                )
-            })?
-        {
-            return Err(
-                KeepSource("APNG bit depth or color fidelity cannot be verified after preprocessing. Original retained").into(),
-            );
-        }
-        // A playback decoder omits a separate default image even when its pixels
-        // happen to match frame zero. Only the APNG repacker can preserve both.
-        let info = super::png_validation::parse_apng_animation(
-            &super::modern_lossy_static::read_static_probe_input(path)?,
-        )?
-        .context("invalid APNG")?;
-        if !info.first_frame_uses_idat {
-            return Err(KeepSource(super::png_validation::SEPARATE_DEFAULT).into());
-        }
+    if format == ImageFormat::Png
+        && let Some(reason) = super::png_validation::apng_presentation(path)?
+            .context("invalid APNG")?
+            .flat_limit
+    {
+        return Err(KeepSource(reason).into());
     }
     let stream = BufReader::new(crate::io_utils::open_regular_nofollow(path)?);
     let mut reader = if format == ImageFormat::Png {
@@ -208,8 +189,8 @@ fn animation(
     }
     let repeats = if format == ImageFormat::Gif {
         let control = crate::media_meta_utils::scan_gif_headers(path)?;
-        if control.waits_for_input {
-            return Err(KeepSource(super::special_media::GIF_INPUT).into());
+        if let Some(reason) = control.flat_limit {
+            return Err(KeepSource(reason).into());
         }
         match control.loop_count {
             Some(0) => None,
@@ -1798,6 +1779,52 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn apng_repack_preserves_display_declarations_that_flat_frames_omit() -> Result<()> {
+        use crate::image::special_media;
+        let work = tempfile::tempdir()?;
+        let source = work.path().join("sample.png");
+        let plain = apng_with_default(255, 8, None, 0)?;
+        fs::write(&source, &plain)?;
+        let gif = work.path().join("playback.gif");
+        assert!(deliver_local(&source, &gif, Target::Gif)?);
+        special_media::verify_delivery(&source, &gif, false)?;
+        assert_eq!(fs::read(&gif)?[12], 0); // GIF has no declared pixel aspect ratio.
+
+        for (kind, value) in [
+            (b"pHYs", &[0, 0, 0, 2, 0, 0, 0, 1, 0][..]),
+            (b"pHYs", &[0, 0, 14, 196, 0, 0, 14, 196, 1]),
+            (b"sRGB", &[2]),
+            (b"sBIT", &[7, 7, 7, 8]),
+            (b"bKGD", &[0, 1, 0, 2, 0, 3]),
+        ] {
+            let mut bytes = plain[..33].to_vec();
+            bytes.extend_from_slice(&u32::try_from(value.len())?.to_be_bytes());
+            bytes.extend_from_slice(kind);
+            bytes.extend_from_slice(value);
+            bytes.extend_from_slice(&crc32fast::hash(&bytes[37..]).to_be_bytes());
+            bytes.extend_from_slice(&plain[33..]);
+            fs::write(&source, &bytes)?;
+            assert!(special_media::verify_delivery(&source, &gif, false).is_err());
+            assert!(special_media::require_verified_replacement(&source, &gif).is_err());
+            assert!(flat_animation_retention(&source)?.is_some());
+            assert!(special_media::original_only(&source)?.is_none());
+            let dir = tempfile::tempdir_in(work.path())?;
+            for format in [Target::Gif, Target::Avif] {
+                assert_eq!(target(&source, format == Target::Avif)?, None);
+                let file = dir.path().join(format!("out.{}", format.extension()));
+                assert!(!deliver_local(&source, &file, format)?);
+                assert!(!file.exists());
+            }
+            let packed = dir.path().join("packed.png");
+            assert!(apng::optimize(&source, &packed)?);
+            special_media::verify_delivery(&source, &packed, false)?;
+            fs::write(&source, &plain)?;
+            assert!(special_media::verify_delivery(&source, &packed, false).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn apng_repack_separate_default_is_not_a_playback_sample() -> Result<()> {
         use crate::image::special_media;
         let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)?;
@@ -1921,7 +1948,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn gif_user_input_is_not_a_timed_frame() -> Result<()> {
+    fn gif_display_controls_are_not_timed_rasters() -> Result<()> {
         use super::super::special_media;
         let work = tempfile::tempdir()?;
         let png = work.path().join("source.png");
@@ -1943,7 +1970,41 @@ pub(super) mod tests {
         fs::write(&plain, &bytes)?;
         assert_eq!(target(&plain, true)?, Some(Target::Avif));
         special_media::verify_delivery(&png, &plain, false)?;
-        let interactive = work.path().join("wait.gif");
+        let interactive = work.path().join("control.gif");
+        for par in [0, 49, 17, 113] {
+            let mut altered = bytes.clone();
+            altered[12] = par;
+            fs::write(&interactive, &altered)?;
+            let ordinary = matches!(par, 0 | 49);
+            assert_eq!(target(&interactive, true)?.is_some(), ordinary);
+            assert_eq!(
+                special_media::verify_delivery(&png, &interactive, false).is_ok(),
+                ordinary
+            );
+            assert_eq!(
+                special_media::require_verified_replacement(&interactive, &png).is_ok(),
+                ordinary
+            );
+        }
+        for block in [
+            &b"\x21\x01\x0c\0\0\0\0\x20\0\x10\0\x08\x08\x01\0\x04Test\0"[..],
+            b"\x21\xff\x0bABCDEFGHIJK\x05Hello\0",
+        ] {
+            let mut altered = bytes.clone();
+            let offset = altered
+                .windows(3)
+                .position(|b| b == b"\x21\xf9\x04")
+                .context("no control")?;
+            altered.splice(offset..offset, block.iter().copied());
+            fs::write(&interactive, &altered)?;
+            assert!(target(&interactive, true)?.is_none());
+            assert!(special_media::require_verified_replacement(&interactive, &png).is_err());
+            assert!(!deliver_local(
+                &interactive,
+                &work.path().join("flat.avif"),
+                Target::Avif
+            )?);
+        }
         let controls: Vec<_> = bytes
             .windows(3)
             .enumerate()

@@ -443,18 +443,34 @@ fn invalid_png(message: impl Into<String>) -> ImgQualityError {
 /// # Errors
 /// Returns an error when PNG or APNG structure is malformed.
 pub fn parse_apng_animation(data: &[u8]) -> Result<Option<ApngAnimationInfo>> {
-    inspect_png(data, None)
+    Ok(inspect_png(data, None)?.map(|p| p.info))
 }
 
 pub(super) fn confirmed_static_only(path: &Path) -> Result<bool> {
     let data = super::modern_lossy_static::read_static_probe_input(path)?;
-    Ok(inspect_png(&data, None)?.is_none_or(|a| a.frame_count == 1 && a.first_frame_uses_idat))
+    Ok(parse_apng_animation(&data)?.is_none_or(|a| a.frame_count == 1 && a.first_frame_uses_idat))
 }
 
 pub(super) const SEPARATE_DEFAULT: &str =
     "APNG has a separate default image outside playback. Preserve the original container";
 
-pub(super) fn separate_default(path: &Path) -> Result<Option<ApngAnimationInfo>> {
+pub(super) struct ApngPresentation {
+    pub info: ApngAnimationInfo,
+    pub flat_limit: Option<&'static str>,
+}
+
+impl ApngPresentation {
+    // A single participating image uses the regular static PNG checks.
+    pub(super) const fn archive_limit(&self) -> Option<&'static str> {
+        if self.info.frame_count == 1 && self.info.first_frame_uses_idat {
+            None
+        } else {
+            self.flat_limit
+        }
+    }
+}
+
+pub(super) fn apng_presentation(path: &Path) -> Result<Option<ApngPresentation>> {
     let mut declared = false;
     has_matching_chunk(path, |kind| {
         declared = kind == b"acTL";
@@ -463,8 +479,10 @@ pub(super) fn separate_default(path: &Path) -> Result<Option<ApngAnimationInfo>>
     if !declared {
         return Ok(None);
     }
-    let data = super::modern_lossy_static::read_static_probe_input(path)?;
-    Ok(parse_apng_animation(&data)?.filter(|info| !info.first_frame_uses_idat))
+    inspect_png(
+        &super::modern_lossy_static::read_static_probe_input(path)?,
+        None,
+    )
 }
 
 // Only small, self-contained metadata records qualify. Preserve every
@@ -818,7 +836,7 @@ struct StaticLayout {
 fn inspect_png(
     data: &[u8],
     mut layout: Option<&mut StaticLayout>,
-) -> Result<Option<ApngAnimationInfo>> {
+) -> Result<Option<ApngPresentation>> {
     if data.get(..8) != Some(PNG_SIGNATURE) {
         return Err(invalid_png("Invalid PNG signature"));
     }
@@ -834,6 +852,7 @@ fn inspect_png(
     let mut saw_fdat = false;
     let mut frame_has_data = false;
     let mut first_frame_uses_idat = false;
+    let mut flat_limit = None;
     let mut saw_iend = false;
     let mut competing_profile = false;
 
@@ -946,6 +965,17 @@ fn inspect_png(
             return Err(invalid_png("PNG contains more than one IHDR chunk"));
         }
 
+        // Keep the declaration with the same CRC-checked snapshot as the frame
+        // controls. RGBA8 playback cannot prove the physical display or color intent.
+        match &chunk_type {
+            b"pHYs" => flat_limit = Some("APNG pixel aspect or density requires exact repacking"),
+            b"cICP" | b"gAMA" | b"cHRM" | b"iCCP" | b"cLLI" | b"mDCV" | b"sRGB" | b"sBIT"
+            | b"bKGD" => {
+                flat_limit
+                    .get_or_insert("APNG color or background declarations require exact repacking");
+            }
+            _ => (),
+        }
         if saw_idat && chunk_type != *b"IDAT" {
             idat_section_closed = true;
         }
@@ -1127,11 +1157,19 @@ fn inspect_png(
             "APNG acTL frame count or final frame data does not match the stream",
         ));
     }
-    Ok(Some(ApngAnimationInfo {
-        frame_count,
-        num_plays,
-        duration_secs,
-        first_frame_uses_idat,
+    if !first_frame_uses_idat {
+        flat_limit = Some(SEPARATE_DEFAULT);
+    } else if data[24] > 8 {
+        flat_limit = Some("APNG bit depth requires exact repacking");
+    }
+    Ok(Some(ApngPresentation {
+        info: ApngAnimationInfo {
+            frame_count,
+            num_plays,
+            duration_secs,
+            first_frame_uses_idat,
+        },
+        flat_limit,
     }))
 }
 

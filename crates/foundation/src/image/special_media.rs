@@ -10,8 +10,6 @@ use std::path::Path;
 pub(super) const SPATIAL: &str = "Panorama, stereo or spatial calibration cannot be verified after conversion. Original retained";
 pub(super) const HDR: &str =
     "HDR brightness or color declarations require verified HDR delivery. Original retained";
-pub(super) const GIF_INPUT: &str =
-    "GIF user input cannot be verified by a timed animation. Original retained";
 const GAIN_MAP: &str =
     "HDR gain map or tone mapping cannot be verified after conversion. Original retained";
 const AUXILIARY: &str = "Source contains depth or other auxiliary layers. Original retained";
@@ -200,18 +198,18 @@ fn retention(path: &Path, proof: Protection<'_>) -> Result<Option<&'static str>>
     }
     match kind {
         FormatKind::Gif if let Protection::Replacement(destination) = proof => {
-            let protected = match crate::media_meta_utils::scan_gif_headers(path) {
-                Ok(scan) if !scan.waits_for_input => return Ok(None),
-                Ok(_) => Ok(Some(GIF_INPUT)),
-                Err(error) => Err(error.into()),
-            };
+            let protected =
+                crate::media_meta_utils::scan_gif_headers(path).map(|scan| scan.flat_limit);
+            if matches!(protected, Ok(None)) {
+                return Ok(None);
+            }
             if let Some(output) = destination
                 && detect_true_format(output)? == FormatKind::Gif
             {
                 crate::gif_recovery::verify_repair_content(path, output)?;
                 return Ok(None);
             }
-            protected
+            Ok(protected?)
         }
         FormatKind::Jpeg => Ok(super::image_jpeg_analysis::presentation_reason(
             &read_static_probe_input(path)?,
@@ -220,10 +218,11 @@ fn retention(path: &Path, proof: Protection<'_>) -> Result<Option<&'static str>>
         FormatKind::Png => {
             // Multi-frame posters can still take the exact APNG repack path.
             // A flat replacement or a static JXL cannot prove both roles.
-            if let Some(info) = super::png_validation::separate_default(path)?
-                && (info.frame_count == 1 || !matches!(proof, Protection::Original))
+            if let Some(animation) = super::png_validation::apng_presentation(path)?
+                && (animation.info.frame_count == 1 || !matches!(proof, Protection::Original))
+                && let Some(reason) = animation.archive_limit()
             {
-                return Ok(Some(super::png_validation::SEPARATE_DEFAULT));
+                return Ok(Some(reason));
             }
             let pixel_jxl = match proof {
                 Protection::Original => false,
