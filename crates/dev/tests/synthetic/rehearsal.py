@@ -37,6 +37,12 @@ for arg in "$@"; do
     if [ "$prev" = "-crf" ]; then crf="$arg"; fi
     case "$arg" in
         */source.mkv) reference="$arg" ;;
+        *libvmaf=*)
+            if [ -n "$FAIL_METRIC" ]; then
+                echo "canary $TOOL_NOTICE" >&2
+                exit "$FAIL_METRIC"
+            fi
+            ;;
         -progress)
             if [ -n "$CHECK_FRAME_COUNT" ]; then echo count >> "$TRACE"; fi
             ;;
@@ -264,14 +270,20 @@ class VideoRehearsal(unittest.TestCase):
         self.assertIn(tags["location"], {point, point[:-1] + "+000.000/"})
         markers = (name, title, "12.3456", "98.7654", stderr)
         self.check_probe(path, "candidate", "libx265", markers=markers, TOOL_NOTICE=stderr)
-        self.check_probe(
-            path, "error", "libx265", reasons={"encode"}, tool_exit=73,
-            markers=markers, TOOL_NOTICE=stderr, FAIL_SAMPLE="73",
-            expected_media={
-                "codec": "H.264", "width": 320, "height": 240, "depth": 8,
-                "frames": 24, "audio": False, "hdr": False,
-            },
-        )
+        for reason, fault, code in [
+            ("encode", {"FAIL_SAMPLE": "73"}, 73),
+            ("quality_check", {"FAIL_METRIC": "43"}, 43),
+            ("quality_check", {"FAIL_METRIC": "0"}, None),  # empty success is still an error
+        ]:
+            with self.subTest(reason=reason, code=code):
+                self.check_probe(
+                    path, "error", "libx265", reasons={reason}, tool_exit=code,
+                    markers=markers, TOOL_NOTICE=stderr, **fault,
+                    expected_media={
+                        "codec": "H.264", "width": 320, "height": 240, "depth": 8,
+                        "frames": 24, "audio": False, "hdr": False,
+                    },
+                )
 
     def test_single_frame_exclusion_keeps_staging_path_private(self):
         source = self.source("single", "testsrc2=s=320x240", "-frames:v 1 -crf 10")

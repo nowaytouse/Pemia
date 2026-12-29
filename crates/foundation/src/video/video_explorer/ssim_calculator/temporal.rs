@@ -425,10 +425,17 @@ fn measure(
             crate::process_runner::video_process_hard_timeout(),
             "final video quality",
         )?;
-        let (scores, count, expand) = reader
+        let samples = reader
             .join()
-            .map_err(|_| anyhow::anyhow!("Video sample reader failed"))??;
-        ensure!(out.status.success(), "Incomplete paired frame measurement");
+            .map_err(|_| anyhow::anyhow!("Video sample reader failed"))?;
+        // A failed tool also closes the pipe. Keep its numeric status for the
+        // anonymous receipt instead of letting a secondary short read hide it.
+        if !out.status.success() {
+            return Err(
+                anyhow::Error::msg(out.status).context("Incomplete paired frame measurement")
+            );
+        }
+        let (scores, count, expand) = samples?;
         let chroma = if scoring_step.is_some() {
             Some(super::parse_psnr_uv(out.status, &out.stderr)?.context("Missing final PSNR U/V")?)
         } else {
