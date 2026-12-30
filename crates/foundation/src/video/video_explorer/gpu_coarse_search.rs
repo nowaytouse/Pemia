@@ -8519,6 +8519,48 @@ mod tests {
         }
     }
 
+    fn hevc_ramp_source(
+        input: &std::path::Path,
+        size: &str,
+        filter: &str,
+        gop: &str,
+        quality: &str,
+        frames: &str,
+    ) -> anyhow::Result<()> {
+        let create = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("nullsrc=s={size}:r=24:d=1"),
+                "-vf",
+                filter,
+                "-frames:v",
+                frames,
+                "-c:v",
+                "libx264",
+                "-g",
+                gop,
+                "-threads",
+                "1",
+                "-crf",
+                quality,
+                "-colorspace",
+                "bt709",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+            ])
+            .arg(input)
+            .status()?;
+        anyhow::ensure!(create.success());
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires FFmpeg with libx264, x265 4.4 and libvmaf"]
     fn slow_hevc_preserves_dither_and_rechecks_spatial_retries() -> anyhow::Result<()> {
@@ -8563,37 +8605,14 @@ mod tests {
             let dir = tempfile::tempdir()?;
             let input = dir.path().join("source.mp4");
             let output = dir.path().join("candidate.mov");
-            let create = std::process::Command::new("ffmpeg")
-                .args([
-                    "-nostdin",
-                    "-loglevel",
-                    "error",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    &format!("nullsrc=s={size}:r=24:d=1"),
-                    "-vf",
-                    filter,
-                    "-frames:v",
-                    if retry.is_some() { "12" } else { "24" },
-                    "-c:v",
-                    "libx264",
-                    "-g",
-                    gop,
-                    "-threads",
-                    "1",
-                    "-crf",
-                    quality,
-                    "-colorspace",
-                    "bt709",
-                    "-color_primaries",
-                    "bt709",
-                    "-color_trc",
-                    "bt709",
-                ])
-                .arg(&input)
-                .status()?;
-            anyhow::ensure!(create.success());
+            hevc_ramp_source(
+                &input,
+                size,
+                filter,
+                gop,
+                quality,
+                if retry.is_some() { "12" } else { "24" },
+            )?;
             let probe = crate::ffprobe::probe_video(&input)?;
             let mut args = hevc_test_args(&input, &output, &probe)?;
             args.final_output_preset = EncoderPreset::Slower;
@@ -8635,6 +8654,77 @@ mod tests {
             assert!(session.retry_spatial(&winner, &input, &verifier)?.is_none());
             assert_eq!(session.iterations, encodes);
         }
+        Ok(())
+    }
+
+    // Some x265 builds preserve the natural gradient exactly enough that the
+    // codec-specific example above never reaches either spatial retry.
+    #[test]
+    #[ignore = "requires FFmpeg with libx264, x265 4.4 and libvmaf"]
+    fn measured_staircase_retries_require_fresh_frame_evidence() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("smooth.mp4");
+        let output = dir.path().join("candidate.mov");
+        hevc_ramp_source(
+            &input,
+            "320x240",
+            "geq=lum=32+floor(Y/2)+2*floor(N/4):cb=128:cr=128",
+            "12",
+            "24",
+            "12",
+        )?;
+        let before = crate::common_utils::calculate_blake3_hash(&input)?;
+        let probe = crate::ffprobe::probe_video(&input)?;
+        let mut args = hevc_test_args(&input, &output, &probe)?;
+        args.final_output_preset = EncoderPreset::Slower;
+        args.max_crf = 23.0;
+        // Only the controlled candidate has regular two-level steps.
+        args.vf_args = vec![
+            "-vf".into(),
+            "geq=lum=32+2*floor(Y/4)+2*floor(N/4):cb=128:cr=128".into(),
+        ];
+        let mut flags = super::GpuSearchFlags::default();
+        flags.features.ultimate_mode = true;
+        let verifier = super::ExploreQualityVerifier {
+            input: &input,
+            output: &output,
+            probe_result: Some(&probe),
+            flags,
+        };
+        let mut tracking = super::TrackingState::default();
+        let mut session = super::CpuFineTuneSession::new(args, &mut tracking)?;
+        let bytes = session.encode_final_domain(23.0)?;
+        let (first, _) = session.verify_selection(23.0, bytes, &input, &verifier)?;
+        assert!(first.measured_quality_rejection(), "{first:?}");
+        assert_eq!(first.local_frames.unwrap().steps, 12, "{first:?}");
+        let rejected = crate::common_utils::calculate_blake3_hash(&output)?;
+        // Re-encoding the same defect must not turn it into a qualified result.
+        assert!(session.retry_spatial(&first, &input, &verifier)?.is_none());
+        assert_eq!(session.iterations, 3);
+        assert_eq!(
+            crate::common_utils::calculate_blake3_hash(&output)?,
+            rejected
+        );
+        session.fine_tune_encoder.vf_args.clear();
+        let recovered = session
+            .retry_spatial(&first, &input, &verifier)?
+            .expect("fresh spatial retry without the staircase");
+        assert!(super::verified_finalist(&recovered), "{recovered:?}");
+        assert!(
+            recovered
+                .local_frames
+                .is_some_and(|counts| counts.steps == 0)
+        );
+        assert_eq!(recovered.optimal_crf.to_bits(), 23.0_f32.to_bits());
+        assert_eq!(
+            recovered.output_pure_media_size,
+            crate::stream_size::measure_strict_pure_media(&output)?.pure_media_size()
+        );
+        assert_ne!(
+            crate::common_utils::calculate_blake3_hash(&output)?,
+            rejected
+        );
+        assert_eq!(crate::common_utils::calculate_blake3_hash(&input)?, before);
         Ok(())
     }
 
