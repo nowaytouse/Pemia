@@ -81,7 +81,7 @@ fn get_best_date_from_source(src: &Path) -> io::Result<Option<String>> {
         .arg("-EXIF:CreateDate")
         .input(src);
 
-    let output = match builder.build().output() {
+    let output = match builder.file_command()?.output() {
         Ok(out) => out,
         Err(e) => {
             crate::media_conversion_gate::delivery_metadata_path_audit(
@@ -243,7 +243,7 @@ pub(super) fn rehydrate_jxl_internal_metadata_without_orientation(
     )?;
     builder.input(dst);
 
-    let output = builder.build().output()?;
+    let output = builder.file_command()?.output()?;
     audit_exiftool_output("exiftool JXL metadata rehydrate", &output);
     if output.status.success() {
         return Ok(());
@@ -897,7 +897,7 @@ fn preserve_internal_core(src: &Path, dst: &Path) -> io::Result<()> {
     // JXL with already-embedded ICC: skip to preserve cjxl's authoritative profile.
     builder.arg("-api").arg("LargeFileSupport=1").input(dst);
 
-    let mut output = builder.build().output()?;
+    let mut output = builder.file_command()?.output()?;
 
     audit_exiftool_output("exiftool metadata copy", &output);
 
@@ -947,7 +947,7 @@ fn preserve_internal_core(src: &Path, dst: &Path) -> io::Result<()> {
                     append_nuclear_repair_exiftool(&mut repair_builder, src, &ext)?;
                     repair_builder.input(dst);
 
-                    output = repair_builder.build().output()?;
+                    output = repair_builder.file_command()?.output()?;
                 } else {
                     crate::media_conversion_gate::delivery_metadata_batch_audit(
                         "delivery_metadata",
@@ -1045,7 +1045,7 @@ fn fix_quicktime_dates(src: &Path, dst: &Path) -> io::Result<()> {
     }
     builder.input(dst);
 
-    let output = builder.build().output()?;
+    let output = builder.file_command()?.output()?;
     audit_exiftool_output("exiftool QuickTime date update", &output);
 
     if !output.status.success() {

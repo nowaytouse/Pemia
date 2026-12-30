@@ -3,7 +3,6 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Write;
 use std::ops::Deref;
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
@@ -516,14 +515,8 @@ fn acquire_canonical_dir_lock(abs_path: PathBuf) -> Result<DirLock> {
         }
     };
 
-    // 5. Apply flock (Exclusive, Non-blocking)
-    let fd = file.as_raw_fd();
-    // SAFETY: Using libc directly for lightweight advisory locking.
-    let result = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-
-    if result != 0_i32 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+    if let Err(err) = file.try_lock() {
+        if matches!(err, std::fs::TryLockError::WouldBlock) {
             held_dir_locks_guard("process_lock_registry_flock_busy_rollback").remove(&abs_path);
             return Err(anyhow!(
                 "This directory is already being processed by another Modern Format Boost \

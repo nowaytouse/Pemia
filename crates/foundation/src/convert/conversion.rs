@@ -1752,6 +1752,8 @@ pub fn commit_temp_to_output_preserving_exact_payload_checked(
     original: Option<&Path>,
     accept: impl FnOnce(&Path) -> std::io::Result<bool>,
 ) -> std::io::Result<bool> {
+    #[cfg(windows)]
+    crate::metadata::check_disposable_candidate(temp, output, original)?;
     commit_validated_candidate(temp, output, force, |candidate| {
         prepare_exact_payload_candidate(candidate, original)?;
         accept(candidate)
@@ -2017,6 +2019,8 @@ pub fn commit_temp_to_output_with_metadata_checked(
             "JPEG-reconstructible JXL commit requires its source JPEG",
         ));
     }
+    #[cfg(windows)]
+    crate::metadata::check_disposable_candidate(temp, output, original)?;
     commit_validated_candidate(temp, output, force, |candidate| {
         if preserve_codec_embedded_metadata && let Some(source) = original {
             prepare_reconstructible_jxl_candidate(source, candidate)?;

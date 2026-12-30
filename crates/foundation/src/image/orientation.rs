@@ -482,8 +482,8 @@ fn verify_reconstruction_geometry(
 /// # Errors
 /// Rejects incomplete tag reads and EXIF/XMP orientations other than identity.
 pub fn verify_pixel_jxl_orientation_metadata(path: &Path) -> Result<()> {
-    use crate::ToolBuilder;
-    let mut command = crate::ExiftoolBuilder::new()
+    let mut builder = crate::ExiftoolBuilder::new();
+    builder
         .arg("-a")
         .arg("-n")
         .arg("-j")
@@ -491,9 +491,8 @@ pub fn verify_pixel_jxl_orientation_metadata(path: &Path) -> Result<()> {
         .arg("-EXIF:Orientation")
         .arg("-XMP:Orientation")
         .arg("-Warning")
-        .arg("-Error")
-        .input(path)
-        .build();
+        .arg("-Error");
+    let mut command = builder.input(path).file_command()?;
     let result = crate::process_runner::run_command_with_liveness_timeout(
         &mut command,
         std::time::Duration::from_secs(30),
@@ -1331,7 +1330,6 @@ fn max_rgb_delta(ref_img: &image::DynamicImage, out_img: &image::DynamicImage) -
 /// # Errors
 /// Rejects unreadable, conflicting or invalid orientation evidence.
 pub fn read_exif_orientation(path: &Path) -> Result<u8> {
-    use crate::ToolBuilder;
     use crate::image_builders::ExiftoolBuilder;
 
     if !ExiftoolBuilder::check_available() {
@@ -1340,7 +1338,8 @@ pub fn read_exif_orientation(path: &Path) -> Result<u8> {
             path.display()
         )));
     }
-    let out = ExiftoolBuilder::new()
+    let mut builder = ExiftoolBuilder::new();
+    builder
         .arg("-n")
         .arg("-j")
         // Family 4 preserves every duplicate tag/warning as a distinct member.
@@ -1348,10 +1347,11 @@ pub fn read_exif_orientation(path: &Path) -> Result<u8> {
         .arg("-a")
         .arg("-IFD0:Orientation")
         .arg("-Warning")
-        .arg("-Error")
+        .arg("-Error");
+    let out = builder
         .input(path)
-        .build()
-        .output()
+        .file_command()
+        .and_then(|mut command| command.output())
         .map_err(|e| {
             ImgQualityError::AnalysisError(format!(
                 "pixel-diff: exiftool failed reading orientation for {}: {e}",
@@ -1382,13 +1382,18 @@ fn orientation_record(
     let [record]: [serde_json::Map<String, serde_json::Value>; 1] = serde_json::from_slice(stdout)
         .map_err(|error| invalid(&format!("invalid JSON orientation record: {error}")))?;
     let expected_source = crate::safe_path_arg(path);
-    if path.to_str().is_none()
-        || record
-            .get("SourceFile")
-            .and_then(serde_json::Value::as_str)
-            .map(Path::new)
-            != Some(Path::new(&expected_source))
-    {
+    let reported = record.get("SourceFile").and_then(serde_json::Value::as_str);
+    #[cfg(not(windows))]
+    let matched =
+        path.to_str().is_some() && reported.map(Path::new) == Some(Path::new(&expected_source));
+    // ExifTool reports forward slashes even in a verbatim Windows path.
+    // Preserve every other character, including case and the verbatim prefix.
+    #[cfg(windows)]
+    let matched = expected_source
+        .to_str()
+        .zip(reported)
+        .is_some_and(|(expected, value)| expected == value || expected.replace('\\', "/") == value);
+    if !matched {
         return Err(invalid(
             "SourceFile identity differs from the requested file",
         ));
@@ -1566,6 +1571,42 @@ mod tests {
     use crate::unified_error::ImgQualityError;
     use image::{DynamicImage, ImageBuffer, Luma, LumaA, Rgb, Rgba};
     use tempfile::NamedTempFile;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_orientation_accepts_only_the_requested_unicode_file() {
+        let file = std::path::Path::new(r"\\?\D:\合成\絵 🎞.png");
+        let parse = |reported: &str| {
+            let record = serde_json::json!([{"SourceFile":reported, "IFD0:Orientation":6}]);
+            super::parse_exif_orientation_evidence(file, true, record.to_string().as_bytes(), b"")
+        };
+        assert_eq!(parse("//?/D:/合成/絵 🎞.png").unwrap(), 6);
+        for bad in [
+            "//?/D:/合成/?.png",
+            "//?/D:/合成/絵 🎞.PNG",
+            "//?/D:/其他/絵 🎞.png",
+            "D:/合成/絵 🎞.png",
+        ] {
+            assert!(parse(bad).is_err());
+        }
+        let mut builder = crate::ExiftoolBuilder::new();
+        let command = builder.input(file).file_command().unwrap();
+        assert!(command.get_args().any(|a| a == "filename=UTF8"));
+        assert!(!command.get_args().any(|a| a == file.as_os_str()));
+        for bad in [
+            "C:\\media\\x.png\n-delete_original",
+            "C:\\media\\x\r.jpg",
+            "C:\\media\\x\0.jpg",
+        ] {
+            let mut builder = crate::ExiftoolBuilder::new();
+            assert!(
+                builder
+                    .input(std::path::Path::new(bad))
+                    .file_command()
+                    .is_err()
+            );
+        }
+    }
 
     fn rgb_image(pixel: [u8; 3]) -> DynamicImage {
         DynamicImage::ImageRgb8(ImageBuffer::from_pixel(1, 1, Rgb(pixel)))

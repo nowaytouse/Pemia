@@ -389,6 +389,8 @@ fn worker_profile(project_root: &Path) -> &'static str {
 }
 
 fn cli_binary(project_root: &Path, name: &str) -> PathBuf {
+    #[cfg(windows)]
+    let name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     if is_app_bundle_resource_root(project_root) {
         // When running from an app bundle, binaries are packaged alongside the
         // executable.

@@ -176,18 +176,6 @@ pub fn parse_jxlinfo_animation_hint(output: &str) -> Option<bool> {
     None
 }
 
-fn which_binary(name: &str) -> Option<PathBuf> {
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for path in std::env::split_paths(&path_var) {
-            let candidate = path.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
 pub fn is_animated_jxl(path: &Path) -> Result<bool> {
     if detect_true_format(path)? != "jxl" {
         return Err(anyhow!(
@@ -195,7 +183,7 @@ pub fn is_animated_jxl(path: &Path) -> Result<bool> {
             path.display()
         ));
     }
-    let jxlinfo = which_binary("jxlinfo").ok_or_else(|| {
+    let jxlinfo = foundation::common_utils::resolve_tool_path("jxlinfo").ok_or_else(|| {
         anyhow!(
             "JXL animation probe failed for {}: jxlinfo not found",
             path.display()

@@ -47,6 +47,35 @@ fn session_bundle_name_from_label(project: Option<&str>, stamp: &str) -> String 
 pub const TRAINING_LOG_LANES: &[&str] = &["static_high", "static_low", "loop_high", "loop_low"];
 pub const LEGACY_TRAINING_LOG_LANES: &[&str] = &["static", "all_high", "loop", "loop_video"];
 
+/// Inaccessible or unparseable processes are not proof of absence.
+#[cfg(windows)]
+pub(crate) fn process_is_absent(pid: i32) -> bool {
+    use std::{
+        io,
+        os::windows::io::{FromRawHandle, OwnedHandle},
+    };
+    use windows_sys::Win32::{
+        Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    };
+
+    let Ok(pid @ 1..) = u32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: Synchronize only. No process termination or memory access.
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        return io::Error::last_os_error().raw_os_error()
+            == Some(ERROR_INVALID_PARAMETER.cast_signed());
+    }
+    // SAFETY: We own this successful OpenProcess result.
+    let _owned = unsafe { OwnedHandle::from_raw_handle(handle) };
+    // A process can have exited while its supervisor retains a handle.
+    // SAFETY: The process handle remains open for this non-blocking wait.
+    unsafe { WaitForSingleObject(handle, 0) == WAIT_OBJECT_0 }
+}
+
+#[cfg(unix)]
 unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
 }
@@ -286,7 +315,14 @@ pub fn training_lane_pid_is_active(lane_dir: &Path) -> bool {
     if pid <= 0 {
         return false;
     }
-    unsafe { kill(pid, 0) == 0 }
+    #[cfg(unix)]
+    unsafe {
+        kill(pid, 0) == 0
+    }
+    #[cfg(windows)]
+    {
+        !process_is_absent(pid)
+    }
 }
 
 /// Append machine-readable JSONL audit record.

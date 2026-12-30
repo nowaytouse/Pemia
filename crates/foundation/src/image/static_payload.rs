@@ -479,7 +479,48 @@ pub(crate) fn native_jxl_view(path: &Path) -> anyhow::Result<Option<tempfile::Na
             "Incomplete native JXL metadata view"
         );
     }
+    #[cfg(windows)]
+    let view = readonly_native_view(view)?;
     Ok(Some(view))
+}
+
+// Windows ExifTool can report "File not found" while the view still has a
+// writer, even after a flush. Keep a no-delete handle across the transition,
+// then expose only the same bytes under a read-only, write-denying handle.
+#[cfg(windows)]
+fn readonly_native_view(view: tempfile::NamedTempFile) -> anyhow::Result<tempfile::NamedTempFile> {
+    use crate::io_utils::windows_file_identity;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let (mut writer, path) = view.into_parts();
+    let id = windows_file_identity(&writer.metadata()?)?;
+    let open = |share| -> anyhow::Result<std::fs::File> {
+        let handle = std::fs::File::options()
+            .read(true)
+            .share_mode(share)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)?;
+        anyhow::ensure!(
+            windows_file_identity(&handle.metadata()?)? == id,
+            "Native JXL metadata view replaced"
+        );
+        Ok(handle)
+    };
+    let pin = open(FILE_SHARE_READ | FILE_SHARE_WRITE)?;
+    writer.rewind()?;
+    let expected = blake3::Hasher::new().update_reader(&writer)?.finalize();
+    drop(writer);
+    let mut reader = open(FILE_SHARE_READ)?;
+    drop(pin);
+    anyhow::ensure!(
+        blake3::Hasher::new().update_reader(&reader)?.finalize() == expected,
+        "Native JXL metadata view changed"
+    );
+    reader.rewind()?;
+    Ok(tempfile::NamedTempFile::from_parts(reader, path))
 }
 
 /// Borrow only the first codestream fragment from an orientation reference.
@@ -896,6 +937,13 @@ mod tests {
         original.extend(tail);
         std::fs::write(path, &original)?;
         let view = native_jxl_view(path)?.expect("JPEG reconstruction present");
+        #[cfg(windows)]
+        assert!(
+            std::fs::File::options()
+                .write(true)
+                .open(view.path())
+                .is_err()
+        );
         assert_eq!(
             std::fs::read(view.path())?,
             [&JXL_CONTAINER[..], tail].concat()

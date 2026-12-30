@@ -21,6 +21,9 @@ use anyhow::{Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+mod windows_readonly;
+
 /// Fix the extension of a file if it doesn't match its content.
 ///
 /// # Errors
@@ -295,6 +298,10 @@ fn smart_copy_with_policy(
             source.display()
         );
     }
+    #[cfg(windows)]
+    let mut staged = staged;
+    #[cfg(windows)]
+    let mut protected = windows_readonly::ReadonlyStage::prepare(source, &staged)?;
     crate::metadata::verify_exact_metadata_copy(source, staged.path())?;
     if crate::common_utils::calculate_blake3_hash(source)? != original_hash
         || (!merged && crate::common_utils::calculate_blake3_hash(staged.path())? != original_hash)
@@ -351,6 +358,14 @@ fn smart_copy_with_policy(
                 smart_copy_with_structure(&sidecar, output_dir, base_dir, verbose)?;
             }
         }
+        #[cfg(windows)]
+        if protected.is_some() {
+            // Keep the original writer. Windows refuses to reopen a sealed file for flush.
+            staged.as_file().sync_all()?;
+        } else {
+            crate::io_utils::sync_committed_file_and_parent(staged.path())?;
+        }
+        #[cfg(not(windows))]
         crate::io_utils::sync_committed_file_and_parent(staged.path())?;
     }
 
@@ -368,6 +383,23 @@ fn smart_copy_with_policy(
         return Ok(dest);
     }
 
+    #[cfg(windows)]
+    if let Some(seal) = protected.as_mut() {
+        match seal.publish(&mut staged, &dest) {
+            Ok(()) => {
+                crate::metadata::verify_exact_metadata_copy(source, &dest)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                verify_existing_archive_copy(staged.path(), &dest)?;
+                if immutable {
+                    crate::io_utils::sync_committed_file_and_parent(&dest)?;
+                }
+            }
+            Err(error) => return Err(error).context("publish read-only archive copy"),
+        }
+        log_copy(source, &dest, verbose);
+        return Ok(dest);
+    }
     if let Err(error) = staged.persist_noclobber(&dest) {
         if error.error.kind() == std::io::ErrorKind::AlreadyExists {
             // A concurrent pair member may have published the same archive.
@@ -385,6 +417,11 @@ fn smart_copy_with_policy(
         crate::io_utils::sync_committed_file_and_parent(&dest)?;
     }
 
+    log_copy(source, &dest, verbose);
+    Ok(dest)
+}
+
+fn log_copy(source: &Path, dest: &Path, verbose: bool) {
     if verbose {
         crate::ui_stderr::line(
             "📋",
@@ -392,8 +429,6 @@ fn smart_copy_with_policy(
             format!("   Copied: {} → {}", source.display(), dest.display()),
         );
     }
-
-    Ok(dest)
 }
 
 fn verify_existing_archive_copy(staged: &Path, destination: &Path) -> Result<()> {

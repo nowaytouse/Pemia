@@ -615,7 +615,7 @@ pub fn analyze_heic_file_v4(path: &Path) -> Result<(DynamicImage, HeicAnalysis)>
         ImgQualityError::ImageReadError("No RGB plane found".to_string())
     })?;
 
-    let img = image::RgbImage::from_raw(width, height, plane.data.to_vec())
+    let img = heic_rgb8_from_plane(width, height, plane.stride, plane.data)
         .map(DynamicImage::ImageRgb8)
         .ok_or_else(|| {
             crate::media_conversion_gate::probe_image_format_batch_audit(
@@ -663,6 +663,28 @@ pub fn analyze_heic_file_v4(path: &Path) -> Result<(DynamicImage, HeicAnalysis)>
     );
 
     Ok((img, analysis))
+}
+
+// libheif aligns rows. RgbImage expects tightly packed, interleaved RGB8.
+fn heic_rgb8_from_plane(
+    width: u32,
+    height: u32,
+    stride: usize,
+    data: &[u8],
+) -> Option<image::RgbImage> {
+    let row = usize::try_from(width).ok()?.checked_mul(3)?;
+    let rows = usize::try_from(height).ok()?;
+    if row == 0 || rows == 0 || stride < row {
+        return None;
+    }
+    let span = (rows - 1).checked_mul(stride)?.checked_add(row)?;
+    let plane = data.get(..span)?;
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(row.checked_mul(rows)?).ok()?;
+    for line in plane.chunks(stride) {
+        pixels.extend_from_slice(line.get(..row)?);
+    }
+    image::RgbImage::from_raw(width, height, pixels)
 }
 
 pub fn is_heic_file(path: &Path) -> std::io::Result<bool> {

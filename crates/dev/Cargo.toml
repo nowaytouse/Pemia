@@ -34,6 +34,18 @@ walkdir = { workspace = true }
 rayon = { workspace = true }
 jxl-oxide = { git = "https://github.com/tirr-c/jxl-oxide.git", version = ">= 0.12" }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+    "Win32_System_IO",
+    "Wdk_Storage_FileSystem",
+    "Wdk_System_SystemServices",
+    "Win32_System_SystemServices",
+] }
+
 [dev-dependencies]
 serial_test = ">= 3.0"
 vid = { workspace = true }

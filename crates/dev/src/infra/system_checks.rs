@@ -95,6 +95,11 @@ pub fn output_resource_check_dir(output: &Path) -> Result<std::path::PathBuf> {
     }
 }
 
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::{get_disk_free_space, volume_capacity, volume_identity};
+
 /// Bind the capacity measurement to the directory's filesystem identity.
 #[cfg(unix)]
 pub fn volume_capacity(directory: &Path) -> Result<(u64, u64)> {
@@ -131,7 +136,7 @@ pub fn volume_capacity(directory: &Path) -> Result<(u64, u64)> {
     Ok((device, statvfs_available_bytes(&stat)?))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn volume_capacity(_directory: &Path) -> Result<(u64, u64)> {
     bail!("destination volume capacity is unsupported on this platform")
 }
@@ -144,7 +149,7 @@ pub fn volume_identity(directory: &Path) -> Result<u64> {
     Ok(metadata.dev())
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn volume_identity(_directory: &Path) -> Result<u64> {
     bail!("destination volume identity is unsupported on this platform")
 }
@@ -273,7 +278,7 @@ pub fn get_disk_free_space(path: &Path) -> Result<u64> {
 
 /// # Errors
 /// Disk capacity snapshots are not supported on this platform.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn get_disk_free_space(_path: &Path) -> Result<u64> {
     bail!("available disk-byte snapshots are unsupported on this platform")
 }
@@ -495,7 +500,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, not(unix)))]
+#[cfg(all(test, not(any(unix, windows))))]
 mod tests {
     #[test]
     fn disk_free_space_is_explicitly_unsupported() {

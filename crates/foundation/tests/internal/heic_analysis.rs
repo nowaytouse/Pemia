@@ -474,3 +474,31 @@ fn classify_heic_compression_fails_closed_on_truncated_hvcc() {
         "error should state the truncated hvcC length: {error}"
     );
 }
+
+#[test]
+fn heic_preview_skips_padding_between_rgb8_rows() {
+    let padded = [1, 2, 3, 0xde, 0xad, 4, 5, 6, 0xbe, 0xef];
+    let expected = [1, 2, 3, 4, 5, 6];
+    for (stride, data) in [(5, &padded[..]), (5, &padded[..8]), (3, &expected[..])] {
+        let image = heic_rgb8_from_plane(1, 2, stride, data).expect("two complete RGB8 rows");
+        assert_eq!(
+            image.pixels().iter().flat_map(|p| p.0).collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn heic_preview_rejects_short_and_overflowing_planes() {
+    let data = [0; 8];
+    for (w, h, stride) in [
+        (0, 1, 0),
+        (1, 0, 3),
+        (1, 2, 2),
+        (1, 2, 6),
+        (1, 2, usize::MAX),
+        (u32::MAX, u32::MAX, usize::MAX),
+    ] {
+        assert!(heic_rgb8_from_plane(w, h, stride, &data).is_none());
+    }
+}

@@ -739,7 +739,22 @@ pub fn robust_move(src: &Path, dst: &Path) -> std::io::Result<()> {
 /// Returns an error when the committed file cannot be flushed, or, on Unix,
 /// when its parent directory cannot be flushed.
 pub fn sync_committed_file_and_parent(path: &Path) -> std::io::Result<()> {
-    std::fs::File::open(path)?.sync_all()?;
+    // FlushFileBuffers requires write access. Open the existing file without
+    // creating or truncating it, and refuse links at the leaf.
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        open_regular_with(
+            path,
+            fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT),
+        )?
+    };
+    #[cfg(not(windows))]
+    let file = fs::File::open(path)?;
+    file.sync_all()?;
     sync_parent_directory(path)
 }
 

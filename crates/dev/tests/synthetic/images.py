@@ -23,6 +23,18 @@ from struct import pack
 
 def run(*args, env=None, expect=0):
     with tempfile.TemporaryDirectory() as cwd:
+        if os.name == "nt" and env is not None:
+            home = Path(env["HOME"])
+            env = {
+                **{name: os.environ[name] for name in ("SystemRoot", "WINDIR", "PATHEXT", "COMSPEC")
+                   if name in os.environ},
+                "USERPROFILE": str(home), "HOMEDRIVE": home.drive,
+                "HOMEPATH": str(home)[len(home.drive):],
+                "APPDATA": str(home), "LOCALAPPDATA": str(home),
+                "TEMP": env["TMPDIR"], "TMP": env["TMPDIR"],
+                "MFB_PG_CONNSTR": "host=127.0.0.1 port=0 dbname=unavailable user=synthetic connect_timeout=1",
+                **env,
+            }
         result = subprocess.run(
             args,
             stdin=subprocess.DEVNULL,
@@ -33,6 +45,13 @@ def run(*args, env=None, expect=0):
             env=env
             or {
                 "PATH": os.environ["PATH"],
+                **(
+                    {"MAGICK_CODER_MODULE_PATH": os.environ["MAGICK_CODER_MODULE_PATH"]}
+                    if os.name == "nt"
+                    and Path(args[0]).stem.casefold() == "magick"
+                    and os.environ.get("MAGICK_CODER_MODULE_PATH")
+                    else {}
+                ),
                 "HOME": cwd,
                 "TMPDIR": cwd,
                 "MAGICK_THREAD_LIMIT": "1",
@@ -48,7 +67,13 @@ def run(*args, env=None, expect=0):
 
 @contextmanager
 def repair_database():
-    """Only the video launcher needs a database. Never fall back to an existing server."""
+    """Never fall back to an existing server for a launcher test."""
+    if os.name == "nt":
+        from windows_postgres import repair_database as windows_database
+
+        with windows_database() as connection:
+            yield connection
+        return
     with tempfile.TemporaryDirectory() as private, tempfile.TemporaryFile() as log:
         if "," in private or not os.path.isabs(private):
             raise ValueError("PostgreSQL needs one absolute socket directory")
@@ -418,6 +443,10 @@ RESOURCES = Path(
 ).resolve()
 
 
+def resource(name):
+    return RESOURCES / (name + ".exe" if os.name == "nt" else name)
+
+
 def decode(path, fmt):
     return run(
         "ffmpeg",
@@ -440,7 +469,7 @@ def decode(path, fmt):
 
 
 @unittest.skipUnless(
-    (RESOURCES / "drag_and_drop_processor").is_file() and shutil.which("exiftool"),
+    (resource("drag_and_drop_processor")).is_file() and shutil.which("exiftool"),
     "Staged launcher and ExifTool required",
 )
 class AdvancedPng(unittest.TestCase):
@@ -490,7 +519,7 @@ class AdvancedPng(unittest.TestCase):
             for name, data in inputs.items():
                 (source / name).write_bytes(data)
             run(
-                RESOURCES / "drag_and_drop_processor", "--videos-only", "--gui-exploration=true",
+                resource("drag_and_drop_processor"), "--videos-only", "--gui-exploration=true",
                 "--output", output, source,
                 env=dict(PATH=os.environ["PATH"], HOME=temp, TMPDIR=temp, FROM_APP="1",
                          MFB_HOME_ROOT=str(root / "state"), MFB_LOG_DIR=str(root / "logs"),
@@ -543,7 +572,7 @@ class AdvancedPng(unittest.TestCase):
                     path = src / f"{name}.png"
                     path.write_bytes(png_bytes)
                     run(
-                        RESOURCES / "drag_and_drop_processor", "--images-only",
+                        resource("drag_and_drop_processor"), "--images-only",
                         "--gui-exploration=true", "--img-allow-database=false",
                         "--img-quality-heuristic=false", "--img-jxl-distance", "0",
                         "--output", out, path, env=env,
@@ -745,7 +774,7 @@ class ImageCorpus(unittest.TestCase):
                 name != "conflict",
             )
 
-    @unittest.skipUnless((RESOURCES / "verify").is_file(), "Pemia verifier unavailable")
+    @unittest.skipUnless((resource("verify")).is_file(), "Pemia verifier unavailable")
     def test_product_archive_health(self):
         # Only the reference name changes between the first two JPEGs. The last
         # XMP packet is semantically equal but cannot be recovered byte-for-byte.
@@ -775,7 +804,7 @@ class ImageCorpus(unittest.TestCase):
                 )
             report = json.loads(
                 run(
-                    RESOURCES / "verify",
+                    resource("verify"),
                     "--archive-health",
                     tmp,
                     "--archive-reference",
@@ -794,14 +823,14 @@ class ImageCorpus(unittest.TestCase):
                 self.assertIn(reason, item["reasons"])
 
     @unittest.skipUnless(
-        (RESOURCES / "merge_xmp").exists(), "Pemia XMP worker unavailable"
+        (resource("merge_xmp")).exists(), "Pemia XMP worker unavailable"
     )
     def test_product_sidecar_ownership(self):
         for name in ["plain", "compound.jpg", "ambiguous", "broken"]:
             with self.subTest(name=name):
                 matches = int(name in ["plain", "compound.jpg"])
                 result = run(
-                    RESOURCES / "merge_xmp",
+                    resource("merge_xmp"),
                     "--dry-run",
                     self.root / f"{name}.xmp",
                     env=self.env,
@@ -811,7 +840,7 @@ class ImageCorpus(unittest.TestCase):
                 self.assertIn(b"merged : 0", result)
 
     @unittest.skipUnless(
-        (RESOURCES / "merge_xmp").exists() and shutil.which("exiftool"),
+        (resource("merge_xmp")).exists() and shutil.which("exiftool"),
         "Pemia XMP worker and ExifTool required",
     )
     def test_xmp_keeps_depth_plane_and_distinct_format_namespaces(self):
@@ -836,7 +865,7 @@ class ImageCorpus(unittest.TestCase):
                         f'xmlns:dc="http://purl.org/dc/elements/1.1/" dc:format="{dc}"',
                     )
                 xmp.write_text(packet)
-                run(RESOURCES / "merge_xmp", xmp, env=self.env)
+                run(resource("merge_xmp"), xmp, env=self.env)
                 self.assertFalse(xmp.exists())
                 self.assertEqual(run("exiftool", "-b", "-XMP-GDepth:DepthImage", media), pixels)
                 tags = json.loads(run("exiftool", "-j", "-G1", "-a", "-Format", "-Rating", media))[0]
@@ -847,11 +876,11 @@ class ImageCorpus(unittest.TestCase):
                 # A sidecar must not rewrite the meaning of the original depth plane.
                 xmp.write_text(depth.replace("RangeInverse", "RangeLinear"))
                 pair = media.read_bytes(), xmp.read_bytes()
-                run(RESOURCES / "merge_xmp", xmp, env=self.env, expect=1)
+                run(resource("merge_xmp"), xmp, env=self.env, expect=1)
                 self.assertEqual((media.read_bytes(), xmp.read_bytes()), pair)
 
     @unittest.skipUnless(
-        (RESOURCES / "drag_and_drop_processor").exists(), "Pemia launcher unavailable"
+        (resource("drag_and_drop_processor")).exists(), "Pemia launcher unavailable"
     )
     def test_regular_vid_repair_stays_in_scope(self):
         with tempfile.TemporaryDirectory() as work, repair_database() as database:
@@ -867,7 +896,7 @@ class ImageCorpus(unittest.TestCase):
             )
             output = Path(work) / "delivered"
             result = run(
-                RESOURCES / "drag_and_drop_processor", "--videos-only", "--gui-exploration=false",
+                resource("drag_and_drop_processor"), "--videos-only", "--gui-exploration=false",
                 "--output", output, source,
                 env=dict(self.env, MFB_PG_CONNSTR=database,
                          PEMIA_REGULAR_VID_ONLY="1", PEMIA_ADVANCED_VID_REPAIR="1",
@@ -881,7 +910,7 @@ class ImageCorpus(unittest.TestCase):
             self.assertFalse((output / "other.mp4").exists())
 
     @unittest.skipUnless(
-        (RESOURCES / "drag_and_drop_processor").exists(), "Pemia launcher unavailable"
+        (resource("drag_and_drop_processor")).exists(), "Pemia launcher unavailable"
     )
     def test_advanced_vid_retains_readonly_pair_without_second_merge(self):
         with tempfile.TemporaryDirectory() as work, repair_database() as database:
@@ -897,7 +926,7 @@ class ImageCorpus(unittest.TestCase):
             for p in source.iterdir():
                 p.chmod(0o400)
             command = (
-                RESOURCES / "drag_and_drop_processor", "--videos-only", "--gui-exploration=true",
+                resource("drag_and_drop_processor"), "--videos-only", "--gui-exploration=true",
                 "--output",
             )
             env = dict(self.env, MFB_PG_CONNSTR=database, PEMIA_DELIVERY_INTENT="local",
@@ -907,7 +936,14 @@ class ImageCorpus(unittest.TestCase):
             for directory in (source, output):
                 for name, data in originals.items():
                     self.assertEqual((directory / name).read_bytes(), data)
-                    self.assertEqual((directory / name).stat().st_mode & 0o777, 0o400)
+                    info = (directory / name).stat()
+                    if os.name == "nt":
+                        # chmod maps read-only files to 0444 on Windows.
+                        import stat
+                        self.assertTrue(info.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY)
+                        self.assertEqual(info.st_mode & 0o777, 0o444)
+                    else:
+                        self.assertEqual(info.st_mode & 0o777, 0o400)
 
             # An ambiguous first item must not suppress the next verified pair.
             mixed = Path(work) / "mixed"
@@ -923,7 +959,7 @@ class ImageCorpus(unittest.TestCase):
                 self.assertEqual((mixed / name).read_bytes(), data)
 
     @unittest.skipUnless(
-        (RESOURCES / "drag_and_drop_processor").exists(), "Pemia launcher unavailable"
+        (resource("drag_and_drop_processor")).exists(), "Pemia launcher unavailable"
     )
     def test_product_image_and_video_ownership(self):
         def snapshot():
@@ -932,7 +968,7 @@ class ImageCorpus(unittest.TestCase):
         before = snapshot()
         report = json.loads(
             run(
-                RESOURCES / "drag_and_drop_processor",
+                resource("drag_and_drop_processor"),
                 "--plan-json",
                 "--mode",
                 "auto",

@@ -380,6 +380,9 @@ fn kill_child_after_timeout(child: &mut Child, context: &str) -> Result<Option<E
     }
 }
 
+#[cfg(windows)]
+mod windows_job;
+
 /// A running process with deadlock prevention.
 pub struct ManagedProcess {
     child: Child,
@@ -388,7 +391,10 @@ pub struct ManagedProcess {
     command_line: String,
     audit_nonzero_exit: bool,
     isolated: bool,
+    #[cfg(not(windows))]
     isolated_group: Option<u32>,
+    #[cfg(windows)]
+    isolated_group: Option<windows_job::DiagnosticJob>,
 }
 
 impl ManagedProcess {
@@ -452,6 +458,9 @@ impl ManagedProcess {
             use std::os::unix::process::CommandExt;
             // shortcut: descendants must retain this group; add deadline-aware pipe draining if daemonizing tools need support.
             cmd.process_group(0);
+        }
+        #[cfg(any(unix, windows))]
+        {
             Self::spawn_with_policy(
                 cmd,
                 false,
@@ -461,7 +470,7 @@ impl ManagedProcess {
                 |_, _| false,
             )
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = cmd;
             anyhow::bail!("Isolated diagnostic process cleanup is unsupported on this platform")
@@ -525,9 +534,19 @@ impl ManagedProcess {
         crate::infra::production_lock::inherit_active_lease(cmd)
             .context("attach active production task lease to managed subprocess")?;
 
-        let child = cmd
-            .spawn()
-            .with_context(|| format!("Failed to spawn command: {command_line}"))?;
+        #[cfg(windows)]
+        let spawned = if isolated {
+            windows_job::DiagnosticJob::spawn(cmd).map(|(child, job)| (child, Some(job)))
+        } else {
+            cmd.spawn().map(|child| (child, None))
+        };
+        #[cfg(not(windows))]
+        let spawned = cmd.spawn().map(|child| {
+            let group = isolated.then_some(child.id());
+            (child, group)
+        });
+        let (child, isolated_group) =
+            spawned.with_context(|| format!("Failed to spawn command: {command_line}"))?;
 
         let pid = child.id();
         if let Some((tool, settings)) = encoder_settings(cmd) {
@@ -542,7 +561,6 @@ impl ManagedProcess {
             tracing::debug!(target: "mfb.encoder", pid, tool, switches = %settings.join(" "),
                 "Encoder process started with these selected parameters");
         }
-        let isolated_group = isolated.then_some(pid);
         let mut process = Self {
             child,
             stdout_thread: None,
@@ -581,12 +599,12 @@ impl ManagedProcess {
     }
 
     fn stop_isolated_group(&mut self) -> Result<()> {
-        let Some(group) = self.isolated_group else {
+        let Some(group) = self.isolated_group.as_ref() else {
             return Ok(());
         };
         #[cfg(unix)]
         {
-            let group = libc::pid_t::try_from(group).context("Invalid isolated process group")?;
+            let group = libc::pid_t::try_from(*group).context("Invalid isolated process group")?;
             // A background descendant can retain capture pipes after the leader exits.
             let result = unsafe { libc::kill(-group, libc::SIGKILL) };
             if result != 0 {
@@ -598,7 +616,15 @@ impl ManagedProcess {
             self.isolated_group = None;
             Ok(())
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            group
+                .stop()
+                .context("Failed to stop isolated diagnostic job")?;
+            self.isolated_group = None;
+            Ok(())
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = group;
             anyhow::bail!("Isolated diagnostic process cleanup is unsupported on this platform")
@@ -1247,7 +1273,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     #[test]
     fn isolated_capture_rejects_unsupported_cleanup_before_spawning() {
         let result = ManagedProcess::spawn_captured_isolated(&mut Command::new("unused-tool"));

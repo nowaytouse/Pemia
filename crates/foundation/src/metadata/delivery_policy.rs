@@ -113,10 +113,9 @@ pub(in crate::metadata) fn is_exiftool_unavailable(err: &io::Error) -> bool {
 /// empty source tags).
 ///
 /// # Errors
-/// Returns an error only when the destination cannot be accessed for
-/// preservation (missing output, permission denied on `dst`, etc.). A missing
-/// or unreadable `src` yields [`MetadataDeliveryReport`] with skipped layers
-/// and `Ok`.
+/// A missing source skips the metadata layers. Inspection and destination
+/// access errors propagate. On Windows, failure to preserve named data
+/// streams also blocks delivery, including on the filesystem-only path.
 pub fn preserve_for_delivery(src: &Path, dst: &Path) -> io::Result<MetadataDeliveryReport> {
     preserve_for_delivery_inner(src, dst, true)
 }
@@ -141,7 +140,12 @@ fn preserve_for_delivery_inner(
 ) -> io::Result<MetadataDeliveryReport> {
     let mut report = MetadataDeliveryReport::default();
 
-    match std::fs::metadata(src) {
+    // A dangling reparse point must not masquerade as absent metadata.
+    #[cfg(windows)]
+    let inspected = super::windows_streams::open_base(src);
+    #[cfg(not(windows))]
+    let inspected = std::fs::metadata(src);
+    match inspected {
         #[cfg(target_os = "macos")]
         Ok(metadata) if super::defer_source_permissions(&metadata) => {
             let mut report = super::prepare_readonly_delivery(src, dst, copy_internal_metadata)?;

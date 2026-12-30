@@ -1262,7 +1262,10 @@ impl LaunchCommand {
     }
 
     pub fn pipeline_label(&self) -> &'static str {
-        match self.program.file_name().and_then(|name| name.to_str()) {
+        let name = self.program.file_name().and_then(|name| name.to_str());
+        #[cfg(windows)]
+        let name = name.map(|s| s.strip_suffix(std::env::consts::EXE_SUFFIX).unwrap_or(s));
+        match name {
             Some("img") => "IMG",
             Some("vid") => "VID",
             _ => "CMD",

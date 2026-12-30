@@ -1441,12 +1441,11 @@ fn metadata_tag_maps_with_exif_custody<const N: usize>(
             builder.arg("-XMP");
         }
     }
-    let mut command = builder.build();
-    command.args(requested.keys().map(|path| {
+    let mut command = builder.paths_command(requested.keys().map(|path| {
         views
             .get(path)
             .map_or(path.as_path(), |(view, _)| view.path())
-    }));
+    }))?;
     // JSON contains complete archival payloads. Consume it as data, separately
     // from the bounded diagnostic strings collected by ManagedProcess.
     let (process, stdout) =
@@ -1495,6 +1494,17 @@ fn metadata_tag_maps_with_exif_custody<const N: usize>(
         return Err(io::Error::other(diagnostic));
     }
     let mut records: Vec<UniqueRecord> = records?;
+    // ExifTool renders backslashes as slashes. Rust's verbatim Windows
+    // paths do not treat those separators as equivalent. Retain the prefix
+    // and all components for the original uniqueness and identity checks.
+    #[cfg(windows)]
+    for UniqueRecord(object) in &mut records {
+        if let Some(Value::String(name)) = object.get_mut("SourceFile")
+            && name.starts_with("//?/")
+        {
+            *name = name.replace('/', "\\");
+        }
+    }
     // Only native tags come from the view. Reconstruction proofs need the actual file.
     for (original, (view, identity)) in views {
         if super::jxl_file_identity(&original)? != identity {

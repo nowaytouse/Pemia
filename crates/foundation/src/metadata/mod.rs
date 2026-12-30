@@ -31,13 +31,52 @@ mod mov_xmp;
 #[cfg(target_os = "macos")]
 mod network;
 mod output_audit;
+#[cfg(any(unix, test))]
 pub(crate) mod quarantine;
 mod source_cleanup;
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(windows)]
+mod windows_streams;
+#[cfg(windows)]
+use windows_streams::{copy as copy_preservable_xattrs, signature as exact_copy_xattr_signature};
+#[cfg(windows)]
+pub use windows_streams::{open_base as open_windows_entry, open_without_named_streams};
 mod xmp_preview;
 mod xmp_sidecar_index;
 pub use xmp_preview::compare_xmp_document_ids;
+
+// The no-clobber path may discard a temporary output before copying metadata.
+// A reference, an alias of the previous output, and a named stream are never
+// disposable. A genuine in-place edit stages a copy and does not discard it.
+#[cfg(windows)]
+pub(crate) fn check_disposable_candidate(
+    temp: &Path,
+    output: &Path,
+    original: Option<&Path>,
+) -> io::Result<()> {
+    use crate::io_utils::windows_file_identity;
+
+    let candidate = windows_streams::open_base(temp)?;
+    if temp == output {
+        return Ok(());
+    }
+    let id = windows_file_identity(&candidate.metadata()?)?;
+    for path in std::iter::once(output).chain(original) {
+        let existing = match windows_streams::open_base(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if windows_file_identity(&existing.metadata()?)? == id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "temporary output aliases its original or previous delivery",
+            ));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum OriginalXmpError {
@@ -443,6 +482,7 @@ pub enum AaeSidecarAction {
 
 /// CONTRACT: xattrs never copied (security / APFS-specific / iCloud import
 /// safety).
+#[cfg(any(unix, test))]
 pub(crate) const XATTR_PRESERVE_SKIP_KEYS: &[&str] = &[quarantine::ATTRIBUTE, "com.apple.decmpfs"];
 
 /// CONTRACT: minimum macOS keys verified after Spotlight-style copy (M23).
@@ -470,6 +510,7 @@ pub(crate) const XATTR_MACOS_METADATA_PREFIXES: &[&str] =
 
 /// CONTRACT: skip destructive/special keys when bulk-copying xattrs.
 #[must_use]
+#[cfg(any(unix, test))]
 pub(crate) fn is_xattr_preserve_skipped(key: &str) -> bool {
     XATTR_PRESERVE_SKIP_KEYS.contains(&key)
 }
@@ -515,11 +556,13 @@ const fn str_eq_const(left: &str, right: &str) -> bool {
 
 /// CONTRACT: all platforms — copy every xattr except the skip list.
 #[must_use]
+#[cfg(any(unix, test))]
 pub(crate) fn should_preserve_xattr(key: &str) -> bool {
     !is_xattr_preserve_skipped(key)
 }
 
 #[must_use]
+#[cfg(unix)]
 fn should_verify_exact_copy_xattr(key: &str) -> bool {
     if is_xattr_preserve_skipped(key) {
         return false;
@@ -588,8 +631,20 @@ pub(crate) fn should_copy_macos_extended_xattr(key: &str) -> bool {
 #[cfg(target_os = "macos")]
 const TOKEN_DEBUG: &str = "{:?}";
 
+fn inspected_directory_metadata(path: &Path) -> io::Result<std::fs::Metadata> {
+    #[cfg(windows)]
+    {
+        // Refuse linked parents even when the final child does not exist.
+        windows_streams::open_base(path)?.metadata()
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::symlink_metadata(path)
+    }
+}
+
 fn require_existing_directory(path: &Path, label: &str) -> io::Result<std::fs::Metadata> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|e| {
+    let metadata = inspected_directory_metadata(path).map_err(|e| {
         crate::media_conversion_gate::delivery_metadata_path_audit(
             "delivery_metadata",
             path,
@@ -1173,6 +1228,8 @@ pub fn preserve_pro(src: &Path, dst: &Path) -> io::Result<()> {
 
     #[cfg(not(target_os = "macos"))]
     {
+        #[cfg(windows)]
+        windows_streams::preflight(src, dst)?;
         // ExifTool: EXIF/IPTC/XMP internal tags
         if let Err(e) = exif::preserve_internal(src, dst) {
             crate::media_conversion_gate::delivery_metadata_batch_audit(
@@ -1192,17 +1249,16 @@ pub fn preserve_pro(src: &Path, dst: &Path) -> io::Result<()> {
                     .replace("{}", &e.to_string()),
             );
         })?;
-        #[cfg(target_os = "windows")]
-        windows::preserve_windows_attributes(src, dst).map_err(|e| {
+        // Copy before applying potentially restrictive Windows permissions.
+        copy_preservable_xattrs(src, dst)?;
+        #[cfg(windows)]
+        windows::preserve_windows_attributes(src, dst).inspect_err(|e| {
             crate::media_conversion_gate::delivery_metadata_batch_audit(
                 "delivery_metadata",
-                &crate::infra::static_logs::messages::MSG_METADATA_PRESERVE_FAIL
+                crate::infra::static_logs::messages::MSG_METADATA_PRESERVE_FAIL
                     .replace("{}", &e.to_string()),
             );
-            e
         })?;
-        // Generic xattr copy (all except quarantine / decmpfs)
-        copy_preservable_xattrs(src, dst)?;
         // Unix permission bits
         #[cfg(unix)]
         {
@@ -1307,6 +1363,7 @@ fn metadata_copy_signature(path: &Path) -> io::Result<MetadataCopySignature> {
     })
 }
 
+#[cfg(unix)]
 fn exact_copy_xattr_signature(path: &Path) -> io::Result<Vec<(String, String)>> {
     let mut xattrs = Vec::new();
     match xattr::list(path) {
@@ -1494,6 +1551,7 @@ fn record_exif_delivery_result(result: io::Result<()>, report: &mut MetadataDeli
     }
 }
 
+#[cfg(unix)]
 fn record_xattr_delivery_result(result: io::Result<()>, report: &mut MetadataDeliveryReport) {
     match result {
         Ok(()) => {
@@ -1671,6 +1729,8 @@ pub(super) fn preserve_pro_for_delivery(
     #[cfg(not(target_os = "macos"))]
     {
         if copy_internal_metadata {
+            #[cfg(windows)]
+            windows_streams::preflight(src, dst)?;
             record_exif_delivery_result(exif::preserve_internal(src, dst), report);
         }
         #[cfg(target_os = "linux")]
@@ -1682,7 +1742,13 @@ pub(super) fn preserve_pro_for_delivery(
             );
             report.xattr = MetadataLayerOutcome::PartialAudit;
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(windows)]
+        {
+            // An ADS can contain arbitrary file data. Its loss is a hard error.
+            copy_preservable_xattrs(src, dst)?;
+            report.xattr = MetadataLayerOutcome::Applied;
+        }
+        #[cfg(windows)]
         if let Err(e) = windows::preserve_windows_attributes(src, dst) {
             crate::media_conversion_gate::delivery_metadata_batch_audit(
                 "delivery_metadata",
@@ -1691,9 +1757,9 @@ pub(super) fn preserve_pro_for_delivery(
             );
             report.xattr = MetadataLayerOutcome::PartialAudit;
         }
-        record_xattr_delivery_result(copy_preservable_xattrs(src, dst), report);
         #[cfg(unix)]
         {
+            record_xattr_delivery_result(copy_preservable_xattrs(src, dst), report);
             match std::fs::metadata(src) {
                 Ok(meta) => {
                     use std::os::unix::fs::PermissionsExt;
@@ -2960,8 +3026,20 @@ pub fn verify_aae_sidecar_copy(source: &Path, destination: &Path) -> io::Result<
             "AAE companion bytes differ",
         ));
     }
+    #[cfg(windows)]
+    if !matching_aae_streams(source.path(), destination.path())? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "AAE companion data streams differ",
+        ));
+    }
     source.verify_unchanged()?;
     destination.verify_unchanged()
+}
+
+#[cfg(windows)]
+fn matching_aae_streams(left: &Path, right: &Path) -> io::Result<bool> {
+    Ok(windows_streams::signature(left)? == windows_streams::signature(right)?)
 }
 
 fn matches_observed_aae(
@@ -2972,10 +3050,16 @@ fn matches_observed_aae(
     if !right_metadata.is_file() || source.metadata().len() != right_metadata.len() {
         return Ok(false);
     }
-    Ok(
-        crate::pipeline::verification::FinalInputObservation::capture(right)?.blake3()
-            == source.blake3(),
-    )
+    if crate::pipeline::verification::FinalInputObservation::capture(right)?.blake3()
+        != source.blake3()
+    {
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    if !matching_aae_streams(source.path(), right)? {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Copy an observed regular file and its native filesystem metadata into a staging file.
@@ -3261,7 +3345,7 @@ pub fn preserve_directory(src_dir: &Path, dst_dir: &Path) -> io::Result<()> {
     for (src_path, _) in &directories {
         let relative = src_path.strip_prefix(src_dir).map_err(io::Error::other)?;
         let target = dst_dir.join(relative);
-        match std::fs::symlink_metadata(&target) {
+        match inspected_directory_metadata(&target) {
             Ok(_) => {
                 require_existing_directory(&target, "destination mirror")?;
             }
@@ -3295,6 +3379,8 @@ fn apply_existing_directory_metadata(
         let dst_path = dst_dir.join(rel_path);
         require_existing_directory(src_path, "source mirror")?;
         let observed = require_existing_directory(&dst_path, "destination mirror")?;
+        #[cfg(windows)]
+        let destination = windows_streams::directory_for_times(&dst_path, &observed)?;
         #[cfg(unix)]
         let destination = {
             let file =
@@ -3318,13 +3404,15 @@ fn apply_existing_directory_metadata(
         }
         #[cfg(unix)]
         let copied = copy_dir_xattrs_to_handle(src_path, &dst_path, &destination);
-        #[cfg(not(unix))]
-        let copied = copy_xattrs_with_policy(src_path, &dst_path, should_preserve_xattr);
+        #[cfg(windows)]
+        let copied = copy_preservable_xattrs(src_path, &dst_path);
         if let Err(error) = copied {
             failures.push(format!(
                 "failed to preserve directory xattrs on {}: {error}",
                 dst_path.display()
             ));
+            #[cfg(windows)]
+            continue;
         }
 
         #[cfg(unix)]
@@ -3388,12 +3476,14 @@ fn apply_existing_directory_metadata(
 
         let atime = metadata.accessed()?;
         let mtime = metadata.modified()?;
-        if let Err(e) = std::fs::set_times(
-            &dst_path,
-            std::fs::FileTimes::new()
-                .set_accessed(atime)
-                .set_modified(mtime),
-        ) {
+        let times = std::fs::FileTimes::new()
+            .set_accessed(atime)
+            .set_modified(mtime);
+        #[cfg(windows)]
+        let restored = destination.set_times(times);
+        #[cfg(not(windows))]
+        let restored = std::fs::set_times(&dst_path, times);
+        if let Err(e) = restored {
             crate::media_conversion_gate::delivery_metadata_path_audit(
                 "delivery_metadata_timestamp",
                 &dst_path,
@@ -3502,7 +3592,20 @@ fn apply_existing_directory_metadata(
             ));
         }
         let verify = (|| -> io::Result<()> {
+            // Reading the named streams can update the directory's access time.
+            #[cfg(windows)]
+            if destination.metadata()?.accessed()? != atime {
+                destination.set_times(std::fs::FileTimes::new().set_accessed(atime))?;
+            }
             let actual = require_existing_directory(&dst_path, "verified destination mirror")?;
+            #[cfg(windows)]
+            if crate::io_utils::windows_file_identity(&observed)?
+                != crate::io_utils::windows_file_identity(&actual)?
+            {
+                return Err(io::Error::other(
+                    "directory changed during stream preservation",
+                ));
+            }
             #[cfg(unix)]
             crate::io_utils::check_open_file_identity(&observed, &actual)?;
             if actual.accessed()? != atime || actual.modified()? != mtime {
@@ -4174,6 +4277,7 @@ where
 }
 
 /// Copy every xattr for which `should_copy` returns true.
+#[cfg(unix)]
 fn copy_xattrs_with_policy(
     src: &Path,
     dst: &Path,
@@ -4184,6 +4288,7 @@ fn copy_xattrs_with_policy(
     })
 }
 
+#[cfg(unix)]
 fn copy_xattrs_using(
     src: &Path,
     dst: &Path,
@@ -4280,7 +4385,8 @@ fn copy_dir_xattrs_to_handle(
     })
 }
 
-/// All non-skipped xattrs (Linux/Windows and macOS fallback).
+/// All non-skipped Unix xattrs, including the macOS fallback.
+#[cfg(unix)]
 fn copy_preservable_xattrs(src: &Path, dst: &Path) -> io::Result<()> {
     copy_xattrs_with_policy(src, dst, should_preserve_xattr)
 }

@@ -648,6 +648,79 @@ pub fn validate_jpeg_forensic(path: &Path) -> Result<ForensicFormatCheck> {
 pub const AVIF_GRID_DIMENSIONS: &str =
     "AVIF grid dimensions are not aligned to the chroma subsampling. Original retained.";
 
+// Windows pngcheck and jpeginfo can misinterpret verbatim paths,
+// encode different Unicode paths alike and read stdin in text mode. Give it
+// one pinned, byte-verified payload under a fixed ASCII basename instead.
+// Copy only the inspected payload, never the side streams or file attributes.
+#[cfg(windows)]
+struct WindowsValidatorInput {
+    source: std::fs::File,
+    staged: std::fs::File,
+    directory: tempfile::TempDir,
+}
+
+#[cfg(windows)]
+impl WindowsValidatorInput {
+    fn bind(
+        path: &Path,
+        filename: &str,
+        command: &mut std::process::Command,
+    ) -> std::io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let mut source = crate::io_utils::open_regular_nofollow(path)?;
+        let directory = tempfile::tempdir()?;
+        let mut staged = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(directory.path().join(filename))?;
+        let length = source.metadata()?.len();
+        if std::io::copy(&mut source, &mut staged)? != length {
+            return Err(std::io::Error::other(
+                "Image size changed during validation",
+            ));
+        }
+        command.current_dir(directory.path()).arg(filename);
+        Ok(Self {
+            source,
+            staged,
+            directory,
+        })
+    }
+
+    fn verify(mut self, path: &Path) -> std::io::Result<()> {
+        use crate::io_utils::windows_file_identity;
+        use std::io::Seek;
+        let current = crate::io_utils::open_regular_nofollow(path)?;
+        self.staged.rewind()?;
+        if windows_file_identity(&current.metadata()?)?
+            != windows_file_identity(&self.source.metadata()?)?
+            || blake3::Hasher::new().update_reader(current)?.finalize()
+                != blake3::Hasher::new()
+                    .update_reader(&self.staged)?
+                    .finalize()
+        {
+            return Err(std::io::Error::other(
+                "Image identity or bytes changed during validation",
+            ));
+        }
+        drop(self.staged);
+        self.directory.close()
+    }
+}
+
+#[cfg(windows)]
+fn jpeginfo_confirms_input(stdout: &str, stderr: &str) -> bool {
+    let mut fields = stdout.split_ascii_whitespace();
+    stderr.trim().is_empty()
+        && stdout.lines().count() == 1
+        && fields.next() == Some("input.jpg")
+        && matches!(fields.next_back(), Some("OK" | "[OK]"))
+}
+
 fn validate_format_with_tool(
     path: &Path,
     policy: ForensicFormatTool,
@@ -662,9 +735,24 @@ fn validate_format_with_tool(
     }
 
     let mut command = std::process::Command::new(tool);
-    command
-        .args(policy.args_before_path)
-        .arg(crate::safe_path_arg(path));
+    command.args(policy.args_before_path);
+    #[cfg(windows)]
+    let validator_input = if matches!(policy.format, FormatKind::Png | FormatKind::Jpeg) {
+        let name = if policy.format == FormatKind::Png {
+            "input.png"
+        } else {
+            "input.jpg"
+        };
+        Some(
+            WindowsValidatorInput::bind(path, name, &mut command)
+                .map_err(ImgQualityError::IoError)?,
+        )
+    } else {
+        command.arg(crate::safe_path_arg(path));
+        None
+    };
+    #[cfg(not(windows))]
+    command.arg(crate::safe_path_arg(path));
     let output = crate::process_runner::run_command_with_liveness_timeout(
         &mut command,
         FORENSIC_SOFT_TIMEOUT,
@@ -678,6 +766,10 @@ fn validate_format_with_tool(
             path.display()
         ))
     })?;
+    #[cfg(windows)]
+    if let Some(input) = validator_input {
+        input.verify(path).map_err(ImgQualityError::IoError)?;
+    }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     // avifdec can print "Image decoded" before rejecting the grid. Only its
@@ -709,6 +801,19 @@ fn validate_format_with_tool(
         &stdout,
         &stderr,
     );
+
+    // jpeginfo v1.7.1 may exit zero with only a "can't open" diagnostic.
+    // Require a positive report for our single fixed input, even on exit zero.
+    #[cfg(windows)]
+    if policy.format == FormatKind::Jpeg
+        && output.status.success()
+        && !jpeginfo_confirms_input(&stdout, &stderr)
+    {
+        return Err(forensic_validation_error(format!(
+            "forensic validation failed for {}: jpeginfo did not confirm the inspected bytes",
+            path.display()
+        )));
+    }
 
     if output.status.success() {
         // Per-file success is retained in debug logs; printing thousands of lines in
@@ -1227,6 +1332,93 @@ mod tests {
         assert_eq!(detect_true_format(f.path()).unwrap(), FormatKind::Png);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_jpeginfo_requires_positive_evidence() {
+        let healthy = "input.jpg    128 x 96 24bit N JFIF 872 OK      \r\n";
+        assert!(jpeginfo_confirms_input(healthy, ""));
+        assert!(!jpeginfo_confirms_input(
+            "",
+            "jpeginfo: can't open 'input.jpg'"
+        ));
+        assert!(!jpeginfo_confirms_input("", ""));
+        assert!(!jpeginfo_confirms_input(healthy, "unexpected diagnostic"));
+        assert!(!jpeginfo_confirms_input("other.jpg 1 x 1 OK", ""));
+        assert!(!jpeginfo_confirms_input("input.jpg 1 x 1 WARNING", ""));
+        assert!(!jpeginfo_confirms_input(&healthy.repeat(2), ""));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_jpeginfo_checks_verbatim_paths_and_rejects_truncated_bytes() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut bytes = Vec::new();
+        let rgb = image::RgbImage::from_fn(64, 48, |x, y| {
+            image::Rgb([u8::try_from(x).unwrap(), u8::try_from(y).unwrap(), 199])
+        });
+        image::DynamicImage::ImageRgb8(rgb).write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Jpeg,
+        )?;
+        for name in ["plain.jpg", "条纹 29.jpg", "-𝄞🟢.jpg"] {
+            let file = dir.path().join(name);
+            std::fs::write(&file, &bytes)?;
+            let path = file.canonicalize()?;
+            let stream = std::path::PathBuf::from(format!("{}:标签", path.display()));
+            let tag = b"\0\xff\r\n";
+            std::fs::write(&stream, tag)?;
+            let report = validate_jpeg_forensic(&path)?;
+            assert_eq!(report.format, FormatKind::Jpeg);
+            assert_eq!(std::fs::read(&path)?, bytes);
+            assert_eq!(std::fs::read(&stream)?, tag);
+            let truncated = &bytes[..bytes.len() / 2];
+            std::fs::write(&path, truncated)?;
+            let refused = validate_jpeg_forensic(&path).expect_err("truncated JPEG admitted");
+            assert!(
+                refused
+                    .to_string()
+                    .contains("forensic validation failed for"),
+                "wrong failure for {name}: {refused}"
+            );
+            assert_eq!(std::fs::read(&path)?, truncated);
+            assert_eq!(std::fs::read(&stream)?, tag);
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_pngcheck_validates_unicode_and_verbatim_input_without_losing_bytes()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        for name in ["plain.png", "条纹 29.png", "-𝄞🟢.png"] {
+            let file = dir.path().join(name);
+            std::fs::write(&file, ONE_BY_ONE_RGBA_PNG)?;
+            let path = file.canonicalize()?;
+            let stream = std::path::PathBuf::from(format!("{}:标签", path.display()));
+            let tag = b"\0\xff\r\n";
+            std::fs::write(&stream, tag)?;
+            let report = validate_format_forensic(&path, FormatKind::Png)?;
+            assert_eq!(report.format, FormatKind::Png);
+            assert_eq!(std::fs::read(&path)?, ONE_BY_ONE_RGBA_PNG);
+            assert_eq!(std::fs::read(&stream)?, tag);
+            let mut damaged = ONE_BY_ONE_RGBA_PNG.to_vec();
+            *damaged.last_mut().expect("IEND CRC") ^= 1;
+            std::fs::write(&path, &damaged)?;
+            let refused =
+                validate_format_forensic(&path, FormatKind::Png).expect_err("corrupt IEND CRC");
+            assert!(
+                refused
+                    .to_string()
+                    .contains("forensic validation failed for"),
+                "wrong failure for {name}: {refused}"
+            );
+            assert_eq!(std::fs::read(&path)?, damaged);
+            assert_eq!(std::fs::read(&stream)?, tag);
+        }
+        Ok(())
+    }
+
     #[test]
     fn forensic_png_validation_invokes_pngcheck_successfully() {
         let f = write_tmp(ONE_BY_ONE_RGBA_PNG);
@@ -1239,7 +1431,14 @@ mod tests {
 
         assert_eq!(check.format, FormatKind::Png);
         assert!(
-            check.tool.ends_with(crate::constants::TOOL_PNGCHECK),
+            std::path::Path::new(&check.tool)
+                .file_name()
+                .is_some_and(|name| name
+                    == std::ffi::OsStr::new(&format!(
+                        "{}{}",
+                        crate::constants::TOOL_PNGCHECK,
+                        std::env::consts::EXE_SUFFIX
+                    ))),
             "unexpected PNG validator path: {}",
             check.tool
         );

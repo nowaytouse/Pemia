@@ -1,5 +1,8 @@
 #![feature(core_intrinsics, portable_simd)]
-#![cfg_attr(windows, feature(windows_by_handle))]
+#![cfg_attr(
+    windows,
+    feature(windows_by_handle, windows_process_extensions_raw_attribute)
+)]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 // Legacy media analyzers exceed pedantic `too_many_lines` (100); workspace keeps this allow
 // until refactors split loop_intent / image_detection. New code in img/vid must stay under 100 LOC.
@@ -19,10 +22,21 @@
 //! - Quality matching (unified CRF/distance calculation for all encoders)
 //! - Unified version management (program, cache, schema versions)
 
-#[cfg(feature = "high-precision")]
+#[cfg(all(windows, target_env = "msvc", feature = "system-gmp"))]
+compile_error!(
+    "GMP system libraries do not support Windows MSVC. Use the default high-precision backend."
+);
+
+#[cfg(all(feature = "high-precision", not(all(windows, target_env = "msvc"))))]
 pub use rug::Rational;
 
-#[cfg(not(feature = "high-precision"))]
+#[cfg(all(feature = "high-precision", windows, target_env = "msvc"))]
+#[path = "infra/msvc_rational.rs"]
+mod msvc_rational;
+#[cfg(all(feature = "high-precision", windows, target_env = "msvc"))]
+pub use msvc_rational::{Integer, Rational};
+
+#[cfg(any(not(feature = "high-precision"), all(windows, target_env = "msvc")))]
 extern crate self as rug;
 
 #[cfg(not(feature = "high-precision"))]
@@ -602,3 +616,44 @@ pub use thread_manager::{
 };
 
 pub use version::{CACHE_SCHEMA_VERSION, Info as VersionInfo, PROGRAM_VERSION, cache_algorithm};
+
+#[cfg(all(test, feature = "high-precision"))]
+mod exact_media_ratios {
+    use crate::Rational;
+
+    #[test]
+    fn a_single_byte_at_the_u64_limit_changes_the_decision() {
+        let max = u64::MAX;
+        assert!(Rational::from((max - 1, max)) < 1);
+        assert!(Rational::from((max, max - 1)) > 1);
+        let difference = Rational::from(1) - Rational::from((max - 1, max));
+        assert_eq!(difference, Rational::from((1_u64, max)));
+    }
+
+    #[test]
+    fn quality_factors_stay_exact_through_multiplication_and_division() {
+        let mut value = Rational::from((u64::MAX - 1, u64::MAX));
+        value *= Rational::from((7, 10));
+        value /= Rational::from((21, 10));
+        assert!(value < Rational::from((1, 3)));
+        value *= Rational::from(3);
+        assert_eq!(value, Rational::from((u64::MAX - 1, u64::MAX)));
+    }
+
+    #[test]
+    fn rationals_preserve_gmp_rounding_and_reject_nonfinite_inputs() {
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(Rational::from_f64(value).is_none());
+        }
+        for (n, expected) in [(1, 0.1_f64.next_down()), (-1, (-0.1_f64).next_up())] {
+            assert_eq!(
+                Rational::from((n, 10)).to_f64().to_bits(),
+                expected.to_bits()
+            );
+        }
+        for value in [f64::from_bits(1), 0.1, -0.1, f64::MAX] {
+            let exact = Rational::from_f64(value).map(|n| n.to_f64().to_bits());
+            assert_eq!(exact, Some(value.to_bits()));
+        }
+    }
+}

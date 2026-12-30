@@ -818,6 +818,89 @@ impl ExiftoolBuilder {
         self.arg(constants::EXIFTOOL_ARG_UNSAFE);
         self
     }
+
+    fn command_prefix(&self) -> Command {
+        let mut cmd = self.get_resolved_command();
+        if let Some(schema) = &self.schema {
+            cmd.arg("-config").arg(schema.path());
+        }
+        if self.overwrite_original {
+            cmd.arg(constants::EXIFTOOL_ARG_OVERWRITE_ORIGINAL);
+        }
+
+        cmd
+    }
+
+    pub(crate) fn file_command(&self) -> std::io::Result<Command> {
+        let [input] = self.base.inputs.as_slice() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "expected one ExifTool input",
+            ));
+        };
+        let filename = crate::safe_path_arg(input);
+        self.paths_command(std::iter::once(std::path::Path::new(&filename)))
+    }
+
+    /// File arguments have already passed the caller's shielding rules.
+    /// On Windows a legacy code page can corrupt argv before `ExifTool` parses
+    /// -charset. Use a UTF-8 argument file over stdin, also for paired audits.
+    pub(crate) fn paths_command<'a>(
+        &'a self,
+        paths: impl Iterator<Item = &'a std::path::Path>,
+    ) -> std::io::Result<Command> {
+        let mut command = self.command_prefix();
+        #[cfg(not(windows))]
+        {
+            self.base.apply_to_command(&mut command);
+            command.args(paths);
+        }
+        #[cfg(windows)]
+        {
+            use std::io::{Seek, Write};
+            let invalid = || {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "ambiguous ExifTool file arguments",
+                )
+            };
+            // -config has to stay first on the command line. Never let a
+            // lossy conversion select a different configuration file.
+            if self.use_stdin
+                || self
+                    .schema
+                    .as_ref()
+                    .is_some_and(|file| !file.path().as_os_str().as_encoded_bytes().is_ascii())
+            {
+                return Err(invalid());
+            }
+            let mut arguments = tempfile::tempfile()?;
+            for arg in self
+                .base
+                .extra_args
+                .iter()
+                .map(std::ffi::OsString::as_os_str)
+                .chain(paths.map(std::path::Path::as_os_str))
+            {
+                let value = arg.to_str().ok_or_else(invalid)?;
+                // Empty, trimmed and comment lines would silently change the
+                // argument sequence. Reject line breaks inside any argument.
+                if value.is_empty()
+                    || value.trim() != value
+                    || value.starts_with('#')
+                    || value.contains(['\r', '\n', '\0'])
+                {
+                    return Err(invalid());
+                }
+                writeln!(arguments, "{value}")?;
+            }
+            arguments.rewind()?;
+            command
+                .args(["-charset", "filename=UTF8", "-@", "-"])
+                .stdin(arguments);
+        }
+        Ok(command)
+    }
 }
 
 crate::impl_base_builder_accessors!(ExiftoolBuilder);
@@ -832,14 +915,7 @@ impl ToolBuilder for ExiftoolBuilder {
     }
 
     fn build(&self) -> Command {
-        let mut cmd = self.get_resolved_command();
-        if let Some(schema) = &self.schema {
-            cmd.arg("-config").arg(schema.path());
-        }
-        if self.overwrite_original {
-            cmd.arg(constants::EXIFTOOL_ARG_OVERWRITE_ORIGINAL);
-        }
-
+        let mut cmd = self.command_prefix();
         self.base.apply_to_command(&mut cmd);
         self.base.apply_first_input(&mut cmd, None);
 

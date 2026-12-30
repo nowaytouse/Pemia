@@ -750,6 +750,7 @@ dependencies = [
  "tempfile",
  "vid",
  "walkdir 3.1.1",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -956,6 +957,9 @@ dependencies = [
  "libc",
  "libheif-rs",
  "md-5",
+ "num-bigint",
+ "num-rational",
+ "num-traits",
  "pgvector",
  "pkg-config",
  "postgres",
@@ -977,6 +981,7 @@ dependencies = [
  "walkdir 3.1.1",
  "webp",
  "which",
+ "windows-sys 0.61.2",
  "xattr",
 ]
 
@@ -1223,11 +1228,9 @@ dependencies = [
  "clap",
  "console",
  "foundation",
- "gmp-mpfr-sys",
  "image",
  "png",
  "rayon",
- "rug",
  "serde",
  "serde_json",
  "tempfile",
@@ -3229,8 +3232,6 @@ dependencies = [
  "anyhow",
  "clap",
  "foundation",
- "gmp-mpfr-sys",
- "rug",
  "serde_json",
  "tempfile",
  "tracing",
