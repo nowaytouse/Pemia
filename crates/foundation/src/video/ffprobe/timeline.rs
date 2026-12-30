@@ -721,6 +721,7 @@ impl<'a> Movie<'a> {
             self.buffer.clear();
             let mut record = (&mut self.input).take(65536);
             loop {
+                let start = self.buffer.len();
                 if record.read_until(b'\n', &mut self.buffer)? == 0 {
                     ensure!(
                         self.buffer.is_empty(),
@@ -731,7 +732,13 @@ impl<'a> Movie<'a> {
                     }
                     return Ok(None);
                 }
-                if self.buffer.ends_with(b"[/FRAME]\n") {
+                // FFprobe's default writer uses CRLF on Windows. Keep the 64 KiB
+                // cap on raw bytes and normalize only a complete line terminator.
+                if self.buffer.ends_with(b"\r\n") {
+                    self.buffer.truncate(self.buffer.len() - 2);
+                    self.buffer.push(b'\n');
+                }
+                if &self.buffer[start..] == b"[/FRAME]\n" {
                     break;
                 }
             }
@@ -1474,6 +1481,31 @@ mod tests {
         )
         .map(|(count, _)| count)
     }
+    #[test]
+    fn ffprobe_accepts_lf_and_crlf_without_weakening_frame_boundaries() -> Result<()> {
+        let meta = inventory("1/1000");
+        let lf = frames(4, 40, |_, row| row);
+        let crlf = lf.replace('\n', "\r\n");
+        let check = |other: &str| verify_records(lf.as_bytes(), other.as_bytes(), &meta, &meta);
+        assert_eq!(check(&lf)?, 4);
+        assert_eq!(check(&crlf)?, 4);
+        assert_eq!(check(&lf.replacen("[/FRAME]\n", "[/FRAME]\r\n", 1))?, 4);
+        for invalid in [
+            crlf.trim_end().to_owned(),
+            crlf.replacen("[FRAME]", "[FRAME]\r\n[FRAME]", 1),
+            crlf.replacen("[/FRAME]", "payload=[/FRAME]", 1),
+            crlf.replacen("pts=40", "pts=41", 1),
+            crlf.replacen("stream_index=0", "stream_index=1", 1),
+            crlf.replacen("duration=40", "duration=40\rjunk", 1),
+        ] {
+            assert!(check(&invalid).is_err());
+        }
+        // Count bytes on the wire, before removing the CR of a valid CRLF.
+        let inflated = crlf.replacen("pts=0", &format!("{}pts=0", "x\r\n".repeat(22_000)), 1);
+        assert!(check(&inflated).is_err());
+        Ok(())
+    }
+
     #[test]
     fn late_presentation_conflicts_are_retention_not_decoder_errors() -> Result<()> {
         let meta = inventory("1/1000");

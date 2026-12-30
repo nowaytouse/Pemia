@@ -15,6 +15,53 @@ pub(super) use temporal::{final_quality_pair, spatial_check};
 // An empty model avoids computing the default VMAF score alongside a standalone feature.
 const LIBVMAF_FEATURE_ONLY: &str = "libvmaf=model=:feature=name=";
 
+// libvmaf opens log_path as a file. Windows has no /dev/stdout.
+// Use a relative basename, just as the full-frame temporal audit does, so
+// neither the drive letter nor a user path enters the FFmpeg filter graph.
+#[cfg(windows)]
+const METRIC_LOG: &str = "vmaf.json";
+#[cfg(not(windows))]
+const METRIC_LOG: &str = "/dev/stdout";
+
+fn metric_output(command: &mut std::process::Command) -> std::io::Result<std::process::Output> {
+    #[cfg(windows)]
+    {
+        use std::io::Read;
+        let dir = crate::media_conversion_gate::private_media_tempdir("pemia-vmaf-")?;
+        let mut result = command.current_dir(dir.path()).output()?;
+        if result.status.success() {
+            if !result.stdout.is_empty() {
+                return Err(std::io::Error::other("Unexpected output from null muxer"));
+            }
+            let mut report =
+                crate::metadata::open_without_named_streams(&dir.path().join(METRIC_LOG))?;
+            report.read_to_end(&mut result.stdout)?;
+        }
+        Ok(result)
+    }
+    #[cfg(not(windows))]
+    command.output()
+}
+
+fn measure_report(inputs: &[&Path], filter: &str) -> std::io::Result<std::process::Output> {
+    let mut builder = crate::ffmpeg_builder::FfmpegBuilder::new();
+    builder.arg("-xerror").arg("-nostats");
+    for path in inputs {
+        #[cfg(windows)]
+        let path = std::path::absolute(path)?;
+        builder.input(path);
+    }
+    let mut command = builder
+        .arg("-filter_complex")
+        .arg(filter)
+        .arg("-f")
+        .arg("null")
+        .arg("-an")
+        .output_pipe()
+        .build();
+    metric_output(&mut command)
+}
+
 // Only the metric branches use frame numbers. The full, unsampled interleave
 // checks both frame counts and delivery verifies the original presentation clocks.
 pub(super) const FRAME_INDEX: &str = "settb=1/1,setpts=N";
@@ -240,21 +287,10 @@ fn calculate_ms_ssim_channel_sampled(
         "[0:v]{sample_filter},scale={target_width}:{target_height}:flags=bicubic,format=yuv420p,\
          extractplanes={channel}[c0];[1:v]{sample_filter},scale={target_width}:{target_height}:\
          flags=bicubic,format=yuv420p,extractplanes={channel}[c1];\
-         [c1][c0]{LIBVMAF_FEATURE_ONLY}float_ms_ssim:shortest=1:log_fmt=json:log_path=/dev/stdout",
+         [c1][c0]{LIBVMAF_FEATURE_ONLY}float_ms_ssim:shortest=1:log_fmt=json:log_path={METRIC_LOG}",
     );
 
-    let result = crate::ffmpeg_builder::FfmpegBuilder::new()
-        .arg("-xerror")
-        .input(input)
-        .input(output)
-        .arg("-filter_complex")
-        .arg(&filter)
-        .arg("-f")
-        .arg("null")
-        .arg("-an")
-        .output_pipe()
-        .build()
-        .output();
+    let result = measure_report(&[input, output], &filter);
 
     match result {
         Ok(out) => {
@@ -334,21 +370,12 @@ pub fn calculate_ms_ssim(input: &Path, output: &Path) -> anyhow::Result<Option<f
 
     // Always use 8-bit yuv420p for libvmaf compatibility
     // libvmaf's MS-SSIM feature works best with 8-bit input
-    let result = crate::ffmpeg_builder::FfmpegBuilder::new()
-        .arg("-xerror")
-        .input(input)
-        .input(output)
-        .arg("-filter_complex")
-        .arg(format!(
-            "[0:v]{FRAME_INDEX},scale={target_width}:{target_height}:flags=bicubic,format=yuv420p[ref];\
+    let filter = format!(
+        "[0:v]{FRAME_INDEX},scale={target_width}:{target_height}:flags=bicubic,format=yuv420p[ref];\
              [1:v]{FRAME_INDEX},scale={target_width}:{target_height}:flags=bicubic,format=yuv420p[dis];\
-             [dis][ref]{LIBVMAF_FEATURE_ONLY}float_ms_ssim:shortest=1:log_fmt=json:log_path=/dev/stdout",
-        ))
-        .arg("-f")
-        .arg("null").arg("-an")
-        .output_pipe()
-        .build()
-        .output();
+             [dis][ref]{LIBVMAF_FEATURE_ONLY}float_ms_ssim:shortest=1:log_fmt=json:log_path={METRIC_LOG}",
+    );
+    let result = measure_report(&[input, output], &filter);
 
     match result {
         Ok(out) => {
@@ -607,7 +634,7 @@ fn metric_graph(
     let (a, b, log, terminal) = if temporal {
         ("split[proxy0],", "split[proxy1],", "vmaf.json", ",nullsink")
     } else {
-        ("", "", "/dev/stdout", "")
+        ("", "", METRIC_LOG, "")
     };
     let normalize = format!(
         "{sample_filter},scale={target_width}:{target_height}:flags=bicubic,format=yuv420p"
@@ -632,19 +659,7 @@ fn measure_vmaf(
 ) -> anyhow::Result<VideoMeasurements> {
     let (target_width, target_height) = resolve_common_metric_dimensions(input, output)?;
     let filter = metric_graph(target_width, target_height, sample_rate, chroma, false);
-    let result = crate::ffmpeg_builder::FfmpegBuilder::new()
-        .arg("-xerror")
-        .arg("-nostats")
-        .input(output)
-        .input(input)
-        .arg("-filter_complex")
-        .arg(&filter)
-        .arg("-f")
-        .arg("null")
-        .arg("-an")
-        .output_pipe()
-        .build()
-        .output();
+    let result = measure_report(&[output, input], &filter);
 
     match result {
         Ok(out) => {
@@ -886,19 +901,9 @@ fn measure_cambi(
 ) -> anyhow::Result<(f64, Vec<f64>)> {
     // CAMBI needs no reference. Split one native decode for libvmaf's two
     // inputs without resizing or quantizing high-bit-depth video to 8 bits.
-    let filter_complex = cambi_filter(prefix, sample_rate.max(1), num_cpus_capped(), "/dev/stdout");
+    let filter_complex = cambi_filter(prefix, sample_rate.max(1), num_cpus_capped(), METRIC_LOG);
 
-    let result = crate::ffmpeg_builder::FfmpegBuilder::new()
-        .arg("-xerror")
-        .input(output)
-        .arg("-filter_complex")
-        .arg(&filter_complex)
-        .arg("-f")
-        .arg("null")
-        .arg("-an")
-        .output_pipe()
-        .build()
-        .output();
+    let result = measure_report(&[output], &filter_complex);
 
     match result {
         Ok(out) if out.status.success() => {
@@ -1438,16 +1443,16 @@ mod tests {
             [("cambi", "yuv420p10le", 3), ("float_ms_ssim", "yuv420p", 1)]
         {
             let measure = |filter: &str| -> anyhow::Result<serde_json::Value> {
-                let out = std::process::Command::new("ffmpeg")
-                    .args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"])
+                let mut cmd = std::process::Command::new("ffmpeg");
+                cmd.args(["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i"])
                     .arg(format!("testsrc2=s=320x180:r=7:d=1,format={format}"))
                     .arg("-filter_complex")
                     .arg(format!(
                         "[0:v]split[r][d];[d]boxblur=1:1[dis];[dis][r]{filter}{feature}:\
-                         n_subsample={rate}:log_fmt=json:log_path=/dev/stdout"
+                         n_subsample={rate}:log_fmt=json:log_path={METRIC_LOG}"
                     ))
-                    .args(["-f", "null", "-"])
-                    .output()?;
+                    .args(["-f", "null", "-"]);
+                let out = metric_output(&mut cmd)?;
                 anyhow::ensure!(
                     out.status.success(),
                     "{}",
