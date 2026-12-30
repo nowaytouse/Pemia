@@ -615,7 +615,7 @@ mod tests {
     #[ignore = "requires ffmpeg with libx264, libx265, libsvtav1 lossless, ffprobe and exiftool"]
     fn small_movie_requires_exact_decoded_samples() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let source = root.path().join("short.mp4");
+        let source = root.path().join("short 合成.mp4");
         let other = root.path().join("other.mp4");
         for (path, src) in [(&source, "testsrc2"), (&other, "color")] {
             run(

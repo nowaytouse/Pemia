@@ -849,7 +849,16 @@ impl ExiftoolBuilder {
         &'a self,
         paths: impl Iterator<Item = &'a std::path::Path>,
     ) -> std::io::Result<Command> {
-        let mut command = self.command_prefix();
+        self.paths_command_with_prefix(self.command_prefix(), paths)
+    }
+
+    /// Keep caller-selected tool and configuration arguments ahead of the
+    /// file arguments, including an explicit empty MOV configuration.
+    pub(crate) fn paths_command_with_prefix<'a>(
+        &'a self,
+        mut command: Command,
+        paths: impl Iterator<Item = &'a Path>,
+    ) -> std::io::Result<Command> {
         #[cfg(not(windows))]
         {
             self.base.apply_to_command(&mut command);
@@ -867,10 +876,9 @@ impl ExiftoolBuilder {
             // -config has to stay first on the command line. Never let a
             // lossy conversion select a different configuration file.
             if self.use_stdin
-                || self
-                    .schema
-                    .as_ref()
-                    .is_some_and(|file| !file.path().as_os_str().as_encoded_bytes().is_ascii())
+                || command
+                    .get_args()
+                    .any(|arg| !arg.as_encoded_bytes().is_ascii())
             {
                 return Err(invalid());
             }

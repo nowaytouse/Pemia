@@ -125,6 +125,22 @@ pub fn exiftool_path_arg(path: &Path) -> Cow<'_, OsStr> {
     }
 }
 
+/// Compare the exact request argument to the returned `ExifTool` name.
+pub(crate) fn matches_exiftool_report(requested: &Path, reported: &str) -> bool {
+    // ExifTool renders backslashes as forward slashes even in verbatim
+    // Windows paths. Keep case, the verbatim prefix and every component.
+    #[cfg(windows)]
+    {
+        requested
+            .to_str()
+            .is_some_and(|expected| expected == reported || expected.replace('\\', "/") == reported)
+    }
+    #[cfg(not(windows))]
+    {
+        requested.to_str().is_some() && requested == Path::new(reported)
+    }
+}
+
 /// Returns a unique temporary path for search iterations, fully isolated from
 /// user folders.
 ///

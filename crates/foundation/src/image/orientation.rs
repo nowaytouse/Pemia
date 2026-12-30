@@ -1383,16 +1383,9 @@ fn orientation_record(
         .map_err(|error| invalid(&format!("invalid JSON orientation record: {error}")))?;
     let expected_source = crate::safe_path_arg(path);
     let reported = record.get("SourceFile").and_then(serde_json::Value::as_str);
-    #[cfg(not(windows))]
-    let matched =
-        path.to_str().is_some() && reported.map(Path::new) == Some(Path::new(&expected_source));
-    // ExifTool reports forward slashes even in a verbatim Windows path.
-    // Preserve every other character, including case and the verbatim prefix.
-    #[cfg(windows)]
-    let matched = expected_source
-        .to_str()
-        .zip(reported)
-        .is_some_and(|(expected, value)| expected == value || expected.replace('\\', "/") == value);
+    let matched = reported.is_some_and(|value| {
+        crate::path_safety::matches_exiftool_report(Path::new(&expected_source), value)
+    });
     if !matched {
         return Err(invalid(
             "SourceFile identity differs from the requested file",

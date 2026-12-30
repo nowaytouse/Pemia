@@ -2236,13 +2236,16 @@ fn orientation_tags_batch(files: &[PathBuf]) -> std::io::Result<BTreeMap<PathBuf
     })?;
     let mut tags = BTreeMap::new();
     for batch in files.chunks(128) {
-        let mut command = std::process::Command::new(&exiftool);
-        command.args(["-j", "-s", "-Orientation"]);
+        let mut query = crate::ExiftoolBuilder::new();
+        query.args(["-j", "-s", "-Orientation"]);
         let paths: Vec<_> = batch
             .iter()
             .map(|path| PathBuf::from(crate::path_safety::exiftool_path_arg(path).into_owned()))
             .collect();
-        command.args(&paths);
+        let mut command = query.paths_command_with_prefix(
+            std::process::Command::new(&exiftool),
+            paths.iter().map(PathBuf::as_path),
+        )?;
         let output = crate::process_runner::run_command_with_liveness_timeout(
             &mut command,
             std::time::Duration::from_secs(120),
@@ -2262,6 +2265,7 @@ fn parse_orientation_batch(
     paths: &[PathBuf],
     raw: &[u8],
 ) -> std::io::Result<BTreeMap<PathBuf, bool>> {
+    crate::common_utils::validate_unique_json_members(raw).map_err(std::io::Error::other)?;
     let records: Vec<serde_json::Value> = serde_json::from_slice(raw)?;
     let mut tags = BTreeMap::new();
     for record in records {
@@ -2269,11 +2273,13 @@ fn parse_orientation_batch(
             .get("SourceFile")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| std::io::Error::other("orientation response has no SourceFile"))?;
-        let path = PathBuf::from(source);
-        if !paths.contains(&path)
-            || record.get("Error").is_some()
+        let path = paths
+            .iter()
+            .find(|path| crate::path_safety::matches_exiftool_report(path, source))
+            .ok_or_else(|| std::io::Error::other("unexpected orientation response"))?;
+        if record.get("Error").is_some()
             || tags
-                .insert(path, record.get("Orientation").is_some())
+                .insert(path.clone(), record.get("Orientation").is_some())
                 .is_some()
         {
             return Err(std::io::Error::other(
@@ -3382,16 +3388,38 @@ mod tests {
             br#"[{"SourceFile":"a.jxl"},{"SourceFile":"a.jxl"}]"#,
             br#"[{"SourceFile":"a.jxl"},{"SourceFile":"c.jxl"}]"#,
             br#"[{"SourceFile":"a.jxl"},{"SourceFile":"b.jxl","Error":"bad data"}]"#,
+            br#"[{"SourceFile":"fake.jxl","SourceFile":"a.jxl"},{"SourceFile":"b.jxl"}]"#,
         ] {
             assert!(super::parse_orientation_batch(&paths, invalid).is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn batch_orientation_preserves_verbatim_identity_and_rejects_aliases() {
+        let paths = [PathBuf::from(r"\\?\D:\test\合成 JXL.jxl")];
+        let parse = |reported: &str| {
+            let record = serde_json::json!([{"SourceFile":reported, "Orientation":"Rotate 90 CW"}]);
+            super::parse_orientation_batch(&paths, &serde_json::to_vec(&record).unwrap())
+        };
+        assert!(parse("//?/D:/test/合成 JXL.jxl").unwrap()[&paths[0]]);
+        for invalid in [
+            "D:/test/合成 JXL.jxl",
+            "//?/D:/test/合成 jxl.jxl",
+            "//?/D:/test/./合成 JXL.jxl",
+            "//?/D:/test/../test/合成 JXL.jxl",
+            "//?/D:/test/合成 JXL.jxl:other",
+        ] {
+            assert!(parse(invalid).is_err());
         }
     }
 
     #[test]
     fn batch_orientation_matches_real_single_file_probes() {
         let root = tempfile::tempdir().unwrap();
+        let directory = root.path().canonicalize().unwrap();
         let paths: Vec<_> = (0..32)
-            .map(|index| root.path().join(format!("image '{index}.jpg")))
+            .map(|index| directory.join(format!("image 合成 '{index}.jpg")))
             .collect();
         for path in &paths {
             image::RgbImage::from_pixel(2, 2, image::Rgb([20, 40, 60]))
@@ -3400,8 +3428,9 @@ mod tests {
         }
         let output = crate::ExiftoolBuilder::new()
             .arg("-Orientation#=6")
-            .arg(crate::path_safety::exiftool_path_arg(&paths[0]))
-            .build()
+            .input(&paths[0])
+            .file_command()
+            .unwrap()
             .output()
             .unwrap();
         assert!(output.status.success());
@@ -3413,8 +3442,9 @@ mod tests {
             let output = crate::ExiftoolBuilder::new()
                 .arg("-s3")
                 .arg("-Orientation")
-                .arg(crate::path_safety::exiftool_path_arg(path))
-                .build()
+                .input(path)
+                .file_command()
+                .unwrap()
                 .output()
                 .unwrap();
             assert!(output.status.success());

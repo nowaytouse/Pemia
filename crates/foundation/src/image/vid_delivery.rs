@@ -810,26 +810,28 @@ fn restore_mov_metadata(source: &Path, staged: &Path) -> Result<()> {
         .schema
         .as_ref()
         .map_or_else(|| Path::new(""), tempfile::NamedTempFile::path);
+    let mut command = tool("exiftool")?;
+    command
+        .arg("-config")
+        .arg(config)
+        .arg("-overwrite_original");
+    let mut copy = crate::ExiftoolBuilder::new();
+    copy.args(copyright.clear_mirror())
+        .tags_from_file(source)
+        .args(["-ItemList:all", "-Keys:all", "-UserData:all"])
+        .args(crate::metadata::QUICKTIME_TEXT_COPY)
+        .args(&copyright.args)
+        .args([
+            "-QuickTime:CreateDate",
+            "-QuickTime:ModifyDate",
+            "-TrackCreateDate",
+            "-TrackModifyDate",
+            "-MediaCreateDate",
+            "-MediaModifyDate",
+        ]);
+    let dest = crate::path_safety::exiftool_path_arg(staged);
     run(
-        tool("exiftool")?
-            .arg("-config")
-            .arg(config)
-            .arg("-overwrite_original")
-            .args(copyright.clear_mirror())
-            .arg("-tagsfromfile")
-            .arg(crate::path_safety::exiftool_source_path(source))
-            .args(["-ItemList:all", "-Keys:all", "-UserData:all"])
-            .args(crate::metadata::QUICKTIME_TEXT_COPY)
-            .args(&copyright.args)
-            .args([
-                "-QuickTime:CreateDate",
-                "-QuickTime:ModifyDate",
-                "-TrackCreateDate",
-                "-TrackModifyDate",
-                "-MediaCreateDate",
-                "-MediaModifyDate",
-            ])
-            .arg(staged),
+        &mut copy.paths_command_with_prefix(command, std::iter::once(Path::new(&dest)))?,
         "MOV archival metadata transfer",
     )?;
     Ok(())
