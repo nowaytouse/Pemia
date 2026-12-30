@@ -2054,6 +2054,10 @@ pub fn execute_history_force_cleanup(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::{symlink as symlink_dir, symlink as symlink_file};
+    #[cfg(windows)]
+    use std::os::windows::fs::{symlink_dir, symlink_file};
 
     // Fixture users share the default serial lock with other state-root tests.
     type HistoryFixture = (
@@ -2072,6 +2076,7 @@ mod tests {
             let output = std::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", name, "--nocapture", "--test-threads=1"])
                 .env("MFB_HISTORY_CLEANUP_TEST", name)
+                .env("MFB_HISTORY_TEST_PARENT", std::process::id().to_string())
                 .output()?;
             ensure!(
                 output.status.success()
@@ -2980,7 +2985,8 @@ mod tests {
         assert!(preview_history_cleanup(&logs, &duplicate).is_err());
         let connection = open_history_write(&logs)?;
         // A different MFB root cannot make a live process safe to remove.
-        let parent = unsafe { libc::getppid() };
+        let parent = std::env::var("MFB_HISTORY_TEST_PARENT")?.parse::<u32>()?;
+        assert_ne!(parent, std::process::id());
         connection.execute(
             "UPDATE history_session_ownership_v1 SET owner_pid=?1 WHERE session_id='session'",
             [parent],
@@ -3013,7 +3019,7 @@ mod tests {
         assert!(preview_history_cleanup(&logs, &request(&session, &id)).is_err());
         assert!(preview_history_cleanup(&logs, &request("unprovable", "unknown")).is_err());
         let link = logs.parent().context("logs parent")?.join("symlink-logs");
-        std::os::unix::fs::symlink(&logs, &link)?;
+        symlink_dir(&logs, &link)?;
         assert!(preview_history_cleanup(&link, &request(&session, &id)).is_err());
         assert_eq!(
             connection.query_row("SELECT COUNT(*) FROM history_events", [], |row| row
@@ -3140,10 +3146,10 @@ mod tests {
         assert!(prepare_history_read_only_access(&logs).is_err());
         assert_eq!(fs::read(&source)?, before);
         let linked = logs.parent().context("test parent")?.join("linked-history");
-        std::os::unix::fs::symlink(&logs, &linked)?;
+        symlink_dir(&logs, &linked)?;
         assert!(prepare_history_read_only_access(&linked).is_err());
         let sidecar = logs.join(format!("{HISTORY_DATABASE}-journal"));
-        std::os::unix::fs::symlink(&source, &sidecar)?;
+        symlink_file(&source, &sidecar)?;
         assert!(prepare_history_read_only_access(&logs).is_err());
         assert_eq!(fs::read(&source)?, before);
         Ok(())
@@ -3183,20 +3189,24 @@ mod tests {
         let protected = logs.parent().context("logs parent")?.join("protected");
         fs::write(&protected, b"unrelated private bytes")?;
         let journal = logs.join(format!("{HISTORY_DATABASE}-journal"));
-        std::os::unix::fs::symlink(&protected, &journal)?;
+        symlink_file(&protected, &journal)?;
         assert!(preview_history_cleanup(&logs, &request("other", "run-other")).is_err());
         assert_eq!(fs::read(&protected)?, b"unrelated private bytes");
         fs::remove_file(journal)?;
         let private_media = logs.join("private.jpg");
         fs::write(&private_media, b"not a History artifact")?;
-        let metadata = fs::metadata(&private_media)?;
+        let metadata = regular_at(&private_media)?;
         let connection = open_history_write(&logs)?;
         connection.execute(
             "UPDATE history_session_ownership_v1 SET artifacts_json=?1 WHERE session_id='other'",
             [serde_json::to_string(&vec![OwnedArtifact {
                 relative_path: "private.jpg".to_owned(),
-                device: foundation::infra::volume::Volume::Device(metadata.dev()),
-                inode: metadata.ino(),
+                device: foundation::infra::volume::Volume::observe(
+                    &private_media,
+                    metadata.device,
+                    metadata.inode,
+                )?,
+                inode: metadata.inode,
             }])?],
         )?;
         assert!(preview_history_cleanup(&logs, &request("other", "run-other")).is_err());

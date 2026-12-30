@@ -2894,7 +2894,7 @@ fn observe_adjacent_candidates(
 ) -> Result<AdjacentCandidates, &'static str> {
     let parent = marker.working_copy.parent().ok_or("unsafe_path")?;
     foundation::safety::check_dangerous_directory(parent).map_err(|_| "unsafe_path")?;
-    let excluded = || {
+    let excluded = || -> Result<_, &'static str> {
         let records = foundation::fast_img_store::pending_publications(marker)
             .map_err(|_| "checkpoint_unavailable")?;
         let mut names = std::collections::HashSet::new();
