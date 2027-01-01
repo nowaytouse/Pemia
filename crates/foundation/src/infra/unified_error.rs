@@ -115,12 +115,7 @@ impl BatchErrorMode {
     /// fail-fast mode. Optional outcomes remain skips in both modes.
     #[must_use]
     pub fn should_abort_error(self, error: &anyhow::Error) -> bool {
-        let unified = error.downcast_ref::<UnifiedError>().or_else(|| {
-            error
-                .chain()
-                .find_map(|cause| cause.downcast_ref::<UnifiedError>())
-        });
-        match unified.map(UnifiedError::category) {
+        match UnifiedError::processing_failure(error).map(UnifiedError::category) {
             Some(ErrorCategory::Optional) => false,
             Some(ErrorCategory::Recoverable) => self.is_fail_fast(),
             Some(ErrorCategory::Fatal) | None => true,
@@ -157,6 +152,23 @@ pub use crate::types::{CrfError, IterationError, SsimError};
 
 // ─── Unified Error Types ─────────────────────────────────────────────────────
 
+/// A persisted Photos repair must be reconciled before another source can be removed.
+#[derive(Debug)]
+pub struct PendingPhotosRepairCleanup;
+
+impl PendingPhotosRepairCleanup {
+    pub const RECEIPT: &'static str = "PEMIA_WORKER_STOP=photos_repair_pending";
+    pub const REASON: &'static str = "photos_repair_pending";
+}
+
+impl fmt::Display for PendingPhotosRepairCleanup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Source cleanup cannot resume during an unresolved Photos repair")
+    }
+}
+
+impl std::error::Error for PendingPhotosRepairCleanup {}
+
 /// Temporary Photos target-proof failure; no new native import was submitted.
 #[derive(Debug)]
 pub struct PhotosDeliveryDeferred {
@@ -170,6 +182,53 @@ impl fmt::Display for PhotosDeliveryDeferred {
 }
 
 impl std::error::Error for PhotosDeliveryDeferred {}
+
+/// Which step of an approved Photos repair stopped. This is diagnostic only:
+/// a Photos identifier or receipt never independently authorizes source cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhotosRepairFailure {
+    Preparation,
+    Reconciliation,
+    ReceiptCommit,
+}
+
+impl fmt::Display for PhotosRepairFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Preparation => "prepare the missing Photos items for repair",
+            Self::Reconciliation => "reconcile the approved Photos repair",
+            Self::ReceiptCommit => "save the verified replacement Photos receipt",
+        })
+    }
+}
+
+impl std::error::Error for PhotosRepairFailure {}
+
+impl PhotosRepairFailure {
+    /// Recover typed context across both the worker and native import error boundaries.
+    #[must_use]
+    pub fn from_error(error: &anyhow::Error) -> Option<Self> {
+        error.downcast_ref::<Self>().copied().or_else(|| {
+            error
+                .chain()
+                .find_map(|cause| match cause.downcast_ref::<UnifiedError>() {
+                    Some(UnifiedError::Other(inner)) => inner.downcast_ref::<Self>().copied(),
+                    _ => cause.downcast_ref::<Self>().copied(),
+                })
+        })
+    }
+
+    /// Add the outer stage only if the worker has not identified a more precise one.
+    #[must_use]
+    pub fn annotate(self, error: anyhow::Error) -> anyhow::Error {
+        if Self::from_error(&error).is_some() {
+            error
+        } else {
+            error.context(self)
+        }
+    }
+}
 
 /// Master application error type - unified across all modules
 #[derive(Debug)]
@@ -242,6 +301,7 @@ pub enum UnifiedError {
         operation: Option<String>,
     },
     IoError(std::io::Error),
+    CleanupInputChanged(std::io::Error),
     NotImplemented(String),
     SkipFile(String),
     ResultAnomaly(String),
@@ -253,6 +313,36 @@ pub enum UnifiedError {
 }
 
 impl UnifiedError {
+    /// Carry a typed rejection through a candidate verifier's `io::Result` callback.
+    /// Do not classify unrelated IO errors by their text or their inner cause.
+    #[must_use]
+    pub fn verification_io_error(error: anyhow::Error) -> std::io::Error {
+        use std::io::{Error, ErrorKind};
+        match error.downcast::<Self>() {
+            Ok(rejected) if rejected.is_recoverable() => {
+                Error::new(ErrorKind::InvalidData, rejected)
+            }
+            Ok(other) => Error::other(other),
+            Err(error) => error.downcast::<Error>().unwrap_or_else(Error::other),
+        }
+    }
+
+    /// Directory dispatch and single-file worker receipts use the same evidence.
+    /// Only an explicit `InvalidData` wrapper can transport a media rejection.
+    pub(crate) fn processing_failure(error: &anyhow::Error) -> Option<&Self> {
+        let io = match error.downcast_ref::<Self>() {
+            Some(Self::IoError(io)) => io,
+            Some(other) => return Some(other),
+            None => error.downcast_ref::<std::io::Error>()?,
+        };
+        if io.kind() != std::io::ErrorKind::InvalidData {
+            return None;
+        }
+        io.get_ref()?
+            .downcast_ref::<Self>()
+            .filter(|cause| cause.is_recoverable())
+    }
+
     /// Check if error is recoverable
     #[must_use]
     pub const fn is_recoverable(&self) -> bool {
@@ -276,6 +366,7 @@ impl UnifiedError {
             | Self::DirectoryNotFound { .. }
             | Self::FileWriteError { .. }
             | Self::IoError(_)
+            | Self::CleanupInputChanged(_)
             | Self::ToolNotFound { .. }
             | Self::NotImplemented(_)
             | Self::Other(_) => ErrorCategory::Fatal,
@@ -491,6 +582,9 @@ impl UnifiedError {
                 crate::modern_ui::symbols::pick("⏭️", "[SKIP]")
             ),
             Self::ResultAnomaly(msg) => user_err(format!("Result anomaly: {msg}")),
+            Self::CleanupInputChanged(e) => {
+                user_err(format!("Final cleanup input could not be confirmed: {e}"))
+            }
             Self::GeneralError(err) => user_err(format!("Error: {err}")),
             Self::Other(e) => user_err(format!("Error: {e}")),
             _ => user_err(format!("Unknown error: {self}")),
@@ -821,6 +915,9 @@ impl UnifiedError {
             Self::NotImplemented(msg) => write!(f, "Not implemented: {msg}"),
             Self::SkipFile(msg) => write!(f, "Skip file: {msg}"),
             Self::ResultAnomaly(msg) => write!(f, "Result anomaly: {msg}"),
+            Self::CleanupInputChanged(e) => {
+                write!(f, "Final cleanup input could not be confirmed: {e}")
+            }
             Self::VideoFormatNotSupported(fmt) => write!(f, "Video format not supported: {fmt}"),
             Self::VideoReadError(err) => write!(f, "Failed to read video: {err}"),
             Self::ConversionError(err) => write!(f, "Conversion error: {err}"),
@@ -858,7 +955,7 @@ impl std::error::Error for UnifiedError {
             Self::FileReadError { source, .. } | Self::FileWriteError { source, .. } => {
                 Some(source)
             }
-            Self::IoError(e) => Some(e),
+            Self::IoError(e) | Self::CleanupInputChanged(e) => Some(e),
             Self::ImageProcessingError(e) => Some(e),
             Self::Other(error) => Some(error.as_ref()),
             _ => None,
@@ -869,6 +966,10 @@ impl std::error::Error for UnifiedError {
 // From implementations for easy conversion
 impl From<std::io::Error> for UnifiedError {
     fn from(e: std::io::Error) -> Self {
+        // Carry a proven file-level rejection through APIs that return io::Result.
+        if e.kind() == std::io::ErrorKind::InvalidData {
+            return e.downcast::<Self>().unwrap_or_else(Self::IoError);
+        }
         Self::IoError(e)
     }
 }
@@ -1071,9 +1172,21 @@ mod tests {
 
     #[test]
     fn test_unified_error_from_io() {
-        let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "test");
+        use std::io::{Error, ErrorKind};
+        let io_err = Error::new(ErrorKind::NotFound, "test");
         let err: UnifiedError = io_err.into();
         assert!(matches!(err, UnifiedError::IoError(_)));
+        let mismatch = Error::new(
+            ErrorKind::InvalidData,
+            UnifiedError::analysis_error("metadata differs"),
+        );
+        assert!(UnifiedError::from(mismatch).is_recoverable());
+        for unknown in [
+            Error::new(ErrorKind::InvalidData, "unclassified response"),
+            Error::new(ErrorKind::PermissionDenied, "shared directory unavailable"),
+        ] {
+            assert_eq!(UnifiedError::from(unknown).category(), ErrorCategory::Fatal);
+        }
     }
 
     #[test]

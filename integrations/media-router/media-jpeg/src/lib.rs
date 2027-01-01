@@ -139,14 +139,6 @@ pub fn preview_rgba(bytes: &[u8], max_pixels: u64) -> Result<(u32, u32, Vec<u8>)
     }
 }
 
-/// Restore the stored JPEG bytes to a separate, previously absent file.
-pub fn restore(input: &Path, output: &Path) -> Result<(), Error> {
-    let encoded = read_media(input)?;
-    let reconstructed = decode_jpeg(&encoded, None)?.0;
-    verify_input(input, &encoded)?;
-    write_new(output, &reconstructed)
-}
-
 /// Encode a frame with reconstruction metadata and verify original JPEG bytes,
 /// dimensions and display orientation before returning it to the caller.
 pub fn transcode_jpeg(bytes: &[u8], effort: u8) -> Result<Vec<u8>, Error> {

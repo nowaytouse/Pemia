@@ -31,9 +31,6 @@ class TestFastModePaths(unittest.TestCase):
                 Path(tempfile.gettempdir()) / ".pemia",
             )
 
-    def test_fastmode_uses_smart_build_without_force(self):
-        self.assertIs(fastmode_paths.FAST_IMG_FORCE_SMART_BUILD, False)
-
     def test_fastmode_normal_command_uses_local_jxl_delivery(self):
         command = fastmode_paths.build_fast_img_command(
             Path("/opt/mfb/img"),
@@ -58,7 +55,7 @@ class TestFastModePaths(unittest.TestCase):
             ),
             [
                 "/opt/mfb/img",
-                "restore-jpeg",
+                "audit-photos-jxl",
                 "/Users/example/Pictures/debug.photoslibrary",
                 "--recursive",
             ],
@@ -148,7 +145,7 @@ class TestFastModePaths(unittest.TestCase):
             command,
             [
                 "/opt/mfb/img",
-                "restore-jpeg",
+                "audit-photos-jxl",
                 "/Users/example/Pictures/Album_optimized",
                 "--recursive",
                 "--output",

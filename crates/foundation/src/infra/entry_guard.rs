@@ -97,6 +97,11 @@ pub fn require_gui_worker() -> Result<()> {
             || resolved_invoker() == INVOKER_TEST_HARNESS,
         "Open Pemia.app to select media and start processing."
     );
+    // Worker plans, checkpoints and receipts identify files by UTF-8 text.
+    // Reject unrepresentable arguments before opening a session or forwarding them.
+    for value in std::env::args_os().skip(1) {
+        crate::path_safety::text_path(std::path::Path::new(&value))?;
+    }
     Ok(())
 }
 

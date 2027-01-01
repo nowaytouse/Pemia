@@ -21,6 +21,23 @@ fn inspect(root: &Path, args: &[&str]) -> std::io::Result<Output> {
 }
 
 #[test]
+fn worker_version_identifies_the_executable_without_a_checkout() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let digest =
+        foundation::common_utils::calculate_blake3_hash(Path::new(env!("CARGO_BIN_EXE_img")))?;
+    let version = foundation::version::PROGRAM_VERSION;
+    for arg in ["--version", "-V"] {
+        let output = inspect(dir.path(), &[arg])?;
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout)?.trim(),
+            format!("img {version}+blake3.{digest}")
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn configuration_precedence_and_failure_are_observable_without_media() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let user_dir = root.path().join("config/modern-format-boost");

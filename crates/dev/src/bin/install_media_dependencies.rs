@@ -26,6 +26,7 @@ const APT_PACKAGES: &[&str] = &[
     "libmpc-dev",
     "libjxl-dev",
     "libjxl-tools",
+    "libpng-dev",
     "libnuma-dev",
     "libde265-dev",
     "libx264-dev",
@@ -362,7 +363,7 @@ fn verify_libheif_archive_digest(output: &str) -> Result<()> {
     Ok(())
 }
 
-fn install_libheif(workdir: &Path) -> Result<()> {
+fn install_libheif(workdir: &Path, with_encoder: bool) -> Result<()> {
     println!("--- Building libheif 1.23.5 security release ---");
     let archive = workdir.join("libheif-src.tar.gz");
     download(
@@ -392,7 +393,11 @@ fn install_libheif(workdir: &Path) -> Result<()> {
             "-DCMAKE_WARN_DEPRECATED=OFF",
             "-DBUILD_SHARED_LIBS=OFF",
             "-DENABLE_PLUGIN_LOADING=OFF",
-            "-DWITH_EXAMPLES=OFF",
+            if with_encoder {
+                "-DWITH_EXAMPLES=ON"
+            } else {
+                "-DWITH_EXAMPLES=OFF"
+            },
             "-DBUILD_TESTING=OFF",
             "-DWITH_OpenH264_DECODER=OFF",
             "-DCMAKE_REQUIRE_FIND_PACKAGE_libsharpyuv=ON",
@@ -414,6 +419,10 @@ fn install_libheif(workdir: &Path) -> Result<()> {
         return Err(io::Error::other("installed libheif static archive is empty").into());
     }
     prepend_media_paths()?;
+    if with_encoder {
+        let help = capture("/usr/local/bin/heif-enc", ["--help"], None)?;
+        require_output(&help, "--cut-tiles", "heif-enc --help")?;
+    }
     run("pkg-config", ["--atleast-version=1.23.5", "libheif"], None)
 }
 
@@ -464,7 +473,7 @@ fn main() -> Result<()> {
         return install_gnu_mpc(workdir, &workspace);
     }
     if env::var("MFB_LIBHEIF_ONLY").unwrap_or_default() == "1" {
-        return install_libheif(workdir);
+        return install_libheif(workdir, false);
     }
 
     println!("--- Installing System APT Dependencies ---");
@@ -605,7 +614,8 @@ fn main() -> Result<()> {
         require_output(&encoders, encoder, "ffmpeg -encoders")?;
     }
 
-    install_libheif(workdir)?;
+    // The shared media tests encode synthetic PNGs and require tiled HEIC.
+    install_libheif(workdir, true)?;
 
     if env::var("MFB_SKIP_MPC_INSTALL").unwrap_or_default() == "1" {
         println!("Skipping GNU MPC installation until the CI downloader completes.");

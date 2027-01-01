@@ -55,6 +55,10 @@ use std::time::UNIX_EPOCH;
 
 use crate::version::{CACHE_SCHEMA_VERSION, cache_algorithm};
 
+mod delivery;
+pub use delivery::DeliveryInputs;
+use delivery::DeliveryReceipt;
+
 /// The central location for all MFB progress tracking to avoid polluting user
 /// directories.
 ///
@@ -109,6 +113,14 @@ fn current_unix_secs() -> io::Result<u64> {
 struct CheckpointEntry {
     /// Relative path to the file from the checkpoint root.
     path: String,
+    #[serde(flatten)]
+    stamp: FileStamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivery: Option<DeliveryReceipt>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct FileStamp {
     /// File size in bytes.
     size: i64,
     /// Last modification time in Unix nanoseconds.
@@ -190,15 +202,19 @@ impl CheckpointEntry {
 
         Ok(Self {
             path: Manager::normalize_path(path),
-            size,
-            mtime,
-            ctime,
-            btime,
+            stamp: FileStamp {
+                size,
+                mtime,
+                ctime,
+                btime,
+            },
+            delivery: None,
         })
     }
 
     fn matches_current_file(&self, path: &Path) -> io::Result<bool> {
-        Ok(Self::from_path(path)? == *self)
+        let current = Self::from_path(path)?;
+        Ok(current.path == self.path && current.stamp == self.stamp)
     }
 }
 
@@ -223,7 +239,7 @@ impl CheckpointHeader {
         Ok(Self {
             format_version: CHECKPOINT_FORMAT_VERSION,
             target_dir: Manager::normalize_path(target_dir),
-            output_root: output_root.map(Manager::normalize_path),
+            output_root: output_root.map(Manager::output_root_key),
             cache_algorithm_version: cache_algorithm(),
             cache_schema_version: CACHE_SCHEMA_VERSION,
             created_at: current_unix_secs()?,
@@ -580,6 +596,9 @@ fn acquire_checkpoint_lock(path: &Path) -> io::Result<File> {
 }
 
 pub struct Manager {
+    source_root: PathBuf,
+    output_root: PathBuf,
+    delivery_batch: Option<(String, crate::metadata::XmpSidecarIndex)>,
     progress_dir: PathBuf,
     lock_file: PathBuf,
     owned_lock: Mutex<Option<File>>,
@@ -638,8 +657,7 @@ impl Manager {
         Self::new_with_context_inner(target_dir, output_root, true, tool_snapshot_disabled)
     }
 
-    /// Return the number of still-valid saved entries without consuming or
-    /// deleting the checkpoint.
+    /// Count progress records awaiting reuse or conflict checks without consuming them.
     pub fn saved_entry_count(target_dir: &Path, output_root: Option<&Path>) -> io::Result<usize> {
         let canonical_target = Self::normalize_path_to_buf(target_dir);
         let checkpoint_key = Self::hash_path(&canonical_target);
@@ -673,7 +691,7 @@ impl Manager {
         let Some(header) = loaded.header else {
             return Ok(None);
         };
-        if loaded.entries.is_empty() || header.output_root != output_root.map(Self::normalize_path)
+        if loaded.entries.is_empty() || header.output_root != output_root.map(Self::output_root_key)
         {
             return Ok(None);
         }
@@ -799,6 +817,9 @@ impl Manager {
         }
 
         Ok(Self {
+            source_root: target_dir.to_owned(),
+            output_root: output_root.unwrap_or(target_dir).to_owned(),
+            delivery_batch: None,
             progress_dir: central_dir,
             lock_file,
             owned_lock: Mutex::new(Some(owned_lock)),
@@ -947,6 +968,7 @@ impl Manager {
         .len()
     }
 
+    /// Check source progress alone. Production delivery reuse requires `can_reuse_delivery`.
     pub fn is_completed(&self, path: &Path) -> bool {
         let owned = match self.require_lock() {
             Ok(owned) => owned,
@@ -1014,13 +1036,126 @@ impl Manager {
         }
     }
 
+    /// Observe the source directories once for all workers in this batch.
     /// # Errors
-    ///
-    /// Returns an error if the file metadata cannot be read or if the progress
-    /// file cannot be written.
-    pub fn mark_completed(&self, path: &Path) -> io::Result<()> {
+    /// Rejects unreadable or unstable companion directories.
+    pub fn prepare_delivery_sources(
+        &mut self,
+        paths: &[PathBuf],
+        settings_id: String,
+        force: bool,
+    ) -> io::Result<()> {
+        if settings_id.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "missing processing settings identity",
+            ));
+        }
+        let saved = crate::media_conversion_gate::mutex_guard_or_recover(
+            "checkpoint_completed",
+            self.completed.lock(),
+        );
+        if force && saved.values().any(|entry| entry.delivery.is_none()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "source-only checkpoint cannot authorize overwriting existing outputs; continue without force",
+            ));
+        }
+        if saved
+            .values()
+            .filter_map(|entry| entry.delivery.as_ref())
+            .any(|receipt| receipt.settings_id != settings_id)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "saved delivery used different processing settings; use the original settings to continue or start a new task",
+            ));
+        }
+        drop(saved);
+        self.delivery_batch = Some((
+            settings_id,
+            crate::metadata::XmpSidecarIndex::capture_xmp_and_aae(paths)?,
+        ));
+        Ok(())
+    }
+
+    /// # Errors
+    /// Rejects an unprepared batch, changed inputs or ambiguous companions.
+    pub fn delivery_inputs(&self, path: &Path) -> io::Result<DeliveryInputs> {
+        let (_, index) = self.delivery_batch()?;
+        DeliveryInputs::capture(&self.source_root, path, index)
+    }
+
+    fn delivery_batch(&self) -> io::Result<&(String, crate::metadata::XmpSidecarIndex)> {
+        self.delivery_batch
+            .as_ref()
+            .ok_or_else(|| io::Error::other("checkpoint source directories were not prepared"))
+    }
+
+    /// Match an earlier delivery to its inputs and the output that is still on disk.
+    /// # Errors
+    /// Reports ownership failures and unreadable or unsafe delivery evidence.
+    pub fn can_reuse_delivery(&self, path: &Path, inputs: &DeliveryInputs) -> io::Result<bool> {
+        let key = Self::normalize_path(path);
+        let entry = {
+            let _owned = self.require_lock()?;
+            crate::media_conversion_gate::mutex_guard_or_recover(
+                "checkpoint_completed",
+                self.completed.lock(),
+            )
+            .get(&key)
+            .cloned()
+        };
+        let Some(entry) = entry else { return Ok(false) };
+        let Some(receipt) = &entry.delivery else {
+            return Ok(false);
+        };
+        if !receipt.matches(&self.output_root, inputs)? || !entry.matches_current_file(path)? {
+            return Ok(false);
+        }
         let _owned = self.require_lock()?;
-        let entry = CheckpointEntry::from_path(path)?;
+        Ok(crate::media_conversion_gate::mutex_guard_or_recover(
+            "checkpoint_completed",
+            self.completed.lock(),
+        )
+        .get(&key)
+            == Some(&entry))
+    }
+
+    /// Record the actual successful output and confirm it still belongs to the admitted inputs.
+    /// # Errors
+    /// Reports changed inputs, unavailable outputs, lost ownership or persistence failure.
+    pub fn mark_delivered(
+        &self,
+        path: &Path,
+        output: &Path,
+        before: DeliveryInputs,
+    ) -> io::Result<()> {
+        let mut entry = CheckpointEntry::from_path(path)?;
+        if self.delivery_inputs(path)? != before {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "checkpoint input or companion changed during conversion",
+            ));
+        }
+        entry.delivery = Some(DeliveryReceipt::capture(
+            &self.output_root,
+            output,
+            before,
+            &self.delivery_batch()?.0,
+        )?);
+        self.save_entry(path, entry)
+    }
+
+    /// Record source progress without granting permission to reuse an output.
+    /// # Errors
+    /// Returns an error if file metadata or the checkpoint is unavailable.
+    pub fn mark_completed(&self, path: &Path) -> io::Result<()> {
+        self.save_entry(path, CheckpointEntry::from_path(path)?)
+    }
+
+    fn save_entry(&self, path: &Path, entry: CheckpointEntry) -> io::Result<()> {
+        let _owned = self.require_lock()?;
         let key = entry.path.clone();
         let mut completed = crate::media_conversion_gate::mutex_guard_or_recover(
             "checkpoint_completed",
@@ -1037,27 +1172,6 @@ impl Manager {
         crate::conversion::mark_as_processed(path);
         drop(completed);
         Ok(())
-    }
-
-    pub fn sync_to_processed_list(&self) {
-        let _owned = match self.require_lock() {
-            Ok(owned) => owned,
-            Err(error) => {
-                crate::media_conversion_gate::delivery_checkpoint_path_audit(
-                    "checkpoint_lock",
-                    &self.lock_file,
-                    format!("Cannot sync checkpoint without ownership: {error}"),
-                );
-                return;
-            }
-        };
-        let completed = crate::media_conversion_gate::mutex_guard_or_recover(
-            "checkpoint_completed",
-            self.completed.lock(),
-        );
-        for path_str in completed.keys() {
-            crate::conversion::mark_as_processed(Path::new(path_str));
-        }
     }
 
     /// # Errors
@@ -1169,6 +1283,21 @@ impl Manager {
         ))
     }
 
+    fn output_root_key(path: &Path) -> String {
+        // The checkpoint can precede the first write. Bind a pending directory
+        // to the same real parent as the output lock, without creating it.
+        if path
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+            && let Ok(root) = std::path::absolute(path)
+                .and_then(|p| crate::pipeline::verification::canonical_working_copy_path(&p))
+            && let Some(key) = root.to_str()
+        {
+            return key.to_owned();
+        }
+        Self::normalize_path(path)
+    }
+
     fn normalize_path(path: &Path) -> String {
         match Self::normalize_path_to_buf(path).to_str() {
             Some(s) => s.to_string(),
@@ -1187,6 +1316,18 @@ impl Manager {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "checkpoint tool runtime authority differs; saved completed-file proofs were retained and cannot be relabelled with the newly selected tools",
+            ));
+        }
+        if let Some(header) = &loaded.header
+            && !header.is_compatible_with(expected)
+            && loaded
+                .entries
+                .values()
+                .any(|entry| entry.delivery.is_some())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "saved delivery belongs to another output or checkpoint context; progress retained",
             ));
         }
         Ok(())
@@ -1227,6 +1368,10 @@ impl Manager {
         if let Some(output_root) = output_root
             && !output_root.exists()
             && !loaded.entries.is_empty()
+            && loaded
+                .entries
+                .values()
+                .all(|entry| entry.delivery.is_none())
         {
             return (
                 HashMap::new(),
@@ -1247,6 +1392,11 @@ impl Manager {
         let mut unreadable = 0usize;
 
         for (path, entry) in &loaded.entries {
+            if entry.delivery.is_some() {
+                // A changed source cannot vouch for reuse, but its receipt can still protect an edited output.
+                valid.insert(path.clone(), entry.clone());
+                continue;
+            }
             match entry.matches_current_file(Path::new(path)) {
                 Ok(true) => {
                     valid.insert(path.clone(), entry.clone());
@@ -1348,7 +1498,7 @@ fn resolve_resume_choice_for_terminal(
     }
     if !stdin_is_terminal {
         return Err(io::Error::other(format!(
-            "MFB_RESUME_DECISION_REQUIRED: detected {saved} valid saved checkpoint entries; rerun with --resume to continue or --no-resume to restart"
+            "MFB_RESUME_DECISION_REQUIRED: detected {saved} saved checkpoint entries; rerun with --resume to verify them or --no-resume to restart"
         )));
     }
 
@@ -1438,6 +1588,98 @@ pub fn verify_output_integrity(output: &Path, min_size: u64) -> Result<(), Strin
 /// Returns an error if the source file does not exist, is not a regular file,
 /// or is protected.
 pub fn safe_delete_original(input: &Path, output: &Path, min_output_size: u64) -> io::Result<()> {
+    safe_delete_original_checked(input, output, min_output_size, None, false, || Ok(()))
+}
+
+/// Delete only while the caller's already verified source and output observations remain current.
+pub fn safe_delete_original_observed(
+    input: &Path,
+    output: &Path,
+    min_output_size: u64,
+    source: &crate::pipeline::verification::FinalInputObservation,
+    delivery: &crate::pipeline::verification::FinalInputObservation,
+) -> io::Result<()> {
+    if source.path() != input || delivery.path() != output {
+        return Err(io::Error::other(
+            "delete proof paths differ from the observed files",
+        ));
+    }
+    safe_delete_original_checked(
+        input,
+        output,
+        min_output_size,
+        Some((source, delivery)),
+        false,
+        || Ok(()),
+    )
+}
+
+/// Complete the library check after slow local decoding, before the final file rechecks.
+pub(crate) fn delete_after_custody_check(
+    source: &crate::pipeline::verification::FinalInputObservation,
+    delivery: &crate::pipeline::verification::FinalInputObservation,
+    photos: bool,
+    check: impl FnOnce() -> anyhow::Result<()>,
+) -> io::Result<()> {
+    safe_delete_original_checked(
+        source.path(),
+        delivery.path(),
+        1,
+        Some((source, delivery)),
+        photos,
+        || check().map_err(io::Error::other),
+    )
+}
+
+/// Verify that the delivery preserves a source XMP packet before import and
+/// again before unlink. Only byte-recoverable packets may also be removed.
+pub(crate) fn verify_cleanup_xmp(
+    input: &Path,
+    output: &Path,
+    packet: &crate::pipeline::verification::FinalInputObservation,
+    destination: Option<&crate::pipeline::verification::FinalInputObservation>,
+    require_embedded: bool,
+) -> io::Result<bool> {
+    let jxl = crate::format_detect::detect_regular_file_format(output).map_err(io::Error::other)?
+        == crate::format_detect::FormatKind::Jxl;
+    if jxl {
+        crate::metadata::verify_jxl_xmp_sidecar_custody(packet.path(), output)?;
+    }
+    if let Some(copy) = destination {
+        if packet.blake3() != copy.blake3() {
+            return Err(io::Error::other(
+                "output has a conflicting adjacent XMP; originals retained",
+            ));
+        }
+        // Only a local delivery keeps its adjacent files after the job ends.
+        if !require_embedded {
+            return Ok(!files_alias_same_inode(packet.path(), copy.path())?);
+        }
+    }
+    if jxl {
+        return Ok(true);
+    }
+    crate::metadata::verify_output_embedded_metadata_with_explicit_xmp(
+        input,
+        packet.path(),
+        output,
+    )?;
+    crate::metadata::has_exact_embedded_xmp(output, packet)
+}
+
+fn safe_delete_original_checked(
+    input: &Path,
+    output: &Path,
+    min_output_size: u64,
+    expected: Option<(
+        &crate::pipeline::verification::FinalInputObservation,
+        &crate::pipeline::verification::FinalInputObservation,
+    )>,
+    photos: bool,
+    check_custody: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    use crate::pipeline::verification::FinalInputObservation;
+
     if let Err(reason) = verify_output_integrity(output, min_output_size) {
         crate::media_conversion_gate::delivery_checkpoint_path_audit(
             "checkpoint_output_integrity",
@@ -1474,31 +1716,139 @@ pub fn safe_delete_original(input: &Path, output: &Path, min_output_size: u64) -
         ));
     }
 
-    verify_strict_delete_proof(input, output)?;
-
-    let companion_xmp = crate::metadata::find_xmp_sidecar(input)?;
-    if let Some(xmp) = &companion_xmp
-        && crate::image::format_detect::detect_true_format(output)
-            .map_err(|error| io::Error::other(error.to_string()))?
-            == crate::image::format_detect::FormatKind::Jxl
-    {
-        crate::metadata::verify_jxl_xmp_sidecar_custody(xmp, output)?;
+    let source = FinalInputObservation::capture(input)?;
+    let delivery = FinalInputObservation::capture(output)?;
+    if let Some((expected_source, expected_delivery)) = expected {
+        expected_source.verify_unchanged()?;
+        expected_delivery.verify_unchanged()?;
+    }
+    if let Some(proof) = verify_strict_delete_proof(input, output)? {
+        check_custody()?;
+        source.verify_unchanged()?;
+        delivery.verify_unchanged()?;
+        if let Some((expected_source, expected_delivery)) = expected {
+            expected_source.verify_unchanged()?;
+            expected_delivery.verify_unchanged()?;
+        }
+        return crate::image::fast_img::safe_delete_jpeg_source(input, output, &proof)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
     }
 
-    fs::remove_file(input)?;
+    if source.blake3() != delivery.blake3() {
+        crate::image::special_media::verify_advanced_replacement(input, output)
+            .map_err(io::Error::other)?;
+    }
 
-    if let Some(xmp) = companion_xmp
-        && let Err(e) = fs::remove_file(&xmp)
+    if std::env::var_os("PEMIA_VERIFY_IN_PLACE_REMOVAL").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
     {
-        crate::media_conversion_gate::delivery_checkpoint_batch_audit(
-            "checkpoint_fallback",
-            format!("XMP sidecar cleanup failed for {}: {}", xmp.display(), e),
-        );
+        if expected.is_none() && source.blake3() != delivery.blake3() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                crate::UnifiedError::analysis_error(
+                    "this in-place conversion has no independently verified source-removal proof; original retained",
+                ),
+            ));
+        }
+        crate::metadata::verify_exact_metadata_copy(input, output)?;
+    }
+
+    let companions = crate::metadata::find_xmp_and_aae(input)?;
+    let xmp = companions
+        .xmp
+        .as_deref()
+        .map(FinalInputObservation::capture)
+        .transpose()?;
+    let output_companions = crate::metadata::find_xmp_and_aae(output)?;
+    let destination = output_companions
+        .xmp
+        .as_deref()
+        .map(FinalInputObservation::capture)
+        .transpose()?;
+    let remove_xmp = if let Some(packet) = &xmp {
+        verify_cleanup_xmp(input, output, packet, destination.as_ref(), photos)?
+            && !crate::metadata::xmp_has_other_source(input, packet.path())?
+    } else {
+        false
+    };
+    let adjustments = if let Some(aae) = &companions.aae {
+        let copied = crate::metadata::aae_sidecar_destination(aae, output)?;
+        if output_companions.aae.as_deref() != Some(copied.as_path()) {
+            return Err(io::Error::other(
+                "output has no unique delivered AAE; originals retained",
+            ));
+        }
+        let original = FinalInputObservation::capture(aae)?;
+        let delivered = FinalInputObservation::capture(&copied)?;
+        if original.blake3() != delivered.blake3() {
+            return Err(io::Error::other(
+                "delivered AAE differs from the source adjustment",
+            ));
+        }
+        Some((original, delivered))
+    } else {
+        None
+    };
+    check_custody()?;
+    source.verify_unchanged()?;
+    delivery.verify_unchanged()?;
+    if crate::metadata::find_xmp_and_aae(input)? != companions
+        || crate::metadata::find_xmp_and_aae(output)? != output_companions
+    {
+        return Err(io::Error::other(
+            "source or output companions changed before cleanup; originals retained",
+        ));
+    }
+    if let Some((original, copy)) = adjustments {
+        original.verify_unchanged()?;
+        copy.verify_unchanged()?;
+    }
+    if let Some(packet) = &xmp {
+        packet.verify_unchanged()?;
+    }
+    if let Some(copy) = &destination {
+        copy.verify_unchanged()?;
+    }
+    if let Some((expected_source, expected_delivery)) = expected {
+        expected_source.verify_unchanged()?;
+        expected_delivery.verify_unchanged()?;
+    }
+    fs::remove_file(input)?;
+    if let Some(packet) = xmp {
+        if remove_xmp {
+            (|| {
+                delivery.verify_unchanged()?;
+                if crate::metadata::find_xmp_sidecar(output)? != output_companions.xmp {
+                    return Err(io::Error::other(
+                        "output XMP selection changed after media unlink",
+                    ));
+                }
+                if let Some(copy) = &destination {
+                    copy.verify_unchanged()?;
+                }
+                crate::metadata::unlink_selected_xmp(input, &packet)
+            })()
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("source media removed; XMP cleanup unconfirmed: {error}"),
+                )
+            })?;
+        } else {
+            crate::media_conversion_gate::delivery_checkpoint_path_audit(
+                "checkpoint_xmp_retained",
+                packet.path(),
+                "Source media removed; the complete adjacent XMP was retained",
+            );
+        }
     }
     Ok(())
 }
 
-fn verify_strict_delete_proof(input: &Path, output: &Path) -> io::Result<()> {
+fn verify_strict_delete_proof(
+    input: &Path,
+    output: &Path,
+) -> io::Result<Option<crate::image::fast_img::IntegrityResult>> {
     let input_format = crate::image::format_detect::detect_true_format(input).map_err(|err| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1521,8 +1871,9 @@ fn verify_strict_delete_proof(input: &Path, output: &Path) -> io::Result<()> {
     if input_format == crate::image::format_detect::FormatKind::Jpeg
         && output_format == crate::image::format_detect::FormatKind::Jxl
     {
-        crate::image::fast_img::verify_final_jxl_delivery_integrity(input, output).map_err(
-            |err| {
+        return crate::image::fast_img::verify_final_jxl_delivery_integrity(input, output)
+            .map(Some)
+            .map_err(|err| {
                 crate::media_conversion_gate::delivery_checkpoint_path_audit(
                     "checkpoint_strict_delete_proof",
                     input,
@@ -1539,11 +1890,10 @@ fn verify_strict_delete_proof(input: &Path, output: &Path) -> io::Result<()> {
                         output.display()
                     ),
                 )
-            },
-        )?;
+            });
     }
 
-    Ok(())
+    Ok(None)
 }
 
 pub(crate) fn files_alias_same_inode(input: &Path, output: &Path) -> io::Result<bool> {
@@ -1559,10 +1909,17 @@ pub(crate) fn files_alias_same_inode(input: &Path, output: &Path) -> io::Result<
         Ok(input_meta.dev() == output_meta.dev() && input_meta.ino() == output_meta.ino())
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        Ok(false)
+        use crate::io_utils::windows_file_identity;
+        Ok(windows_file_identity(&fs::metadata(input)?)?
+            == windows_file_identity(&fs::metadata(output)?)?)
     }
+    #[cfg(not(any(unix, windows)))]
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "native file identity is unavailable",
+    ))
 }
 
 #[cfg(test)]
@@ -1610,7 +1967,7 @@ mod tests {
         let metadata = file.as_file().metadata().unwrap();
         let entry = CheckpointEntry::from_path(file.path()).unwrap();
         assert_eq!(
-            i128::from(entry.ctime),
+            i128::from(entry.stamp.ctime),
             i128::from(metadata.ctime()) * 1_000_000_000 + i128::from(metadata.ctime_nsec())
         );
     }
@@ -1730,6 +2087,54 @@ mod tests {
         assert!(checkpoint.progress_dir().exists());
         assert!(progress.path().exists());
         teardown_test_env(guard);
+        Ok(())
+    }
+
+    #[test]
+    fn delivery_resume_requires_output_evidence_and_the_original_processing_settings()
+    -> anyhow::Result<()> {
+        let (target, _progress, _guard) = setup_test_env()?;
+        let output_dir = TempDir::new()?;
+        let input = target.path().join("sample.jpg");
+        let output = output_dir.path().join("sample.jxl");
+        fs::write(&input, b"synthetic input")?;
+        fs::write(&output, b"synthetic output")?;
+        let paths = std::slice::from_ref(&input);
+        let mut cp = Manager::new_with_context(target.path(), Some(output_dir.path()))?;
+        cp.mark_completed(&input)?;
+        assert!(
+            cp.prepare_delivery_sources(paths, "img-A".into(), true)
+                .is_err()
+        );
+        cp.prepare_delivery_sources(paths, "img-A".into(), false)?;
+        let observed = cp.delivery_inputs(&input)?;
+        assert!(
+            !cp.can_reuse_delivery(&input, &observed)?,
+            "a source-only record has no delivery evidence"
+        );
+        cp.mark_delivered(&input, &output, observed)?;
+        drop(cp);
+
+        let mut cp = Manager::new_resuming_with_context(target.path(), Some(output_dir.path()))?;
+        assert!(
+            cp.prepare_delivery_sources(paths, "img-B".into(), false)
+                .is_err()
+        );
+        cp.prepare_delivery_sources(paths, "img-A".into(), false)?;
+        assert!(cp.can_reuse_delivery(&input, &cp.delivery_inputs(&input)?)?);
+        fs::remove_file(&output)?;
+        assert!(!cp.can_reuse_delivery(&input, &cp.delivery_inputs(&input)?)?);
+        drop(cp);
+        fs::write(&input, b"new source")?;
+        fs::write(&output, b"user edited delivery")?;
+        let mut cp = Manager::new_resuming_with_context(target.path(), Some(output_dir.path()))?;
+        cp.prepare_delivery_sources(paths, "img-A".into(), false)?;
+        assert_eq!(
+            cp.can_reuse_delivery(&input, &cp.delivery_inputs(&input)?)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
         Ok(())
     }
 
@@ -2382,6 +2787,35 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn pending_output_keeps_its_checkpoint_identity_when_created() -> anyhow::Result<()> {
+        let (target, _progress, _guard) = setup_test_env()?;
+        let parent = TempDir::new()?;
+        let alias = parent.path().join("alias");
+        let real = parent.path().join("real");
+        fs::create_dir(&real)?;
+        std::os::unix::fs::symlink(&real, &alias)?;
+        let planned = alias.join("output");
+        let input = target.path().join("input.mp4");
+        create_test_file(&input)?;
+        let manager = Manager::new_with_context(target.path(), Some(&planned))?;
+        assert!(!planned.exists());
+        fs::create_dir(&planned)?;
+        manager.mark_completed(&input)?;
+        drop(manager);
+
+        let count = |root: &Path| Manager::saved_entry_count(target.path(), Some(root));
+        assert_eq!(count(&real.join("output"))?, 1);
+        assert_eq!(count(&planned)?, 1);
+        fs::remove_file(&alias)?;
+        std::os::unix::fs::symlink(parent.path(), &alias)?;
+        fs::create_dir(&planned)?;
+        assert_eq!(count(&planned)?, 0);
+        assert_eq!(count(&real.join("output"))?, 1);
+        Ok(())
+    }
+
     #[test]
     fn test_new_with_context_isolation_by_output_root() -> anyhow::Result<()> {
         let (temp, _progress, guard) = setup_test_env()?;
@@ -2718,6 +3152,83 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_cleanup_distinguishes_shared_copied_and_conflicting_xmp() -> anyhow::Result<()> {
+        for case in ["shared", "copied", "conflict", "missing AAE"] {
+            let temp = TempDir::new()?;
+            let input = temp.path().join("capture.png");
+            let output = temp.path().join(if case == "shared" {
+                "capture.jpg"
+            } else {
+                "delivery.jpg"
+            });
+            image::RgbImage::from_pixel(16, 16, image::Rgb([35_u8, 68, 136])).save(&input)?;
+            image::RgbImage::from_pixel(16, 16, image::Rgb([35_u8, 68, 136])).save(&output)?;
+            let packet = input.with_extension("XmP");
+            let copy = output.with_extension("XmP");
+            fs::write(&packet, b"original packet")?;
+            if case != "shared" {
+                fs::write(
+                    &copy,
+                    if case == "conflict" {
+                        b"other packet".as_slice()
+                    } else {
+                        b"original packet"
+                    },
+                )?;
+            }
+            if case == "missing AAE" {
+                fs::write(input.with_extension("AaE"), b"new adjustment")?;
+            }
+            let result = safe_delete_original(&input, &output, 1);
+            if matches!(case, "shared" | "copied") {
+                result?;
+                assert!(!input.exists());
+                assert_eq!(packet.exists(), case == "shared");
+                assert_eq!(fs::read(copy)?, b"original packet");
+            } else {
+                assert!(result.is_err() && input.is_file() && packet.is_file() && copy.is_file());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_cleanup_requires_the_complete_embedded_packet() -> anyhow::Result<()> {
+        let temp = TempDir::new()?;
+        let input = temp.path().join("source.jpg");
+        let output = temp.path().join("output.jpg");
+        image::RgbImage::from_pixel(16, 16, image::Rgb([10_u8, 45, 90])).save(&input)?;
+        fs::copy(&input, &output)?;
+        let xmp = input.with_extension("xmp");
+        let packet = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Label="synthetic"/></rdf:RDF></x:xmpmeta>"#;
+        fs::write(&xmp, packet)?;
+        assert!(safe_delete_original(&input, &output, 1).is_err());
+        assert!(input.exists() && xmp.exists());
+        let exiftool = crate::common_utils::resolve_tool_path("exiftool")
+            .ok_or_else(|| anyhow::anyhow!("exiftool is required for the embedded XMP fixture"))?;
+        let base = fs::read(&input)?;
+        for (arg, exact) in [
+            ("-XMP-xmp:Label=synthetic", false),
+            ("-XMP<=source.xmp", true),
+        ] {
+            fs::write(&input, &base)?;
+            let result = std::process::Command::new(&exiftool)
+                .args(["-config", "", "-overwrite_original", arg, "output.jpg"])
+                .current_dir(temp.path())
+                .output()?;
+            anyhow::ensure!(result.status.success(), "write synthetic XMP fixture");
+            safe_delete_original(&input, &output, 1)?;
+            assert!(!input.exists() && output.exists());
+            if exact {
+                assert!(!xmp.try_exists()?);
+            } else {
+                assert_eq!(fs::read(&xmp)?, packet);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_safe_delete_original_success() -> anyhow::Result<()> {
         let temp = TempDir::new()?;
         let input = temp.path().join("input.mp4");
@@ -2762,7 +3273,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn test_safe_delete_original_protects_on_hardlink_alias() -> anyhow::Result<()> {
         use std::fs::hard_link;

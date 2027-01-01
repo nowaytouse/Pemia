@@ -63,21 +63,19 @@ pub fn require_ffmpeg_toolchain_in_ci(contract_label: &str) {
     require_tool_on_path(crate::constants::TOOL_FFPROBE, contract_label);
 }
 
-/// Panics in CI when `libx265` is not exposed by the installed `ffmpeg`.
+/// Check the actual video encoder list once.
 ///
 /// # Panics
-/// Panics when `CI` is set and `ffmpeg` cannot be executed, or when `libx265`
-/// is unavailable.
-pub fn require_libx265_encoder_in_ci(contract_label: &str) {
-    if !is_ci() {
-        return;
-    }
-    let output = std::process::Command::new(crate::constants::TOOL_FFMPEG)
-        .args(["-hide_banner", "-h", "encoder=libx265"])
-        .output()
-        .unwrap_or_else(|err| panic!("CONTRACT: cannot inspect libx265 ({contract_label}): {err}"));
+/// Panics in CI if the list is unavailable or lacks `libx265`.
+#[must_use]
+pub fn libx265_available_or_ci_panic() -> bool {
+    let available = crate::FfmpegBuilder::list_encoders().is_ok_and(|listing| {
+        crate::FfmpegBuilder::video_encoder_names(&listing)
+            .any(|name| name == crate::constants::FFMPEG_ENCODER_X265)
+    });
     assert!(
-        output.status.success(),
-        "CONTRACT: CI requires ffmpeg libx265 encoder ({contract_label})"
+        available || !is_ci(),
+        "CONTRACT: CI requires ffmpeg libx265 encoder"
     );
+    available
 }

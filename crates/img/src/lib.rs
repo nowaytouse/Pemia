@@ -1,8 +1,5 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
-#[cfg(not(feature = "high-precision"))]
 pub use foundation::Rational;
-#[cfg(feature = "high-precision")]
-pub use rug::Rational;
 
 pub mod analyzer;
 pub use foundation::constants;

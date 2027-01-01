@@ -20,20 +20,64 @@ pub struct PendingPublication {
     pub proof: serde_json::Value,
 }
 
+/// Prefix for private directories that hold media pending publication.
+pub const PUBLICATION_STAGE_PREFIX: &str = ".mfb-fast-img-publish-";
+
+/// Recorded base directory for a pending output. Both the publisher and the
+/// read-only inventory resolve the same persisted location.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub enum PublicationStageLocation {
+    Scratch,
+    OutputParent,
+}
+
+impl PublicationStageLocation {
+    /// Resolve the publication base for the selected output.
+    /// # Errors
+    /// Returns an error when the base is unavailable.
+    pub fn base(self, working_copy: &std::path::Path) -> Result<std::path::PathBuf> {
+        match self {
+            Self::Scratch => {
+                Ok(crate::media_conversion_gate::delivery_managed_scratch_dir()?.canonicalize()?)
+            }
+            Self::OutputParent => Ok(working_copy
+                .parent()
+                .context("working copy has no parent")?
+                .canonicalize()?),
+        }
+    }
+}
+
 impl PendingPublication {
+    /// Read the stage location without decoding the encoder-specific evidence.
+    /// # Errors
+    /// Rejects missing or unrecognized locations.
+    pub fn stage_location(&self) -> Result<PublicationStageLocation> {
+        Ok(PublicationStageLocation::deserialize(
+            &self.proof["location"],
+        )?)
+    }
+
+    /// Check the stage naming contract without asserting ownership of its contents.
+    #[must_use]
+    pub fn matches_stage_name(name: &str) -> bool {
+        name.strip_prefix(PUBLICATION_STAGE_PREFIX)
+            .is_some_and(|nonce| {
+                !nonce.is_empty()
+                    && nonce.len() <= 96
+                    && nonce
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+            })
+    }
+
     fn validate(&self) -> Result<()> {
         for rel in [&self.source_rel, &self.output_rel] {
             validate_marker_relative_path("pending publication", rel)
                 .map_err(anyhow::Error::msg)?;
         }
         ensure!(
-            self.stage_name
-                .strip_prefix(".mfb-fast-img-publish-")
-                .is_some_and(|nonce| !nonce.is_empty()
-                    && nonce.len() <= 96
-                    && nonce
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')),
+            Self::matches_stage_name(&self.stage_name),
             "Invalid private publication stage"
         );
         ensure!(
@@ -241,7 +285,8 @@ mod tests {
         super::super::write_marker(&marker)?;
         let conn = open_store_connection()?;
         conn.execute_batch(
-            "ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_photos_quarantine_blake3;
+            "DROP TABLE fast_img_final_jpeg_decode;
+             ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_photos_quarantine_blake3;
              ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_source_quarantine_blake3;
              DROP TABLE fast_img_pending_publications;
             UPDATE store_metadata SET value=15 WHERE key='schema_version';

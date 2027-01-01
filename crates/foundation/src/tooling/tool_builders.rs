@@ -85,13 +85,11 @@ impl ToolBuilder for VmafBuilder {
         let mut cmd = self.get_resolved_command();
 
         if let Some(reference) = &self.reference {
-            cmd.arg("--reference")
-                .arg(crate::safe_path_arg(reference).as_ref());
+            cmd.arg("--reference").arg(crate::safe_path_arg(reference));
         }
 
         if let Some(distorted) = &self.distorted {
-            cmd.arg("--distorted")
-                .arg(crate::safe_path_arg(distorted).as_ref());
+            cmd.arg("--distorted").arg(crate::safe_path_arg(distorted));
         }
 
         for feature in &self.features {

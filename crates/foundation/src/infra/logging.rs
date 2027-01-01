@@ -244,7 +244,10 @@ const MFB_AUDIT_FIELD_ORDER: &[&str] = &[
     "skipped",
     "ignored",
     "failed",
+    "processed",
+    "unprocessed",
     "total",
+    "inventory_valid",
 ];
 
 #[derive(Default)]
@@ -486,6 +489,18 @@ pub fn log_file_includes_progress() -> bool {
             }
         }
     })
+}
+
+// Driver debug and trace events can contain bound SQL parameter values.
+pub(crate) fn sql_driver_log_is_safe(metadata: &tracing::Metadata<'_>) -> bool {
+    let target = metadata.target();
+    let driver = ["tokio_postgres", "postgres"].iter().any(|name| {
+        target == *name
+            || target
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with("::"))
+    });
+    !driver || *metadata.level() <= Level::INFO
 }
 
 fn log_layer_accepts_metadata(metadata: &tracing::Metadata<'_>) -> bool {
@@ -1118,6 +1133,9 @@ pub fn init(program_name: &str, config: &LogConfig) -> Result<()> {
 
     tracing_subscriber::registry()
         .with(registry_filter)
+        .with(tracing_subscriber::filter::filter_fn(
+            sql_driver_log_is_safe,
+        ))
         .with(run_log_layer)
         .with(stderr_layer)
         .with(json_layer)
@@ -1363,6 +1381,66 @@ fn truncate_captured_tool_output(output: &str) -> String {
     format_bounded_diagnostic(output, output, total)
 }
 
+/// Drains an encoder's piped stderr while both pipeline processes are running.
+pub struct ChildStderrReader(std::thread::JoinHandle<io::Result<String>>);
+
+impl ChildStderrReader {
+    #[must_use]
+    pub fn start(pipe: Option<std::process::ChildStderr>) -> Self {
+        Self(std::thread::spawn(move || {
+            let pipe = pipe.ok_or_else(|| io::Error::other("stderr pipe unavailable"))?;
+            read_bounded_diagnostic_pipe(pipe)
+        }))
+    }
+
+    /// Collect diagnostics after the child has exited.
+    ///
+    /// # Errors
+    /// Returns any pipe read error or reader thread failure.
+    pub fn finish(self) -> io::Result<String> {
+        self.0
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("stderr reader panicked")))
+    }
+}
+
+/// Drain a diagnostic pipe to EOF. Keep ordinary output verbatim and retain both
+/// ends of oversized diagnostics so a final encoder error is still available.
+fn read_bounded_diagnostic_pipe(stream: impl Read) -> io::Result<String> {
+    use std::io::{BufRead, BufReader};
+    let mut reader = BufReader::new(stream);
+    let mut head = Vec::new();
+    let mut tail = Vec::new();
+    let mut total = 0_u64;
+    let limit = crate::constants::STDERR_DRAIN_LIMIT;
+    loop {
+        let bytes = match reader.fill_buf() {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if bytes.is_empty() {
+            break;
+        }
+        let count = bytes.len();
+        total = total.saturating_add(crate::numeric_cast::usize_to_u64(count));
+        head.extend_from_slice(&bytes[..count.min(limit - head.len())]);
+        tail.extend_from_slice(bytes);
+        if tail.len() >= 2 * CAPTURED_TOOL_OUTPUT_LOG_MAX_BYTES {
+            tail.drain(..tail.len() - CAPTURED_TOOL_OUTPUT_LOG_MAX_BYTES);
+        }
+        reader.consume(count);
+    }
+    let head = String::from_utf8_lossy(&head);
+    if total <= crate::numeric_cast::usize_to_u64(limit) {
+        return Ok(head.into_owned());
+    }
+    Ok(format_bounded_diagnostic(
+        &head,
+        &String::from_utf8_lossy(&tail),
+        total,
+    ))
+}
+
 /// Read a diagnostic file without loading an unbounded tool log into memory.
 /// Large files retain equally sized head and tail regions with an explicit gap.
 pub(crate) fn read_bounded_diagnostic_file(path: &Path) -> io::Result<String> {
@@ -1586,6 +1664,26 @@ mod tests {
     }
 
     #[test]
+    fn sql_driver_debug_parameters_never_reach_output() {
+        let output = CaptureWriter::default();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_subscriber::filter::filter_fn(
+                sql_driver_log_is_safe,
+            ))
+            .with(fmt::layer().with_writer(output.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!(target: "tokio_postgres::query", "synthetic-secret-path");
+            tracing::trace!(target: "postgres::client", "synthetic-secret-path");
+            tracing::error!(target: "tokio_postgres::query", "connection failed");
+            tracing::debug!(target: "postgres_helpers", "ordinary debug");
+        });
+        let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        assert!(!text.contains("synthetic-secret-path"));
+        assert!(text.contains("connection failed"));
+        assert!(text.contains("ordinary debug"));
+    }
+
+    #[test]
     fn test_log_config_default() {
         let config = LogConfig::default();
         assert_eq!(config.max_file_size, DEFAULT_MAX_LOG_FILE_SIZE_BYTES);
@@ -1637,6 +1735,13 @@ mod tests {
                 crate::metadata::MetadataOutputPolicy::Preserve,
             )
             .unwrap();
+            // The paired audit streams JSON separately and can finish with empty diagnostics.
+            log_captured_process_output(
+                "exiftool",
+                std::process::ExitStatus::default(),
+                r#"{"SourceFile":"synthetic.jpg"}"#,
+                "",
+            );
             crate::infra::static_logs::log_metadata_audit_info(
                 &src,
                 &dst,
@@ -1715,7 +1820,10 @@ mod tests {
         assert!(visible.contains("embedded tags and color profiles require separate checks"));
         assert!(visible.contains("[Metadata Integrity]"));
         assert!(records.contains("Captured external-tool diagnostics"));
-        assert!(!records.contains("SourceFile"));
+        for output in [&visible, &plain_records, &records] {
+            assert!(!output.contains("SourceFile"));
+            assert!(!output.contains("synthetic.jpg"));
+        }
         assert!(records.contains("background report remains durable only"));
         assert!(!visible.contains("background report remains durable only"));
     }
@@ -1730,6 +1838,26 @@ mod tests {
         assert!(output.contains("captured diagnostic truncated"));
         assert!(output.len() <= CAPTURED_TOOL_OUTPUT_LOG_MAX_BYTES);
         assert!(output.len() < input.len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_diagnostic_pipe_drains_a_noisy_child_and_keeps_its_final_error() -> io::Result<()> {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("sh")
+            .args(["-c", "printf 'start\\n' >&2; dd if=/dev/zero bs=32768 count=40 >&2 2>/dev/null || exit 1; printf '\\nend\\n' >&2; exit 23"])
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let diagnostic = read_bounded_diagnostic_pipe(child.stderr.take().expect("piped stderr"))?;
+        assert_eq!(child.wait()?.code(), Some(23));
+        assert!(diagnostic.starts_with("start\n") && diagnostic.ends_with("\nend\n"));
+        assert!(diagnostic.contains("[captured diagnostic truncated:"));
+        assert!(diagnostic.len() <= CAPTURED_TOOL_OUTPUT_LOG_MAX_BYTES);
+        assert_eq!(
+            read_bounded_diagnostic_pipe(&b"ordinary error\n"[..])?,
+            "ordinary error\n"
+        );
+        Ok(())
     }
 
     #[test]
@@ -1889,6 +2017,74 @@ mod tests {
             home.to_str().expect("utf-8 path"),
         );
         assert_eq!(LogConfig::unified_log_dir(), expected);
+    }
+
+    #[test]
+    fn terminal_report_records_empty_and_filtered_batches_once() {
+        let output = CaptureWriter::default();
+        let subscriber = tracing_subscriber::registry().with(
+            fmt::layer()
+                .event_format(FileFormatter)
+                .with_writer(output.clone()),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            let mut result = crate::Summary::new();
+            for operation in ["Image Conversion", "HEVC Video"] {
+                crate::report::finish_batch(
+                    &result,
+                    std::time::Duration::ZERO,
+                    crate::report::ConvertedByteTotals::default(),
+                    operation,
+                );
+                result.ignore();
+            }
+        });
+        let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        let mut rows = text
+            .lines()
+            .filter(|line| line.contains("outcome=batch_complete"));
+        let empty = rows.next().unwrap();
+        assert!(empty.contains("pipeline=img"));
+        assert!(empty.contains("processed=0 unprocessed=0 total=0 inventory_valid=true"));
+        let filtered = rows.next().unwrap();
+        assert!(filtered.contains("pipeline=vid"));
+        assert!(filtered.contains("ignored=1 failed=0 processed=1 unprocessed=0 total=1"));
+        assert!(rows.next().is_none());
+    }
+
+    #[test]
+    fn batch_audit_distinguishes_processed_from_inventory_including_pending() {
+        let output = CaptureWriter::default();
+        let subscriber = tracing_subscriber::registry().with(
+            fmt::layer()
+                .event_format(FileFormatter)
+                .with_writer(output.clone()),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            use crate::infra::static_logs::log_batch_complete_audit;
+            log_batch_complete_audit("img", 1, 2, 3, 4, 10, 5);
+            log_batch_complete_audit("vid", 1, 2, 3, 0, 6, 0);
+            log_batch_complete_audit("vid", 1, 2, 3, 0, 5, 0);
+            log_batch_complete_audit("img", usize::MAX, 0, 0, 0, usize::MAX, 1);
+        });
+        let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        let mut rows = text
+            .lines()
+            .filter(|line| line.contains("outcome=batch_complete"));
+        let img = rows.next().unwrap();
+        assert!(img.contains("processed=10 unprocessed=5 total=15"), "{img}");
+        assert!(img.contains("mfb_audit_schema=2"));
+        assert!(
+            rows.next()
+                .unwrap()
+                .contains("processed=6 unprocessed=0 total=6")
+        );
+        for _ in 0..2 {
+            let invalid = rows.next().unwrap();
+            assert!(invalid.contains("inventory_valid=false"));
+            assert!(!invalid.contains(" total="));
+        }
+        assert!(rows.next().is_none());
     }
 
     #[test]

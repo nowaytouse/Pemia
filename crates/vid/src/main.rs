@@ -15,7 +15,7 @@ use vid::{
 
 #[derive(Parser)]
 #[command(name = "vid")]
-#[command(version, about = "High-performance video and animated media converter", long_about = None)]
+#[command(version = foundation::version::worker_version(), about = "High-performance video and animated media converter", long_about = None)]
 struct Cli {
     #[command(flatten)]
     planned_source: foundation::batch::planned_source::PlannedSourceArgs,
@@ -199,6 +199,23 @@ fn resolve_runtime(cli: &Cli) -> anyhow::Result<foundation::runtime_config::Load
     cli.performance.apply_to(&mut loaded);
     cli.execution.apply_to(&mut loaded);
     cli.cache.apply_to(&mut loaded);
+    if let Some(raw) = std::env::var_os("PEMIA_SIZE_TOLERANCE_BYTES") {
+        let bytes = raw
+            .to_str()
+            .context("invalid size allowance")?
+            .parse::<u64>()
+            .context("size allowance must be a nonnegative byte count")?;
+        loaded.config.img.allow_size_tolerance = bytes > 0;
+        loaded.config.img.size_tolerance_bytes = bytes;
+        for field in ["img.allow_size_tolerance", "img.size_tolerance_bytes"] {
+            foundation::runtime_config::record_source(
+                &mut loaded.sources,
+                &mut loaded.source_chain,
+                field,
+                "GUI",
+            );
+        }
+    }
     if let Some(codec) = cli.codec {
         loaded.config.vid.codec = codec;
         foundation::runtime_config::record_source(
@@ -350,11 +367,60 @@ fn run_fast_vid(cli: &Cli, args: &FastVidArgs) -> anyhow::Result<()> {
 #[allow(clippy::too_many_lines)]
 fn main() -> anyhow::Result<()> {
     foundation::entry_guard::assert_product_cli_entry("vid").context("vid entry guard")?;
+    let mut raw = std::env::args_os().skip(1);
+    if raw.next().is_some_and(|arg| arg == "--vid-rehearsal") {
+        let arg = raw.next().context("Missing rehearsal input")?;
+        let sample = arg == "--sample";
+        let input = if sample {
+            raw.next().context("Missing sample input")?
+        } else {
+            arg
+        };
+        anyhow::ensure!(
+            raw.next().is_none() && std::path::Path::new(&input).is_absolute(),
+            "Rehearsal accepts one absolute file path only"
+        );
+        let _lease = match foundation::production_lock::acquire_rehearsal_lease() {
+            Ok(lease) => lease,
+            Err(error) if foundation::production_lock::is_production_task_busy(&error) => {
+                println!("PEMIA_REHEARSAL=busy");
+                return Ok(());
+            }
+            Err(_) => {
+                println!("PEMIA_REHEARSAL=error");
+                println!("PEMIA_REHEARSAL_REASON=coordination");
+                anyhow::bail!("VID rehearsal could not verify exclusive access");
+            }
+        };
+        foundation::progress_mode::set_verbose_mode(false);
+        let input = std::path::Path::new(&input);
+        let report = if sample {
+            vid::conversion_api::rehearse_sample(input)
+        } else {
+            vid::conversion_api::rehearse_video(input)
+        };
+        let status = report.status;
+        println!("PEMIA_REHEARSAL={status}");
+        if let Some(reason) = report.reason {
+            println!("PEMIA_REHEARSAL_REASON={reason}");
+        }
+        if let Some(evidence) = report.evidence() {
+            println!("PEMIA_REHEARSAL_EVIDENCE={evidence}");
+        }
+        anyhow::ensure!(
+            status != "error",
+            "VID rehearsal could not verify the sample"
+        );
+        return Ok(());
+    }
     let cli = Cli::parse();
-    cli.planned_source.verify_for_input(match &cli.command {
-        Commands::Run { input, .. } => Some(input.as_path()),
-        _ => None,
-    })?;
+    cli.planned_source.admit_worker_input(
+        "vid",
+        match &cli.command {
+            Commands::Run { input, .. } => Some(input.as_path()),
+            _ => None,
+        },
+    )?;
     if let Commands::Config { command } = &cli.command {
         return inspect_config(&cli, command);
     }
@@ -369,10 +435,16 @@ fn main() -> anyhow::Result<()> {
     .transpose()?;
     validate_command_strategy(&cli.command)?;
     let runtime = resolve_runtime(&cli)?;
+    let configured_size_growth =
+        runtime.config.img.allow_size_tolerance && runtime.config.img.size_tolerance_bytes > 0;
     let configured_codec = runtime.config.vid.codec;
     let force_ms_ssim_long = runtime.config.vid.force_ms_ssim_long;
-    if matches!(&cli.command, Commands::Run { .. }) {
-        runtime.emit_history_marker_if_session("vid")?;
+    if let Commands::Run { ultimate, .. } = &cli.command {
+        use foundation::runtime_config::{MediaOperation, RunFeatures};
+        runtime.emit_history_marker_if_session(RunFeatures::advanced(
+            MediaOperation::AdvancedVid,
+            *ultimate,
+        ))?;
     }
     foundation::runtime_config::install(runtime.config)?;
     foundation::init_ghost_mode().context("Failed to initialize ghost mode")?;
@@ -452,6 +524,10 @@ fn main() -> anyhow::Result<()> {
             no_resume,
             strategy,
         } => {
+            foundation::delivery_codec_strategy::check_advanced_overwrite(
+                force,
+                in_place || output.is_none(),
+            )?;
             // Fail-fast if critical sub-tools are missing
             if let Err(e) = foundation::tools::require(&["ffmpeg", "ffprobe", "exiftool"]) {
                 foundation::log_fatal!(foundation::infra::static_logs::messages::LABEL_TOOLS, &e);
@@ -460,7 +536,9 @@ fn main() -> anyhow::Result<()> {
 
             let apple_compat =
                 resolve_run_apple_compat(apple_compat, no_apple_compat, configured_codec);
-            let allow_size_tolerance = allow_size_tolerance && !no_allow_size_tolerance;
+            let allow_size_tolerance = (allow_size_tolerance || configured_size_growth)
+                && !no_allow_size_tolerance
+                && foundation::exploration_policy::configured_size_tolerance_bytes() > 0;
             let resume = foundation::checkpoint::resolve_resume_choice(
                 &input,
                 output.as_deref(),
@@ -504,6 +582,8 @@ fn main() -> anyhow::Result<()> {
                 std::process::exit(foundation::constants::EXIT_CODE_ERROR);
             }
 
+            let (input, base_dir) =
+                foundation::cli_runner::canonicalize_run_roots(&input, base_dir.as_deref());
             let base_dir =
                 foundation::cli_runner::resolve_video_run_base_dir(&input, recursive, base_dir);
 
@@ -541,6 +621,29 @@ fn main() -> anyhow::Result<()> {
                     )
                 );
                 std::process::exit(foundation::constants::EXIT_CODE_ERROR);
+            }
+            if std::env::var_os("MFB_INVOCATION_ID").is_none_or(|id| id.is_empty()) {
+                if let Some(config) = foundation::runtime_config::active() {
+                    config.log_effective_settings();
+                }
+                foundation::log_eprintln!(
+                    "VID run: codec={}, recursive={}, force={}, delete_original={}, in_place={}, explore={}, match_quality={}, compress={}, apple_compat={}, ultimate={}, archive={}, size_tolerance={}, hdr10plus_static_fallback={}, force_ms_ssim_long={}, resume={}",
+                    configured_codec.as_str(),
+                    recursive,
+                    force,
+                    delete_original,
+                    in_place,
+                    explore,
+                    match_quality,
+                    compress,
+                    apple_compat,
+                    ultimate,
+                    archive,
+                    allow_size_tolerance,
+                    allow_hdr10plus_static_fallback,
+                    force_ms_ssim_long,
+                    resume
+                );
             }
             let strategy_msg = if explore && match_quality {
                 &foundation::infra::static_logs::messages::MSG_MAIN_VID_MAPPING_LOSSY_MATCH
@@ -633,20 +736,56 @@ fn main() -> anyhow::Result<()> {
                     input: input.clone(),
                     output: output.clone(),
                     recursive,
-                    label: "HEVC Video".to_string(),
+                    label: format!("{} Video", selected_codec.delivery_label_prefix()),
                     base_dir: foundation::media_conversion_gate::delivery_cli_base_dir_or_input_when_output(
                         base_dir,
                         output.as_deref(),
                         &input,
                     ),
                     resume,
-                    protect_destructive_dirs: delete_original || in_place,
+                    source_may_be_removed: delete_original,
                     prune_empty_source_dirs: delete_original,
                     error_mode: foundation::BatchErrorMode::current(),
+                    force: config.force(),
+                    delivery_settings_id: delivery_settings_id(
+                        &config,
+                        recursive,
+                        foundation::runtime_config::active(),
+                    )?,
                 },
                 |file| {
-                    auto_convert_with_cache(file, &config, cache.as_ref())
-                        .map_err(|e: VidQualityError| anyhow::anyhow!(e))
+                    let _candidates = foundation::candidate_trace::capture();
+                    let snapshot = foundation::advanced_photos::SourceSnapshot::for_worker(
+                        file,
+                        Some(("VID", delivery_settings_id(&config, recursive, foundation::runtime_config::active())?)),
+                    )?;
+                    if let Some(snapshot) = &snapshot {
+                        anyhow::ensure!(!config.delete_original() && !config.in_place() && config.output_dir.is_some(),
+                            "advanced Photos conversion requires a separate output and retained source");
+                        snapshot.require_output_root(config.output_dir.as_deref())?;
+                    }
+                    let result = if let Some(snapshot) = &snapshot && snapshot.reuse_recorded()? {
+                        vid::conversion_api::retained_output(file, None, "Reused verified advanced VID delivery")
+                    } else {
+                        auto_convert_with_cache(file, &config, cache.as_ref())
+                    };
+                    if std::env::var_os("MFB_SESSION_ID").is_some() {
+                        let (route, target, crf) = match &result {
+                            Ok(output) if output.ignored => ("ignored", None, None),
+                            Ok(output) if !output.success => ("failed", None, None),
+                            Ok(output) if matches!(output.strategy.reason.as_str(), foundation::image::vid_delivery::advanced::ORIGINAL | foundation::image::vid_delivery::advanced::REMUX) => ("original", None, None),
+                            Ok(output) if output.strategy.target == vid::TargetVideoFormat::Skip || output.output_size == 0 => ("skipped", None, None),
+                            Ok(output) => ("encoded", Some(output.strategy.target), (!output.strategy.lossless).then_some(output.final_crf)),
+                            Err(_) => ("failed", None, None),
+                        };
+                        println!("PEMIA_FILE_ROUTE={}", serde_json::json!({"route": route, "target": target, "final_crf": crf}));
+                    }
+                    let output = result.map_err(|e: VidQualityError| anyhow::anyhow!(e))?;
+                    if let Some(snapshot) = snapshot && output.success && !output.ignored && output.output_size > 0
+                        && output.strategy.target != vid::TargetVideoFormat::Skip {
+                        snapshot.record(std::path::Path::new(&output.output_path))?;
+                    }
+                    Ok(output)
                 },
             )?;
             foundation::progress_mode::xmp_merge_finalize();
@@ -860,6 +999,52 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn delivery_settings_id(
+    config: &ConversionConfig,
+    recursive: bool,
+    runtime: Option<&foundation::runtime_config::RuntimeConfig>,
+) -> anyhow::Result<String> {
+    let settings = serde_json::to_vec(&(
+        if foundation::delivery_codec_strategy::exclude_regular() {
+            "advanced-vid-only-v3"
+        } else {
+            "standard-vid-delivery-v3"
+        },
+        config
+            .output_dir
+            .as_deref()
+            .map(|p| p.as_os_str().as_encoded_bytes()),
+        config
+            .base_dir
+            .as_deref()
+            .map(|p| p.as_os_str().as_encoded_bytes()),
+        recursive,
+        config.flags.difference(ConfigFlags::FORCE).bits(),
+        config.min_ssim,
+        config.codec,
+        config.allow_size_tolerance().then(|| {
+            runtime.map_or_else(
+                foundation::exploration_policy::configured_size_tolerance_bytes,
+                |cfg| cfg.img.size_tolerance_bytes,
+            )
+        }),
+        foundation::delivery_codec_strategy::advanced_regular_policy(),
+        runtime.map(|config| {
+            (
+                &config.vid,
+                &config.tools.policy,
+                config
+                    .tools
+                    .paths
+                    .iter()
+                    .map(|(name, path)| (name, path.as_os_str().as_encoded_bytes()))
+                    .collect::<Vec<_>>(),
+            )
+        }),
+    ))?;
+    Ok(foundation::common_utils::blake3_hex(&settings))
+}
+
 #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 fn build_conversion_config(
     output_dir: Option<PathBuf>,
@@ -969,6 +1154,41 @@ mod cli_tests {
     use clap::Parser;
     use std::path::PathBuf;
     use tempfile::TempDir;
+
+    #[test]
+    fn video_delivery_settings_bind_codec_and_output_layout() -> anyhow::Result<()> {
+        let mut config = super::ConversionConfig::default();
+        let mut runtime = foundation::runtime_config::RuntimeConfig::default();
+        let original = super::delivery_settings_id(&config, false, Some(&runtime))?;
+        config.flags.insert(super::ConfigFlags::FORCE);
+        config.child_threads = 8;
+        assert_eq!(
+            original,
+            super::delivery_settings_id(&config, false, Some(&runtime))?
+        );
+        config.codec = super::SelectedCodec::Av1;
+        assert_ne!(
+            original,
+            super::delivery_settings_id(&config, false, Some(&runtime))?
+        );
+        config.codec = super::SelectedCodec::Hevc;
+        config.base_dir = Some(PathBuf::from("different-layout"));
+        assert_ne!(
+            original,
+            super::delivery_settings_id(&config, false, Some(&runtime))?
+        );
+        config
+            .flags
+            .insert(super::ConfigFlags::ALLOW_SIZE_TOLERANCE);
+        runtime.img.size_tolerance_bytes = 512;
+        let allowed = super::delivery_settings_id(&config, false, Some(&runtime))?;
+        runtime.img.size_tolerance_bytes = 1;
+        assert_ne!(
+            allowed,
+            super::delivery_settings_id(&config, false, Some(&runtime))?
+        );
+        Ok(())
+    }
 
     #[test]
     fn fast_vid_forwards_original_gif_custody_and_preview_to_its_sibling() -> anyhow::Result<()> {

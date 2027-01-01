@@ -5,6 +5,9 @@
 
 use std::path::Path;
 
+mod repair;
+pub use repair::repair_gif;
+
 /// Identify standalone GIF originals by signature and decode every frame before admission.
 ///
 /// # Errors
@@ -13,8 +16,8 @@ pub fn is_verified_gif(path: &Path) -> std::io::Result<bool> {
     verify_gif_reader(crate::io_utils::open_regular_nofollow(path)?)
 }
 
-pub(crate) fn verify_gif_reader(file: impl std::io::Read) -> std::io::Result<bool> {
-    Ok(verified_gif_frame_count(file, false)? > 0)
+pub(crate) fn verify_gif_reader(file: impl std::io::Read + std::io::Seek) -> std::io::Result<bool> {
+    Ok(verified_gif_layout(file, false)?.frames > 0)
 }
 
 /// Displayed motion of a fully decoded standalone GIF.
@@ -48,6 +51,37 @@ pub fn gif_has_displayed_motion(path: &Path) -> std::io::Result<bool> {
     }
 }
 
+/// Only intrinsic GIF defects are safe to isolate. Keep read and resource errors fatal.
+#[must_use]
+pub fn gif_content_failure(error: &std::io::Error) -> Option<&'static str> {
+    use gif::DecodingError;
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::InvalidData if error.to_string() == GIF_TRAILING_DATA => {
+            Some("gif_trailing_data")
+        }
+        ErrorKind::InvalidData if error.to_string() == "GIF palette index out of bounds" => {
+            Some("gif_palette_index")
+        }
+        ErrorKind::UnexpectedEof => Some("gif_incomplete"),
+        ErrorKind::InvalidData => Some("gif_invalid"),
+        _ => match error.get_ref()?.downcast_ref::<DecodingError>()? {
+            DecodingError::Format(_) if error.to_string() == "unknown block type encountered" => {
+                Some("gif_unknown_block")
+            }
+            DecodingError::Format(_) | DecodingError::LzwError(_) => Some("gif_invalid"),
+            DecodingError::EndCodeNotFound => Some("gif_missing_end_code"),
+            DecodingError::UnexpectedEof => Some("gif_incomplete"),
+            DecodingError::Io(inner) if inner.kind() == ErrorKind::UnexpectedEof => {
+                Some("gif_incomplete")
+            }
+            _ => None,
+        },
+    }
+}
+
+const GIF_TRAILING_DATA: &str = "additional non-padding data follows the GIF trailer";
+
 /// Verify the full stream before comparing composited frames on the same file handle.
 ///
 /// # Errors
@@ -55,9 +89,34 @@ pub fn gif_has_displayed_motion(path: &Path) -> std::io::Result<bool> {
 pub(crate) fn gif_motion_reader(
     mut file: impl std::io::Read + std::io::Seek,
 ) -> std::io::Result<GifMotion> {
+    let frame_count = verified_gif_layout(&mut file, true)?.frames;
+    displayed_motion(file, frame_count)
+}
+
+/// Only for excluding damaged animations from a still-image scan. Never admits a GIF.
+///
+/// Compare complete, palette-checked rasters before a structural fault, including
+/// legacy frames that delivered every pixel but lack an LZW end code.
+#[must_use]
+pub fn gif_prefix_shows_motion(path: &Path) -> bool {
+    let Ok(mut file) = crate::io_utils::open_regular_nofollow(path) else {
+        return false;
+    };
+    let mut complete = 0;
+    if let Err(error) = inspect_gif_layout(&mut file, true, Some(&mut complete))
+        && gif_content_failure(&error).is_none()
+    {
+        return false;
+    }
+    matches!(displayed_motion(file, complete), Ok(GifMotion::Animated))
+}
+
+fn displayed_motion(
+    mut file: impl std::io::Read + std::io::Seek,
+    frame_count: u64,
+) -> std::io::Result<GifMotion> {
     use std::io::{self, BufReader};
 
-    let frame_count = verified_gif_frame_count(&mut file, true)?;
     match frame_count {
         0 => return Ok(GifMotion::NotGif),
         1 => return Ok(GifMotion::Still),
@@ -89,51 +148,73 @@ pub(crate) fn gif_motion_reader(
     Ok(GifMotion::Still)
 }
 
-fn verified_gif_frame_count(mut file: impl std::io::Read, strict: bool) -> std::io::Result<u64> {
-    use std::io::{self, BufRead, Read};
+#[derive(Default)]
+pub(crate) struct GifLayout {
+    pub(crate) frames: u64,
+    pub(crate) suffix_len: usize,
+    pub(crate) checksums: usize,
+}
+
+pub(crate) fn verified_gif_layout(
+    file: impl std::io::Read + std::io::Seek,
+    strict: bool,
+) -> std::io::Result<GifLayout> {
+    inspect_gif_layout(file, strict, None)
+}
+
+fn inspect_gif_layout(
+    mut file: impl std::io::Read + std::io::Seek,
+    strict: bool,
+    mut prefix_frames: Option<&mut u64>,
+) -> std::io::Result<GifLayout> {
+    use std::io::{self, BufRead};
     let mut signature = [0; 6];
     if let Err(error) = file.read_exact(&mut signature) {
         return if error.kind() == io::ErrorKind::UnexpectedEof {
-            Ok(0)
+            Ok(GifLayout::default())
         } else {
             Err(error)
         };
     }
     if !matches!(&signature, b"GIF87a" | b"GIF89a") {
-        return Ok(0);
+        return Ok(GifLayout::default());
     }
     let mut options = gif::DecodeOptions::new();
     options.check_frame_consistency(true);
     // Generic byte-preservation checks also support complete legacy rasters lacking an
     // LZW end code. New motion-based admissions require the frame terminator.
-    options.check_lzw_end_code(strict);
-    let mut decoder = options
-        .read_info(signature.as_slice().chain(file))
-        .map_err(io::Error::other)?;
-    let global_colors = decoder
-        .global_palette()
-        .map_or(0, |palette| palette.len() / 3);
+    options.check_lzw_end_code(strict && prefix_frames.is_none());
+    file.rewind()?;
+    let mut decoder = options.read_info(file).map_err(io::Error::other)?;
+    let global_colors = decoder.global_palette().map(|palette| palette.len() / 3);
+    let (width, height) = (decoder.width(), decoder.height());
+    let mut full_canvas = true;
     let mut frame_count = 0u64;
     while let Some(frame) = decoder.read_next_frame().map_err(io::Error::other)? {
+        full_canvas &= (frame.left, frame.top, frame.width, frame.height) == (0, 0, width, height);
         if frame.width == 0 || frame.height == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "empty GIF frame",
             ));
         }
-        let colors = frame
-            .palette
-            .as_ref()
-            .map_or(global_colors, |p| p.len() / 3);
-        if strict
-            && colors < 256
-            && (frame.transparent.is_some_and(|i| usize::from(i) >= colors)
-                || frame.buffer.iter().any(|&i| usize::from(i) >= colors))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "GIF palette index out of bounds",
-            ));
+        if strict {
+            let colors = frame
+                .palette
+                .as_ref()
+                .map(|p| p.len() / 3)
+                .or(global_colors)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "GIF frame has no color table")
+                })?;
+            // An unused transparent sentinel never selects a color. Every decoded
+            // index, including one equal to the sentinel, must still exist.
+            if colors < 256 && frame.buffer.iter().any(|&i| usize::from(i) >= colors) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "GIF palette index out of bounds",
+                ));
+            }
         }
         if decoder
             .fill_buffer(&mut [0u8; 1])
@@ -145,6 +226,9 @@ fn verified_gif_frame_count(mut file: impl std::io::Read, strict: bool) -> std::
             ));
         }
         frame_count += 1;
+        if let Some(complete) = prefix_frames.as_deref_mut() {
+            *complete = frame_count;
+        }
     }
     if frame_count == 0 {
         return Err(io::Error::new(
@@ -152,30 +236,168 @@ fn verified_gif_frame_count(mut file: impl std::io::Read, strict: bool) -> std::
             "GIF contains no image frames",
         ));
     }
-    // The decoder has consumed the GIF trailer. Permit NUL or ASCII whitespace
-    // padding only. Custody hashes and imports the entire original, including padding.
     let mut tail = decoder.into_inner();
+    let mut suffix = [0u8; 4096];
+    let mut len = 0usize;
+    let mut padding = true;
     loop {
         let chunk = tail.fill_buf()?;
         if chunk.is_empty() {
-            return Ok(frame_count);
+            break;
         }
-        if !chunk
+        padding &= chunk
             .iter()
-            .all(|&byte| byte == 0 || byte.is_ascii_whitespace())
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "additional non-padding data follows the GIF trailer",
-            ));
+            .all(|&byte| byte == 0 || byte.is_ascii_whitespace());
+        let end = len.saturating_add(chunk.len());
+        if end <= suffix.len() {
+            suffix[len..end].copy_from_slice(chunk);
         }
-        let len = chunk.len();
-        tail.consume(len);
+        len = end;
+        if !padding && len > suffix.len() {
+            break;
+        }
+        let used = chunk.len();
+        tail.consume(used);
+    }
+    let data = suffix.get(..len).unwrap_or_default();
+    let checksums = if is_checksum_length(len) && gif_md5_matches(tail, data)? {
+        len / 16
+    } else {
+        0
+    };
+    if checksums == 0
+        && !padding
+        && !gif_capture_trailer(data, frame_count, width, height, full_canvas)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            GIF_TRAILING_DATA,
+        ));
+    }
+    Ok(GifLayout {
+        frames: frame_count,
+        suffix_len: len,
+        checksums,
+    })
+}
+
+// Each capture record is relative to the SEF directory. Never relocate image offsets.
+fn gif_capture_trailer(
+    data: &[u8],
+    frames: u64,
+    width: u16,
+    height: u16,
+    full_canvas: bool,
+) -> bool {
+    use crate::image::png_validation::visit_samsung_records;
+    use base64::Engine;
+    use std::collections::BTreeMap;
+    if frames < 2 || !data.ends_with(b"SEFT") {
+        return false;
+    }
+    let mut capture = false;
+    let mut app = false;
+    let mut rects = false;
+    visit_samsung_records(data, |tag, name, value| {
+        match (tag, name) {
+            (b"\0\0\x51\x0c", b"Samsung_Capture_Info")
+                if !capture
+                    && !rects
+                    && (1..=64).contains(&value.len())
+                    && value.iter().all(|b| matches!(b, 32..=126)) =>
+            {
+                capture = true;
+            }
+            (b"\0\0\xa1\x0d", b"Captured_App_Info") if !app && !rects => {
+                let json = base64::engine::general_purpose::STANDARD
+                    .decode(value)
+                    .ok()?;
+                crate::common_utils::validate_unique_json_members(&json).ok()?;
+                let fields: BTreeMap<String, String> = serde_json::from_slice(&json).ok()?;
+                app = fields.len() == 1
+                    && fields.get("comp").is_some_and(|v| {
+                        v.contains('.')
+                            && v.bytes().any(|b| b.is_ascii_alphabetic())
+                            && v.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"_:.-/".contains(&b))
+                    });
+                app.then_some(())?;
+            }
+            (b"\0\0\xd2\x04", b"Original_Thumb_Rect")
+                if !capture && !app && !rects && full_canvas =>
+            {
+                crate::common_utils::validate_unique_json_members(value).ok()?;
+                let mut list: Vec<BTreeMap<String, usize>> = serde_json::from_slice(value).ok()?;
+                list.sort_unstable_by_key(|r| r.get("index").copied());
+                rects = usize::try_from(frames) == Ok(list.len())
+                    && list.iter().enumerate().all(|(i, r)| {
+                        r.len() == 5
+                            && r.get("index") == Some(&i)
+                            && r.get("top") == Some(&0)
+                            && r.get("left") == Some(&0)
+                            && r.get("width") == Some(&usize::from(width))
+                            && r.get("height") == Some(&usize::from(height))
+                    });
+                rects.then_some(())?;
+            }
+            _ => return None,
+        }
+        Some(())
+    })
+    .is_some()
+        && (capture || rects)
+}
+
+const fn is_checksum_length(len: usize) -> bool {
+    matches!(len, 16 | 32 | 48)
+}
+
+// Legacy writers append a digest of the entire previous stream at each save.
+// This identifies the container suffix only. BLAKE3 still binds the delivered file.
+pub(crate) fn gif_checksums(mut hash: md5::Md5, count: usize) -> impl Iterator<Item = [u8; 16]> {
+    use md5::Digest;
+    (0..count).map(move |_| {
+        let record = hash.clone().finalize();
+        hash.update(record);
+        record.into()
+    })
+}
+
+fn gif_md5_matches(
+    mut file: impl std::io::BufRead + std::io::Seek,
+    suffix: &[u8],
+) -> std::io::Result<bool> {
+    use md5::{Digest, Md5};
+    use std::io::BufRead;
+    let length = file
+        .stream_position()?
+        .checked_sub(u64::try_from(suffix.len()).map_err(std::io::Error::other)?)
+        .ok_or(std::io::ErrorKind::UnexpectedEof)?;
+    file.rewind()?;
+    let mut body = file.take(length);
+    let mut md5 = Md5::new();
+    loop {
+        let buf = body.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(body.limit() == 0
+                && gif_checksums(md5, suffix.len() / 16)
+                    .flatten()
+                    .eq(suffix.iter().copied()));
+        }
+        md5.update(buf);
+        let used = buf.len();
+        body.consume(used);
     }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GifHeaderScan {
+    /// A single raster cannot carry plain text, application data or interactive controls.
+    pub needs_original_container: bool,
+    /// A graphic may advance on user input, independently of its delay.
+    pub waits_for_input: bool,
+    /// Presentation semantics unavailable to a timed raster sequence.
+    pub flat_limit: Option<&'static str>,
     pub palette_size: Option<u32>,
     pub app_extensions: Option<Vec<String>>,
     pub has_transparency: bool,
@@ -197,10 +419,21 @@ pub fn scan_gif_headers(path: &Path) -> std::io::Result<GifHeaderScan> {
     scan_gif_headers_from_bytes(&std::fs::read(path)?, |_| {})
 }
 
-#[allow(clippy::too_many_lines, reason = "Sequential GIF block reader")]
 pub(crate) fn scan_gif_headers_from_bytes(
     buf: &[u8],
     mut on_xmp: impl FnMut(std::ops::Range<usize>),
+) -> std::io::Result<GifHeaderScan> {
+    scan_gif_applications(buf, |vendor, span| {
+        if vendor == b"XMP DataXMP" {
+            on_xmp(span);
+        }
+    })
+}
+
+#[allow(clippy::too_many_lines, reason = "Sequential GIF block reader")]
+pub(crate) fn scan_gif_applications(
+    buf: &[u8],
+    mut on_application: impl FnMut(&[u8], std::ops::Range<usize>),
 ) -> std::io::Result<GifHeaderScan> {
     let n = buf.len();
 
@@ -242,12 +475,14 @@ pub(crate) fn scan_gif_headers_from_bytes(
         None
     };
 
+    let mut display_extension = false;
+    let mut needs_original_container = false;
+    let mut waits_for_input = false;
     let mut app_extensions: Vec<String> = Vec::new();
     let mut has_transparency = false;
     let mut loop_count: Option<u16> = None;
     let mut frame_payload_sizes: Vec<usize> = Vec::new();
     let mut frame_delays_cs: Vec<u16> = Vec::new();
-    let mut frame_count_direct = 0u32; // Direct count of image descriptors
     let mut pos = 13usize;
 
     if has_gct {
@@ -263,51 +498,42 @@ pub(crate) fn scan_gif_headers_from_bytes(
         pos = pos.saturating_add(gct_size);
     }
 
-    while pos + 2 < buf.len() {
-        // All buf.get() calls below are guarded by explicit pos+N < buf.len() checks.
-        // Truncated/malformed GIF data causes a clean break rather than a panic.
-        let Some(&block_id) = buf.get(pos) else { break };
+    loop {
+        let &block_id = buf.get(pos).ok_or(std::io::ErrorKind::UnexpectedEof)?;
         match block_id {
-            crate::constants::GIF_BLOCK_EXTENSION_INTRODUCER if pos + 1 < buf.len() => {
-                let Some(&ext_type) = buf.get(pos + 1) else {
-                    break;
-                };
+            crate::constants::GIF_BLOCK_EXTENSION_INTRODUCER => {
+                let &ext_type = buf.get(pos + 1).ok_or(std::io::ErrorKind::UnexpectedEof)?;
+                let &size = buf.get(pos + 2).ok_or(std::io::ErrorKind::UnexpectedEof)?;
                 match ext_type {
                     crate::constants::GIF_BLOCK_APPLICATION_EXTENSION => {
-                        let Some(&block_size) = buf.get(pos + 2) else {
-                            break;
-                        };
-                        let block_size = usize::from(block_size);
-                        if block_size == 11 && pos + 3 + block_size <= buf.len() {
-                            let Some(vendor_bytes) = buf.get(pos + 3..pos + 3 + block_size) else {
-                                break;
-                            };
+                        let start = pos;
+                        let block_size = usize::from(size);
+                        let payload = pos + 3 + block_size;
+                        pos = skip_sub_blocks(buf, payload)?;
+                        let vendor_bytes = &buf[start + 3..payload];
+                        let loop_control = matches!(vendor_bytes, b"NETSCAPE2.0" | b"ANIMEXTS1.0");
+                        if loop_control && let [3, 1, lo, hi, 0] = buf[payload..pos] {
+                            let repeats = u16::from_le_bytes([lo, hi]);
+                            if loop_count
+                                .replace(repeats)
+                                .is_some_and(|old| old != repeats)
+                            {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "conflicting GIF loop counts",
+                                ));
+                            }
+                        } else {
+                            needs_original_container = true;
+                            // These known metadata carriers have separate verification.
+                            display_extension |= !matches!(
+                                vendor_bytes,
+                                b"XMP DataXMP" | b"PEMIAXMP001" | b"ICCRGBG1012"
+                            );
+                        }
+                        if block_size == 11 {
                             match std::str::from_utf8(vendor_bytes) {
-                                Ok(vendor) if !vendor.is_empty() => {
-                                    app_extensions.push(vendor.to_owned());
-                                    if vendor == "NETSCAPE2.0" {
-                                        let sub_pos = pos + 3 + block_size;
-                                        if sub_pos + 3 < buf.len() {
-                                            let Some(&sub_size) = buf.get(sub_pos) else {
-                                                break;
-                                            };
-                                            let Some(&sub1) = buf.get(sub_pos + 1) else {
-                                                break;
-                                            };
-                                            if sub_size >= 3 && sub1 == 0x01 {
-                                                let Some(&lo) = buf.get(sub_pos + 2) else {
-                                                    break;
-                                                };
-                                                let Some(&hi) = buf.get(sub_pos + 3) else {
-                                                    break;
-                                                };
-                                                loop_count =
-                                                    Some(u16::from(lo) | (u16::from(hi) << 8_i32));
-                                            }
-                                        }
-                                    }
-                                }
-                                Ok(_) => {}
+                                Ok(vendor) => app_extensions.push(vendor.to_owned()),
                                 Err(e) => {
                                     crate::media_conversion_gate::probe_layer_batch_audit(
                                         "gif_application_extension",
@@ -318,73 +544,50 @@ pub(crate) fn scan_gif_headers_from_bytes(
                                 }
                             }
                         }
-                        let start = pos;
-                        pos =
-                            skip_sub_blocks(buf, pos.saturating_add(3).saturating_add(block_size));
-                        if buf[start..pos].starts_with(b"\x21\xFF\x0BXMP DataXMP") {
-                            on_xmp(start..pos);
-                        }
+                        on_application(vendor_bytes, start..pos);
                     }
-                    crate::constants::GIF_BLOCK_GRAPHICS_CONTROL_EXTENSION
-                        if pos + 7 < buf.len() =>
-                    {
-                        let Some(&gce_size) = buf.get(pos + 2) else {
-                            break;
-                        };
-                        if gce_size != 0x04 {
-                            pos += 1;
-                            continue;
+                    crate::constants::GIF_BLOCK_GRAPHICS_CONTROL_EXTENSION => {
+                        if size != 4 || buf.get(pos + 7) != Some(&0) {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "invalid GIF graphic control extension",
+                            ));
                         }
-                        let Some(&flags) = buf.get(pos + 3) else {
-                            break;
-                        };
-                        if flags & 0x01 != 0 {
-                            has_transparency = true;
-                        }
-                        let Some(&delay_lo) = buf.get(pos + 4) else {
-                            break;
-                        };
-                        let Some(&delay_hi) = buf.get(pos + 5) else {
-                            break;
-                        };
-                        let delay = u16::from(delay_lo) | (u16::from(delay_hi) << 8_i32);
-                        frame_delays_cs.push(delay);
+                        let flags = buf[pos + 3];
+                        waits_for_input |= flags & 2 != 0;
+                        has_transparency |= flags & 1 != 0;
+                        frame_delays_cs.push(u16::from_le_bytes([buf[pos + 4], buf[pos + 5]]));
                         pos += 8;
                     }
                     _ => {
-                        pos = skip_sub_blocks(buf, pos + 2);
+                        needs_original_container = true;
+                        display_extension |= ext_type != 0xfe; // comments are not rendered
+                        pos = skip_sub_blocks(buf, pos + 2)?;
                     }
                 }
             }
             crate::constants::GIF_BLOCK_IMAGE_DESCRIPTOR => {
-                // Direct count of image descriptors
-                frame_count_direct += 1;
-
                 if pos + 10 >= buf.len() {
-                    break;
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
                 }
                 let packed = buf[pos + 9]; // bounds: pos+10 < buf.len() checked above
                 pos += 10;
                 if (packed & 0x80) != 0 {
                     let lct_size_pow = usize::from(packed & 0x07);
                     let lct_size = 3usize.saturating_mul(1usize << lct_size_pow.saturating_add(1));
-                    if pos + lct_size > buf.len() {
-                        break;
-                    }
                     pos += lct_size;
-                }
-                if pos >= buf.len() {
-                    break;
                 }
                 pos += 1;
                 let payload_start = pos;
-                // Use original skip_sub_blocks to correctly handle image data blocks
-                pos = skip_sub_blocks(buf, pos);
-                let payload_size = pos.saturating_sub(payload_start);
-                // Always count frames when we encounter an image descriptor
-                frame_payload_sizes.push(payload_size.max(1));
+                pos = skip_sub_blocks(buf, pos)?;
+                frame_payload_sizes.push(pos - payload_start);
             }
-            crate::constants::GIF_BLOCK_TRAILER => break,
+            crate::constants::GIF_BLOCK_TRAILER => {
+                needs_original_container |= buf[pos + 1..]
+                    .iter()
+                    .any(|b| *b != 0 && !b.is_ascii_whitespace());
+                break;
+            }
             _ => {
                 pos += 1;
             }
@@ -455,7 +658,7 @@ pub(crate) fn scan_gif_headers_from_bytes(
     // would only fail if the Vec grew beyond u32::MAX entries, which is impossible
     // in practice. If it somehow did, that is anomalous data — return Err
     // rather than silently wrapping or using a sentinel.
-    let _payload_count = u32::try_from(frame_payload_sizes.len()).map_err(|_| {
+    let frame_count = u32::try_from(frame_payload_sizes.len()).map_err(|_| {
         crate::media_conversion_gate::delivery_runtime_batch_audit(
             "delivery_meta_gif",
             crate::infra::static_logs::messages::MSG_GIF_OVERFLOW_FRAME
@@ -483,13 +686,20 @@ pub(crate) fn scan_gif_headers_from_bytes(
             ),
         )
     })?;
-    // Honest reporting: `frame_count_direct` is the count of image descriptors
-    // we actually saw in the GIF stream. If a file has none, we report 0 (the
-    // truth). Callers must decide whether 0 frames is anomalous; we do not
-    // fabricate a frame.
-    let frame_count_calculated = frame_count_direct;
-
+    let flat_limit = if waits_for_input {
+        Some("GIF user input cannot be verified by a timed animation. Original retained")
+    } else if !matches!(buf[12], 0 | 49) {
+        // GIF89a stores (aspect * 64) - 15, with zero meaning unspecified.
+        Some("GIF non-square pixel aspect requires the original container. Original retained")
+    } else if display_extension {
+        Some("GIF text or display extension requires the original container. Original retained")
+    } else {
+        None
+    };
     Ok(GifHeaderScan {
+        needs_original_container: needs_original_container || flat_limit.is_some(),
+        waits_for_input,
+        flat_limit,
         palette_size,
         app_extensions,
         has_transparency,
@@ -497,37 +707,18 @@ pub(crate) fn scan_gif_headers_from_bytes(
         frame_delay_variation,
         loop_count,
         duration_secs: total_duration_secs,
-        frame_count: frame_count_calculated,
+        frame_count,
     })
 }
 
-fn skip_sub_blocks(buf: &[u8], mut pos: usize) -> usize {
+fn skip_sub_blocks(buf: &[u8], mut pos: usize) -> std::io::Result<usize> {
     loop {
-        if pos >= buf.len() {
-            return buf.len();
-        }
-
-        let Some(&sub_size) = buf.get(pos) else {
-            return buf.len();
-        };
+        let &sub_size = buf.get(pos).ok_or(std::io::ErrorKind::UnexpectedEof)?;
         pos += 1;
-
         if sub_size == 0 {
-            return pos;
+            return Ok(pos);
         }
-
-        // Ensure we don't skip past the buffer length
-        let next_pos = pos.saturating_add(usize::from(sub_size));
-        if next_pos > buf.len() {
-            return buf.len();
-        }
-
-        pos = next_pos;
-
-        // Add safety check to prevent infinite loop
-        if pos > buf.len() + 1000 {
-            return buf.len();
-        }
+        pos += usize::from(sub_size);
     }
 }
 
@@ -616,6 +807,73 @@ mod tests {
         }
         let bad_index = encode(Keep, 2, None, None)?;
         assert!(gif_motion_reader(Cursor::new(bad_index)).is_err());
+        let referenced = encode(Keep, 2, None, Some(2))?;
+        assert!(gif_motion_reader(Cursor::new(referenced)).is_err());
+        for (dispose, index, expected) in [
+            (Keep, 0, GifMotion::Animated),
+            (Keep, 1, GifMotion::Still),
+            (Background, 1, GifMotion::Animated),
+            (Previous, 1, GifMotion::Animated),
+        ] {
+            let data = encode(
+                dispose,
+                index,
+                Some(vec![0, 0, 0, 255, 255, 255]),
+                Some(255),
+            )?;
+            assert_eq!(gif_motion_reader(Cursor::new(data))?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gif_scan_requires_complete_subblocks_and_unambiguous_loop_control() -> anyhow::Result<()> {
+        let header = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff";
+        let frame = b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00";
+        let control = b"\x21\xff\x0bANIMEXTS1.0\x03\x01\x05\x00\x00";
+        let other = b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00";
+        let valid = [header.as_slice(), control, frame, b";"].concat();
+        let scan = |bytes: &[u8]| scan_gif_headers_from_bytes(bytes, |_| {});
+        assert_eq!(scan(&valid)?.loop_count, Some(5));
+        assert!(scan(&[header.as_slice(), control, other, frame, b";"].concat()).is_err());
+        assert!(scan(&valid[..valid.len() - 2]).is_err());
+        let incomplete = [
+            header.as_slice(),
+            frame,
+            b"\x21\xff\x0bXMP DataXMP\x07<r/>;",
+        ]
+        .concat();
+        let mut spans = Vec::new();
+        assert!(scan_gif_headers_from_bytes(&incomplete, |span| spans.push(span)).is_err());
+        assert_eq!(spans.len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn gif_checksum_requires_exact_payload_and_complete_frames() -> anyhow::Result<()> {
+        use md5::{Digest, Md5};
+        use std::io::Cursor;
+        let header = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff";
+        let frame = b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00";
+        let white = b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00";
+        let checksummed = |bytes: &[u8]| [bytes, &Md5::digest(bytes)].concat();
+        let gif = [header.as_slice(), frame, white, b";"].concat();
+        let mut checked = checksummed(&gif);
+        assert_eq!(
+            gif_motion_reader(Cursor::new(&checked))?,
+            GifMotion::Animated
+        );
+        assert!(verify_gif_reader(Cursor::new(&checked))?);
+        let still = checksummed(&[header.as_slice(), frame, b";"].concat());
+        assert_eq!(gif_motion_reader(Cursor::new(&still))?, GifMotion::Still);
+        assert!(scan_gif_headers_from_bytes(&still, |_| {})?.needs_original_container);
+        assert!(gif_motion_reader(Cursor::new(checksummed(&gif[..gif.len() - 1]))).is_err());
+        assert!(gif_motion_reader(Cursor::new(&checked[..checked.len() - 1])).is_err());
+        checked.push(0);
+        assert!(gif_motion_reader(Cursor::new(&checked)).is_err());
+        checked.pop();
+        checked[13] ^= 1;
+        assert!(gif_motion_reader(Cursor::new(&checked)).is_err());
         Ok(())
     }
 
@@ -625,17 +883,18 @@ mod tests {
         let mut padded = image.to_vec();
         padded.extend_from_slice(b"\r\n\t ");
         padded.extend(std::iter::repeat_n(0, 24 * 1024));
-        assert!(verify_gif_reader(padded.as_slice())?);
+        assert!(verify_gif_reader(std::io::Cursor::new(&padded))?);
         for payload in [image.as_slice(), b"data".as_slice(), b"\xff".as_slice()] {
             let stream = [padded.as_slice(), payload].concat();
-            let error = verify_gif_reader(stream.as_slice()).expect_err("unverified trailing data");
+            let error = verify_gif_reader(std::io::Cursor::new(stream))
+                .expect_err("unverified trailing data");
             assert!(error.to_string().contains("non-padding data follows"));
         }
         let missing_trailer = [&image[..image.len() - 1], b"\0\n "].concat();
-        assert!(verify_gif_reader(missing_trailer.as_slice()).is_err());
+        assert!(verify_gif_reader(std::io::Cursor::new(missing_trailer)).is_err());
         let empty = [&image[..19], b";\0"].concat();
-        let error =
-            verify_gif_reader(empty.as_slice()).expect_err("a palette alone is not an image");
+        let error = verify_gif_reader(std::io::Cursor::new(empty))
+            .expect_err("a palette alone is not an image");
         assert!(error.to_string().contains("no image frames"));
         Ok(())
     }
@@ -660,10 +919,9 @@ mod tests {
         .concat();
         fs::write(&path, &animation)?;
         assert!(is_verified_gif(&path)?);
-        assert!(
-            gif_motion(&path).is_err(),
-            "new GIF admissions require a complete LZW stream"
-        );
+        let error =
+            gif_motion(&path).expect_err("new GIF admissions require a complete LZW stream");
+        assert_eq!(gif_content_failure(&error), Some("gif_missing_end_code"));
         for invalid in [
             [
                 screen.as_slice(),

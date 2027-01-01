@@ -11,9 +11,6 @@ categories.workspace = true
 description = "High-performance video and animated media converter"
 
 [dependencies]
-rug = { workspace = true, optional = true }
-gmp-mpfr-sys = { workspace = true, optional = true }
-
 clap = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
@@ -24,12 +21,8 @@ which = { workspace = true }
 
 [features]
 default = ["foundation/default", "high-precision"]
-high-precision = ["dep:rug", "dep:gmp-mpfr-sys", "foundation/high-precision"]
-system-gmp = [
-  "dep:gmp-mpfr-sys",
-  "gmp-mpfr-sys/use-system-libs",
-  "foundation/system-gmp",
-]
+high-precision = ["foundation/high-precision"]
+system-gmp = ["foundation/system-gmp"]
 
 [lints]
 workspace = true

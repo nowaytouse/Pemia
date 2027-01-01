@@ -93,6 +93,44 @@ pub(crate) fn check_open_file_identity(
     Ok(())
 }
 
+#[cfg(windows)]
+pub(crate) fn windows_file_identity(metadata: &fs::Metadata) -> std::io::Result<(u32, u64)> {
+    use std::os::windows::fs::MetadataExt;
+    metadata
+        .volume_serial_number()
+        .zip(metadata.file_index())
+        .ok_or_else(|| std::io::Error::other("native file identity is unavailable"))
+}
+
+/// Remove an observed empty directory through its parent handle.
+///
+/// # Errors
+/// Returns an error for a changed identity, non-empty directory, or I/O failure.
+#[cfg(unix)]
+pub fn remove_observed_empty_directory(
+    path: &Path,
+    expected: &fs::Metadata,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("directory has no name"))?;
+    let parent = open_directory_nofollow(
+        path.parent()
+            .ok_or_else(|| std::io::Error::other("directory has no parent"))?,
+    )?;
+    let directory = open_entry_nofollow(&parent, name, true)?;
+    check_open_file_identity(expected, &directory.metadata()?)?;
+    let name = std::ffi::CString::new(name.as_bytes())?;
+    // SAFETY: parent is an open directory; name is a single NUL-terminated component.
+    if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Remove a recorded Fast IMG output after rechecking its complete BLAKE3.
 ///
 /// # Errors
@@ -351,7 +389,7 @@ pub fn prune_empty_directories_within(
     root: &Path,
     candidates: &[PathBuf],
 ) -> std::io::Result<usize> {
-    prune_empty_directory_candidates_within(root, candidates, true, false)
+    prune_empty_directory_candidates_within(root, candidates, true, FinderCleanup::Keep)
 }
 
 /// Remove empty descendants below a controlled root while preserving the root.
@@ -366,7 +404,7 @@ pub fn prune_empty_descendants_within(
     root: &Path,
     candidates: &[PathBuf],
 ) -> std::io::Result<usize> {
-    prune_empty_directory_candidates_within(root, candidates, false, false)
+    prune_empty_directory_candidates_within(root, candidates, false, FinderCleanup::Keep)
 }
 
 /// Remove empty directories and genuine Finder metadata left behind after a
@@ -383,7 +421,7 @@ pub fn prune_delivered_directories_within(
     root: &Path,
     candidates: &[PathBuf],
 ) -> std::io::Result<usize> {
-    prune_empty_directory_candidates_within(root, candidates, true, true)
+    prune_empty_directory_candidates_within(root, candidates, true, FinderCleanup::Remove)
 }
 
 /// Equivalent to [`prune_delivered_directories_within`] while preserving the
@@ -396,14 +434,38 @@ pub fn prune_delivered_descendants_within(
     root: &Path,
     candidates: &[PathBuf],
 ) -> std::io::Result<usize> {
-    prune_empty_directory_candidates_within(root, candidates, false, true)
+    prune_empty_directory_candidates_within(root, candidates, false, FinderCleanup::Remove)
+}
+
+/// Record actual Finder file removals for the caller's enclosing timestamp check.
+///
+/// # Errors
+/// Returns an error under the same rules as [`prune_delivered_directories_within`].
+pub fn prune_delivered_directories_recorded(
+    root: &Path,
+    candidates: &[PathBuf],
+    remove_root: bool,
+    removed_files: &mut Vec<PathBuf>,
+) -> std::io::Result<usize> {
+    prune_empty_directory_candidates_within(
+        root,
+        candidates,
+        remove_root,
+        FinderCleanup::Record(removed_files),
+    )
+}
+
+enum FinderCleanup<'a> {
+    Keep,
+    Remove,
+    Record(&'a mut Vec<PathBuf>),
 }
 
 fn prune_empty_directory_candidates_within(
     root: &Path,
     candidates: &[PathBuf],
     remove_root: bool,
-    remove_finder_metadata: bool,
+    mut finder: FinderCleanup<'_>,
 ) -> std::io::Result<usize> {
     let invalid = |message: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, message);
     // Bounded post-delivery pruning still enforces the protected-root checks.
@@ -488,17 +550,27 @@ fn prune_empty_directory_candidates_within(
     let metadata =
         crate::metadata::SourceDirectoryCleanupSnapshot::capture(&canonical_root, &directories)?;
     let mut removed = 0;
+    #[cfg(unix)]
     let mut removed_paths = Vec::new();
     let cleanup = (|| -> std::io::Result<usize> {
         for directory in directories {
-            if remove_finder_metadata
+            if !matches!(finder, FinderCleanup::Keep)
                 && let Some(path) = remove_finder_metadata_if_only_entry(&directory)?
             {
+                // The enclosing snapshot binds removals to the original, possibly aliased root.
+                let relative = path
+                    .strip_prefix(&canonical_root)
+                    .map_err(std::io::Error::other)?;
+                if let FinderCleanup::Record(receipts) = &mut finder {
+                    receipts.push(root.join(relative));
+                }
+                #[cfg(unix)]
                 removed_paths.push(path);
             }
             match fs::remove_dir(&directory) {
                 Ok(()) => {
                     removed += 1;
+                    #[cfg(unix)]
                     removed_paths.push(directory);
                 }
                 Err(error)
@@ -599,19 +671,43 @@ pub(crate) fn darwin_nofollow_path(path: &Path) -> std::io::Result<std::borrow::
     Ok(Cow::Borrowed(path))
 }
 
-pub(crate) fn open_regular_nofollow(path: &Path) -> std::io::Result<fs::File> {
+/// Opens a regular file for reading without following its final symlink.
+/// On macOS the open also rejects symlinks in the directory path.
+///
+/// # Errors
+/// Returns an error for nonregular files, refused links, or open failures.
+pub fn open_regular_nofollow(path: &Path) -> std::io::Result<fs::File> {
     #[cfg(target_os = "macos")]
-    let path = darwin_nofollow_path(path)?;
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = darwin_nofollow_path(path)?;
+        open_regular_with(
+            &path,
+            fs::OpenOptions::new().custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK),
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    open_regular_input_leaf(path)
+}
+
+/// Conversion accepts directory aliases but requires the selected leaf to be a regular file.
+pub(crate) fn open_regular_input_leaf(path: &Path) -> std::io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
-    options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(target_os = "macos")]
-        options.custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK);
-        #[cfg(not(target_os = "macos"))]
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    open_regular_with(path, &mut options)
+}
+
+fn open_regular_with(path: &Path, options: &mut fs::OpenOptions) -> std::io::Result<fs::File> {
     #[cfg(not(unix))]
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(std::io::Error::new(
@@ -619,7 +715,7 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> std::io::Result<fs::File> {
             "Expected a regular file",
         ));
     }
-    let file = options.open(path)?;
+    let file = options.read(true).open(path)?;
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -659,8 +755,27 @@ pub fn robust_move(src: &Path, dst: &Path) -> std::io::Result<()> {
 /// Returns an error when the committed file cannot be flushed, or, on Unix,
 /// when its parent directory cannot be flushed.
 pub fn sync_committed_file_and_parent(path: &Path) -> std::io::Result<()> {
-    std::fs::File::open(path)?.sync_all()?;
+    sync_existing_file(path)?;
     sync_parent_directory(path)
+}
+
+pub(crate) fn sync_existing_file(path: &Path) -> std::io::Result<()> {
+    // FlushFileBuffers requires write access. Open the existing file without
+    // creating or truncating it, and refuse links at the leaf.
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        open_regular_with(
+            path,
+            fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT),
+        )?
+    };
+    #[cfg(not(windows))]
+    let file = fs::File::open(path)?;
+    file.sync_all()
 }
 
 /// Flush the parent directory entry for a newly created or renamed path.
@@ -937,6 +1052,36 @@ mod tests {
             );
         }
         assert_eq!(fs::read(root.join("retained/verified.jpeg"))?, b"synthetic");
+        Ok(())
+    }
+
+    #[test]
+    fn empty_directory_pruning_records_only_actual_finder_removals() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("selected");
+        let leaf = root.join("empty");
+        let occupied = root.join("occupied");
+        let marker = b"\0\0\0\x01Bud1";
+        for dir in [&leaf, &occupied] {
+            fs::create_dir_all(dir)?;
+            fs::write(dir.join(".DS_Store"), marker)?;
+        }
+        fs::write(occupied.join("keep"), b"payload")?;
+        let candidates = [leaf.clone(), occupied.clone(), leaf.clone()];
+        assert_eq!(prune_empty_descendants_within(&root, &candidates)?, 0);
+        let earlier = root.join("earlier");
+        let mut receipts = vec![earlier.clone()];
+        assert_eq!(
+            prune_delivered_directories_recorded(&root, &candidates, false, &mut receipts)?,
+            1
+        );
+        assert_eq!(receipts, [earlier, leaf.join(".DS_Store")]);
+        assert_eq!(fs::read(occupied.join(".DS_Store"))?, marker);
+        assert_eq!(fs::read(occupied.join("keep"))?, b"payload");
+        fs::create_dir(&leaf)?;
+        fs::write(leaf.join(".DS_Store"), marker)?;
+        assert_eq!(prune_delivered_descendants_within(&root, &candidates)?, 1);
+        assert!(root.is_dir() && !leaf.exists());
         Ok(())
     }
 

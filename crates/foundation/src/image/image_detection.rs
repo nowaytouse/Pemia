@@ -36,12 +36,12 @@
 //! - **TIFF**: Compression tag (259) across ALL IFDs; JPEG (6,7)→lossy,
 //!   others→lossless. Supports both standard TIFF and `BigTIFF` (0x002B). No
 //!   tag → assumed lossless.
-//! - **AVIF**: every av1C record must prove 4:2:0/4:2:2 before a lossy verdict;
-//!   4:4:4/monochrome remains unknown because pixel format does not prove AV1
-//!   quantization state. Err when required structure is missing/malformed.
-//! - **HEIC**: every hvcC record must prove 4:2:0/4:2:2, or a sole RExt/SCC
-//!   record must prove PPS bypass disabled. Monochrome/4:4:4 with bypass
-//!   permission remains unknown. Err when hvcC is malformed.
+//! - **AVIF**: check the primary image or all referenced grid tiles for shared
+//!   4:2:0/4:2:2 chroma evidence. For simple stills, inspect the coded AV1 planes
+//!   before deciding on 4:4:4 or monochrome. Never infer losslessness from depth.
+//! - **HEIC**: require matching hvcC and SPS chroma and depth on the primary
+//!   item or its tiles. Subsampling or disabled PPS bypass can prove loss.
+//!   Permission to bypass quantization alone cannot prove losslessness.
 //! - **JXL**: Container jbrd box→JPEG-reconstruction semantics; VarDCT/XYB
 //!   and jxlinfo-confirmed Modular lossy→lossy; hedged "possibly lossless"
 //!   Modular streams remain unknown.
@@ -101,48 +101,41 @@ use std::path::Path;
 use std::process::Output;
 use std::time::Duration;
 
-/// Open an image with relaxed memory limits to handle very large JPEGs.
-///
-/// Increases `max_alloc` from default ~512MB to 2GB for legitimate large
-/// images. Still protects against malicious images (2GB is reasonable for
-/// 100MP+ images). Open image with security limits (max dimensions).
+/// Decode one complete GIF frame without discarding the transparent palette RGB.
+/// Unsupported canvas and container semantics return `None`.
+pub fn open_lossless_gif_frame(path: &Path) -> Result<Option<DynamicImage>> {
+    let scan = crate::media_meta_utils::scan_gif_headers(path)?;
+    crate::media_meta_utils::gif_has_displayed_motion(path)?;
+    if scan.frame_count != 1 || scan.needs_original_container {
+        return Ok(None);
+    }
+    let mut options = gif::DecodeOptions::new();
+    options.set_color_output(gif::ColorOutput::RGBA);
+    options.check_frame_consistency(true);
+    options.check_lzw_end_code(true);
+    let mut decoder = options
+        .read_info(std::io::BufReader::new(std::fs::File::open(path)?))
+        .map_err(|e| ImgQualityError::AnalysisError(format!("GIF decode failed: {e}")))?;
+    let (width, height) = (decoder.width(), decoder.height());
+    let frame = decoder
+        .read_next_frame()
+        .map_err(|e| ImgQualityError::AnalysisError(format!("GIF decode failed: {e}")))?
+        .ok_or_else(|| ImgQualityError::AnalysisError("GIF has no frame".into()))?;
+    if frame.left != 0 || frame.top != 0 || frame.width != width || frame.height != height {
+        return Ok(None);
+    }
+    let image =
+        image::RgbaImage::from_raw(u32::from(width), u32::from(height), frame.buffer.to_vec())
+            .ok_or_else(|| ImgQualityError::AnalysisError("Invalid GIF raster".into()))?;
+    Ok(Some(DynamicImage::ImageRgba8(image)))
+}
+
+/// Decode pixels once within the configured allocation limit. Keep explicit PNG
+/// quantization analysis separate so it can call this decoder without recursion.
 ///
 /// # Errors
 /// Returns an error if the image exceeds limits or is corrupted.
 pub fn open_image_with_limits(path: &Path) -> Result<DynamicImage> {
-    let (img, format) = decode_image_with_limits(path)?;
-
-    // PNG heuristic detection (opt-in via MFB_ENABLE_PNG_HEURISTIC).
-    // Kept out of the core decoder to avoid recursive analysis when PNG
-    // heuristics need decoded pixels themselves.
-    if format == Some(image::ImageFormat::Png) && super::png_validation::png_heuristic_enabled() {
-        match analyze_png_quantization(path) {
-            Ok(analysis) => {
-                tracing::debug!(
-                    is_quantized = analysis.is_quantized,
-                    confidence = ?analysis.confidence,
-                    detected_tool = ?analysis.detected_tool,
-                    "PNG heuristic analysis completed"
-                );
-            }
-            Err(err) => {
-                crate::media_conversion_gate::probe_layer_audit(
-                    "png_heuristic_analysis_failed",
-                    path,
-                    format!("PNG heuristic analysis failed after decode: {err}"),
-                );
-            }
-        }
-    }
-
-    Ok(img)
-}
-
-pub(super) fn open_image_with_limits_without_png_heuristic(path: &Path) -> Result<DynamicImage> {
-    decode_image_with_limits(path).map(|(img, _)| img)
-}
-
-fn decode_image_with_limits(path: &Path) -> Result<(DynamicImage, Option<image::ImageFormat>)> {
     use image::{ImageDecoder, Limits};
     let mut limits = Limits::default();
     limits.max_alloc = Some(crate::constants::MAX_IMAGE_DECODE_ALLOC_BYTES);
@@ -178,10 +171,7 @@ fn decode_image_with_limits(path: &Path) -> Result<(DynamicImage, Option<image::
     let (width, height) = layout.layout.dimensions();
     limits.check_dimensions(width, height)?;
     limits.reserve(layout.total_bytes())?;
-    let img = DynamicImage::from_decoder(decoder).map_err(ImgQualityError::from)?;
-
-    // Use detected format from magic bytes
-    Ok((img, format))
+    DynamicImage::from_decoder(decoder).map_err(ImgQualityError::from)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -361,35 +351,38 @@ pub struct DetectionResult {
 /// # Errors
 /// Returns an error if the file cannot be read or the format is unknown.
 pub fn detect_format_from_bytes(path: &Path) -> Result<DetectedFormat> {
-    use crate::image::format_detect::FormatKind;
+    Ok(crate::image::format_detect::detect_true_format(path)?.into())
+}
 
-    Ok(
-        match crate::image::format_detect::detect_true_format(path)? {
-            FormatKind::Jpeg => DetectedFormat::JPEG,
-            FormatKind::Png => DetectedFormat::PNG,
-            FormatKind::Heic => DetectedFormat::HEIC,
-            FormatKind::Heif => DetectedFormat::HEIF,
-            FormatKind::Avif => DetectedFormat::AVIF,
-            FormatKind::WebP => DetectedFormat::WebP,
-            FormatKind::Gif => DetectedFormat::GIF,
-            FormatKind::Bmp => DetectedFormat::BMP,
-            FormatKind::Jxl => DetectedFormat::JXL,
-            FormatKind::Tiff => DetectedFormat::TIFF,
-            FormatKind::Qoi => DetectedFormat::QOI,
-            FormatKind::Jp2 => DetectedFormat::JP2,
-            FormatKind::Ico => DetectedFormat::ICO,
-            FormatKind::Exr => DetectedFormat::EXR,
-            FormatKind::Flif => DetectedFormat::FLIF,
-            FormatKind::Psd => DetectedFormat::PSD,
-            FormatKind::Pnm => DetectedFormat::PNM,
-            FormatKind::Dds => DetectedFormat::DDS,
-            FormatKind::Mp4 => DetectedFormat::MP4,
-            FormatKind::Mov => DetectedFormat::MOV,
-            FormatKind::Mkv => DetectedFormat::MKV,
-            FormatKind::Webm => DetectedFormat::WEBM,
-            FormatKind::Unknown => DetectedFormat::Unknown("Unknown format".to_string()),
-        },
-    )
+impl From<crate::image::format_detect::FormatKind> for DetectedFormat {
+    fn from(kind: crate::image::format_detect::FormatKind) -> Self {
+        use crate::image::format_detect::FormatKind;
+        match kind {
+            FormatKind::Jpeg => Self::JPEG,
+            FormatKind::Png => Self::PNG,
+            FormatKind::Heic => Self::HEIC,
+            FormatKind::Heif => Self::HEIF,
+            FormatKind::Avif => Self::AVIF,
+            FormatKind::WebP => Self::WebP,
+            FormatKind::Gif => Self::GIF,
+            FormatKind::Bmp => Self::BMP,
+            FormatKind::Jxl => Self::JXL,
+            FormatKind::Tiff => Self::TIFF,
+            FormatKind::Qoi => Self::QOI,
+            FormatKind::Jp2 => Self::JP2,
+            FormatKind::Ico => Self::ICO,
+            FormatKind::Exr => Self::EXR,
+            FormatKind::Flif => Self::FLIF,
+            FormatKind::Psd => Self::PSD,
+            FormatKind::Pnm => Self::PNM,
+            FormatKind::Dds => Self::DDS,
+            FormatKind::Mp4 => Self::MP4,
+            FormatKind::Mov => Self::MOV,
+            FormatKind::Mkv => Self::MKV,
+            FormatKind::Webm => Self::WEBM,
+            FormatKind::Unknown => Self::Unknown("Unknown format".to_string()),
+        }
+    }
 }
 
 /// Extract FPS from AVIF using ffprobe fallback.
@@ -527,7 +520,8 @@ pub fn detect_animation(
             )
             .map_err(|e| ImgQualityError::AnalysisError(e.to_string()))?;
             let data = std::fs::read(path)?;
-            let is_animated = crate::image_formats::webp::is_animated_from_bytes(&data);
+            let is_animated =
+                crate::image_formats::webp::declares_animation(&mut std::io::Cursor::new(&data))?;
             let frame_count = if is_animated {
                 Some(crate::image_formats::webp::count_frames_from_bytes(&data)?)
             } else {
@@ -646,6 +640,12 @@ pub fn detect_animation(
             let data = std::fs::read(path)?;
             match ::jxl_oxide::JxlImage::builder().read(std::io::Cursor::new(&data)) {
                 Ok(image) => {
+                    if !image.is_loading_done() || image.num_loaded_keyframes() == 0 {
+                        return Err(ImgQualityError::AnalysisError(format!(
+                            "JXL image is incomplete during animation detection: {}",
+                            path.display()
+                        )));
+                    }
                     let metadata = &image.image_header().metadata;
                     let is_animated = metadata.animation.is_some();
 
@@ -680,26 +680,19 @@ pub fn detect_animation(
                     return Ok((true, frame_count, fps));
                 }
                 Err(err) => {
-                    use crate::ToolBuilder;
                     tracing::debug!(
                         target: "jxl_oxide_probe",
                         path = %path.display(),
                         error = %err,
-                        "jxl-oxide failed to parse JXL for animation detection; treating as static"
+                        "jxl-oxide failed to parse JXL for animation detection; checking external tools"
                     );
-                    // jxl-oxide failed; fall back to jxlinfo for full check.
-                    if JxlinfoBuilder::new().check_available()
-                        && let Some(is_anim) =
-                            detect_jxl_animation_via_jxlinfo(path).unwrap_or(None)
-                    {
-                        let (frame_count, fps) = if is_anim {
-                            jxlinfo_refine_jxl_animation(path, None)
-                        } else {
-                            (None, None)
-                        };
-                        return Ok((is_anim, frame_count, fps));
-                    }
-                    return Ok((false, None, None));
+                    let is_anim = is_jxl_animated_via_ffprobe(path)?;
+                    let (frame_count, fps) = if is_anim {
+                        jxlinfo_refine_jxl_animation(path, None)
+                    } else {
+                        (None, None)
+                    };
+                    return Ok((is_anim, frame_count, fps));
                 }
             }
         }
@@ -855,19 +848,14 @@ pub fn animatable_format_confirmed_static_only(
             )
             .map_err(|e| ImgQualityError::AnalysisError(e.to_string()))?;
             let data = std::fs::read(path)?;
-            Ok(!crate::image_formats::webp::is_animated_from_bytes(&data))
+            Ok(
+                !crate::image_formats::webp::declares_animation(&mut std::io::Cursor::new(&data))?
+                    && ::webp::BitstreamFeatures::new(&data)
+                        .is_some_and(|features| !features.has_animation()),
+            )
         }
         DetectedFormat::GIF => gif_confirmed_static_only(path),
-        DetectedFormat::PNG => {
-            crate::common_utils::validate_file_size_limit(
-                path,
-                crate::constants::MAX_IMAGE_ANALYSIS_FILE_SIZE,
-            )
-            .map_err(|e| ImgQualityError::AnalysisError(e.to_string()))?;
-            let data = std::fs::read(path)?;
-            Ok(crate::image::png_validation::parse_apng_animation(&data)?
-                .is_none_or(|info| info.frame_count <= 1))
-        }
+        DetectedFormat::PNG => super::png_validation::confirmed_static_only(path),
         DetectedFormat::AVIF | DetectedFormat::HEIC | DetectedFormat::HEIF => {
             isobmff_confirmed_static_only(path)
         }
@@ -881,6 +869,12 @@ pub fn animatable_format_confirmed_static_only(
 
             match ::jxl_oxide::JxlImage::builder().read(std::io::Cursor::new(&data)) {
                 Ok(image) => {
+                    if !image.is_loading_done() || image.num_loaded_keyframes() == 0 {
+                        return Err(ImgQualityError::AnalysisError(format!(
+                            "JXL image is incomplete during static confirmation: {}",
+                            path.display()
+                        )));
+                    }
                     let is_anim = image.image_header().metadata.animation.is_some();
                     if is_anim {
                         return Ok(false);
@@ -951,6 +945,13 @@ fn gif_confirmed_static_only(path: &Path) -> Result<bool> {
 
 fn isobmff_confirmed_static_only(path: &Path) -> Result<bool> {
     if is_isobmff_animated_sequence(path)? {
+        return Ok(false);
+    }
+    if super::special_media::heif_has_multiple_assets(
+        &super::modern_lossy_static::read_static_probe_input(path)?,
+    )
+    .map_err(|error| ImgQualityError::AnalysisError(error.to_string()))?
+    {
         return Ok(false);
     }
     if crate::ffprobe::isobmff_cover_stream_ambiguous(path) {
@@ -1175,9 +1176,9 @@ fn detect_jxl_animation_via_jxlinfo(path: &Path) -> Result<Option<bool>> {
     );
     let parsed = parse_jxlinfo_animation_hint(&combined);
 
-    if !output.status.success() && parsed.is_none() {
+    if let Err(error) = crate::image::jxl_utils::check_jxlinfo_result(&output) {
         return Err(ImgQualityError::AnalysisError(format!(
-            "jxlinfo did not complete successfully for {} during JXL animation detection",
+            "jxlinfo did not complete successfully for {} during JXL animation detection: {error}",
             path.display()
         )));
     }
@@ -1207,7 +1208,7 @@ fn jxlinfo_refine_jxl_animation(path: &Path, oxide_fps: Option<f32>) -> (Option<
         }
     };
 
-    if !output.status.success() {
+    if crate::image::jxl_utils::check_jxlinfo_result(&output).is_err() {
         tracing::debug!(
             target: "jxlinfo_probe",
             path = %path.display(),
@@ -1301,6 +1302,12 @@ fn parse_jxlinfo_full_info(output: &str) -> (Option<u32>, Option<f32>) {
 }
 
 fn parse_jxlinfo_animation_hint(output: &str) -> Option<bool> {
+    if crate::image::jxl_utils::jxlinfo_reported_decode_error(output) {
+        return None;
+    }
+    if let Some(header) = crate::image::jxl_utils::jxlinfo_header(output) {
+        return Some(header.animation);
+    }
     let normalized = output.to_lowercase();
 
     for line in normalized.lines() {
@@ -1321,17 +1328,6 @@ fn parse_jxlinfo_animation_hint(output: &str) -> Option<bool> {
         }
     }
 
-    if normalized
-        .lines()
-        .any(|line| line.starts_with("jpeg xl image"))
-    {
-        return Some(false);
-    }
-
-    if normalized.contains("decoder error") || normalized.contains("error reading file") {
-        return Some(false);
-    }
-
     None
 }
 
@@ -1342,20 +1338,13 @@ fn is_jxl_animated_via_ffprobe(path: &Path) -> Result<bool> {
     // animation. We need to convert to APNG first, then check frame count.
 
     use crate::ToolBuilder;
-    if let Some(is_animated) = detect_jxl_animation_via_jxlinfo(path)? {
-        return Ok(is_animated);
-    }
+    let hint = detect_jxl_animation_via_jxlinfo(path)?;
 
     if !DjxlBuilder::check_available() {
-        crate::media_conversion_gate::probe_detection_recovery_audit(
-            "jxl_animation_tools_missing",
-            format!(
-                "djxl/jxlinfo unavailable for {}; treating animation as unverified static (no \
-                 fabricated frame count)",
-                path.display()
-            ),
-        );
-        return Ok(false);
+        return Err(ImgQualityError::AnalysisError(format!(
+            "JXL animation cannot be determined for {}: jxlinfo and djxl are unavailable",
+            path.display()
+        )));
     }
 
     // Create temporary APNG file
@@ -1455,7 +1444,22 @@ fn is_jxl_animated_via_ffprobe(path: &Path) -> Result<bool> {
         ))
     })?;
 
-    Ok(nb_frames > 1)
+    let multiple_frames = classify_jxl_decoded_frame_count(nb_frames)?;
+    if hint == Some(false) && multiple_frames {
+        return Err(ImgQualityError::AnalysisError(
+            "JXL animation evidence conflicts with decoded frame count".into(),
+        ));
+    }
+    Ok(hint == Some(true) || multiple_frames)
+}
+
+fn classify_jxl_decoded_frame_count(count: u32) -> Result<bool> {
+    if count == 0 {
+        return Err(ImgQualityError::AnalysisError(
+            "ffprobe found no decoded frames while checking JXL animation".into(),
+        ));
+    }
+    Ok(count > 1)
 }
 
 /// Detect if an image is lossy or lossless based on its format and internal
@@ -1484,13 +1488,7 @@ pub fn detect_compression(format: &DetectedFormat, path: &Path) -> Result<Compre
                 crate::constants::MAX_IMAGE_ANALYSIS_FILE_SIZE,
             )
             .map_err(|e| ImgQualityError::AnalysisError(e.to_string()))?;
-            let data = std::fs::read(path)?;
-
-            if crate::image_formats::webp::is_animated_from_bytes(&data) {
-                return detect_webp_animation_compression(&data);
-            }
-
-            let is_lossless = crate::image_formats::webp::is_lossless_from_bytes(&data)?;
+            let is_lossless = crate::image_formats::webp::is_lossless(path)?;
             Ok(if is_lossless {
                 CompressionType::Lossless
             } else {
@@ -1854,7 +1852,7 @@ impl PngQuantizationSession {
 
     fn open_analysis_image(&self) -> Option<image::DynamicImage> {
         let path = self.path.as_deref()?;
-        match open_image_with_limits_without_png_heuristic(path) {
+        match open_image_with_limits(path) {
             Ok(img) => Some(img),
             Err(err) => {
                 tracing::debug!(
@@ -2403,7 +2401,10 @@ struct PngQuantizationWeights {
     heuristic: f64,
 }
 
-fn decompress_png_text_bounded(data: &[u8], remaining_budget: &mut usize) -> Result<Vec<u8>> {
+pub(super) fn decompress_png_text_bounded(
+    data: &[u8],
+    remaining_budget: &mut usize,
+) -> Result<Vec<u8>> {
     let allowed = *remaining_budget;
     let read_limit = u64::try_from((*remaining_budget).saturating_add(1)).map_err(|error| {
         ImgQualityError::AnalysisError(format!(
@@ -3539,6 +3540,7 @@ fn calculate_rgb_entropy(img: &DynamicImage) -> f64 {
 /// Panics if the frame count logic encounters an internal consistency error or
 /// if certain numeric conversions fail unexpectedly during metadata extraction.
 pub fn detect_image(path: &Path) -> Result<DetectionResult> {
+    let file_path = crate::path_safety::text_path(path)?;
     let file_size = std::fs::metadata(path)?.len();
 
     let format = detect_format_from_bytes(path)?;
@@ -3661,14 +3663,7 @@ pub fn detect_image(path: &Path) -> Result<DetectionResult> {
         }
         DetectedFormat::WebP => {
             precision.bit_depth = Some(8);
-            let data = std::fs::read(path)?;
-            if crate::image_formats::webp::is_animated_from_bytes(&data) {
-                let comp = detect_webp_animation_compression(&data)?;
-                precision.is_lossless_deterministic = comp == CompressionType::Lossless;
-            } else {
-                precision.is_lossless_deterministic =
-                    crate::image_formats::webp::is_lossless_from_bytes(&data)?;
-            }
+            precision.is_lossless_deterministic = crate::image_formats::webp::is_lossless(path)?;
         }
         DetectedFormat::JPEG => {
             precision.bit_depth = match crate::conversion::jpeg_precision_from_header(path) {
@@ -3790,7 +3785,7 @@ pub fn detect_image(path: &Path) -> Result<DetectionResult> {
     };
 
     let mut result = DetectionResult {
-        file_path: path.display().to_string(),
+        file_path: file_path.to_owned(),
         format,
         image_type: if is_animated {
             ImageType::Animated
@@ -4204,6 +4199,11 @@ pub(crate) fn apng_timing_stats_from_bytes(data: &[u8]) -> Option<ApngTimingStat
 /// only.
 #[cfg(test)]
 pub(crate) fn synthetic_two_frame_apng_for_test() -> Vec<u8> {
+    synthetic_apng_for_test(&[1, 2])
+}
+
+#[cfg(test)]
+pub(crate) fn synthetic_apng_for_test(delays_cs: &[u16]) -> Vec<u8> {
     fn png_chunk(chunk_type: &[u8], payload: &[u8]) -> Vec<u8> {
         let mut chunk = Vec::with_capacity(12 + payload.len());
         chunk.extend_from_slice(
@@ -4235,16 +4235,24 @@ pub(crate) fn synthetic_two_frame_apng_for_test() -> Vec<u8> {
     let mut data = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     let ihdr = [0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0];
     data.extend(png_chunk(b"IHDR", &ihdr));
-    data.extend(png_chunk(b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0]));
-    data.extend(fctl_chunk(0, 1, 100));
-    data.extend(png_chunk(
-        b"IDAT",
-        &[0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01],
-    ));
-    data.extend(fctl_chunk(1, 2, 100));
-    let mut second_frame = 2u32.to_be_bytes().to_vec();
-    second_frame.extend_from_slice(&[0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01]);
-    data.extend(png_chunk(b"fdAT", &second_frame));
+    let count = u32::try_from(delays_cs.len()).expect("synthetic APNG frame count");
+    let mut control = [0; 8];
+    control[..4].copy_from_slice(&count.to_be_bytes());
+    data.extend(png_chunk(b"acTL", &control));
+    let pixel = [0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01];
+    let mut sequence = 0_u32;
+    for delay in delays_cs {
+        data.extend(fctl_chunk(sequence, *delay, 100));
+        sequence += 1;
+        if sequence == 1 {
+            data.extend(png_chunk(b"IDAT", &pixel));
+        } else {
+            let mut frame = sequence.to_be_bytes().to_vec();
+            frame.extend_from_slice(&pixel);
+            data.extend(png_chunk(b"fdAT", &frame));
+            sequence += 1;
+        }
+    }
     data.extend(png_chunk(b"IEND", &[]));
     data
 }
@@ -4252,16 +4260,6 @@ pub(crate) fn synthetic_two_frame_apng_for_test() -> Vec<u8> {
 // ============================================================================
 // Enhanced Format-Specific Lossless Detection
 // ============================================================================
-
-/// Detect WebP animated compression by traversing all ANMF (animation frame)
-/// chunks.
-fn detect_webp_animation_compression(data: &[u8]) -> Result<CompressionType> {
-    if crate::image_formats::webp::detect_webp_animation_is_lossless(data)? {
-        Ok(CompressionType::Lossless)
-    } else {
-        Ok(CompressionType::Lossy)
-    }
-}
 
 /// Detect TIFF compression type — traverses ALL IFDs. Supports both standard
 /// TIFF and `BigTIFF`.
@@ -4281,7 +4279,7 @@ pub(super) fn detect_avif_compression(
     validated_static: bool,
 ) -> Result<CompressionType> {
     let data = super::modern_lossy_static::read_static_probe_input(path)?;
-    let header = crate::image_formats::avif::classify_compression(&data, path)?;
+    let (header, tiles) = crate::image_formats::avif::compression_evidence(&data, path)?;
     // A metadata-only buffer can describe chroma, but contains no frame to inspect.
     if header != CompressionType::Unknown
         || ![*b"mdat", *b"idat"]
@@ -4301,7 +4299,7 @@ pub(super) fn detect_avif_compression(
             super::format_detect::FormatKind::Avif,
         )?;
     }
-    let codec = super::avif_lossless::proven_static_compression(path, &data)?;
+    let codec = super::avif_lossless::proven_static_compression(path, &data, tiles)?;
     // The delivery scan already rehashes admitted sources. Bind a standalone
     // verdict to the bytes the external frame probes were asked to inspect too.
     if !validated_static
@@ -4318,13 +4316,7 @@ pub(super) fn detect_avif_compression(
 
 /// Detect HEIC/HEIF compression from positive codec evidence.
 fn detect_heic_compression(path: &Path) -> Result<CompressionType> {
-    crate::common_utils::validate_file_size_limit(
-        path,
-        crate::constants::IMAGE_ANALYSIS_FILE_SIZE_LIMIT,
-    )
-    .map_err(|e| ImgQualityError::AnalysisError(e.to_string()))?;
-
-    let data = std::fs::read(path)?;
+    let data = super::modern_lossy_static::read_static_probe_input(path)?;
     crate::image_heic_analysis::classify_heic_compression(&data, path)
 }
 

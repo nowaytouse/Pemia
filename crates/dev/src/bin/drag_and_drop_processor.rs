@@ -10,15 +10,13 @@ use dev::infra::drag_drop::{
     ScanRoute, acquire_global_lock, build_size_comparison_summary,
     delete_fast_img_shortest_path_output_dir, exact_fast_img_photos_cleanup_recovery,
     fast_img_cleanup_checkpoint_digest, fast_img_partial_cleanup_verified,
-    fast_img_partial_delivery_presentation, fast_img_reported_output_bytes,
-    fast_img_retained_file_names, fast_img_retained_only_verified, fast_img_session_size_metrics,
+    fast_img_partial_delivery_presentation, fast_img_retained_file_names,
+    fast_img_retained_only_verified, fast_img_session_size_metrics,
     observe_historical_fast_img_outputs, recover_fast_img_shortest_path_output_dir,
-    run_unified_verification, safety_check, scan_content, sync_non_media_files,
+    run_unified_verification, safety_check, scan_content_with_progress, sync_non_media_files,
 };
 use dev::infra::elapsed_spinner::{print_elapsed, update_terminal_title};
-use dev::infra::fastmode_paths::{
-    build_fast_img_command, build_fast_img_restore_command, fast_img_restore_output_dir_for_target,
-};
+use dev::infra::fastmode_paths::{build_fast_img_command, build_fast_img_restore_command};
 use dev::infra::process_stream::ProcessorStats;
 use dev::infra::rich_panel::{
     CompletedWithFileFailures, PipelineSummary, RuntimeDashboard, draw_banner, draw_separator,
@@ -30,12 +28,14 @@ use dev::infra::ui_tokens::pick_symbol;
 use dev::infra::watch_mode::{is_watch_trigger_ext, watch_directory_with_debounce};
 
 use dev::infra::system_checks::{
-    check_system_resources, minimum_free_disk_bytes, probe_system_snapshot,
+    check_destination_volumes, check_system_resources, minimum_free_disk_bytes,
+    needs_destination_gate, output_resource_check_dir, probe_system_snapshot,
 };
 use dev::media::scope::format_bytes;
 
 use dev::media::scope::{
-    PIPELINE_IMAGE, PIPELINE_VIDEO, classify_media_owner, extract_routed_video_paths_from_audit,
+    INVENTORY_REJECTED_PREFIX, InventoryRejection, PIPELINE_IMAGE, PIPELINE_VIDEO,
+    WORKER_FILE_REJECTED, classify_media_owner, extract_routed_video_paths_from_audit,
     report_handoff_preserve_gaps_from_paths,
 };
 use foundation::BatchErrorMode;
@@ -49,7 +49,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
-use walkdir::WalkDir;
 
 const DRAG_DROP_CHILD_ULTIMATE: bool = true;
 const DRAG_DROP_CHILD_VERBOSE: bool = true;
@@ -60,6 +59,7 @@ enum LaunchMode {
     Images,
     Videos,
     FastImg,
+    #[value(name = "audit-photos-jxl")]
     RestoreJpeg,
     FastVid,
     Collect,
@@ -91,12 +91,16 @@ struct Args {
     #[arg(long, value_name = "PATH")]
     backup: Option<PathBuf>,
 
-    #[arg(long)]
+    #[arg(long = "gui-archive", hide = true)]
     archive: bool,
 
     /// Import Fast IMG output or Fast VID originals into Photos. Local Fast VID keeps originals in place.
     #[arg(long = "shortest-path")]
     shortest_path: bool,
+
+    /// Delete source files after verified delivery.
+    #[arg(long = "delete-source")]
+    delete_source: bool,
 
     #[arg(long, conflicts_with = "no_resume")]
     retry: bool,
@@ -128,6 +132,24 @@ struct Args {
     #[arg(long, conflicts_with_all = ["dry_run", "watch"])]
     plan_json: bool,
 
+    /// Validate the GUI selection and preview its first public destination without writing.
+    #[arg(long, hide = true, requires = "plan_json", conflicts_with_all = [
+        "inspector_view", "inspect_saved_photos", "inspect_failed_inputs", "recover_photos_cleanup",
+    ])]
+    delivery_preview: bool,
+
+    /// Use the bounded report consumed by the standard native routing inspector.
+    #[arg(long, hide = true, requires = "plan_json")]
+    inspector_view: bool,
+
+    /// Explicitly inspect this saved Photos task's originals from the manual preview.
+    #[arg(long, hide = true, value_name = "SAVED_OUTPUT", requires_all = ["plan_json", "shortest_path"])]
+    inspect_saved_photos: Option<PathBuf>,
+
+    /// Check current failed sources and companions without reserving their retry.
+    #[arg(long, hide = true, requires_all = ["plan_json", "retry_failed_parent"], conflicts_with = "inspect_saved_photos")]
+    inspect_failed_inputs: bool,
+
     /// Update old Fast IMG recovery records without processing media or opening Photos.
     #[arg(long, conflicts_with_all = [
         "plan_json", "dry_run", "watch", "output", "backup", "archive", "shortest_path",
@@ -146,8 +168,8 @@ struct Args {
     #[arg(long, conflicts_with = "resume")]
     no_resume: bool,
 
-    #[arg(long)]
-    ultimate: bool,
+    #[arg(long = "gui-exploration", hide = true, require_equals = true)]
+    ultimate: Option<bool>,
 
     #[arg(long)]
     in_place: bool,
@@ -190,11 +212,11 @@ struct Args {
     #[command(flatten)]
     cache: foundation::runtime_config::cache_args::CacheArgs,
 
-    /// Permit supported image compatibility retries or repairs; separate from tool permission and batch continuation.
+    /// Advanced IMG only. Permit supported compatibility retries or repairs.
     #[arg(long, value_enum)]
     img_fallback_policy: Option<FallbackPolicy>,
 
-    /// Permit alternate image encoding/recovery tools, not repairs by itself; required analysis, decoding, metadata and verification tools remain available.
+    /// Advanced IMG only. Permit alternative encoders independently of repair permission.
     #[arg(long, value_enum)]
     img_tool_policy: Option<ToolPolicy>,
 
@@ -220,17 +242,17 @@ struct Args {
     #[arg(long, value_parser = clap::value_parser!(u8).range(0..=10))]
     img_avif_speed: Option<u8>,
 
-    /// Override image quality inference without affecting video settings.
+    /// Advanced IMG compatibility preference. Quality heuristics remain disabled.
     #[arg(long, num_args = 1, require_equals = true)]
     img_quality_heuristic: Option<bool>,
 
-    /// Permit or deny optional image database access, not database credentials.
+    /// Advanced IMG compatibility preference. Quality database lookups remain frozen.
     #[arg(long, num_args = 1, require_equals = true)]
     img_allow_database: Option<bool>,
-    /// Standard IMG only: enable the configured pure-media growth budget.
+    /// Enable the configured image growth budget.
     #[arg(long, num_args = 1, require_equals = true)]
     img_allow_size_tolerance: Option<bool>,
-    /// Standard IMG only: pure-media growth budget in bytes; does not enable tolerance.
+    /// Image growth budget in bytes. Setting a budget alone keeps growth disabled.
     #[arg(long)]
     img_size_tolerance_bytes: Option<u64>,
 
@@ -240,6 +262,12 @@ struct Args {
     /// Pin and verify the external tools used by image processing.
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     external_tool_snapshot: Option<bool>,
+    #[arg(long, num_args = 1, require_equals = true, hide = true)]
+    merge_xmp: Option<bool>,
+    #[arg(long, num_args = 1, require_equals = true, hide = true)]
+    prefer_mov: Option<bool>,
+    #[arg(long, num_args = 1, require_equals = true, hide = true)]
+    special_media: Option<bool>,
 
     /// Standard image batch policy; FastImg retains its checkpointed handling.
     #[arg(long, value_enum)]
@@ -257,11 +285,11 @@ struct Args {
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     vid_force_ms_ssim_long: Option<bool>,
 
-    /// Restrict restore-jpeg to one native Photos album UUID.
+    /// Restrict the Photos JXL audit to one native album UUID.
     #[arg(long, conflicts_with = "photos_folder_id")]
     photos_album_id: Option<String>,
 
-    /// Restrict restore-jpeg to one native Photos folder UUID.
+    /// Restrict the Photos JXL audit to one native folder UUID.
     #[arg(long, conflicts_with = "photos_album_id")]
     photos_folder_id: Option<String>,
 }
@@ -351,41 +379,34 @@ fn project_root() -> Result<PathBuf> {
     bail!("cannot locate Pemia workspace root from {}", cwd.display())
 }
 
+fn workspace_profile(project_root: &Path, executable: &Path) -> &'static str {
+    if executable
+        .parent()
+        .is_some_and(|dir| dir == project_root.join("target/debug"))
+    {
+        "debug"
+    } else {
+        "release"
+    }
+}
+
+fn worker_profile(project_root: &Path) -> &'static str {
+    std::env::current_exe().map_or("release", |exe| workspace_profile(project_root, &exe))
+}
+
 fn cli_binary(project_root: &Path, name: &str) -> PathBuf {
+    #[cfg(windows)]
+    let name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     if is_app_bundle_resource_root(project_root) {
         // When running from an app bundle, binaries are packaged alongside the
         // executable.
         project_root.join(name)
     } else {
-        // smart_build always produces release binaries, regardless of how
-        // drag_and_drop_processor was compiled
-        project_root.join("target").join("release").join(name)
+        project_root
+            .join("target")
+            .join(worker_profile(project_root))
+            .join(name)
     }
-}
-
-fn du_size_recursive(path: &Path) -> Result<u64> {
-    let mut total: u64 = 0;
-    if path.is_dir() {
-        for entry in WalkDir::new(path) {
-            match entry {
-                Ok(e) => {
-                    if e.path().is_file() {
-                        match e.metadata() {
-                            Ok(meta) => total += meta.len(),
-                            Err(err) => eprintln!(
-                                "[DRAG] du metadata failed ({}): {err}",
-                                e.path().display()
-                            ),
-                        }
-                    }
-                }
-                Err(err) => eprintln!("[DRAG] du walk failed under {}: {err}", path.display()),
-            }
-        }
-    } else if path.is_file() {
-        total = path.metadata()?.len();
-    }
-    Ok(total)
 }
 
 fn adjacent_output(input: &Path, suffix: &str) -> PathBuf {
@@ -562,32 +583,21 @@ fn verify_database_mandatory(project_root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Trigger `smart_build` if a required release binary is absent.
-fn smart_build_command(project_root: &Path, needs_img: bool, needs_vid: bool) -> Command {
-    let smart_build_bin = cli_binary(project_root, "smart_build");
-    let mut command = if smart_build_bin.is_file() {
-        Command::new(smart_build_bin)
-    } else {
-        let mut cargo = Command::new("cargo");
-        cargo.args([
-            "run",
-            "--release",
-            "--locked",
-            "-p",
-            "dev",
-            "--bin",
-            "smart_build",
-            "--",
-        ]);
-        cargo
-    };
-
-    // Tool launch should stay incremental and must never refresh dependencies.
-    command.args(["--rust-only", "--verify"]);
-    if needs_img && !needs_vid {
-        command.arg("--img");
-    } else if needs_vid && !needs_img {
-        command.arg("--vid");
+/// Only development checkouts can rebuild missing workers. Never touch the installed app.
+fn worker_build_command(project_root: &Path, needs_img: bool, needs_vid: bool) -> Command {
+    let mut command = Command::new("cargo");
+    command.arg("build");
+    if worker_profile(project_root) == "release" {
+        command.arg("--release");
+    }
+    command
+        .args(["--locked", "--target-dir"])
+        .arg(project_root.join("target"))
+        .args(["-p", "dev", "--bin", "verify"]);
+    for (needed, name) in [(needs_img, "img"), (needs_vid, "vid")] {
+        if needed {
+            command.args(["-p", name, "--bin", name]);
+        }
     }
     command
 }
@@ -627,33 +637,33 @@ fn ensure_tools_ready(project_root: &Path, mode: &LaunchMode) -> Result<()> {
     }
 
     eprintln!(
-        "{} Required release binary is missing; running smart_build…",
+        "{} Required worker is missing; running cargo build…",
         pick_symbol("⚙️", "[BUILD]")
     );
 
-    let status = smart_build_command(project_root, needs_img, needs_vid)
+    let status = worker_build_command(project_root, needs_img, needs_vid)
         .current_dir(project_root)
         .status()
-        .context("run smart_build")?;
+        .context("run cargo build")?;
     if !status.success() {
-        bail!("smart_build failed — check the logs and retry");
+        bail!("cargo build failed — check the logs and retry");
     }
 
     if needs_img && !img_bin.is_file() {
         bail!(
-            "smart_build completed but img binary is still missing: {}",
+            "cargo build completed but img binary is still missing: {}",
             img_bin.display()
         );
     }
     if needs_vid && !vid_bin.is_file() {
         bail!(
-            "smart_build completed but vid binary is still missing: {}",
+            "cargo build completed but vid binary is still missing: {}",
             vid_bin.display()
         );
     }
     if !verify_bin.is_file() {
         bail!(
-            "smart_build completed but verify binary is still missing: {}",
+            "cargo build completed but verify binary is still missing: {}",
             verify_bin.display()
         );
     }
@@ -689,6 +699,13 @@ const fn mode_uses_external_tool_snapshot(mode: &LaunchMode) -> bool {
 }
 
 impl Args {
+    const fn has_advanced_img_overrides(&self) -> bool {
+        self.img_fallback_policy.is_some()
+            || self.img_tool_policy.is_some()
+            || self.img_quality_heuristic.is_some()
+            || self.img_allow_database.is_some()
+    }
+
     fn uses_checkpoint(&self) -> bool {
         self.mode == LaunchMode::FastImg || (self.mode == LaunchMode::FastVid && self.shortest_path)
     }
@@ -706,7 +723,133 @@ impl Args {
     }
 }
 
+fn validate_photos_route(args: &Args) -> Result<()> {
+    anyhow::ensure!(
+        !args.shortest_path || matches!(args.mode, LaunchMode::FastImg | LaunchMode::FastVid),
+        "PEMIA_DELIVERY_MISMATCH: requested Photos import on a route without a Photos worker"
+    );
+    foundation::delivery_codec_strategy::check_photos_intent(
+        args.shortest_path || advanced_photos_requested(),
+    )
+}
+
 fn validate_media_options(args: &Args) -> Result<()> {
+    validate_photos_route(args)?;
+    let advanced = mode_uses_standard_pipeline(&args.mode)
+        && processing_filter(args) != ProcessingFilter::Both;
+    if let Some(value) = std::env::var_os("PEMIA_ADVANCED_VID_REPAIR") {
+        anyhow::ensure!(
+            advanced
+                && processing_filter(args) == ProcessingFilter::VideosOnly
+                && (value == "0"
+                    || (value == "1" && foundation::runtime_config::advanced_vid_repair())),
+            "Lossless video repair requires VID with regular scope included"
+        );
+    }
+    if let Some(value) = std::env::var_os("PEMIA_LOSSLESS_REPAIR") {
+        anyhow::ensure!(
+            (value == "0" || (value == "1" && foundation::runtime_config::lossless_repair()))
+                && ((args.mode == LaunchMode::FastImg
+                    && matches!(args.delivery_strategy(), None | Some("jxl")))
+                    || (advanced && processing_filter(args) == ProcessingFilter::ImagesOnly)),
+            "Lossless image repair requires IMG with regular scope included"
+        );
+    }
+    if std::env::var_os("PEMIA_REGULAR_VID_ONLY").is_some() {
+        anyhow::ensure!(
+            foundation::runtime_config::regular_vid_only()
+                && foundation::runtime_config::advanced_vid_repair()
+                && advanced
+                && processing_filter(args) == ProcessingFilter::VideosOnly
+                && !foundation::delivery_codec_strategy::advanced_allows_lossy()
+                && args.vid_codec != Some(VidCodec::Av1)
+                && !args.force
+                && !args.watch,
+            "Regular VID recovery requires a lossless Apple VID request"
+        );
+    }
+    for name in [
+        "PEMIA_ADVANCED_ALLOW_LOSSY",
+        "PEMIA_ADVANCED_MERGE_XMP",
+        "PEMIA_ADVANCED_PREFER_MOV",
+        "PEMIA_ADVANCED_SPECIAL_MEDIA",
+        "PEMIA_ADVANCED_AV1",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            anyhow::ensure!(
+                advanced && (value == "0" || value == "1"),
+                "Invalid or out-of-scope advanced setting: {name}"
+            );
+            if name == "PEMIA_ADVANCED_AV1" {
+                anyhow::ensure!(
+                    (value == "1") == (args.vid_codec == Some(VidCodec::Av1)),
+                    "Advanced delivery policy differs from the selected video codec"
+                );
+            }
+        }
+    }
+    anyhow::ensure!(
+        !args.delete_source || !foundation::delivery_codec_strategy::advanced_allows_lossy(),
+        "Lossy processing requires keeping source files"
+    );
+    if std::env::var_os(foundation::video_explorer::VideoQualityLimits::KEY).is_some() {
+        anyhow::ensure!(
+            advanced
+                && processing_filter(args) == ProcessingFilter::VideosOnly
+                && foundation::delivery_codec_strategy::advanced_allows_lossy(),
+            "Video quality limits require advanced VID with lossy processing enabled"
+        );
+        foundation::video_explorer::VideoQualityLimits::current()?;
+    }
+    if let Some(value) = std::env::var_os("PEMIA_ADVANCED_EXCLUDE_REGULAR") {
+        anyhow::ensure!(
+            value == "1" && advanced,
+            "Regular scope exclusion requires advanced IMG or VID"
+        );
+        foundation::delivery_codec_strategy::check_advanced_overwrite(args.force, args.in_place)?;
+    }
+    if let Some(value) = std::env::var_os("PEMIA_VID_VERYSLOW") {
+        anyhow::ensure!(
+            value == "1"
+                && ((args.mode == LaunchMode::FastVid
+                    && args.delivery_strategy() == Some("apple-vid"))
+                    || (advanced
+                        && processing_filter(args) == ProcessingFilter::VideosOnly
+                        && args.vid_codec == Some(VidCodec::Hevc))),
+            "The veryslow preset requires a lossless HEVC route"
+        );
+    }
+    anyhow::ensure!(
+        args.special_media.is_none()
+            || (args.mode == LaunchMode::FastImg
+                && matches!(args.delivery_strategy(), None | Some("jxl")))
+            || (args.mode == LaunchMode::FastVid && args.delivery_strategy() == Some("apple-vid")),
+        "Special media processing requires regular JXL or Apple VID"
+    );
+    anyhow::ensure!(
+        args.prefer_mov.is_none()
+            || (args.mode == LaunchMode::FastVid && args.delivery_strategy() == Some("apple-vid")),
+        "MOV preference requires regular Apple VID"
+    );
+    anyhow::ensure!(
+        args.merge_xmp.is_none()
+            || (args.mode == LaunchMode::FastImg
+                && matches!(args.delivery_strategy(), None | Some("jxl")))
+            || (args.mode == LaunchMode::FastVid
+                && args.shortest_path
+                && args.delivery_strategy() != Some("distribution-vid")),
+        "XMP merging applies to regular IMG JXL and VID Photos originals"
+    );
+    if advanced_photos_requested() {
+        anyhow::ensure!(
+            mode_uses_standard_pipeline(&args.mode)
+                && processing_filter(args) != ProcessingFilter::Both
+                && args.inputs.len() == 1
+                && !args.in_place
+                && !args.shortest_path,
+            "advanced Photos requires one selection and either advanced IMG or advanced VID"
+        );
+    }
     if args.mode == LaunchMode::FastVid {
         anyhow::ensure!(
             args.inputs.len() == 1,
@@ -720,9 +863,9 @@ fn validate_media_options(args: &Args) -> Result<()> {
                 && !args.in_place
                 && !args.force
                 && !args.images_only
-                && !args.ultimate
+                && !args.ultimate.unwrap_or(false)
                 && !args.watch,
-            "Fast VID requires a GIF or HEVC MOV strategy and does not accept conversion, watch or in-place switches"
+            "Fast VID requires a GIF or HEVC hvc1 (MOV/MP4) strategy and does not accept conversion, watch or in-place switches"
         );
         anyhow::ensure!(
             args.strategy.as_deref() != Some("distribution-vid") || !args.shortest_path,
@@ -734,14 +877,17 @@ fn validate_media_options(args: &Args) -> Result<()> {
                     && !args.retry
                     && !args.resume
                     && !args.retry_failed
-                    && !args.recover_photos_cleanup),
+                    && (!args.delete_source
+                        || foundation::delivery_codec_strategy::RegularLocalDestination::requested(
+                        )?
+                        .is_some()) && !args.recover_photos_cleanup),
             "local original inspection retains originals in place; output and recovery options require --shortest-path"
         );
     }
     if args.mode == LaunchMode::FastImg {
         anyhow::ensure!(
             matches!(args.strategy.as_deref(), None | Some("jxl" | "avif")),
-            "Fast IMG requires JXL or AVIF; GIF and HEVC MOV originals use Fast VID"
+            "Fast IMG requires JXL or AVIF; GIF and HEVC hvc1 (MOV/MP4) originals use Fast VID"
         );
     }
     if args.recover_photos_cleanup {
@@ -820,11 +966,6 @@ fn validate_media_options(args: &Args) -> Result<()> {
     }
     .cli_arguments()?;
     anyhow::ensure!(
-        (args.img_allow_size_tolerance.is_none() && args.img_size_tolerance_bytes.is_none())
-            || matches!(args.mode, LaunchMode::Auto | LaunchMode::Images),
-        "image size tolerance requires --mode auto or images; Fast IMG is unchanged"
-    );
-    anyhow::ensure!(
         args.cache.is_empty()
             || matches!(
                 args.mode,
@@ -837,7 +978,9 @@ fn validate_media_options(args: &Args) -> Result<()> {
         "cache policy settings require media processing mode"
     );
     anyhow::ensure!(
-        args.photos.cli_arguments().is_empty() || args.uses_checkpoint(),
+        args.photos.cli_arguments().is_empty()
+            || args.uses_checkpoint()
+            || advanced_photos_requested(),
         "Photos import settings require --mode fast-img or --mode fast-vid --shortest-path"
     );
     anyhow::ensure!(
@@ -845,8 +988,7 @@ fn validate_media_options(args: &Args) -> Result<()> {
         "external tool pinning applies to IMG, Fast IMG, and JPEG restoration"
     );
     let image_options = args.img_config.is_some()
-        || args.img_fallback_policy.is_some()
-        || args.img_tool_policy.is_some()
+        || args.has_advanced_img_overrides()
         || args.img_jpeg_effort.is_some()
         || args.img_jpeg_effort_search.is_some()
         || args.img_jxl_distance.is_some()
@@ -854,8 +996,8 @@ fn validate_media_options(args: &Args) -> Result<()> {
         || args.img_jxl_effort_search.is_some()
         || args.img_quality_search.is_some()
         || args.img_avif_speed.is_some()
-        || args.img_quality_heuristic.is_some()
-        || args.img_allow_database.is_some()
+        || args.img_allow_size_tolerance.is_some()
+        || args.img_size_tolerance_bytes.is_some()
         || args.img_error_mode.is_some();
     anyhow::ensure!(
         !image_options
@@ -921,20 +1063,11 @@ fn reconcile_scheduled_worker_inventory(
         return Ok(());
     }
     let expected = command.sources.len();
-    let accounted = stats
-        .checked_total()
-        .zip(stats.unprocessed)
-        .filter(|_| stats.reported.iter().all(|reported| *reported) && !stats.unprocessed_invalid)
-        .and_then(|(processed, pending)| processed.checked_add(pending));
+    let accounted = stats.inventory_total();
     if accounted == Some(expected) {
         return Ok(());
     }
-    *stats = ProcessorStats {
-        exit_code: stats.exit_code,
-        unprocessed_invalid: true,
-        converted_bytes_invalid: true,
-        ..ProcessorStats::default()
-    };
+    stats.invalidate_inventory();
     match accounted {
         Some(count) => bail!(
             "{} worker reported {count} file outcomes for {expected} admitted file(s)",
@@ -986,27 +1119,40 @@ impl ResultMedia {
 }
 
 fn run_scheduled_workers(
-    commands: Vec<LaunchCommand>,
+    commands: impl IntoIterator<Item = LaunchCommand>,
     args: &Args,
     session: Option<&AppSession>,
     started: Instant,
     error_mode: BatchErrorMode,
     (image_error_mode, video_error_mode): (BatchErrorMode, BatchErrorMode),
     summary: &mut PipelineSummary,
-) -> Result<Option<anyhow::Error>> {
+    progress: Option<(&foundation::progress::FileStageProgress, &mut u64)>,
+) -> Result<(Option<anyhow::Error>, bool)> {
     let dry_run = args.dry_run;
+    let mut reported_conversion = false;
     let mut first_error = None;
+    let mut progress = progress;
     for command in commands {
         update_terminal_title(started.elapsed());
         let media = ResultMedia::for_command(&args.mode, &command);
         draw_separator(&command_phase_label(&command.program, media));
-        let pipeline = command.pipeline_label();
+        // Regular VID shares the img executable. Report the requested media here.
+        let pipeline = match media {
+            Some(ResultMedia::Vid) => "VID",
+            _ => command.pipeline_label(),
+        };
         let command_error_mode = match pipeline {
             "IMG" => image_error_mode,
             "VID" => video_error_mode,
             _ => error_mode,
         };
-        match command.run_collecting(dry_run, session.map(|s| s as &dyn WorkerSession), false) {
+        let result =
+            command.run_collecting(dry_run, session.map(|s| s as &dyn WorkerSession), false);
+        if let Some((reporter, completed)) = progress.as_mut() {
+            **completed += 1;
+            reporter.set(**completed);
+        }
+        match result {
             Ok(mut stats) => {
                 let inventory = if dry_run {
                     Ok(())
@@ -1016,8 +1162,24 @@ fn run_scheduled_workers(
                 print_batch_result(media, &stats, dry_run);
                 let child_exit_code = stats.exit_code;
                 let child_failed = stats.failed;
+                let child_reported_conversion =
+                    media.is_some() && stats.counts_complete() && stats.succeeded > 0;
                 let child_counts_complete = stats.counts_complete();
                 let child_pending = stats.unprocessed;
+                let isolated_failure = stats.stop
+                    == dev::infra::process_stream::WorkerStop::RecoverableFile
+                    && child_exit_code == 1
+                    && child_failed == 1
+                    && child_pending == Some(0)
+                    && command.sources.len() == 1
+                    && command.args.first().is_some_and(|a| a == "run")
+                    && media.is_some()
+                    && !dry_run
+                    && !args.in_place
+                    && mode_uses_standard_pipeline(&args.mode)
+                    && !args.resume
+                    && !args.retry
+                    && !args.retry_failed;
                 // Local GIF counts are emitted only after every file and the input directory
                 // have been rechecked. A crash or early return has no complete terminal counts.
                 let completed_gif_inspection = !dry_run
@@ -1035,15 +1197,13 @@ fn run_scheduled_workers(
                     summary.vid = stats;
                 }
                 inventory?;
+                reported_conversion |= child_reported_conversion;
                 if !dry_run
                     && media.is_some()
                     && command.args.first().is_some_and(|action| action == "run")
                     && child_pending.is_some_and(|pending| pending > 0)
                 {
-                    bail!(
-                        "{} command left files unprocessed",
-                        command.pipeline_label()
-                    );
+                    bail!("{pipeline} command left files unprocessed");
                 }
                 if child_result_needs_error(
                     dry_run,
@@ -1055,16 +1215,11 @@ fn run_scheduled_workers(
                         CompletedWithFileFailures::LocalGifInspection(child_failed).into()
                     } else if child_counts_complete {
                         anyhow::anyhow!(
-                            "{} command exited with code {} and reported {} failed file(s)",
-                            command.pipeline_label(),
-                            child_exit_code,
-                            child_failed
+                            "One {pipeline} worker exited with code {child_exit_code} and reported {child_failed} failed file(s)"
                         )
                     } else {
                         anyhow::anyhow!(
-                            "{} command exited with code {}; final file counts are incomplete or invalid",
-                            command.pipeline_label(),
-                            child_exit_code
+                            "{pipeline} command exited with code {child_exit_code}; final file counts are incomplete or invalid"
                         )
                     };
                     if !child_counts_complete
@@ -1075,6 +1230,23 @@ fn run_scheduled_workers(
                         )
                     {
                         return Err(err);
+                    }
+                    // Only after exact inventory reconciliation and the fail-fast check.
+                    // Photos excludes these paths. Local delivery still runs strict directory
+                    // verification and requires current-run success proofs before cleanup.
+                    if isolated_failure {
+                        command.verify_rejected_input()?;
+                        let source = &command.sources[0];
+                        let path = source
+                            .path()
+                            .to_str()
+                            .context("non-UTF-8 rejected input")?
+                            .to_owned();
+                        summary.failed_file_names.push(path.clone());
+                        summary
+                            .inventory_failures
+                            .insert(path, WORKER_FILE_REJECTED);
+                        continue;
                     }
                     if first_error.is_none() {
                         first_error = Some(err);
@@ -1096,12 +1268,49 @@ fn run_scheduled_workers(
                 if err.is::<WorkerAdmissionStopped>() {
                     return Err(err);
                 }
+                if err.is::<dev::app::worker::FileAdmissionRejected>()
+                    && let Some(media) = media
+                {
+                    let stats = ProcessorStats::prelaunch_rejection();
+                    print_batch_result(Some(media), &stats, dry_run);
+                    media.record(summary, &stats);
+                    let input = command.sources[0].path();
+                    // A known ambiguous inventory entry never spawned a worker or
+                    // contributed an output. Keep it out of other files' delivery.
+                    if !command_error_mode.is_fail_fast()
+                        && err
+                            .downcast_ref::<foundation::UnifiedError>()
+                            .is_some_and(foundation::UnifiedError::is_recoverable)
+                        && command
+                            .args
+                            .windows(2)
+                            .any(|pair| pair[0] == "--planned-xmp" && pair[1] == r#""ambiguous""#)
+                        && command.sources[0].verify_unchanged().is_ok()
+                    {
+                        let path = input.display().to_string();
+                        summary.failed_file_names.push(path.clone());
+                        summary.inventory_failures.insert(path, "xmp_ambiguous");
+                        eprintln!(
+                            "[FAIL] XMP matching was ambiguous during inventory. Source and sidecars retained."
+                        );
+                        continue;
+                    }
+                    let detail = format!("{}: {err:#}", input.display());
+                    eprintln!("[FAIL] {detail}");
+                    summary.failed_file_names.push(detail);
+                    if command_error_mode.is_fail_fast() {
+                        return Err(err);
+                    }
+                    first_error.get_or_insert(err);
+                    continue;
+                }
                 print_batch_launch_error(media, dry_run);
                 if let Some(media) = media {
                     media.record(
                         summary,
                         &ProcessorStats {
-                            exit_code: 2,
+                            // A launch/stream error carries no observed process status.
+                            exit_code: -1,
                             ..ProcessorStats::default()
                         },
                     );
@@ -1119,7 +1328,7 @@ fn run_scheduled_workers(
             }
         }
     }
-    Ok(first_error)
+    Ok((first_error, reported_conversion))
 }
 
 fn child_failure_should_abort(mode: BatchErrorMode, exit_code: i32, failed: usize) -> bool {
@@ -1138,10 +1347,10 @@ fn child_result_needs_error(
 }
 
 fn routing_fail_fast(args: &Args, image: BatchErrorMode, video: BatchErrorMode) -> bool {
-    match args.mode {
-        LaunchMode::Videos => video.is_fail_fast(),
-        LaunchMode::Auto => image.is_fail_fast() && video.is_fail_fast(),
-        _ => image.is_fail_fast(),
+    match processing_filter(args) {
+        ProcessingFilter::VideosOnly => video.is_fail_fast(),
+        ProcessingFilter::ImagesOnly => image.is_fail_fast(),
+        ProcessingFilter::Both => image.is_fail_fast() && video.is_fail_fast(),
     }
 }
 
@@ -1151,6 +1360,20 @@ fn batch_result_line(media: &str, stats: &ProcessorStats) -> String {
         .as_object_mut()
         .expect("processor history counts object");
     payload.remove("active");
+    if stats.only_prelaunch_rejections {
+        payload.insert(
+            "admission".to_owned(),
+            serde_json::json!(if stats.failed == 1
+                && stats.ignored == 0
+                && stats.skipped == 0
+                && stats.succeeded == 0
+            {
+                "rejected_before_spawn"
+            } else {
+                "inventory"
+            }),
+        );
+    }
     payload.insert("schema_version".to_owned(), serde_json::json!(1));
     payload.insert("media".to_owned(), serde_json::json!(media));
     format!("MFB_BATCH_RESULT={counts}")
@@ -1187,6 +1410,44 @@ impl std::fmt::Display for FastImgPartialDelivery {
 }
 impl std::error::Error for FastImgPartialDelivery {}
 
+/// Keep the persisted worker-exit text readable by existing history readers.
+#[derive(Debug)]
+struct RequestedVerificationDeferral;
+
+impl std::fmt::Display for RequestedVerificationDeferral {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("fast-img exited with code 2")
+    }
+}
+
+impl std::error::Error for RequestedVerificationDeferral {}
+
+impl RequestedVerificationDeferral {
+    fn from_receipt(
+        report: &serde_json::Value,
+        stats: &ProcessorStats,
+        source: &Path,
+        output: &Path,
+    ) -> Option<Self> {
+        let pending = u64::try_from(stats.unprocessed?).ok()?;
+        (stats.exit_code == 2
+            && stats.failed == 0
+            && stats.counts_complete()
+            && pending > 0
+            && (report["verification_deferred"] == true
+                || report["original_verification_deferred"] == true)
+            && report.get("failed_source_verification_error")?.is_null()
+            && report.get("photos_quarantine_blocked")?.is_null()
+            && report.get("retention_unknown_reason")?.is_null()
+            && report["source_retained"]
+                .as_u64()
+                .is_some_and(|count| count >= pending)
+            && report["source_directory"].as_str().map(Path::new) == Some(source)
+            && report["output_directory"].as_str().map(Path::new) == Some(output))
+        .then_some(Self)
+    }
+}
+
 fn print_batch_result(media: Option<ResultMedia>, stats: &ProcessorStats, dry_run: bool) {
     if !dry_run && let Some(media) = media {
         println!("{}", batch_result_line(media.key(), stats));
@@ -1216,12 +1477,119 @@ fn adjacent_output_dir(args: &Args) -> PathBuf {
     })
 }
 
+fn advanced_photos_requested() -> bool {
+    std::env::var_os("PEMIA_ADVANCED_PHOTOS").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+fn advanced_source_root(input: &Path) -> Result<PathBuf> {
+    let input = input.canonicalize()?;
+    if input.is_dir() {
+        Ok(input)
+    } else {
+        Ok(input
+            .parent()
+            .context("selected file has no parent")?
+            .to_owned())
+    }
+}
+
+/// Inspect generations without creating private state. The execution step reserves the
+/// chosen destination and verifies the checkpoint under an output lock.
+fn advanced_photos_output(input: &Path, filter: ProcessingFilter, resume: bool) -> Result<PathBuf> {
+    let input = input.canonicalize()?;
+    let private = foundation::pipeline::verification::photos_working_copy_base(&input)?;
+    let directory = private
+        .parent()
+        .context("missing private working directory")?;
+    let kind = match filter {
+        ProcessingFilter::ImagesOnly => "img",
+        ProcessingFilter::VideosOnly => "vid",
+        _ => bail!("advanced Photos requires a single media type"),
+    };
+    let key = blake3::hash(input.as_os_str().as_encoded_bytes()).to_hex();
+    let scope = if foundation::delivery_codec_strategy::exclude_regular() {
+        "exclusive-"
+    } else {
+        ""
+    };
+    let policy = foundation::delivery_codec_strategy::advanced_regular_policy();
+    let fingerprint = blake3::hash(&serde_json::to_vec(&policy)?);
+    let prefix = format!("advanced-{kind}-{scope}{fingerprint}-{key}-");
+    let mut latest = 0u64;
+    match fs::read_dir(directory) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name();
+                let Some(suffix) = name.to_str().and_then(|n| n.strip_prefix(&prefix)) else {
+                    continue;
+                };
+                let generation: u64 = suffix
+                    .parse()
+                    .context("invalid private delivery generation")?;
+                anyhow::ensure!(
+                    generation.to_string() == suffix
+                        && generation != 0
+                        && entry.file_type()?.is_dir(),
+                    "invalid private delivery directory"
+                );
+                latest = latest.max(generation);
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let generation = if resume {
+        anyhow::ensure!(
+            latest > 0,
+            "no saved advanced Photos delivery matches this selection, scope and processing policy. Restore the previous settings or start a new task"
+        );
+        latest
+    } else {
+        latest
+            .checked_add(1)
+            .context("too many private delivery generations")?
+    };
+    Ok(directory.join(format!("{prefix}{generation}")))
+}
+
+fn advanced_adjacent_output(args: &Args, input: &Path, destination: &Path) -> Result<PathBuf> {
+    if args.delete_source && (args.resume || args.retry) {
+        let worker = match processing_filter(args) {
+            ProcessingFilter::ImagesOnly => "IMG",
+            ProcessingFilter::VideosOnly => "VID",
+            ProcessingFilter::Both => bail!("Resume local cleanup with a single media type"),
+        };
+        return foundation::advanced_local_delete::resume_output(
+            input,
+            &adjacent_output(destination, "optimized"),
+            worker,
+        );
+    }
+    Ok(unique_adjacent_output(destination, "optimized"))
+}
+
 fn bind_processing_output(args: &Args) -> Result<Args> {
     let mut bound = args.clone();
+    if advanced_photos_requested() {
+        let [input] = args.inputs.as_slice() else {
+            bail!("select one input per advanced Photos task")
+        };
+        anyhow::ensure!(
+            !args.in_place && !args.shortest_path && !args.watch && args.output.is_none(),
+            "advanced Photos manages its own private destination"
+        );
+        bound.output = Some(advanced_photos_output(
+            input,
+            processing_filter(args),
+            args.resume || args.retry,
+        )?);
+        return Ok(bound);
+    }
     if args.mode == LaunchMode::RestoreJpeg {
         anyhow::ensure!(
             args.inputs.len() == 1,
-            "restore-jpeg requires exactly one input; multiple inputs are not supported"
+            "Photos JXL audit requires exactly one input; multiple inputs are not supported"
         );
         bound.output =
             resolve_restore_jpeg_launch_output(&args.inputs[0], args.output.as_deref())?.0;
@@ -1230,9 +1598,12 @@ fn bind_processing_output(args: &Args) -> Result<Args> {
         && args.inputs.len() == 1
         && !args.in_place
         && args.output.is_none()
-        && fs::metadata(&args.inputs[0])
-            .with_context(|| format!("inspect input {}", args.inputs[0].display()))?
-            .is_dir()
+        && (args.delete_source
+            || foundation::runtime_config::advanced_vid_repair()
+            || std::env::var_os("PEMIA_OUTPUT_NEXT_TO_SOURCE").is_some()
+            || fs::metadata(&args.inputs[0])
+                .with_context(|| format!("inspect input {}", args.inputs[0].display()))?
+                .is_dir())
     {
         // All workers, verification and history must share the same chosen directory.
         let base = foundation::pipeline::verification::local_delivery_output_base(&args.inputs[0])?;
@@ -1240,12 +1611,107 @@ fn bind_processing_output(args: &Args) -> Result<Args> {
         let source_name = args.inputs[0]
             .file_name()
             .context("select a named source directory")?;
-        bound.output = Some(unique_adjacent_output(
+        bound.output = Some(advanced_adjacent_output(
+            args,
+            &args.inputs[0],
             &parent.join(source_name),
-            "optimized",
-        ));
+        )?);
     }
     Ok(bound)
+}
+
+// Entries already in the set are pairwise non-overlapping.
+fn overlapping_path<'a>(paths: &'a BTreeSet<PathBuf>, path: &Path) -> Option<&'a PathBuf> {
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+    let previous = paths
+        .range::<Path, _>((Unbounded, Included(path)))
+        .next_back();
+    if let Some(previous) = previous
+        && path.starts_with(previous)
+    {
+        return Some(previous);
+    }
+    paths
+        .range::<Path, _>((Excluded(path), Unbounded))
+        .next()
+        .filter(|next| next.starts_with(path))
+}
+
+fn checked_input_paths(selections: &[PathBuf]) -> Result<BTreeSet<PathBuf>> {
+    let inputs = selections
+        .iter()
+        .map(|input| {
+            anyhow::ensure!(
+                input.to_str().is_some(),
+                "input path is not UTF-8: {}",
+                input.display()
+            );
+            safety_check(input)?;
+            fs::canonicalize(input).with_context(|| format!("inspect input {}", input.display()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut input_paths = BTreeSet::new();
+    #[cfg(any(unix, windows))]
+    let mut identities = BTreeSet::new();
+    for input in &inputs {
+        let metadata = fs::metadata(input)?;
+        anyhow::ensure!(
+            metadata.is_dir() || metadata.is_file(),
+            "input is not a regular file or directory: {}",
+            input.display()
+        );
+        #[cfg(any(unix, windows))]
+        if inputs.len() > 1 {
+            #[cfg(unix)]
+            let identity = {
+                use std::os::unix::fs::MetadataExt;
+                (metadata.dev(), metadata.ino())
+            };
+            #[cfg(windows)]
+            let identity = dev::infra::system_checks::entry_identity(input)?;
+            anyhow::ensure!(
+                identities.insert(identity),
+                "duplicate or overlapping inputs refer to the same file"
+            );
+        }
+        anyhow::ensure!(
+            input.to_str().is_some(),
+            "input path is not UTF-8: {}",
+            input.display()
+        );
+        if let Some(other) = overlapping_path(&input_paths, input) {
+            bail!(
+                "duplicate or overlapping inputs: {} and {}",
+                other.display(),
+                input.display()
+            );
+        }
+        input_paths.insert(input.clone());
+    }
+    Ok(input_paths)
+}
+
+fn check_output_path(
+    inputs: &BTreeSet<PathBuf>,
+    outputs: &mut BTreeSet<PathBuf>,
+    resolved: &Path,
+) -> Result<()> {
+    if let Some(source) = overlapping_path(inputs, resolved) {
+        bail!(
+            "output overlaps an input: {} and {}",
+            resolved.display(),
+            source.display()
+        );
+    }
+    if let Some(previous) = overlapping_path(outputs, resolved) {
+        bail!(
+            "overlapping outputs: {} and {}",
+            previous.display(),
+            resolved.display()
+        );
+    }
+    outputs.insert(resolved.to_owned());
+    Ok(())
 }
 
 fn standard_input_plans(args: &Args) -> Result<Vec<Args>> {
@@ -1273,39 +1739,14 @@ fn standard_input_plans(args: &Args) -> Result<Vec<Args>> {
         !args.in_place || args.output.is_none(),
         "--in-place cannot be combined with --output for multiple inputs"
     );
-    let inputs = args
-        .inputs
-        .iter()
-        .map(|input| {
-            anyhow::ensure!(
-                input.to_str().is_some(),
-                "input path is not UTF-8: {}",
-                input.display()
-            );
-            safety_check(input)?;
-            fs::canonicalize(input).with_context(|| format!("inspect input {}", input.display()))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    for (index, input) in inputs.iter().enumerate() {
-        anyhow::ensure!(
-            input.to_str().is_some(),
-            "input path is not UTF-8: {}",
-            input.display()
-        );
-        for other in &inputs[..index] {
-            anyhow::ensure!(
-                !input.starts_with(other) && !other.starts_with(input),
-                "duplicate or overlapping inputs: {} and {}",
-                other.display(),
-                input.display()
-            );
-        }
-    }
+    let input_paths = checked_input_paths(&args.inputs)?;
     let mut plans: Vec<Args> = Vec::new();
     let mut outputs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut template = args.clone();
+    template.inputs.clear();
     for (index, input) in args.inputs.iter().enumerate() {
-        let mut planned = args.clone();
-        planned.inputs = vec![std::path::absolute(input)?];
+        let mut planned = template.clone();
+        planned.inputs.push(std::path::absolute(input)?);
         if !args.in_place {
             let output = if let Some(root) = &args.output {
                 let name = input
@@ -1317,35 +1758,13 @@ fn standard_input_plans(args: &Args) -> Result<Vec<Args>> {
                     index.checked_add(1).context("input index overflow")?
                 ))
             } else {
-                unique_adjacent_output(input, "optimized")
+                advanced_adjacent_output(args, input, input)?
             };
             let output = std::path::absolute(output)?;
             let resolved = resolve_planned_output(&output)?;
-            for source in &inputs {
-                anyhow::ensure!(
-                    !resolved.starts_with(source) && !source.starts_with(&resolved),
-                    "output overlaps an input: {} and {}",
-                    output.display(),
-                    source.display()
-                );
-            }
-            for previous in &outputs {
-                anyhow::ensure!(
-                    !resolved.starts_with(previous) && !previous.starts_with(&resolved),
-                    "overlapping outputs: {} and {}",
-                    previous.display(),
-                    resolved.display()
-                );
-            }
-            outputs.insert(resolved.clone());
+            check_output_path(&input_paths, &mut outputs, &resolved)?;
             planned.output = Some(resolved);
         }
-        let metadata = fs::metadata(&inputs[index])?;
-        anyhow::ensure!(
-            metadata.is_dir() || metadata.is_file(),
-            "input is not a regular file or directory: {}",
-            input.display()
-        );
         plans.push(planned);
     }
     Ok(plans)
@@ -1366,19 +1785,61 @@ fn resolve_planned_output(output: &Path) -> Result<PathBuf> {
     Ok(fs::canonicalize(&existing)?.join(suffix))
 }
 
-fn scan_standard_inputs(plans: &[Args], session: Option<&AppSession>) -> Result<Vec<ContentScan>> {
-    plans
+fn scan_standard_inputs(
+    plans: &[Args],
+    session: Option<&AppSession>,
+    fail_fast: bool,
+) -> Result<Vec<ContentScan>> {
+    if plans.is_empty() {
+        return Ok(Vec::new());
+    }
+    let total = u64::try_from(plans.len()).context("input count overflow")?;
+    if let Some(session) = session {
+        session.append_line(
+            session.session_log(),
+            &format!("STANDARD_INPUT_INVENTORY start completed=0/{total} complete=false"),
+        )?;
+    }
+    let progress = foundation::progress::FileStageProgress::new(
+        total,
+        foundation::progress::FileProgressStage::StandardInputInventory,
+    );
+    let mut completed = 0u64;
+    let result: Result<Vec<ContentScan>> = plans
         .iter()
         .enumerate()
         .map(|(index, args)| {
             let scoped = input_audit_session(session, index, plans.len());
-            scan_content(
+            let scan = scan_content_with_progress(
                 args.inputs.first().context("input required")?,
                 processing_filter(args),
                 scoped.as_ref().map(|s| s.session_audit()),
-            )
+                fail_fast,
+                || progress.inspected_file(),
+            )?;
+            completed += 1;
+            progress.set(completed);
+            Ok(scan)
         })
-        .collect()
+        .collect();
+    progress.finish();
+    let log_result = session.map_or(Ok(()), |session| {
+        session.append_line(
+            session.session_log(),
+            &format!(
+                "STANDARD_INPUT_INVENTORY end completed={completed}/{total} complete={}",
+                result.is_ok()
+            ),
+        )
+    });
+    match (result, log_result) {
+        (Ok(scans), Ok(())) => Ok(scans),
+        (Ok(_), Err(error)) => Err(error),
+        (Err(error), Ok(())) => Err(error),
+        (Err(error), Err(log_error)) => {
+            Err(error.context(format!("inventory end log write failed: {log_error:#}")))
+        }
+    }
 }
 
 fn input_audit_session(
@@ -1422,7 +1883,10 @@ fn aggregate_content_scans(scans: &[ContentScan]) -> Result<ContentScan> {
 
 fn acquire_standard_input_locks(args: &Args, first_lock: Option<&DirLock>) -> Result<Vec<DirLock>> {
     let mut locks = Vec::new();
-    if args.in_place && mode_uses_standard_pipeline(&args.mode) && !args.dry_run {
+    if (args.in_place || args.delete_source)
+        && mode_uses_standard_pipeline(&args.mode)
+        && !args.dry_run
+    {
         for (index, input) in args.inputs.iter().enumerate() {
             if index == 0 && first_lock.is_some() {
                 continue;
@@ -1453,41 +1917,9 @@ fn merge_verification_outcome(
     Ok(())
 }
 
-fn output_resource_check_dir(output: &Path) -> Result<PathBuf> {
-    let mut candidate = output;
-    loop {
-        if candidate.as_os_str().is_empty() {
-            candidate = Path::new(".");
-        }
-        match fs::symlink_metadata(candidate) {
-            Ok(_) => {
-                let metadata = fs::metadata(candidate).with_context(|| {
-                    format!("resolve output resource directory {}", candidate.display())
-                })?;
-                anyhow::ensure!(
-                    metadata.is_dir(),
-                    "output resource path is not a directory: {}",
-                    candidate.display()
-                );
-                return Ok(candidate.to_path_buf());
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                candidate = candidate.parent().with_context(|| {
-                    format!("no existing directory for output {}", output.display())
-                })?;
-            }
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("inspect output resource path {}", candidate.display())
-                });
-            }
-        }
-    }
-}
-
 fn standard_resource_directory(input: &Path, output: Option<&Path>) -> Result<PathBuf> {
     if let Some(output) = output {
-        return output_resource_check_dir(output);
+        return Ok(fs::canonicalize(output_resource_check_dir(output)?)?);
     }
     let canonical = fs::canonicalize(input)
         .with_context(|| format!("resolve input resource path {}", input.display()))?;
@@ -1501,6 +1933,147 @@ fn standard_resource_directory(input: &Path, output: Option<&Path>) -> Result<Pa
     }
 }
 
+// Compare fresh sidecar observations (including hashes) with the directory plan.
+// A changed or ambiguous claim must go through normal admission and reporting.
+fn unchanged_movie_sidecars(command: &LaunchCommand, path: &Path) -> bool {
+    let [.., xmp, xmp_claim, aae, aae_claim] = command.args.as_slice() else {
+        return false;
+    };
+    xmp == "--planned-xmp"
+        && xmp_claim != r#""ambiguous""#
+        && aae == "--planned-aae"
+        && aae_claim == r#""absent""#
+        && foundation::batch::planned_source::encode_single_source_sidecars(path).is_ok_and(
+            |(current_xmp, current_aae)| &current_xmp == xmp_claim && &current_aae == aae_claim,
+        )
+}
+
+// Shared metadata does not authorize splitting a proven Live Photo into standalone files.
+// Keep both resources under a single IMG inventory item. Never pull a companion
+// from outside the observed selection, or take a single-file worker's deletion path.
+fn plan_live_photos(scan: &mut ContentScan, commands: &mut Vec<LaunchCommand>) {
+    let movies = scan
+        .entries
+        .iter()
+        .filter(|item| {
+            item.route == ScanRoute::Video
+                && !item.selected
+                && item
+                    .source
+                    .path()
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("mov"))
+        })
+        .map(|item| (item.source.path().with_extension(""), &item.source))
+        .collect::<std::collections::HashMap<_, _>>();
+    commands.retain(|command| {
+        let [still] = command.sources.as_slice() else {
+            return true;
+        };
+        if command.pipeline_label() != "IMG"
+            || !still
+                .path()
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("heic"))
+        {
+            return true;
+        }
+        let Some(&movie) = movies.get(&still.path().with_extension("")) else {
+            return true;
+        };
+        let pair = foundation::advanced_photos::LivePair {
+            still: still.clone(),
+            movie: movie.clone(),
+        };
+        if pair.verify().is_err() {
+            return true;
+        }
+        scan.live_photos.push(pair);
+        false
+    });
+}
+
+fn shared_live_photo(command: &LaunchCommand) -> bool {
+    let ([source], [.., xmp, claim, aae, attachment]) =
+        (command.sources.as_slice(), command.args.as_slice())
+    else {
+        return false;
+    };
+    if xmp != "--planned-xmp"
+        || claim != r#""ambiguous""#
+        || aae != "--planned-aae"
+        || attachment != r#""absent""#
+    {
+        return false;
+    }
+    let path = source.path();
+    let Ok(companions) = foundation::live_photo::find_live_companions(path) else {
+        return false;
+    };
+    let [other] = companions.as_slice() else {
+        return false;
+    };
+    let (still, movie) = match command.pipeline_label() {
+        "IMG" => (path, other.as_path()),
+        "VID" => (other.as_path(), path),
+        _ => return false,
+    };
+    matches!(
+        foundation::live_photo::inspect_identifier_pair(
+            still,
+            movie,
+            Instant::now() + std::time::Duration::from_secs(5)
+        ),
+        foundation::live_photo::LivePhotoIdentifierEvidence::Match
+    ) && shared_packet_only(still, movie)
+        && source.verify_unchanged().is_ok()
+}
+
+fn shared_packet_only(still: &Path, movie: &Path) -> bool {
+    use foundation::metadata::find_xmp_and_aae;
+    matches!((find_xmp_and_aae(still), find_xmp_and_aae(movie)),
+        (Ok(a), Ok(b)) if a.xmp.is_some() && a.aae.is_none() && a == b)
+}
+
+// Fresh Photos and in-place runs do not need an adjacent copy for a skip.
+fn retain_policy_blocked_movies(
+    commands: &mut Vec<LaunchCommand>,
+    deleting: bool,
+) -> Result<usize> {
+    let total = commands.len();
+    let videos = commands
+        .iter()
+        .filter(|item| item.pipeline_label() == "VID")
+        .count();
+    if videos == 0 {
+        return Ok(0);
+    }
+    println!("[POLICY] Checking lossless route eligibility for {videos} videos before dispatch");
+    let progress = foundation::progress::FileStageProgress::new(
+        u64::try_from(videos)?,
+        foundation::progress::FileProgressStage::VideoProcessing,
+    );
+    let mut checked = 0u64;
+    for command in std::mem::take(commands) {
+        foundation::batch_control::checkpoint()?;
+        if command.pipeline_label() != "VID" {
+            commands.push(command);
+            continue;
+        }
+        let blocked = matches!(command.sources.as_slice(), [source] if
+            foundation::video_detection::movie_blocked_by_exact_policy(source.path(), deleting)
+            && unchanged_movie_sidecars(&command, source.path())
+            && source.verify_unchanged().is_ok());
+        checked += 1;
+        progress.set(checked);
+        if blocked {
+            continue;
+        }
+        commands.push(command);
+    }
+    Ok(total - commands.len())
+}
+
 fn plan_routed_pipeline_commands(
     args: &Args,
     project_root: &Path,
@@ -1508,31 +2081,67 @@ fn plan_routed_pipeline_commands(
     fail_fast: bool,
 ) -> Result<Vec<LaunchCommand>> {
     let commands = plan_routed_pipeline_commands_unbound(args, project_root, scan, fail_fast)?;
-    bind_scanned_sources(commands, scan)
+    let bound = bind_scanned_sources(commands, scan)?;
+    scan.verify_directories()?;
+    Ok(bound)
+}
+
+fn scanned_sidecars(scan: &ContentScan) -> impl Fn(&Path) -> Result<(String, String)> + '_ {
+    use foundation::batch::planned_source::{
+        PlannedSidecarIndex, SidecarKind, encode_single_source_sidecars,
+    };
+    let mut xmp_sources = std::collections::HashMap::new();
+    let mut aae_sources = std::collections::HashMap::new();
+    for entry in &scan.entries {
+        if entry.route == ScanRoute::Sidecar {
+            xmp_sources.insert(entry.source.path(), &entry.source);
+        }
+        if entry.route == ScanRoute::CopyOnly
+            && entry
+                .source
+                .path()
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("aae"))
+        {
+            aae_sources.insert(entry.source.path(), &entry.source);
+        }
+    }
+    let media = || {
+        scan.entries
+            .iter()
+            .filter(|entry| entry.route.is_media())
+            .map(|entry| entry.source.path())
+    };
+    let xmp_index =
+        PlannedSidecarIndex::new(SidecarKind::Xmp, xmp_sources.keys().copied(), media());
+    let aae_index =
+        PlannedSidecarIndex::new(SidecarKind::Aae, aae_sources.keys().copied(), media());
+    move |input| {
+        if scan.source_root.is_none() {
+            return encode_single_source_sidecars(input);
+        }
+        Ok((
+            xmp_index.encode_for(input, &xmp_sources)?,
+            aae_index.encode_for(input, &aae_sources)?,
+        ))
+    }
 }
 
 fn bind_scanned_sources(
     commands: Vec<LaunchCommand>,
     scan: &ContentScan,
 ) -> Result<Vec<LaunchCommand>> {
-    use foundation::batch::planned_source::{
-        PlannedSource, PlannedXmpIndex, encode_single_source_xmp,
-    };
-
+    use foundation::batch::planned_source::PlannedSource;
     let mut image_sources = std::collections::HashMap::new();
     let mut video_sources = std::collections::HashMap::new();
-    let mut xmp_sources = PlannedXmpIndex::default();
     for entry in &scan.entries {
-        if entry.route == ScanRoute::Sidecar {
-            xmp_sources.insert(&entry.source);
-        }
         if !entry.selected {
             continue;
         }
         let sources = match entry.route {
             ScanRoute::Image => &mut image_sources,
             ScanRoute::Video => &mut video_sources,
-            ScanRoute::Sidecar | ScanRoute::CopyOnly => continue,
+            ScanRoute::Unclassified | ScanRoute::Sidecar | ScanRoute::CopyOnly => continue,
         };
         let path = entry.source.path();
         anyhow::ensure!(
@@ -1548,6 +2157,7 @@ fn bind_scanned_sources(
     if image_sources.is_empty() && video_sources.is_empty() {
         return Ok(Vec::new());
     }
+    let sidecars = scanned_sidecars(scan);
     commands
         .into_iter()
         .map(|mut command| {
@@ -1567,22 +2177,15 @@ fn bind_scanned_sources(
                     input.display()
                 )
             })?;
-            let xmp_claim = if command.pipeline_label() == "IMG" {
-                Some(if scan.source_root.is_some() {
-                    xmp_sources.encode_for(input)?
-                } else {
-                    encode_single_source_xmp(input)?
-                })
-            } else {
-                None
-            };
+            let (xmp_claim, aae_claim) = sidecars(input)?;
             command.args.extend([
                 "--planned-source".to_owned(),
                 PlannedSource::encode(source)?,
+                "--planned-xmp".to_owned(),
+                xmp_claim,
+                "--planned-aae".to_owned(),
+                aae_claim,
             ]);
-            if let Some(xmp_claim) = xmp_claim {
-                command.args.extend(["--planned-xmp".to_owned(), xmp_claim]);
-            }
             Ok(command.with_sources(vec![source.clone()]))
         })
         .collect()
@@ -1595,13 +2198,16 @@ fn plan_routed_pipeline_commands_unbound(
     _fail_fast: bool,
 ) -> Result<Vec<LaunchCommand>> {
     let target = args.inputs.first().context("input required")?;
+    if scan.img_count == 0 && scan.vid_count == 0 && scan.probe_failures > 0 {
+        return Ok(Vec::new());
+    }
     if fs::metadata(target)?.is_file() {
         return plan_cli_invocations(args, project_root, None);
     }
     let output = args
         .output
         .clone()
-        .unwrap_or_else(|| adjacent_output_dir(args));
+        .or_else(|| (!args.in_place).then(|| adjacent_output_dir(args)));
     let mut commands = Vec::new();
     let run_images = matches!(args.mode, LaunchMode::Auto | LaunchMode::Images)
         && scan.img_count > 0
@@ -1613,7 +2219,7 @@ fn plan_routed_pipeline_commands_unbound(
         for rel in &scan.routed_images {
             let mut file_args = args.clone();
             file_args.inputs = vec![target.join(rel)];
-            file_args.output = Some(output.clone());
+            file_args.output.clone_from(&output);
             file_args.base_dir = Some(target.clone());
             commands.push(rust_run_command(
                 project_root,
@@ -1627,7 +2233,7 @@ fn plan_routed_pipeline_commands_unbound(
         for rel in &scan.routed_videos {
             let mut file_args = args.clone();
             file_args.inputs = vec![target.join(rel)];
-            file_args.output = Some(output.clone());
+            file_args.output.clone_from(&output);
             file_args.base_dir = Some(target.clone());
             commands.push(rust_run_command(
                 project_root,
@@ -1640,27 +2246,87 @@ fn plan_routed_pipeline_commands_unbound(
     Ok(commands)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputWorkerOutcome {
+    Incomplete,
+    NoConversion,
+    ReportedConversion,
+}
+
+enum AdjacentVerification {
+    Verified,
+    NoOutputRequired,
+    MissingOutput,
+}
+
 fn run_post_adjacent_steps(
     args: &Args,
     project_root: &Path,
     session: &AppSession,
     scan: &ContentScan,
     summary: &mut PipelineSummary,
-) -> Result<bool> {
+    reported_conversion: bool,
+) -> Result<AdjacentVerification> {
     foundation::batch_control::checkpoint()?;
     let target = args.inputs.first().context("input required")?;
     let output = adjacent_output_dir(args);
-    if !output.is_dir() {
-        return Ok(false);
+    let selected = scan.img_count > 0 || scan.vid_count > 0;
+    if output_resource_check_dir(&output)? != output {
+        if reported_conversion {
+            if scan.img_count > 0 {
+                summary.img.converted_bytes_invalid = true;
+            }
+            if scan.vid_count > 0 {
+                summary.vid.converted_bytes_invalid = true;
+            }
+            bail!(
+                "worker reported a conversion but the expected output directory is missing: {}",
+                output.display()
+            );
+        }
+        return Ok(if selected {
+            AdjacentVerification::MissingOutput
+        } else {
+            AdjacentVerification::NoOutputRequired
+        });
+    }
+    // A previously absent output can appear between admission and this conditional sync.
+    if !selected {
+        let (_, free) = dev::infra::system_checks::volume_capacity(&fs::canonicalize(&output)?)?;
+        dev::infra::system_checks::require_disk_capacity(
+            &output,
+            free,
+            minimum_free_disk_bytes(0)?,
+        )?;
     }
     finalize_handoff_preservation(target, &output, session)?;
-    sync_non_media_files(
-        target,
-        &output,
-        scan,
-        &cli_binary(project_root, "img"),
-        Some(session.session_audit()),
-    )?;
+    sync_non_media_files(target, &output, scan, Some(session.session_audit()))?;
+    // Bind only this input group's confirmed rejections to its own verifier.
+    for entry in scan.entries.iter().filter(|entry| entry.selected) {
+        if summary
+            .inventory_failures
+            .get(entry.source.path().to_string_lossy().as_ref())
+            != Some(&WORKER_FILE_REJECTED)
+        {
+            continue;
+        }
+        let rejection = InventoryRejection {
+            relative_path: entry
+                .relative_path
+                .to_str()
+                .context("invalid rejected path")?
+                .to_owned(),
+            blake3: entry.source.content_blake3(),
+            reason: WORKER_FILE_REJECTED.into(),
+        };
+        dev::infra::log_paths::append_jsonl_audit_record(
+            session.session_audit(),
+            &format!(
+                "{INVENTORY_REJECTED_PREFIX}{}",
+                serde_json::to_string(&rejection)?
+            ),
+        )?;
+    }
     foundation::batch_control::checkpoint()?;
     draw_separator("Auto Verification");
     println!(
@@ -1684,7 +2350,122 @@ fn run_post_adjacent_steps(
     )?;
     session.record_history_verification(&verify, target, &output, None)?;
     merge_verification_outcome(summary, &verify)?;
-    Ok(true)
+    if args.delete_source {
+        anyhow::ensure!(
+            verify.warnings == Some(false),
+            "local verification has unresolved warnings; sources retained"
+        );
+    }
+    Ok(AdjacentVerification::Verified)
+}
+
+fn excluded_entire_input(plan: &Args, scan: &ContentScan) -> bool {
+    !plan.resume
+        && !plan.retry
+        && (scan.excluded_regular_count > 0 || scan.probe_failures > 0)
+        && scan.img_count == 0
+        && scan.vid_count == 0
+}
+
+// Advanced Photos accepts one input. A fresh VID scan can account for every
+// selected movie before dispatch, while unrelated probe failures stay visible.
+fn only_preflight_movie_skips(
+    plan: &Args,
+    scan: &ContentScan,
+    outcome: InputWorkerOutcome,
+    summary: &PipelineSummary,
+) -> bool {
+    !plan.resume
+        && !plan.retry
+        && !plan.retry_failed
+        && processing_filter(plan) == ProcessingFilter::VideosOnly
+        && outcome == InputWorkerOutcome::NoConversion
+        && scan.img_count == 0
+        && scan.vid_count > 0
+        && scan.recovered_videos.is_empty()
+        && scan.live_photos.is_empty()
+        && !summary.has_image_stats()
+        && summary.vid.only_prelaunch_rejections
+        && summary.vid.counts_complete()
+        && summary.vid.unprocessed == Some(0)
+        && summary.vid.succeeded == 0
+        && summary.vid.skipped == scan.vid_count
+        && summary.vid.ignored == scan.excluded_regular_count
+        && summary.vid.failed == scan.probe_failures
+}
+
+fn photos_selection<'a>(
+    plan: &Args,
+    scan: &'a ContentScan,
+    summary: &PipelineSummary,
+) -> foundation::advanced_photos::Selection<'a> {
+    let filter = processing_filter(plan);
+    foundation::advanced_photos::Selection {
+        resume: plan.resume || plan.retry,
+        sources: scan
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.selected
+                    && entry.probe_failure.is_none()
+                    && !summary
+                        .inventory_failures
+                        .contains_key(entry.source.path().to_string_lossy().as_ref())
+                    && match entry.route {
+                        ScanRoute::Image => filter.accepts_image(),
+                        ScanRoute::Video => filter.accepts_video(),
+                        ScanRoute::Unclassified | ScanRoute::Sidecar | ScanRoute::CopyOnly => false,
+                    }
+            })
+            .map(|entry| entry.relative_path.as_os_str())
+            .collect(),
+    }
+}
+
+fn finish_in_place_repairs(scan: &ContentScan, removed: &mut usize) -> Result<()> {
+    use foundation::pipeline::verification::FinalInputObservation;
+
+    let sidecars = scanned_sidecars(scan);
+    for &index in &scan.recovered_videos {
+        foundation::batch_control::checkpoint()?;
+        let source = &scan.entries[index].source;
+        let input = source.path();
+        let output = match foundation::format_detect::detect_regular_file_format(input)? {
+            foundation::format_detect::FormatKind::Mp4 => {
+                input.with_added_extension("repaired.mp4")
+            }
+            _ => input.with_added_extension("repaired.gif"),
+        };
+        let (xmp, aae) = sidecars(input)?;
+        let recheck = || -> Result<()> {
+            source.verify_unchanged()?;
+            foundation::batch::planned_source::verify_sidecars_before_launch(
+                &xmp,
+                Some(&aae),
+                input,
+            )?;
+            Ok(())
+        };
+        recheck()?;
+        let original = FinalInputObservation::capture(input)?;
+        let delivered = FinalInputObservation::capture(&output)?;
+        anyhow::ensure!(
+            original.blake3() == source.content_blake3(),
+            "Video repair source changed after discovery"
+        );
+        foundation::gif_recovery::Destination::Local.verify_video_repair(&original, &delivered)?;
+        recheck()?;
+        anyhow::ensure!(
+            foundation::image::live_photo::find_live_companions(input)?.is_empty(),
+            "Live Photo companion found before video repair cleanup"
+        );
+        foundation::batch_control::checkpoint()?;
+        foundation::checkpoint::safe_delete_original_observed(
+            input, &output, 1, &original, &delivered,
+        )?;
+        *removed += 1;
+    }
+    Ok(())
 }
 
 fn finish_standard_workers(
@@ -1692,7 +2473,7 @@ fn finish_standard_workers(
     session: Option<&AppSession>,
     plans: &[Args],
     scans: &[ContentScan],
-    completed_workers: &[bool],
+    completed_workers: &[InputWorkerOutcome],
     summary: &mut PipelineSummary,
     error_mode: BatchErrorMode,
 ) -> Result<()> {
@@ -1701,22 +2482,181 @@ fn finish_standard_workers(
         plans.len() == scans.len() && plans.len() == completed_workers.len(),
         "standard finalization scope does not match inventory and worker outcomes"
     );
-    let mut incomplete = completed_workers.contains(&false);
+    let mut incomplete = completed_workers.contains(&InputWorkerOutcome::Incomplete);
     let mut first_error = None;
+    let mut repaired_deleted = 0;
     let outcome = (|| {
         for (index, (plan, scan)) in plans.iter().zip(scans).enumerate() {
-            if plan.in_place || !completed_workers[index] {
+            let excluded = excluded_entire_input(plan, scan);
+            if (excluded && !advanced_photos_requested())
+                || completed_workers[index] == InputWorkerOutcome::Incomplete
+            {
+                continue;
+            }
+            if plan.in_place {
+                if plan.delete_source && !scan.recovered_videos.is_empty() {
+                    finish_in_place_repairs(scan, &mut repaired_deleted)?;
+                }
                 continue;
             }
             let scoped = input_audit_session(session, index, plans.len());
             let Some(session) = scoped.as_ref() else {
+                anyhow::ensure!(
+                    !advanced_photos_requested(),
+                    "PEMIA_DELIVERY_MISMATCH: Photos import has no session for its delivery receipt"
+                );
                 continue;
             };
-            if !fs::metadata(&plan.inputs[0])?.is_dir() {
+            if advanced_photos_requested() {
+                let source = advanced_source_root(&plan.inputs[0])?;
+                let output = plan
+                    .output
+                    .as_deref()
+                    .context("missing Photos delivery directory")?;
+                let run_id = session
+                    .run_id()
+                    .context("missing advanced Photos run identity")?;
+                let activity = foundation::image::PhotosImportActivity::snapshot();
+                let joint = if excluded {
+                    0
+                } else {
+                    foundation::advanced_photos::finish_live_pairs(
+                        &source,
+                        output,
+                        &scan.live_photos,
+                    )?
+                };
+                let outcome = if excluded {
+                    // No output lease or marker was created for this fresh, empty selection.
+                    anyhow::ensure!(
+                        completed_workers[index] == InputWorkerOutcome::NoConversion
+                            && summary.total_succeeded() == 0,
+                        "PEMIA_DELIVERY_MISMATCH: excluded selection reported a conversion"
+                    );
+                    Ok(foundation::advanced_photos::Receipt {
+                        photos_verified: 0,
+                        repaired_verified: 0,
+                        source_deleted: 0,
+                    })
+                } else {
+                    foundation::advanced_photos::finish(
+                        &source,
+                        output,
+                        plan.delete_source,
+                        summary.total_succeeded(),
+                        &photos_selection(plan, scan, summary),
+                        run_id,
+                        &img::lossless_converter::verify_advanced_lossless_output,
+                    )
+                };
+                let activity = activity.since();
+                println!(
+                    "[PHOTOS] this run: submitted={} acknowledged={}",
+                    activity.submitted, activity.acknowledged
+                );
+                let receipt = outcome?;
+                anyhow::ensure!(
+                    receipt.repaired_verified
+                        == summary.vid_repair.as_ref().map_or(0, |r| r.recovered),
+                    "PEMIA_DELIVERY_MISMATCH: repaired videos do not match the verified Photos checkpoint"
+                );
+                anyhow::ensure!(
+                    joint != 0
+                        || receipt.photos_verified != 0
+                        || (scan.img_count == 0 && scan.vid_count == 0)
+                        || (activity.submitted == 0
+                            && activity.acknowledged == 0
+                            && receipt.source_deleted == 0
+                            && only_preflight_movie_skips(
+                                plan,
+                                scan,
+                                completed_workers[index],
+                                summary
+                            )),
+                    "PEMIA_DELIVERY_MISMATCH: advanced Photos selection contained media but produced no verified delivery; originals retained"
+                );
+                let receipt = serde_json::json!({
+                    "schema_version": 1, "selected_input": std::path::absolute(&plan.inputs[0])?,
+                    "output_path": output, "run_id": run_id, "delete_requested": plan.delete_source,
+                    "photos_verified": receipt.photos_verified + joint, "source_deleted": receipt.source_deleted,
+                    "live_photos_verified": joint,
+                    "repaired_verified": receipt.repaired_verified,
+                    "photos_import_activity": activity,
+                });
+                session.append_history_event("PEMIA_ADVANCED_PHOTOS_DELIVERY", receipt.clone())?;
+                println!(
+                    "PEMIA_ADVANCED_PHOTOS_DELIVERY={}",
+                    serde_json::to_string(&receipt)?
+                );
+                if joint > 0 {
+                    let stats = ProcessorStats {
+                        succeeded: joint,
+                        failed: 0,
+                        ..ProcessorStats::prelaunch_rejection()
+                    };
+                    println!("{}", batch_result_line("img", &stats));
+                    ResultMedia::Img.record(summary, &stats);
+                }
                 continue;
             }
-            match run_post_adjacent_steps(plan, project_root, session, scan, summary) {
-                Ok(verified) => incomplete |= !verified,
+            let reused = plan.delete_source
+                && (plan.resume || plan.retry)
+                && completed_workers[index] == InputWorkerOutcome::NoConversion
+                && foundation::advanced_local_delete::has_current_proofs(
+                    &advanced_source_root(&plan.inputs[0])?,
+                    plan.output
+                        .as_deref()
+                        .context("missing local delivery directory")?,
+                    session
+                        .run_id()
+                        .context("missing local cleanup run identity")?,
+                )?;
+            let verified = if fs::metadata(&plan.inputs[0])?.is_dir() {
+                run_post_adjacent_steps(
+                    plan,
+                    project_root,
+                    session,
+                    scan,
+                    summary,
+                    completed_workers[index] == InputWorkerOutcome::ReportedConversion,
+                )
+            } else if reused || completed_workers[index] == InputWorkerOutcome::ReportedConversion {
+                // Single-file workers validate the committed output as part of conversion.
+                Ok(AdjacentVerification::Verified)
+            } else {
+                Ok(AdjacentVerification::NoOutputRequired)
+            };
+            match verified.and_then(|verification| {
+                if matches!(verification, AdjacentVerification::Verified) && plan.delete_source {
+                    // The directory can contain only byte-preserved skips. Its
+                    // verification is required, but it authorizes no cleanup.
+                    if !reused && completed_workers[index] == InputWorkerOutcome::NoConversion {
+                        println!(
+                            "[CLEANUP ] No files were converted successfully. Sources retained."
+                        );
+                        return Ok(verification);
+                    }
+                    let source = advanced_source_root(&plan.inputs[0])?;
+                    let output = plan
+                        .output
+                        .as_deref()
+                        .context("missing local delivery directory")?;
+                    let run_id = session
+                        .run_id()
+                        .context("local cleanup requires a current run identity")?;
+                    let count = foundation::advanced_local_delete::finish_with_repairs(
+                        &source,
+                        output,
+                        run_id,
+                        &img::lossless_converter::verify_advanced_lossless_output,
+                        &mut repaired_deleted,
+                    )?;
+                    println!("[CLEANUP ] {count} verified source(s) removed");
+                }
+                Ok(verification)
+            }) {
+                Ok(AdjacentVerification::MissingOutput) => incomplete = true,
+                Ok(AdjacentVerification::NoOutputRequired | AdjacentVerification::Verified) => {}
                 Err(error) => {
                     incomplete = true;
                     if drag_drop_error_should_abort(error_mode, &error) {
@@ -1735,6 +2675,27 @@ fn finish_standard_workers(
     if (incomplete || outcome.is_err()) && summary.integrity_state == Some("CLEAN") {
         summary.integrity_state = None;
     }
+    if let Some(repair) = &mut summary.vid_repair
+        && repair.delete_requested
+        && repair.recovered > 0
+        && !advanced_photos_requested()
+    {
+        repair.repaired_deleted = Some(repaired_deleted);
+        println!(
+            "PEMIA_VID_REPAIR_CLEANUP={}",
+            serde_json::json!({
+                "run_id": repair.run_id,
+                "delivery": repair.delivery,
+                "repaired_deleted": repaired_deleted,
+            })
+        );
+        if !incomplete && outcome.is_ok() {
+            anyhow::ensure!(
+                repaired_deleted == repair.recovered,
+                "Video repair cleanup did not confirm every requested source removal"
+            );
+        }
+    }
     outcome?;
     // The last verifier may finish successfully while a stop request is pending.
     // Its measured result remains recorded, but the batch still reaches a stop boundary.
@@ -1742,7 +2703,51 @@ fn finish_standard_workers(
     first_error.map_or(Ok(()), Err)
 }
 
+fn saved_photos_inspection<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.chain().any(|cause| cause.is::<foundation::fast_img::MissingPhotosIdentifiers>()) => {
+            Err(error.context("MFB_SAVED_PHOTOS_IDENTIFIERS_MISSING: saved Photos identifiers are missing from the selected library"))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
 /// A clean discovery with no admissions has neither a checkpoint nor an output to verify.
+fn verify_photos_worker_result(
+    report: Option<serde_json::Value>,
+    stats: &ProcessorStats,
+    photos: bool,
+) -> Result<Option<serde_json::Value>> {
+    if photos && stats.exit_code == 0 {
+        let current = report.as_ref().context(
+            "PEMIA_DELIVERY_MISMATCH: Photos worker exited successfully without a delivery receipt",
+        )?;
+        let activity: foundation::image::PhotosImportActivity =
+            serde_json::from_value(current["photos_import_activity"].clone()).context(
+                "PEMIA_DELIVERY_MISMATCH: Photos worker omitted valid current-run import activity",
+            )?;
+        anyhow::ensure!(
+            activity.acknowledged <= activity.submitted,
+            "PEMIA_DELIVERY_MISMATCH: Photos acknowledgements exceed submissions"
+        );
+        // Empty inventory is checked against the filesystem before finalization.
+        if current["discovery_outcome"].as_str() == Some("no_eligible_sources") {
+            anyhow::ensure!(
+                activity.submitted == 0,
+                "PEMIA_DELIVERY_MISMATCH: empty inventory conflicts with Photos submissions"
+            );
+        } else {
+            anyhow::ensure!(
+                stats.succeeded > 0
+                    && current["photos_verified"].as_u64() == Some(u64::try_from(stats.succeeded)?),
+                "PEMIA_DELIVERY_MISMATCH: Photos worker success lacks matching verified library items"
+            );
+        }
+    }
+    Ok(report)
+}
+
 fn fast_img_no_delivery_required(
     report: Option<&serde_json::Value>,
     stats: &ProcessorStats,
@@ -1831,18 +2836,6 @@ fn run_fast_img_post_success(
         && foundation::fast_img_store::failed_retry_context(output_dir)?.is_some();
     let cleanup_output_path =
         std::path::absolute(output_dir).context("resolve output cleanup receipt path")?;
-    if recovery.is_none() && args.mode != LaunchMode::FastVid {
-        match fast_img_reported_output_bytes(
-            summary.fast_img_session_output_bytes,
-            output_dir,
-            args.delivery_strategy().unwrap_or("jxl"),
-        ) {
-            Ok(bytes) => summary.fast_img_size_after_override = Some(bytes),
-            Err(error) => {
-                eprintln!("[WARN] Fast IMG output byte measurement unavailable: {error:#}")
-            }
-        }
-    }
 
     draw_separator("Auto Verification");
     println!(
@@ -1928,7 +2921,7 @@ fn run_fast_img_post_success(
                 .warnings
                 .map(|w| if w { "WARNINGS" } else { "CLEAN" });
             summary.integrity_issue_count = verify.issue_count;
-            if !args.shortest_path {
+            if !args.shortest_path || !args.delete_source {
                 return Ok(OutputCleanupReceipt::not_requested(&cleanup_output_path));
             }
             if verify.warnings != Some(false) {
@@ -2144,6 +3137,88 @@ fn fast_img_source_root_for_run(target: &Path) -> Result<PathBuf> {
     Ok(canonical)
 }
 
+#[derive(serde::Serialize)]
+struct DeliveryPreview {
+    count: usize,
+    directory: Option<PathBuf>,
+}
+
+// The Mac queue launches one worker per input. Check all roots together before
+// the first one starts, but ask each worker's normal single-input planner.
+fn preview_delivery(args: &Args) -> Result<DeliveryPreview> {
+    use foundation::delivery_codec_strategy::RegularLocalDestination;
+    anyhow::ensure!(!args.inputs.is_empty(), "select an input");
+    let inputs = checked_input_paths(&args.inputs)?;
+    let adjacent = !args.shortest_path
+        && !advanced_photos_requested()
+        && !args.in_place
+        && RegularLocalDestination::requested()? != Some(RegularLocalDestination::InPlace);
+    let mut outputs = BTreeSet::new();
+    let mut directory = None;
+    let mut item = args.clone();
+    item.inputs.truncate(1);
+    for (index, input) in args.inputs.iter().enumerate() {
+        item.inputs[0].clone_from(input);
+        if !adjacent {
+            validate_media_options(&item)?;
+            continue;
+        }
+        let output = preview_adjacent_directory(&item)?;
+        let resolved = resolve_planned_output(&output)?;
+        // Fast IMG groups sibling files by parent. A fresh directory is not
+        // reserved until execution; the next worker resolves it again.
+        if item.mode == LaunchMode::FastImg
+            && outputs.contains(&resolved)
+            && item.output.is_none()
+            && !resolved.try_exists()?
+        {
+            continue;
+        }
+        check_output_path(&inputs, &mut outputs, &resolved)?;
+        if index == 0 {
+            directory = Some(output);
+        }
+    }
+    Ok(DeliveryPreview {
+        count: args.inputs.len(),
+        directory,
+    })
+}
+
+// Keep the home screen on the same planners as execution. A checkpoint's
+// private staging area is never a user-facing destination.
+fn preview_adjacent_directory(args: &Args) -> Result<PathBuf> {
+    use foundation::delivery_codec_strategy::RegularLocalDestination;
+
+    let [input] = args.inputs.as_slice() else {
+        bail!("preview one selected input at a time");
+    };
+    validate_media_options(args)?;
+    let local = RegularLocalDestination::requested()?;
+    anyhow::ensure!(
+        !args.shortest_path
+            && !advanced_photos_requested()
+            && !args.in_place
+            && local != Some(RegularLocalDestination::InPlace),
+        "an adjacent folder was not selected"
+    );
+    let metadata = fs::metadata(input)?;
+    anyhow::ensure!(metadata.is_file() || metadata.is_dir(), "unsupported input");
+    match args.mode {
+        LaunchMode::FastImg => resolve_fast_img_output_for_run(args, input),
+        LaunchMode::FastVid if local == Some(RegularLocalDestination::Adjacent) => Ok(
+            foundation::pipeline::verification::resolve_fresh_working_copy_dir_for_delivery(
+                input, false,
+            )?,
+        ),
+        _ if mode_uses_standard_pipeline(&args.mode) => standard_input_plans(args)?
+            .pop()
+            .and_then(|plan| plan.output)
+            .context("no adjacent output planned"),
+        _ => bail!("this operation has no adjacent output"),
+    }
+}
+
 fn resolve_fast_img_output_for_run(args: &Args, target: &Path) -> Result<PathBuf> {
     let source_root = fast_img_source_root_for_run(target)?;
     let live_output = if let Some(parent) = selected_failed_retry_parent(args, target)? {
@@ -2312,7 +3387,10 @@ fn fast_img_retry_before_scan(args: &Args) -> Result<Option<FastImgRetryBeforeSc
         &parent,
         &failed_retry_delivery(args)?,
     )?;
-    if child.as_ref().is_some_and(|child| child.is_terminal()) {
+    if child
+        .as_ref()
+        .is_some_and(|child| child.is_delivery_complete())
+    {
         return Ok(Some(FastImgRetryBeforeScan::RecoverChild));
     }
     match fs::symlink_metadata(&parent.marker().src_dir) {
@@ -2555,8 +3633,11 @@ fn fast_img_launch_command(
         retry,
         args.no_resume,
         args.delivery_strategy(),
-        args.mode != LaunchMode::FastVid && (args.ultimate || DRAG_DROP_CHILD_ULTIMATE),
+        args.mode != LaunchMode::FastVid && (args.ultimate.unwrap_or(DRAG_DROP_CHILD_ULTIMATE)),
     ))?;
+    if args.delete_source {
+        command.args.push("--delete-source".into());
+    }
     if args.retry_failed {
         command.args.push("--retry-failed".into());
         if let Some(parent) = &args.retry_failed_parent {
@@ -2591,6 +3672,15 @@ fn push_external_tool_snapshot_arg(command: &mut Vec<String>, args: &Args) {
 
 fn push_img_policy_args(command: &mut Vec<String>, args: &Args) -> Result<()> {
     push_external_tool_snapshot_arg(command, args);
+    if let Some(enabled) = args.special_media {
+        command.push(format!("--special-media={enabled}"));
+    }
+    if let Some(enabled) = args.prefer_mov {
+        command.push(format!("--prefer-mov={enabled}"));
+    }
+    if let Some(enabled) = args.merge_xmp {
+        command.push(format!("--merge-xmp={enabled}"));
+    }
     command.extend(
         foundation::runtime_config::ToolsArgs {
             tools: args.img_tools.clone(),
@@ -2603,20 +3693,28 @@ fn push_img_policy_args(command: &mut Vec<String>, args: &Args) -> Result<()> {
     if let Some(path) = &args.img_config {
         command.extend(["--config".to_owned(), path.to_string_lossy().into_owned()]);
     }
-    if let Some(policy) = args.img_fallback_policy {
-        let value = match policy {
-            FallbackPolicy::Strict => "strict",
-            FallbackPolicy::SameSemantics => "same-semantics",
-            FallbackPolicy::Repair => "repair",
-        };
-        command.extend(["--fallback-policy".to_owned(), value.to_owned()]);
-    }
-    if let Some(policy) = args.img_tool_policy {
-        let value = match policy {
-            ToolPolicy::Single => "single",
-            ToolPolicy::Fallback => "fallback",
-        };
-        command.extend(["--tool-policy".to_owned(), value.to_owned()]);
+    if matches!(args.mode, LaunchMode::Auto | LaunchMode::Images) {
+        if let Some(policy) = args.img_fallback_policy {
+            let value = match policy {
+                FallbackPolicy::Strict => "strict",
+                FallbackPolicy::SameSemantics => "same-semantics",
+                FallbackPolicy::Repair => "repair",
+            };
+            command.extend(["--fallback-policy".to_owned(), value.to_owned()]);
+        }
+        if let Some(policy) = args.img_tool_policy {
+            let value = match policy {
+                ToolPolicy::Single => "single",
+                ToolPolicy::Fallback => "fallback",
+            };
+            command.extend(["--tool-policy".to_owned(), value.to_owned()]);
+        }
+        if let Some(heuristic) = args.img_quality_heuristic {
+            command.push(format!("--quality-heuristic={heuristic}"));
+        }
+        if let Some(database) = args.img_allow_database {
+            command.push(format!("--allow-database={database}"));
+        }
     }
     if let Some(effort) = args.img_jpeg_effort {
         command.extend(["--jpeg-effort".to_owned(), effort.to_string()]);
@@ -2651,12 +3749,6 @@ fn push_img_policy_args(command: &mut Vec<String>, args: &Args) -> Result<()> {
     }
     if let Some(speed) = args.img_avif_speed {
         command.extend(["--avif-speed".to_owned(), speed.to_string()]);
-    }
-    if let Some(heuristic) = args.img_quality_heuristic {
-        command.push(format!("--quality-heuristic={heuristic}"));
-    }
-    if let Some(database) = args.img_allow_database {
-        command.push(format!("--allow-database={database}"));
     }
     if let Some(tolerance) = args.img_allow_size_tolerance {
         command.push(format!("--allow-size-tolerance={tolerance}"));
@@ -2696,11 +3788,14 @@ fn push_common_run_args(command: &mut Vec<String>, args: &Args, input: &Path) {
     } else if args.no_resume {
         command.push("--no-resume".to_string());
     }
-    if args.ultimate || DRAG_DROP_CHILD_ULTIMATE {
+    if args.ultimate.unwrap_or(DRAG_DROP_CHILD_ULTIMATE) {
         command.push("--ultimate".to_string());
     }
     if args.in_place {
         command.push("--in-place".to_string());
+        if args.delete_source {
+            command.push("--delete-original".to_string());
+        }
     }
     if args.verbose || DRAG_DROP_CHILD_VERBOSE {
         command.push("--verbose".to_string());
@@ -2744,13 +3839,52 @@ fn rust_run_command(
         }
         _ => {}
     }
-    Ok(
-        LaunchCommand::from_argv(command)?.with_error_mode(match bin {
-            "img" => args.img_error_mode,
-            "vid" => args.vid_error_mode,
-            _ => None,
-        }),
-    )
+    let mut launch = LaunchCommand::from_argv(command)?.with_error_mode(match bin {
+        "img" => args.img_error_mode,
+        "vid" => args.vid_error_mode,
+        _ => None,
+    });
+    if matches!(bin, "img" | "vid") {
+        let advanced_photos = advanced_photos_requested();
+        let local_cleanup = !advanced_photos && !args.in_place && args.delete_source;
+        let output = args
+            .output
+            .as_ref()
+            .filter(|_| advanced_photos || local_cleanup);
+        let root = if advanced_photos || local_cleanup {
+            Some(advanced_source_root(
+                args.base_dir.as_deref().unwrap_or(input),
+            )?)
+        } else {
+            None
+        };
+        for (name, value) in [
+            ("PEMIA_ADVANCED_PHOTOS_OUTPUT", output),
+            ("PEMIA_ADVANCED_SOURCE_ROOT", root.as_ref()),
+        ] {
+            launch
+                .env_overrides
+                .push((name.into(), value.map(|p| p.to_string_lossy().into_owned())));
+        }
+        launch.env_overrides.push((
+            "PEMIA_ADVANCED_RESUME".into(),
+            ((args.resume || args.retry) && (advanced_photos || local_cleanup)).then(|| "1".into()),
+        ));
+        launch.env_overrides.push((
+            "PEMIA_ADVANCED_DELETE_SOURCE".into(),
+            (!args.in_place && args.delete_source).then(|| "1".into()),
+        ));
+        launch.env_overrides.push((
+            "PEMIA_VERIFY_IN_PLACE_REMOVAL".into(),
+            (args.in_place && args.delete_source).then(|| "1".into()),
+        ));
+        launch.bind_standard_target(
+            args.output.as_deref(),
+            args.base_dir.as_deref(),
+            args.in_place,
+        );
+    }
+    Ok(launch)
 }
 
 fn plan_auto_file(project_root: &Path, args: &Args, input: &Path) -> Result<LaunchCommand> {
@@ -2779,10 +3913,15 @@ fn resolve_restore_jpeg_launch_output(
 ) -> Result<(Option<PathBuf>, bool)> {
     let is_photos_audit =
         foundation::image::photos_jxl_audit::detect_photos_audit_scope(input)?.is_some();
-    let output = requested_output
-        .map(Path::to_path_buf)
-        .or_else(|| (!is_photos_audit).then(|| fast_img_restore_output_dir_for_target(input)));
-    Ok((output, is_photos_audit))
+    anyhow::ensure!(
+        is_photos_audit,
+        "Photos JXL audit requires a Photos library or an asset inside one"
+    );
+    anyhow::ensure!(
+        requested_output.is_none(),
+        "Photos JXL audit does not accept an output directory"
+    );
+    Ok((None, true))
 }
 
 fn restore_jpeg_launch_command(
@@ -2871,6 +4010,9 @@ fn plan_cli_invocations(
                         "--recursive".into(),
                     ],
                 )?;
+                if args.delete_source {
+                    command.args.push("--delete-source".into());
+                }
                 push_img_policy_args(&mut command.args, args)?;
                 let input =
                     std::path::absolute(input).context("resolve local original selection")?;
@@ -2975,7 +4117,7 @@ const fn mode_label(mode: &LaunchMode) -> &'static str {
         LaunchMode::Images => "Images Only",
         LaunchMode::Videos => "Videos/Animated",
         LaunchMode::FastImg => "Fast Image",
-        LaunchMode::RestoreJpeg => "Restore Original JPEG",
+        LaunchMode::RestoreJpeg => "Photos JXL Audit",
         LaunchMode::FastVid => "VID",
         LaunchMode::Collect => "Collect Recovery Originals",
         LaunchMode::Compare => "Compare Backup",
@@ -3015,7 +4157,8 @@ fn build_runtime_dashboard(args: &Args) -> RuntimeDashboard {
         mode_label: mode_label(&args.mode).to_string(),
         target_type: target_type_label(args).to_string(),
         output_path: args.output.as_ref().map(|p| p.display().to_string()),
-        ultimate: (args.ultimate || DRAG_DROP_CHILD_ULTIMATE) && mode_supports_ultimate(&args.mode),
+        ultimate: (args.ultimate.unwrap_or(DRAG_DROP_CHILD_ULTIMATE))
+            && mode_supports_ultimate(&args.mode),
         watch: args.watch,
         cpu_percent: snapshot.as_ref().and_then(|s| s.cpu_percent),
         memory_percent: snapshot.as_ref().and_then(|s| s.memory_percent),
@@ -3126,7 +4269,16 @@ fn run_with_history(
         session,
         || {
             Ok(RunContext {
-                inputs: args.inputs.clone(),
+                // The multi-input plan records an absolute selected root for each worker.
+                // Use the same identities in its enclosing run, including relative selections.
+                inputs: if mode_uses_standard_pipeline(&args.mode) && args.inputs.len() > 1 {
+                    args.inputs
+                        .iter()
+                        .map(std::path::absolute)
+                        .collect::<io::Result<_>>()?
+                } else {
+                    args.inputs.clone()
+                },
                 output: args.output.clone(),
                 backup: args.backup.clone(),
                 mode: if args.mode == LaunchMode::FastVid {
@@ -3144,6 +4296,8 @@ fn run_with_history(
                 dry_run: args.dry_run,
                 in_place: args.in_place,
                 shortest_path: args.shortest_path,
+                advanced_photos: advanced_photos_requested(),
+                delete_source: args.delete_source,
                 retry: args.retry,
                 resume: args.resume,
                 no_resume: args.no_resume,
@@ -3151,6 +4305,209 @@ fn run_with_history(
         },
         run,
     )
+}
+
+fn recovery_candidates(
+    scan: &ContentScan,
+) -> impl Iterator<Item = (usize, &dev::infra::drag_drop::ScanEntry)> {
+    scan.entries.iter().enumerate().filter(|(_, entry)| {
+        entry
+            .probe_failure
+            .is_some_and(|reason| reason.starts_with("gif_") || reason == "movie_aac_config_sample")
+    })
+}
+
+// Use the original scan for ownership and sidecars. Only proven copies join the delivery set.
+fn recover_rejected_videos(
+    plans: &[Args],
+    scans: &mut [ContentScan],
+    session: Option<&AppSession>,
+    fail_fast: bool,
+    summary: &mut PipelineSummary,
+) -> Result<()> {
+    if scans.is_empty() || !foundation::runtime_config::advanced_vid_repair() {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        plans.len() == scans.len(),
+        "repair selection differs from scan"
+    );
+    let photos = advanced_photos_requested();
+    let mut receipt = dev::infra::rich_panel::VidRepair {
+        delivery: if photos {
+            "photos"
+        } else if plans[0].in_place {
+            "in_place"
+        } else {
+            "local"
+        },
+        run_id: session.and_then(WorkerSession::run_id).map(str::to_owned),
+        delete_requested: plans[0].delete_source,
+        ..Default::default()
+    };
+    for (index, (plan, scan)) in plans.iter().zip(scans).enumerate() {
+        if recovery_candidates(scan).next().is_none() {
+            continue;
+        }
+        let scoped = input_audit_session(session, index, plans.len());
+        let source_root = advanced_source_root(&plan.inputs[0])?;
+        let output = if plan.in_place {
+            &source_root
+        } else {
+            plan.output
+                .as_deref()
+                .context("missing video recovery destination")?
+        };
+        // Multiple extensions can resolve to the same .gif. Reject those claims before writing.
+        let mut claims = std::collections::HashMap::new();
+        if !plan.in_place {
+            for entry in scan
+                .entries
+                .iter()
+                .filter(|item| item.selected)
+                .chain(recovery_candidates(scan).map(|(_, item)| item))
+            {
+                let key = dev::media::scope::integrity_stem_key(&entry.relative_path);
+                *claims.entry(key).or_insert(0usize) += 1;
+            }
+        }
+        let sidecars = scanned_sidecars(scan);
+        let mut proven = Vec::new();
+        for (offset, entry) in recovery_candidates(scan) {
+            foundation::batch_control::checkpoint()?;
+            let aac = entry.probe_failure == Some("movie_aac_config_sample");
+            let kind = if aac { "AAC" } else { "GIF" };
+            let source = &entry.source;
+            let input = source.path();
+            let ready = sidecars(input).and_then(|(xmp, aae)| {
+                foundation::batch::planned_source::verify_sidecars_before_launch(
+                    &xmp,
+                    Some(&aae),
+                    input,
+                )
+            });
+            let result = if !plan.in_place
+                && claims[&dev::media::scope::integrity_stem_key(&entry.relative_path)] > 1
+            {
+                Err(if aac {
+                    "aac_recovery_collision"
+                } else {
+                    "gif_recovery_collision"
+                })
+            } else if ready.is_err() {
+                Err(if aac {
+                    "aac_recovery_companion"
+                } else {
+                    "gif_recovery_companion"
+                })
+            } else {
+                let snapshot = if photos || (plan.delete_source && !plan.in_place) {
+                    Some(foundation::advanced_photos::SourceSnapshot::for_repair(
+                        input,
+                        &source_root,
+                        output,
+                        receipt
+                            .run_id
+                            .as_deref()
+                            .context("missing video repair run identity")?,
+                        plan.resume || plan.retry,
+                    )?)
+                } else {
+                    None
+                };
+                if let Some(saved) = snapshot
+                    .as_ref()
+                    .map(|s| s.reuse_repair())
+                    .transpose()?
+                    .flatten()
+                {
+                    source.verify_unchanged()?;
+                    Ok(fs::metadata(saved)?.len())
+                } else {
+                    let destination = foundation::gif_recovery::Destination::for_photos(photos);
+                    let recovered = if aac {
+                        foundation::aac_recovery::recover(
+                            source,
+                            output,
+                            &entry.relative_path,
+                            destination,
+                        )
+                    } else {
+                        destination.recover(source, output, &entry.relative_path)
+                    };
+                    match recovered {
+                        Ok((path, size)) => {
+                            if let Some(snapshot) = &snapshot {
+                                snapshot.record(&path)?;
+                            }
+                            Ok(size)
+                        }
+                        Err(reason) => Err(reason),
+                    }
+                }
+            };
+            match result {
+                Ok(size) => {
+                    if !photos
+                        && !plan.in_place
+                        && let Some(session) = &scoped
+                    {
+                        dev::infra::log_paths::append_jsonl_audit_record(
+                            session.session_audit(),
+                            &format!(
+                                "{}{}",
+                                if aac {
+                                    dev::media::scope::AAC_RECOVERED_PREFIX
+                                } else {
+                                    dev::media::scope::GIF_RECOVERED_PREFIX
+                                },
+                                serde_json::to_string(&entry.relative_path)?
+                            ),
+                        )?;
+                    }
+                    receipt.recovered += 1;
+                    receipt.input_bytes += source.bytes();
+                    receipt.output_bytes += size;
+                    proven.push(offset);
+                    println!(
+                        "[RECOVERY] {kind} verified=true destination={} delete_requested={} input_bytes={} output_bytes={size} compression_gate=not_applicable",
+                        receipt.delivery,
+                        receipt.delete_requested,
+                        source.bytes()
+                    );
+                }
+                Err(reason) => {
+                    receipt.retained += 1;
+                    if !matches!(reason, "gif_invalid" | "gif_unchanged") {
+                        summary
+                            .inventory_failures
+                            .insert(input.display().to_string(), reason);
+                    }
+                    eprintln!("[RECOVERY] {kind} original_kept=true no_verified_copy={reason}");
+                    if fail_fast {
+                        bail!(
+                            "{kind} recovery refused ({reason}). Stopped by fail-fast policy, originals retained"
+                        );
+                    }
+                }
+            }
+        }
+        drop(sidecars);
+        scan.vid_count += proven.len();
+        scan.probe_failures -= proven.len();
+        scan.recovered_videos = proven;
+        for &offset in &scan.recovered_videos {
+            let entry = &mut scan.entries[offset];
+            entry.route = ScanRoute::Video;
+            entry.probe_failure = None;
+            entry.selected = true;
+        }
+    }
+    if receipt.recovered + receipt.retained > 0 {
+        println!("PEMIA_VID_REPAIR={}", serde_json::to_string(&receipt)?);
+        summary.vid_repair = Some(receipt);
+    }
+    Ok(())
 }
 
 fn run_drag_drop_inner(
@@ -3167,10 +4524,17 @@ fn run_drag_drop_inner(
         .context("record per-run processing output boundary")?;
     foundation::batch_control::checkpoint()?;
     validate_media_options(args)?;
+    if args.mode == LaunchMode::FastImg && args.has_advanced_img_overrides() {
+        let notice = "[SETTINGS] Regular IMG ignores advanced overrides. Primary encoder only. Extra repair tools, quality heuristics and optional quality database disabled.";
+        if let Some(session) = session {
+            session.append_line(session.session_log(), notice)?;
+        }
+        println!("{notice}");
+    }
     if args.photos_album_id.is_some() || args.photos_folder_id.is_some() {
         anyhow::ensure!(
             args.mode == LaunchMode::RestoreJpeg && args.inputs.len() == 1,
-            "Photos album/folder selection requires one restore-jpeg library input"
+            "Photos album/folder selection requires one Photos library input"
         );
         let scope = foundation::image::photos_jxl_audit::detect_photos_audit_scope(
             args.inputs.first().expect("one validated Photos input"),
@@ -3186,8 +4550,14 @@ fn run_drag_drop_inner(
     draw_banner(env!("CARGO_PKG_VERSION"));
 
     let (image_error_mode, video_error_mode) = standard_error_modes(args)?;
+    let fail_fast = routing_fail_fast(args, image_error_mode, video_error_mode);
 
     if let Some(marker) = fast_img_cleanup_recovery_for_run(args)? {
+        // Explicit cleanup recovery is already scoped to the saved delivery;
+        // unlike ordinary Continue it takes no current naming preferences.
+        if !args.recover_photos_cleanup {
+            foundation::fast_img::validate_saved_delivery(&marker, &failed_retry_delivery(args)?)?;
+        }
         let session =
             session.context("Fast IMG cleanup recovery requires an application session")?;
         let mut summary = PipelineSummary::default();
@@ -3228,12 +4598,54 @@ fn run_drag_drop_inner(
     }
 
     let _input_locks = acquire_standard_input_locks(args, dir_lock)?;
-    let scans =
+    let mut scans =
         if !args.dry_run && !args.inputs.is_empty() && mode_uses_standard_pipeline(&args.mode) {
-            scan_standard_inputs(plans, session)?
+            scan_standard_inputs(plans, session, fail_fast)?
         } else {
             Vec::new()
         };
+    let mut _photos_leases = Vec::new();
+    if (advanced_photos_requested()
+        || (mode_uses_standard_pipeline(&args.mode) && !args.in_place && args.delete_source))
+        && !args.dry_run
+    {
+        for (plan, scan) in plans.iter().zip(&scans) {
+            if excluded_entire_input(plan, scan)
+                && !(foundation::runtime_config::advanced_vid_repair()
+                    && recovery_candidates(scan).next().is_some())
+            {
+                continue;
+            }
+            let input = &plan.inputs[0];
+            let output = plan
+                .output
+                .as_deref()
+                .context("missing private Photos destination")?;
+            let resume = plan.resume || plan.retry;
+            let source = advanced_source_root(input)?;
+            if advanced_photos_requested() {
+                foundation::pipeline::verification::prepare_photos_working_copy_parent(
+                    &source, output,
+                )?;
+            }
+            let lease = foundation::process_lock::acquire_output_dir_lock(output)?;
+            if !resume {
+                fs::create_dir(output).context("reserve the new advanced delivery directory")?;
+            }
+            if advanced_photos_requested() {
+                foundation::advanced_photos::open(
+                    &source,
+                    output,
+                    input,
+                    !resume,
+                    plan.delete_source,
+                )?;
+            } else {
+                foundation::advanced_local_delete::open(&source, output, input, !resume)?;
+            }
+            _photos_leases.push(lease);
+        }
+    }
     let scan = if scans.is_empty() {
         None
     } else {
@@ -3245,30 +4657,54 @@ fn run_drag_drop_inner(
     if mode_needs_img_vid_binaries(&args.mode) {
         ensure_tools_ready(&root, &args.mode)?;
     }
-    if args.mode == LaunchMode::FastVid && args.dry_run {
-        // Let the worker inspect GIF contents so preview and import use the same admission rule.
-        let mut command = plan_cli_invocations(args, &root, session)?
-            .pop()
-            .context("GIF preview requires a worker command")?;
-        command.args.insert(1, "--dry-run".into());
-        return command.run(false);
+    if args.dry_run
+        && (args.mode == LaunchMode::FastVid
+            || (args.mode == LaunchMode::FastImg
+                && (args.retry || args.resume || args.retry_failed)))
+    {
+        let commands = plan_cli_invocations(args, &root, session)?;
+        anyhow::ensure!(!commands.is_empty(), "media preview requires an input");
+        for mut command in commands {
+            command.args.insert(1, "--dry-run".into());
+            command.run(false)?;
+        }
+        return Ok(());
     }
     if !args.dry_run
         && mode_needs_db_health(&args.mode)
-        && !(args.mode == LaunchMode::Auto && scan.as_ref().is_some_and(|scan| scan.vid_count == 0))
+        && !scan.as_ref().is_some_and(|scan| scan.vid_count == 0)
     {
         verify_database_mandatory(&root)?;
     }
 
-    if let (Some(scan), false) = (&scan, args.dry_run) {
-        if scan.img_count > 0 || scan.vid_count > 0 {
-            let minimum = minimum_free_disk_bytes(scan.media_total_size)?;
-            for plan in plans {
-                let output = plan.output.as_deref().filter(|_| !plan.in_place);
-                let directory = standard_resource_directory(&plan.inputs[0], output)?;
-                check_system_resources(&directory, minimum)?;
+    if !scans.is_empty() && !args.dry_run {
+        let mut demands = Vec::new();
+        for (plan, scan) in plans.iter().zip(&scans) {
+            let input = &plan.inputs[0];
+            let output = plan.output.as_deref().filter(|_| !plan.in_place);
+            let repair_bytes = if foundation::runtime_config::advanced_vid_repair() {
+                recovery_candidates(scan)
+                    .try_fold(0u64, |sum, (_, entry)| {
+                        sum.checked_add(entry.source.bytes())
+                    })
+                    .context("video repair inventory size overflow")?
+            } else {
+                0
+            };
+            if needs_destination_gate(
+                scan.img_count > 0 || scan.vid_count > 0 || repair_bytes > 0,
+                input,
+                output,
+            )? {
+                demands.push((
+                    standard_resource_directory(input, output)?,
+                    scan.media_total_size
+                        .checked_add(repair_bytes)
+                        .context("media size overflow")?,
+                ));
             }
         }
+        check_destination_volumes(&demands)?;
     } else if !args.dry_run
         && !args.inputs.is_empty()
         && !args.uses_checkpoint()
@@ -3278,8 +4714,7 @@ fn run_drag_drop_inner(
     }
 
     let error_mode = BatchErrorMode::current();
-    let fail_fast = routing_fail_fast(args, image_error_mode, video_error_mode);
-    let command_groups = if !scans.is_empty() {
+    let mut command_groups = if !scans.is_empty() {
         plans
             .iter()
             .zip(&scans)
@@ -3291,6 +4726,94 @@ fn run_drag_drop_inner(
             .map(|plan| plan_cli_invocations(plan, &root, session))
             .collect::<Result<Vec<_>>>()?
     };
+
+    let mut summary = PipelineSummary::default();
+    let exclusive = foundation::delivery_codec_strategy::exclude_regular();
+    let lossy = !args.delete_source && foundation::delivery_codec_strategy::advanced_allows_lossy();
+    if !scans.is_empty() {
+        println!(
+            "[POLICY] Delivery: regular_vid_only={}, exclude_regular={exclusive}, delete_source={}, lossy_consent={lossy}, in_place_img_requires_lossless={}",
+            foundation::runtime_config::regular_vid_only(),
+            args.delete_source,
+            args.in_place
+        );
+    }
+    let mut policy_skipped = 0usize;
+    let mut live_photo_skipped = 0usize;
+    let mut live_photo_planned = 0;
+    if advanced_photos_requested()
+        && processing_filter(args) == ProcessingFilter::ImagesOnly
+        && args.inputs[0].is_dir()
+        && let [scan] = scans.as_mut_slice()
+        && let [commands] = command_groups.as_mut_slice()
+    {
+        plan_live_photos(scan, commands);
+        live_photo_planned = scan.live_photos.len();
+        if live_photo_planned > 0 {
+            println!(
+                "[POLICY] Live Photos: {live_photo_planned} paired originals. One native asset per pair. Both files and shared XMP retained."
+            );
+        }
+    }
+    if exclusive
+        && !lossy
+        && (args.in_place || advanced_photos_requested())
+        && !scans.is_empty()
+        && !args.retry
+        && !args.resume
+        && !args.retry_failed
+        && !args.watch
+    {
+        let mut protected = [0usize; 2];
+        for commands in &mut command_groups {
+            commands.retain(|command| {
+                if (!args.in_place && command.pipeline_label() != "VID")
+                    || !shared_live_photo(command)
+                {
+                    return true;
+                }
+                protected[usize::from(command.pipeline_label() == "VID")] += 1;
+                false
+            });
+            policy_skipped += retain_policy_blocked_movies(commands, args.delete_source)?;
+        }
+        for (media, skipped) in [ResultMedia::Img, ResultMedia::Vid]
+            .into_iter()
+            .zip(protected)
+        {
+            if skipped > 0 {
+                let stats = ProcessorStats {
+                    skipped,
+                    failed: 0,
+                    ..ProcessorStats::prelaunch_rejection()
+                };
+                println!(
+                    "[POLICY] {}: {skipped} Live Photo members share XMP. Matched Apple identifiers, both resources and sidecar retained.",
+                    media.key()
+                );
+                println!("{}", batch_result_line(media.key(), &stats));
+                media.record(&mut summary, &stats);
+                live_photo_skipped += skipped;
+            }
+        }
+        if policy_skipped > 0 {
+            let stats = ProcessorStats {
+                skipped: policy_skipped,
+                failed: 0,
+                ..ProcessorStats::prelaunch_rejection()
+            };
+            println!(
+                "[POLICY] VID: {policy_skipped} movies have no eligible exact route. Originals retained before worker launch."
+            );
+            println!("{}", batch_result_line("vid", &stats));
+            ResultMedia::Vid.record(&mut summary, &stats);
+        }
+    }
+    if !scans.is_empty()
+        && let Some(session) = session
+    {
+        dev::app::worker::persist_standard_file_plans(&mut command_groups, session)?;
+    }
 
     if !args.retry
         && !args.resume
@@ -3308,7 +4831,53 @@ fn run_drag_drop_inner(
     }
 
     let mut first_error: Option<anyhow::Error> = None;
-    let mut summary = PipelineSummary::default();
+    recover_rejected_videos(plans, &mut scans, session, fail_fast, &mut summary)?;
+    if exclusive || foundation::runtime_config::regular_vid_only() || live_photo_planned > 0 {
+        let scope = serde_json::json!({
+            "regular_vid_only": foundation::runtime_config::regular_vid_only(),
+            "live_photo_planned": live_photo_planned,
+            "live_run_id": (live_photo_planned > 0).then(|| session.and_then(WorkerSession::run_id)).flatten(),
+            "excluded": scans.iter().map(|s| s.excluded_regular_count).sum::<usize>(),
+            "failed": scans.iter().map(|s| s.probe_failures).sum::<usize>(),
+            "selected": scans.iter().map(|s| s.img_count + s.vid_count).sum::<usize>(),
+            "policy_skipped": policy_skipped + live_photo_skipped,
+            "live_photo_skipped": live_photo_skipped,
+        });
+        println!("PEMIA_ADVANCED_SCOPE={scope}");
+    }
+    for (plan, scan) in plans.iter().zip(&scans) {
+        let succeeded = scan.recovered_videos.len();
+        if succeeded > 0 || scan.excluded_regular_count > 0 || scan.probe_failures > 0 {
+            let stats = ProcessorStats {
+                succeeded,
+                ignored: scan.excluded_regular_count,
+                failed: scan.probe_failures,
+                ..ProcessorStats::prelaunch_rejection()
+            };
+            let media = if processing_filter(plan) == ProcessingFilter::VideosOnly {
+                ResultMedia::Vid
+            } else {
+                ResultMedia::Img
+            };
+            for entry in &scan.entries {
+                let Some(code) = entry.probe_failure else {
+                    continue;
+                };
+                let path = entry.source.path().display().to_string();
+                summary.failed_file_names.push(path.clone());
+                let code = summary.inventory_failures.entry(path).or_insert(code);
+                eprintln!(
+                    "[FAIL] Inventory rejected one source before encoding, retained ({code})"
+                );
+            }
+            println!("{}", batch_result_line(media.key(), &stats));
+            media.record(&mut summary, &stats);
+            println!(
+                "[POLICY] Inputs outside selected scope={}, inventory failures={}",
+                stats.ignored, stats.failed
+            );
+        }
+    }
 
     dev::infra::elapsed_spinner::hide_cursor();
 
@@ -3335,7 +4904,7 @@ fn run_drag_drop_inner(
                 output.as_deref(),
                 args,
             )?;
-            draw_separator("Processing (restore-jpeg)");
+            draw_separator("Processing (Photos JXL audit)");
             match command.run_collecting(false, session.map(|s| s as &dyn WorkerSession), false) {
                 Ok(stats) => {
                     print_batch_result(Some(ResultMedia::Img), &stats, false);
@@ -3425,6 +4994,7 @@ fn run_drag_drop_inner(
                     let mut failed_sources_verified = None;
                     let mut retained_only_verified = false;
                     let mut quarantine_blocked = None;
+                    let mut requested_deferral = None;
                     let mut evidence_available = false;
                     let mut no_delivery_required = false;
                     let mut presentation = None;
@@ -3448,14 +5018,24 @@ fn run_drag_drop_inner(
                             match session
                                 .expect("session")
                                 .record_fast_img_result(&text, &stats)
-                            {
+                                .and_then(|report| {
+                                    verify_photos_worker_result(report, &stats, args.shortest_path)
+                                }) {
                                 Err(error) => {
-                                    eprintln!("[ERROR] fast-img result history failed: {error:#}");
+                                    eprintln!("[ERROR] {error:#}");
                                     first_error =
-                                        Some(error.context("persist fast-img result receipt"));
+                                        Some(error.context("confirm fast-img result receipt"));
                                 }
                                 Ok(report) => {
                                     evidence_available = true;
+                                    requested_deferral = report.as_ref().and_then(|receipt| {
+                                        RequestedVerificationDeferral::from_receipt(
+                                            receipt,
+                                            &stats,
+                                            &source_root,
+                                            &output,
+                                        )
+                                    });
                                     no_delivery_required = fast_img_no_delivery_required(
                                         report.as_ref(),
                                         &stats,
@@ -3570,6 +5150,9 @@ fn run_drag_drop_inner(
                         Ok(()) if only_worker_exit && quarantine_blocked.is_some() => {
                             first_error = quarantine_blocked.map(Into::into);
                         }
+                        Ok(()) if only_worker_exit && requested_deferral.is_some() => {
+                            first_error = requested_deferral.map(Into::into);
+                        }
                         Ok(()) => {
                             if only_worker_exit && let Some(outcome) = presentation {
                                 first_error = Some(outcome.into());
@@ -3599,24 +5182,62 @@ fn run_drag_drop_inner(
         }
     } else {
         let mut completed_workers = Vec::with_capacity(command_groups.len());
+        let total_commands = command_groups.iter().map(Vec::len).sum::<usize>();
+        let progress = foundation::progress::FileStageProgress::new(
+            u64::try_from(total_commands).context("worker count overflow")?,
+            foundation::progress::FileProgressStage::WorkerProcessing,
+        );
+        let mut completed_commands = 0u64;
         let scheduled = (|| {
-            for (index, commands) in command_groups.into_iter().enumerate() {
+            let mut groups = command_groups.into_iter().enumerate();
+            while let Some((index, commands)) = groups.next() {
                 let scoped = input_audit_session(session, index, plans.len());
-                let recoverable = run_scheduled_workers(
-                    commands,
+                let mut pending = commands.into_iter();
+                let outcome = run_scheduled_workers(
+                    &mut pending,
                     args,
                     scoped.as_ref(),
                     started,
                     error_mode,
                     (image_error_mode, video_error_mode),
                     &mut summary,
-                )?;
-                completed_workers.push(recoverable.is_none());
+                    Some((&progress, &mut completed_commands)),
+                );
+                let (recoverable, reported_conversion) = match outcome {
+                    Ok(group) => group,
+                    Err(cause) => {
+                        if let Some(session) = session {
+                            let remaining = pending.chain(groups.flat_map(|(_, group)| group));
+                            if let Err(error) = dev::app::worker::record_undispatched_file_plans(
+                                remaining,
+                                session,
+                                cause.downcast_ref(),
+                            ) {
+                                return Err(cause.context(format!(
+                                    "could not record the undispatched media queue: {error:#}"
+                                )));
+                            }
+                        }
+                        return Err(cause);
+                    }
+                };
+                completed_workers.push(if recoverable.is_some() {
+                    InputWorkerOutcome::Incomplete
+                } else if reported_conversion
+                    || scans
+                        .get(index)
+                        .is_some_and(|scan| !scan.recovered_videos.is_empty())
+                {
+                    InputWorkerOutcome::ReportedConversion
+                } else {
+                    InputWorkerOutcome::NoConversion
+                });
                 first_error = first_error.take().or(recoverable);
             }
             Ok::<_, anyhow::Error>(())
         })();
 
+        progress.finish();
         if let Err(error) = scheduled {
             first_error = Some(error);
         } else if mode_uses_standard_pipeline(&args.mode)
@@ -3664,7 +5285,11 @@ fn run_drag_drop_inner(
             if !summary.failed_file_names.is_empty() || !summary.skipped_file_names.is_empty() {
                 eprintln!("   Failed and skipped files:");
                 for name in &summary.failed_file_names {
-                    eprintln!("     [FAIL] {name}");
+                    if let Some(code) = summary.inventory_failures.get(name) {
+                        eprintln!("     [FAIL] Source retained ({code})");
+                    } else {
+                        eprintln!("     [FAIL] {name}");
+                    }
                 }
                 for name in &summary.skipped_file_names {
                     eprintln!("     [SKIP] {name}");
@@ -3672,46 +5297,21 @@ fn run_drag_drop_inner(
             }
         }
         print_summary_report(&summary);
-        if let Some(ref scan) = scan
-            && first_error.is_none()
+        if (summary.total_count(0).is_some_and(|count| count > 0)
+            || summary
+                .fast_img_session_converted
+                .is_some_and(|count| count > 0))
+            && let Some((_, bytes)) = dev::app::session::converted_size_receipt(&summary)
+            && let Some((before, after)) = bytes.input_bytes.zip(bytes.output_bytes)
         {
-            let size_comparison = if args.uses_checkpoint() {
-                let before = summary
-                    .fast_img_session_source_bytes
-                    .unwrap_or(scan.media_total_size);
-                summary
-                    .fast_img_size_after_override
-                    .or(summary.fast_img_session_output_bytes)
-                    .map(|after| (before, after))
-            } else if args.in_place {
-                Some((scan.media_total_size, scan.media_total_size))
-            } else if plans.len() > 1 {
-                let after = plans.iter().try_fold(0u64, |total, plan| {
-                    let output = plan
-                        .output
-                        .as_ref()
-                        .context("multi-input output is not bound")?;
-                    total
-                        .checked_add(du_size_recursive(output)?)
-                        .context("batch output byte count overflow")
-                })?;
-                Some((scan.media_total_size, after))
-            } else {
-                Some((
-                    scan.media_total_size,
-                    du_size_recursive(&adjacent_output_dir(args))?,
-                ))
-            };
-            if let Some((before, after)) = size_comparison {
-                let block = build_size_comparison_summary(
-                    before,
-                    after,
-                    if args.in_place { "every" } else { "normal" },
-                    processing_filter(args).verify_mode_label(),
-                );
-                println!("\n{block}");
-                size_summary_block = Some(block);
-            }
+            let block = build_size_comparison_summary(
+                before,
+                after,
+                if args.in_place { "in-place" } else { "normal" },
+                processing_filter(args).verify_mode_label(),
+            );
+            println!("\n{block}");
+            size_summary_block = Some(block);
         }
     }
     if let Some(sess) = session
@@ -3733,40 +5333,18 @@ fn run_drag_drop_inner(
     );
 
     if let Some(err) = first_error {
-        return Err(err);
-    }
-
-    if plans.len() == 1
-        && session.is_some()
-        && let Some(output_dir) = &args.output
-    {
-        let sizes = if args.uses_checkpoint() {
-            summary
-                .fast_img_session_source_bytes
-                .zip(summary.fast_img_size_after_override)
-        } else if let Some(source_dir) = args.inputs.first() {
-            Some((
-                du_size_recursive(source_dir)?,
-                du_size_recursive(output_dir)?,
-            ))
-        } else {
-            None
-        };
-        if let Some((source_size, output_size)) = sizes {
-            let ratio = if source_size > 0 {
-                foundation::numeric_cast::u64_to_f64(output_size)
-                    / foundation::numeric_cast::u64_to_f64(source_size)
-            } else {
-                0.0
-            };
-            println!(
-                "{} Source: {} → Output: {} ({:.1}%)",
-                pick_symbol("📊", "[STATS]"),
-                format_bytes(source_size),
-                format_bytes(output_size),
-                ratio * 100.0
-            );
+        // A worker can report one file even when several workers failed.
+        if mode_uses_standard_pipeline(&args.mode)
+            && !args.dry_run
+            && summary.total_unprocessed() == Some(0)
+            && let Some(failed) = summary.total_count(3).filter(|count| *count > 1)
+            && dev::infra::rich_panel::completed_file_failure_count(&err).is_none()
+        {
+            return Err(err.context(format!(
+                "Batch total: {failed} failed files. See individual diagnostics above"
+            )));
         }
+        return Err(err);
     }
 
     if !args.dry_run && pipeline_summary_has_reportable_outcome(&summary) {
@@ -3777,6 +5355,25 @@ fn run_drag_drop_inner(
             );
         }
         if let Some(failed_files) = summary.total_count(3).filter(|count| *count > 0) {
+            if summary.inventory_failures.len() == failed_files
+                && summary.total_unprocessed() == Some(0)
+                && (0..3).all(|index| summary.total_count(index).is_some())
+            {
+                for entry in scans.iter().flat_map(|scan| &scan.entries) {
+                    if entry.probe_failure.is_some()
+                        || summary
+                            .inventory_failures
+                            .contains_key(entry.source.path().to_string_lossy().as_ref())
+                    {
+                        foundation::batch_control::checkpoint()?;
+                        entry
+                            .source
+                            .verify_unchanged()
+                            .context("cannot confirm retention of rejected input")?;
+                    }
+                }
+                return Err(CompletedWithFileFailures::OriginalsVerified(failed_files).into());
+            }
             bail!("exiting with failures: {failed_files} file(s) did not complete successfully");
         }
     }
@@ -3804,13 +5401,6 @@ fn finalize_handoff_preservation(
         session.session_audit(),
         &format!("HANDOFF_PRESERVE_SCAN candidates={}", candidates.len()),
     )?;
-
-    println!(
-        "\n{} Handoff preserve (optional — post img/vid only)",
-        pick_symbol("⚠️", "[WARN]")
-    );
-    println!("   Source:    {}", source_root.display());
-    println!("   Optimized: {}", optimized_root.display());
 
     if candidates.is_empty() {
         println!("   {} No handoff gaps detected", pick_symbol("✓", "[OK]"));
@@ -3909,7 +5499,7 @@ fn validate_launcher_photos_working_copy_location(args: &Args) -> Result<()> {
         return Ok(());
     };
     use foundation::pipeline::verification::{
-        latest_working_copy_marker, matching_working_copy_markers,
+        matching_working_copy_markers, selected_working_copy_marker,
         validate_new_photos_working_copy_location, validate_photos_state_location,
     };
     let source = match fs::metadata(input) {
@@ -3955,7 +5545,7 @@ fn validate_launcher_photos_working_copy_location(args: &Args) -> Result<()> {
                 }
                 Err(error) => return Err(error.into()),
             };
-        if latest_working_copy_marker(&markers)?.is_some() {
+        if selected_working_copy_marker(&markers)?.is_some() {
             return Ok(());
         }
     }
@@ -3970,6 +5560,10 @@ fn initialize_launcher_runtime(args: &Args) -> Result<()> {
     let mut runtime = foundation::runtime_config::load(None, false)?;
     args.performance.apply_to(&mut runtime);
     args.cache.apply_to(&mut runtime);
+    args.photos.apply_to(&mut runtime);
+    if args.mode == LaunchMode::FastImg {
+        runtime.enforce_regular_img();
+    }
     foundation::runtime_config::install(runtime.config)
 }
 
@@ -3990,6 +5584,7 @@ fn inspect_routing_plan(
         "backup and Photos recovery selections are not applicable to standard routing plans"
     );
     validate_media_options(args)?;
+    let mut observed_volumes = std::collections::BTreeMap::new();
     let plans = standard_input_plans(args)?
         .iter()
         .map(|plan| {
@@ -4006,8 +5601,10 @@ fn inspect_routing_plan(
             )?;
             use dev::infra::preflight_plan::StorageObservation;
             let output = plan.output.as_deref().filter(|_| !plan.in_place);
-            routing.storage =
-                StorageObservation::observe(standard_resource_directory(input, output));
+            routing.storage = StorageObservation::observe_destination(
+                standard_resource_directory(input, output),
+                &mut observed_volumes,
+            );
             Ok(routing)
         })
         .collect::<Result<Vec<_>>>()?;
@@ -4040,7 +5637,7 @@ fn inspect_fast_img_retry_plan(args: &Args) -> Result<serde_json::Value> {
     };
     use foundation::pipeline::verification::{
         inspect_fresh_working_copy_dir_for_delivery, is_photos_working_copy_unavailable,
-        latest_working_copy_marker, matching_working_copy_markers,
+        matching_working_copy_markers, selected_working_copy_marker,
     };
 
     const OCCUPIED_OUTPUT_LIMIT: usize = 128;
@@ -4164,7 +5761,7 @@ fn inspect_fast_img_retry_plan(args: &Args) -> Result<serde_json::Value> {
             .iter()
             .find(|marker| marker.working_copy == recovery.working_copy)
     } else {
-        latest_working_copy_marker(&markers)?
+        selected_working_copy_marker(&markers)?
     };
     anyhow::ensure!(
         (explicit_parent.is_none() && cleanup_recovery.is_none()) || saved_previous.is_some(),
@@ -4195,42 +5792,78 @@ fn inspect_fast_img_retry_plan(args: &Args) -> Result<serde_json::Value> {
             Err(error) => return Err(error.into()),
         };
     let mut requested_delivery = None;
-    let mut matches_delivery = |context: &FailedRetryContext| -> Result<bool> {
-        if requested_delivery.is_none() {
-            requested_delivery = Some(failed_retry_delivery(args)?);
+    let mut delivery_conflict = |marker: &foundation::pipeline::verification::WorkingCopyMarker,
+                                 context: Option<&FailedRetryContext>|
+     -> Result<Option<&'static str>> {
+        let requested = match &mut requested_delivery {
+            Some(requested) => requested,
+            None => requested_delivery.insert(failed_retry_delivery(args)?),
+        };
+        if let Some(context) = context {
+            return Ok((requested != context.requested_delivery()).then_some(
+                "Existing failed retry has a different requested delivery target; no task was reused or reset"
+            ));
         }
-        Ok(requested_delivery.as_ref() == Some(context.requested_delivery()))
+        Ok(foundation::fast_img::saved_delivery_conflict(
+            marker, requested,
+        )?)
     };
     let previous_context = saved_previous
         .map(|marker| failed_retry_context(&marker.working_copy))
         .transpose()?
         .flatten();
-    let previous_delivery_conflict = if let Some(context) = &previous_context
+    let conflict = if let Some(marker) = saved_previous
         && !args.retry_failed
         && !args.no_resume
+        && !args.recover_photos_cleanup
     {
-        !matches_delivery(context)?
+        delivery_conflict(marker, previous_context.as_ref())?
     } else {
-        false
+        None
     };
-    anyhow::ensure!(
-        !previous_delivery_conflict || (decision == "automatic" && fresh_output.is_some()),
-        "Existing failed retry has a different requested delivery target; no task was reused or reset"
-    );
+    if let Some(reason) = conflict
+        && (decision != "automatic" || fresh_output.is_none())
+    {
+        bail!("MFB_RESUME_DESTINATION_CONFLICT: {reason}");
+    }
+    let previous_delivery_conflict = conflict.is_some();
+    let recorded_receipts = saved_previous
+        .filter(|_| args.shortest_path)
+        .map(|marker| marker.photos_imported_assets.len() + marker.tier2_imported_assets.len())
+        .filter(|&count| count > 0);
+    let inspectable_receipts = recorded_receipts.filter(|_| {
+        !previous_delivery_conflict
+            && saved_previous.is_some_and(|marker| {
+                marker.is_delivery_complete() && marker.photos_library_path.is_some()
+            })
+    });
+    let can_confirm_legacy_cleanup = args.shortest_path
+        && !previous_delivery_conflict
+        && saved_previous
+            .is_some_and(foundation::fast_img_store::legacy_cleanup_authorization_available);
     let previous = saved_previous.map(|marker| serde_json::json!({
+        "checkpoints": markers.iter().map(|entry| entry.resume_choice()).collect::<Vec<_>>(),
+        "selected_token": marker.resume_choice()["token"],
         "output_path": marker.working_copy,
         "stage": marker.stage.as_str(),
-        "terminal": marker.is_terminal(),
+        "terminal": marker.is_delivery_complete(),
         "recorded_failed_count": marker.failed_source_count(),
+        "recorded_photos_receipts": recorded_receipts,
+        "inspectable_photos_receipts": inspectable_receipts,
         "failed_retry_parent_output": previous_context.as_ref().map(|context| &context.parent().working_copy),
         "delivery_conflict": previous_delivery_conflict,
+        "saved_delete_source": marker.delete_source,
+        "legacy_cleanup_authorization_available": can_confirm_legacy_cleanup,
+        "legacy_preimport_encoded_count": (can_confirm_legacy_cleanup && marker.photos_library_path.is_none()).then_some(marker.blake3_log.len()),
+        "saved_in_source_directory": marker.in_source_directory,
+        "cleanup_conflict": marker.delete_source.unwrap_or(false) != args.delete_source,
     }));
     let failed_parent = if args.retry_failed {
         explicit_parent
     } else {
         match saved_previous.filter(|marker| {
             !previous_delivery_conflict
-                && marker.is_terminal()
+                && marker.is_delivery_complete()
                 && marker.failed_source_count() > 0
                 && marker.source_disposition_is_complete()
                 && marker.processing_contract.is_some()
@@ -4259,52 +5892,58 @@ fn inspect_fast_img_retry_plan(args: &Args) -> Result<serde_json::Value> {
             "filesystem_only"
         });
     }
-    let failed_only = failed_parent.as_ref().map(|parent| -> Result<_> {
-        let path = parent.child_working_copy();
-        let current = match fs::symlink_metadata(path) {
-            Ok(metadata) => Some(metadata),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error).context("inspect prospective failed-only output"),
-        };
-        let state = if current.as_ref().is_some_and(|metadata| !metadata.is_dir()) {
-            occupied.entry(path.to_owned()).or_insert("filesystem_only");
-            "conflict"
-        } else {
-            match read_marker(path) {
-                Ok(child) => {
-                    occupied.insert(path.to_owned(), "saved_task");
-                    let matches = match failed_retry_context(path)? {
-                        Some(context) if context.parent() == parent.marker() => {
-                            let matches = matches_delivery(&context)?;
-                            anyhow::ensure!(
-                                matches || !args.retry_failed,
-                                "Existing failed retry has a different requested delivery target; no task was reused or reset"
-                            );
-                            matches
+    let failed_only = failed_parent
+        .as_ref()
+        .map(|parent| -> Result<_> {
+            let path = parent.child_working_copy();
+            let current = match fs::symlink_metadata(path) {
+                Ok(metadata) => Some(metadata),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error).context("inspect prospective failed-only output"),
+            };
+            let state = if current.as_ref().is_some_and(|metadata| !metadata.is_dir()) {
+                occupied.entry(path.to_owned()).or_insert("filesystem_only");
+                "conflict"
+            } else {
+                match read_marker(path) {
+                    Ok(child) => {
+                        occupied.insert(path.to_owned(), "saved_task");
+                        let matches = match failed_retry_context(path)? {
+                            Some(context) if context.parent() == parent.marker() => {
+                                let conflict = delivery_conflict(&child, Some(&context))?;
+                                if let Some(reason) = conflict
+                                    && args.retry_failed
+                                {
+                                    bail!("MFB_RESUME_DESTINATION_CONFLICT: {reason}");
+                                }
+                                conflict.is_none()
+                            }
+                            _ => false,
+                        };
+                        if !matches {
+                            "conflict"
+                        } else if child.is_delivery_complete() {
+                            "completed"
+                        } else {
+                            "existing"
                         }
-                        _ => false,
-                    };
-                    if !matches {
-                        "conflict"
-                    } else if child.is_terminal() {
-                        "completed"
-                    } else {
-                        "existing"
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        if current.is_some() {
+                            occupied.insert(path.to_owned(), "filesystem_only");
+                            "conflict"
+                        } else {
+                            "available"
+                        }
+                    }
+                    Err(error) => {
+                        return Err(error).context("read prospective failed-only checkpoint");
                     }
                 }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    if current.is_some() {
-                        occupied.insert(path.to_owned(), "filesystem_only");
-                        "conflict"
-                    } else {
-                        "available"
-                    }
-                }
-                Err(error) => return Err(error).context("read prospective failed-only checkpoint"),
-            }
-        };
-        Ok(serde_json::json!({"output_path": path, "state": state}))
-    }).transpose()?;
+            };
+            Ok(serde_json::json!({"output_path": path, "state": state}))
+        })
+        .transpose()?;
     let proposed = if args.retry_failed {
         anyhow::ensure!(
             fresh_unavailable_reason.is_none()
@@ -4344,7 +5983,26 @@ fn inspect_fast_img_retry_plan(args: &Args) -> Result<serde_json::Value> {
     if args.shortest_path {
         unknown.push("photos_duplicate_count");
     }
-    Ok(serde_json::json!({
+    let mut overlap = None;
+    let saved_photos = args.inspect_saved_photos.as_deref().map(|selected| -> Result<_> {
+        let marker = saved_previous.context("no saved task for the requested Photos inspection")?;
+        anyhow::ensure!(selected.as_os_str() == marker.working_copy.as_os_str(), "saved Photos task changed before inspection");
+        let recorded = inspectable_receipts.context("Photos inspection requires a completed task with matching library and recorded originals")?;
+        let verified = if delivery_conflict(marker, previous_context.as_ref())?.is_none() {
+            if decision == "fresh" {
+                saved_photos_inspection(foundation::fast_img::inspect_saved_photos_overlap(marker, input))?.map(|(verified, count)| {
+                    overlap = count;
+                    verified
+                })
+            } else {
+                saved_photos_inspection(foundation::fast_img::inspect_saved_photos_originals(marker))?
+            }
+        } else {
+            None
+        };
+        Ok(serde_json::json!({"output_path": selected, "recorded": recorded, "verified": verified}))
+    }).transpose()?;
+    let mut report = serde_json::json!({
         "schema_version": 2,
         "kind": "fast_img_retry_plan",
         "input_path": input,
@@ -4361,9 +6019,82 @@ fn inspect_fast_img_retry_plan(args: &Args) -> Result<serde_json::Value> {
         "occupied_outputs": occupied.into_iter().map(|(path, ownership)| serde_json::json!({"path": path, "ownership": ownership})).collect::<Vec<_>>(),
         "currently_verified_completed": null,
         "currently_verified_reusable": null,
-        "potential_duplicate_photos": null,
+        "potential_duplicate_photos": overlap,
         "unknown": unknown,
-    }))
+    });
+    if let Some(inspection) = saved_photos {
+        report["saved_photos_originals"] = inspection;
+    }
+    if args.inspect_failed_inputs {
+        let parent = failed_parent
+            .as_ref()
+            .context("missing failed-only parent")?;
+        anyhow::ensure!(
+            args.retry_failed_parent.as_ref() == Some(&parent.marker().working_copy),
+            "failed-only input inspection requires the exact selected parent"
+        );
+        let child = parent.child_working_copy();
+        let selected = parent.marker().failed_source_count();
+        let inputs = match report["failed_only"]["state"].as_str() {
+            Some("available") => {
+                let blocked = match foundation::fast_img_store::capture_failed_retry_admissions(
+                    parent,
+                ) {
+                    Ok(admissions) => {
+                        anyhow::ensure!(
+                            admissions.len() == selected,
+                            "incomplete failed-only admission observation"
+                        );
+                        0
+                    }
+                    Err(error) => {
+                        let Some(evidence) = error.downcast_ref::<foundation::fast_img_store::FailedRetryAdmissionBlocked>() else { return Err(error); };
+                        evidence.issues.len()
+                    }
+                };
+                anyhow::ensure!(
+                    read_marker(child).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                        && fs::symlink_metadata(child)
+                            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound),
+                    "failed-only task changed during input inspection"
+                );
+                serde_json::json!({"selected": selected, "blocked": blocked})
+            }
+            Some("existing") => {
+                let marker = read_marker(child)?;
+                let context = failed_retry_context(child)?
+                    .context("missing failed-only admission manifest")?;
+                anyhow::ensure!(
+                    !marker.is_delivery_complete()
+                        && context.parent() == parent.marker()
+                        && context.admissions().len() == selected
+                        && delivery_conflict(&marker, Some(&context))?.is_none(),
+                    "failed-only child does not match the selected task"
+                );
+                let plan =
+                    foundation::fast_img_store::inspect_failed_retry_inputs(&marker, &context)?;
+                anyhow::ensure!(
+                    read_marker(child)? == marker
+                        && failed_retry_context(child)?.as_ref() == Some(&context),
+                    "failed-only task changed during input inspection"
+                );
+                serde_json::json!({"selected": selected, "blocked": plan.blocked.len(),
+                    "absent_with_delivery_record": plan.absent_with_delivery_record})
+            }
+            _ => bail!("failed-only input inspection requires a new or unfinished retry"),
+        };
+        let current = inspect_failed_retry_parent_for_delivery(
+            &parent.marker().working_copy,
+            args.shortest_path,
+        )?;
+        anyhow::ensure!(
+            current.snapshot_blake3() == parent.snapshot_blake3()
+                && current.child_working_copy() == child,
+            "failed-only task changed during input inspection"
+        );
+        report["failed_inputs"] = inputs;
+    }
+    Ok(report)
 }
 
 fn migrate_fast_img_state(args: &Args) -> Result<serde_json::Value> {
@@ -4433,14 +6164,25 @@ fn start_leased_session<L>(
 fn main() -> Result<std::process::ExitCode> {
     let args = apply_mode_overrides(Args::parse());
     foundation::entry_guard::require_gui_worker()?;
+    validate_photos_route(&args)?;
     if args.plan_json {
+        // The GUI reads a single JSON report. Keep probe stderr for classification only.
+        foundation::progress_mode::set_verbose_mode(false);
         #[cfg(unix)]
         isolate_preflight_process_group()?;
+        if args.delivery_preview {
+            println!("{}", serde_json::to_string(&preview_delivery(&args)?)?);
+            return Ok(std::process::ExitCode::SUCCESS);
+        }
         anyhow::ensure!(
             !args.keeps_vid_originals_in_place(),
             "local original inspection has no checkpoint plan; use --dry-run to inspect the selected sources"
         );
         if args.uses_checkpoint() {
+            anyhow::ensure!(
+                !args.inspector_view,
+                "the routing inspector requires standard processing"
+            );
             if args.shortest_path {
                 load_local_env()?;
             }
@@ -4449,12 +6191,23 @@ fn main() -> Result<std::process::ExitCode> {
                 serde_json::to_string_pretty(&inspect_fast_img_retry_plan(&args)?)?
             );
         } else {
+            anyhow::ensure!(
+                args.inspect_saved_photos.is_none() && !args.inspect_failed_inputs,
+                "saved task inspection requires a checkpoint preview"
+            );
             load_local_env()?;
             let report = inspect_routing_plan(&args, || {
                 let scratch = foundation::process_lock::inspect_mfb_root_path()?.join("tmp");
                 output_resource_check_dir(&scratch)
             })?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            if args.inspector_view {
+                use std::io::Write;
+                std::io::stdout()
+                    .lock()
+                    .write_all(&report.into_inspector_json()?)?;
+            } else {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
         }
         return Ok(std::process::ExitCode::SUCCESS);
     }
@@ -4490,6 +6243,19 @@ fn main() -> Result<std::process::ExitCode> {
     let mut dir_lock = None;
 
     let mut run_result = (|| {
+        if args.shortest_path || advanced_photos_requested() {
+            println!(
+                "[PHOTOS] configured=photos route={} preview={} resume={} delete_after_verification={}",
+                if advanced_photos_requested() {
+                    "advanced"
+                } else {
+                    "regular"
+                },
+                args.dry_run,
+                args.retry || args.resume || args.retry_failed,
+                args.delete_source
+            );
+        }
         if args.inputs.is_empty() {
             return run_with_history(&args, Some(&session), || {
                 bail!("at least one input path is required")
@@ -4540,7 +6306,11 @@ fn main() -> Result<std::process::ExitCode> {
         report_drag_drop_failure(&run_result);
     }
     match run_result {
-        Err(error) if error.chain().count() == 1 && error.is::<FastImgPartialDelivery>() => {
+        Err(error)
+            if error.chain().count() == 1
+                && (error.is::<FastImgPartialDelivery>()
+                    || error.is::<RequestedVerificationDeferral>()) =>
+        {
             Ok(std::process::ExitCode::FAILURE)
         }
         Err(error) if dev::infra::rich_panel::completed_file_failure_count(&error).is_some() => {
@@ -4556,6 +6326,12 @@ fn report_drag_drop_failure(result: &Result<()>) {
             return;
         }
         let completed_failures = dev::infra::rich_panel::completed_file_failure_count(err);
+        if err.chain().count() == 1 && err.is::<RequestedVerificationDeferral>() {
+            println!(
+                "[VERIFICATION DEFERRED] Final verification was deferred by request. Resume the task for strict verification and cleanup."
+            );
+            return;
+        }
         if err.chain().count() == 1
             && let Some(outcome) = err.downcast_ref::<FastImgPartialDelivery>()
         {
@@ -4596,6 +6372,199 @@ mod tests {
     use dev::infra::process_stream::ProcessorByteTotals;
     use foundation::infra::runtime_config::RuntimeConfig;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn photos_route_rejects_silent_local_execution() -> Result<()> {
+        let args = Args::try_parse_from(["pemia", "--mode", "images", "--shortest-path"])?;
+        anyhow::ensure!(validate_photos_route(&args).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn photos_worker_cannot_claim_local_success_as_an_import() -> Result<()> {
+        let stats = ProcessorStats {
+            succeeded: 1,
+            ..Default::default()
+        };
+        let local = || Some(serde_json::json!({"photos_verified": 0}));
+        assert!(verify_photos_worker_result(None, &stats, true).is_err());
+        assert!(verify_photos_worker_result(local(), &stats, true).is_err());
+        verify_photos_worker_result(local(), &stats, false)?;
+        let receipt = |verified, sent, confirmed| {
+            Some(serde_json::json!({
+                "photos_verified": verified, "photos_import_activity": {"submitted": sent, "acknowledged": confirmed}
+            }))
+        };
+        assert!(verify_photos_worker_result(receipt(0, 1, 0), &stats, true).is_err());
+        assert!(verify_photos_worker_result(receipt(1, 0, 1), &stats, true).is_err());
+        assert!(
+            verify_photos_worker_result(
+                Some(serde_json::json!({"photos_verified": 1})),
+                &stats,
+                true
+            )
+            .is_err()
+        );
+        verify_photos_worker_result(receipt(1, 1, 1), &stats, true)?;
+        verify_photos_worker_result(receipt(1, 0, 0), &stats, true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn adjacent_preview_uses_live_planners_without_reserving_or_scanning() -> Result<()> {
+        const CHILD: &str = "PEMIA_TEST_ADJACENT_PREVIEW";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let dir = PathBuf::from(root);
+            let album = dir.join("Test album");
+            fs::create_dir(&album)?;
+            let file = album.join("photo.png");
+            fs::write(&file, b"synthetic, deliberately undecodable")?;
+            let flags = ["pemia", "--plan-json", "--delivery-preview"];
+            for (mode, input, expected) in [
+                ("fast-img", &file, dir.join("Test album_optimized")),
+                ("fast-vid", &file, album.join("photo.png_optimized")),
+                ("images", &file, album.join("photo.png_optimized")),
+                ("videos", &file, album.join("photo.png_optimized")),
+                ("images", &album, dir.join("Test album_optimized")),
+            ] {
+                let args = Args::try_parse_from(flags.into_iter().chain([
+                    "--mode",
+                    mode,
+                    "--",
+                    input.to_str().unwrap(),
+                ]))?;
+                assert_eq!(preview_adjacent_directory(&args)?, expected);
+                assert!(!expected.try_exists()?);
+            }
+            for name in ["photo.png_optimized", "photo.png_optimized_2"] {
+                fs::create_dir(album.join(name))?;
+            }
+            for mode in ["videos", "fast-vid"] {
+                let mut args = Args::try_parse_from(flags.into_iter().chain([
+                    "--mode",
+                    mode,
+                    "--",
+                    file.to_str().unwrap(),
+                ]))?;
+                let planned = preview_adjacent_directory(&args)?;
+                assert_eq!(planned, album.join("photo.png_optimized_3"));
+                assert!(!planned.try_exists()?);
+                args.inputs.push(album.clone());
+                assert!(preview_adjacent_directory(&args).is_err());
+            }
+            let other = dir.join("separate").join("Test album");
+            fs::create_dir_all(&other)?;
+            let hardlink = other.join("alias.png");
+            fs::hard_link(&file, &hardlink)?;
+            let sibling = album.join("keep.png");
+            fs::write(&sibling, b"another image")?;
+            fs::create_dir(dir.join("Test album_optimized"))?;
+            for mode in ["images", "videos", "fast-img", "fast-vid"] {
+                let mut args = Args::try_parse_from(flags.into_iter().chain(["--mode", mode]))?;
+                for pair in [
+                    [&file, &file],
+                    [&album, &file],
+                    [&file, &album],
+                    [&album, &album],
+                ] {
+                    args.inputs = pair.into_iter().cloned().collect();
+                    assert!(preview_delivery(&args).is_err());
+                }
+                #[cfg(any(unix, windows))]
+                {
+                    args.inputs = vec![file.clone(), hardlink.clone()];
+                    assert!(preview_delivery(&args).is_err());
+                }
+                args.inputs = vec![album.clone(), other.clone()];
+                let batch = preview_delivery(&args)?;
+                assert_eq!(batch.count, 2);
+                assert_eq!(batch.directory, Some(dir.join("Test album_optimized_2")));
+                assert!(!dir.join("Test album_optimized_2").try_exists()?);
+                args.inputs = vec![file.clone(), sibling.clone()];
+                assert_eq!(preview_delivery(&args)?.count, 2);
+                if mode == "images" {
+                    args.in_place = true;
+                    assert!(preview_delivery(&args)?.directory.is_none());
+                    args.inputs.push(album.clone());
+                    assert!(preview_delivery(&args).is_err());
+                }
+            }
+            let mut outputs = BTreeSet::new();
+            let sources = checked_input_paths(&[album.clone(), other.clone()])?;
+            assert!(check_output_path(&sources, &mut outputs, &other.join("inside")).is_err());
+            assert!(check_output_path(&sources, &mut outputs, &dir).is_err());
+            let planned = dir.join("fresh");
+            check_output_path(&sources, &mut outputs, &planned)?;
+            assert!(check_output_path(&sources, &mut outputs, &planned.join("nested")).is_err());
+            assert!(!planned.try_exists()?);
+            assert_eq!(fs::read(&file)?, b"synthetic, deliberately undecodable");
+            assert!(!dir.join("state").try_exists()?);
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let status = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "tests::adjacent_preview_uses_live_planners_without_reserving_or_scanning",
+                "--nocapture",
+            ])
+            .env(CHILD, &root)
+            .env("PEMIA_OUTPUT_NEXT_TO_SOURCE", "0")
+            .env("PEMIA_DELIVERY_INTENT", "local")
+            .env("PEMIA_REGULAR_LOCAL_DESTINATION", "adjacent")
+            .env("PEMIA_LOCAL_OUTPUT_PARENT", "")
+            .env("MFB_HOME_ROOT", root.join("state"))
+            .env_remove("MFB_LOG_DIR")
+            .env_remove("PEMIA_ADVANCED_PHOTOS")
+            .status()?;
+        anyhow::ensure!(status.success(), "adjacent preview failed");
+        Ok(())
+    }
+
+    #[test]
+    fn advanced_photos_plan_separates_media_and_resumes_only_a_saved_generation() -> Result<()> {
+        const CHILD: &str = "PEMIA_TEST_ADVANCED_PHOTOS_PLAN";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let dir = PathBuf::from(root);
+            let input = dir.join("inputs/selected");
+            fs::create_dir_all(&input)?;
+            let args = Args::try_parse_from(["pemia", "--images-only", input.to_str().unwrap()])?;
+            validate_media_options(&args)?;
+            let first = bind_processing_output(&args)?.output.unwrap();
+            anyhow::ensure!(!first.starts_with(&input) && !first.try_exists()?);
+            anyhow::ensure!(
+                advanced_photos_output(&input, ProcessingFilter::ImagesOnly, true).is_err()
+            );
+            foundation::pipeline::verification::prepare_photos_working_copy_parent(&input, &first)?;
+            fs::create_dir(&first)?;
+            let second = advanced_photos_output(&input, ProcessingFilter::ImagesOnly, false)?;
+            anyhow::ensure!(first != second && !second.try_exists()?);
+            anyhow::ensure!(
+                advanced_photos_output(&input, ProcessingFilter::ImagesOnly, true)? == first
+            );
+            anyhow::ensure!(
+                advanced_photos_output(&input, ProcessingFilter::VideosOnly, true).is_err()
+            );
+            anyhow::ensure!(fs::read_dir(&input)?.next().is_none());
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().canonicalize()?;
+        let status = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "tests::advanced_photos_plan_separates_media_and_resumes_only_a_saved_generation",
+                "--nocapture",
+            ])
+            .env(CHILD, &path)
+            .env("PEMIA_ADVANCED_PHOTOS", "1")
+            .env("MFB_HOME_ROOT", path.join("private"))
+            .env_remove("MFB_LOG_DIR")
+            .status()?;
+        anyhow::ensure!(status.success(), "synthetic advanced Photos plan failed");
+        Ok(())
+    }
 
     #[test]
     fn partial_delivery_presentation_requires_current_complete_delivery_evidence() {
@@ -4655,6 +6624,36 @@ mod tests {
         complete_proof["source_retained"] = 2.into();
         complete_proof["failures_outside_retry_inventory"] = 1.into();
         assert!(classify(&complete_proof));
+        let mut originals = complete_proof.clone();
+        originals["encoded"] = 0.into();
+        originals["primary_verification_complete"] = false.into();
+        originals["original_verification_deferred"] = false.into();
+        originals["verification_deferred"] = false.into();
+        originals["original_delivery"] =
+            serde_json::json!({"photos_verified":12,"source_cleanup_confirmed":12});
+        assert!(classify(&originals));
+        assert!(
+            fast_img_partial_cleanup_verified(
+                &format!("MFB_FAST_IMG_RESULT={originals}"),
+                &stats,
+                Path::new("/source"),
+                Path::new("/output"),
+                true,
+            )
+            .is_none()
+        );
+        for (key, value) in [
+            ("failed_sources_verified", 1.into()),
+            ("original_verification_deferred", true.into()),
+            ("primary_cleanup_complete", false.into()),
+            ("source_directory", "/wrong".into()),
+        ] {
+            let mut invalid = originals.clone();
+            invalid[key] = value;
+            assert!(!classify(&invalid), "{key}");
+        }
+        originals["original_delivery"]["source_cleanup_confirmed"] = 11.into();
+        assert!(!classify(&originals));
         assert_eq!(
             fast_img_partial_cleanup_verified(
                 &format!("MFB_FAST_IMG_RESULT={complete_proof}"),
@@ -4930,6 +6929,70 @@ mod tests {
     }
 
     #[test]
+    fn xmp_merge_reaches_only_supported_archive_workers() -> Result<()> {
+        for (mode, strategy, photos, supported) in [
+            ("fast-img", "jxl", false, true),
+            ("fast-img", "jxl", true, true),
+            ("fast-img", "avif", false, false),
+            ("fast-vid", "apple-vid", true, true),
+            ("fast-vid", "apple-vid", false, false),
+        ] {
+            let mut args = Args::try_parse_from([
+                "pemia",
+                "--mode",
+                mode,
+                "--strategy",
+                strategy,
+                "--merge-xmp=false",
+                "synthetic",
+            ])?;
+            args.shortest_path = photos;
+            assert_eq!(
+                validate_media_options(&args).is_ok(),
+                supported,
+                "{strategy} photos={photos}"
+            );
+            if supported {
+                let mut forwarded = vec![];
+                push_img_policy_args(&mut forwarded, &args)?;
+                assert!(forwarded.iter().any(|arg| arg == "--merge-xmp=false"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mov_preference_reaches_regular_vid_only() -> Result<()> {
+        for (mode, strategy, supported) in [
+            ("fast-vid", "apple-vid", true),
+            ("fast-vid", "distribution-vid", false),
+            ("fast-img", "jxl", false),
+        ] {
+            let mut args = Args::try_parse_from([
+                "pemia",
+                "--mode",
+                mode,
+                "--strategy",
+                strategy,
+                "--prefer-mov=false",
+                "--special-media=false",
+                "synthetic",
+            ])?;
+            for photos in [false, true] {
+                args.shortest_path = photos;
+                assert_eq!(validate_media_options(&args).is_ok(), supported);
+                if supported {
+                    let mut forwarded = vec![];
+                    push_img_policy_args(&mut forwarded, &args)?;
+                    assert!(forwarded.iter().any(|arg| arg == "--prefer-mov=false"));
+                    assert!(forwarded.iter().any(|arg| arg == "--special-media=false"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fast_vid_defaults_to_unified_archive_in_private_state() -> Result<()> {
         if isolated_state_test() {
             return Ok(());
@@ -4965,6 +7028,17 @@ mod tests {
             );
             assert!(command.args.iter().any(|arg| arg == "--shortest-path"));
             assert!(command.args.iter().any(|arg| arg == "--no-resume"));
+            assert!(!command.args.iter().any(|arg| arg == "--delete-source"));
+            args.delete_source = true;
+            let (delete_command, _) =
+                fast_img_launch_command(&args, Path::new("/repo"), selection)?;
+            assert!(
+                delete_command
+                    .args
+                    .iter()
+                    .any(|arg| arg == "--delete-source")
+            );
+            args.delete_source = false;
             assert!(!output.exists());
             args.strategy = Some("avif".into());
             assert!(validate_media_options(&args).is_err());
@@ -5092,6 +7166,11 @@ mod tests {
             report["proposed_output"].as_str(),
             root.join("source_optimized").to_str()
         );
+        assert!(report.get("saved_photos_originals").is_none());
+        let selected = root.join("unrelated-saved-output");
+        args.inspect_saved_photos = Some(selected);
+        assert!(inspect_fast_img_retry_plan(&args).is_err());
+        args.inspect_saved_photos = None;
         assert!(report["previous"].is_null());
         assert!(report["currently_verified_completed"].is_null());
         assert!(report["currently_verified_reusable"].is_null());
@@ -5286,11 +7365,15 @@ mod tests {
         let mut marker = WorkingCopyMarker::new(source, output.clone(), 1);
         marker.stage = FastImgStageName::CleanupComplete;
         marker.processing_contract = Some(FastImgProcessingContract {
+            keep_xmp_pairs: false,
+            special_media: false,
             schema: 1,
+            size_tolerance_bytes: None,
             tool_policy: ToolPolicy::Single,
             fallback_policy: FallbackPolicy::Strict,
             encoding: FastImgEncodingParameters::Jxl {
                 pixel_effort_ceiling: None,
+                lossless_repair: false,
                 jpeg_effort: 11,
                 jpeg_effort_search: foundation::runtime_config::JpegEffortSearch::Full,
                 archive: false,
@@ -5480,7 +7563,10 @@ mod tests {
         let report = inspect_fast_img_retry_plan(&plan)?;
         assert_eq!(report["kind"], "fast_img_retry_plan");
         assert_eq!(report["previous"]["output_path"].as_str(), output.to_str());
-        assert_eq!(report["proposed_output"].as_str(), output.to_str());
+        assert_eq!(report["previous"]["delivery_conflict"], true);
+        assert_eq!(report["proposed_output"], report["fresh_output"]);
+        assert_ne!(report["proposed_output"].as_str(), output.to_str());
+        assert_eq!(foundation::fast_img_store::read_marker(&output)?, marker);
         Ok(())
     }
 
@@ -5577,11 +7663,15 @@ mod tests {
         let mut marker = WorkingCopyMarker::new(input.clone(), output.clone(), 1);
         marker.stage = FastImgStageName::CleanupComplete;
         marker.processing_contract = Some(FastImgProcessingContract {
+            keep_xmp_pairs: false,
+            special_media: false,
             schema: 1,
+            size_tolerance_bytes: None,
             tool_policy: ToolPolicy::Single,
             fallback_policy: FallbackPolicy::Strict,
             encoding: FastImgEncodingParameters::Jxl {
                 pixel_effort_ceiling: None,
+                lossless_repair: false,
                 jpeg_effort: 11,
                 jpeg_effort_search: foundation::runtime_config::JpegEffortSearch::Full,
                 archive: false,
@@ -5604,6 +7694,21 @@ mod tests {
         assert_eq!(report["previous"]["output_path"].as_str(), output.to_str());
         assert_eq!(report["previous"]["recorded_failed_count"], 1);
         assert_eq!(report["failed_only"]["state"], "available");
+        assert!(report.get("failed_inputs").is_none());
+        args.retry_failed_parent = Some(output.clone());
+        args.retry_failed = true;
+        args.inspect_failed_inputs = true;
+        assert_eq!(
+            inspect_fast_img_retry_plan(&args)?["failed_inputs"],
+            serde_json::json!({"selected":1,"blocked":1})
+        );
+        fs::write(input.join("missing.jpg"), b"synthetic source now available")?;
+        assert_eq!(
+            inspect_fast_img_retry_plan(&args)?["failed_inputs"],
+            serde_json::json!({"selected":1,"blocked":0})
+        );
+        fs::remove_file(input.join("missing.jpg"))?;
+        args.inspect_failed_inputs = false;
         assert!(!child.exists());
         fs::write(child, b"preserve this unmanaged child path")?;
         fs::remove_dir(&input)?;
@@ -5615,6 +7720,176 @@ mod tests {
         assert_eq!(report["failed_only"]["state"], "conflict");
         assert_eq!(fs::read(child)?, b"preserve this unmanaged child path");
         assert_eq!(foundation::fast_img_store::read_marker(&output)?, marker);
+        Ok(())
+    }
+
+    #[test]
+    fn retained_delivery_failed_retry_preview_binds_parent_and_forwards_selection() -> Result<()> {
+        if isolated_state_test() {
+            return Ok(());
+        }
+        use foundation::pipeline::verification::{
+            FastImgEncodingParameters, FastImgProcessingContract, FastImgStageName,
+            SkippedSourceEntry, WorkingCopyMarker,
+        };
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let _state = foundation::common_utils::EnvGuard::set(
+            foundation::constants::ENV_MFB_HOME_ROOT,
+            root.join("state").to_str().unwrap(),
+        );
+        let source = root.join("source");
+        let output = root.join("source_optimized");
+        fs::create_dir(&source)?;
+        let failed = source.join("failed.jpg");
+        fs::write(&failed, b"synthetic failed source")?;
+        let mut marker = WorkingCopyMarker::new(source.clone(), output.clone(), 1);
+        marker.stage = FastImgStageName::TranscodeComplete;
+        foundation::fast_img_store::FailedRetryDeliveryIntent::Local
+            .bind_new_marker(&mut marker)?;
+        marker.delete_source = Some(false);
+        marker.retained_delivery_complete = true;
+        marker.processing_contract = Some(FastImgProcessingContract {
+            keep_xmp_pairs: false,
+            special_media: false,
+            schema: 1,
+            size_tolerance_bytes: None,
+            tool_policy: ToolPolicy::Single,
+            fallback_policy: FallbackPolicy::Strict,
+            encoding: FastImgEncodingParameters::Jxl {
+                pixel_effort_ceiling: None,
+                lossless_repair: false,
+                jpeg_effort: 11,
+                jpeg_effort_search: foundation::runtime_config::JpegEffortSearch::Full,
+                archive: false,
+                allow_expert_options: false,
+            },
+        });
+        marker.failed_sources.insert(
+            "failed.jpg".into(),
+            SkippedSourceEntry {
+                src: blake3::hash(b"synthetic failed source")
+                    .to_hex()
+                    .to_string(),
+                reason: "synthetic failure".into(),
+            },
+        );
+        foundation::pipeline::verification::write_marker_atomic(&marker)?;
+        let mut args = Args::try_parse_from(["mfb", "--mode", "fast-img", "--plan-json"])?;
+        args.inputs = vec![source.clone()];
+        let preview = inspect_fast_img_retry_plan(&args)?;
+        assert_eq!(preview["failed_only"]["state"], "available");
+        args.retry_failed = true;
+        args.retry_failed_parent = Some(output.clone());
+        let retry = inspect_fast_img_retry_plan(&args)?;
+        assert_eq!(retry["decision"], "failed_only");
+        let (command, _) = fast_img_launch_command(&args, Path::new("/repo"), &source)?;
+        assert!(command.args.contains(&"--retry-failed".to_owned()));
+        assert!(!command.args.contains(&"--delete-source".to_owned()));
+        assert_eq!(fs::read(failed)?, b"synthetic failed source");
+        assert_eq!(foundation::fast_img_store::read_marker(&output)?, marker);
+        Ok(())
+    }
+
+    #[test]
+    fn fast_img_conflict_preview_protects_ordinary_photos_delivery() -> Result<()> {
+        if isolated_state_test() {
+            return Ok(());
+        }
+        use foundation::common_utils::EnvGuard;
+        use foundation::pipeline::verification::{
+            FastImgStageName, WorkingCopyMarker, write_marker_atomic,
+        };
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let state = root.join("state");
+        let _state = EnvGuard::set(
+            foundation::constants::ENV_MFB_HOME_ROOT,
+            state.to_str().unwrap(),
+        );
+        let source = root.join("sample");
+        let output = root.join("sample_optimized");
+        fs::create_dir(&source)?;
+        fs::create_dir(&output)?;
+        let file = source.join("synthetic.jpg");
+        fs::write(&file, b"retained synthetic source")?;
+        let library = root.join("Saved.photoslibrary");
+        let other = root.join("Other.photoslibrary");
+        for path in [&library, &other] {
+            fs::create_dir_all(path.join("database"))?;
+            fs::write(
+                path.join("database/Photos.sqlite"),
+                b"synthetic path identity",
+            )?;
+        }
+        let _library = EnvGuard::set("MFB_PHOTOS_LIBRARY_PATH", library.to_str().unwrap());
+        let mut args = Args::try_parse_from([
+            "pemia",
+            "--mode",
+            "fast-img",
+            "--plan-json",
+            "--shortest-path",
+            "--photos-album-name",
+            "Archive A",
+        ])?;
+        args.inputs = vec![source.clone()];
+        let mut marker = WorkingCopyMarker::new(source, output.clone(), 1);
+        marker.stage = FastImgStageName::Importing;
+        marker.photos_import_naming_policy = Some(r#"[null,"Archive A",true]"#.into());
+        marker.photos_library_path = Some(library);
+        write_marker_atomic(&marker)?;
+
+        let same = inspect_fast_img_retry_plan(&args)?;
+        assert!(same["potential_duplicate_photos"].is_null());
+        assert!(same.get("saved_photos_originals").is_none());
+        assert_eq!(same["previous"]["delivery_conflict"], false);
+        assert_eq!(same["proposed_output"].as_str(), output.to_str());
+        let conflict = |args: &Args, cause: &str| -> Result<()> {
+            let auto = inspect_fast_img_retry_plan(args)?;
+            assert!(auto["previous"]["failed_retry_parent_output"].is_null());
+            assert_eq!(auto["previous"]["delivery_conflict"], true);
+            assert_eq!(auto["proposed_output"], auto["fresh_output"]);
+            let fresh = PathBuf::from(auto["fresh_output"].as_str().unwrap());
+            assert_ne!(fresh, output);
+            assert!(!fresh.exists());
+            let mut selection = args.clone();
+            selection.resume = true;
+            selection.output = Some(output.clone());
+            assert!(
+                format!("{:#}", inspect_fast_img_retry_plan(&selection).unwrap_err())
+                    .contains(cause)
+            );
+            selection.resume = false;
+            selection.no_resume = true;
+            selection.output = Some(fresh.clone());
+            assert_eq!(
+                inspect_fast_img_retry_plan(&selection)?["proposed_output"].as_str(),
+                fresh.to_str()
+            );
+            assert!(!fresh.exists());
+            assert_eq!(foundation::fast_img_store::read_marker(&output)?, marker);
+            assert_eq!(fs::read(&file)?, b"retained synthetic source");
+            Ok(())
+        };
+        let mut local = args.clone();
+        local.shortest_path = false;
+        conflict(&local, "cannot be continued as local delivery")?;
+        {
+            let _other = EnvGuard::set("MFB_PHOTOS_LIBRARY_PATH", other.to_str().unwrap());
+            conflict(&args, "library binding mismatch")?;
+        }
+        let mut changed_album = Args::try_parse_from([
+            "pemia",
+            "--mode",
+            "fast-img",
+            "--plan-json",
+            "--shortest-path",
+            "--photos-album-name",
+            "Archive B",
+        ])?;
+        changed_album.inputs = args.inputs;
+        conflict(&changed_album, "naming policy changed")?;
         Ok(())
     }
 
@@ -5691,11 +7966,15 @@ mod tests {
             marker.started_at = parent_started.into();
             marker.stage = FastImgStageName::CleanupComplete;
             marker.processing_contract = Some(FastImgProcessingContract {
+                keep_xmp_pairs: false,
+                special_media: false,
                 schema: 1,
+                size_tolerance_bytes: None,
                 tool_policy: ToolPolicy::Single,
                 fallback_policy: FallbackPolicy::Strict,
                 encoding: FastImgEncodingParameters::Jxl {
                     pixel_effort_ceiling: None,
+                    lossless_repair: false,
                     jpeg_effort: 11,
                     jpeg_effort_search: foundation::runtime_config::JpegEffortSearch::Full,
                     archive: false,
@@ -5716,6 +7995,71 @@ mod tests {
             Ok((source, output, child.working_copy))
         };
 
+        let legacy_source = root.join("legacy-source");
+        fs::create_dir_all(&legacy_source)?;
+        let legacy_output = root.join("legacy-output");
+        let mut legacy = WorkingCopyMarker::new(legacy_source.clone(), legacy_output, 0);
+        legacy.stage = FastImgStageName::Gate3Passed;
+        legacy.photos_library_path = Some(library.clone());
+        foundation::pipeline::verification::write_marker_atomic(&legacy)?;
+        let mut legacy_args = request("CLI Album")?;
+        legacy_args.inputs = vec![legacy_source];
+        assert_eq!(
+            inspect_fast_img_retry_plan(&legacy_args)?["previous"]["legacy_cleanup_authorization_available"],
+            true
+        );
+        {
+            let _other = EnvGuard::set("MFB_PHOTOS_LIBRARY_PATH", other_library.to_str().unwrap());
+            assert_eq!(
+                inspect_fast_img_retry_plan(&legacy_args)?["previous"]["legacy_cleanup_authorization_available"],
+                false
+            );
+        }
+        legacy_args.shortest_path = false;
+        assert_eq!(
+            inspect_fast_img_retry_plan(&legacy_args)?["previous"]["legacy_cleanup_authorization_available"],
+            false
+        );
+
+        let source = root.join("before-first-import");
+        fs::create_dir(&source)?;
+        let output = foundation::verification::photos_working_copy_base(&source)?;
+        foundation::verification::prepare_photos_working_copy_parent(&source, &output)?;
+        let mut before_import = WorkingCopyMarker::new(source.clone(), output.clone(), 1);
+        before_import.stage = FastImgStageName::Gate1Failed;
+        before_import.encoded_count = 1;
+        before_import.blake3_log.insert(
+            "sample.png".into(),
+            foundation::verification::Blake3Entry {
+                out_rel: Some("sample.JXL".into()),
+                src: blake3::hash(b"synthetic source").to_hex().to_string(),
+                out: blake3::hash(b"synthetic output").to_hex().to_string(),
+                library_asset: None,
+            },
+        );
+        foundation::verification::write_marker_atomic(&before_import)?;
+        let mut before_args = request("CLI Album")?;
+        before_args.inputs = vec![source];
+        before_args.delete_source = true;
+        let plan = inspect_fast_img_retry_plan(&before_args)?;
+        assert_eq!(plan["proposed_output"].as_str(), output.to_str());
+        assert_eq!(
+            plan["previous"]["legacy_cleanup_authorization_available"],
+            true
+        );
+        assert_eq!(plan["previous"]["legacy_preimport_encoded_count"], 1);
+        assert_eq!(
+            foundation::fast_img_store::read_marker(&output)?,
+            before_import
+        );
+        assert!(
+            !plan["fresh_output"]
+                .as_str()
+                .map(Path::new)
+                .unwrap()
+                .exists()
+        );
+
         let (source, parent, child) = checkpoint("optional", "2099-01-01T00:00:00Z")?;
         let mut args = request("CLI Album")?;
         args.inputs = vec![source];
@@ -5727,6 +8071,23 @@ mod tests {
             child.to_str()
         );
         let mut changed_config = args.clone();
+        let mut inspect = args.clone();
+        inspect.retry_failed = true;
+        inspect.retry_failed_parent = Some(parent.clone());
+        inspect.inspect_failed_inputs = true;
+        let file = inspect.inputs[0].join("sample.jpg");
+        for (observation, blocked) in [("original", 0), ("missing", 1), ("replaced", 1)] {
+            match observation {
+                "missing" => fs::remove_file(&file)?,
+                "replaced" => fs::write(&file, b"replacement synthetic bytes")?,
+                _ => {}
+            }
+            assert_eq!(
+                inspect_fast_img_retry_plan(&inspect)?["failed_inputs"],
+                serde_json::json!({"selected": 1, "blocked": blocked, "absent_with_delivery_record": 0}),
+                "{observation} failed-only input"
+            );
+        }
         changed_config.img_config = Some(other_config);
         assert_eq!(
             inspect_fast_img_retry_plan(&changed_config)?["failed_only"]["state"],
@@ -5753,6 +8114,17 @@ mod tests {
         let report = inspect_fast_img_retry_plan(&args)?;
         assert_eq!(report["proposed_output"].as_str(), child.to_str());
         assert_eq!(report["previous"]["delivery_conflict"], false);
+        assert!(report["previous"]["saved_delete_source"].is_null());
+        assert_eq!(report["previous"]["saved_in_source_directory"], false);
+        assert_eq!(report["previous"]["cleanup_conflict"], false);
+        let mut cleanup_request = args.clone();
+        cleanup_request.delete_source = true;
+        let cleanup_preview = inspect_fast_img_retry_plan(&cleanup_request)?;
+        assert_eq!(cleanup_preview["previous"]["cleanup_conflict"], true);
+        assert_eq!(
+            cleanup_preview["proposed_output"],
+            report["proposed_output"]
+        );
         {
             let _other = EnvGuard::set("MFB_PHOTOS_LIBRARY_PATH", other_library.to_str().unwrap());
             let report = inspect_fast_img_retry_plan(&args)?;
@@ -5767,7 +8139,7 @@ mod tests {
                 inspect_fast_img_retry_plan(&selected)
                     .unwrap_err()
                     .to_string()
-                    .contains("different requested delivery target")
+                    .contains("MFB_RESUME_DESTINATION_CONFLICT:")
             );
         }
         args.retry = true;
@@ -5792,9 +8164,12 @@ mod tests {
         let mut args = Args::try_parse_from(["mfb", "--plan-json", "--mode", "auto"]).unwrap();
         args.inputs = vec![first.clone(), second.clone()];
         let plan = inspect_routing_plan(&args, || Ok(temp.path().to_path_buf())).unwrap();
-        assert_eq!(plan.schema_version, 6);
+        assert_eq!(plan.schema_version, 12);
+        #[cfg(not(unix))]
+        assert_eq!(plan.plans[0].disk_admission.minimum(), None);
+        #[cfg(unix)]
         assert_eq!(
-            plan.launcher_minimum_free_bytes,
+            plan.plans[0].disk_admission.minimum(),
             Some(2_147_483_648 + plan.plans[0].selected_media_bytes)
         );
         let scratch = plan.scratch_storage.unwrap();
@@ -5830,8 +8205,9 @@ mod tests {
             inspect_routing_plan(&args, || panic!("no scratch probe without selected media"))
                 .unwrap();
         assert!(filtered.workers.is_empty());
-        assert_eq!(filtered.launcher_minimum_free_bytes, None);
+        assert_eq!(filtered.plans[0].disk_admission.minimum(), None);
         assert!(filtered.scratch_storage.is_none());
+        assert!(filtered.host_memory.is_none());
         assert_eq!(filtered.plans[0].filtered_media, 1);
         args.mode = LaunchMode::FastImg;
         assert!(
@@ -5868,8 +8244,11 @@ mod tests {
             report.plans[0].storage_scope,
             dev::infra::preflight_plan::StorageScope::Input
         );
+        #[cfg(not(unix))]
+        assert_eq!(report.plans[0].disk_admission.minimum(), None);
+        #[cfg(unix)]
         assert_eq!(
-            report.launcher_minimum_free_bytes,
+            report.plans[0].disk_admission.minimum(),
             Some(2_147_483_648 + u64::try_from(image.len())?)
         );
         #[cfg(unix)]
@@ -5979,6 +8358,246 @@ mod tests {
     }
 
     #[test]
+    fn advanced_vid_recovery_enters_delivery_but_not_compression() -> Result<()> {
+        if isolated_state_test() {
+            return Ok(());
+        }
+        use foundation::common_utils::EnvGuard;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("state");
+        let _root = EnvGuard::set("MFB_HOME_ROOT", root.to_str().unwrap());
+        let _exclusive = EnvGuard::set("PEMIA_ADVANCED_EXCLUDE_REGULAR", "1");
+        let _repair = EnvGuard::set("PEMIA_ADVANCED_VID_REPAIR", "1");
+        let mut video = Args::try_parse_from(["pemia", "--mode", "videos"])?;
+        assert!(!foundation::runtime_config::advanced_vid_repair());
+        assert!(validate_media_options(&video).is_err());
+        drop(_exclusive);
+        let _regular = EnvGuard::set("PEMIA_REGULAR_VID_ONLY", "1");
+        validate_media_options(&video)?;
+        {
+            let _lossy = EnvGuard::set("PEMIA_ADVANCED_ALLOW_LOSSY", "1");
+            assert!(validate_media_options(&video).is_err());
+        }
+        for other in ["fast-vid", "images"] {
+            assert!(
+                validate_media_options(&Args::try_parse_from(["pemia", "--mode", other])?).is_err()
+            );
+        }
+        let input = dir.path().join("inputs");
+        fs::create_dir(&input)?;
+        let good = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0,\0\0\0\0\x01\0\x01\0\0\x02\x02\x4c\x01\0;";
+        fs::write(input.join("ordinary.gif"), good)?;
+        fs::write(input.join("truncated.gif"), &good[..good.len() - 1])?;
+        let unknown = input.join("unknown.gif");
+        fs::write(
+            &unknown,
+            [&good[..good.len() - 5], b"\x01\x0c\0;GIF89a"].concat(),
+        )?;
+        let mut scan = dev::infra::drag_drop::inspect_content(&input, processing_filter(&video))?;
+        assert_eq!(
+            (
+                scan.excluded_regular_count,
+                scan.probe_failures,
+                scan.vid_count
+            ),
+            (0, 2, 1)
+        );
+        assert!(!root.join("recovered-vid").exists());
+        let mut summary = PipelineSummary::default();
+        let output = dir.path().join("visible");
+        video.inputs = vec![input.clone()];
+        video.output = Some(output.clone());
+        recover_rejected_videos(
+            std::slice::from_ref(&video),
+            std::slice::from_mut(&mut scan),
+            None,
+            false,
+            &mut summary,
+        )?;
+        assert_eq!(scan.recovered_videos.len(), 1);
+        assert!(!root.join("recovered-vid").exists());
+        assert_eq!(fs::read(output.join("truncated.gif"))?, good);
+        assert!(!output.join("unknown.gif").exists());
+        assert_eq!((scan.vid_count, scan.probe_failures), (2, 1));
+        assert!(!excluded_entire_input(&video, &scan));
+        video.resume = true;
+        assert_eq!(
+            photos_selection(&video, &scan, &summary).sources,
+            BTreeSet::from([
+                std::ffi::OsStr::new("ordinary.gif"),
+                std::ffi::OsStr::new("truncated.gif")
+            ])
+        );
+        assert_eq!(
+            summary.inventory_failures[unknown.to_str().unwrap()],
+            "gif_appended_stream"
+        );
+        let receipt = summary.vid_repair.as_ref().unwrap();
+        assert_eq!(receipt.delivery, "local");
+        assert_eq!((receipt.recovered, receipt.retained), (1, 1));
+        assert_eq!(receipt.input_bytes + 1, receipt.output_bytes);
+        summary.add_video_stats(&ProcessorStats {
+            succeeded: receipt.recovered,
+            failed: receipt.retained,
+            ..ProcessorStats::prelaunch_rejection()
+        });
+        assert_eq!(summary.total_succeeded(), 1);
+        assert!(dev::app::session::converted_size_receipt(&summary).is_none());
+        for entry in scan.entries {
+            entry.source.verify_unchanged()?;
+        }
+        fs::copy(input.join("truncated.gif"), input.join("truncated.mp4"))?;
+        let mut collision =
+            dev::infra::drag_drop::inspect_content(&input, processing_filter(&video))?;
+        let occupied = dir.path().join("collision");
+        video.output = Some(occupied.clone());
+        let mut result = PipelineSummary::default();
+        recover_rejected_videos(
+            &[video],
+            std::slice::from_mut(&mut collision),
+            None,
+            false,
+            &mut result,
+        )?;
+        assert!(collision.recovered_videos.is_empty());
+        assert!(!occupied.exists());
+        assert_eq!(
+            result
+                .inventory_failures
+                .values()
+                .filter(|reason| **reason == "gif_recovery_collision")
+                .count(),
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn advanced_vid_recovery_in_place_rechecks_each_delivered_file() -> Result<()> {
+        if isolated_state_test() {
+            return Ok(());
+        }
+        use foundation::common_utils::EnvGuard;
+        let dir = tempfile::tempdir()?;
+        let _root = EnvGuard::set("MFB_HOME_ROOT", dir.path().to_str().unwrap());
+        let _repair = EnvGuard::set("PEMIA_ADVANCED_VID_REPAIR", "1");
+        let input = dir.path().join("synthetic");
+        fs::create_dir(&input)?;
+        let data = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0,\0\0\0\0\x01\0\x01\0\0\x02\x02\x4c\x01\0";
+        for name in ["one.gif", "two.mp4"] {
+            fs::write(input.join(name), data)?;
+        }
+        for delete in [false, true] {
+            let mut plan = Args::try_parse_from(["pemia", "--mode", "videos", "--in-place"])?;
+            plan.inputs = vec![input.clone()];
+            plan.delete_source = delete;
+            let mut scan =
+                dev::infra::drag_drop::inspect_content(&input, processing_filter(&plan))?;
+            let mut summary = PipelineSummary::default();
+            recover_rejected_videos(
+                std::slice::from_ref(&plan),
+                std::slice::from_mut(&mut scan),
+                None,
+                false,
+                &mut summary,
+            )?;
+            assert_eq!(scan.recovered_videos.len(), 2);
+            let paths = scan
+                .recovered_videos
+                .iter()
+                .map(|&i| scan.entries[i].source.path().to_owned())
+                .collect::<Vec<_>>();
+            if delete {
+                fs::write(
+                    paths[1].with_added_extension("repaired.gif"),
+                    b"substitution",
+                )?;
+            }
+            let result = finish_standard_workers(
+                dir.path(),
+                None,
+                &[plan],
+                &[scan],
+                &[InputWorkerOutcome::ReportedConversion],
+                &mut summary,
+                BatchErrorMode::LogAndContinue,
+            );
+            assert_eq!(result.is_err(), delete);
+            assert_eq!(
+                summary.vid_repair.unwrap().repaired_deleted,
+                delete.then_some(1)
+            );
+            assert_eq!(paths[0].exists(), !delete);
+            assert_eq!(fs::read(&paths[1])?, data);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn advanced_scope_exclusion_applies_before_single_and_directory_worker_planning() -> Result<()>
+    {
+        if isolated_state_test() {
+            return Ok(());
+        }
+        let scope = foundation::common_utils::EnvGuard::set("PEMIA_ADVANCED_EXCLUDE_REGULAR", "1");
+        let temp = tempfile::tempdir()?;
+        let image = temp.path().join("still.bin");
+        fs::write(&image, b"\xff\xd8\xff\xe0jpeg")?;
+        let mut args = Args::try_parse_from(["pemia", "--mode", "images"])?;
+        for source in [image.as_path(), temp.path()] {
+            args.inputs = vec![source.to_path_buf()];
+            validate_media_options(&args)?;
+            let scan = dev::infra::drag_drop::inspect_content(source, processing_filter(&args))?;
+            assert_eq!((scan.excluded_regular_count, scan.media_total_size), (1, 0));
+            assert!(excluded_entire_input(&args, &scan));
+            assert!(
+                plan_routed_pipeline_commands(&args, Path::new("/repo"), &scan, false)?.is_empty()
+            );
+            let summary = PipelineSummary::default();
+            let fresh = photos_selection(&args, &scan, &summary);
+            assert!(!fresh.resume && fresh.sources.is_empty());
+            args.resume = true;
+            let resumed = photos_selection(&args, &scan, &summary);
+            assert!(resumed.resume && resumed.sources.is_empty());
+            args.resume = false;
+        }
+        let destination = tempfile::tempdir()?;
+        foundation::advanced_local_delete::open(temp.path(), destination.path(), &image, true)?;
+        foundation::advanced_local_delete::open(temp.path(), destination.path(), &image, false)?;
+        {
+            let _lossy = foundation::common_utils::EnvGuard::set("PEMIA_ADVANCED_ALLOW_LOSSY", "1");
+            validate_media_options(&args)?;
+            assert!(foundation::delivery_codec_strategy::advanced_allows_lossy());
+            assert!(
+                foundation::advanced_local_delete::open(
+                    temp.path(),
+                    destination.path(),
+                    &image,
+                    false
+                )
+                .is_err()
+            );
+        }
+        {
+            let _bad = foundation::common_utils::EnvGuard::set("PEMIA_ADVANCED_ALLOW_LOSSY", "yes");
+            assert!(validate_media_options(&args).is_err());
+            assert!(!foundation::delivery_codec_strategy::advanced_allows_lossy());
+        }
+        args.mode = LaunchMode::FastImg;
+        assert!(validate_media_options(&args).is_err());
+        args.mode = LaunchMode::Images;
+        args.in_place = true;
+        args.force = true;
+        assert!(validate_media_options(&args).is_err());
+        drop(scope);
+        assert!(
+            foundation::advanced_local_delete::open(temp.path(), destination.path(), &image, false)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn scanned_sources_are_bound_to_each_standard_worker_command() {
         let temp = tempfile::tempdir().unwrap();
         fs::write(temp.path().join("first.bin"), b"\xff\xd8\xff\xe0first").unwrap();
@@ -5988,9 +8607,17 @@ mod tests {
                 .unwrap();
         let mut args = Args::try_parse_from(["mfb", "--mode", "images"]).unwrap();
         args.inputs = vec![temp.path().to_path_buf()];
-        for fail_fast in [false, true] {
-            let commands =
-                plan_routed_pipeline_commands(&args, Path::new("/repo"), &scan, fail_fast).unwrap();
+        let plans = [false, true].map(|fail_fast| {
+            plan_routed_pipeline_commands(&args, Path::new("/repo"), &scan, fail_fast).unwrap()
+        });
+        fs::write(temp.path().join("late.bin"), b"\xff\xd8\xff\xe0late").unwrap();
+        for (commands, fail_fast) in plans.iter().zip([false, true]) {
+            let error = plan_routed_pipeline_commands(&args, Path::new("/repo"), &scan, fail_fast)
+                .expect_err("a changed directory must invalidate the earlier inventory");
+            assert!(
+                format!("{error:#}").contains("directory changed during content scan"),
+                "{error:#}"
+            );
             assert_eq!(commands.len(), 2);
             assert_eq!(
                 commands
@@ -5999,7 +8626,6 @@ mod tests {
                     .sum::<usize>(),
                 2
             );
-            fs::write(temp.path().join("late.bin"), b"\xff\xd8\xff\xe0late").unwrap();
             for command in commands {
                 assert_ne!(Path::new(&command.args[1]), temp.path());
                 assert!(!command.args[1].ends_with("late.bin"));
@@ -6013,7 +8639,7 @@ mod tests {
                     Path::new(&command.args[1]),
                 )
                 .unwrap();
-                for source in command.sources {
+                for source in &command.sources {
                     source.verify_unchanged().unwrap();
                 }
             }
@@ -6031,14 +8657,32 @@ mod tests {
                 .is_empty()
         );
         fs::write(temp.path().join("first.bin"), b"changed").unwrap();
-        let commands =
-            plan_routed_pipeline_commands(&args, Path::new("/repo"), &scan, false).unwrap();
         assert!(
-            commands
+            plans
                 .iter()
+                .flatten()
                 .flat_map(|command| &command.sources)
                 .any(|source| source.verify_unchanged().is_err())
         );
+    }
+
+    #[test]
+    fn live_pair_policy_requires_one_shared_packet_without_edits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let still = dir.path().join("sample.heic");
+        let movie = dir.path().join("sample.mov");
+        fs::write(&still, b"still")?;
+        fs::write(&movie, b"motion")?;
+        assert!(!shared_packet_only(&still, &movie));
+        fs::write(still.with_extension("xmp"), b"shared")?;
+        assert!(shared_packet_only(&still, &movie));
+        let edit = movie.with_extension("aae");
+        fs::write(&edit, b"recipe")?;
+        assert!(!shared_packet_only(&still, &movie));
+        fs::remove_file(&edit)?;
+        fs::write(still.with_added_extension("xmp"), b"separate")?;
+        assert!(!shared_packet_only(&still, &movie));
+        Ok(())
     }
 
     #[test]
@@ -6070,6 +8714,201 @@ mod tests {
         assert!(!BatchErrorMode::LogAndContinue.should_abort_error(&error));
         assert!(BatchErrorMode::FailFast.should_abort_error(&error));
         assert_eq!(fs::read(&input)?, b"\xff\xd8\xff\xe0synthetic");
+        Ok(())
+    }
+
+    #[test]
+    fn policy_blocked_movie_requires_current_sidecar_claim() -> Result<()> {
+        if !foundation::ffprobe::is_ffprobe_available()
+            || std::process::Command::new("ffmpeg")
+                .arg("-version")
+                .output()
+                .is_err()
+        {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let video = temp.path().join("small.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=64x64:rate=4:duration=1",
+                "-c:v",
+                "mpeg4",
+                "-threads",
+                "1",
+            ])
+            .arg(&video)
+            .status()?;
+        assert!(status.success());
+        let xmp = video.with_extension("xmp");
+        fs::write(&xmp, b"<xmp/>")?;
+        let scan =
+            dev::infra::drag_drop::inspect_content(temp.path(), ProcessingFilter::VideosOnly)?;
+        let command = LaunchCommand::from_argv(vec![
+            "vid".into(),
+            "run".into(),
+            video.to_str().context("synthetic video path")?.into(),
+        ])?;
+        let mut bound = bind_scanned_sources(vec![command], &scan)?;
+        assert_eq!(retain_policy_blocked_movies(&mut bound.clone(), false)?, 0);
+        let mut deleting = bound.clone();
+        assert_eq!(retain_policy_blocked_movies(&mut deleting, true)?, 1);
+        assert!(deleting.is_empty());
+        fs::write(&xmp, b"<changed/>")?;
+        assert_eq!(retain_policy_blocked_movies(&mut bound, true)?, 0);
+        assert_eq!(bound.len(), 1);
+        assert!(video.exists() && xmp.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn video_plan_binds_xmp_presence_and_absence_from_the_inventory() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let video = temp.path().join("synthetic.mp4");
+        let xmp = temp.path().join("synthetic.mp4.xmp");
+        let bytes = b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isommp42";
+        fs::write(&video, bytes)?;
+        for sidecar_present in [false, true] {
+            if sidecar_present {
+                fs::write(&xmp, b"<xmp/>")?;
+            }
+            let scan =
+                dev::infra::drag_drop::inspect_content(temp.path(), ProcessingFilter::VideosOnly)?;
+            let command = LaunchCommand::from_argv(vec![
+                "vid".into(),
+                "run".into(),
+                video.to_str().context("synthetic video path")?.into(),
+            ])?;
+            let bound = bind_scanned_sources(vec![command], &scan)?.remove(0);
+            let claim = &bound
+                .args
+                .windows(2)
+                .find(|pair| pair[0] == "--planned-xmp")
+                .context("video worker must receive scanned XMP evidence")?[1];
+            assert!(unchanged_movie_sidecars(&bound, &video));
+            foundation::batch::planned_source::verify_sidecars_before_launch(claim, None, &video)?;
+            if sidecar_present {
+                fs::write(&xmp, b"<alt/>")?;
+                assert!(!unchanged_movie_sidecars(&bound, &video));
+                fs::remove_file(&xmp)?;
+            } else {
+                fs::write(&xmp, b"<late/>")?;
+            }
+            assert!(!unchanged_movie_sidecars(&bound, &video));
+            let error = bound
+                .run_collecting(false, None, false)
+                .expect_err("changed XMP selection must stop before launching VID");
+            assert!(format!("{error:#}").contains("XMP selection changed"));
+            assert_eq!(fs::read(&video)?, bytes);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn planned_aae_blocks_drift_and_shared_filtered_media_only() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image = temp.path().join("clip.jpg");
+        let other = temp.path().join("other.jpg");
+        let video = temp.path().join("CLIP.mp4");
+        let aae = temp.path().join("Clip.aae");
+        for path in [&image, &other] {
+            fs::write(path, b"\xff\xd8\xff\xe0synthetic")?;
+        }
+        fs::write(&video, b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isommp42")?;
+        fs::write(&aae, b"synthetic edits")?;
+        let scan =
+            dev::infra::drag_drop::inspect_content(temp.path(), ProcessingFilter::ImagesOnly)?;
+        let mut bound = Vec::new();
+        for input in [&image, &other] {
+            let command = LaunchCommand::from_argv(vec![
+                "img".into(),
+                "run".into(),
+                input.to_str().unwrap().into(),
+            ])?;
+            bound.push(bind_scanned_sources(vec![command], &scan)?.remove(0));
+        }
+        let verify = |command: &LaunchCommand, input: &Path| {
+            let arg = |name: &str| {
+                command
+                    .args
+                    .windows(2)
+                    .find(|pair| pair[0] == name)
+                    .unwrap()[1]
+                    .as_str()
+            };
+            foundation::batch::planned_source::verify_sidecars_before_launch(
+                arg("--planned-xmp"),
+                Some(arg("--planned-aae")),
+                input,
+            )
+        };
+        assert!(verify(&bound[0], &image).is_err());
+        verify(&bound[1], &other)?;
+        let tools = tempfile::tempdir()?;
+        let worker = tools.path().join("img");
+        std::os::unix::fs::symlink("/usr/bin/true", &worker)?;
+        bound[1].program = worker;
+        bound[1].run_collecting(false, None, false)?;
+
+        fs::remove_file(&video)?;
+        let scan =
+            dev::infra::drag_drop::inspect_content(temp.path(), ProcessingFilter::ImagesOnly)?;
+        let command = LaunchCommand::from_argv(vec![
+            "img".into(),
+            "run".into(),
+            image.to_str().unwrap().into(),
+        ])?;
+        let bound = bind_scanned_sources(vec![command], &scan)?.remove(0);
+        verify(&bound, &image)?;
+        fs::write(&aae, b"changed edits")?;
+        assert!(verify(&bound, &image).is_err());
+        assert!(bound.run_collecting(false, None, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn shared_xmp_with_filtered_video_blocks_only_its_image() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let image = temp.path().join("clip.jpg");
+        let other = temp.path().join("other.jpg");
+        let video = temp.path().join("CLIP.mp4");
+        let xmp = temp.path().join("Clip.xmp");
+        for path in [&image, &other] {
+            fs::write(path, b"\xff\xd8\xff\xe0synthetic")?;
+        }
+        fs::write(&video, b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isommp42")?;
+        fs::write(&xmp, b"<xmp/>")?;
+        let scan =
+            dev::infra::drag_drop::inspect_content(temp.path(), ProcessingFilter::ImagesOnly)?;
+        for input in [&image, &other] {
+            let command = LaunchCommand::from_argv(vec![
+                "img".into(),
+                "run".into(),
+                input.to_str().context("synthetic path")?.into(),
+            ])?;
+            let bound = bind_scanned_sources(vec![command], &scan)?.remove(0);
+            let claim = &bound
+                .args
+                .windows(2)
+                .find(|pair| pair[0] == "--planned-xmp")
+                .context("missing XMP claim")?[1];
+            let result = foundation::batch::planned_source::verify_sidecars_before_launch(
+                claim, None, input,
+            );
+            if input == &image {
+                let error = result.expect_err("filtered media still share this XMP");
+                assert!(format!("{error:#}").contains("XMP selection changed"));
+            } else {
+                result?;
+            }
+        }
+        assert_eq!(fs::read(&xmp)?, b"<xmp/>");
         Ok(())
     }
 
@@ -6163,6 +9002,483 @@ mod tests {
             .collect()
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn standard_media_plans_are_atomic_and_bind_unattempted_files() {
+        use dev::app::worker::{persist_standard_file_plans, record_undispatched_file_plans};
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("input");
+        let output = temp.path().join("output");
+        let session = AppSession::start_in(&temp.path().join("logs"))
+            .unwrap()
+            .for_run()
+            .unwrap();
+        fs::create_dir(&input).unwrap();
+        fs::write(input.join("first.bin"), b"\xff\xd8\xff\xe0synthetic").unwrap();
+        fs::write(
+            input.join("second.bin"),
+            b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isommp42",
+        )
+        .unwrap();
+        fs::write(input.join("SECOND.bin.XMP"), b"<xmp/>").unwrap();
+        fs::write(input.join("SECOND.AAE"), b"synthetic edits").unwrap();
+        let worker = temp.path().join("img");
+        let video_worker = temp.path().join("vid");
+        std::os::unix::fs::symlink("/usr/bin/false", &video_worker).unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::write(&worker, "#!/bin/sh\nexit 2\n").unwrap();
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut args = Args::try_parse_from(["mfb", "--mode", "auto"]).unwrap();
+        args.inputs = vec![input.clone()];
+        args.output = Some(output.clone());
+        let scan = dev::infra::drag_drop::inspect_content(&input, ProcessingFilter::Both).unwrap();
+        let mut in_place = args.clone();
+        in_place.in_place = true;
+        in_place.output = None;
+        let in_place_commands =
+            plan_routed_pipeline_commands(&in_place, temp.path(), &scan, true).unwrap();
+        assert!(
+            in_place_commands
+                .iter()
+                .all(|command| command.args.iter().any(|s| s == "--in-place")
+                    && command.args.iter().all(|s| s != "--output"))
+        );
+        let mut commands = plan_routed_pipeline_commands(&args, temp.path(), &scan, true).unwrap();
+        for command in &mut commands {
+            command.program = if command.pipeline_label() == "IMG" {
+                worker.clone()
+            } else {
+                video_worker.clone()
+            };
+        }
+        let mut groups = vec![commands.clone()];
+        let db = rusqlite::Connection::open(
+            session
+                .log_dir()
+                .join(dev::infra::history_store::HISTORY_DATABASE),
+        )
+        .unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_second BEFORE INSERT ON history_events
+            WHEN NEW.event LIKE 'MFB_HISTORY_FILE_PLAN=%' AND instr(NEW.event,'second.bin') > 0
+            BEGIN SELECT RAISE(ABORT,'synthetic plan failure'); END;",
+        )
+        .unwrap();
+        let error = persist_standard_file_plans(&mut groups, &session).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("synthetic plan failure"),
+            "{error:#}"
+        );
+        assert!(history_payloads(&session, "MFB_HISTORY_FILE_PLAN").is_empty());
+        assert!(history_payloads(&session, "MFB_HISTORY_INVOCATION").is_empty());
+        assert!(!output.exists());
+        db.execute_batch("DROP TRIGGER reject_second;").unwrap();
+
+        let mut groups = vec![commands];
+        persist_standard_file_plans(&mut groups, &session).unwrap();
+        let plans = history_payloads(&session, "MFB_HISTORY_FILE_PLAN");
+        assert_eq!(plans.len(), 2);
+        assert!(history_payloads(&session, "MFB_HISTORY_INVOCATION").is_empty());
+        for (index, (command, plan)) in groups[0].iter().zip(&plans).enumerate() {
+            let source = &command.sources[0];
+            assert_eq!(plan["queue_index"], index);
+            assert_eq!(plan["queue_total"], 2);
+            assert_eq!(plan["run_id"], session.run_id().unwrap());
+            assert_eq!(plan["schema_version"], 4);
+            let xmp = command
+                .args
+                .windows(2)
+                .find(|args| args[0] == "--planned-xmp")
+                .unwrap();
+            assert_eq!(plan["planned_xmp"], xmp[1]);
+            let aae = command
+                .args
+                .windows(2)
+                .find(|args| args[0] == "--planned-aae")
+                .unwrap();
+            assert_eq!(plan["planned_aae"], aae[1]);
+            assert_eq!(plan["pipeline"], ["img", "vid"][index]);
+            assert_eq!(
+                plan["action"],
+                [
+                    dev::infra::preflight_plan::SUBMIT_IMG,
+                    dev::infra::preflight_plan::SUBMIT_VID
+                ][index]
+            );
+            assert_eq!(plan["source"]["content_blake3"], source.content_blake3());
+            assert_eq!(plan["source"]["source"], source.path().to_str().unwrap());
+            assert_eq!(plan["target"]["output_directory"], output.to_str().unwrap());
+            assert_eq!(plan["target"]["base_directory"], input.to_str().unwrap());
+            assert_eq!(plan["target"]["in_place"], false);
+        }
+        assert_eq!(plans[0]["planned_xmp"], r#""absent""#);
+        let planned_xmp: serde_json::Value =
+            serde_json::from_str(plans[1]["planned_xmp"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            planned_xmp["present"]["source"],
+            input.join("SECOND.bin.XMP").to_str().unwrap()
+        );
+        let planned_aae: serde_json::Value =
+            serde_json::from_str(plans[1]["planned_aae"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            planned_aae["present"]["source"],
+            input.join("SECOND.AAE").to_str().unwrap()
+        );
+        assert_ne!(plans[0]["invocation_id"], plans[1]["invocation_id"]);
+        assert!(
+            record_undispatched_file_plans(groups[0][..1].iter().cloned(), &session, None).is_err()
+        );
+        assert!(
+            record_undispatched_file_plans(
+                groups[0].clone().into_iter(),
+                &session.for_run().unwrap(),
+                None
+            )
+            .is_err()
+        );
+        let mut changed = groups[0][0].clone();
+        changed.args.push("--in-place".to_owned());
+        assert!(changed.invocation(&session).is_err());
+        assert!(
+            groups[0][0]
+                .invocation(&session.for_run().unwrap())
+                .is_err()
+        );
+        let mode = BatchErrorMode::FailFast;
+        let mut pending = groups.pop().unwrap().into_iter();
+        let mut failed_summary = PipelineSummary::default();
+        let result = run_scheduled_workers(
+            &mut pending,
+            &args,
+            Some(&session),
+            Instant::now(),
+            mode,
+            (mode, mode),
+            &mut failed_summary,
+            None,
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            processor_history_counts(&failed_summary.img, true)["exit_code"],
+            2
+        );
+        assert!(history_payloads(&session, "MFB_HISTORY_FILE_QUEUE_STOP").is_empty());
+        record_undispatched_file_plans(pending, &session, None).unwrap();
+        record_undispatched_file_plans(std::iter::empty(), &session, None).unwrap();
+        let stops = history_payloads(&session, "MFB_HISTORY_FILE_QUEUE_STOP");
+        assert_eq!(stops.len(), 1);
+        assert_eq!(stops[0]["schema_version"], 4);
+        assert_eq!(stops[0]["first_index"], 1);
+        assert_eq!(stops[0]["queue_total"], 2);
+        assert_eq!(stops[0]["scope"], "undispatched_standard_media_tail");
+        assert_eq!(stops[0]["run_id"], plans[0]["run_id"]);
+        let suffix = format!(
+            "{}\0{}\0{}\0{}\0",
+            plans[1]["invocation_id"].as_str().unwrap(),
+            plans[1]["arguments_sha256"].as_str().unwrap(),
+            plans[1]["planned_xmp"].as_str().unwrap(),
+            plans[1]["planned_aae"].as_str().unwrap()
+        );
+        use sha2::Digest as _;
+        let recorded = stops[0]["tail_sha256"].as_str().unwrap();
+        assert_eq!(recorded.len(), 64);
+        for (pair, expected) in recorded
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(sha2::Sha256::digest(suffix.as_bytes()))
+        {
+            assert_eq!(
+                u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap(),
+                expected
+            );
+        }
+        let requests = history_payloads(&session, "MFB_HISTORY_INVOCATION");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["invocation_id"], plans[0]["invocation_id"]);
+        assert_eq!(
+            requests[0]["plan_arguments_sha256"],
+            plans[0]["arguments_sha256"]
+        );
+        let observed = history_payloads(&session, "MFB_HISTORY_WORKER_EXECUTION");
+        assert_eq!(
+            observed
+                .iter()
+                .map(|e| e["state"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["spawned", "exited"]
+        );
+        assert!(
+            observed
+                .iter()
+                .all(|e| e["invocation_id"] == requests[0]["invocation_id"])
+        );
+        assert_eq!(observed[1]["exit_code"], 2);
+        // A real OS permission error occurs after the request was recorded but before any PID exists.
+        let denied = AppSession::start_in(&temp.path().join("denied-logs"))
+            .unwrap()
+            .for_run()
+            .unwrap();
+        fs::remove_file(&worker).unwrap();
+        fs::write(&worker, b"synthetic non-executable").unwrap();
+        let mut commands = plan_routed_pipeline_commands(&args, temp.path(), &scan, true).unwrap();
+        for command in &mut commands {
+            command.program = if command.pipeline_label() == "IMG" {
+                worker.clone()
+            } else {
+                video_worker.clone()
+            };
+        }
+        let mut groups = vec![commands];
+        persist_standard_file_plans(&mut groups, &denied).unwrap();
+        let mut pending = groups.pop().unwrap().into_iter();
+        let mut denied_summary = PipelineSummary::default();
+        let error = run_scheduled_workers(
+            &mut pending,
+            &args,
+            Some(&denied),
+            Instant::now(),
+            mode,
+            (mode, mode),
+            &mut denied_summary,
+            None,
+        )
+        .unwrap_err();
+        let counts = processor_history_counts(&denied_summary.img, true);
+        assert!(counts["failed"].is_null() && counts["exit_code"].is_null());
+        assert!(history_payloads(&denied, "MFB_HISTORY_FILE_ADMISSION").is_empty());
+        assert!(error.chain().any(|cause| {
+            cause
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+        }));
+        record_undispatched_file_plans(pending, &denied, None).unwrap();
+        assert_eq!(history_payloads(&denied, "MFB_HISTORY_INVOCATION").len(), 1);
+        assert!(history_payloads(&denied, "MFB_HISTORY_WORKER_EXECUTION").is_empty());
+        assert_eq!(
+            history_payloads(&denied, "MFB_HISTORY_FILE_QUEUE_STOP")[0]["first_index"],
+            1
+        );
+        for source in &scan.entries {
+            source.source.verify_unchanged().unwrap();
+        }
+        assert!(!output.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellation_before_first_request_confirms_the_entire_mixed_queue_was_not_started()
+    -> Result<()> {
+        use dev::app::worker::{persist_standard_file_plans, record_undispatched_file_plans};
+        use std::os::unix::fs::PermissionsExt;
+
+        if isolated_state_test() {
+            return Ok(());
+        }
+        let fixture = tempfile::tempdir()?;
+        fs::set_permissions(fixture.path(), fs::Permissions::from_mode(0o700))?;
+        let input = fixture.path().join("input");
+        fs::create_dir(&input)?;
+        fs::write(input.join("a"), b"\xff\xd8\xff\xe0synthetic")?;
+        fs::write(
+            input.join("b"),
+            b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isommp42",
+        )?;
+        let mut args = Args::try_parse_from(["mfb", "--mode", "auto"])?;
+        args.inputs = vec![input.clone()];
+        args.output = Some(fixture.path().join("output"));
+        let session = AppSession::start_in(&fixture.path().join("logs"))?.for_run()?;
+        let scan = dev::infra::drag_drop::inspect_content(&input, ProcessingFilter::Both)?;
+        let mut groups = vec![plan_routed_pipeline_commands(
+            &args,
+            fixture.path(),
+            &scan,
+            true,
+        )?];
+        persist_standard_file_plans(&mut groups, &session)?;
+        let control = fixture.path().join("control");
+        fs::write(&control, "cancelled\nsynthetic-stop")?;
+        let _control = foundation::common_utils::EnvGuard::set(
+            "MFB_BATCH_CONTROL_FILE",
+            control.to_str().context("synthetic control path")?,
+        );
+        let mut pending = groups.into_iter().flatten();
+        let mut summary = PipelineSummary::default();
+        let mode = BatchErrorMode::LogAndContinue;
+        let stop = run_scheduled_workers(
+            &mut pending,
+            &args,
+            Some(&session),
+            Instant::now(),
+            mode,
+            (mode, mode),
+            &mut summary,
+            None,
+        )
+        .unwrap_err();
+        assert!(stop.is::<WorkerAdmissionStopped>());
+        record_undispatched_file_plans(pending, &session, stop.downcast_ref())?;
+        let tail = history_payloads(&session, "MFB_HISTORY_FILE_QUEUE_STOP");
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0]["first_index"], 0);
+        assert_eq!(tail[0]["queue_total"], 2);
+        assert!(history_payloads(&session, "MFB_HISTORY_INVOCATION").is_empty());
+        assert!(history_payloads(&session, "MFB_HISTORY_WORKER_EXECUTION").is_empty());
+        assert_eq!((summary.img_events, summary.vid_events), (0, 0));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn precall_file_refusal_preserves_counts_processes_and_undispatched_tail() -> Result<()> {
+        use dev::app::worker::{persist_standard_file_plans, record_undispatched_file_plans};
+        use std::os::unix::fs::PermissionsExt;
+        for (mode, rejected, changed, history_writable) in [
+            (BatchErrorMode::LogAndContinue, "a", false, true),
+            (BatchErrorMode::LogAndContinue, "b", true, true),
+            (BatchErrorMode::FailFast, "a", false, true),
+            (BatchErrorMode::FailFast, "a", true, true),
+            (BatchErrorMode::LogAndContinue, "a", false, false),
+        ] {
+            let temp = tempfile::tempdir()?;
+            let input = temp.path().join("inputs");
+            fs::create_dir(&input)?;
+            for stem in ["a", "b"] {
+                fs::write(
+                    input.join(format!("{stem}.jpg")),
+                    b"\xff\xd8\xff\xe0synthetic",
+                )?;
+            }
+            let sidecar = input.join(format!("{rejected}.xmp"));
+            if !changed {
+                fs::write(&sidecar, b"<xmp/>")?;
+                fs::write(input.join(format!("{rejected}.jpg.xmp")), b"<xmp/>")?;
+            }
+            let mut args = Args::try_parse_from(["mfb", "--mode", "images"])?;
+            args.inputs = vec![input.clone()];
+            args.delete_source = true;
+            assert!(!args.in_place);
+            args.output = Some(temp.path().join("out"));
+            let session = AppSession::start_in(&temp.path().join("logs"))?.for_run()?;
+            let scan =
+                dev::infra::drag_drop::inspect_content(&input, ProcessingFilter::ImagesOnly)?;
+            let mut commands =
+                plan_routed_pipeline_commands(&args, temp.path(), &scan, mode.is_fail_fast())?;
+            let worker = temp.path().join("img");
+            fs::write(
+                &worker,
+                "#!/bin/sh\nprintf '%s\\n' 'Succeeded: 1' 'Skipped: 0' 'Ignored: 0' 'Failed: 0' 'Unprocessed: 0'\n",
+            )?;
+            fs::set_permissions(&worker, fs::Permissions::from_mode(0o700))?;
+            for command in &mut commands {
+                command.program = worker.clone();
+            }
+            commands.sort_by(|a, b| a.sources[0].path().cmp(b.sources[0].path()));
+            let mut grouped = vec![commands];
+            persist_standard_file_plans(&mut grouped, &session)?;
+            if !history_writable {
+                rusqlite::Connection::open(
+                    session
+                        .log_dir()
+                        .join(dev::infra::history_store::HISTORY_DATABASE),
+                )?
+                .execute_batch(
+                    "CREATE TRIGGER refuse_log BEFORE INSERT ON history_events
+                        WHEN NEW.event LIKE 'MFB_HISTORY_FILE_ADMISSION=%'
+                        BEGIN SELECT RAISE(ABORT,'synthetic admission history failure'); END;",
+                )?;
+            }
+            if changed {
+                fs::write(&sidecar, b"<new/>")?;
+            }
+            let mut pending = grouped.pop().unwrap().into_iter();
+            let mut summary = PipelineSummary::default();
+            let result = run_scheduled_workers(
+                &mut pending,
+                &args,
+                Some(&session),
+                Instant::now(),
+                mode,
+                (mode, mode),
+                &mut summary,
+                None,
+            );
+            if !history_writable {
+                let error = result.unwrap_err();
+                assert!(format!("{error:#}").contains("synthetic admission history failure"));
+                assert!(!error.is::<dev::app::worker::FileAdmissionRejected>());
+                let counts = processor_history_counts(&summary.img, true);
+                assert!(counts["failed"].is_null() && counts["exit_code"].is_null());
+                assert!(history_payloads(&session, "MFB_HISTORY_WORKER_EXECUTION").is_empty());
+                assert!(history_payloads(&session, "MFB_HISTORY_FILE_ADMISSION").is_empty());
+                record_undispatched_file_plans(pending, &session, None)?;
+                assert_eq!(
+                    history_payloads(&session, "MFB_HISTORY_FILE_QUEUE_STOP")[0]["first_index"],
+                    1
+                );
+                continue;
+            }
+            if !changed && !mode.is_fail_fast() {
+                let (error, converted) = result?;
+                assert!(error.is_none() && converted);
+                let path = input.join(format!("{rejected}.jpg"));
+                assert_eq!(summary.inventory_failures.len(), 1);
+                assert_eq!(
+                    summary.inventory_failures[path.to_str().unwrap()],
+                    "xmp_ambiguous"
+                );
+                assert_eq!(fs::read(&path)?, b"\xff\xd8\xff\xe0synthetic");
+                assert_eq!(fs::read(&sidecar)?, b"<xmp/>");
+                assert_eq!(fs::read(path.with_added_extension("xmp"))?, b"<xmp/>");
+            } else {
+                let error = if mode.is_fail_fast() {
+                    result.unwrap_err()
+                } else {
+                    result?.0.unwrap()
+                };
+                assert!(
+                    error.is::<dev::app::worker::FileAdmissionRejected>(),
+                    "{error:#}"
+                );
+            }
+            record_undispatched_file_plans(pending, &session, None)?;
+            let refused = history_payloads(&session, "MFB_HISTORY_FILE_ADMISSION");
+            assert_eq!(refused.len(), 1);
+            let plans = history_payloads(&session, "MFB_HISTORY_FILE_PLAN");
+            let plan = plans
+                .iter()
+                .find(|p| {
+                    p["input_argument"] == input.join(format!("{rejected}.jpg")).to_str().unwrap()
+                })
+                .unwrap();
+            assert_eq!(refused[0]["invocation_id"], plan["invocation_id"]);
+            let workers = history_payloads(&session, "MFB_HISTORY_WORKER_EXECUTION");
+            assert!(
+                workers
+                    .iter()
+                    .all(|w| w["invocation_id"] != refused[0]["invocation_id"])
+            );
+            let counts = processor_history_counts(&summary.img, true);
+            assert_eq!(counts["failed"], 1);
+            assert_eq!(counts["unprocessed"], 0);
+            if mode.is_fail_fast() {
+                assert!(workers.is_empty() && counts["exit_code"].is_null());
+                assert_eq!(counts["succeeded"], 0);
+                assert_eq!(
+                    history_payloads(&session, "MFB_HISTORY_FILE_QUEUE_STOP")[0]["first_index"],
+                    1
+                );
+            } else {
+                assert_eq!(workers.len(), 2);
+                assert_eq!(counts["succeeded"], 1);
+                assert_eq!(counts["exit_code"], 0);
+                assert!(history_payloads(&session, "MFB_HISTORY_FILE_QUEUE_STOP").is_empty());
+            }
+        }
+        Ok(())
+    }
+
     fn synthetic_config_marker(pipeline: &str) -> serde_json::Value {
         let config = RuntimeConfig::default();
         let mut paths = BTreeSet::new();
@@ -6220,6 +9536,38 @@ mod tests {
     }
 
     #[test]
+    fn user_deferral_requires_retention_evidence_and_no_real_failures() {
+        let source = Path::new("/fixture/source");
+        let output = Path::new("/fixture/output");
+        let mut stats = ProcessorStats {
+            exit_code: 2,
+            reported: [true; 4],
+            unprocessed: Some(1),
+            ..ProcessorStats::default()
+        };
+        let mut receipt = serde_json::json!({
+            "source_directory":source, "output_directory":output, "verification_deferred":true,
+            "source_retained":1, "failed_source_verification_error":null,
+            "photos_quarantine_blocked":null, "retention_unknown_reason":null
+        });
+        assert!(
+            RequestedVerificationDeferral::from_receipt(&receipt, &stats, source, output).is_some()
+        );
+        assert!(
+            RequestedVerificationDeferral::from_receipt(&receipt, &stats, output, source).is_none()
+        );
+        stats.failed = 1;
+        assert!(
+            RequestedVerificationDeferral::from_receipt(&receipt, &stats, source, output).is_none()
+        );
+        stats.failed = 0;
+        receipt["source_retained"] = serde_json::Value::Null;
+        assert!(
+            RequestedVerificationDeferral::from_receipt(&receipt, &stats, source, output).is_none()
+        );
+    }
+
+    #[test]
     fn fast_img_result_history_binds_current_run_and_rejects_count_conflicts() {
         let temp = tempfile::tempdir().unwrap();
         let session = AppSession::start_in(temp.path())
@@ -6266,6 +9614,317 @@ mod tests {
             history_payloads(&session, "MFB_HISTORY_FAST_IMG_RESULT").len(),
             1
         );
+    }
+
+    #[test]
+    fn saved_photos_inspection_distinguishes_missing_identifiers() {
+        let missing = foundation::unified_error::UnifiedError::from(anyhow::Error::new(
+            foundation::fast_img::MissingPhotosIdentifiers {
+                requested: 3,
+                missing: 1,
+            },
+        ));
+        let error = saved_photos_inspection::<()>(Err(anyhow::Error::new(missing))).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("MFB_SAVED_PHOTOS_IDENTIFIERS_MISSING:")
+        );
+        assert!(
+            saved_photos_inspection::<()>(Err(anyhow::anyhow!("unrelated")))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn photos_repair_stop_reaches_batch_and_history_without_inventing_counts() -> Result<()> {
+        use dev::infra::process_stream::{ingest_stats_line, parse_stats_from_output};
+        use foundation::unified_error::PendingPhotosRepairCleanup;
+
+        let marker = PendingPhotosRepairCleanup::RECEIPT;
+        let mut stats = parse_stats_from_output(&format!("[SCAN] 32 candidates\n{marker}"));
+        stats.exit_code = 2;
+        let live: serde_json::Value = serde_json::from_str(
+            batch_result_line("img", &stats)
+                .strip_prefix("MFB_BATCH_RESULT=")
+                .unwrap(),
+        )?;
+        let saved = processor_history_counts(&stats, true);
+        assert_eq!(live["stop_reason"], PendingPhotosRepairCleanup::REASON);
+        assert_eq!(live["stop_reason"], saved["stop_reason"]);
+        for field in ["succeeded", "skipped", "failed", "ignored", "unprocessed"] {
+            assert!(live[field].is_null() && saved[field].is_null());
+        }
+        assert!(
+            processor_history_counts(&stats, false)
+                .get("stop_reason")
+                .is_none()
+        );
+        let ignored = |stats: &ProcessorStats| {
+            processor_history_counts(stats, true)
+                .get("stop_reason")
+                .is_none()
+        };
+        for code in [0, 1, -1] {
+            assert!(ignored(&ProcessorStats {
+                exit_code: code,
+                ..stats.clone()
+            }));
+        }
+        let mut contradictory = stats.clone();
+        ingest_stats_line(&mut contradictory, "Failed: 4");
+        assert!(ignored(&contradictory));
+        ingest_stats_line(&mut stats, marker);
+        assert!(ignored(&stats));
+        let lookalike = parse_stats_from_output(&format!("file: {marker}"));
+        assert!(ignored(&ProcessorStats {
+            exit_code: 2,
+            ..lookalike
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn photos_repair_blocker_requires_consistent_delivery_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let session = AppSession::start_in(temp.path())
+            .unwrap()
+            .for_run()
+            .unwrap();
+        let stats = ProcessorStats {
+            succeeded: 3,
+            failed: 1,
+            exit_code: 2,
+            unprocessed: Some(0),
+            reported: [true; 4],
+            ..ProcessorStats::default()
+        };
+        let mut payload = serde_json::json!({
+            "schema_version": 1, "succeeded": 3, "failed": 1, "skipped": 0, "ignored": 0,
+            "unprocessed": 0, "encoded": 3, "photos_verified": 3, "primary_verification_complete": true,
+            "primary_cleanup_complete": false, "photos_repair_failure": "receipt_commit",
+            "finalization_error": "synthetic persistence error"
+        });
+        let record = |report: &serde_json::Value| {
+            session.record_fast_img_result(&format!("MFB_FAST_IMG_RESULT={report}"), &stats)
+        };
+        assert!(record(&payload).unwrap().is_some());
+        for (field, value) in [
+            ("primary_cleanup_complete", true.into()),
+            ("photos_delivery_deferred", true.into()),
+            ("photos_repair_failure", "unrecognized".into()),
+            ("photos_verified", 0.into()),
+        ] {
+            let mut conflict = payload.clone();
+            conflict[field] = value;
+            assert!(record(&conflict).is_err(), "{field}");
+        }
+        payload
+            .as_object_mut()
+            .unwrap()
+            .remove("photos_repair_failure");
+        payload["photos_source_cleanup_stopped"] = true.into();
+        assert!(record(&payload).unwrap().is_some());
+        for (field, value) in [
+            ("primary_verification_complete", false.into()),
+            ("photos_repair_failure", "receipt_commit".into()),
+            ("photos_source_cleanup_stopped", false.into()),
+            ("photos_verified", 2.into()),
+        ] {
+            let mut conflict = payload.clone();
+            conflict[field] = value;
+            assert!(record(&conflict).is_err(), "{field}");
+        }
+        payload
+            .as_object_mut()
+            .unwrap()
+            .remove("photos_source_cleanup_stopped");
+        let mut metadata = payload.clone();
+        metadata["primary_verification_complete"] = false.into();
+        metadata["photos_import_activity"] = serde_json::json!({"submitted": 3, "acknowledged": 3});
+        metadata["photos_final_metadata_failure"] =
+            serde_json::json!({"expected": 3, "verified": 2, "failed": 1});
+        assert!(record(&metadata).unwrap().is_some());
+        for (field, bad) in [("verified", 3), ("expected", 4), ("failed", 0)] {
+            let mut conflict = metadata.clone();
+            conflict["photos_final_metadata_failure"][field] = bad.into();
+            assert!(record(&conflict).is_err(), "{field}");
+        }
+        payload["final_photos_quarantine_observation"] =
+            serde_json::json!({"affected": 2, "working_copies": 1, "photos_originals": 2});
+        assert!(record(&payload).unwrap().is_some());
+        payload["final_photos_quarantine_observation"]["affected"] = 4.into();
+        assert!(record(&payload).is_err());
+    }
+
+    #[test]
+    fn photos_identifier_blocker_requires_validated_counts_and_preserves_archive_retention() {
+        let temp = tempfile::tempdir().unwrap();
+        let session = AppSession::start_in(temp.path())
+            .unwrap()
+            .for_run()
+            .unwrap();
+        let mut stats = ProcessorStats {
+            succeeded: 3,
+            exit_code: 2,
+            unprocessed: Some(0),
+            reported: [true; 4],
+            ..ProcessorStats::default()
+        };
+        let mut payload = serde_json::json!({
+            "schema_version": 1, "succeeded": 3, "failed": 0, "skipped": 0, "ignored": 0, "unprocessed": 0,
+            "photos_verified": 3, "original_delivery": {"photos_verified": 3, "source_cleanup_confirmed": 0},
+            "retained_delivery_complete": true, "primary_cleanup_complete": true,
+            "finalization_error": "missing Photos identifiers", "final_photos_identifiers_missing": {"requested": 3, "missing": 2}
+        });
+        assert!(
+            session
+                .record_fast_img_result(&format!("MFB_FAST_IMG_RESULT={payload}"), &stats)
+                .unwrap()
+                .is_some()
+        );
+        stats.reported[0] = false;
+        assert!(
+            session
+                .record_fast_img_result(&format!("MFB_FAST_IMG_RESULT={payload}"), &stats)
+                .is_err()
+        );
+        let records = history_payloads(&session, "MFB_HISTORY_FAST_IMG_RESULT");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["final_photos_identifiers_missing"]["missing"], 2);
+        stats.reported[0] = true;
+        payload["final_photos_identifiers_missing"]["missing"] = 4.into();
+        assert!(
+            session
+                .record_fast_img_result(&format!("MFB_FAST_IMG_RESULT={payload}"), &stats)
+                .is_err()
+        );
+        assert_eq!(
+            history_payloads(&session, "MFB_HISTORY_FAST_IMG_RESULT").len(),
+            1
+        );
+    }
+
+    #[test]
+    fn photos_empty_delivery_requires_complete_preflight_skips() -> Result<()> {
+        let mut plan = Args::try_parse_from(["pemia", "--mode", "videos"])?;
+        plan.delete_source = true;
+        let mut scan = ContentScan {
+            vid_count: 2,
+            excluded_regular_count: 3,
+            probe_failures: 1,
+            ..Default::default()
+        };
+        let mut summary = PipelineSummary::default();
+        summary.add_video_stats(&ProcessorStats {
+            skipped: 2,
+            failed: 0,
+            ..ProcessorStats::prelaunch_rejection()
+        });
+        let outcome = InputWorkerOutcome::NoConversion;
+        assert!(!only_preflight_movie_skips(&plan, &scan, outcome, &summary));
+        summary.add_video_stats(&ProcessorStats {
+            ignored: 3,
+            failed: 1,
+            ..ProcessorStats::prelaunch_rejection()
+        });
+        assert!(only_preflight_movie_skips(&plan, &scan, outcome, &summary));
+        assert!(!only_preflight_movie_skips(
+            &plan,
+            &scan,
+            InputWorkerOutcome::ReportedConversion,
+            &summary
+        ));
+        plan.resume = true;
+        assert!(!only_preflight_movie_skips(&plan, &scan, outcome, &summary));
+        plan.resume = false;
+        scan.vid_count += 1;
+        assert!(!only_preflight_movie_skips(&plan, &scan, outcome, &summary));
+        scan.vid_count -= 1;
+        summary.vid.only_prelaunch_rejections = false;
+        assert!(!only_preflight_movie_skips(&plan, &scan, outcome, &summary));
+        Ok(())
+    }
+
+    #[test]
+    fn advanced_photos_fully_excluded_scan_records_zero_without_creating_output() -> Result<()> {
+        if isolated_state_test() {
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        let session = AppSession::start_in(root.path())?.for_run()?;
+        let _photos = foundation::common_utils::EnvGuard::set("PEMIA_ADVANCED_PHOTOS", "1");
+        let _exclusive =
+            foundation::common_utils::EnvGuard::set("PEMIA_ADVANCED_EXCLUDE_REGULAR", "1");
+        let mut args = apply_mode_overrides(Args::try_parse_from(["pemia", "--images-only"])?);
+        let input = root.path().join("input");
+        let output = root.path().join("unused");
+        fs::create_dir(&input)?;
+        let original = input.join("regular.jpeg");
+        fs::write(&original, b"\xff\xd8\xff\xe0synthetic")?;
+        args.inputs = vec![input];
+        args.output = Some(output.clone());
+        args.delete_source = true;
+        let plans = [args];
+        let scans = scan_standard_inputs(&plans, Some(&session), false)?;
+        assert!(excluded_entire_input(&plans[0], &scans[0]));
+        let finish = |outcome| {
+            finish_standard_workers(
+                root.path(),
+                Some(&session),
+                &plans,
+                &scans,
+                &[outcome],
+                &mut PipelineSummary::default(),
+                BatchErrorMode::LogAndContinue,
+            )
+        };
+        assert!(finish(InputWorkerOutcome::ReportedConversion).is_err());
+        assert!(history_payloads(&session, "PEMIA_ADVANCED_PHOTOS_DELIVERY").is_empty());
+        finish(InputWorkerOutcome::NoConversion)?;
+        let receipts = history_payloads(&session, "PEMIA_ADVANCED_PHOTOS_DELIVERY");
+        assert_eq!(receipts.len(), 1);
+        let receipt = &receipts[0];
+        assert_eq!(receipt["photos_verified"], 0);
+        assert_eq!(receipt["source_deleted"], 0);
+        assert_eq!(receipt["photos_import_activity"]["submitted"], 0);
+        assert!(!output.exists() && original.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn advanced_history_persists_policy_and_accepts_verified_photos_receipt() -> Result<()> {
+        if isolated_state_test() {
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        let session = AppSession::start_in(root.path())?;
+        let _photos = foundation::common_utils::EnvGuard::set("PEMIA_ADVANCED_PHOTOS", "1");
+        let mut args = apply_mode_overrides(Args::try_parse_from(["pemia", "--images-only"])?);
+        args.inputs = vec![root.path().join("synthetic")];
+        args.output = Some(root.path().join("staged"));
+        run_with_history(&args, Some(&session), || {
+            session.append_history_event("PEMIA_ADVANCED_PHOTOS_DELIVERY", serde_json::json!({
+                "schema_version": 1, "selected_input": args.inputs[0], "output_path": args.output,
+                "photos_verified": 1, "source_deleted": 0, "delete_requested": false
+            }))
+        })?;
+        let context = &history_payloads(&session, "MFB_HISTORY_CONTEXT")[0];
+        assert_eq!(
+            context["advanced_policy"]["processing"]["allow_lossy"],
+            false
+        );
+        assert_eq!(context["advanced_photos"], true);
+        assert_eq!(
+            history_payloads(&session, "PEMIA_ADVANCED_PHOTOS_DELIVERY")[0]["photos_verified"],
+            1
+        );
+        assert_eq!(
+            history_payloads(&session, "MFB_HISTORY_FINISHED")[0]["outcome"],
+            "completed"
+        );
+        Ok(())
     }
 
     #[test]
@@ -6635,11 +10294,31 @@ mod tests {
         summary.fast_img_session_output_bytes = Some(1_200);
         let payload = history_summary_payload(&summary);
         assert_eq!(payload["size"]["output_bytes"], 1_200);
+        summary.img.converted_bytes = Some(ProcessorByteTotals {
+            input_bytes: Some(1_000),
+            output_bytes: None,
+        });
+        assert!(history_summary_payload(&summary)["size"]["output_bytes"].is_null());
+        summary.img.converted_bytes_invalid = true;
+        let invalid = history_summary_payload(&summary);
+        assert!(invalid["size"].is_null());
+        assert_eq!(invalid["size_invalid"], true);
         summary.integrity_state = Some("WARNINGS");
         summary.integrity_issue_count = 4;
         let payload = history_summary_payload(&summary);
         assert_eq!(payload["img"]["succeeded"], 7);
         assert_eq!(payload["integrity"]["issue_count"], 4);
+        for (status, expected) in [(-1, None), (0, Some(0)), (130, Some(130))] {
+            summary.img.exit_code = status;
+            assert_eq!(
+                history_summary_payload(&summary)["img"]["exit_code"],
+                serde_json::json!(expected)
+            );
+            let line = batch_result_line("img", &summary.img);
+            let live: serde_json::Value =
+                serde_json::from_str(line.strip_prefix("MFB_BATCH_RESULT=").unwrap()).unwrap();
+            assert_eq!(live["exit_code"], serde_json::json!(expected));
+        }
         summary.img.succeeded = usize::MAX;
         assert!(history_summary_payload(&summary)["img"]["succeeded"].is_null());
     }
@@ -7070,6 +10749,79 @@ mod tests {
         );
     }
 
+    fn assert_standard_worker_environment(command: &LaunchCommand) {
+        let mut overrides = command
+            .env_overrides
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_deref()))
+            .collect::<Vec<_>>();
+        overrides.sort_unstable();
+        assert_eq!(
+            overrides,
+            [
+                ("PEMIA_ADVANCED_DELETE_SOURCE", None),
+                ("PEMIA_ADVANCED_PHOTOS_OUTPUT", None),
+                ("PEMIA_ADVANCED_RESUME", None),
+                ("PEMIA_ADVANCED_SOURCE_ROOT", None),
+                ("PEMIA_VERIFY_IN_PLACE_REMOVAL", None),
+            ]
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn regular_img_ignores_stale_advanced_overrides_on_preview_and_resume() -> Result<()> {
+        if isolated_state_test() {
+            return Ok(());
+        }
+        let (input, _guard) = fast_img_plan_fixture();
+        for strategy in ["jxl", "avif"] {
+            let mut args = apply_mode_overrides(Args::try_parse_from([
+                "pemia",
+                "--images-only",
+                "--mode",
+                "fast-img",
+                "--strategy",
+                strategy,
+                "--img-config",
+                "/synthetic/preferences.json",
+                "--img-fallback-policy",
+                "repair",
+                "--img-tool-policy",
+                "fallback",
+                "--img-quality-heuristic=true",
+                "--img-allow-database=true",
+                input.path().to_str().context("synthetic input")?,
+            ])?);
+            for resume in [false, true] {
+                args.resume = resume;
+                validate_media_options(&args)?;
+                let (command, _) =
+                    fast_img_launch_command(&args, Path::new("/repo"), input.path())?;
+                let preview = plan_cli_invocations(&args, Path::new("/repo"), None)?;
+                assert_eq!(command.args, preview[0].args);
+                for flag in [
+                    "--fallback-policy",
+                    "--tool-policy",
+                    "--quality-heuristic",
+                    "--allow-database",
+                ] {
+                    assert!(
+                        !command.args.iter().any(|arg| arg.starts_with(flag)),
+                        "{flag}"
+                    );
+                }
+                assert!(
+                    command
+                        .args
+                        .windows(2)
+                        .any(|pair| pair == ["--config", "/synthetic/preferences.json"])
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn media_settings_are_typed_scoped_and_forwarded() {
         let args = apply_mode_overrides(
@@ -7141,11 +10893,11 @@ mod tests {
                 .windows(2)
                 .any(|pair| pair == ["--error-mode", "log-and-continue"])
         );
-        assert!(command.env_overrides.is_empty());
+        assert_standard_worker_environment(&command);
         let video =
             rust_run_command(Path::new("/repo"), "vid", &args, Path::new("/tmp/video")).unwrap();
         assert!(!video.args.contains(&"--config".to_owned()));
-        assert!(video.env_overrides.is_empty());
+        assert_standard_worker_environment(&video);
         assert!(Args::try_parse_from(["mfb", "--img-jpeg-effort", "12", "/tmp/media"]).is_err());
         assert!(
             Args::try_parse_from(["mfb", "--img-fallback-policy", "silent", "/tmp/media"]).is_err()
@@ -7387,7 +11139,7 @@ mod tests {
             "8",
         ])?;
         assert!(validate_media_options(&fast_avif).is_err());
-        for mode in ["videos", "fast-vid", "restore-jpeg", "collect"] {
+        for mode in ["videos", "fast-vid", "audit-photos-jxl", "collect"] {
             let args = Args::try_parse_from(["mfb", "--mode", mode, "--img-jxl-effort", "8"])?;
             assert!(validate_media_options(&args).is_err());
         }
@@ -7400,7 +11152,7 @@ mod tests {
             "8",
         ])?;
         assert!(validate_media_options(&videos_only).is_err());
-        for mode in ["videos", "fast-vid", "restore-jpeg", "collect"] {
+        for mode in ["videos", "fast-vid", "audit-photos-jxl", "collect"] {
             let args =
                 Args::try_parse_from(["mfb", "--mode", mode, "--img-jxl-distance", "0.001"])?;
             assert!(validate_media_options(&args).is_err());
@@ -7470,11 +11222,9 @@ mod tests {
                 .any(|pair| pair == ["--tool", &video_value])
         );
         assert!(!commands[1].args.contains(&image_value));
-        assert!(
-            commands
-                .iter()
-                .all(|command| command.env_overrides.is_empty())
-        );
+        for command in &commands {
+            assert_standard_worker_environment(command);
+        }
         assert!(!image_tool.exists() && !video_tool.exists());
         let mut fast = args.clone();
         fast.mode = LaunchMode::FastImg;
@@ -7501,7 +11251,7 @@ mod tests {
             ("fast-img", "--vid-tool"),
             ("fast-vid", "--img-tool"),
             ("fast-vid", "--vid-tool"),
-            ("restore-jpeg", "--img-tool"),
+            ("audit-photos-jxl", "--img-tool"),
             ("collect", "--vid-tool"),
         ] {
             let args =
@@ -7559,7 +11309,12 @@ mod tests {
             Err(error) => return Err(error).context("Invalid launcher startup test case"),
         };
         if let Some(case) = case {
-            let args = Args::try_parse_from(["mfb", "--mode", "images"])?;
+            let mode = if case == "regular" {
+                "fast-img"
+            } else {
+                "images"
+            };
+            let args = Args::try_parse_from(["mfb", "--mode", mode])?;
             let result = initialize_launcher_runtime(&args);
             if case == "invalid" {
                 assert!(result.is_err());
@@ -7567,6 +11322,14 @@ mod tests {
                 return Ok(());
             }
             result?;
+            if case == "regular" {
+                let config = foundation::runtime_config::active().context("launcher runtime")?;
+                assert_eq!(config.img.fallback_policy, FallbackPolicy::Strict);
+                assert_eq!(config.tools.policy, ToolPolicy::Single);
+                assert!(!config.img.allow_database && !config.img.quality_heuristic);
+                assert_eq!(config.img.avif_speed, 7);
+                return Ok(());
+            }
             let expected = if case == "file" {
                 BatchErrorMode::LogAndContinue
             } else {
@@ -7606,7 +11369,7 @@ mod tests {
         let before = ["MFB_ERROR_MODE", "MFB_HOME_ROOT", "TMPDIR"]
             .map(|name| (name, std::env::var_os(name)));
         let temp = tempfile::tempdir()?;
-        for case in ["environment", "file", "invalid"] {
+        for case in ["environment", "file", "regular", "invalid"] {
             let directory = temp.path().join(case);
             let bootstrap = directory.join("bootstrap");
             let root = directory.join("state");
@@ -7618,7 +11381,12 @@ mod tests {
                     "MFB_HOME_ROOT": root,
                 }))?,
             )?;
-            if case == "file" {
+            if case == "regular" {
+                fs::write(
+                    directory.join("mfb.json"),
+                    r#"{"config_version":1,"img":{"fallback_policy":"repair","allow_database":true,"quality_heuristic":true,"avif_speed":7},"tools":{"policy":"fallback"}}"#,
+                )?;
+            } else if case == "file" {
                 fs::write(
                     directory.join("mfb.json"),
                     r#"{"config_version":1,"execution":{"error_mode":"log-and-continue"}}"#,
@@ -7690,7 +11458,7 @@ mod tests {
                 .windows(2)
                 .any(|pair| pair == ["--error-mode", "fail-fast"])
         );
-        assert!(command.env_overrides.is_empty());
+        assert_standard_worker_environment(&command);
         args.mode = LaunchMode::Images;
         args.vid_config = Some(temp.path().join("absent-unused-video.json"));
         assert!(standard_error_modes(&args).is_ok());
@@ -7792,15 +11560,9 @@ mod tests {
             vec![
                 "mfb",
                 "--mode",
-                "fast-img",
+                "audit-photos-jxl",
                 "--img-size-tolerance-bytes",
                 "1",
-            ],
-            vec![
-                "mfb",
-                "--mode",
-                "fast-img",
-                "--img-allow-size-tolerance=false",
             ],
             vec!["mfb", "--videos-only", "--img-jpeg-effort", "10"],
             vec!["mfb", "--images-only", "--vid-codec", "av1"],
@@ -7812,7 +11574,7 @@ mod tests {
             vec![
                 "mfb",
                 "--mode",
-                "restore-jpeg",
+                "audit-photos-jxl",
                 "--img-config",
                 "/tmp/config.json",
             ],
@@ -7903,6 +11665,43 @@ mod tests {
     }
 
     #[test]
+    fn fast_image_size_policy_forwards_explicit_overrides() -> Result<()> {
+        if isolated_state_test() {
+            return Ok(());
+        }
+        let input = tempfile::tempdir()?;
+        for strategy in ["jxl", "avif"] {
+            let args = Args::try_parse_from([
+                "mfb",
+                "--mode",
+                "fast-img",
+                "--strategy",
+                strategy,
+                "--img-allow-size-tolerance=true",
+                "--img-size-tolerance-bytes",
+                "1048576",
+                input.path().to_str().unwrap(),
+            ])?;
+            validate_media_options(&args)?;
+            let commands = plan_cli_invocations(&args, Path::new("/tmp"), None)?;
+            assert_eq!(commands.len(), 1);
+            assert!(
+                commands[0]
+                    .args
+                    .iter()
+                    .any(|arg| arg == "--allow-size-tolerance=true")
+            );
+            assert!(
+                commands[0]
+                    .args
+                    .windows(2)
+                    .any(|pair| pair == ["--size-tolerance-bytes", "1048576"])
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn photos_settings_are_forwarded_only_to_fast_img() {
         let mut args = Args::try_parse_from([
             "mfb",
@@ -7940,6 +11739,17 @@ mod tests {
 
     #[test]
     fn batch_results_preserve_unknown_and_failure_semantics() {
+        let retained = ProcessorStats {
+            failed: 0,
+            skipped: 4,
+            ..ProcessorStats::prelaunch_rejection()
+        };
+        let receipt = batch_result_line("vid", &retained);
+        let counts: serde_json::Value =
+            serde_json::from_str(receipt.strip_prefix("MFB_BATCH_RESULT=").unwrap()).unwrap();
+        assert_eq!(counts["admission"], "inventory");
+        assert_eq!(counts["skipped"], 4);
+        assert!(counts["exit_code"].is_null());
         assert_eq!(
             command_phase_label(Path::new("/bin/img"), Some(ResultMedia::Img)),
             "Processing Images (img)"
@@ -8036,6 +11846,7 @@ mod tests {
         });
         session.finish_log(&summary, None).unwrap();
         let log = fs::read_to_string(session.session_log()).unwrap();
+        assert!(log.contains("Processor inventory including unprocessed: unknown"));
         assert!(log.contains("Conversion Success Rate: 1829/1830 (99.95%)"));
     }
 
@@ -8060,6 +11871,7 @@ mod tests {
         session.finish_log(&summary, None).unwrap();
         let log = fs::read_to_string(session.session_log()).unwrap();
         assert!(log.contains("Total: 3 succeeded, 2 skipped, 4 ignored, 1 failed, 5 unprocessed"));
+        assert!(log.contains("Processor inventory including unprocessed: 15"));
         assert!(log.contains("Conversion Success Rate: 3/4 (75.00%)"));
         assert!(log.contains("Integrity: WARNINGS; issues=56"));
         let audit = fs::read_to_string(session.session_audit()).unwrap();
@@ -8082,9 +11894,27 @@ mod tests {
                 "--shortest-path",
                 source.to_str().context("UTF-8 fixture source")?,
             ])?;
+            let receipt = serde_json::json!({
+                "schema_version": 1, "succeeded": 1, "skipped": 0, "ignored": 0, "failed": 0,
+                "unprocessed": 0, "encoded": 1, "photos_verified": 1, "source_retained": 1,
+                "photos_import_activity": {"submitted": 1, "acknowledged": 1},
+                "source_directory": source, "output_directory": resolve_fast_img_output_for_run(&args, &source)?,
+                "primary_verification_complete": true, "primary_cleanup_complete": false
+            });
+            let worker_receipt = std::env::current_exe()?.with_file_name("img.receipt");
+            fs::write(worker_receipt, format!("MFB_FAST_IMG_RESULT={receipt}\n"))?;
             let session = AppSession::start_in(&root.join("logs"))?;
             let error = run_drag_drop(&args, Some(&session), None).unwrap_err();
-            assert!(format!("{error:#}").contains("current Photos original-resource custody"));
+            assert!(
+                format!("{error:#}").contains("current Photos original-resource custody"),
+                "{error:#}"
+            );
+            let deliveries = history_payloads(&session, "MFB_HISTORY_FAST_IMG_RESULT");
+            assert_eq!(deliveries.len(), 1);
+            assert_eq!(
+                deliveries[0]["photos_import_activity"],
+                receipt["photos_import_activity"]
+            );
 
             let summaries = history_payloads(&session, "MFB_HISTORY_SUMMARY");
             let [summary] = summaries.as_slice() else {
@@ -8130,7 +11960,7 @@ mod tests {
         for (name, script) in [
             (
                 "img",
-                "#!/bin/sh\nprintf 'Succeeded: 1\nFailed: 0\nSkipped: 0\nIgnored: 0\nUnprocessed: 0\n'\n",
+                "#!/bin/sh\nprintf 'Succeeded: 1\nFailed: 0\nSkipped: 0\nIgnored: 0\nUnprocessed: 0\n'\ncat \"$0.receipt\"\n",
             ),
             (
                 "verify",
@@ -8188,8 +12018,9 @@ mod tests {
         });
         session.finish_log(&summary, None).unwrap();
         let log = fs::read_to_string(session.session_log()).unwrap();
-        assert!(log.contains("Total: unknown succeeded, unknown skipped, unknown ignored, unknown failed, unknown unprocessed"));
-        assert!(log.contains("Conversion Success Rate: N/A"));
+        assert!(log.contains("No file count receipt was recorded."));
+        assert!(!log.contains("Total:"));
+        assert!(!log.contains("Conversion Success Rate:"));
         assert!(!log.contains("Session completed."));
         assert!(!log.contains("1 failed"));
     }
@@ -8228,6 +12059,15 @@ mod tests {
 
     #[test]
     fn cli_binary_uses_release_path_for_workspace_like_roots() {
+        let root = Path::new("/repo");
+        assert_eq!(
+            workspace_profile(root, &root.join("target/debug/launcher")),
+            "debug"
+        );
+        assert_eq!(
+            workspace_profile(root, Path::new("/other/target/debug/launcher")),
+            "release"
+        );
         assert_eq!(
             cli_binary(Path::new("/repo"), "img"),
             PathBuf::from("/repo/target/release/img")
@@ -8235,38 +12075,26 @@ mod tests {
     }
 
     #[test]
-    fn smart_build_uses_release_launcher_without_dependency_update() {
-        let temp = tempfile::tempdir().unwrap();
-        let launcher = temp.path().join("target/release/smart_build");
-        std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
-        std::fs::File::create(&launcher).unwrap();
-
-        let command = smart_build_command(temp.path(), true, false);
-        assert_eq!(command.get_program(), launcher.as_os_str());
-        let args = command
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        assert!(args.iter().any(|i: &String| i == "--rust-only"));
-        assert!(args.iter().any(|i: &String| i == "--img"));
-        assert!(args.iter().any(|i: &String| i == "--verify"));
-        assert!(!args.iter().any(|i: &String| i == "--update"));
-    }
-
-    #[test]
-    fn smart_build_falls_back_to_cargo_when_launcher_is_missing() {
-        let temp = tempfile::tempdir().unwrap();
-        let command = smart_build_command(temp.path(), false, true);
-        assert_eq!(command.get_program(), "cargo");
-        let args = command
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        assert!(args.iter().any(|i: &String| i == "--locked"));
-        assert!(args.iter().any(|i: &String| i == "--rust-only"));
-        assert!(args.iter().any(|i: &String| i == "--vid"));
-        assert!(args.iter().any(|i: &String| i == "--verify"));
-        assert!(!args.iter().any(|i: &String| i == "--update"));
+    fn missing_workspace_workers_only_build_requested_targets() {
+        for (img, vid) in [(true, false), (false, true), (true, true)] {
+            let root = Path::new("/repo");
+            let command = worker_build_command(root, img, vid);
+            assert_eq!(command.get_program(), "cargo");
+            let args: Vec<_> = command.get_args().collect();
+            assert!(args.iter().any(|arg| *arg == "--locked"));
+            assert!(
+                args.windows(2)
+                    .any(|v| v[0] == "--target-dir" && v[1] == root.join("target"))
+            );
+            let bins: Vec<_> = args
+                .windows(2)
+                .filter(|v| v[0] == "--bin")
+                .map(|v| v[1])
+                .collect();
+            for (name, expected) in [("img", img), ("vid", vid), ("verify", true)] {
+                assert_eq!(bins.iter().any(|bin| *bin == name), expected);
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -8616,11 +12444,15 @@ mod tests {
         let mut marker = WorkingCopyMarker::new(source.clone(), root.join("source_optimized"), 1);
         marker.stage = FastImgStageName::CleanupComplete;
         marker.processing_contract = Some(FastImgProcessingContract {
+            keep_xmp_pairs: false,
+            special_media: false,
             schema: 1,
+            size_tolerance_bytes: None,
             tool_policy: foundation::runtime_config::ToolPolicy::Single,
             fallback_policy: foundation::runtime_config::FallbackPolicy::Strict,
             encoding: FastImgEncodingParameters::Jxl {
                 pixel_effort_ceiling: None,
+                lossless_repair: false,
                 jpeg_effort: 11,
                 jpeg_effort_search: foundation::runtime_config::JpegEffortSearch::Full,
                 archive: false,
@@ -8674,11 +12506,15 @@ mod tests {
             WorkingCopyMarker::new(source.clone(), source.with_file_name("source_optimized"), 1);
         marker.stage = FastImgStageName::CleanupComplete;
         marker.processing_contract = Some(FastImgProcessingContract {
+            keep_xmp_pairs: false,
+            special_media: false,
             schema: 1,
+            size_tolerance_bytes: None,
             tool_policy: foundation::runtime_config::ToolPolicy::Single,
             fallback_policy: foundation::runtime_config::FallbackPolicy::Strict,
             encoding: FastImgEncodingParameters::Jxl {
                 pixel_effort_ceiling: None,
+                lossless_repair: false,
                 jpeg_effort: 11,
                 jpeg_effort_search: foundation::runtime_config::JpegEffortSearch::Full,
                 archive: false,
@@ -8842,6 +12678,112 @@ mod tests {
     }
 
     #[test]
+    fn filtered_adjacent_input_does_not_erase_completed_verification() -> Result<()> {
+        if isolated_state_test() {
+            return Ok(());
+        }
+        use dev::infra::drag_drop::VerifyOutcome;
+        let temp = tempfile::tempdir()?;
+        let active = temp.path().join("active.jpg");
+        let verified = temp.path().join("verified.jpg");
+        fs::write(&active, b"synthetic steady content")?;
+        fs::copy(&active, &verified)?;
+        let matched = blake3::hash(&fs::read(&active)?) == blake3::hash(&fs::read(&verified)?);
+        assert!(matched);
+        let mut summary = PipelineSummary::default();
+        merge_verification_outcome(
+            &mut summary,
+            &VerifyOutcome {
+                warnings: Some(!matched),
+                ..VerifyOutcome::default()
+            },
+        )?;
+        let source = temp.path().join("filtered");
+        fs::create_dir(&source)?;
+        fs::write(source.join("details.txt"), b"retained")?;
+        let mut args = Args::try_parse_from(["mfb", "--mode", "images"])?;
+        args.inputs = vec![source.clone()];
+        args.output = Some(temp.path().join("unused"));
+        let session = AppSession::start_in(temp.path())?.for_run()?;
+        let scans = scan_standard_inputs(std::slice::from_ref(&args), None, false)?;
+        let finish = |summary: &mut PipelineSummary, completed: bool| {
+            finish_standard_workers(
+                temp.path(),
+                Some(&session),
+                std::slice::from_ref(&args),
+                &scans,
+                &[if completed {
+                    InputWorkerOutcome::NoConversion
+                } else {
+                    InputWorkerOutcome::Incomplete
+                }],
+                summary,
+                BatchErrorMode::LogAndContinue,
+            )
+        };
+        finish(&mut summary, true)?;
+        assert_eq!(summary.integrity_state, Some("CLEAN"));
+        finish(&mut summary, false)?;
+        assert_eq!(summary.integrity_state, None);
+        finish(&mut summary, true)?;
+        assert_eq!(summary.integrity_state, None);
+        assert!(!args.output.as_ref().unwrap().exists());
+        assert_eq!(fs::read(source.join("details.txt"))?, b"retained");
+        let mut selected_scan = ContentScan {
+            img_count: 1,
+            ..ContentScan::default()
+        };
+        assert!(matches!(
+            run_post_adjacent_steps(
+                &args,
+                temp.path(),
+                &session,
+                &selected_scan,
+                &mut summary,
+                false
+            )?,
+            AdjacentVerification::MissingOutput
+        ));
+        assert_eq!(summary.integrity_state, None);
+        summary.add_image_stats(&ProcessorStats {
+            succeeded: 1,
+            reported: [true; 4],
+            ..ProcessorStats::default()
+        });
+        let error = finish_standard_workers(
+            temp.path(),
+            Some(&session),
+            std::slice::from_ref(&args),
+            std::slice::from_ref(&selected_scan),
+            &[InputWorkerOutcome::ReportedConversion],
+            &mut summary,
+            BatchErrorMode::LogAndContinue,
+        )
+        .expect_err("a reported conversion requires an output directory");
+        assert!(format!("{error:#}").contains("expected output directory is missing"));
+        assert!(summary.img.converted_bytes_invalid);
+        assert_eq!(summary.total_count(0), Some(1));
+        assert!(history_payloads(&session, "MFB_HISTORY_VERIFICATION").is_empty());
+        selected_scan.img_count = 0;
+        let output = args.output.as_ref().unwrap();
+        fs::write(output, b"unexpected file")?;
+        assert!(
+            run_post_adjacent_steps(
+                &args,
+                temp.path(),
+                &session,
+                &selected_scan,
+                &mut summary,
+                false
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(output)?, b"unexpected file");
+        assert_eq!(summary.integrity_state, None);
+        Ok(())
+    }
+
+    #[test]
     fn integrity_only_warning_is_a_reportable_failure() {
         let mut summary = PipelineSummary {
             integrity_state: Some("WARNINGS"),
@@ -8861,9 +12803,15 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let input = temp.path().join("input");
         fs::create_dir(&input)?;
-        for mode in ["auto", "images", "fast-img", "restore-jpeg"] {
+        let library = temp.path().join("Debug.photoslibrary");
+        fs::create_dir(&library)?;
+        for mode in ["auto", "images", "fast-img", "audit-photos-jxl"] {
             let mut args = Args::try_parse_from(["mfb", "--mode", mode, "--no-resume"])?;
-            args.inputs = vec![input.clone()];
+            args.inputs = vec![if mode == "audit-photos-jxl" {
+                library.clone()
+            } else {
+                input.clone()
+            }];
             for value in [None, Some(false), Some(true)] {
                 args.external_tool_snapshot = value;
                 let commands = plan_cli_invocations(&args, temp.path(), None)?;
@@ -8891,18 +12839,34 @@ mod tests {
     }
 
     #[test]
+    fn explicit_gui_exploration_off_reaches_worker_and_dashboard() -> Result<()> {
+        for (setting, enabled) in [(None, true), (Some("--gui-exploration=false"), false)] {
+            let args = Args::try_parse_from(
+                ["pemia", "--mode", "images", "/input"]
+                    .into_iter()
+                    .chain(setting),
+            )?;
+            let mut command = Vec::new();
+            push_common_run_args(&mut command, &args, Path::new("/input"));
+            assert_eq!(command.iter().any(|arg| arg == "--ultimate"), enabled);
+            assert_eq!(build_runtime_dashboard(&args).ultimate, enabled);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn restore_jpeg_dashboard_uses_restore_semantics() {
         let args = Args::try_parse_from([
             "drag_and_drop_processor",
             "--mode",
-            "restore-jpeg",
-            "--ultimate",
+            "audit-photos-jxl",
+            "--gui-exploration=true",
         ])
         .expect("parse restore-jpeg dashboard arguments");
 
         let dashboard = build_runtime_dashboard(&args);
 
-        assert_eq!(dashboard.mode_label, "Restore Original JPEG");
+        assert_eq!(dashboard.mode_label, "Photos JXL Audit");
         assert!(!dashboard.ultimate);
     }
 
@@ -8916,10 +12880,7 @@ mod tests {
         std::fs::create_dir_all(library_asset.parent().unwrap()).unwrap();
         std::fs::write(&library_asset, b"jxl").unwrap();
 
-        let (local_output, local_is_photos) =
-            resolve_restore_jpeg_launch_output(&local, None).unwrap();
-        assert!(!local_is_photos);
-        assert_eq!(local_output, Some(temp.path().join("Album_restored_jpeg")));
+        assert!(resolve_restore_jpeg_launch_output(&local, None).is_err());
 
         for input in [&library, &library_asset] {
             let (output, is_photos) = resolve_restore_jpeg_launch_output(input, None).unwrap();
@@ -8929,45 +12890,8 @@ mod tests {
     }
 
     #[test]
-    fn restore_history_binds_output_before_failure_and_rejects_multiple_inputs() {
-        let temp = tempfile::tempdir().unwrap();
-        let input = temp.path().join("Album");
-        fs::create_dir(&input).unwrap();
-        let mut args = Args::try_parse_from(["mfb", "--mode", "restore-jpeg"]).unwrap();
-        args.inputs = vec![input.clone()];
-        let plans = standard_input_plans(&args).unwrap();
-        let output = temp.path().join("Album_restored_jpeg");
-        assert_eq!(plans[0].output.as_ref(), Some(&output));
-        let session = AppSession::start_in(temp.path()).unwrap();
-        run_with_history(&plans[0], Some(&session), || {
-            bail!("synthetic restore failure")
-        })
-        .unwrap_err();
-        assert_eq!(
-            history_payloads(&session, "MFB_HISTORY_CONTEXT")[0]["output"],
-            serde_json::to_value(&output).unwrap()
-        );
-        assert!(!output.exists());
-        args.output = Some(temp.path().join("Selected"));
-        assert_eq!(standard_input_plans(&args).unwrap()[0].output, args.output);
-        args.inputs = vec![temp.path().join("Synthetic.photoslibrary")];
-        fs::create_dir(&args.inputs[0]).unwrap();
-        args.output = None;
-        assert!(standard_input_plans(&args).unwrap()[0].output.is_none());
-        args.inputs = vec![input.clone(), temp.path().join("second")];
-        let error = run_drag_drop(&args, Some(&session), None).unwrap_err();
-        assert!(error.to_string().contains("requires exactly one input"));
-        assert_eq!(
-            history_payloads(&session, "MFB_HISTORY_CONTEXT")[1]["inputs"]
-                .as_array()
-                .unwrap()
-                .len(),
-            2
-        );
-        assert_eq!(
-            history_payloads(&session, "MFB_HISTORY_FINISHED")[1]["outcome"],
-            "failed"
-        );
+    fn retired_restore_mode_is_rejected() {
+        assert!(Args::try_parse_from(["mfb", "--mode", "restore-jpeg"]).is_err());
     }
 
     #[test]
@@ -9004,7 +12928,7 @@ mod tests {
         args.inputs = vec![first.clone(), second.clone(), file.clone()];
         let plans = standard_input_plans(&args).unwrap();
         let session = AppSession::start_in(temp.path()).unwrap();
-        let scans = scan_standard_inputs(&plans, Some(&session)).unwrap();
+        let scans = scan_standard_inputs(&plans, Some(&session), false).unwrap();
         assert_eq!(aggregate_content_scans(&scans).unwrap().img_count, 3);
         for fail_fast in [false, true] {
             let commands = plans
@@ -9066,6 +12990,139 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_path_matches_exhaustive_component_comparison() {
+        let candidates: Vec<PathBuf> = [
+            "/fixture/a",
+            "/fixture/ab",
+            "/fixture/a/child",
+            "/fixture/a/child/deep",
+            "/fixture/b",
+            "/fixture/b/child",
+            "/fixture/middle",
+            "/fixture/z",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        let queries: Vec<PathBuf> = [
+            "/fixture",
+            "/fixture/a",
+            "/fixture/ab",
+            "/fixture/a/child",
+            "/fixture/a/other",
+            "/fixture/b",
+            "/fixture/b/child/deep",
+            "/fixture/c",
+            "/fixture/y",
+            "/fixture/z",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        for mask in 0..(1usize << candidates.len()) {
+            let set: BTreeSet<PathBuf> = candidates
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| mask & (1 << index) != 0)
+                .map(|(_, path)| path.clone())
+                .collect();
+            if set.iter().enumerate().any(|(i, path)| {
+                set.iter()
+                    .skip(i + 1)
+                    .any(|other| path.starts_with(other) || other.starts_with(path))
+            }) {
+                continue;
+            }
+            for query in &queries {
+                let expected = set
+                    .iter()
+                    .any(|path| path.starts_with(query) || query.starts_with(path));
+                assert_eq!(
+                    overlapping_path(&set, query).is_some(),
+                    expected,
+                    "{set:?} {query:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn standard_inventory_reports_and_archives_completed_roots() -> Result<()> {
+        const CHILD: &str = "MFB_SYNTHETIC_INVENTORY_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "tests::standard_inventory_reports_and_archives_completed_roots",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("MFB_SESSION_ID", "synthetic")
+                .output()?;
+            anyhow::ensure!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8(output.stdout)?;
+            let events: Vec<serde_json::Value> = stdout
+                .lines()
+                .filter_map(|line| line.strip_prefix("MFB_PROGRESS="))
+                .map(serde_json::from_str)
+                .collect::<std::result::Result<_, _>>()?;
+            let events: Vec<_> = events
+                .iter()
+                .filter(|event| {
+                    event["stage"] == "standard_input_inventory"
+                        && (event["inspected_files"] == 0 || event["state"] == "finished")
+                })
+                .collect();
+            assert_eq!(events.len(), 6);
+            for (event, processed, total, inspected, state) in [
+                (events[0], 0, 1, 0, "running"),
+                (events[1], 1, 1, 3, "finished"),
+                (events[2], 0, 2, 0, "running"),
+                (events[3], 2, 2, 4, "finished"),
+                (events[4], 0, 2, 0, "running"),
+                (events[5], 1, 2, 3, "finished"),
+            ] {
+                assert_eq!(event["processed"], processed);
+                assert_eq!(event["total"], total);
+                assert_eq!(event["inspected_files"], inspected);
+                assert_eq!(event["state"], state);
+            }
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source");
+        fs::create_dir(&source)?;
+        fs::write(source.join("synthetic.jpg"), b"\xff\xd8\xff\xe0synthetic")?;
+        fs::write(
+            source.join("synthetic.mp4"),
+            b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isommp42",
+        )?;
+        fs::write(source.join("synthetic.xmp"), b"<xmp/>")?;
+        let second = temp.path().join("second");
+        fs::create_dir(&second)?;
+        fs::write(second.join("other.jpg"), b"\xff\xd8\xff\xe0synthetic")?;
+        let mut args = Args::try_parse_from(["mfb", "--mode", "images"])?;
+        args.inputs = vec![source];
+        let session = AppSession::start_in(&temp.path().join("logs"))?;
+        scan_standard_inputs(std::slice::from_ref(&args), Some(&session), false)?;
+        let mut second_args = args.clone();
+        second_args.inputs = vec![second];
+        scan_standard_inputs(&[args.clone(), second_args], Some(&session), false)?;
+        let mut missing = args.clone();
+        missing.inputs = vec![temp.path().join("missing")];
+        assert!(scan_standard_inputs(&[args, missing], Some(&session), false).is_err());
+        let bundle = session.archive()?.context("session archive missing")?;
+        let log = fs::read_to_string(bundle.join(format!("MFB_Session_{}.log", session.stamp())))?;
+        assert!(log.contains("STANDARD_INPUT_INVENTORY end completed=1/1 complete=true"));
+        assert!(log.contains("STANDARD_INPUT_INVENTORY end completed=1/2 complete=false"));
+        Ok(())
+    }
+
+    #[test]
     fn standard_multi_input_rejects_overlaps_and_late_scan_failure() {
         let temp = tempfile::tempdir().unwrap();
         let first = temp.path().join("Album");
@@ -9076,7 +13133,7 @@ mod tests {
         args.inputs = vec![first.clone(), second.clone()];
         let plans = standard_input_plans(&args).unwrap();
         fs::remove_dir(&second).unwrap();
-        assert!(scan_standard_inputs(&plans, None).is_err());
+        assert!(scan_standard_inputs(&plans, None, false).is_err());
         assert!(!plans[0].output.as_ref().unwrap().exists());
         fs::create_dir(&second).unwrap();
         args.inputs = vec![first.clone(), first.clone()];
@@ -9215,6 +13272,181 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn scheduled_workers_continue_adjacent_vid_after_typed_rejection_only_with_permission()
+    -> Result<()> {
+        use foundation::batch::planned_source::{PlannedSource, encode_single_source_sidecars};
+        use std::os::unix::fs::PermissionsExt;
+        if isolated_state_test() {
+            return Ok(());
+        }
+        let fixture = tempfile::tempdir()?;
+        let worker = fixture.path().join("vid");
+        let input = fixture.path().join("media");
+        fs::create_dir(&input)?;
+        fs::write(
+            &worker,
+            format!(
+                r#"#!/bin/sh
+case "$2" in
+    */rejected.mov)
+        if [ "$TEST_EDIT_XMP" = "1" ]; then echo changed > "$2.xmp"; fi
+        echo '{}'
+        printf 'Succeeded: 0\nSkipped: 0\nIgnored: 0\nFailed: 1\nUnprocessed: 0\n'
+        exit 1 ;;
+    */accepted.mov)
+        printf 'Succeeded: 1\nSkipped: 0\nIgnored: 0\nFailed: 0\nUnprocessed: 0\n' ;;
+    *) exit 9 ;;
+esac
+"#,
+                foundation::report::FILE_REJECTION_RECEIPT
+            ),
+        )?;
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o700))?;
+        let mut args = Args::try_parse_from(["ddp", "--mode", "videos"])?;
+        args.inputs = vec![input.clone()];
+        args.output = Some(fixture.path().join("out"));
+        args.delete_source = true;
+        fs::write(input.join("rejected.mov.xmp"), b"<xmp/>")?;
+        let mut commands = Vec::new();
+        for name in ["rejected.mov", "accepted.mov"] {
+            let source = input.join(name);
+            fs::write(&source, b"synthetic video")?;
+            let observed = foundation::batch::DiscoveredSource::from_metadata(
+                &source,
+                &fs::metadata(&source)?,
+            )?;
+            let (xmp, aae) = encode_single_source_sidecars(&source)?;
+            let mut cmd = LaunchCommand::from_argv(vec![
+                worker.to_string_lossy().into_owned(),
+                "run".into(),
+                source.to_string_lossy().into_owned(),
+                "--planned-source".into(),
+                PlannedSource::encode(&observed)?,
+                "--planned-xmp".into(),
+                xmp,
+                "--planned-aae".into(),
+                aae,
+            ])?
+            .with_sources(vec![observed]);
+            cmd.bind_standard_target(args.output.as_deref(), Some(&input), false);
+            commands.push(cmd);
+        }
+        let log = BatchErrorMode::LogAndContinue;
+        for (mode, edit) in [(log, false), (BatchErrorMode::FailFast, false), (log, true)] {
+            let session = AppSession::start_in(fixture.path())?.for_run()?;
+            let mut summary = PipelineSummary::default();
+            let mut group = commands.clone();
+            group[0]
+                .env_overrides
+                .push(("TEST_EDIT_XMP".into(), Some(u8::from(edit).to_string())));
+            dev::app::worker::persist_standard_file_plans(
+                std::slice::from_mut(&mut group),
+                &session,
+            )?;
+            let mut pending = group.into_iter();
+            let result = run_scheduled_workers(
+                &mut pending,
+                &args,
+                Some(&session),
+                Instant::now(),
+                log,
+                (log, mode),
+                &mut summary,
+                None,
+            );
+            assert_eq!(summary.vid.failed, 1);
+            assert_eq!(fs::read(input.join("rejected.mov"))?, b"synthetic video");
+            if edit || mode.is_fail_fast() {
+                assert!(result.is_err());
+                if edit {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("companions changed")
+                    );
+                }
+                assert_eq!(pending.len(), 1);
+                assert_eq!(summary.vid.succeeded, 0);
+            } else {
+                let (error, converted) = result?;
+                assert!(error.is_none() && converted);
+                assert_eq!(pending.len(), 0);
+                assert_eq!(summary.vid.succeeded, 1);
+                assert_eq!(summary.inventory_failures.len(), 1);
+                assert_eq!(
+                    summary.inventory_failures[input.join("rejected.mov").to_str().unwrap()],
+                    "worker_file_rejected",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scheduled_workers_isolate_only_a_confirmed_photos_file_rejection() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        if isolated_state_test() {
+            return Ok(());
+        }
+        let _photos = foundation::common_utils::EnvGuard::set("PEMIA_ADVANCED_PHOTOS", "1");
+        let fixture = tempfile::tempdir()?;
+        let worker = fixture.path().join("img");
+        let path = fixture.path().join("synthetic.jpg");
+        fs::write(&path, b"synthetic media bytes")?;
+        let observed =
+            foundation::batch::DiscoveredSource::from_metadata(&path, &fs::metadata(&path)?)?;
+        let command = LaunchCommand::from_argv(vec![
+            worker.to_string_lossy().into_owned(),
+            "run".into(),
+            path.to_string_lossy().into_owned(),
+        ])?
+        .with_sources(vec![observed]);
+        let mut args = Args::try_parse_from(["ddp", "--mode", "images", "synthetic.jpg"])?;
+        let receipt = foundation::report::FILE_REJECTION_RECEIPT;
+        let mode = BatchErrorMode::LogAndContinue;
+        for (marker, resume, isolated) in [
+            (receipt, false, true),
+            ("", false, false),
+            (receipt, true, false),
+            ("PEMIA_WORKER_STOP=invalid", false, false),
+        ] {
+            fs::write(
+                &worker,
+                format!(
+                    "#!/bin/sh\necho '{marker}'\nprintf 'Succeeded: 0\\nSkipped: 0\\nIgnored: 0\\nFailed: 1\\nUnprocessed: 0\\n'\nexit 1\n"
+                ),
+            )?;
+            fs::set_permissions(&worker, fs::Permissions::from_mode(0o700))?;
+            args.resume = resume;
+            let mut summary = PipelineSummary::default();
+            let session = AppSession::start_in(fixture.path())?.for_run()?;
+            let (failure, converted) = run_scheduled_workers(
+                [command.clone()],
+                &args,
+                Some(&session),
+                Instant::now(),
+                mode,
+                (mode, mode),
+                &mut summary,
+                None,
+            )?;
+            assert_eq!(failure.is_none(), isolated);
+            assert!(!converted);
+            assert_eq!(
+                summary
+                    .inventory_failures
+                    .contains_key(path.to_str().unwrap()),
+                isolated
+            );
+            assert_eq!(summary.img.failed, 1);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn scheduled_workers_stop_on_impossible_bound_counts_even_in_record_and_continue() -> Result<()>
     {
         use std::os::unix::fs::PermissionsExt;
@@ -9257,6 +13489,7 @@ mod tests {
             mode,
             (mode, mode),
             &mut summary,
+            None,
         )
         .unwrap_err();
         assert!(
@@ -9341,6 +13574,7 @@ mod tests {
                 modes.0,
                 modes,
                 &mut summary,
+                None,
             )
             .unwrap_err();
             let collected = stopped
@@ -9366,6 +13600,7 @@ mod tests {
                 modes.0,
                 modes,
                 &mut summary,
+                None,
             )
             .unwrap_err();
             assert!(rejected.is::<WorkerAdmissionStopped>());
@@ -9490,7 +13725,8 @@ mod tests {
         const FIXTURE_ROOT: &str = "MFB_TEST_STANDARD_PARTIAL_FINALIZATION_ROOT";
         if let Some(root) = std::env::var_os(FIXTURE_ROOT) {
             let root = PathBuf::from(root);
-            let inputs = ["first", "failed", "last"].map(|name| root.join("inputs").join(name));
+            let inputs = ["first", "failed", "last", "failed_again"]
+                .map(|name| root.join("inputs").join(name));
             for input in &inputs {
                 fs::create_dir_all(input)?;
                 fs::write(input.join("photo.jpg"), b"\xff\xd8\xff\xe0synthetic")?;
@@ -9510,7 +13746,8 @@ mod tests {
             let session = AppSession::start_in(&root.join("logs"))?;
             let error = run_drag_drop(&args, Some(&session), None).unwrap_err();
             anyhow::ensure!(
-                format!("{error:#}").contains("reported 1 failed file(s)"),
+                error.to_string().starts_with("Batch total: 2 failed files")
+                    && format!("{error:#}").contains("reported 1 failed file(s)"),
                 "unexpected workflow error: {error:#}"
             );
 
@@ -9542,9 +13779,41 @@ mod tests {
             assert!(failed_output.join("partial.jpg").is_file());
             assert!(!failed_output.join("data.txt").exists());
             assert_eq!(summary[0]["img"]["succeeded"], 2);
-            assert_eq!(summary[0]["img"]["failed"], 1);
+            assert_eq!(summary[0]["img"]["failed"], 2);
             assert!(summary[0]["integrity"]["state"].is_null());
             assert_eq!(finished[0]["outcome"], "failed");
+
+            // An all-skipped output still requires directory verification. Only
+            // a reported conversion should require a deletion receipt.
+            let retained = root.join("retained");
+            let output = root.join("preserved");
+            fs::create_dir(&retained)?;
+            fs::create_dir(&output)?;
+            fs::copy(inputs[0].join("photo.jpg"), retained.join("photo.jpg"))?;
+            fs::copy(retained.join("photo.jpg"), output.join("photo.jpg"))?;
+            args.inputs = vec![retained.clone()];
+            args.output = Some(output);
+            args.delete_source = true;
+            let plans = std::slice::from_ref(&args);
+            let scans = scan_standard_inputs(plans, None, false)?;
+            let finish = |worker| -> Result<()> {
+                let session = AppSession::start_in(&root.join("logs"))?.for_run()?;
+                let mut summary = PipelineSummary::default();
+                finish_standard_workers(
+                    &root.join("Synthetic.app/Contents/Resources"),
+                    Some(&session),
+                    plans,
+                    &scans,
+                    &[worker],
+                    &mut summary,
+                    BatchErrorMode::LogAndContinue,
+                )?;
+                assert_eq!(summary.integrity_state, Some("CLEAN"));
+                Ok(())
+            };
+            finish(InputWorkerOutcome::NoConversion)?;
+            assert!(finish(InputWorkerOutcome::ReportedConversion).is_err());
+            assert!(retained.join("photo.jpg").is_file());
             return Ok(());
         }
 
@@ -9567,7 +13836,7 @@ esac
 [ "$1" = "--output" ] || exit 3
 mkdir -p "$2" || exit 3
 case "$source" in
-    */failed/*)
+    */failed/*|*/failed_again/*)
         printf 'synthetic partial output' > "$2/partial.jpg" || exit 3
         printf 'Succeeded: 0\nFailed: 1\nSkipped: 0\nIgnored: 0\nUnprocessed: 0\n'
         exit 1 ;;
@@ -9636,7 +13905,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
             fs::create_dir(plan.output.as_ref().context("missing fixture output")?)?;
         }
         let session = AppSession::start_in(temp.path())?.for_run()?;
-        let scans = scan_standard_inputs(&plans, Some(&session))?;
+        let scans = scan_standard_inputs(&plans, Some(&session), false)?;
         let control = temp.path().join("control");
         fs::write(&control, "running\nsynthetic-running")?;
         let _control = foundation::common_utils::EnvGuard::set(
@@ -9661,7 +13930,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
                 Some(&session),
                 &plans,
                 &scans,
-                &[true, true],
+                &[InputWorkerOutcome::ReportedConversion; 2],
                 &mut summary,
                 BatchErrorMode::LogAndContinue,
             );
@@ -9919,6 +14188,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
             backup: None,
             archive: true,
             shortest_path: false,
+            delete_source: false,
             retry: false,
             retry_failed: false,
             retry_failed_parent: None,
@@ -9926,10 +14196,14 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
             force: false,
             dry_run: true,
             plan_json: false,
+            delivery_preview: false,
+            inspector_view: false,
+            inspect_saved_photos: None,
+            inspect_failed_inputs: false,
             migrate_fast_img_state: false,
             resume: false,
             no_resume: false,
-            ultimate: false,
+            ultimate: None,
             in_place: false,
             verbose: false,
             base_dir: None,
@@ -9946,6 +14220,9 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
             vid_tools: Vec::new(),
             performance: Default::default(),
             cache: Default::default(),
+            merge_xmp: None,
+            prefer_mov: None,
+            special_media: None,
             external_tool_snapshot: None,
             img_fallback_policy: None,
             img_tool_policy: None,
@@ -10041,6 +14318,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
                 backup,
                 archive: false,
                 shortest_path: false,
+                delete_source: false,
                 retry: false,
                 retry_failed: false,
                 retry_failed_parent: None,
@@ -10048,10 +14326,14 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
                 force: false,
                 dry_run: true,
                 plan_json: false,
+                delivery_preview: false,
+                inspector_view: false,
+                inspect_saved_photos: None,
+                inspect_failed_inputs: false,
                 migrate_fast_img_state: false,
                 resume: false,
                 no_resume: false,
-                ultimate: false,
+                ultimate: None,
                 in_place: false,
                 verbose: false,
                 base_dir: None,
@@ -10068,6 +14350,9 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
                 vid_tools: Vec::new(),
                 performance: Default::default(),
                 cache: Default::default(),
+                merge_xmp: None,
+                prefer_mov: None,
+                special_media: None,
                 external_tool_snapshot: None,
                 img_fallback_policy: None,
                 img_tool_policy: None,
@@ -10104,6 +14389,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
             backup: Some(PathBuf::from("/backup/Album")),
             archive: false,
             shortest_path: false,
+            delete_source: false,
             retry: false,
             retry_failed: false,
             retry_failed_parent: None,
@@ -10111,10 +14397,14 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
             force: false,
             dry_run: true,
             plan_json: false,
+            delivery_preview: false,
+            inspector_view: false,
+            inspect_saved_photos: None,
+            inspect_failed_inputs: false,
             migrate_fast_img_state: false,
             resume: false,
             no_resume: false,
-            ultimate: false,
+            ultimate: None,
             in_place: false,
             verbose: false,
             base_dir: None,
@@ -10131,6 +14421,9 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
             vid_tools: Vec::new(),
             performance: Default::default(),
             cache: Default::default(),
+            merge_xmp: None,
+            prefer_mov: None,
+            special_media: None,
             external_tool_snapshot: None,
             img_fallback_policy: None,
             img_tool_policy: None,
@@ -10189,6 +14482,7 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
                 backup: None,
                 archive: false,
                 shortest_path: false,
+                delete_source: false,
                 retry: false,
                 retry_failed: false,
                 retry_failed_parent: None,
@@ -10196,10 +14490,14 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
                 force: false,
                 dry_run: true,
                 plan_json: false,
+                delivery_preview: false,
+                inspector_view: false,
+                inspect_saved_photos: None,
+                inspect_failed_inputs: false,
                 migrate_fast_img_state: false,
                 resume: false,
                 no_resume: false,
-                ultimate: false,
+                ultimate: None,
                 in_place: false,
                 verbose: false,
                 base_dir: None,
@@ -10216,6 +14514,9 @@ printf '%s\n' 'MFB_INTEGRITY_SUMMARY_JSON {"has_warnings":false,"issue_count":0,
                 vid_tools: Vec::new(),
                 performance: Default::default(),
                 cache: Default::default(),
+                merge_xmp: None,
+                prefer_mov: None,
+                special_media: None,
                 external_tool_snapshot: None,
                 img_fallback_policy: None,
                 img_tool_policy: None,

@@ -81,6 +81,14 @@ impl Fraction {
         self.numerator as f64 / f64::from(self.denominator)
     }
 
+    // libultrahdr writes XMP through std::stringstream with the default
+    // six significant digits. Accept exactly that rendering of the ISO
+    // fraction, not an epsilon or a match obtained by rounding both values.
+    fn matches_xmp(self, xmp: Self) -> bool {
+        self == xmp
+            || Self::decimal(&format!("{:.5e}", self.value())).is_ok_and(|rounded| rounded == xmp)
+    }
+
     fn write(self, out: &mut Vec<u8>, signed: bool) -> Result<()> {
         if signed {
             out.extend_from_slice(&i32::try_from(self.numerator)?.to_be_bytes());
@@ -101,6 +109,19 @@ struct Semantics {
 }
 
 impl Semantics {
+    fn matches_xmp(&self, xmp: &Self) -> bool {
+        let numbers = |s: &Self| {
+            s.headroom
+                .into_iter()
+                .chain(s.channels.into_iter().flatten())
+        };
+        self.backward == xmp.backward
+            && self.use_base_color == xmp.use_base_color
+            && numbers(self)
+                .zip(numbers(xmp))
+                .all(|(iso, declared)| iso.matches_xmp(declared))
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
             self.use_base_color,
@@ -270,7 +291,10 @@ fn xmp_semantics(xmp: &str) -> Result<Option<Semantics>> {
             }
             Event::End(_) => {
                 depth = depth.checked_sub(1).context("unbalanced gain-map XMP")?;
-                if active.as_ref().is_some_and(|(_, level)| *level == depth) {
+                if let Some((name, level)) = &active
+                    && *level == depth
+                {
+                    ensure!(properties.contains_key(name), "empty gain-map property");
                     active = None;
                 }
             }
@@ -285,12 +309,20 @@ fn xmp_semantics(xmp: &str) -> Result<Option<Semantics>> {
             _ => {}
         }
     }
-    if !properties.contains_key("GainMapMax") {
+    if properties.is_empty() {
         return Ok(None);
     }
     ensure!(
         properties.get("Version").is_some_and(|v| v == &["1.0"]),
         "unsupported Adobe gain-map version"
+    );
+    // The primary image commonly signals the version without any parameters.
+    if properties.len() == 1 {
+        return Ok(None);
+    }
+    ensure!(
+        properties.contains_key("GainMapMax"),
+        "required GainMapMax is missing"
     );
     ensure!(
         properties.contains_key("HDRCapacityMax"),
@@ -405,40 +437,41 @@ struct Source {
     semantics: Semantics,
 }
 
+pub(super) fn can_archive(jpeg: &[u8]) -> bool {
+    cfg!(feature = "jpegxl-ffi") && matches!(source(jpeg), Ok(Some(_)))
+}
+
 fn source(jpeg: &[u8]) -> Result<Option<Source>> {
     if !super::image_jpeg_analysis::is_ultra_hdr_jpeg(jpeg) {
         return Ok(None);
     }
     let payload = super::image_jpeg_analysis::extract_native_gain_map_source(jpeg)
         .map_err(anyhow::Error::msg)?;
-    let (iso, semantics) = if let Some(iso) = iso_payload(&payload.gainmap_jpeg)? {
-        (iso.to_vec(), Semantics::decode(iso)?)
-    } else {
-        let mut semantics = None;
-        // The secondary image is authoritative. Older writers placed the full
-        // parameters in the primary image, so accept that placement as fallback.
-        for data in [&payload.gainmap_jpeg[..], jpeg] {
-            let Some(packets) = super::image_jpeg_analysis::extract_xmp_from_jpeg_data(data) else {
-                // Try the documented primary placement; neither image may
-                // silently succeed without the required semantics below.
-                continue;
-            };
-            for xmp in packets {
-                if let Some(parsed) = xmp_semantics(&xmp)? {
-                    ensure!(
-                        semantics
-                            .as_ref()
-                            .is_none_or(|existing| existing == &parsed),
-                        "conflicting gain-map XMP semantics"
-                    );
-                    semantics = Some(parsed);
-                }
-            }
-            if semantics.is_some() {
-                break;
+    // Readers can prefer different declarations. JPEG byte reconstruction
+    // cannot prove that a single rendered JXL gain map represents them all.
+    let mut declared = None;
+    for data in [&payload.gainmap_jpeg[..], jpeg] {
+        let packets = super::image_jpeg_analysis::extract_xmp_from_jpeg_markers(data)
+            .map_err(|(_, reason)| anyhow::anyhow!("invalid gain-map XMP markers: {reason}"))?;
+        for xmp in packets.unwrap_or_default() {
+            if let Some(parsed) = xmp_semantics(&xmp)? {
+                ensure!(
+                    declared.as_ref().is_none_or(|current| current == &parsed),
+                    "conflicting gain-map XMP semantics"
+                );
+                declared = Some(parsed);
             }
         }
-        let semantics = semantics.context("UltraHDR gain-map parameters are missing")?;
+    }
+    let (iso, semantics) = if let Some(iso) = iso_payload(&payload.gainmap_jpeg)? {
+        let decoded = Semantics::decode(iso)?;
+        ensure!(
+            declared.as_ref().is_none_or(|xmp| decoded.matches_xmp(xmp)),
+            "conflicting ISO and XMP gain-map semantics"
+        );
+        (iso.to_vec(), decoded)
+    } else {
+        let semantics = declared.context("UltraHDR gain-map parameters are missing")?;
         (semantics.encode()?, semantics)
     };
     ensure!(
@@ -591,6 +624,35 @@ mod tests {
         );
         assert!(Fraction::decimal("1.2.3").is_err());
         assert!(Fraction::decimal("1e-2147483648").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn gain_map_declarations_require_agreement_in_every_channel() -> Result<()> {
+        let marker = r#"<i xmlns:g="http://ns.adobe.com/hdr-gain-map/1.0/" g:Version="1.0"/>"#;
+        assert!(xmp_semantics(marker)?.is_none());
+        assert!(xmp_semantics(&marker.replace("/>", " g:Gamma=\"2\"/>")).is_err());
+        assert!(xmp_semantics(&marker.replace("1.0\"", "2.0\"")).is_err());
+        let mut iso = xmp_semantics(xmp())?.context("gain-map XMP")?;
+        iso.channels[2][2] = Fraction::new(65, 64)?;
+        let mut declared = iso.clone();
+        assert!(iso.matches_xmp(&declared));
+        declared.channels[2][2] = Fraction::decimal("1.01562")?;
+        assert!(iso.matches_xmp(&declared));
+        assert!(!declared.matches_xmp(&iso));
+        for bad in ["1.01563", "1.0156249", "2"] {
+            declared.channels[2][2] = Fraction::decimal(bad)?;
+            assert!(!iso.matches_xmp(&declared));
+        }
+        let mut wrong = iso.clone();
+        wrong.headroom[1] = Fraction::new(3, 1)?;
+        assert!(!iso.matches_xmp(&wrong));
+        wrong = iso.clone();
+        wrong.backward = true;
+        assert!(!iso.matches_xmp(&wrong));
+        wrong = iso.clone();
+        wrong.use_base_color = false;
+        assert!(!iso.matches_xmp(&wrong));
         Ok(())
     }
 

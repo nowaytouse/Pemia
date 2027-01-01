@@ -65,7 +65,7 @@ CHANGELOG_OLD.txt
 photos_import_large_batch.rs
 !crates/dev/tests/smoke/photos_import_large_batch.rs
 
-# App-specific runtime/temp data (.modern_format_boost anywhere in workspace)
+# Prevent accidental commits of private data from retired installations.
 **/.modern_format_boost/
 
 # --- Comprehensive Media Block (Image, Video, Audio) ---
@@ -79,6 +79,11 @@ photos_import_large_batch.rs
 *.avif
 *.fixture
 !crates/foundation/tests/fixtures/metadata_clear_baseline.avif.fixture
+!crates/foundation/tests/fixtures/gradient-q55-s0-0.jxl.fixture
+!crates/foundation/tests/fixtures/gradient-q55-s0-default.jxl.fixture
+!crates/foundation/tests/fixtures/gradient-q55-s0.jpg.fixture
+!crates/foundation/tests/fixtures/iso_only_ultrahdr.jpg.fixture
+!crates/foundation/tests/fixtures/iso_only_flattened.avif.fixture
 *.jxl
 *.bmp
 *.tiff
@@ -91,11 +96,16 @@ photos_import_large_batch.rs
 *.eps
 !crates/gui/app-icon.png
 !crates/gui/src-macos/icon.svg
+!crates/gui/src-macos/icon-about.svg
 !crates/gui/src-macos/icon-img.svg
 !crates/gui/src-macos/icon-vid.svg
+!crates/gui/src-macos/icon-mfb.png
+!crates/gui/src-macos/icon-pemia.png
 !crates/gui/src-tauri/icons/*.png
 !crates/gui/src-tauri/icons/*.ico
 !docs/assets/pemia-logo.png
+!docs/assets/pemia-light.png
+!docs/assets/pemia-dark.png
 
 # Video
 *.mp4
@@ -126,6 +136,7 @@ photos_import_large_batch.rs
 *.opus
 *.wma
 !assets/runtime.png
+!assets/runtime-zh-Hans.png
 debug_out/
 
 # Database & Data Files
@@ -177,6 +188,7 @@ crates/dev/config/training_rules.local.json
 mutants.out/
 
 # Virtual Environments
+/.venv
 .venv_training/
 
 # Clippy logs
@@ -282,7 +294,6 @@ crates/gui/src-tauri/gen/
 # Cache, temp libraries & coverage
 .tmp_lib/
 target/.tmp_lib/
-crates/.modern_format_boost/.tmp_lib/
 .pytest_cache/
 .mypy_cache/
 *.profraw
@@ -291,3 +302,6 @@ crates/.modern_format_boost/.tmp_lib/
 *.db-journal
 *.db-wal
 *.db-shm
+
+# Local build receipts and private candidates
+/.smart-build/

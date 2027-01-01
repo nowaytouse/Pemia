@@ -47,6 +47,35 @@ fn session_bundle_name_from_label(project: Option<&str>, stamp: &str) -> String 
 pub const TRAINING_LOG_LANES: &[&str] = &["static_high", "static_low", "loop_high", "loop_low"];
 pub const LEGACY_TRAINING_LOG_LANES: &[&str] = &["static", "all_high", "loop", "loop_video"];
 
+/// Inaccessible or unparseable processes are not proof of absence.
+#[cfg(windows)]
+pub(crate) fn process_is_absent(pid: i32) -> bool {
+    use std::{
+        io,
+        os::windows::io::{FromRawHandle, OwnedHandle},
+    };
+    use windows_sys::Win32::{
+        Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    };
+
+    let Ok(pid @ 1..) = u32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: Synchronize only. No process termination or memory access.
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        return io::Error::last_os_error().raw_os_error()
+            == Some(ERROR_INVALID_PARAMETER.cast_signed());
+    }
+    // SAFETY: We own this successful OpenProcess result.
+    let _owned = unsafe { OwnedHandle::from_raw_handle(handle) };
+    // A process can have exited while its supervisor retains a handle.
+    // SAFETY: The process handle remains open for this non-blocking wait.
+    unsafe { WaitForSingleObject(handle, 0) == WAIT_OBJECT_0 }
+}
+
+#[cfg(unix)]
 unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
 }
@@ -286,12 +315,26 @@ pub fn training_lane_pid_is_active(lane_dir: &Path) -> bool {
     if pid <= 0 {
         return false;
     }
-    unsafe { kill(pid, 0) == 0 }
+    #[cfg(unix)]
+    unsafe {
+        kill(pid, 0) == 0
+    }
+    #[cfg(windows)]
+    {
+        !process_is_absent(pid)
+    }
 }
 
 /// Append machine-readable JSONL audit record.
 /// Honors `MFB_SESSION_AUDIT` env var when called via helper functions.
 pub fn append_jsonl_audit_record(audit_path: &Path, event: &str) -> Result<()> {
+    append_jsonl_audit_records(audit_path, [event])
+}
+
+pub(crate) fn append_jsonl_audit_records(
+    audit_path: &Path,
+    events: impl IntoIterator<Item = impl AsRef<str>>,
+) -> Result<()> {
     if let Some(parent) = audit_path.parent() {
         fs::create_dir_all(parent).map_err(|err| {
             eprintln!(
@@ -301,17 +344,19 @@ pub fn append_jsonl_audit_record(audit_path: &Path, event: &str) -> Result<()> {
             err
         })?;
     }
-    let stamp = Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
-    let record = serde_json::json!({
-        "ts": stamp,
-        "event": event
-    });
-    let record_str = serde_json::to_string(&record)?;
     let mut file = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(audit_path)?;
-    writeln!(file, "{record_str}")?;
+    let mut line = Vec::new();
+    for event in events {
+        let stamp = Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+        let record = serde_json::json!({"ts": stamp, "event": event.as_ref()});
+        line.clear();
+        serde_json::to_writer(&mut line, &record)?;
+        line.push(b'\n');
+        file.write_all(&line)?;
+    }
     Ok(())
 }
 
@@ -659,6 +704,31 @@ fn glob_match(pattern: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batched_audit_appends_the_same_json_lines_in_order() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("session/audit.jsonl");
+        let events = [
+            "start",
+            "ROUTED pipeline=image path=two\nlines.jpg",
+            "引号 \".mov",
+        ];
+        append_jsonl_audit_record(&path, events[0])?;
+        append_jsonl_audit_records(&path, &events[1..])?;
+        let contents = fs::read_to_string(path)?;
+        assert!(contents.ends_with('\n'));
+        let records: Vec<serde_json::Value> = contents
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        assert_eq!(records.len(), events.len());
+        for (record, expected) in records.iter().zip(events) {
+            assert_eq!(record["event"], expected);
+            DateTime::parse_from_rfc3339(record["ts"].as_str().unwrap())?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_glob_match() {

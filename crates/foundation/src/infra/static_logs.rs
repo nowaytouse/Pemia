@@ -625,7 +625,13 @@ pub fn emit_mfb_audit(
     reason: &str,
     ignore_class: Option<&str>,
 ) {
-    emit_mfb_audit_with_failure_phase(outcome, pipeline, path, reason, ignore_class, None);
+    emit_mfb_audit_with_failure_phase(outcome, pipeline, path, reason, ignore_class, None, None);
+}
+
+/// Source evidence used only to describe the failed media in a diagnostic.
+pub enum FailureFormatEvidence<'a> {
+    AdmittedHash(&'a str),
+    Verified(&'a crate::image::format_detect::VerifiedSourceFormat),
 }
 
 fn emit_mfb_audit_with_failure_phase(
@@ -635,6 +641,7 @@ fn emit_mfb_audit_with_failure_phase(
     reason: &str,
     ignore_class: Option<&str>,
     failure_phase: Option<FileFailurePhase>,
+    evidence: Option<FailureFormatEvidence<'_>>,
 ) {
     let ignore_class = ignore_class.filter(|c| !c.is_empty());
     if let Some(p) = path {
@@ -685,7 +692,14 @@ fn emit_mfb_audit_with_failure_phase(
         && matches!(pipeline, "img" | "vid")
         && let Some(path) = path
     {
-        emit_file_failure_marker(pipeline, path, reason, ignore_class, failure_phase);
+        emit_file_failure_marker(
+            pipeline,
+            path,
+            reason,
+            ignore_class,
+            failure_phase,
+            evidence,
+        );
     }
 }
 
@@ -721,6 +735,8 @@ pub struct FileFailureMarker {
     pub reason_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure_phase: Option<FileFailurePhase>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detected_format: Option<crate::image::format_detect::FormatKind>,
 }
 
 impl FileFailureMarker {
@@ -732,6 +748,9 @@ impl FileFailureMarker {
         anyhow::ensure!(
             self.schema_version == 1
                 && matches!(self.pipeline.as_str(), "img" | "vid")
+                && self
+                    .detected_format
+                    .is_none_or(crate::image::format_detect::FormatKind::is_known_media)
                 && valid_file_failure_id(&self.run_id)
                 && valid_file_failure_id(&self.invocation_id)
                 && !self.source_path.is_empty()
@@ -770,8 +789,8 @@ fn file_failure_marker(
     message: &str,
     reason_code: Option<&str>,
     failure_phase: Option<FileFailurePhase>,
-    run_id: &str,
-    invocation_id: &str,
+    evidence: Option<FailureFormatEvidence<'_>>,
+    (run_id, invocation_id): (&str, &str),
 ) -> anyhow::Result<String> {
     if !matches!(pipeline, "img" | "vid") {
         anyhow::bail!("pipeline is not img or vid");
@@ -797,6 +816,12 @@ fn file_failure_marker(
         invocation_id: invocation_id.to_owned(),
         reason_code: reason_code.map(str::to_owned),
         failure_phase,
+        detected_format: evidence.and_then(|evidence| match evidence {
+            FailureFormatEvidence::AdmittedHash(expected) => {
+                crate::image::format_detect::detect_matching_source_format(path, expected)
+            }
+            FailureFormatEvidence::Verified(proof) => proof.current_format(path),
+        }),
     };
     marker.validate()?;
     serde_json::to_string(&marker).context("marker JSON serialization failed")
@@ -808,6 +833,7 @@ fn emit_file_failure_marker(
     message: &str,
     reason_code: Option<&str>,
     failure_phase: Option<FileFailurePhase>,
+    evidence: Option<FailureFormatEvidence<'_>>,
 ) {
     let run_id = std::env::var_os("MFB_RUN_ID");
     let invocation_id = std::env::var_os("MFB_INVOCATION_ID");
@@ -834,8 +860,8 @@ fn emit_file_failure_marker(
         message,
         reason_code,
         failure_phase,
-        run_id,
-        invocation_id,
+        evidence,
+        (run_id, invocation_id),
     ) {
         Ok(payload) => {
             let mut output = std::io::stdout().lock();
@@ -888,10 +914,40 @@ pub fn log_file_failure_at_phase(
     reason_code: Option<&str>,
     phase: FileFailurePhase,
 ) {
+    log_file_failure_with_source_hash(pipeline, path, reason, reason_code, phase, None);
+}
+
+/// A phase with an optional admitted source hash. Format evidence is diagnostic only.
+pub fn log_file_failure_with_source_hash(
+    pipeline: &'static str,
+    path: &std::path::Path,
+    reason: &str,
+    reason_code: Option<&str>,
+    phase: FileFailurePhase,
+    source_blake3: Option<&str>,
+) {
+    log_file_failure_with_evidence(
+        pipeline,
+        path,
+        reason,
+        reason_code,
+        phase,
+        source_blake3.map(FailureFormatEvidence::AdmittedHash),
+    );
+}
+
+pub fn log_file_failure_with_evidence(
+    pipeline: &'static str,
+    path: &std::path::Path,
+    reason: &str,
+    reason_code: Option<&str>,
+    phase: FileFailurePhase,
+    evidence: Option<FailureFormatEvidence<'_>>,
+) {
     if phase == FileFailurePhase::SourceCleanup {
         tracing::warn!(target: "fast_img_delete", source = %path.display(), %reason,
             reason_code, "source cleanup stopped");
-        emit_file_failure_marker(pipeline, path, reason, reason_code, Some(phase));
+        emit_file_failure_marker(pipeline, path, reason, reason_code, Some(phase), evidence);
         return;
     }
     emit_mfb_audit_with_failure_phase(
@@ -901,6 +957,7 @@ pub fn log_file_failure_at_phase(
         reason,
         reason_code,
         Some(phase),
+        evidence,
     );
 }
 
@@ -917,77 +974,55 @@ pub fn log_batch_start_audit(pipeline: &'static str, label: &str, file_count: us
     );
 }
 
-/// End-of-batch summary for cross-layer reconciliation (`verify` / session
-/// logs).
+/// Batch schema 2 separates processed outcomes from the inventory including
+/// pending work. Per-file events keep schema 1. Invalid totals are omitted.
 pub fn log_batch_complete_audit(
     pipeline: &'static str,
     succeeded: usize,
     skipped: usize,
     ignored: usize,
     failed: usize,
-    total: usize,
+    processed: usize,
     unprocessed: usize,
 ) {
+    let inventory = crate::batch::Summary {
+        total: processed,
+        succeeded,
+        skipped,
+        ignored,
+        failed,
+        unprocessed,
+        ..Default::default()
+    }
+    .inventory_total();
     tracing::info!(
         target: "mfb::audit",
-        mfb_audit_schema = 1_u8,
+        mfb_audit_schema = 2_u8,
         outcome = "batch_complete",
         pipeline = pipeline,
         succeeded = succeeded,
         skipped = skipped,
         ignored = ignored,
         failed = failed,
-        total = total,
+        processed = processed,
         unprocessed = unprocessed,
+        total = inventory,
+        inventory_valid = inventory.is_some(),
         "MFB_AUDIT"
     );
 }
 
-#[derive(Clone, Copy)]
-enum StaticLogLevel {
-    Info,
-    Warn,
-}
-
+// Outcome summaries include routine policy skips. Diagnostics have their own severity.
 fn emit_static_outcome_log(
-    level: StaticLogLevel,
     path: Option<&std::path::Path>,
     outcome: &str,
     reason: &str,
     rendered: &str,
 ) {
     if let Some(p) = path {
-        match level {
-            StaticLogLevel::Info => tracing::info!(
-                target: "static_log",
-                path = %p.display(),
-                outcome = outcome,
-                reason = %reason,
-                "{rendered}"
-            ),
-            StaticLogLevel::Warn => tracing::warn!(
-                target: "static_log",
-                path = %p.display(),
-                outcome = outcome,
-                reason = %reason,
-                "{rendered}"
-            ),
-        }
+        tracing::info!(target: "static_log", path = %p.display(), outcome, reason, "{rendered}");
     } else {
-        match level {
-            StaticLogLevel::Info => tracing::info!(
-                target: "static_log",
-                outcome = outcome,
-                reason = %reason,
-                "{rendered}"
-            ),
-            StaticLogLevel::Warn => tracing::warn!(
-                target: "static_log",
-                outcome = outcome,
-                reason = %reason,
-                "{rendered}"
-            ),
-        }
+        tracing::info!(target: "static_log", outcome, reason, "{rendered}");
     }
 }
 
@@ -1013,7 +1048,7 @@ pub fn log_success_at_with_pipeline(
     let layout = DiagnosticLayout::new(colored_label, msg);
     let rendered = layout.render();
     emit_mfb_audit("converted", pipeline, path, reason, None);
-    emit_static_outcome_log(StaticLogLevel::Info, path, "converted", reason, &rendered);
+    emit_static_outcome_log(path, "converted", reason, &rendered);
 }
 
 /// File-aware success log: always writes structured fields to the log file
@@ -1035,7 +1070,7 @@ pub fn log_skip_at_with_pipeline(
     reason: &str,
 ) {
     let detail = format_path_reason(path, reason);
-    let colored_label = TerminalColor::warning(&format!("[{label}]"));
+    let colored_label = TerminalColor::ignore(&format!("[{label}]"));
     let msg = format!(
         "{} SKIP: {}",
         crate::media_conversion_gate::ui_icon_pick(symbols::SKIP, symbols::plain::SKIP),
@@ -1044,7 +1079,7 @@ pub fn log_skip_at_with_pipeline(
     let layout = DiagnosticLayout::new(colored_label, msg);
     let rendered = layout.render();
     emit_mfb_audit("skipped", pipeline, path, reason, None);
-    emit_static_outcome_log(StaticLogLevel::Warn, path, "skipped", reason, &rendered);
+    emit_static_outcome_log(path, "skipped", reason, &rendered);
 }
 
 /// File-aware skip log: always writes structured fields to the log file
@@ -1076,7 +1111,7 @@ pub fn log_ignore_at_with_pipeline(
     let layout = DiagnosticLayout::new(colored_label, msg);
     let rendered = layout.render();
     emit_mfb_audit("ignored", pipeline, path, reason, ignore_class);
-    emit_static_outcome_log(StaticLogLevel::Info, path, "ignored", reason, &rendered);
+    emit_static_outcome_log(path, "ignored", reason, &rendered);
 }
 
 /// File-aware ignore log: always writes structured fields to the log file
@@ -1863,7 +1898,8 @@ pub mod messages {
         "Validation: Output path is not valid UTF-8: {}";
     pub const MSG_CONVERSION_VALIDATE_READ: &str = "Validation: Input file is not readable: {}";
     pub const MSG_CONVERSION_VALIDATE_REGULAR: &str = "Validation: Input is not a regular file: {}";
-    pub const MSG_CONVERSION_VALIDATE_SYMLINK: &str = "Validation: Input is a broken symlink: {}";
+    pub const MSG_CONVERSION_VALIDATE_SYMLINK: &str =
+        "Validation: Conversion requires a regular input file; symbolic link retained: {}";
     pub const MSG_CONVERSION_VALIDATE_UTF8: &str = "Validation: Input path is not valid UTF-8: {}";
     pub const MSG_CONVERSION_DIM_FAIL: &str =
         "Validation: Failed to extract dimensions for {}; refusing to forge metadata";
@@ -2009,8 +2045,7 @@ pub mod messages {
         "HDR Audit: HDR10+ dynamic telemetry successfully harvested (preserved via dhdr10-info)";
     pub const MSG_CORRUPTION_SKIP: &str =
         "[Corruption] JPEG file is truncated or missing EOI, skipping expensive fallback.";
-    pub const MSG_MS_SSIM_INIT: &str =
-        "Initiating multi-channel MS-SSIM analysis (Y+U+V) for structural fidelity audit...";
+    pub const MSG_MS_SSIM_INIT: &str = "Checking available planes for multi-scale SSIM";
     pub const MSG_HDR_INIT: &str = "Initiating HEIC to HDR JXL synthesis pipeline for target: {}";
     pub const MSG_HDR_SYNTH_ACTIVE: &str =
         "Forensic: Executing HDR GainMap synthesis (P3 Conversion: {})";
@@ -2173,7 +2208,6 @@ pub mod messages {
     pub const MSG_GPU_START_TIME: &str = "GPU Audit: Hardware acceleration probe initiated at {}";
     pub const MSG_GPU_VT_INFO: &str = "GPU Audit: VideoToolbox hardware acceleration discovered";
     pub const MSG_HOME_DETERMINE_FAIL: &str = "Audit: Failed to determine user home directory: {}";
-    pub const MSG_PATH_NON_UTF8: &str = "Audit: Path is not valid UTF-8: {}";
     pub const MSG_PHASE_2_SSIM: &str = "Phase 2 Audit: SSIM-based refinement active";
     pub const MSG_PHASE_2_ULTIMATE: &str = "Phase 2 Audit: Ultimate quality refinement active";
     pub const MSG_PHASE_2_UPWARD: &str = "Phase 2 Audit: Upward quality refinement active";
@@ -2185,7 +2219,7 @@ pub mod messages {
     pub const MSG_QUALITY_CUTTING_EDGE: &str = "Quality Audit: Cutting-edge strategy selected";
     pub const MSG_QUALITY_HDR_CONFIRMED: &str = "Quality Audit: HDR synthesis confirmed";
     pub const MSG_QUALITY_MODERN: &str = "Quality Audit: Modern strategy selected";
-    pub const MSG_QUALITY_OPTIMAL_PARAM: &str = "Quality Audit: Optimal parameter found: {}";
+    pub const MSG_QUALITY_REFERENCE_PARAM: &str = "Quality estimate before search: {}";
     pub const MSG_QUALITY_REPORT_HIGH: &str = "Quality Audit: High-fidelity output verified";
     pub const MSG_QUALITY_REPORT_MEDIUM: &str = "Quality Audit: Medium-fidelity output verified";
     pub const MSG_QUALITY_REPORT_OUTPUT: &str = "Quality Audit: Output report generated";
@@ -2199,13 +2233,10 @@ pub mod messages {
     pub const MSG_SSIM_FAST_MODE: &str = "SSIM Audit: Fast mode active";
     pub const MSG_SSIM_INPUT_DISPLAY: &str = "SSIM Audit: Input: {}";
     pub const MSG_SSIM_PIX_FMT_ERR: &str = "SSIM Audit: Pixel format error";
-    pub const MSG_SSIM_STRATEGY: &str = "SSIM Audit: Strategy: {}";
-    pub const MSG_SSIM_U_BYPASS: &str = "SSIM Audit: U-channel bypass active";
     pub const MSG_SSIM_VMAF_FIX: &str = "SSIM Audit: VMAF fix applied";
     pub const MSG_SSIM_VMAF_MISSING: &str = "SSIM Audit: VMAF data missing";
     pub const MSG_SSIM_VMAF_OLD: &str = "SSIM Audit: Legacy VMAF model detected";
     pub const MSG_SSIM_VMAF_SCORE: &str = "SSIM Audit: VMAF score: {}";
-    pub const MSG_SSIM_V_BYPASS: &str = "SSIM Audit: V-channel bypass active";
     pub const MSG_UI_LOGGER_REINIT: &str = "UI Audit: Logger reinitialized";
     pub const MSG_UI_LOGGER_UNINIT: &str = "UI Audit: Logger uninitialized";
     pub const MSG_XMP_DOC_ID_SCAN: &str = "XMP Audit: Scanning for DocumentID: {}";
@@ -2306,6 +2337,39 @@ mod ui_contract_tests {
     static PLAIN_MODE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
+    fn skip_audit_preserves_reason_without_a_spurious_warning() -> std::io::Result<()> {
+        let log = tempfile::NamedTempFile::new()?;
+        let sink = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(Mutex::new(log.reopen()?))
+            .finish();
+        tracing::subscriber::with_default(sink, || {
+            super::log_skip_at_with_pipeline("Skip", "vid", Some("sample.mp4".as_ref()), "policy");
+            super::log_enhanced_warn("Warning", "synthetic failure");
+        });
+        let lines = std::fs::read_to_string(log.path())?;
+        assert!(
+            lines
+                .lines()
+                .any(|s| s.contains("MFB_AUDIT") && s.contains("skipped") && s.contains("policy"))
+        );
+        assert!(
+            lines
+                .lines()
+                .any(|s| s.contains("INFO") && s.contains("SKIP:"))
+        );
+        let mut warnings = lines.lines().filter(|s| s.contains("WARN "));
+        assert!(
+            warnings
+                .next()
+                .is_some_and(|s| s.contains("synthetic failure"))
+        );
+        assert_eq!(warnings.next(), None);
+        Ok(())
+    }
+
+    #[test]
     fn error_severity_plain_label_colored() {
         let _guard = PLAIN_MODE_TEST_LOCK.lock().expect("plain-mode test lock");
         crate::progress_mode::set_plain_mode(true);
@@ -2355,8 +2419,8 @@ mod ui_contract_tests {
             "decoder rejected source\nsecond line",
             Some("img_decode_rejected"),
             Some(super::FileFailurePhase::Admission),
-            "run_123",
-            "invocation-456",
+            None,
+            ("run_123", "invocation-456"),
         )
         .unwrap();
         let marker: super::FileFailureMarker = serde_json::from_str(&payload).unwrap();
@@ -2372,6 +2436,90 @@ mod ui_contract_tests {
     }
 
     #[test]
+    fn file_failure_format_requires_current_admitted_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let path = dir.join("misnamed.png");
+        let bytes = [0xff, 0xd8, 0xff, 0xe0];
+        let expected = blake3::hash(&bytes).to_hex();
+        let record = |path: &std::path::Path, hash: Option<&str>| {
+            let payload = file_failure_marker(
+                "img",
+                path,
+                "failure",
+                None,
+                None,
+                hash.map(super::FailureFormatEvidence::AdmittedHash),
+                ("run", "call"),
+            )
+            .unwrap();
+            serde_json::from_str::<super::FileFailureMarker>(&payload)
+                .unwrap()
+                .detected_format
+        };
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(
+            record(&path, Some(&expected)),
+            Some(crate::image::format_detect::FormatKind::Jpeg)
+        );
+        assert_eq!(record(&path, None), None);
+        #[cfg(unix)]
+        {
+            let link = dir.join("linked.jpg");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert_eq!(record(&link, Some(&expected)), None);
+        }
+        std::fs::write(&path, b"GIF89a").unwrap();
+        assert_eq!(record(&path, Some(&expected)), None);
+        std::fs::write(&path, b"abcd").unwrap();
+        assert_eq!(record(&path, Some(&blake3::hash(b"abcd").to_hex())), None);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(record(&path, Some(&expected)), None);
+    }
+
+    #[test]
+    fn gate1_failure_format_expires_when_evidence_no_longer_matches_the_path() {
+        use crate::image::format_detect::{FormatKind, VerifiedSourceFormat};
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let source = root.join("misnamed.gif");
+        let jpeg = [0xff, 0xd8, 0xff, 0xe0];
+        std::fs::write(&source, jpeg).unwrap();
+        let observation =
+            VerifiedSourceFormat::capture(&source, &blake3::hash(&jpeg).to_hex()).unwrap();
+        let record = |path: &std::path::Path| {
+            let payload = file_failure_marker(
+                "img",
+                path,
+                "rejected",
+                None,
+                Some(super::FileFailurePhase::LocalVerification),
+                Some(super::FailureFormatEvidence::Verified(&observation)),
+                ("run", "call"),
+            )
+            .unwrap();
+            serde_json::from_str::<super::FileFailureMarker>(&payload)
+                .unwrap()
+                .detected_format
+        };
+        assert_eq!(record(&source), Some(FormatKind::Jpeg));
+        let other = root.join("replacement");
+        std::fs::write(&other, jpeg).unwrap();
+        assert_eq!(record(&other), None);
+        std::fs::remove_file(&source).unwrap();
+        assert_eq!(record(&source), None);
+        std::fs::rename(other, &source).unwrap();
+        #[cfg(unix)]
+        assert_eq!(record(&source), None);
+        std::fs::write(&source, b"unrecognized bytes").unwrap();
+        assert!(VerifiedSourceFormat::capture(&source, &blake3::hash(&jpeg).to_hex()).is_err());
+        let unknown =
+            VerifiedSourceFormat::capture(&source, &blake3::hash(b"unrecognized bytes").to_hex())
+                .unwrap();
+        assert_eq!(unknown.current_format(&source), None);
+    }
+
+    #[test]
     fn file_failure_marker_transport_budget_includes_prefix_and_newline() {
         let mut marker = super::FileFailureMarker {
             schema_version: 1,
@@ -2383,6 +2531,7 @@ mod ui_contract_tests {
             invocation_id: "invocation".to_owned(),
             reason_code: None,
             failure_phase: Some(super::FileFailurePhase::EncodeOrPublish),
+            detected_format: None,
         };
         let overhead = serde_json::to_vec(&marker).unwrap().len();
         marker.message = "x".repeat(super::FILE_FAILURE_MARKER_MAX_BYTES - overhead);
@@ -2402,9 +2551,21 @@ mod ui_contract_tests {
     #[test]
     fn file_failure_marker_rejects_invalid_identity_pipeline_and_size() {
         let path = std::path::Path::new("source.jpg");
-        assert!(file_failure_marker("img", path, "failure", None, None, "", "invocation").is_err());
         assert!(
-            file_failure_marker("cmd", path, "failure", None, None, "run", "invocation").is_err()
+            file_failure_marker("img", path, "failure", None, None, None, ("", "invocation"))
+                .is_err()
+        );
+        assert!(
+            file_failure_marker(
+                "cmd",
+                path,
+                "failure",
+                None,
+                None,
+                None,
+                ("run", "invocation")
+            )
+            .is_err()
         );
         let unresolved = file_failure_marker(
             "img",
@@ -2412,8 +2573,8 @@ mod ui_contract_tests {
             "failure",
             None,
             None,
-            "run",
-            "invocation",
+            None,
+            ("run", "invocation"),
         )
         .unwrap_err();
         assert!(format!("{unresolved:#}").contains("resolve marker source absolute path"));
@@ -2424,8 +2585,8 @@ mod ui_contract_tests {
                 &"x".repeat(super::FILE_FAILURE_MARKER_MAX_BYTES),
                 None,
                 None,
-                "run",
-                "invocation",
+                None,
+                ("run", "invocation"),
             )
             .is_err()
         );

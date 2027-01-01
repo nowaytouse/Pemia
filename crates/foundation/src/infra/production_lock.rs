@@ -93,6 +93,25 @@ pub fn acquire_production_lease() -> Result<ProductionLease> {
     }
 }
 
+/// Reserve one rehearsal file, yielding to a queued foreground task between files.
+/// Neither lease accepts an inherited worker descriptor or registers one for children.
+pub fn acquire_rehearsal_lease() -> Result<(ProductionLease, ProductionLease)> {
+    #[cfg(unix)]
+    {
+        let turn = acquire_at(&stable_lock_dir()?.join("rehearsal-turn.lock"))?;
+        let task = acquire_new(&stable_lock_path()?, &native_writer_lock_path()?)?;
+        anyhow::ensure!(
+            std::env::var_os(LEASE_FD_ENV).is_none(),
+            "Rehearsal cannot inherit a production lease"
+        );
+        Ok((task, turn))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok((ProductionLease {}, ProductionLease {}))
+    }
+}
+
 /// Stable per-user lock file retained by the detached native `PhotoKit` helper.
 #[cfg(unix)]
 pub(crate) fn native_writer_lock_path() -> Result<PathBuf> {

@@ -66,5 +66,13 @@ fn avif_setup_checks_integrity_and_decoder_capability_before_tests() {
     assert!(ACTION.contains("test \"$(command -v \"$tool\")\" = \"$tools_root/bin/$tool\""));
     assert!(ACTION.contains("grep -q -- '--sato'"));
     assert!(ACTION.contains("grep -q -- '--depth'"));
+    for command in ["combine", "printmetadata"] {
+        assert!(ACTION.contains(&format!("avifgainmaputil help {command}")));
+    }
+    assert!(
+        ACTION.contains(
+            "test \"$(command -v avifgainmaputil)\" = \"$tools_root/bin/avifgainmaputil\""
+        )
+    );
     assert!(ACTION.contains("echo \"$tools_root/bin\" >> \"$GITHUB_PATH\""));
 }

@@ -254,7 +254,7 @@ impl<'a> CalibrationContext<'a> {
         ultimate_mode: bool,
         apple_compat: bool,
     ) -> anyhow::Result<Self> {
-        let probe = crate::ffprobe::probe_video(input).map_err(|err| {
+        let probe = crate::ffprobe::probe_stream_properties(input).map_err(|err| {
             crate::media_conversion_gate::explore_calibration_degraded_audit(format!(
                 "Failed to probe video during dynamic calibration (input={}): {err}",
                 input.display()

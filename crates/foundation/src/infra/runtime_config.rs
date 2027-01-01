@@ -98,12 +98,34 @@ impl PerformanceArgs {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Archive choices are independent switches in the persisted execution settings"
+)]
 pub struct ExecutionPolicy {
     pub error_mode: BatchErrorMode,
+    /// Regular JXL and Photos original delivery. Disabled keeps paired sources together.
+    pub merge_xmp: bool,
+    /// Regular VID prefers a verified stream copy into `QuickTime` for eligible hvc1 MP4.
+    pub prefer_mov: bool,
+    /// Enable only verified HDR paths for regular JXL and Apple VID.
+    pub special_media: bool,
     /// Pin and verify the external IMG tool runtime for the task.
     pub external_tool_snapshot: bool,
+}
+
+impl Default for ExecutionPolicy {
+    fn default() -> Self {
+        Self {
+            error_mode: BatchErrorMode::default(),
+            merge_xmp: true,
+            prefer_mov: true,
+            special_media: true,
+            external_tool_snapshot: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, clap::Args)]
@@ -142,9 +164,9 @@ impl ExecutionArgs {
 pub struct ImgPolicy {
     pub allow_database: bool,
     pub quality_heuristic: bool,
-    /// Standard IMG only: permit the configured pure-media growth budget.
+    /// Explicitly permit the configured growth budget for image conversion.
     pub allow_size_tolerance: bool,
-    /// Standard IMG only: inclusive pure-media byte allowance; metadata is excluded.
+    /// Inclusive per-image byte allowance when growth is enabled.
     pub size_tolerance_bytes: u64,
     /// Decode the retired AVIF quality setting from older configurations.
     #[serde(skip_serializing_if = "legacy_avif_quality_is_default")]
@@ -333,7 +355,7 @@ impl Default for ImgPolicy {
             allow_database: false,
             quality_heuristic: false,
             allow_size_tolerance: false,
-            size_tolerance_bytes: crate::constants::DEFAULT_SIZE_TOLERANCE_BYTES,
+            size_tolerance_bytes: 0,
             avif_quality: 100,
             avif_speed: 0,
             avif_metadata_policy: AvifMetadataPolicy::Clear,
@@ -690,6 +712,167 @@ pub struct LoadedConfig {
     pub source_chain: BTreeMap<String, Vec<String>>,
 }
 
+/// User operation and child-only controls. Regular VID shares the IMG worker.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaOperation {
+    RegularImg,
+    RegularVid,
+    AdvancedImg,
+    AdvancedVid,
+    Avif,
+    RestoreJpeg,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct RunFeatures {
+    operation: MediaOperation,
+    exclude_regular: bool,
+    allow_lossy: bool,
+    merge_xmp: bool,
+    special_media: bool,
+    extended_search: bool,
+    #[serde(default)]
+    lossless_repair: bool,
+    #[serde(default)]
+    regular_vid_only: bool,
+}
+
+#[must_use]
+pub fn lossless_repair() -> bool {
+    !crate::delivery_codec_strategy::exclude_regular()
+        && std::env::var_os("PEMIA_LOSSLESS_REPAIR").map_or_else(
+            || active().is_some_and(|cfg| cfg.img.fallback_policy == FallbackPolicy::Repair),
+            |value| value == "1",
+        )
+}
+
+#[must_use]
+pub fn regular_vid_only() -> bool {
+    std::env::var_os("PEMIA_REGULAR_VID_ONLY").is_some_and(|value| value == "1")
+}
+
+/// Recovery is an explicit, per-launch VID choice, independent of IMG fallback.
+#[must_use]
+pub fn advanced_vid_repair() -> bool {
+    !crate::delivery_codec_strategy::exclude_regular()
+        && std::env::var_os("PEMIA_ADVANCED_VID_REPAIR").is_some_and(|value| value == "1")
+}
+
+impl RunFeatures {
+    #[must_use]
+    pub fn advanced(operation: MediaOperation, extended_search: bool) -> Self {
+        let policy = crate::delivery_codec_strategy::advanced_regular_policy();
+        Self {
+            operation,
+            exclude_regular: crate::delivery_codec_strategy::exclude_regular(),
+            allow_lossy: policy.allow_lossy,
+            merge_xmp: policy.merge_xmp,
+            special_media: policy.special_media,
+            extended_search,
+            lossless_repair: if operation == MediaOperation::AdvancedVid {
+                policy.vid_repair
+            } else {
+                policy.lossless_repair
+            },
+            regular_vid_only: operation == MediaOperation::AdvancedVid && policy.regular_vid_only,
+        }
+    }
+
+    #[must_use]
+    pub fn regular(strategy: &str, config: &RuntimeConfig) -> Self {
+        Self {
+            operation: match strategy {
+                "jxl" => MediaOperation::RegularImg,
+                "avif" => MediaOperation::Avif,
+                "restore-jpeg" => MediaOperation::RestoreJpeg,
+                _ => MediaOperation::RegularVid,
+            },
+            exclude_regular: false,
+            allow_lossy: false,
+            merge_xmp: matches!(strategy, "jxl" | "apple-vid" | "gif" | "hevc-mov")
+                && config.execution.merge_xmp,
+            special_media: matches!(strategy, "jxl" | "apple-vid")
+                && config.execution.special_media,
+            extended_search: false,
+            lossless_repair: strategy == "jxl" && lossless_repair(),
+            regular_vid_only: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn pipeline(self) -> &'static str {
+        if matches!(self.operation, MediaOperation::AdvancedVid) {
+            "vid"
+        } else {
+            "img"
+        }
+    }
+
+    /// Only settings usable by this operation, without paths or input values.
+    #[must_use]
+    pub fn log_receipt(self, config: &RuntimeConfig) -> Value {
+        use MediaOperation::{AdvancedImg, AdvancedVid, Avif, RegularImg, RegularVid, RestoreJpeg};
+        let mut value = json!(self);
+        value["repair"] = if self.operation == AdvancedImg {
+            json!(config.img.fallback_policy)
+        } else if self.operation == AdvancedVid {
+            json!(if self.lossless_repair {
+                "repair"
+            } else {
+                "strict"
+            })
+        } else {
+            json!("not_applicable")
+        };
+        value["extra_tools"] = json!(
+            self.operation == AdvancedImg
+                && config.img.fallback_policy == FallbackPolicy::Repair
+                && config.tools.policy == ToolPolicy::Fallback
+        );
+        value["codec"] = match self.operation {
+            AdvancedVid => json!(config.vid.codec),
+            RegularImg => json!("jxl"),
+            Avif => json!("avif"),
+            _ => Value::Null,
+        };
+        // These are bounds for eligible files, never evidence of a winning encode.
+        if self.operation == AdvancedImg {
+            value["jpeg_effort_search"] = json!(config.img.jpeg_effort_search);
+            value["jpeg_effort_limit"] =
+                json!(if config.img.jpeg_effort_search == JpegEffortSearch::Full {
+                    crate::constants::JXL_EXPERIMENTAL_LOSSLESS_EFFORT
+                } else {
+                    config.img.jpeg_effort
+                });
+            value["pixel_effort_limit"] = json!(crate::jxl_effort_policy::pixel_effort_ceiling(
+                config.img.jxl_effort
+            ));
+            value["distance_limit"] = if self.allow_lossy {
+                json!(config.img.jxl_distance)
+            } else {
+                json!(0.0)
+            };
+        } else if self.operation == AdvancedVid && !self.extended_search {
+            value["force_ms_ssim_long"] = json!(config.vid.force_ms_ssim_long);
+        }
+        if self.operation == AdvancedVid && self.allow_lossy {
+            value["video_quality"] =
+                json!(crate::video_explorer::VideoQualityLimits::current().ok());
+        }
+        value["size_tolerance_bytes"] = json!(if config.img.allow_size_tolerance
+            && !matches!(self.operation, RegularVid | RestoreJpeg)
+        {
+            config.img.size_tolerance_bytes
+        } else {
+            0
+        });
+        value
+    }
+}
+
 pub fn record_source(
     sources: &mut BTreeMap<String, String>,
     source_chain: &mut BTreeMap<String, Vec<String>>,
@@ -702,7 +885,133 @@ pub fn record_source(
     source_chain.entry(key).or_default().push(source);
 }
 
+impl RuntimeConfig {
+    /// A path-free snapshot for processing logs. Configuration inspection retains full detail.
+    #[must_use]
+    pub fn log_receipt(&self) -> Value {
+        json!({
+            "config_version": self.config_version,
+            "img": self.img,
+            "vid": self.vid,
+            "performance": self.performance,
+            "cache": self.cache,
+            "execution": self.execution,
+            "tools": { "policy": self.tools.policy, "overrides_configured": !self.tools.paths.is_empty() },
+            "photos": {
+                "backend": self.photos.backend,
+                "import_root_configured": self.photos.import_root.is_some(),
+                "album_name_configured": self.photos.album_name.is_some(),
+                "preserve_folder_structure": self.photos.preserve_folder_structure,
+                "native_batch_size": self.photos.native_batch_size,
+                "import_batch_size": self.photos.import_batch_size,
+                "verification_batch_size": self.photos.verification_batch_size,
+                "adaptive_batching": self.photos.adaptive_batching,
+                "native_min_batch_size": self.photos.native_min_batch_size,
+                "native_max_batch_size": self.photos.native_max_batch_size,
+                "target_batch_seconds": self.photos.target_batch_seconds,
+            }
+        })
+    }
+
+    pub fn log_effective_settings(&self) {
+        crate::log_eprintln!("Effective runtime settings: {}", self.log_receipt());
+        crate::log_eprintln!(
+            "Effective environment settings: {}",
+            environment_log_receipt()
+        );
+    }
+}
+
+/// Effective environment preferences, excluding paths and untrusted raw values.
+#[must_use]
+pub fn environment_log_receipt() -> Value {
+    fn source(name: &str) -> &'static str {
+        if std::env::var_os(name).is_some() {
+            "environment"
+        } else {
+            "default"
+        }
+    }
+    fn level(name: &str, default: &str) -> Value {
+        let value = match std::env::var(name) {
+            Ok(value) => value
+                .parse::<tracing::Level>()
+                .map_or_else(|_| "invalid".to_owned(), |level| level.to_string()),
+            Err(std::env::VarError::NotPresent) => default.to_owned(),
+            Err(_) => "invalid".to_owned(),
+        };
+        json!({"value": value, "source": source(name)})
+    }
+    fn timeout(
+        name: &str,
+        min: u64,
+        max: u64,
+        default: u64,
+        actual: impl FnOnce() -> u64,
+    ) -> Value {
+        match std::env::var(name) {
+            Err(std::env::VarError::NotPresent) => json!({"value": default, "source": "default"}),
+            Ok(raw)
+                if raw
+                    .trim()
+                    .parse::<u64>()
+                    .is_ok_and(|value| (min..=max).contains(&value)) =>
+            {
+                json!({"value": actual(), "source": "environment"})
+            }
+            _ => json!({"value": default, "source": "default_invalid_environment"}),
+        }
+    }
+    let cjxl = crate::process_runner::cjxl_timeout().map(|duration| duration.as_secs());
+    json!({
+        "video_coarse_search": {
+            "value": if crate::gpu_accel::hardware_search_allowed(std::env::var_os("PEMIA_GPU_SEARCH").as_deref()) { "auto" } else { "cpu" },
+            "source": source("PEMIA_GPU_SEARCH")
+        },
+        "ffmpeg_timeout_seconds": timeout(
+            crate::constants::ENV_MFB_FFMPEG_TIMEOUT_SECS, 30,
+            crate::constants::VIDEO_PROCESS_HARD_TIMEOUT_SECS, crate::constants::FFMPEG_TIMEOUT_SECS,
+            || crate::ffmpeg_process::ffmpeg_timeout().as_secs()
+        ),
+        "ffprobe_timeout_seconds": timeout(
+            crate::constants::ENV_MFB_FFPROBE_TIMEOUT_SECS, 5, 600,
+            crate::constants::FFPROBE_TIMEOUT_SECS, || crate::ffprobe::ffprobe_timeout().as_secs()
+        ),
+        "cjxl_timeout_seconds": {
+            "value": cjxl.as_ref().ok(),
+            "source": if cjxl.is_err() { "invalid_environment" } else { source(crate::constants::ENV_MFB_CJXL_TIMEOUT_SECS) }
+        },
+        "low_memory_requested": {
+            "value": crate::system_memory::is_low_memory_env(),
+            "source": source(crate::constants::ENV_MFB_LOW_MEMORY)
+        },
+        "gui_log_level": level("PEMIA_GUI_LOG_LEVEL", "WARN"),
+        "file_log_level": level("PEMIA_FILE_LOG_LEVEL", "DEBUG")
+    })
+}
+
 impl LoadedConfig {
+    /// Bind ordinary IMG after merging settings, before tool selection, receipts and resume.
+    pub fn enforce_regular_img(&mut self) {
+        self.config.img.fallback_policy = FallbackPolicy::Strict;
+        self.config.tools.policy = ToolPolicy::Single;
+        self.config.img.allow_database = false;
+        self.config.img.quality_heuristic = false;
+        for key in [
+            "img.fallback_policy",
+            "tools.policy",
+            "img.allow_database",
+            "img.quality_heuristic",
+        ] {
+            record_source(
+                &mut self.sources,
+                &mut self.source_chain,
+                key,
+                "regular IMG policy",
+            );
+        }
+    }
+
     pub fn to_json(&self, pretty: bool) -> Result<String> {
         if pretty {
             Ok(serde_json::to_string_pretty(self)?)
@@ -713,23 +1022,21 @@ impl LoadedConfig {
 
     fn write_history_marker(
         &self,
-        pipeline: &str,
+        features: RunFeatures,
         session_id: Option<&OsStr>,
         output: &mut impl Write,
     ) -> Result<()> {
         if session_id.is_none_or(OsStr::is_empty) {
             return Ok(());
         }
-        ensure!(
-            matches!(pipeline, "img" | "vid"),
-            "unknown processing pipeline"
-        );
         let marker = json!({
             "schema_version": 1,
-            "pipeline": pipeline,
+            "pipeline": features.pipeline(),
+            "features": features,
             "package_version": env!("CARGO_PKG_VERSION"),
             "config": &self.config,
             "sources": &self.sources,
+            "environment": environment_log_receipt(),
         });
         let line = format!("MFB_HISTORY_CONFIG={}\n", serde_json::to_string(&marker)?);
         output
@@ -740,13 +1047,22 @@ impl LoadedConfig {
             .context("flush effective runtime configuration history marker")
     }
 
-    pub fn emit_history_marker_if_session(&self, pipeline: &str) -> Result<()> {
+    pub fn emit_history_marker_if_session(&self, features: RunFeatures) -> Result<()> {
         let session_id = std::env::var_os("MFB_SESSION_ID");
         self.write_history_marker(
-            pipeline,
+            features,
             session_id.as_deref(),
             &mut std::io::stdout().lock(),
-        )
+        )?;
+        if session_id.as_deref().is_some_and(|id| !id.is_empty()) {
+            crate::process_runner::enable_session_encoder_receipts();
+        } else {
+            crate::log_eprintln!(
+                "Effective media features: {}",
+                features.log_receipt(&self.config)
+            );
+        }
+        Ok(())
     }
 }
 
@@ -1279,7 +1595,7 @@ mod tests {
         let mut sources = BTreeMap::new();
         let mut source_chain = BTreeMap::new();
         default_sources(&value, "", &mut sources, &mut source_chain);
-        assert_eq!(value["img"]["size_tolerance_bytes"], 524_288_u64);
+        assert_eq!(value["img"]["size_tolerance_bytes"], 0);
         assert_eq!(value["img"]["allow_size_tolerance"], false);
         assert_eq!(sources["img.size_tolerance_bytes"], "default");
         let file = tempfile::NamedTempFile::new()?;
@@ -1313,10 +1629,7 @@ mod tests {
         let old_config: RuntimeConfig = serde_json::from_value(
             json!({"config_version":1,"img":{"allow_size_tolerance":true}}),
         )?;
-        assert_eq!(
-            old_config.img.size_tolerance_bytes,
-            crate::constants::DEFAULT_SIZE_TOLERANCE_BYTES
-        );
+        assert_eq!(old_config.img.size_tolerance_bytes, 0);
         Ok(())
     }
 
@@ -1663,6 +1976,87 @@ mod tests {
     }
 
     #[test]
+    fn log_receipt_excludes_private_paths_and_names() {
+        let mut config = RuntimeConfig::default();
+        config.photos.import_root = Some("/secret/photos".into());
+        config.photos.album_name = Some("private-album".into());
+        config
+            .tools
+            .paths
+            .insert("cjxl".into(), "/secret/tool".into());
+        config.performance.mode = PerformanceMode::Tight;
+        let receipt = config.log_receipt();
+        let text = receipt.to_string();
+        assert!(!text.contains("/secret"));
+        assert!(!text.contains("private-album"));
+        assert_eq!(receipt["performance"]["mode"], "tight");
+        assert_eq!(receipt["tools"]["overrides_configured"], true);
+        assert_eq!(receipt["photos"]["album_name_configured"], true);
+    }
+
+    #[test]
+    fn search_receipt_separates_permission_from_configured_limits() {
+        let mut config = RuntimeConfig::default();
+        config.img.jpeg_effort = 6;
+        config.img.jxl_distance = Some(0.001);
+        let mut img = RunFeatures::advanced(MediaOperation::AdvancedImg, true);
+        img.allow_lossy = false;
+        let exact = img.log_receipt(&config);
+        assert_eq!(exact["distance_limit"], 0.0);
+        assert_eq!(exact["jpeg_effort_limit"], 11);
+        assert_eq!(exact["pixel_effort_limit"], 10);
+        config.img.jpeg_effort_search = JpegEffortSearch::Adaptive;
+        config.img.jxl_effort = Some(4);
+        img.allow_lossy = true;
+        let limited = img.log_receipt(&config);
+        assert_eq!(limited["jpeg_effort_limit"], 6);
+        assert_eq!(limited["pixel_effort_limit"], 4);
+        assert_eq!(limited["distance_limit"], json!(0.001_f32));
+        let vid = RunFeatures::advanced(MediaOperation::AdvancedVid, true);
+        assert!(vid.log_receipt(&config).get("pixel_effort_limit").is_none());
+        assert!(vid.log_receipt(&config).get("force_ms_ssim_long").is_none());
+    }
+
+    #[test]
+    fn media_repair_uses_effective_route_and_tool_scope() {
+        let mut config = RuntimeConfig::default();
+        config.img.fallback_policy = FallbackPolicy::Repair;
+        config.tools.policy = ToolPolicy::Single;
+        config.photos.album_name = Some("private-album".into());
+        let advanced = RunFeatures::advanced(MediaOperation::AdvancedImg, true);
+        assert_eq!(advanced.log_receipt(&config)["repair"], "repair");
+        assert_eq!(advanced.log_receipt(&config)["extra_tools"], false);
+        config.tools.policy = ToolPolicy::Fallback;
+        assert_eq!(advanced.log_receipt(&config)["extra_tools"], true);
+        for (route, name) in [
+            (
+                RunFeatures::advanced(MediaOperation::AdvancedVid, false),
+                "advanced_vid",
+            ),
+            (RunFeatures::regular("apple-vid", &config), "regular_vid"),
+            (RunFeatures::regular("jxl", &config), "regular_img"),
+            (RunFeatures::regular("avif", &config), "avif"),
+            (
+                RunFeatures::regular("restore-jpeg", &config),
+                "restore_jpeg",
+            ),
+        ] {
+            let receipt = route.log_receipt(&config);
+            assert_eq!(receipt["operation"], name);
+            assert_eq!(
+                receipt["repair"],
+                if name == "advanced_vid" {
+                    "strict"
+                } else {
+                    "not_applicable"
+                }
+            );
+            assert_eq!(receipt["extra_tools"], false);
+            assert!(!receipt.to_string().contains("private-album"));
+        }
+    }
+
+    #[test]
     fn history_marker_uses_resolved_values_only_for_launcher_sessions() -> Result<()> {
         let mut loaded = LoadedConfig {
             config: RuntimeConfig::default(),
@@ -1677,10 +2071,11 @@ mod tests {
             "CLI",
         );
         let mut output = Vec::new();
-        loaded.write_history_marker("img", None, &mut output)?;
-        loaded.write_history_marker("img", Some(OsStr::new("")), &mut output)?;
+        let features = RunFeatures::regular("jxl", &loaded.config);
+        loaded.write_history_marker(features, None, &mut output)?;
+        loaded.write_history_marker(features, Some(OsStr::new("")), &mut output)?;
         assert_eq!(output, [] as [u8; 0]);
-        loaded.write_history_marker("img", Some(OsStr::new("session")), &mut output)?;
+        loaded.write_history_marker(features, Some(OsStr::new("session")), &mut output)?;
         let line = std::str::from_utf8(&output)?;
         let marker: Value = serde_json::from_str(
             line.strip_prefix("MFB_HISTORY_CONFIG=")
@@ -1689,6 +2084,7 @@ mod tests {
         )?;
         assert_eq!(marker["schema_version"], 1);
         assert_eq!(marker["pipeline"], "img");
+        assert_eq!(marker["features"]["operation"], "regular_img");
         assert_eq!(marker["package_version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(marker["config"]["performance"]["mode"], "tight");
         assert_eq!(marker["sources"]["performance.mode"], "CLI");
@@ -1713,7 +2109,11 @@ mod tests {
             source_chain: BTreeMap::new(),
         };
         let error = loaded
-            .write_history_marker("vid", Some(OsStr::new("session")), &mut BrokenOutput)
+            .write_history_marker(
+                RunFeatures::advanced(MediaOperation::AdvancedVid, false),
+                Some(OsStr::new("session")),
+                &mut BrokenOutput,
+            )
             .err()
             .context("stdout error was not propagated")?;
         assert!(

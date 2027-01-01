@@ -24,7 +24,7 @@ Rust counterparts (for cross-reference when reading logs):
 - Session logging (M27): ``logging`` log rotation / retention → same tag
 - Unwrap-or routing (M28): ``file_copier`` / ``smart_file_copier`` / ``loop_intent`` metadata ext / ``lru_cache`` clock / ``ctrlc_guard`` / ``error_handler`` → gate helpers (no silent ext/strip defaults)
 - Resume/GPU/CLI/DB unwrap-or (M29): ``checkpoint`` / ``gpu_accel`` / ``cli_runner`` / ``database`` ingest paths → ``unix_epoch_*`` / ``gpu_*`` / ``pipeline_outcome_reason`` / ``db_labeled_by_or_default``
-- Metadata/encode unwrap-or (M30): ``xmp_merger`` / ``metadata`` / ``x265_encoder`` / ``hdr`` / ``jxl_utils`` / ``media_penetration`` → ``path_stem_root_segment`` / ``encode_stderr_last_line_or_unknown`` / ``dv_profile8_compat_id_or_default``
+- Metadata/encode unwrap-or (M30): ``xmp_merger`` / ``metadata`` / ``x265_encoder`` / ``hdr`` / ``jxl_utils`` / ``media_penetration`` → ``path_stem_root_segment`` / ``encode_stderr_last_line_or_unknown`` (Dolby Vision requires explicit compatibility)
 - JPEG/explore unwrap-or (M31): ``image_jpeg_analysis`` / ``image_detection`` / ``explore_strategy`` / ``video_explorer`` / ``precheck`` → ``probe_jpeg_*`` / ``explore_metric_numeric_end`` / ``probe_ffprobe_codec_name_lowercase``
 - GPU/SSIM explore unwrap-or (M32): ``gpu_coarse_search`` / ``ssim_calculator`` / ``stream_analysis`` / ``hdr`` ICC → ``explore_metric_numeric_end`` / ``x265_params_segment_or_empty`` / ``explore_best_crf_or_backtrack_anchor`` / ``probe_buffer_prefix_or_empty``
 - Probe/quality intel unwrap-or (M33): ``common_utils`` / ``ffprobe`` / ``animated_image_quality_features`` / ``video_quality_features`` / ``media_penetration`` / ``video_quality_detector`` / ``depth_channel`` / ``scenario_quality_lookup`` → ``probe_stdout_first_token`` / ``probe_optional_f64_or_zero`` / ``animated_delay_variation_or_default``
@@ -65,8 +65,10 @@ Rust counterparts (for cross-reference when reading logs):
 Python session + tracing audit:
 - Session log: ``ROUTED pipeline=…`` and ``target: mfb::audit`` run logs
 - Handoff preserve: **never silent**; **only** after img/vid (`phase=post_img_vid`) — scan → ``y``/``n`` → audit
-- Rust log files emit canonical ``MFB_AUDIT k=v`` keys (stable order, ``mfb_audit_schema=1``;
-  optional ``ignore_class`` for vid static-ignore reconciliation)
+- File-level ``MFB_AUDIT`` entries use schema 1, with optional ``ignore_class`` for video.
+  Batch summaries are separate. Schema 2 records ``processed`` and ``unprocessed``;
+  ``total`` is their sum and is omitted when ``inventory_valid=false``. In schema 1,
+  the batch ``total`` counted only processed outcomes.
 - ``preserve_handoff_gaps()`` refuses wrong ``phase`` (no copy)
 """
 

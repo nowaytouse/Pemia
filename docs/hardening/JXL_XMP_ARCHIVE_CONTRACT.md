@@ -13,13 +13,26 @@ overlays, FastImg Tier 2 custody, and JPEG restoration.
 | Appended XMP overlay                                      | Overlay-owned        | Append only after validation       |
 | MFB audit fields and manifests                            | Application-owned    | Versioned, atomic, and hash-linked |
 
+Advanced IMG with Repair may construct a new JPEG transcode candidate using
+a private reference when a single EXIF orientation entry lacks the four-byte
+null next-directory pointer. The reference supplies only the first codestream
+fragment. Require identical encoded frame data at the same effort and keep the
+original JPEG reconstruction and metadata boxes. Measure the assembled candidate
+before selection. Verify orientation and exact recovery against the unmodified
+source. This never applies to an existing JXL or to regular IMG.
+
 An external XMP sidecar is never merged by rewriting a reconstructible JXL.
 The complete existing container is copied byte-for-byte, one validated `xml`
 box (four-byte type including its trailing space) is appended, and exact JPEG
 reconstruction is proved again. Repeating the
 same overlay is an idempotent no-op.
 
-The decoder is invoked with `--reconstruct_jpeg` on the real input first. Its
+When both the container scan and jxlinfo show no JPEG reconstruction
+data, the eligibility probe goes directly to a fresh pixel decode.
+This path cannot establish JPEG recovery. Before publishing an accepted
+JPEG transcode, check its native metadata under the same policy as Gate 1.
+
+For JPEG recovery the decoder is invoked with `--reconstruct_jpeg` on the real input first. Its
 help output is not used to infer support because released/development builds may
 accept an option they do not list. Only a diagnostic that explicitly rejects
 that option permits the extension-selected `.jpg` compatibility interface. A
@@ -40,13 +53,36 @@ their existing rules.
 ExifTool Family 4 `CopyN` values distinguish occurrences within one dump, not
 identities across containers. Compare Family 1 plus tag with value multiplicity
 preserved. Do not remove IFD1 resolution metadata to accommodate ordinal changes.
+For JPEG-only fields, retain the physical location and occurrence from the same
+read that compares the source, JXL and any sidecar. A source-only metadata dump
+cannot establish that a warning-producing field survived delivery.
 An appended sidecar does not replace reconstruction-owned XMP: the primary native
 packet must match, every exposed packet must belong to the paired source or
 sidecar, the final overlay must retain the complete current sidecar, and a fresh
 byte-exact JPEG reconstruction proves custody of secondary original packets.
+The same packet checks run when ExifTool warns about an XMP namespace or
+truncates a long ancestor list. A saved Photos receipt still requires fresh
+comparison against the source, the final sidecar box and each original carrier.
 Only pre-existing unrecognized-MakerNotes or invalid-UserComment-encoding warnings
 may use identical complete EXIF payload evidence; retain the warning in logs.
 Unknown diagnostics, errors, missing payloads and changed duplicate counts fail.
+
+For EXIF `OtherImageStart`, compare the target relative to its TIFF block.
+A null reference may omit its length or specify zero. A declared image must fit
+in the block. A rewritten block also needs matching target bytes and exact JPEG
+reconstruction. An out-of-bounds reference leaves cleanup pending.
+
+At source cleanup, IMG binds each source to its specific output and to the XMP
+selected on both sides. Local delivery and Photos delivery re-read the files
+and discover companions again before unlink. A new, missing, replaced or
+ambiguous packet invalidates that pair. On resume, an already absent source
+can still have a pending XMP. Its identity is checked before removing it.
+
+Ordinary conversion cleanup keeps an XMP that is also selected by the output
+or by another neighbouring source, including a file outside the batch. A separate, byte-identical delivered copy or a complete JXL overlay
+can establish custody of the original packet. When another format proves only
+the embedded fields, cleanup keeps the original XML. A cleanup error after
+the media unlink reports the outstanding companion.
 
 ## Archival source routing
 
@@ -88,6 +124,43 @@ metadata:
   two seconds; uncertain or genuinely temporal containers remain in VID. The
   resulting JXL is a pixel-equivalent still derivative and is never described
   as a reconstruction of the original video container.
+
+For PNG with sBIT, the stored samples, including low bits, are the pixel
+reference. Preserve the significant-bit declaration separately in XMP.
+Copy eligible PNG EXIF as a block. After applying a source rotation to
+the pixels, strip residual orientation and check the delivered orientation
+and the nested XMP packet independently. A single late eXIf that repeats
+the complete earlier chunk byte for byte may be removed from a private
+working copy. Verify the original again before accepting that copy.
+PNG text fields with standard equivalents use writable metadata fields
+in the JXL. Retain empty or incomplete creation dates as literal text.
+Map the PNG keyword `Warning` to ExifTool's `PNGWarning` on both write and readback.
+
+For a single compressed `Raw profile type iptc` without competing EXIF,
+accept the `iptc` and `IPTC profile` headers and preserve the complete
+Photoshop resource block in TIFF tag 34377. Only IPTC records and their
+optional digests qualify. Verify the extracted
+resource bytes in addition to the parsed fields and any independent XMP.
+
+A source iCCP chunk with a missing Adler-32 footer must have a valid
+chunk CRC, a complete DEFLATE stream with no unconsumed bytes and a
+length-consistent RGB ICC profile. Require the same bytes in the JXL
+original profile and the decoded PNG. A partial footer, conflicting
+profiles or a damaged stream prevents delivery.
+When the PNG and its embedded XMP name different software, both values must survive.
+Supported literal text keywords such as `EXIF:Orientation` and `parameters` are
+stored in the `pemiaPNG` XMP namespace and checked on readback. Literal orientation
+text carries no display rotation. An appended sidecar must match its own final
+XML box, and the output must also preserve the original PNG metadata.
+
+For static PNGs, the encoder may read a temporary copy ending at IEND.
+A single Samsung capture record or a supported length-framed flat JSON
+record up to 4 KiB requires a separate XML box. Its `pemiaPNG:TrailerBase64`
+property encodes the entire trailer including framing. Rebuild the packet
+from the original and compare it to the delivered box before accepting
+the archive. Reject a missing, altered or ambiguous packet. This preserves
+the trailer bytes without promising vendor-specific display behavior
+or byte-exact reconstruction of the entire PNG.
 
 Archive fallback copies stage metadata and XMP independently before publishing
 without replacing an existing path. Reusing an existing destination requires
@@ -215,6 +288,13 @@ suffix cannot be rediscovered as media by JXL scans, and it cannot expose a
 partially written final JXL. No source deletion is authorized by an unfinished
 overlay transaction.
 
+A `merge_xmp --dry-run` reports eligible pairs as `planned` and leaves
+`merged` at zero. The writer and staged readback run only during a real
+merge. A JPEG with MPF auxiliary data and no primary XMP cannot meet the
+current gain-map proof. Preserve it unchanged. For supported native merges,
+keep XMP namespaces distinct and verify existing GDepth data and calibration
+before applying ordinary sidecar precedence.
+
 ## Overlay lifecycle and parser bounds
 
 The overlay chain is deterministic: an overlay UUID is derived from the prior
@@ -283,15 +363,42 @@ tag 52545 (classic TIFF or BigTIFF), and the GIF `C2PA_GIF` application
 extension. Primary-image equality cannot prove that a wider cryptographic
 binding remains valid, so both media and sidecar are retained unchanged.
 
-## `restore-jpeg` input-driven behavior
+### Detached provenance and linked originals
 
-There is one command and no user-selected action mode:
+[C2PA 2.5](https://spec.c2pa.org/specifications/specifications/2.5/specs/C2PA_Specification)
+allows a manifest at `frame.jpg.c2pa` or `frame.c2pa` for `frame.jpg`.
+Resolve candidate names with the XMP case and normalization
+rules. A dangling link or directory at either name also blocks delivery.
+Do not open the manifest or follow a URI in an XMP packet. Detect the
+`provenance` property in the Dublin Core Terms namespace independently of
+its prefix. A title containing that word alone is ordinary metadata.
+Inspect actual inter-scan JPEG markers. Assemble extended XMP by its declared
+byte offsets within the preview budget. Missing or overlapping pieces,
+mixed identifiers and inconsistent lengths require retention.
+Inspect existing XMP on the destination as well as the incoming sidecar.
+For JXL this includes earlier XML boxes, compressed XML and compressed
+JUMBF. An ordinary later overlay cannot clear a binding on the original.
+Use the same PNG text budget for compressed XML and inspect only WebP
+XMP chunks. For TIFF, HEIF, AVIF and JPEG 2000, the metadata reader
+must complete within the preview budget before rewriting.
+A read-only identity preview grants no authority to write. Recheck companions
+at publication and validate the original sidecar identity and digest again
+before cleanup. Keep the pair if ownership or evidence changes.
 
-```text
-img restore-jpeg INPUT
-```
+On macOS 27 or later with SDK 27 or later, use
+[PHReferenceImageInfo](https://developer.apple.com/documentation/photos/phreferenceimageinfo)
+on the local file. A positive result blocks ordinary rewriting and
+single-resource delivery. Preserve the [original and linked data](https://security.apple.com/blog/apple-reference-image/).
+This check does not develop the reference, contact a certification service,
+or verify a signature. Older systems and SDKs have no native evidence.
+Existing RAW, structure, and sidecar checks still apply. Neither a negative
+result nor a missing marker proves that a derivative preserves credentials.
 
-For ordinary files and folders, byte-identical JPEGs are restored. Source
+## Historical JPEG restoration safety contract
+
+The public JPEG restoration operation has been retired. The following records its former safety and evidence contract for understanding historical outputs and manifests; it does not describe an available export action. Internal JPEG reconstruction remains in use for reversible-encoding and metadata integrity checks. The separate Photos JXL audit remains available and can create reports and add album references without exporting or rewriting media.
+
+For ordinary files and folders, byte-identical JPEGs were restored. Source
 cleanup remains behind the durable manifest and final hash gate;
 `--keep-source` disables cleanup. The same run atomically commits
 `.mfb_restore_jpeg_audit.tsv`: exact records get no marker, recovery-needed
@@ -317,7 +424,20 @@ same JPEG are not two independent proofs: this path retains the official and
 independent reconstructions while avoiding the two full-file proof copies.
 Existing output is still checked against a fresh strict reconstruction, not
 accepted from filenames or an old manifest. Source and final output are checked
-again at the deletion boundary.
+again at the deletion boundary. Cleanup rechecks both filesystem identities and
+elects the current XMP companions on both sides. New or ambiguous companions,
+unpreserved AAE edits and replaced files keep the source in place. An adjacent
+media file that also uses the source XMP keeps that packet after JPEG restoration.
+The manifest records primary removal before any companion unlink. A per-file
+restoration or cleanup failure follows the selected batch error policy. In
+fail-fast mode the untouched eligible files count as unprocessed. A failure to
+persist a required recovery record stops cleanup under either policy.
+Parallel keep-source workers commit each verified result as it finishes. After
+interruption, the existing proofs survive and each existing JPEG is checked
+against a fresh reconstruction before reuse.
+Before publication, restoration checks the destination against earlier receipts.
+A second source that maps to an already claimed JPEG requires a separate output
+directory, including when overwrite is requested.
 
 XMP is staged before the processing-stage JPEG reconstruction, so known metadata
 conflicts do not cause another full JPEG scratch output. The staged XMP remains
@@ -351,7 +471,8 @@ replace the output's byte-hash proof.
 The restoration manifest retains existing proof rows across runs. An exclusively
 locked writer appends and synchronizes one proof before source deletion, then
 appends a `MFB_RESTORE_JPEG_DELETED` receipt after the existing final source/output
-gate removes the source and its proved sidecar. The receipt binds source path,
+gate removes the source JXL. The optional sidecar is considered separately
+after the primary receipt. The receipt binds source path,
 output path and both complete hashes to one preceding proof. Identical retained
 proofs can be reused after fresh media verification; changed identities or a
 previously deleted source that has reappeared cannot reuse deletion authority.
@@ -376,18 +497,7 @@ probe cannot be resolved leaves reconciliation unconfirmed, not a fabricated
 count mismatch. Known processing totals remain visible alongside the specific
 integrity concern; neither warning nor uncertainty authorizes source cleanup.
 
-For a Photos library or one concrete asset path inside it, the command switches
-automatically to live-library audit. It resolves and re-queries real asset UUIDs,
-hashes the current originals, and adds references for affected assets to
-`MFB JXL Audit/Recovery Needed` or `MFB JXL Audit/Needs Review`, mirroring the
-source folder/album hierarchy. Exact-reversible assets remain unmarked. MFB does
-not rewrite media bytes or edit Photos database files directly; Photos records
-only album membership. A separate atomic BLAKE3/UUID checkpoint records verified
-membership for idempotent resume. Every CLI, interactive, and native-GUI launch
-uses this same input detector and therefore never supplies a local output tree
-to a Photos audit. Query and re-query results must contain valid, unique, exact
-UUID sets; native album mutations are bounded into 50-asset transactions and
-ambiguous duplicate folder or album names fail closed instead of selecting one.
+The retained `img audit-photos-jxl` action accepts a Photos library or one concrete asset inside it and performs the live-library audit. It resolves and re-queries real asset UUIDs, hashes the current originals, and adds references for affected assets to `MFB JXL Audit/Recovery Needed` or `MFB JXL Audit/Needs Review`, mirroring the source folder/album hierarchy. Exact-reversible assets remain unmarked. It does not export JPEGs, rewrite media bytes, or edit Photos database files directly; Photos records album membership. A separate atomic BLAKE3/UUID checkpoint records verified membership for idempotent resume. Query and re-query results must contain valid, unique, exact UUID sets; native album mutations are bounded into 50-asset transactions and ambiguous duplicate folder or album names fail closed instead of selecting one.
 
 Whole-library audit is the default. `img photos-albums LIBRARY` and the AppKit
 picker expose the same live native container UUIDs. `--photos-album-id` selects
@@ -397,11 +507,6 @@ compare a native folder UUID with an unrelated database folder identifier and
 does not use a display name as identity. Generated `MFB JXL Audit` containers
 are excluded from selection, and each selected scope receives an independent
 BLAKE3-derived checkpoint path.
-
-The native GUI names the file operation "Restore Original JPEG from JXL" and
-the Photos operation "Check Library JPEG Recoverability". Its notice, action
-button and in-app help distinguish actual file output from report/album audit
-effects. Encoding quality and effort settings do not apply to either operation.
 
 ## Recovery-original collection
 
@@ -460,9 +565,8 @@ any report is written.
 
 Manifest V3 records safe relative paths, source-JXL hash, fresh reconstruction
 hash, committed JPEG hash, optional XMP hash, verification time, MFB/djxl
-versions, optional Photos UUID, and source-deletion state. The manifest is
-written to a unique temporary file, flushed, atomically renamed, and followed
-by a parent-directory flush.
+versions and source-deletion state. The locked local manifest synchronizes each
+new proof and removal receipt. Photos audit records identify their assets separately.
 
 Deletion order is non-negotiable:
 
@@ -472,8 +576,8 @@ Deletion order is non-negotiable:
 4. optional XMP sidecar is valid and hash-matched;
 5. manifest with `source_deleted=false` is durably committed;
 6. the current source/output hashes still match the proof;
-7. source JXL and its matching XMP are removed;
-8. manifest is durably updated to `source_deleted=true`.
+7. the verified source JXL is removed and its removal receipt is synchronized;
+8. an exclusive source XMP is removed after its identity, associations and delivered copy are rechecked. Shared XMP stays beside the other media.
 
 Any failed or ambiguous gate retains the source. A verifier treats a manifest,
 filesystem, or Photos-state disagreement as an integrity warning rather than a

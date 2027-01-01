@@ -95,10 +95,8 @@ pub const ULTIMATE_MAX_WALL_HITS: u32 = crate::constants::ULTIMATE_MAX_WALL_HITS
 /// In ultimate mode, absolute saturation requires 50 consecutive samples to be
 /// statistically certain.
 use crate::constants::{
-    ANIMATED_IMAGE_EXPLORATION_SEGMENT_FRACTION,
-    ANIMATED_IMAGE_EXPLORATION_SEGMENT_FRACTION_ULTIMATE, CHANGE_RATE_THRESHOLD,
-    LONG_VIDEO_THRESHOLD_SECS, MS_SSIM_THREE_SEGMENT_MIN_DURATION_SECS, PHI,
-    SSIM_PLATEAU_THRESHOLD, VERY_LONG_VIDEO_THRESHOLD_SECS, VMAF_SKIP_THRESHOLD_ULTIMATE_SECS,
+    CHANGE_RATE_THRESHOLD, LONG_VIDEO_THRESHOLD_SECS, PHI, SSIM_PLATEAU_THRESHOLD,
+    VERY_LONG_VIDEO_THRESHOLD_SECS, VMAF_SKIP_THRESHOLD_ULTIMATE_SECS,
 };
 
 /// Required consecutive zero-gain encodes for saturation detection in ultimate
@@ -555,6 +553,18 @@ impl ConfidenceBreakdown {
     }
 }
 
+/// Created only after an independent full video and audio comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExactSamples(());
+
+/// Independent counts on the paired frames. The first veto does not describe every change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct LocalFrameCounts {
+    pub detail: usize,
+    pub steps: usize,
+    pub both: usize,
+}
+
 /// The result of a CRF exploration.
 ///
 /// Contains the optimal CRF found, quality metrics, and metadata about the
@@ -573,11 +583,17 @@ pub struct ExploreResult {
     pub psnr: Option<f64>,
     /// Multi-Scale SSIM score (if measured).
     pub ms_ssim: Option<f64>,
+    /// All-channel SSIM used alongside MS-SSIM in the final fusion gate.
+    pub ssim_all: Option<f64>,
     /// Whether the MS-SSIM / fusion quality check passed (standard mode only).
     pub ms_ssim_passed: CheckResult,
     /// Whether the ultimate 3D gate passed (VMAF/CAMBI/PSNR-UV; ultimate mode
     /// only).
     pub ultimate_quality_passed: CheckResult,
+    /// First failed gate for the measured candidate. Never contains tool output.
+    pub quality_rejection_code: Option<&'static str>,
+    /// Absent until the paired full-resolution scan has run.
+    pub local_frames: Option<LocalFrameCounts>,
     /// The actual MS-SSIM score achieved (may differ from `ms_ssim` in some
     /// modes).
     pub ms_ssim_score: Option<f64>,
@@ -610,10 +626,18 @@ pub struct ExploreResult {
     pub output_pure_media_size: u64,
     /// Container overhead in bytes (metadata, headers, etc.).
     pub container_overhead: u64,
-    /// Ultimate mode 3D quality gate: VMAF Y-channel score (0–100).
+    /// Lower of the arithmetic and harmonic VMAF scores at final verification.
     pub vmaf_y_score: Option<f64>,
+    /// Preserve the arithmetic mean so ranking cannot hide a regression behind a better harmonic score.
+    pub vmaf_mean: Option<f64>,
     /// Ultimate mode 3D quality gate: CAMBI banding score (lower = better).
     pub cambi_score: Option<f64>,
+    /// Original CAMBI measured on the same frame indices as the candidate.
+    pub cambi_source: Option<f64>,
+    /// Mean positive frame-wise CAMBI difference (improvements cannot cancel defects).
+    pub cambi_added: Option<f64>,
+    /// True only after full decoded sample and timestamp equality was established.
+    pub exact_samples: Option<ExactSamples>,
     /// Ultimate mode 3D quality gate: (`PSNR_U`, `PSNR_V`) in dB.
     pub psnr_uv_score: Option<(f64, f64)>,
     /// Whether an early insight triggered (quality plateau detected, skipped
@@ -633,8 +657,11 @@ impl Default for ExploreResult {
             ssim: None,
             psnr: None,
             ms_ssim: None,
+            ssim_all: None,
             ms_ssim_passed: CheckResult::NotChecked,
             ultimate_quality_passed: CheckResult::NotChecked,
+            quality_rejection_code: None,
+            local_frames: None,
             ms_ssim_score: None,
             used_fallback: false,
             iterations: 0,
@@ -649,7 +676,11 @@ impl Default for ExploreResult {
             output_pure_media_size: 0,
             container_overhead: 0,
             vmaf_y_score: None,
+            vmaf_mean: None,
             cambi_score: None,
+            cambi_source: None,
+            cambi_added: None,
+            exact_samples: None,
             psnr_uv_score: None,
             early_insight_triggered: false,
             ultimate_mode: false,
@@ -830,6 +861,64 @@ impl ExploreResult {
         }
     }
 
+    // Only final measurements can turn a rejected encode into a normal retention.
+    fn measured_final_product(&self) -> bool {
+        if self.used_fallback
+            || self.enhanced_verify_fail_reason.is_some()
+            || self.input_pure_media_size == 0
+            || self.output_pure_media_size == 0
+            || !(self.size_target_met.is_passed() || self.size_target_met.is_failed())
+        {
+            return false;
+        }
+        if self.uses_ultimate_quality_contract() {
+            return self.complete_visual_metrics();
+        }
+        self.ssim.is_some_and(precision::is_valid_ssim)
+            && self.ssim_all.is_some_and(precision::is_valid_ssim)
+            && self.ms_ssim_score.is_some_and(precision::is_valid_ssim)
+            && precision::is_valid_ssim(self.actual_min_ssim)
+    }
+
+    fn complete_visual_metrics(&self) -> bool {
+        self.vmaf_y_score
+            .zip(self.vmaf_mean)
+            .is_some_and(|(score, mean)| {
+                precision::is_valid_vmaf_y(score)
+                    && precision::is_valid_vmaf_y(mean)
+                    && score <= mean
+            })
+            && self
+                .psnr_uv_score
+                .is_some_and(|(u, v)| u.is_finite() && v.is_finite() && u >= 0.0 && v >= 0.0)
+            && [self.cambi_score, self.cambi_source, self.cambi_added]
+                .into_iter()
+                .all(|s| s.is_some_and(precision::is_valid_cambi))
+    }
+
+    /// Includes relative finalist rejection and excludes missing or invalid evidence.
+    #[must_use]
+    pub fn measured_quality_rejection(&self) -> bool {
+        self.measured_final_product()
+            && (self.perceptual_quality_failed()
+                || (!self.uses_ultimate_quality_contract()
+                    && self.ms_ssim_passed.is_passed()
+                    && self.ssim.is_some_and(|s| s < self.actual_min_ssim)))
+    }
+
+    /// Only a completed quality check may classify an oversized output as a size-only miss.
+    #[must_use]
+    pub fn measured_size_rejection(&self) -> bool {
+        self.size_target_met.is_failed()
+            && self.measured_final_product()
+            && if self.uses_ultimate_quality_contract() {
+                self.ultimate_quality_passed.is_passed() && self.passes_ultimate_limits()
+            } else {
+                self.ms_ssim_passed.is_passed()
+                    && self.ssim.is_some_and(|s| s >= self.actual_min_ssim)
+            }
+    }
+
     /// Whether the explore output has a smaller pure-media payload than the input.
     #[must_use]
     pub fn size_compression_met(&self) -> bool {
@@ -874,6 +963,24 @@ impl ExploreResult {
         );
     }
 
+    pub(crate) fn passes_ultimate_limits(&self) -> bool {
+        let Ok(limits) = VideoQualityLimits::current() else {
+            return false;
+        };
+        self.cambi_source.is_some()
+            && self.cambi_added.is_some_and(|delta| {
+                precision::is_valid_cambi(delta)
+                    && delta <= crate::constants::EXPLORATION_CAMBI_CLEAN_ALLOWED_RISE
+            })
+            && limits.accepts(
+                self.vmaf_y_score,
+                self.psnr_uv_score,
+                self.cambi_score,
+                self.cambi_source,
+                self.exact_samples.is_some(),
+            )
+    }
+
     /// Reject incoherent ultimate passes that slip through without sane metric
     /// values.
     fn enforce_ultimate_metrics_sanity_quality_gate(result: &mut Self) {
@@ -884,11 +991,7 @@ impl ExploreResult {
         {
             return;
         }
-        if precision::ultimate_metrics_meet_exploration_sanity(
-            result.vmaf_y_score,
-            result.cambi_score,
-            result.psnr_uv_score,
-        ) {
+        if result.passes_ultimate_limits() {
             return;
         }
         tracing::warn!(
@@ -1073,10 +1176,10 @@ impl ExploreResult {
             .psnr
             .and_then(|v| (v.is_finite() && v >= 0.0).then_some(v));
         self.ms_ssim = crate::algorithm_seal::seal_optional_unit_metric(self.ms_ssim);
+        self.ssim_all = crate::algorithm_seal::seal_optional_unit_metric(self.ssim_all);
         self.ms_ssim_score = crate::algorithm_seal::seal_optional_unit_metric(self.ms_ssim_score);
-        self.vmaf_y_score = self
-            .vmaf_y_score
-            .and_then(|v| (v.is_finite() && (0.0..=100.0).contains(&v)).then_some(v));
+        self.vmaf_y_score = self.vmaf_y_score.and_then(precision::seal_vmaf_y);
+        self.vmaf_mean = self.vmaf_mean.and_then(precision::seal_vmaf_y);
         self.cambi_score = self
             .cambi_score
             .and_then(|v| (v.is_finite() && v >= 0.0).then_some(v));
@@ -2134,7 +2237,9 @@ impl VideoEncoder {
 
         *cache.get_or_init(
             || match crate::ffmpeg_builder::FfmpegBuilder::list_encoders() {
-                Ok(encoders) => encoders.contains(encoder),
+                Ok(encoders) => {
+                    crate::FfmpegBuilder::video_encoder_names(&encoders).any(|name| name == encoder)
+                }
                 Err(err) => {
                     crate::media_conversion_gate::delivery_encode_batch_audit(
                         "video_encoder_availability",
@@ -2181,11 +2286,20 @@ impl VideoEncoder {
     ) -> Vec<String> {
         match self {
             Self::Hevc => {
-                let x265_params =
+                let preset = preset.hevc_name_for_archive(archive);
+                let mut x265_params =
                     crate::x265_params::format(max_threads, hdr_x265_params, x265_memory_profile);
+                // x265 4.4 MCSTF can black out individual frames even at CRF 5.
+                if matches!(preset, "slow" | "slower" | "veryslow") {
+                    crate::x265_params::push_param_if_missing(&mut x265_params, "mcstf=0");
+                    crate::x265_params::push_param_if_missing(
+                        &mut x265_params,
+                        "selective-mcstf=0",
+                    );
+                }
                 let mut args = vec![
                     crate::constants::FFMPEG_ARG_PRESET.to_string(),
-                    preset.hevc_name_for_archive(archive).to_string(),
+                    preset.to_string(),
                 ];
                 if apple_compat {
                     args.extend([
@@ -2446,11 +2560,12 @@ struct VideoExplorerBuildArgs<'a> {
 struct EncodeMediaProfile {
     pts_integrity: crate::ffprobe_json::PtsIntegrity,
     is_animated: bool,
+    movie_clock: Option<crate::ffprobe_json::MovieClock>,
 }
 
 impl EncodeMediaProfile {
     fn inspect(input_path: &Path) -> Result<Self> {
-        let pts_integrity = crate::ffprobe_json::check_pts_integrity(input_path)?;
+        let (pts_integrity, movie_clock) = crate::ffprobe_json::probe_frame_clock(input_path)?;
         let ext = crate::media_conversion_gate::path_extension_lowercase_or_empty(
             input_path,
             "encode_media_profile",
@@ -2462,6 +2577,7 @@ impl EncodeMediaProfile {
         Ok(Self {
             pts_integrity,
             is_animated,
+            movie_clock,
         })
     }
 
@@ -2480,14 +2596,44 @@ impl EncodeMediaProfile {
         }
     }
 
-    const fn fps_mode(self) -> &'static str {
-        if matches!(
-            self.pts_integrity,
-            crate::ffprobe_json::PtsIntegrity::Broken
-        ) {
+    fn configure_timeline(
+        self,
+        builder: &mut crate::ffmpeg_builder::FfmpegBuilder,
+        vf_args: &[String],
+        output: &Path,
+    ) {
+        use crate::ffprobe_json::PtsIntegrity;
+
+        let mode = if self.pts_integrity == PtsIntegrity::Broken {
             "vfr"
         } else {
             "passthrough"
+        };
+        builder.arg("-fps_mode").arg(mode);
+        if self.is_animated {
+            builder.arg("-video_track_timescale").arg("1000");
+        } else if self.pts_integrity == PtsIntegrity::Healthy
+            && (vf_args.is_empty()
+                || matches!(vf_args, [flag, graph] if flag == "-vf" && graph == "format=yuv420p"))
+        {
+            // Passthrough alone lets the encoder round timestamps to nominal FPS.
+            // Preserve the input clock for unretimed movies so VMAF and PSNR
+            // see the same frames as the independent full-timeline check.
+            builder.arg("-enc_time_base:v").arg("demux");
+            // The MOV muxer can rescale a single tick of rounding into hundreds.
+            if let Some(clock) = self.movie_clock
+                && output.extension().is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("mov") || ext.eq_ignore_ascii_case("mp4")
+                })
+            {
+                builder
+                    .arg("-video_track_timescale")
+                    .arg(clock.scale.to_string());
+                // Reordering can change the last sample's duration by one tick.
+                if clock.variable_duration {
+                    builder.arg("-bf:v").arg("0");
+                }
+            }
         }
     }
 }
@@ -2498,54 +2644,59 @@ struct FfmpegEncodePlan {
     cmd: std::process::Command,
 }
 
+/// `FFmpeg` reports N/A before its first output timestamp. Signed preroll is
+/// valid, but neither case is an elapsed duration for progress or ETA.
+pub(crate) fn ffmpeg_progress_time_us(value: &str) -> Result<Option<u64>, std::num::ParseIntError> {
+    match value.trim() {
+        "N/A" => Ok(None),
+        token => token.parse::<i64>().map(|us| u64::try_from(us).ok()),
+    }
+}
+
 #[derive(Debug, Default)]
 struct FfmpegProgressState {
-    time_us: u64,
+    time_us: Option<u64>,
     fps: f64,
     speed: String,
 }
 
 impl FfmpegProgressState {
-    fn update_from_line(&mut self, line: &str) -> bool {
+    fn update_from_line(&mut self, line: &str) -> Option<u64> {
         if let Some(val) = line.strip_prefix("out_time_us=") {
-            match val.parse::<u64>() {
-                Ok(time_us) => self.time_us = time_us,
-                Err(err) => crate::media_conversion_gate::delivery_progress_batch_audit(
+            self.time_us = ffmpeg_progress_time_us(val).unwrap_or_else(|err| {
+                crate::media_conversion_gate::delivery_progress_batch_audit(
                     "video_explorer_progress_time_parse_failed",
-                    format!("failed to parse ffmpeg out_time_us token {val:?}: {err}"),
-                ),
-            }
-            return false;
+                    format!("failed to parse ffmpeg out_time_us: {err}"),
+                );
+                None
+            });
+            return None;
         }
         if let Some(val) = line.strip_prefix("fps=") {
+            let val = val.trim();
+            if val == "N/A" {
+                return None;
+            }
             match val.parse::<f64>() {
                 Ok(fps) => self.fps = fps,
                 Err(err) => crate::media_conversion_gate::delivery_progress_batch_audit(
                     "video_explorer_progress_fps_parse_failed",
-                    format!("failed to parse ffmpeg fps token {val:?}: {err}"),
+                    format!("failed to parse ffmpeg fps: {err}"),
                 ),
             }
-            return false;
+            return None;
         }
         if let Some(val) = line.strip_prefix("speed=") {
-            self.speed = val.to_string();
-            return false;
+            val.trim().clone_into(&mut self.speed);
+            return None;
         }
-        line == "progress=continue" || line == "progress=end"
+        match line {
+            "progress=continue" | "progress=end" => self.time_us.take(),
+            _ => None,
+        }
     }
 
-    fn current_secs(&self) -> f64 {
-        let Some(millis) =
-            crate::media_conversion_gate::explore_progress_time_millis_optional(self.time_us)
-        else {
-            return f64::NAN;
-        };
-        let secs = f64::from(millis) / 1_000.0;
-        if secs.is_finite() { secs } else { f64::NAN }
-    }
-
-    fn render(&self, accel_type: &str, duration_secs: Option<f64>) -> String {
-        let current_secs = self.current_secs();
+    fn render(&self, accel_type: &str, duration_secs: Option<f64>, current_secs: f64) -> String {
         match duration_secs.filter(|d| *d > 0.0_f64) {
             None => format!(
                 "\r      {} {} {:.1}s | {:.0}fps | {}   ",
@@ -2624,8 +2775,14 @@ fn stream_ffmpeg_progress(
             }
         };
 
-        if progress.update_from_line(&line) {
-            eprint!("{}", progress.render(accel_type, duration_secs));
+        if let Some(time_us) = progress.update_from_line(&line)
+            && let Some(millis) =
+                crate::media_conversion_gate::explore_progress_time_millis_optional(time_us)
+        {
+            eprint!(
+                "{}",
+                progress.render(accel_type, duration_secs, f64::from(millis) / 1_000.0)
+            );
             let _ = std::io::stderr().flush();
         }
     }
@@ -2726,7 +2883,7 @@ impl VideoExplorer {
         // when they are well under the size threshold.
         match source_codec_name {
             Some(v) => Some(v),
-            None => match crate::ffprobe::probe_video(input) {
+            None => match crate::ffprobe::probe_stream_properties(input) {
                 Ok(probe) => Some(probe.video_codec),
                 Err(err) => {
                     tracing::debug!(
@@ -3985,13 +4142,7 @@ impl VideoExplorer {
             .arg("-stats_period")
             .arg("0.5");
 
-        // Globally enforce passthrough for ALL media (videos + animations)
-        // unless PTS is severely broken, in which case we fallback to VFR for recovery.
-        builder.arg("-fps_mode").arg(media_profile.fps_mode());
-
-        if media_profile.is_animated {
-            builder.arg("-video_track_timescale").arg("1000");
-        }
+        media_profile.configure_timeline(&mut builder, &self.vf_args, &self.output_path);
 
         if !self.use_gpu {
             let mut args = self.encoder.extra_args_with_preset(
@@ -4210,7 +4361,7 @@ impl VideoExplorer {
                 crate::log_detail!(crate::infra::static_logs::messages::MSG_EXPLORE_FORCE_MS_SSIM);
                 None
             } else {
-                self.calculate_ms_ssim()?
+                ssim_calculator::calculate_ms_ssim(&self.input_path, &self.output_path)?
             }
         } else {
             None
@@ -4246,13 +4397,17 @@ impl VideoExplorer {
         );
         let _ = std::io::stderr().flush();
 
-        let filter = "[0:v]scale='iw-mod(iw,2)':'ih-mod(ih,2)':flags=bicubic[ref];[ref][1:v]ssim;\
-                      [ref][1:v]psnr";
+        let filter = format!(
+            "[0:v]scale='iw-mod(iw,2)':'ih-mod(ih,2)':flags=bicubic,{FRAME_INDEX},split[ss][ps];\
+             [1:v]{FRAME_INDEX},split[sc][pc];[ss][sc]ssim=shortest=1;[ps][pc]psnr=shortest=1"
+        );
 
         let output = crate::ffmpeg_builder::FfmpegBuilder::new()
+            .arg("-xerror")
             .input(&self.input_path)
             .input(&self.output_path)
             .filter_complex(filter)
+            .arg("-an")
             .format("null")
             .output_pipe()
             .build()
@@ -4260,16 +4415,12 @@ impl VideoExplorer {
 
         match output {
             Ok(out) => {
+                anyhow::ensure!(out.status.success(), "Incomplete SSIM+PSNR comparison");
                 let stderr = String::from_utf8_lossy(&out.stderr);
-                let mut ssim: Option<f64> = None;
+                let ssim = stream_analysis::parse_ssim_from_output(&stderr)?;
                 let mut psnr: Option<f64> = None;
 
                 for line in stderr.lines() {
-                    if let Some(pos) = line.find("SSIM All:") {
-                        let value_str = &line[pos + 9..];
-                        ssim = precision::parse_explore_ssim_metric_token(value_str)
-                            .map_err(|err| anyhow!("failed to parse SSIM metric token: {err}"))?;
-                    }
                     if let Some(pos) = line.find("average:") {
                         let value_str = &line[pos + 8..];
                         psnr = precision::parse_explore_psnr_metric_token(value_str)
@@ -4300,12 +4451,7 @@ impl VideoExplorer {
         );
         let _ = std::io::stderr().flush();
 
-        let filters = [
-            "[0:v]scale='iw-mod(iw,2)':'ih-mod(ih,2)':flags=bicubic[ref];[ref][1:v]ssim",
-            "[0:v]scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p[ref];[1:v]scale=trunc(iw/2)*2:\
-             trunc(ih/2)*2,format=yuv420p[cmp];[ref][cmp]ssim",
-            "ssim",
-        ];
+        let filters = stream_analysis::quick_ssim_filters();
 
         let mut last_error: Option<anyhow::Error> = None;
         for (idx, filter) in filters.iter().enumerate() {
@@ -4364,9 +4510,11 @@ impl VideoExplorer {
 
     fn try_ssim_with_filter(&self, filter: &str) -> Result<Option<f64>> {
         let output = crate::ffmpeg_builder::FfmpegBuilder::new()
+            .arg("-xerror")
             .input(&self.input_path)
             .input(&self.output_path)
             .filter_complex(filter)
+            .arg("-an")
             .format("null")
             .output_pipe()
             .build()
@@ -4394,13 +4542,17 @@ impl VideoExplorer {
     }
 
     fn calculate_psnr(&self) -> Result<Option<f64>> {
-        let filter = "[0:v]scale='iw-mod(iw,2)':'ih-mod(ih,2)':flags=bicubic[ref];[ref][1:\
-                      v]psnr=stats_file=-";
+        let filter = format!(
+            "[0:v]scale='iw-mod(iw,2)':'ih-mod(ih,2)':flags=bicubic,{FRAME_INDEX}[ref];\
+             [1:v]{FRAME_INDEX}[cmp];[ref][cmp]psnr=shortest=1"
+        );
 
         let output = crate::ffmpeg_builder::FfmpegBuilder::new()
+            .arg("-xerror")
             .input(&self.input_path)
             .input(&self.output_path)
             .filter_complex(filter)
+            .arg("-an")
             .format("null")
             .output_pipe()
             .build()
@@ -4408,6 +4560,7 @@ impl VideoExplorer {
 
         match output {
             Ok(out) => {
+                anyhow::ensure!(out.status.success(), "Incomplete PSNR comparison");
                 let stderr = String::from_utf8_lossy(&out.stderr);
 
                 for line in stderr.lines() {
@@ -4425,83 +4578,6 @@ impl VideoExplorer {
             }
             Err(e) => {
                 bail!("Failed to execute ffmpeg for PSNR calculation: {e}")
-            }
-        }
-    }
-
-    fn calculate_ms_ssim(&self) -> Result<Option<f64>> {
-        let duration = get_video_duration(&self.input_path)?;
-
-        let filter = match duration {
-            dur if dur > MS_SSIM_THREE_SEGMENT_MIN_DURATION_SECS => {
-                let segment_pct = if self.config.ultimate_mode {
-                    ANIMATED_IMAGE_EXPLORATION_SEGMENT_FRACTION_ULTIMATE
-                } else {
-                    ANIMATED_IMAGE_EXPLORATION_SEGMENT_FRACTION
-                };
-                let start_end = dur * segment_pct;
-                let mid_start = dur * (0.5_f64 - segment_pct / 2.0_f64);
-                let mid_end = dur * (0.5_f64 + segment_pct / 2.0_f64);
-                let tail_start = dur * (1.0_f64 - segment_pct);
-
-                let pct_label = crate::numeric_cast::f64_to_u32_strict(segment_pct * 100.0, "pct")
-                    .ok_or_else(|| anyhow::anyhow!("Failed to calculate MS-SSIM segment label"))?;
-                crate::log_detail!(
-                    "   MS-SSIM: 3-segment sampling (start {}% + mid {}% + end {}%)",
-                    pct_label,
-                    pct_label,
-                    pct_label
-                );
-                format!(
-                    "[0:v]select='lt(t\\,{start_end:.1})+between(t\\,{mid_start:.1}\\,{mid_end:.\
-                     1})+gte(t\\,{tail_start:.1})',scale='iw-mod(iw,2)':'ih-mod(ih,2)':\
-                     flags=bicubic[ref];[1:v]select='lt(t\\,{start_end:.1})+between(t\\,\
-                     {mid_start:.1}\\,{mid_end:.1})+gte(t\\,{tail_start:.1})'[dist];\
-                     [ref][dist]libvmaf"
-                )
-            }
-            _ => "[0:v]scale='iw-mod(iw,2)':'ih-mod(ih,2)':flags=bicubic[ref];[ref][1:v]libvmaf"
-                .to_string(),
-        };
-
-        let use_sampling = duration > MS_SSIM_THREE_SEGMENT_MIN_DURATION_SECS;
-
-        let output = crate::ffmpeg_builder::FfmpegBuilder::new()
-            .input(&self.input_path)
-            .input(&self.output_path)
-            .filter_complex(&filter)
-            .format("null")
-            .output_pipe()
-            .build()
-            .output();
-
-        match output {
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-
-                for line in stderr.lines() {
-                    if let Some(pos) = line.find("MS-SSIM score:") {
-                        let value_str = &line[pos + 11..];
-                        if let Some(ms_ssim) = precision::parse_explore_ms_ssim_score_token(
-                            value_str,
-                        )
-                        .map_err(|err| anyhow!("failed to parse MS-SSIM metric token: {err}"))?
-                        {
-                            if use_sampling {
-                                crate::log_detail!(
-                                    &crate::infra::static_logs::messages::MSG_EXPLORE_VMAF_SAMPLED
-                                        .replace("{}", &format!("{ms_ssim:.2}"))
-                                );
-                            }
-                            return Ok(Some(ms_ssim));
-                        }
-                    }
-                }
-
-                Ok(None)
-            }
-            Err(e) => {
-                bail!("Failed to execute ffmpeg for VMAF calculation: {e}")
             }
         }
     }
@@ -5247,6 +5323,178 @@ pub use gpu_coarse_search::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn movie_clock_preserved_only_for_unretimed_healthy_video() {
+        use crate::ffprobe_json::PtsIntegrity::{Broken, Duplicate, Healthy};
+
+        let args = |pts_integrity, is_animated, filters: &[String]| {
+            let mut builder = crate::ffmpeg_builder::FfmpegBuilder::new();
+            EncodeMediaProfile {
+                pts_integrity,
+                is_animated,
+                movie_clock: Some(crate::ffprobe_json::MovieClock {
+                    scale: 100,
+                    variable_duration: true,
+                }),
+            }
+            .configure_timeline(&mut builder, filters, Path::new("candidate.MOV"));
+            builder
+                .output_pipe()
+                .build()
+                .get_args()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        let keeps_clock = |opts: &[String]| {
+            opts.windows(2)
+                .any(|pair| pair == ["-enc_time_base:v", "demux"])
+        };
+        let dimensions = crate::get_ffmpeg_dimension_args(64, 64, false);
+        assert!(keeps_clock(&args(Healthy, false, &dimensions)));
+        assert!(
+            args(Healthy, false, &dimensions)
+                .windows(2)
+                .any(|pair| pair == ["-bf:v", "0"])
+        );
+        assert!(
+            args(Healthy, false, &dimensions)
+                .windows(2)
+                .any(|pair| pair == ["-video_track_timescale", "100"])
+        );
+        assert!(keeps_clock(&args(Healthy, false, &[])));
+        for graph in [
+            "setpts=PTS/2",
+            "format=yuv420p,fps=30",
+            "select=1,setpts=N/TB",
+        ] {
+            assert!(!keeps_clock(&args(
+                Healthy,
+                false,
+                &["-vf".into(), graph.into()]
+            )));
+        }
+        assert!(!keeps_clock(&args(Duplicate, false, &dimensions)));
+        let broken = args(Broken, false, &dimensions);
+        assert!(!keeps_clock(&broken));
+        assert!(broken.windows(2).any(|pair| pair == ["-fps_mode", "vfr"]));
+        let animated = args(Healthy, true, &dimensions);
+        assert!(!keeps_clock(&animated));
+        assert!(
+            animated
+                .windows(2)
+                .any(|pair| pair == ["-video_track_timescale", "1000"])
+        );
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libx264, libx265 and libvmaf"]
+    fn movie_clock_preserves_irregular_pts_and_full_vmaf_coverage() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source.mp4");
+        let output = dir.path().join("candidate.mov");
+        // Small frame intervals that do not land on the nominal 10 fps grid.
+        let generated = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-filter_threads",
+                "1",
+                "-f",
+                "lavfi",
+                "-i",
+                r"testsrc2=size=64x64:r=10:d=15.6,settb=1/90000,setpts=round(N*8992.14)+11*gte(N\,101)",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-threads",
+                "1",
+                "-fps_mode",
+                "passthrough",
+                "-enc_time_base:v",
+                "filter",
+                "-video_track_timescale",
+                "90000",
+                "-bsf:v",
+                "setts=duration=8992",
+            ])
+            .arg(&source)
+            .status()?;
+        anyhow::ensure!(generated.success(), "Synthetic clock fixture failed");
+        let mut builder = crate::ffmpeg_builder::FfmpegBuilder::new();
+        let filters = crate::get_ffmpeg_dimension_args(64, 64, false);
+        builder.threads(1).input(&source).args(&filters).args([
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-threads",
+            "1",
+            "-crf",
+            "27",
+            "-x265-params",
+            "log-level=error:pools=none:frame-threads=1:bframes=3",
+        ]);
+        EncodeMediaProfile::inspect(&source)?.configure_timeline(&mut builder, &filters, &output);
+        let encoded = builder.output(&output).build().status()?;
+        anyhow::ensure!(encoded.success(), "Synthetic HEVC encoding failed");
+        let pair = ssim_calculator::final_quality_pair(&source, &output, 1, Some((64, 64)))?;
+        assert!(
+            pair.banding.is_none(),
+            "small movies require reflected CAMBI"
+        );
+        assert_eq!(pair.checked_frames, Some(156.0));
+        assert!(pair.chroma.is_some() && pair.mean.is_some());
+        crate::ffprobe::verified_video_pair(&source, &output, false)?;
+        Ok(())
+    }
+
+    #[test]
+    fn ffmpeg_progress_distinguishes_preroll_and_unavailable_from_bad_tokens() {
+        for missing in ["N/A", " N/A ", "-1000", "-9223372036854775808"] {
+            assert_eq!(ffmpeg_progress_time_us(missing), Ok(None));
+        }
+        assert_eq!(ffmpeg_progress_time_us("0"), Ok(Some(0)));
+        assert_eq!(ffmpeg_progress_time_us(" 1250000 "), Ok(Some(1_250_000)));
+        for invalid in ["", "N/A0", "1.25", "100us", "9223372036854775808"] {
+            assert!(ffmpeg_progress_time_us(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn ffmpeg_progress_emits_only_current_report_timestamps() {
+        let mut state = FfmpegProgressState::default();
+        let reports: Vec<_> = [
+            "out_time_us=N/A",
+            "fps=N/A",
+            "speed=N/A",
+            "progress=continue",
+            "out_time_us=-33333",
+            "progress=continue",
+            "out_time_us=0",
+            "progress=continue",
+            "out_time_us=1250000",
+            "progress=continue",
+            "out_time_us=N/A",
+            "progress=continue",
+            "progress=continue",
+            "fps= 25.0",
+            "speed= 1.5x",
+            "out_time_us=2000000",
+            "progress=end",
+        ]
+        .into_iter()
+        .filter_map(|line| state.update_from_line(line))
+        .collect();
+        assert_eq!(reports, [0, 1_250_000, 2_000_000]);
+        assert!(crate::float_compare::approx_eq_f64(state.fps, 25.0));
+        assert_eq!(state.speed, "1.5x");
+    }
 
     #[test]
     fn test_precision_crf_search_range_hevc() {
@@ -6386,6 +6634,8 @@ mod tests {
             ultimate_mode: true,
             vmaf_y_score: Some(96.0),
             cambi_score: Some(5.0),
+            cambi_source: Some(5.0),
+            cambi_added: Some(0.0),
             psnr_uv_score: Some((48.0, 47.0)),
             ultimate_quality_passed: CheckResult::Passed,
             quality_passed: CheckResult::Passed,
@@ -6524,6 +6774,38 @@ mod prop_tests_v69 {
     }
 
     #[test]
+    fn only_conclusive_final_scores_allow_candidate_rejection() {
+        let mut result = ExploreResult {
+            input_pure_media_size: 100,
+            output_pure_media_size: 90,
+            size_target_met: CheckResult::Passed,
+            quality_passed: CheckResult::Failed("quality".into()),
+            ultimate_mode: true,
+            ultimate_quality_passed: CheckResult::Failed("banding".into()),
+            vmaf_mean: Some(98.0),
+            vmaf_y_score: Some(97.0),
+            psnr_uv_score: Some((42.0, 43.0)),
+            cambi_source: Some(0.1),
+            cambi_score: Some(2.6),
+            cambi_added: Some(2.5),
+            ..Default::default()
+        };
+        assert!(result.measured_quality_rejection());
+        assert!(!result.measured_size_rejection());
+        result.enhanced_verify_fail_reason = Some("timeline".into());
+        assert!(!result.measured_quality_rejection());
+        result.enhanced_verify_fail_reason = None;
+        result.vmaf_mean = None;
+        assert!(!result.measured_quality_rejection());
+        result.vmaf_mean = Some(98.0);
+        result.cambi_added = Some(f64::NAN);
+        assert!(!result.measured_quality_rejection());
+        result.cambi_added = Some(2.5);
+        result.psnr_uv_score = None;
+        assert!(!result.measured_quality_rejection());
+    }
+
+    #[test]
     fn explore_result_ultimate_backfills_confidence_from_3d_metrics() {
         let mut result = ExploreResult {
             optimal_crf: 30.0,
@@ -6532,6 +6814,8 @@ mod prop_tests_v69 {
             ultimate_quality_passed: CheckResult::Passed,
             vmaf_y_score: Some(95.0),
             cambi_score: Some(5.0),
+            cambi_source: Some(5.0),
+            cambi_added: Some(0.0),
             psnr_uv_score: Some((44.0, 43.0)),
             iterations: 12,
             size_target_met: CheckResult::Passed,
@@ -6575,6 +6859,8 @@ mod prop_tests_v69 {
             ultimate_quality_passed: CheckResult::Passed,
             vmaf_y_score: Some(80.0),
             cambi_score: Some(5.0),
+            cambi_source: Some(5.0),
+            cambi_added: Some(0.0),
             psnr_uv_score: Some((40.0, 40.0)),
             confidence: Some(crate::constants::MIN_EXPLORATION_CONFIDENCE + 0.4),
             size_target_met: CheckResult::Passed,
@@ -6616,6 +6902,8 @@ mod prop_tests_v69 {
             ms_ssim_passed: CheckResult::NotChecked,
             vmaf_y_score: Some(96.5),
             cambi_score: Some(5.0),
+            cambi_source: Some(5.0),
+            cambi_added: Some(0.0),
             psnr_uv_score: Some((48.0, 47.0)),
             size_target_met: CheckResult::Passed,
             ..Default::default()

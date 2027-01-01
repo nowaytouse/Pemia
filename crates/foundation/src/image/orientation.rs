@@ -12,9 +12,29 @@ pub enum PixelDiffResult {
     /// The selected contract passed; JPEG geometry still requires separate byte proof.
     Match,
     /// Diff exceeds the selected tolerance.
-    Mismatch { max_delta: u8, channel: u8 },
+    Mismatch { delta: SampleDelta, channel: u8 },
+    /// Bounded samples still have a coherent visual defect.
+    QualityRejected(&'static str),
     /// Proof unavailable because its decoder is absent; callers must not accept it.
     SkippedToolAbsent { tool: &'static str },
+}
+
+/// Difference in the comparison's sample domain. Exact checks stop at the first mismatch.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SampleDelta {
+    U8(u8),
+    U16(u16),
+    FloatBits,
+}
+
+impl std::fmt::Display for SampleDelta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::U8(value) => write!(f, "{value}/255"),
+            Self::U16(value) => write!(f, "{value}/65535"),
+            Self::FloatBits => f.write_str("distinct floating-point bit patterns"),
+        }
+    }
 }
 
 /// Explicit pixel-diff tolerance selected by output format and encoder
@@ -30,6 +50,8 @@ pub enum DiffTolerance {
     JxlReconstructionOrientation,
     /// Exact rendered sample equivalence; not a source-deletion authorization.
     JxlPixelEquivalent,
+    /// Ordinary lossy JXL only. Compare native 8-bit color within one code value.
+    BoundedLossyJxl,
     /// Lossless HEIC/HEIF/WebP — one LSB per channel is allowed.
     LsbAvif,
     /// Lossy AVIF (meme mode) — structure must still correlate with the source.
@@ -41,6 +63,7 @@ impl DiffTolerance {
         match self {
             // Lossy AVIF is handled by its separate quality contract below.
             Self::Exact
+            | Self::BoundedLossyJxl
             | Self::LossyAvif
             | Self::JxlOrientation
             | Self::JxlReconstructionOrientation
@@ -167,11 +190,39 @@ pub fn verify_orientation_pixel_diff(
     fmt: FormatKind,
     diff_tolerance: DiffTolerance,
 ) -> Result<PixelDiffResult> {
-    if diff_tolerance == DiffTolerance::JxlReconstructionOrientation && fmt != FormatKind::Jxl {
+    if matches!(
+        diff_tolerance,
+        DiffTolerance::JxlReconstructionOrientation | DiffTolerance::BoundedLossyJxl
+    ) && fmt != FormatKind::Jxl
+    {
         return Err(ImgQualityError::AnalysisError(
-            "pixel-diff: JPEG reconstruction orientation requires a JXL output".to_string(),
+            "pixel-diff: selected JXL proof requires a JXL output".to_string(),
         ));
     }
+    let native_tiff = fmt == FormatKind::Jxl
+        && diff_tolerance != DiffTolerance::JxlReconstructionOrientation
+        && crate::image::format_detect::detect_true_format(source_image)? == FormatKind::Tiff
+        && crate::image_formats::tiff_family::native_jpeg_raster(source_image)
+            .map_err(|e| ImgQualityError::AnalysisError(e.to_string()))?;
+    let diff_tolerance = if (native_tiff || diff_tolerance == DiffTolerance::BoundedLossyJxl)
+        && !crate::image_formats::jxl::bounded_lossy_color_domain(source_image, output)?
+    {
+        if native_tiff {
+            return Err(ImgQualityError::AnalysisError(
+                "pixel-diff: JPEG-compressed TIFF requires the original 8-bit color domain".into(),
+            ));
+        }
+        DiffTolerance::Exact
+    } else if diff_tolerance == DiffTolerance::BoundedLossyJxl
+        && crate::image_formats::tiff_family::declares_icc(source_image)?
+    {
+        // A byte-identical ICC profile doesn't bound perceptual error for arbitrary LUTs.
+        // Without a profile-aware comparison only exact decoded samples are eligible.
+        tracing::info!("Embedded ICC profile requires exact displayed samples");
+        DiffTolerance::Exact
+    } else {
+        diff_tolerance
+    };
     let decoder_tool = match fmt {
         FormatKind::Jxl => "djxl",
         FormatKind::Avif => "avifdec",
@@ -211,7 +262,10 @@ pub fn verify_orientation_pixel_diff(
     };
     let float_source = matches!(
         diff_tolerance,
-        DiffTolerance::Exact | DiffTolerance::JxlOrientation | DiffTolerance::JxlPixelEquivalent
+        DiffTolerance::Exact
+            | DiffTolerance::JxlOrientation
+            | DiffTolerance::JxlPixelEquivalent
+            | DiffTolerance::BoundedLossyJxl
     ) && fmt == FormatKind::Jxl
         && match crate::image_detection::open_image_with_limits(source_image) {
             Ok(image) => matches!(
@@ -248,6 +302,18 @@ pub fn verify_orientation_pixel_diff(
                 ))
             })?;
         let codestream = read_jxl_codestream_info(output)?;
+        if source_orientation != codestream.orientation
+            && source_dimensions == codestream.dimensions
+            && let Ok(bytes) = super::modern_lossy_static::read_static_probe_input(source_image)
+            && super::image_jpeg_analysis::short_orientation_ifd(&bytes).is_some()
+        {
+            return Err(ImgQualityError::ImageAnalysisError(format!(
+                "pixel-diff: JPEG/JXL orientation or geometry mismatch: source_orientation={source_orientation} \
+                 codestream_orientation={}. EXIF IFD0 lacks its next-directory offset. \
+                 Original retained. Retry in Advanced IMG with controlled repair enabled.",
+                codestream.orientation
+            )));
+        }
         let dimensions = decode_jxl_display_dimensions(&decoder_path, output)?;
         verify_reconstruction_geometry(
             source_orientation,
@@ -294,7 +360,12 @@ pub fn verify_orientation_pixel_diff(
         &decode_output.stderr,
     );
 
-    verify_pixel_diff_against_decoded_image(source_image, tmp_decoded.path(), diff_tolerance)
+    verify_pixel_diff_against_decoded_image(
+        source_image,
+        tmp_decoded.path(),
+        diff_tolerance,
+        fmt == FormatKind::Jxl,
+    )
 }
 
 /// The rendered raster proves display geometry. PNG would impose an additional,
@@ -395,7 +466,7 @@ fn verify_reconstruction_geometry(
         || source_dimensions != codestream.dimensions
         || display_dimensions != decoded_dimensions
     {
-        return Err(ImgQualityError::AnalysisError(format!(
+        return Err(ImgQualityError::ImageAnalysisError(format!(
             "pixel-diff: JPEG/JXL orientation or geometry mismatch: source_orientation={source_orientation} \
              codestream_orientation={} source_raw={source_dimensions:?} codestream_raw={:?} \
              expected_display={display_dimensions:?} decoded_display={decoded_dimensions:?}",
@@ -411,29 +482,56 @@ fn verify_reconstruction_geometry(
 /// # Errors
 /// Rejects incomplete tag reads and EXIF/XMP orientations other than identity.
 pub fn verify_pixel_jxl_orientation_metadata(path: &Path) -> Result<()> {
-    use crate::ToolBuilder;
-    let mut command = crate::ExiftoolBuilder::new()
+    let mut builder = crate::ExiftoolBuilder::new();
+    builder
         .arg("-a")
         .arg("-n")
-        .arg("-s3")
+        .arg("-j")
+        .arg("-G0:4")
         .arg("-EXIF:Orientation")
         .arg("-XMP:Orientation")
-        .input(path)
-        .build();
+        .arg("-Warning")
+        .arg("-Error");
+    let mut command = builder.input(path).file_command()?;
     let result = crate::process_runner::run_command_with_liveness_timeout(
         &mut command,
         std::time::Duration::from_secs(30),
         crate::process_runner::image_process_hard_timeout(),
         "pixel JXL orientation metadata",
     )?;
-    if !result.status.success()
-        || !result.stderr.is_empty()
-        || !std::str::from_utf8(&result.stdout)
-            .is_ok_and(|tags| tags.lines().all(|value| value.trim() == "1"))
-    {
+    if !result.status.success() || !result.stderr.is_empty() {
         return Err(ImgQualityError::AnalysisError(
-            "pixel JXL contains conflicting or unreadable orientation metadata".into(),
+            "pixel JXL orientation read failed or returned unexpected diagnostics".into(),
         ));
+    }
+    verify_pixel_orientation_record(path, &result.stdout)
+}
+
+fn verify_pixel_orientation_record(path: &Path, stdout: &[u8]) -> Result<()> {
+    let invalid =
+        |reason: &str| ImgQualityError::AnalysisError(format!("pixel JXL orientation: {reason}"));
+    let tags = orientation_record(path, stdout, invalid)?;
+    for (key, value) in &tags {
+        if key == "SourceFile" {
+            continue;
+        }
+        if orientation_evidence_key(key, "EXIF", "Orientation")
+            || orientation_evidence_key(key, "XMP", "Orientation")
+        {
+            if value.as_u64() != Some(1) {
+                return Err(invalid("conflicting or unreadable EXIF/XMP orientation"));
+            }
+        } else if orientation_evidence_key(key, "ExifTool", "Warning")
+            && value.as_str().map(crate::metadata::exiftool_warning_text)
+                == Some(crate::metadata::DOCUMENT_ANCESTORS_LIMIT_WARNING)
+        {
+            // Both delivery paths separately require the entire original XMP packet.
+            tracing::info!(
+                "XMP history list exceeds the tag reader limit, full packet proof still required"
+            );
+        } else {
+            return Err(invalid("unexpected metadata diagnostic or tag"));
+        }
     }
     Ok(())
 }
@@ -453,7 +551,10 @@ fn read_jxl_codestream_info(path: &Path) -> Result<JxlCodestreamInfo> {
     let timeout = std::time::Duration::from_secs(30);
     let output = crate::process_runner::ManagedProcess::spawn_captured(&mut command)?
         .wait_liveness_timeout_for_short_task(timeout, timeout, "JXL codestream orientation")?;
-    if !output.status.success() {
+    if !output.status.success()
+        || crate::jxl_utils::jxlinfo_reported_decode_error(&output.stderr)
+        || crate::jxl_utils::jxlinfo_reported_decode_error(&output.stdout)
+    {
         return Err(ImgQualityError::AnalysisError(format!(
             "pixel-diff: jxlinfo failed for {}: {}",
             path.display(),
@@ -469,23 +570,12 @@ fn parse_jxlinfo_info(stdout: &str) -> Result<JxlCodestreamInfo> {
             "pixel-diff: missing, duplicate or invalid JXL raw codestream dimensions".into(),
         )
     };
-    let mut headers = stdout
-        .lines()
-        .filter_map(|line| line.strip_prefix("JPEG XL image, "));
-    let dimensions = headers.next().ok_or_else(invalid)?;
-    if headers.next().is_some() {
-        return Err(invalid());
-    }
-    let dimensions = dimensions.split_once(", ").ok_or_else(invalid)?.0;
-    let (width, height) = dimensions.split_once('x').ok_or_else(invalid)?;
-    let width = width.parse::<u32>().map_err(|_| invalid())?;
-    let height = height.parse::<u32>().map_err(|_| invalid())?;
-    if width == 0 || height == 0 {
-        return Err(invalid());
-    }
+    let header = crate::jxl_utils::jxlinfo_header(stdout)
+        .filter(|header| !header.animation)
+        .ok_or_else(invalid)?;
     Ok(JxlCodestreamInfo {
         orientation: parse_jxlinfo_orientation(stdout)?,
-        dimensions: (width, height),
+        dimensions: header.dimensions,
     })
 }
 
@@ -691,6 +781,7 @@ fn verify_pixel_diff_against_decoded_image(
     source_image: &Path,
     decoded_output: &Path,
     tol: DiffTolerance,
+    preserve_gif_palette: bool,
 ) -> Result<PixelDiffResult> {
     let out_img = if decoded_output
         .extension()
@@ -705,7 +796,11 @@ fn verify_pixel_diff_against_decoded_image(
     })?;
 
     let source_format = crate::image::format_detect::detect_true_format(source_image)?;
-    let src_img_raw = if source_format == FormatKind::Avif {
+    let src_img_raw = if source_format == FormatKind::Gif && preserve_gif_palette {
+        crate::image_detection::open_lossless_gif_frame(source_image)?.ok_or_else(|| {
+            ImgQualityError::AnalysisError("GIF canvas or extensions cannot be preserved".into())
+        })?
+    } else if source_format == FormatKind::Avif {
         // Native AV1 decoders may expose only the primary sample-transform layer.
         decode_source_with_official_tool(source_image, source_format)?
     } else {
@@ -897,6 +992,9 @@ fn diff_dynamic_images(
     if tol == DiffTolerance::LossyAvif {
         return diff_lossy_avif_structure(ref_img, out_img);
     }
+    if tol == DiffTolerance::BoundedLossyJxl {
+        return diff_bounded_jxl_samples(ref_img, out_img);
+    }
     if matches!(
         tol,
         DiffTolerance::Exact | DiffTolerance::JxlPixelEquivalent
@@ -922,11 +1020,96 @@ fn diff_dynamic_images(
 
     if max_delta > tolerance {
         return Ok(PixelDiffResult::Mismatch {
-            max_delta,
+            delta: SampleDelta::U8(max_delta),
             channel: max_channel,
         });
     }
 
+    Ok(PixelDiffResult::Match)
+}
+
+fn diff_bounded_jxl_samples(
+    reference: &image::DynamicImage,
+    output: &image::DynamicImage,
+) -> Result<PixelDiffResult> {
+    let color = reference.color();
+    if color != output.color() {
+        return Err(ImgQualityError::AnalysisError(format!(
+            "pixel-diff: bounded JXL proof requires matching decoded channel layout and precision ({color:?} vs {:?})",
+            output.color()
+        )));
+    }
+    if !matches!(
+        color,
+        image::ColorType::L8
+            | image::ColorType::La8
+            | image::ColorType::Rgb8
+            | image::ColorType::Rgba8
+    ) {
+        return diff_exact_samples(reference, output);
+    }
+    let trial = crate::candidate_trace::selected();
+    let channels = usize::from(color.channel_count());
+    let alpha = color.has_alpha().then_some(channels - 1);
+    let mut changed_samples = 0usize;
+    let mut changed_pixels = 0usize;
+    let mut max_delta = 0u8;
+    let mut mismatch = None;
+    let pixels = reference.as_bytes().len() / channels;
+    // Candidate history can be disabled. It must never control the quality decision.
+    let mut audit = super::image_metrics::bounded::ColorEvidence::new(reference.width(), pixels)
+        .ok_or_else(|| ImgQualityError::AnalysisError("Missing bounded image samples".into()))?;
+    for (i, (source, decoded)) in reference
+        .as_bytes()
+        .chunks_exact(channels)
+        .zip(output.as_bytes().chunks_exact(channels))
+        .enumerate()
+    {
+        let hidden = alpha.is_some_and(|a| source[a] == 0);
+        audit.observe(i, source, decoded, hidden);
+        let mut changed = false;
+        for (channel, (&expected, &actual)) in source.iter().zip(decoded).enumerate() {
+            let delta = expected.abs_diff(actual);
+            let exact = alpha == Some(channel) || hidden;
+            if delta > u8::from(!exact) && mismatch.is_none() {
+                mismatch = Some(PixelDiffResult::Mismatch {
+                    delta: SampleDelta::U8(delta),
+                    channel: crate::numeric_cast::usize_to_u8_sat(channel),
+                });
+            }
+            changed |= delta != 0;
+            changed_samples += usize::from(delta != 0);
+            max_delta = max_delta.max(delta);
+        }
+        changed_pixels += usize::from(changed);
+    }
+    if changed_pixels > 0 || trial != crate::candidate_trace::Id::default() {
+        let mut scores = crate::candidate_trace::Scores {
+            pixel_changes: Some(crate::numeric_cast::usize_to_f64(changed_pixels)),
+            pixel_count: Some(crate::numeric_cast::usize_to_f64(pixels)),
+            max_delta: Some(f64::from(max_delta)),
+            ..Default::default()
+        };
+        audit.finish(&mut scores);
+        if let Some((mean, minimum)) =
+            super::image_metrics::candidate_luma_ssim(reference, output, &mut scores)
+        {
+            scores.ssim = Some(mean);
+            scores.luma_min = Some(minimum);
+        }
+        let rejection = super::image_metrics::bounded::rejection(&scores);
+        trial.score(scores);
+        if mismatch.is_none()
+            && let Some(reason) = rejection
+        {
+            return Ok(PixelDiffResult::QualityRejected(reason));
+        }
+    }
+    if let Some(mismatch) = mismatch {
+        return Ok(mismatch);
+    }
+    tracing::info!(target: "orientation_pixel_diff", samples = reference.as_bytes().len(), changed_samples,
+        max_delta, "Final bounded JXL sample comparison passed");
     Ok(PixelDiffResult::Match)
 }
 
@@ -956,7 +1139,7 @@ fn diff_exact_samples(
             // Equality of floats alone would erase signed zero and NaN payloads.
             if reference.to_bits() != output.to_bits() {
                 return Ok(PixelDiffResult::Mismatch {
-                    max_delta: u8::MAX,
+                    delta: SampleDelta::FloatBits,
                     channel: crate::numeric_cast::usize_to_u8_sat(index % 4),
                 });
             }
@@ -964,23 +1147,47 @@ fn diff_exact_samples(
         return Ok(PixelDiffResult::Match);
     }
 
-    let ref_samples = ref_img.to_rgba16();
-    let out_samples = out_img.to_rgba16();
-    for (index, (reference, output)) in ref_samples
-        .as_raw()
-        .iter()
-        .zip(out_samples.as_raw().iter())
-        .enumerate()
-    {
-        let delta = reference.abs_diff(*output);
-        if delta != 0 {
-            return Ok(PixelDiffResult::Mismatch {
-                max_delta: u8::try_from(delta).unwrap_or(u8::MAX),
-                channel: crate::numeric_cast::usize_to_u8_sat(index % 4),
-            });
-        }
+    let eight_bit = |image: &image::DynamicImage| {
+        matches!(
+            image.color(),
+            image::ColorType::L8
+                | image::ColorType::La8
+                | image::ColorType::Rgb8
+                | image::ColorType::Rgba8
+        )
+    };
+    if eight_bit(ref_img) && eight_bit(out_img) {
+        Ok(compare_rgba(
+            &ref_img.to_rgba8(),
+            &out_img.to_rgba8(),
+            |a: u8, b| SampleDelta::U8(a.abs_diff(b)),
+        ))
+    } else {
+        Ok(compare_rgba(
+            &ref_img.to_rgba16(),
+            &out_img.to_rgba16(),
+            |a: u16, b| SampleDelta::U16(a.abs_diff(b)),
+        ))
     }
-    Ok(PixelDiffResult::Match)
+}
+
+fn compare_rgba<T: Copy + PartialEq>(
+    reference: &[T],
+    output: &[T],
+    delta: impl FnOnce(T, T) -> SampleDelta,
+) -> PixelDiffResult {
+    if let Some((index, (&a, &b))) = reference
+        .iter()
+        .zip(output)
+        .enumerate()
+        .find(|(_, (a, b))| a != b)
+    {
+        return PixelDiffResult::Mismatch {
+            delta: delta(a, b),
+            channel: crate::numeric_cast::usize_to_u8_sat(index % 4),
+        };
+    }
+    PixelDiffResult::Match
 }
 
 fn diff_lossy_avif_structure(
@@ -1002,7 +1209,7 @@ fn diff_lossy_avif_structure(
         Ok(PixelDiffResult::Match)
     } else {
         Ok(PixelDiffResult::Mismatch {
-            max_delta,
+            delta: SampleDelta::U8(max_delta),
             channel: 0,
         })
     }
@@ -1123,7 +1330,6 @@ fn max_rgb_delta(ref_img: &image::DynamicImage, out_img: &image::DynamicImage) -
 /// # Errors
 /// Rejects unreadable, conflicting or invalid orientation evidence.
 pub fn read_exif_orientation(path: &Path) -> Result<u8> {
-    use crate::ToolBuilder;
     use crate::image_builders::ExiftoolBuilder;
 
     if !ExiftoolBuilder::check_available() {
@@ -1132,7 +1338,8 @@ pub fn read_exif_orientation(path: &Path) -> Result<u8> {
             path.display()
         )));
     }
-    let out = ExiftoolBuilder::new()
+    let mut builder = ExiftoolBuilder::new();
+    builder
         .arg("-n")
         .arg("-j")
         // Family 4 preserves every duplicate tag/warning as a distinct member.
@@ -1140,17 +1347,51 @@ pub fn read_exif_orientation(path: &Path) -> Result<u8> {
         .arg("-a")
         .arg("-IFD0:Orientation")
         .arg("-Warning")
-        .arg("-Error")
+        .arg("-Error");
+    let out = builder
         .input(path)
-        .build()
-        .output()
+        .file_command()
+        .and_then(|mut command| command.output())
         .map_err(|e| {
             ImgQualityError::AnalysisError(format!(
                 "pixel-diff: exiftool failed reading orientation for {}: {e}",
                 path.display()
             ))
         })?;
+    if out.status.success()
+        && out.stderr.is_empty()
+        && out
+            .stdout
+            .windows(b"IFD0:Copy".len())
+            .any(|key| key == b"IFD0:Copy")
+        && matches!(detect_regular_file_format(path), Ok(FormatKind::Png))
+        && let Some(copy) = super::png_validation::single_exif_copy(path)?
+    {
+        return read_exif_orientation(copy.path());
+    }
     parse_exif_orientation_evidence(path, out.status.success(), &out.stdout, &out.stderr)
+}
+
+fn orientation_record(
+    path: &Path,
+    stdout: &[u8],
+    invalid: impl Fn(&str) -> ImgQualityError,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    crate::common_utils::validate_unique_json_members(stdout)
+        .map_err(|error| invalid(&format!("invalid JSON orientation evidence: {error}")))?;
+    let [record]: [serde_json::Map<String, serde_json::Value>; 1] = serde_json::from_slice(stdout)
+        .map_err(|error| invalid(&format!("invalid JSON orientation record: {error}")))?;
+    let expected_source = crate::safe_path_arg(path);
+    let reported = record.get("SourceFile").and_then(serde_json::Value::as_str);
+    let matched = reported.is_some_and(|value| {
+        crate::path_safety::matches_exiftool_report(Path::new(&expected_source), value)
+    });
+    if !matched {
+        return Err(invalid(
+            "SourceFile identity differs from the requested file",
+        ));
+    }
+    Ok(record)
 }
 
 fn parse_exif_orientation_evidence(
@@ -1176,29 +1417,10 @@ fn parse_exif_orientation_evidence(
     if stderr.iter().any(|byte| !byte.is_ascii_whitespace()) {
         return Err(invalid(String::from_utf8_lossy(stderr).trim()));
     }
-    crate::common_utils::validate_unique_json_members(stdout)
-        .map_err(|error| invalid(&format!("invalid JSON orientation evidence: {error}")))?;
-    let records: Vec<serde_json::Map<String, serde_json::Value>> =
-        serde_json::from_slice(stdout)
-            .map_err(|error| invalid(&format!("invalid JSON orientation record: {error}")))?;
-    let [record] = records.as_slice() else {
-        return Err(invalid("expected exactly one orientation record"));
-    };
-    let expected_source = crate::safe_path_arg(path);
-    if path.to_str().is_none()
-        || record
-            .get("SourceFile")
-            .and_then(serde_json::Value::as_str)
-            .map(Path::new)
-            != Some(Path::new(expected_source.as_ref()))
-    {
-        return Err(invalid(
-            "SourceFile identity differs from the requested file",
-        ));
-    }
+    let record = orientation_record(path, stdout, invalid)?;
     let mut orientation = None;
     let mut warnings = Vec::new();
-    for (key, value) in record {
+    for (key, value) in &record {
         if key == "SourceFile" {
             continue;
         }
@@ -1238,7 +1460,10 @@ fn parse_exif_orientation_evidence(
         let warning = value
             .as_str()
             .ok_or_else(|| invalid("non-text metadata warning"))?;
-        if !unrelated_orientation_warning(warning) {
+        if !(unrelated_orientation_warning(warning)
+            || super::image_jpeg_analysis::verified_app_padding_warning(path, warning)
+            || super::png_validation::verified_source_warning(path, warning))
+        {
             return Err(invalid(warning));
         }
         tracing::info!(
@@ -1278,13 +1503,15 @@ fn unrelated_orientation_warning(warning: &str) -> bool {
             | "[minor] Unrecognized MakerNotes"
             | crate::metadata::MICROSOFT_PHOTO_URI_WARNING
             | crate::metadata::PNG_AFTER_IDAT_WARNING
+            | crate::metadata::APNG_AFTER_IDAT_WARNING
             | crate::metadata::DOCUMENT_ANCESTORS_LIMIT_WARNING
-    ) || warning
-        .strip_prefix("Bad length ICC_Profile (length ")
-        .and_then(|length| length.strip_suffix(')'))
-        .is_some_and(|length| {
-            !length.is_empty() && length.bytes().all(|byte| byte.is_ascii_digit())
-        })
+    ) || crate::metadata::maker_note_offset_warning(warning)
+        || warning
+            .strip_prefix("Bad length ICC_Profile (length ")
+            .and_then(|length| length.strip_suffix(')'))
+            .is_some_and(|length| {
+                !length.is_empty() && length.bytes().all(|byte| byte.is_ascii_digit())
+            })
 }
 
 fn parse_exif_orientation_stdout(path: &Path, stdout: &[u8]) -> Result<u8> {
@@ -1327,8 +1554,9 @@ fn apply_orientation_transform(img: image::DynamicImage, orient: u8) -> image::D
 #[cfg(test)]
 mod tests {
     use super::{
-        DiffTolerance, PixelDiffResult, decode_temp_extension_for_format, diff_dynamic_images,
-        diff_orientation_images, official_source_decoder, orientation_diff_tolerance_for_format,
+        DiffTolerance, PixelDiffResult, SampleDelta, decode_temp_extension_for_format,
+        diff_bounded_jxl_samples, diff_dynamic_images, diff_orientation_images,
+        official_source_decoder, orientation_diff_tolerance_for_format,
         parse_exif_orientation_stdout, read_exif_orientation, read_expected_raster_dimensions,
         verify_pixel_diff_against_decoded_image,
     };
@@ -1337,8 +1565,104 @@ mod tests {
     use image::{DynamicImage, ImageBuffer, Luma, LumaA, Rgb, Rgba};
     use tempfile::NamedTempFile;
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_orientation_accepts_only_the_requested_unicode_file() {
+        let file = std::path::Path::new(r"\\?\D:\合成\絵 🎞.png");
+        let parse = |reported: &str| {
+            let record = serde_json::json!([{"SourceFile":reported, "IFD0:Orientation":6}]);
+            super::parse_exif_orientation_evidence(file, true, record.to_string().as_bytes(), b"")
+        };
+        assert_eq!(parse("//?/D:/合成/絵 🎞.png").unwrap(), 6);
+        for bad in [
+            "//?/D:/合成/?.png",
+            "//?/D:/合成/絵 🎞.PNG",
+            "//?/D:/其他/絵 🎞.png",
+            "D:/合成/絵 🎞.png",
+        ] {
+            assert!(parse(bad).is_err());
+        }
+        let mut builder = crate::ExiftoolBuilder::new();
+        let command = builder.input(file).file_command().unwrap();
+        assert!(command.get_args().any(|a| a == "filename=UTF8"));
+        assert!(!command.get_args().any(|a| a == file.as_os_str()));
+        for bad in [
+            "C:\\media\\x.png\n-delete_original",
+            "C:\\media\\x\r.jpg",
+            "C:\\media\\x\0.jpg",
+        ] {
+            let mut builder = crate::ExiftoolBuilder::new();
+            assert!(
+                builder
+                    .input(std::path::Path::new(bad))
+                    .file_command()
+                    .is_err()
+            );
+        }
+    }
+
     fn rgb_image(pixel: [u8; 3]) -> DynamicImage {
         DynamicImage::ImageRgb8(ImageBuffer::from_pixel(1, 1, Rgb(pixel)))
+    }
+
+    #[test]
+    fn bounded_quality_is_enforced_without_candidate_history() -> anyhow::Result<()> {
+        let source = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(32, 32, Rgb([40, 60, 80])));
+        let shifted = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(32, 32, Rgb([41, 60, 79])));
+        assert_eq!(
+            diff_bounded_jxl_samples(&source, &shifted)?,
+            PixelDiffResult::QualityRejected("color_shift")
+        );
+        assert_eq!(
+            diff_bounded_jxl_samples(&source, &source)?,
+            PixelDiffResult::Match
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_lossy_jxl_checks_visible_samples_alpha_hidden_color_and_precision()
+    -> anyhow::Result<()> {
+        let path = std::path::Path::new("synthetic.jxl");
+        let compare = |a: &DynamicImage, b: &DynamicImage| {
+            diff_dynamic_images(a, b, DiffTolerance::BoundedLossyJxl, path)
+        };
+        let rgba = |c| DynamicImage::ImageRgba8(ImageBuffer::from_pixel(2, 1, Rgba(c)));
+        let reference = rgba([50, 60, 70, 128]);
+        assert_eq!(
+            compare(&reference, &rgba([51, 59, 71, 128]))?,
+            PixelDiffResult::Match
+        );
+        for (a, b) in [
+            (reference.clone(), rgba([50, 60, 72, 128])),
+            (reference.clone(), rgba([50, 60, 70, 127])),
+            (rgba([50, 60, 70, 0]), rgba([51, 60, 70, 0])),
+        ] {
+            assert!(matches!(compare(&a, &b)?, PixelDiffResult::Mismatch { .. }));
+        }
+        assert!(compare(&reference, &rgb_image([50, 60, 70])).is_err());
+        let high = |c| DynamicImage::ImageLuma16(ImageBuffer::from_pixel(1, 1, Luma([c])));
+        assert!(matches!(
+            compare(&high(1024), &high(1025))?,
+            PixelDiffResult::Mismatch { .. }
+        ));
+        assert!(
+            compare(
+                &high(257),
+                &DynamicImage::ImageLuma8(ImageBuffer::from_pixel(1, 1, Luma([1])))
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            diff_dynamic_images(
+                &reference,
+                &rgba([51, 59, 71, 128]),
+                DiffTolerance::Exact,
+                path
+            )?,
+            PixelDiffResult::Mismatch { .. }
+        ));
+        Ok(())
     }
 
     fn pattern_byte(value: u32) -> u8 {
@@ -1556,6 +1880,23 @@ mod tests {
             } else {
                 let error =
                     evidence.expect_err("byte reconstruction cannot excuse lost orientation");
+                let destination = root.path().join("rejected.jxl");
+                let rejected =
+                    crate::conversion::commit_reconstructible_jxl_to_output_with_metadata(
+                        &output,
+                        &destination,
+                        false,
+                        Some(&source),
+                    )
+                    .expect_err("orientation mismatch cannot be published");
+                assert!(crate::UnifiedError::from(rejected).is_recoverable());
+                assert!(!destination.exists());
+                assert!(
+                    error
+                        .to_string()
+                        .contains("Advanced IMG with controlled repair"),
+                    "{error}"
+                );
                 assert!(
                     error
                         .to_string()
@@ -1746,7 +2087,7 @@ mod tests {
         assert_eq!(
             result,
             PixelDiffResult::Mismatch {
-                max_delta: u8::MAX,
+                delta: SampleDelta::U8(1),
                 channel: 0
             }
         );
@@ -1768,7 +2109,7 @@ mod tests {
         assert_eq!(
             result,
             PixelDiffResult::Mismatch {
-                max_delta: u8::MAX,
+                delta: SampleDelta::U8(1),
                 channel: 3
             }
         );
@@ -1798,7 +2139,7 @@ mod tests {
         assert_eq!(
             result,
             PixelDiffResult::Mismatch {
-                max_delta: 1,
+                delta: SampleDelta::U16(1),
                 channel: 0
             }
         );
@@ -2015,7 +2356,7 @@ mod tests {
         assert_eq!(
             result,
             PixelDiffResult::Mismatch {
-                max_delta: u8::MAX,
+                delta: SampleDelta::U8(200),
                 channel: 0
             }
         );
@@ -2082,7 +2423,7 @@ mod tests {
         assert_eq!(
             result,
             PixelDiffResult::Mismatch {
-                max_delta: u8::MAX,
+                delta: SampleDelta::U8(160),
                 channel: 0
             }
         );
@@ -2183,7 +2524,7 @@ mod tests {
         assert_eq!(
             result,
             PixelDiffResult::Mismatch {
-                max_delta: 2,
+                delta: SampleDelta::U8(2),
                 channel: 0
             }
         );
@@ -2251,7 +2592,7 @@ mod tests {
         let image = ImageBuffer::<Rgb<u8>, _>::from_raw(2, 1, pixels.to_vec()).unwrap();
         image.save(&output).unwrap();
         assert_eq!(
-            verify_pixel_diff_against_decoded_image(&source, &output, DiffTolerance::Exact)
+            verify_pixel_diff_against_decoded_image(&source, &output, DiffTolerance::Exact, false)
                 .unwrap(),
             PixelDiffResult::Match
         );
@@ -2259,13 +2600,13 @@ mod tests {
         changed.get_pixel_mut(1, 0).0[0] = 1;
         changed.save(&output).unwrap();
         assert!(matches!(
-            verify_pixel_diff_against_decoded_image(&source, &output, DiffTolerance::Exact)
+            verify_pixel_diff_against_decoded_image(&source, &output, DiffTolerance::Exact, false)
                 .unwrap(),
             PixelDiffResult::Mismatch { .. }
         ));
         std::fs::write(&source, header).unwrap();
         assert!(
-            verify_pixel_diff_against_decoded_image(&source, &output, DiffTolerance::Exact)
+            verify_pixel_diff_against_decoded_image(&source, &output, DiffTolerance::Exact, false)
                 .is_err()
         );
     }
@@ -2313,6 +2654,7 @@ mod tests {
             "ExifTool:Copy1:Warning": "Invalid EXIF text encoding for UserComment",
             "ExifTool:Copy2:Warning": "IPTCDigest is not current. XMP may be out of sync",
             "ExifTool:Copy3:Warning": "[minor] Unrecognized MakerNotes",
+            "ExifTool:Copy4:Warning": "[minor] Possibly incorrect maker notes offsets (fix by -174?)",
             "ExifTool:Copy5:Warning": "[minor] Fixed incorrect URI for xmlns:MicrosoftPhoto [x2]",
             "ExifTool:Copy6:Warning": format!("{} [x3]", crate::metadata::PNG_AFTER_IDAT_WARNING),
             "ExifTool:Copy7:Warning": crate::metadata::DOCUMENT_ANCESTORS_LIMIT_WARNING
@@ -2336,6 +2678,7 @@ mod tests {
             "Unknown future metadata warning",
             "Bad length ICC_Profile (length 548) trailing diagnostic",
             "[minor] Unrecognized MakerNotes trailing diagnostic",
+            "[minor] Possibly incorrect maker notes offsets (fix by -174?) Bad IFD0",
             "[minor] Fixed incorrect URI for xmlns:MicrosoftPhoto truncated IFD0",
             "[minor] Fixed incorrect URI for xmlns:MicrosoftPhoto [x02]",
             "[minor] Fixed incorrect URI for xmlns:MicrosoftPhoto [x2] [x3]",
@@ -2405,6 +2748,34 @@ mod tests {
         assert!(parse(&jpeg, Some("Bad IFD0 directory")).is_err());
         assert_eq!(parse(&png, None).unwrap(), 1);
         assert!(parse(&png, Some("Bad IFD0 directory")).is_err());
+    }
+
+    #[test]
+    fn pixel_orientation_list_warning_cannot_mask_rotation_or_corruption() {
+        let mut tags = serde_json::json!([{
+            "SourceFile": "test.jxl", "EXIF:Copy2:Orientation": 1, "XMP:Copy1:Orientation": 1,
+            "ExifTool:Warning": crate::metadata::DOCUMENT_ANCESTORS_LIMIT_WARNING,
+        }]);
+        let check = |data: &serde_json::Value| {
+            super::verify_pixel_orientation_record(
+                std::path::Path::new("test.jxl"),
+                data.to_string().as_bytes(),
+            )
+        };
+        assert!(check(&tags).is_ok());
+        for (key, value) in [
+            ("XMP:Copy1:Orientation", serde_json::json!(6)),
+            ("EXIF:Copy3:Orientation", serde_json::json!(0)),
+            ("ExifTool:Copy1:Warning", serde_json::json!("Bad IFD0")),
+            ("ExifTool:Error", serde_json::json!("Incomplete XMP")),
+            ("SourceFile", serde_json::json!("wrong.jxl")),
+        ] {
+            let mut changed = tags.clone();
+            changed[0][key] = value;
+            assert!(check(&changed).is_err());
+        }
+        tags[0]["XMP:Copy1:Orientation"] = serde_json::Value::Null;
+        assert!(check(&tags).is_err());
     }
 
     #[test]
@@ -2570,8 +2941,12 @@ mod tests {
         img2.save_with_format(f2.path(), image::ImageFormat::Png)
             .unwrap();
 
-        let result =
-            verify_pixel_diff_against_decoded_image(f1.path(), f2.path(), DiffTolerance::Exact);
+        let result = verify_pixel_diff_against_decoded_image(
+            f1.path(),
+            f2.path(),
+            DiffTolerance::Exact,
+            false,
+        );
 
         match result {
             Err(ImgQualityError::AnalysisError(msg)) => {

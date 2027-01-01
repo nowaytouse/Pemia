@@ -16,9 +16,43 @@ const BACKUP: &str = "mfb_store.sqlite";
 const CANDIDATE: &str = "candidate.sqlite";
 const RETIRED_VERSION: i32 = i32::MAX;
 const RELOCATION_KEY: &str = "core_state_location_v1";
+pub(super) const INITIAL_AUTHORITY: &str = ".core-state-origin.json";
+/// Root-level receipts must remain available to detect missing managed directories.
+#[must_use]
+pub fn is_core_root_receipt_name(name: &std::ffi::OsStr) -> bool {
+    name.eq_ignore_ascii_case(INITIAL_AUTHORITY) || name.eq_ignore_ascii_case(ACTIVE)
+}
+const INITIAL_KEY_PREFIX: &str = "core_state_origin_v1:";
 const DIAGNOSTIC_SNAPSHOT: &str = "core-state-recovery.sqlite";
 const DIAGNOSTIC_RECEIPT: &str = ".core-state-diagnostic-recovery.json";
+const RECOVERY_AUTHORITY: &str = ".core-state-restored.json";
+const RECOVERY_PREPARATION: &str = ".core-state-restore-preparation.json";
+const ORIGIN_REPAIR_PREPARATION: &str = ".core-state-origin-repair-pending.json";
 const MAX_RECORD: usize = 4096;
+
+/// The recorded Core database is absent. The path is intentionally omitted from diagnostics.
+#[derive(Debug)]
+pub struct MissingCoreDatabase;
+
+impl std::fmt::Display for MissingCoreDatabase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Previously initialized Core database is missing; state was not recreated")
+    }
+}
+
+impl std::error::Error for MissingCoreDatabase {}
+
+/// The root receipt identifies a different file; a content-bound repair is required.
+#[derive(Debug)]
+pub struct CoreFileIdentityMismatch;
+
+impl std::fmt::Display for CoreFileIdentityMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Invalid Core initialization authority or replaced database; state retained. Check the database in Settings to create a verified repair snapshot.")
+    }
+}
+
+impl std::error::Error for CoreFileIdentityMismatch {}
 
 #[derive(Debug, Serialize)]
 pub struct FormalStateMigrationReceipt {
@@ -40,6 +74,27 @@ pub struct FormalStateRecoveryPreview {
 }
 
 #[derive(Debug, Serialize)]
+pub struct FormalStateOriginRepairReceipt {
+    pub schema_version: u8,
+    pub database: PathBuf,
+    pub backup: PathBuf,
+    pub backup_blake3: String,
+    pub previous_binding: String,
+    pub current_binding: String,
+    pub store_schema_version: i32,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FormalStateOriginRepairSnapshot {
+    pub schema_version: u8,
+    pub database: PathBuf,
+    pub snapshot: PathBuf,
+    pub snapshot_blake3: String,
+    pub bytes: u64,
+    pub store_schema_version: i32,
+}
+
+#[derive(Debug, Serialize)]
 pub struct FormalStateRecoveryReceipt {
     pub schema_version: u8,
     pub missing_database: PathBuf,
@@ -53,8 +108,14 @@ pub struct FormalStateRecoveryReceipt {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileId {
-    device: u64,
+    device: crate::infra::volume::Volume,
     inode: u64,
+}
+
+impl FileId {
+    fn matches(self, current: Self) -> bool {
+        self.inode == current.inode && self.device.matches(current.device)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,7 +130,41 @@ struct RelocationRecord {
     store_schema_version: i32,
 }
 
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryAuthority {
+    schema_version: u8,
+    relocation_id: i64,
+    original_identity: FileId,
+    restored_identity: FileId,
+    snapshot_blake3: String,
+    candidate_blake3: String,
+    candidate_name: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryPreparation {
+    schema_version: u8,
+    relocation_id: i64,
+    original_identity: FileId,
+    candidate_identity: FileId,
+    snapshot_blake3: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OriginRepairPreparation {
+    schema_version: u8,
+    database_identity: FileId,
+    previous: InitialRecord,
+    repaired: InitialRecord,
+    snapshot_blake3: String,
+}
+
 struct StatePaths {
+    root_receipt: PathBuf,
+    witnessed: Option<RelocationRecord>,
     legacy: PathBuf,
     destination: PathBuf,
     state_directory: PathBuf,
@@ -97,7 +192,10 @@ impl StatePaths {
         }
         let _ = StoreFileIdentity::inspect(&state_directory, true)?;
         let _ = StoreFileIdentity::inspect(&legacy_directory, true)?;
+        let root_receipt = root.join(ACTIVE);
         Ok(Self {
+            witnessed: read_record(&root_receipt)?,
+            root_receipt,
             legacy: legacy_directory.join(STORE_FILE_NAME),
             destination: state_directory.join(STORE_FILE_NAME),
             state_directory,
@@ -109,20 +207,40 @@ impl StatePaths {
     }
 
     fn active_relocation(&self) -> Result<Option<RelocationRecord>> {
-        let Some(active) = read_record(&self.state_directory.join(ACTIVE))? else {
+        let active = read_record(&self.state_directory.join(ACTIVE))?;
+        if active.is_none() && self.witnessed.is_none() {
             return Ok(None);
+        }
+        let Some(prepared) = read_record(&self.state_directory.join(PENDING))? else {
+            if active.is_none()
+                && StoreFileIdentity::inspect_metadata(&self.state_directory.join(BACKUPS), true)?
+                    .is_none()
+                && !database_present(&self.destination)?
+                && !database_present(&self.legacy)?
+            {
+                return Err(MissingCoreDatabase.into());
+            }
+            anyhow::bail!("Activated Core relocation lost its prepared authority; state retained");
         };
-        let prepared = read_record(&self.state_directory.join(PENDING))?
-            .context("Activated Core relocation lost its prepared authority; state retained")?;
         ensure!(
-            prepared == active,
+            active.iter().chain(&self.witnessed).all(|r| *r == prepared),
             "Activated and prepared Core relocation records disagree; state retained"
         );
-        Ok(Some(active))
+        Ok(active)
+    }
+
+    fn witness_relocation(&self, record: &RelocationRecord) -> Result<()> {
+        if self.witnessed.is_none() && !publish_private_record(&self.root_receipt, record)? {
+            ensure!(
+                read_record(&self.root_receipt)?.as_ref() == Some(record),
+                "Conflicting Core relocation at this root; state retained"
+            );
+        }
+        Ok(())
     }
 }
 
-fn read_record(path: &Path) -> Result<Option<RelocationRecord>> {
+fn read_private_record<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     use std::io::Read;
     let Some(observed) = StoreFileIdentity::inspect(path, false)? else {
         return Ok(None);
@@ -137,7 +255,7 @@ fn read_record(path: &Path) -> Result<Option<RelocationRecord>> {
     let mut file = options.open(path)?.take(u64::try_from(MAX_RECORD + 1)?);
     ensure!(
         file.get_ref().metadata()?.is_file(),
-        "Core relocation record is not a regular file"
+        "Core authority record is not a regular file"
     );
     #[cfg(unix)]
     {
@@ -147,21 +265,69 @@ fn read_record(path: &Path) -> Result<Option<RelocationRecord>> {
             metadata.dev() == observed.device
                 && metadata.ino() == observed.inode
                 && metadata.nlink() == 1,
-            "Core relocation record changed before it was opened"
+            "Core authority record changed before it was opened"
         );
     }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     ensure!(
         bytes.len() <= MAX_RECORD,
-        "Core relocation record exceeds its size limit"
+        "Core authority record exceeds its size limit"
     );
     ensure!(
         StoreFileIdentity::inspect(path, false)?.as_ref() == Some(&observed),
-        "Core relocation record changed while reading"
+        "Core authority record changed while reading"
     );
-    let record: RelocationRecord =
-        serde_json::from_slice(&bytes).context("Read Core relocation record")?;
+    Ok(Some(
+        serde_json::from_slice(&bytes).context("Read Core state authority record")?,
+    ))
+}
+
+fn publish_private_record(path: &Path, record: &impl Serialize) -> Result<bool> {
+    let mut file =
+        tempfile::NamedTempFile::new_in(path.parent().context("Core record has no parent")?)?;
+    serde_json::to_writer(&mut file, record)?;
+    file.as_file().sync_all()?;
+    match file.persist_noclobber(path) {
+        Ok(_) => {
+            crate::io_utils::sync_parent_directory(path)?;
+            Ok(true)
+        }
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error.error.into()),
+    }
+}
+
+fn replace_initial_record(
+    path: &Path,
+    previous: &InitialRecord,
+    repaired: &InitialRecord,
+) -> Result<()> {
+    ensure!(
+        InitialRecord::read(path)?.as_ref() == Some(previous),
+        "Core initialization authority changed during identity repair; state retained"
+    );
+    StoreFileIdentity::inspect(path, false)?
+        .context("Core initialization authority disappeared during identity repair")?;
+    let mut file =
+        tempfile::NamedTempFile::new_in(path.parent().context("Core record has no parent")?)?;
+    serde_json::to_writer(&mut file, repaired)?;
+    file.as_file().sync_all()?;
+    file.persist(path)
+        .map_err(|error| error.error)
+        .context("Publish repaired Core initialization authority")?;
+    crate::io_utils::sync_parent_directory(path)?;
+    ensure!(
+        InitialRecord::read(path)?.as_ref() == Some(repaired),
+        "Repaired Core initialization authority could not be verified"
+    );
+    Ok(())
+}
+
+fn read_record(path: &Path) -> Result<Option<RelocationRecord>> {
+    let Some(record): Option<RelocationRecord> = read_private_record(path)? else {
+        return Ok(None);
+    };
     ensure!(
         record.schema_version == 1
             && record.id > 0
@@ -171,6 +337,196 @@ fn read_record(path: &Path) -> Result<Option<RelocationRecord>> {
         "Unsupported or invalid Core relocation record; state retained"
     );
     Ok(Some(record))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InitialRecord {
+    schema_version: u8,
+    binding: String,
+    nonce: i64,
+}
+
+impl InitialRecord {
+    fn read(path: &Path) -> Result<Option<Self>> {
+        let saved: Option<Self> = read_private_record(path)?;
+        if let Some(record) = &saved {
+            ensure!(
+                record.schema_version == 1 && record.nonce > 0 && valid_digest(&record.binding),
+                "Invalid Core initialization authority; state retained"
+            );
+        }
+        Ok(saved)
+    }
+}
+
+// The root record survives loss of the state or cache directory. Its counterpart
+// in the database detects a valid but unrelated SQLite file even if an inode is reused.
+pub(super) struct InitialAuthority {
+    receipt: PathBuf,
+    saved: Option<InitialRecord>,
+    pub(super) require_existing: bool,
+}
+
+#[cfg(target_os = "macos")]
+use crate::infra::volume::volume_uuid;
+
+#[cfg(target_os = "macos")]
+fn volume_binding(file: &StoreFileIdentity, uuid: &[u8; 16]) -> String {
+    let mut hash = blake3::Hasher::new_derive_key("Pemia Core macOS volume binding v2");
+    hash.update(uuid);
+    hash.update(&file.inode.to_le_bytes());
+    hash.update(file.canonical.as_os_str().as_encoded_bytes());
+    hash.finalize().to_hex().to_string()
+}
+
+fn device_binding(file: &StoreFileIdentity) -> String {
+    let mut hash = blake3::Hasher::new();
+    hash.update(file.canonical.as_os_str().as_encoded_bytes());
+    #[cfg(unix)]
+    {
+        hash.update(&file.device.to_le_bytes());
+        hash.update(&file.inode.to_le_bytes());
+    }
+    hash.finalize().to_hex().to_string()
+}
+
+fn initial_binding(path: &Path) -> Result<String> {
+    let file = StoreFileIdentity::inspect(path, false)?.context(MissingCoreDatabase)?;
+    #[cfg(target_os = "macos")]
+    return Ok(volume_binding(&file, &volume_uuid(&file.canonical)?));
+    #[cfg(not(target_os = "macos"))]
+    Ok(device_binding(&file))
+}
+
+// Existing v1 receipts must still match the exact original device, inode and
+// path. Never guess a previous mount number or silently rebind on mismatch.
+fn matches_initial_binding(path: &Path, expected: &str) -> Result<bool> {
+    let file = StoreFileIdentity::inspect(path, false)?.context(MissingCoreDatabase)?;
+    if device_binding(&file) == expected {
+        return Ok(true);
+    }
+    #[cfg(target_os = "macos")]
+    return Ok(volume_binding(&file, &volume_uuid(&file.canonical)?) == expected);
+    #[cfg(not(target_os = "macos"))]
+    Ok(false)
+}
+
+impl InitialAuthority {
+    fn load(root: &Path, database: &Path, database_present: bool) -> Result<Self> {
+        let receipt = root.join(INITIAL_AUTHORITY);
+        let saved = InitialRecord::read(&receipt)?;
+        if let Some(record) = &saved {
+            ensure!(
+                matches_initial_binding(database, &record.binding)?,
+                CoreFileIdentityMismatch
+            );
+        }
+        let require_existing = database_present || saved.is_some();
+        Ok(Self {
+            receipt,
+            saved,
+            require_existing,
+        })
+    }
+
+    fn database_record(conn: &Connection) -> Result<Option<InitialRecord>> {
+        let mut statement = conn.prepare(
+            "SELECT key,value FROM store_metadata WHERE key GLOB 'core_state_origin_v1:*' LIMIT 2",
+        )?;
+        let mut rows = statement.query([])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let key: String = row.get(0)?;
+        let nonce: i64 = row.get(1)?;
+        let binding = key
+            .strip_prefix(INITIAL_KEY_PREFIX)
+            .context("Invalid Core origin key")?;
+        ensure!(
+            rows.next()?.is_none() && valid_digest(binding) && nonce > 0,
+            "Conflicting Core database initialization evidence; state retained"
+        );
+        Ok(Some(InitialRecord {
+            schema_version: 1,
+            binding: binding.to_owned(),
+            nonce,
+        }))
+    }
+
+    pub(super) fn verify(&self, path: &Path, conn: &Connection) -> Result<()> {
+        if self.saved.is_none() && !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='store_metadata')",
+            [], |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(());
+        }
+        let stored = Self::database_record(conn)?;
+        if let Some(expected) = &self.saved {
+            ensure!(
+                stored.as_ref() == Some(expected),
+                "Core database does not match its saved initialization authority; state retained"
+            );
+        } else if let Some(record) = stored {
+            ensure!(
+                matches_initial_binding(path, &record.binding)?,
+                "Detached Core database belongs to another location; state retained"
+            );
+        }
+        Ok(())
+    }
+
+    // Complete this before granting the first writer. A process interrupted
+    // after the SQLite commit can republish only the same file-bound identity.
+    pub(super) fn register(&self, path: &Path, conn: &mut Connection) -> Result<()> {
+        if self.saved.is_some() {
+            return Ok(());
+        }
+        let binding = initial_binding(path)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let record = if let Some(existing) = Self::database_record(&tx)? {
+            ensure!(
+                matches_initial_binding(path, &existing.binding)?,
+                "Core initialization database changed"
+            );
+            existing
+        } else {
+            let nonce: i64 =
+                tx.query_row("SELECT (random() & 4611686018427387903) + 1", [], |r| {
+                    r.get(0)
+                })?;
+            tx.execute(
+                "INSERT INTO store_metadata(key,value) VALUES(?1,?2)",
+                rusqlite::params![format!("{INITIAL_KEY_PREFIX}{binding}"), nonce],
+            )?;
+            InitialRecord {
+                schema_version: 1,
+                binding,
+                nonce,
+            }
+        };
+        tx.commit()?;
+        ensure!(
+            matches_initial_binding(path, &record.binding)?,
+            "Core database moved during initialization"
+        );
+        let current = StorePathBinding::new(path)?
+            .open(false, false)?
+            .context("Core database disappeared before initialization was published")?;
+        ensure!(
+            Self::database_record(&current)?.as_ref() == Some(&record),
+            "Core database identity changed before initialization was published"
+        );
+        crate::io_utils::sync_parent_directory(path)?;
+        if !publish_private_record(&self.receipt, &record)? {
+            ensure!(
+                read_private_record::<InitialRecord>(&self.receipt)?.as_ref() == Some(&record),
+                "Conflicting concurrent Core initialization; state retained"
+            );
+            crate::io_utils::sync_parent_directory(&self.receipt)?;
+        }
+        Ok(())
+    }
 }
 
 fn valid_digest(value: &str) -> bool {
@@ -186,7 +542,7 @@ fn file_id(path: &Path) -> Result<FileId> {
         let identity =
             StoreFileIdentity::inspect(path, false)?.context("Core state file is missing")?;
         Ok(FileId {
-            device: identity.device,
+            device: crate::infra::volume::Volume::observe(path, identity.device, identity.inode)?,
             inode: identity.inode,
         })
     }
@@ -234,17 +590,105 @@ fn database_present(path: &Path) -> Result<bool> {
 }
 
 fn check_active(paths: &StatePaths, active: &RelocationRecord, legacy_present: bool) -> Result<()> {
+    let current = file_id(&paths.destination)?;
+    let recovery: Option<RecoveryAuthority> =
+        read_private_record(&paths.state_directory.join(RECOVERY_AUTHORITY))?;
+    let restored = recovery.as_ref().is_some_and(|r| {
+        r.schema_version == 1
+            && r.relocation_id == active.id
+            && r.original_identity == active.destination_identity
+            && r.snapshot_blake3 == active.backup_blake3
+            && valid_digest(&r.candidate_blake3)
+            && r.restored_identity.matches(current)
+    });
     ensure!(
-        file_id(&paths.destination)? == active.destination_identity,
+        active.destination_identity.matches(current) || restored,
         "Relocated Core store is missing or replaced; restore verified state before continuing"
     );
     if legacy_present {
         ensure!(
-            file_id(&paths.legacy)? == active.source_identity,
+            active.source_identity.matches(file_id(&paths.legacy)?),
             "Conflicting database appeared at the retired Core location"
         );
     }
     Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoreBackupOrigin {
+    MatchedRootRecord,
+    Unconfirmed,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CoreBackupAuthority {
+    root: StoreFileIdentity,
+    relocation: Option<RelocationRecord>,
+    root_witness: Option<RelocationRecord>,
+    initial: Option<InitialRecord>,
+}
+
+impl CoreBackupAuthority {
+    fn read(root: &Path) -> Result<Option<Self>> {
+        let paths = StatePaths::at(root)?;
+        // Bind a configured directory alias to the root that supplied the records.
+        let root_id = StoreFileIdentity::inspect(&root.canonicalize()?, true)?
+            .context("Expected Core state root is missing")?;
+        // A surviving root receipt can identify a portable backup even when both
+        // storage directories are gone. It cannot authorize a live connection.
+        let relocation = match paths.active_relocation() {
+            Err(error) if paths.witnessed.is_some() && error.is::<MissingCoreDatabase>() => None,
+            result => result?,
+        };
+        if relocation.is_none()
+            && (read_record(&paths.state_directory.join(PENDING))?.is_some()
+                || paths.state_directory.join(BACKUPS).try_exists()?)
+        {
+            return Ok(None);
+        }
+        let initial = InitialRecord::read(&root.join(INITIAL_AUTHORITY))?;
+        if relocation.is_none() && paths.witnessed.is_none() && initial.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            root: root_id,
+            relocation,
+            root_witness: paths.witnessed,
+            initial,
+        }))
+    }
+}
+
+/// Match a verified standalone snapshot to the authority recorded in a state root.
+/// The active database may be missing. A match gives no evidence of later commits.
+///
+/// # Errors
+/// Returns an error for unsafe paths, invalid records or a conflicting snapshot.
+/// A root without complete authority evidence yields an unconfirmed result.
+pub fn check_core_backup_origin(root: &Path, snapshot: &Connection) -> Result<CoreBackupOrigin> {
+    let Some(authority) = CoreBackupAuthority::read(root)? else {
+        return Ok(CoreBackupOrigin::Unconfirmed);
+    };
+    validate_opened(
+        snapshot,
+        authority
+            .relocation
+            .as_ref()
+            .or(authority.root_witness.as_ref())
+            .map(|record| record.id),
+    )?;
+    if let Some(origin) = &authority.initial {
+        ensure!(
+            InitialAuthority::database_record(snapshot)?.as_ref() == Some(origin),
+            "Core backup does not match the root's initialization record"
+        );
+    }
+    ensure!(
+        CoreBackupAuthority::read(root)?.as_ref() == Some(&authority),
+        "Core root or its authority records changed during backup verification; retry"
+    );
+    Ok(CoreBackupOrigin::MatchedRootRecord)
 }
 
 /// Locate the sole authoritative formal database without creating directories or data.
@@ -252,7 +696,7 @@ fn check_active(paths: &StatePaths, active: &RelocationRecord, legacy_present: b
 /// # Errors
 /// Rejects unfinished relocations, incompatible locators and ambiguous/unsafe state paths.
 pub fn formal_store_path_at(root: &Path) -> Result<PathBuf> {
-    Ok(resolve(root)?.0)
+    Ok(resolve(root, false)?.path)
 }
 
 /// Recheck that maintenance opened the current Core authority.
@@ -263,23 +707,49 @@ pub fn verify_formal_store_connection(
     path: &Path,
     connection: &Connection,
 ) -> Result<()> {
-    let (current, id) = resolve(root)?;
+    let location = resolve(root, false)?;
     ensure!(
-        current == path,
+        location.path == path,
         "Core database location changed during maintenance; retry the operation"
     );
-    validate_opened(connection, id)
+    validate_opened(connection, location.relocation_id)?;
+    if let Some(origin) = location.origin {
+        origin.verify(path, connection)?;
+    }
+    Ok(())
 }
 
-pub(super) fn resolve(root: &Path) -> Result<(PathBuf, Option<i64>)> {
+pub(super) struct StoreLocation {
+    pub(super) path: PathBuf,
+    pub(super) relocation_id: Option<i64>,
+    pub(super) origin: Option<InitialAuthority>,
+}
+
+pub(super) fn resolve(root: &Path, write: bool) -> Result<StoreLocation> {
     let paths = StatePaths::at(root)?;
     let active = paths.active_relocation()?;
     let legacy_present = database_present(&paths.legacy)?;
     let destination_present = database_present(&paths.destination)?;
     if let Some(active) = active {
+        ensure!(destination_present, MissingCoreDatabase);
         check_active(&paths, &active, legacy_present)?;
-        return Ok((paths.destination, Some(active.id)));
+        if write && paths.witnessed.is_none() {
+            let conn = StorePathBinding::new(&paths.destination)?
+                .open(false, false)?
+                .context(MissingCoreDatabase)?;
+            validate_opened(&conn, Some(active.id))?;
+            paths.witness_relocation(&active)?;
+        }
+        return Ok(StoreLocation {
+            path: paths.destination,
+            relocation_id: Some(active.id),
+            origin: None,
+        });
     }
+    ensure!(
+        paths.witnessed.is_none(),
+        "Core relocation activation is incomplete; rerun the explicit migration before processing"
+    );
     if let Some(pending) = read_record(&paths.state_directory.join(PENDING))? {
         let legacy = StorePathBinding::new(&paths.legacy)?
             .open(false, false)?
@@ -287,24 +757,36 @@ pub(super) fn resolve(root: &Path) -> Result<(PathBuf, Option<i64>)> {
         ensure!(
             legacy_present
                 && !destination_present
-                && file_id(&paths.legacy)? == pending.source_identity
+                && pending.source_identity.matches(file_id(&paths.legacy)?)
                 && retirement_id(&legacy)?.is_none(),
             "Core state relocation is incomplete; rerun the explicit Core migration before processing"
         );
-        return Ok((paths.legacy, None));
+        let origin = InitialAuthority::load(root, &paths.legacy, true)?;
+        return Ok(StoreLocation {
+            path: paths.legacy,
+            relocation_id: None,
+            origin: Some(origin),
+        });
     }
     ensure!(
         !(legacy_present && destination_present),
         "Both Core state locations exist without a verified relocation locator"
     );
-    if legacy_present {
-        return Ok((paths.legacy, None));
-    }
-    ensure!(
-        !paths.state_directory.join(BACKUPS).try_exists()?,
-        "Core relocation authority is missing; verify the protected backup before continuing"
-    );
-    Ok((paths.destination, None))
+    let database = if legacy_present {
+        paths.legacy
+    } else {
+        ensure!(
+            !paths.state_directory.join(BACKUPS).try_exists()?,
+            "Core relocation authority is missing; verify the protected backup before continuing"
+        );
+        paths.destination
+    };
+    let origin = InitialAuthority::load(root, &database, legacy_present || destination_present)?;
+    Ok(StoreLocation {
+        path: database,
+        relocation_id: None,
+        origin: Some(origin),
+    })
 }
 
 pub(super) fn validate_opened(conn: &Connection, id: Option<i64>) -> Result<()> {
@@ -381,29 +863,97 @@ pub fn restore_formal_state_snapshot_to(
     }
 }
 
+/// Restore the verified pre-relocation snapshot to a missing active Core store.
+/// Later changes are lost; the original snapshot and relocation records remain intact.
+pub fn recover_formal_state(expected_snapshot_blake3: &str) -> Result<()> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let _lease = crate::production_lock::acquire_production_lease()?;
+        migration::recover_at(
+            &crate::process_lock::inspect_mfb_root_path()?,
+            expected_snapshot_blake3,
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = expected_snapshot_blake3;
+        anyhow::bail!("Core recovery is unsupported on this platform")
+    }
+}
+
+/// Repair a mismatched Core file identity after matching an acknowledged,
+/// verified snapshot. The database marker is transactional; its root receipt
+/// is atomically replaced.
+///
+/// # Errors
+/// Rejects active/ambiguous state, a stale snapshot, unsupported schemas, or
+/// any mismatch between the live database and its verified snapshot.
+pub fn repair_formal_state_origin(
+    snapshot: &Path,
+    expected_snapshot_blake3: &str,
+) -> Result<FormalStateOriginRepairReceipt> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let _lease = crate::production_lock::acquire_production_lease()?;
+        migration::repair_origin_at(
+            &crate::process_lock::inspect_mfb_root_path()?,
+            snapshot,
+            expected_snapshot_blake3,
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (snapshot, expected_snapshot_blake3);
+        anyhow::bail!(
+            "Core identity repair requires supported native path identity and atomic publication"
+        )
+    }
+}
+
+/// Create a standalone, verified snapshot for an origin-identity repair.
+///
+/// # Errors
+/// Rejects healthy or ambiguous authority, unsafe destinations, or an unhealthy
+/// source database.
+pub fn snapshot_formal_state_for_origin_repair(
+    destination: &Path,
+) -> Result<FormalStateOriginRepairSnapshot> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let _lease = crate::production_lock::acquire_production_lease()?;
+        migration::snapshot_origin_at(&crate::process_lock::inspect_mfb_root_path()?, destination)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = destination;
+        anyhow::bail!("Core identity repair snapshots require supported native file identity")
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod migration {
     use super::{
         ACTIVE, BACKUP, BACKUPS, CANDIDATE, Component, Connection, Context, DIAGNOSTIC_RECEIPT,
-        DIAGNOSTIC_SNAPSHOT, FileId, FormalStateMigrationReceipt, FormalStateRecoveryPreview,
-        FormalStateRecoveryReceipt, OptionalExtension, PENDING, Path, PathBuf, RELOCATION_KEY,
-        RETIRED_VERSION, RelocationRecord, Result, StatePaths, StoreFileIdentity, StorePathBinding,
-        check_active, create_private_state_directory, database_present, ensure, file_id, fs,
-        read_record, retirement_id, schema_version, valid_digest, validate_opened,
+        DIAGNOSTIC_SNAPSHOT, FileId, FormalStateMigrationReceipt, FormalStateOriginRepairReceipt,
+        FormalStateOriginRepairSnapshot, FormalStateRecoveryPreview, FormalStateRecoveryReceipt,
+        INITIAL_AUTHORITY, INITIAL_KEY_PREFIX, InitialAuthority, InitialRecord,
+        ORIGIN_REPAIR_PREPARATION, OptionalExtension, OriginRepairPreparation, PENDING, Path,
+        PathBuf, RECOVERY_AUTHORITY, RECOVERY_PREPARATION, RELOCATION_KEY, RETIRED_VERSION,
+        RecoveryAuthority, RecoveryPreparation, RelocationRecord, Result, StatePaths,
+        StoreFileIdentity, StorePathBinding, check_active, create_private_state_directory,
+        database_present, ensure, file_id, fs, initial_binding, publish_private_record,
+        read_private_record, read_record, replace_initial_record, retirement_id, schema_version,
+        valid_digest, validate_opened,
     };
     use rusqlite::TransactionBehavior;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
     fn write_record(path: &Path, record: &RelocationRecord) -> Result<()> {
-        let mut file = tempfile::NamedTempFile::new_in(
-            path.parent()
-                .context("Missing relocation record directory")?,
-        )?;
-        serde_json::to_writer(&mut file, record)?;
-        file.as_file().sync_all()?;
-        file.persist_noclobber(path).map_err(|err| err.error)?;
-        crate::io_utils::sync_parent_directory(path)?;
-        Ok(())
+        if super::publish_private_record(path, record)? {
+            Ok(())
+        } else {
+            Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into())
+        }
     }
 
     fn digest(path: &Path) -> Result<String> {
@@ -416,7 +966,7 @@ mod migration {
         let metadata = file.metadata()?;
         ensure!(
             metadata.is_file()
-                && metadata.dev() == before.device
+                && metadata.dev() == before.device.device()
                 && metadata.ino() == before.inode
                 && metadata.nlink() == 1,
             "Relocation snapshot changed before it was opened"
@@ -551,6 +1101,311 @@ mod migration {
         Ok(())
     }
 
+    pub(super) fn snapshot_origin_at(
+        root: &Path,
+        requested_destination: &Path,
+    ) -> Result<FormalStateOriginRepairSnapshot> {
+        let paths = StatePaths::at(root)?;
+        ensure!(
+            paths.active_relocation()?.is_none() && paths.witnessed.is_none(),
+            "Core repair snapshot is unavailable during relocation; state retained"
+        );
+        ensure!(
+            !database_present(&paths.legacy)? && database_present(&paths.destination)?,
+            "Core repair snapshot requires exactly one existing database in the state directory"
+        );
+        existing_private_directory(&paths.state_directory)?;
+
+        let destination = std::path::absolute(requested_destination)?;
+        let parent = destination
+            .parent()
+            .context("Core repair snapshot destination has no parent")?;
+        let file_name = destination
+            .file_name()
+            .context("Core repair snapshot destination has no filename")?;
+        ensure!(
+            parent.canonicalize()? == parent && destination == parent.join(file_name),
+            "Core repair snapshot destination must use a canonical parent without traversal"
+        );
+        StoreFileIdentity::inspect(parent, true)?
+            .context("Core repair snapshot parent directory is missing")?;
+        ensure!(
+            !destination.starts_with(paths.state_directory.canonicalize()?)
+                && !destination.starts_with(
+                    paths
+                        .legacy
+                        .parent()
+                        .context("Core cache directory path is missing")?
+                )
+                && StoreFileIdentity::inspect(&destination, false)?.is_none(),
+            "Core repair snapshot must be new and outside managed Core storage"
+        );
+
+        let receipt_path = root.join(INITIAL_AUTHORITY);
+        let saved = InitialRecord::read(&receipt_path)?
+            .context("Core repair snapshot requires the existing root authority receipt")?;
+        let source_identity = file_id(&paths.destination)?;
+        let source_binding = initial_binding(&paths.destination)?;
+        ensure!(
+            source_binding != saved.binding,
+            "Core database identity already matches its root authority; no repair snapshot is needed"
+        );
+        let source = StorePathBinding::new(&paths.destination)?
+            .open(false, false)?
+            .context("Core database disappeared during repair snapshot")?;
+        let schema = inspect_database(&source)?;
+        validate_opened(&source, None)?;
+        ensure!(
+            InitialAuthority::database_record(&source)?.as_ref() == Some(&saved),
+            "Core database does not match the retained root origin record"
+        );
+
+        let staged = tempfile::NamedTempFile::new_in(parent)?;
+        copy_snapshot(&source, staged.path())?;
+        ensure!(
+            !StorePathBinding::new(staged.path())?.inspect_sidecars()?,
+            "Core repair snapshot staging left SQLite sidecars"
+        );
+        let snapshot_blake3 = digest(staged.path())?;
+        let verified = snapshot(staged.path())?;
+        ensure!(
+            inspect_database(&verified)? == schema
+                && InitialAuthority::database_record(&verified)?.as_ref() == Some(&saved),
+            "Core repair snapshot verification differs from the current Core database"
+        );
+        validate_opened(&verified, None)?;
+        let bytes = fs::metadata(staged.path())?.len();
+        ensure!(
+            file_id(&paths.destination)? == source_identity
+                && InitialRecord::read(&receipt_path)?.as_ref() == Some(&saved)
+                && initial_binding(&paths.destination)? == source_binding,
+            "Core authority changed while creating the repair snapshot; retry"
+        );
+        staged
+            .persist_noclobber(&destination)
+            .map_err(|error| error.error)
+            .context("Publish Core repair snapshot without overwriting a file")?;
+        crate::io_utils::sync_parent_directory(&destination)?;
+        Ok(FormalStateOriginRepairSnapshot {
+            schema_version: 1,
+            database: paths.destination,
+            snapshot: destination,
+            snapshot_blake3,
+            bytes,
+            store_schema_version: schema,
+        })
+    }
+
+    pub(super) fn repair_origin_at(
+        root: &Path,
+        snapshot_path: &Path,
+        expected_snapshot_blake3: &str,
+    ) -> Result<FormalStateOriginRepairReceipt> {
+        ensure!(
+            valid_digest(expected_snapshot_blake3),
+            "Expected Core snapshot BLAKE3 must be a 64-character lowercase hexadecimal digest"
+        );
+        let paths = StatePaths::at(root)?;
+        ensure!(
+            paths.active_relocation()?.is_none() && paths.witnessed.is_none(),
+            "Core identity repair is unavailable during relocation; state retained"
+        );
+        ensure!(
+            !database_present(&paths.legacy)? && database_present(&paths.destination)?,
+            "Core identity repair requires exactly one existing database in the state directory"
+        );
+        existing_private_directory(&paths.state_directory)?;
+
+        let snapshot_path = std::path::absolute(snapshot_path)?;
+        StoreFileIdentity::inspect(&snapshot_path, false)?
+            .context("Core repair snapshot is missing")?;
+        ensure!(
+            snapshot_path.canonicalize()? == snapshot_path,
+            "Core repair snapshot must use its canonical path"
+        );
+        ensure!(
+            snapshot_path != paths.destination
+                && !snapshot_path.starts_with(paths.state_directory.canonicalize()?)
+                && !snapshot_path.starts_with(
+                    paths
+                        .legacy
+                        .parent()
+                        .context("Core cache directory path is missing")?
+                ),
+            "Core repair snapshot must be outside managed Core storage"
+        );
+        let snapshot_binding = StorePathBinding::new(&snapshot_path)?;
+        ensure!(
+            !snapshot_binding.inspect_sidecars()?,
+            "Core repair snapshot has SQLite sidecars; retain it and select a standalone snapshot"
+        );
+        ensure!(
+            digest(&snapshot_path)? == expected_snapshot_blake3,
+            "Core repair snapshot BLAKE3 does not match the acknowledged digest"
+        );
+
+        let receipt_path = root.join(INITIAL_AUTHORITY);
+        let pending_path = paths.state_directory.join(ORIGIN_REPAIR_PREPARATION);
+        let root_record = InitialRecord::read(&receipt_path)?
+            .context("Core identity repair requires the existing root authority receipt")?;
+        let mut preparation: Option<OriginRepairPreparation> = read_private_record(&pending_path)?;
+        let database_identity = file_id(&paths.destination)?;
+        let current_binding = initial_binding(&paths.destination)?;
+        let snapshot_record = if let Some(preparation) = &preparation {
+            preparation.previous.clone()
+        } else {
+            root_record.clone()
+        };
+        let repaired = InitialRecord {
+            schema_version: 1,
+            binding: current_binding.clone(),
+            nonce: snapshot_record.nonce,
+        };
+
+        if let Some(preparation) = &preparation {
+            ensure!(
+                preparation.schema_version == 1
+                    && preparation.database_identity.matches(database_identity)
+                    && preparation.previous == snapshot_record
+                    && preparation.repaired == repaired
+                    && preparation.repaired.nonce == preparation.previous.nonce
+                    && valid_digest(&preparation.snapshot_blake3)
+                    && preparation.snapshot_blake3 == expected_snapshot_blake3
+                    && (root_record == preparation.previous || root_record == preparation.repaired),
+                "Interrupted Core identity repair evidence conflicts with current state"
+            );
+        } else {
+            ensure!(
+                root_record.binding != current_binding,
+                "Core initialization authority already matches the database; no repair is needed"
+            );
+        }
+
+        let verified_snapshot = snapshot(&snapshot_path)?;
+        let schema = inspect_database(&verified_snapshot)?;
+        validate_opened(&verified_snapshot, None)?;
+        ensure!(
+            InitialAuthority::database_record(&verified_snapshot)?.as_ref()
+                == Some(&snapshot_record),
+            "Core repair snapshot does not match the retained origin record"
+        );
+
+        let mut current = StorePathBinding::new(&paths.destination)?
+            .open(true, false)?
+            .context("Core database disappeared during identity repair")?;
+        ensure!(
+            file_id(&paths.destination)? == database_identity,
+            "Core database identity changed while preparing repair"
+        );
+        ensure!(
+            inspect_database(&current)? == schema,
+            "Core database schema differs from the verified repair snapshot"
+        );
+        let current_record = InitialAuthority::database_record(&current)?;
+        ensure!(
+            current_record.as_ref() == Some(&snapshot_record)
+                || (preparation.is_some() && current_record.as_ref() == Some(&repaired)),
+            "Core database origin record conflicts with the repair evidence"
+        );
+
+        if current_record.as_ref() == Some(&snapshot_record) {
+            current.pragma_update(None, "synchronous", "FULL")?;
+            let tx = current
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .context("Lock the Core database before verifying the repair snapshot")?;
+            ensure!(
+                file_id(&paths.destination)? == database_identity
+                    && InitialAuthority::database_record(&tx)?.as_ref() == Some(&snapshot_record),
+                "Core database changed before the identity repair transaction"
+            );
+            let staging = tempfile::tempdir()?;
+            let staged_snapshot = staging.path().join("mfb_store.sqlite");
+            // SQLite backup needs a separate reader while this connection holds the writer lock.
+            copy_snapshot(&snapshot(&paths.destination)?, &staged_snapshot)?;
+            ensure!(
+                digest(&staged_snapshot)? == expected_snapshot_blake3,
+                "Core repair snapshot does not contain the current committed database; state retained"
+            );
+
+            let prepared = if let Some(preparation) = &preparation {
+                preparation.clone()
+            } else {
+                let prepared = OriginRepairPreparation {
+                    schema_version: 1,
+                    database_identity,
+                    previous: snapshot_record.clone(),
+                    repaired: repaired.clone(),
+                    snapshot_blake3: expected_snapshot_blake3.to_owned(),
+                };
+                ensure!(
+                    publish_private_record(&pending_path, &prepared)?,
+                    "Conflicting Core identity repair was prepared concurrently"
+                );
+                preparation = Some(prepared.clone());
+                prepared
+            };
+            ensure!(
+                prepared
+                    .database_identity
+                    .matches(file_id(&paths.destination)?)
+                    && InitialRecord::read(&receipt_path)?.as_ref() == Some(&prepared.previous),
+                "Core identity repair authority changed before its database transaction"
+            );
+            let changed = tx.execute(
+                "UPDATE store_metadata SET key=?1 WHERE key=?2 AND value=?3",
+                rusqlite::params![
+                    format!("{INITIAL_KEY_PREFIX}{}", prepared.repaired.binding),
+                    format!("{INITIAL_KEY_PREFIX}{}", prepared.previous.binding),
+                    prepared.previous.nonce,
+                ],
+            )?;
+            ensure!(
+                changed == 1,
+                "Core origin marker could not be updated exactly once"
+            );
+            tx.commit()?;
+            crate::io_utils::sync_parent_directory(&paths.destination)?;
+            ensure!(
+                InitialAuthority::database_record(&current)?.as_ref() == Some(&repaired)
+                    && inspect_database(&current)? == schema,
+                "Core database failed verification after identity repair"
+            );
+        }
+
+        drop(verified_snapshot);
+        ensure!(
+            file_id(&paths.destination)? == database_identity
+                && initial_binding(&paths.destination)? == repaired.binding
+                && InitialAuthority::database_record(&current)?.as_ref() == Some(&repaired),
+            "Core database does not match the repaired identity; state retained"
+        );
+        match InitialRecord::read(&receipt_path)? {
+            Some(record) if record == repaired => {}
+            Some(record) if record == snapshot_record => {
+                replace_initial_record(&receipt_path, &record, &repaired)?;
+            }
+            _ => {
+                anyhow::bail!("Core root authority changed during identity repair; state retained")
+            }
+        }
+        ensure!(
+            read_private_record::<OriginRepairPreparation>(&pending_path)?.as_ref()
+                == preparation.as_ref(),
+            "Core identity repair preparation changed before finalization"
+        );
+        fs::remove_file(&pending_path)?;
+        crate::io_utils::sync_parent_directory(&pending_path)?;
+        Ok(FormalStateOriginRepairReceipt {
+            schema_version: 1,
+            database: paths.destination,
+            backup: snapshot_path,
+            backup_blake3: expected_snapshot_blake3.to_owned(),
+            previous_binding: snapshot_record.binding,
+            current_binding: repaired.binding,
+            store_schema_version: schema,
+        })
+    }
+
     pub(super) fn recovery_preview_at(root: &Path) -> Result<FormalStateRecoveryPreview> {
         let paths = StatePaths::at(root)?;
         let active = paths
@@ -562,7 +1417,7 @@ mod migration {
         );
         if database_present(&paths.legacy)? {
             ensure!(
-                file_id(&paths.legacy)? == active.source_identity
+                active.source_identity.matches(file_id(&paths.legacy)?)
                     && retirement_id(&snapshot(&paths.legacy)?)? == Some(active.id),
                 "The previous Core location no longer matches its retirement fence"
             );
@@ -589,6 +1444,152 @@ mod migration {
             snapshot_blake3: active.backup_blake3,
             store_schema_version: active.store_schema_version,
         })
+    }
+
+    pub(super) fn recover_at(root: &Path, expected: &str) -> Result<()> {
+        let preview = recovery_preview_at(root)?;
+        ensure!(
+            valid_digest(expected) && preview.snapshot_blake3 == expected,
+            "Acknowledged snapshot does not match the verified Core recovery backup"
+        );
+        let paths = StatePaths::at(root)?;
+        let active = paths
+            .active_relocation()?
+            .context("Missing active Core authority")?;
+        ensure!(
+            paths.witnessed.as_ref() == Some(&active),
+            "Missing root Core authority witness"
+        );
+        let dir = paths.backup_directory(active.id);
+        let authority_path = paths.state_directory.join(RECOVERY_AUTHORITY);
+        let authority: RecoveryAuthority = if let Some(record) =
+            super::read_private_record(&authority_path)?
+        {
+            record
+        } else {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            let path = dir.join(".restore-candidate.sqlite");
+            let prep_path = paths.state_directory.join(RECOVERY_PREPARATION);
+            let prep: RecoveryPreparation = if let Some(prep) =
+                super::read_private_record(&prep_path)?
+            {
+                prep
+            } else {
+                let output = fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+                            .open(&path).context("An unconfirmed Core recovery candidate already exists; retain it for inspection")?;
+                output.sync_all()?;
+                crate::io_utils::sync_parent_directory(&path)?;
+                let prep = RecoveryPreparation {
+                    schema_version: 1,
+                    relocation_id: active.id,
+                    original_identity: active.destination_identity,
+                    candidate_identity: file_id(&path)?,
+                    snapshot_blake3: expected.to_owned(),
+                };
+                ensure!(
+                    super::publish_private_record(&prep_path, &prep)?,
+                    "Conflicting Core recovery preparation"
+                );
+                prep
+            };
+            ensure!(
+                prep.schema_version == 1
+                    && prep.relocation_id == active.id
+                    && prep.original_identity == active.destination_identity
+                    && prep.snapshot_blake3 == expected
+                    && prep.candidate_identity.matches(file_id(&path)?),
+                "Core recovery preparation changed"
+            );
+            ensure!(
+                !StorePathBinding::new(&path)?.inspect_sidecars()?,
+                "Core recovery candidate has journal evidence; retain it for inspection"
+            );
+            let mut source = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+                .open(&preview.snapshot)?;
+            let mut output = fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+                .open(&path)?;
+            let info = output.metadata()?;
+            ensure!(
+                info.is_file()
+                    && info.nlink() == 1
+                    && prep.candidate_identity.device.matches(
+                        crate::infra::volume::Volume::observe(&path, info.dev(), info.ino())?
+                    )
+                    && info.ino() == prep.candidate_identity.inode,
+                "Core recovery candidate changed before opening"
+            );
+            output.set_len(0)?;
+            std::io::copy(&mut source, &mut output)?;
+            output.sync_all()?;
+            drop(output);
+            validate_snapshot(&path, expected, active.store_schema_version, None)?;
+            let candidate = StorePathBinding::new(&path)?
+                .open(true, false)?
+                .context("Core recovery candidate disappeared")?;
+            candidate.pragma_update(None, "synchronous", "FULL")?;
+            candidate.execute(
+                "INSERT INTO store_metadata VALUES (?1,?2)",
+                rusqlite::params![RELOCATION_KEY, active.id],
+            )?;
+            drop(candidate);
+            synchronize_snapshot(&path)?;
+            let candidate_blake3 = digest(&path)?;
+            validate_snapshot(
+                &path,
+                &candidate_blake3,
+                active.store_schema_version,
+                Some(active.id),
+            )?;
+            let restored_identity = file_id(&path)?;
+            let record = RecoveryAuthority {
+                schema_version: 1,
+                relocation_id: active.id,
+                original_identity: active.destination_identity,
+                restored_identity,
+                snapshot_blake3: expected.to_owned(),
+                candidate_blake3,
+                candidate_name: path
+                    .file_name()
+                    .context("Missing candidate name")?
+                    .to_string_lossy()
+                    .into_owned(),
+            };
+            ensure!(
+                super::publish_private_record(&authority_path, &record)?,
+                "Conflicting recovery authority"
+            );
+            record
+        };
+        ensure!(
+            authority.schema_version == 1
+                && authority.relocation_id == active.id
+                && authority.original_identity == active.destination_identity
+                && authority.snapshot_blake3 == expected
+                && authority.candidate_name.starts_with(".restore-")
+                && Path::new(&authority.candidate_name).components().count() == 1,
+            "Core recovery authority conflicts with the active relocation"
+        );
+        let candidate = dir.join(&authority.candidate_name);
+        ensure!(authority.restored_identity.matches(file_id(&candidate).context("Prepared Core recovery candidate is missing; retain the evidence and recover the previously restored database")?), "Core recovery candidate identity changed");
+        validate_snapshot(
+            &candidate,
+            &authority.candidate_blake3,
+            active.store_schema_version,
+            Some(active.id),
+        )?;
+        ensure!(
+            recovery_preview_at(root)? == preview,
+            "Core recovery evidence changed before publication"
+        );
+        rename_unoccupied(&candidate, &paths.destination)?;
+        crate::io_utils::sync_parent_directory(&candidate)?;
+        crate::io_utils::sync_parent_directory(&paths.destination)?;
+        check_active(&paths, &active, database_present(&paths.legacy)?)?;
+        Ok(())
     }
 
     fn recovery_target(original_root: &Path, destination: &Path) -> Result<PathBuf> {
@@ -858,14 +1859,16 @@ mod migration {
                 Some(record.id),
             )?;
             ensure!(
-                file_id(&candidate)? == record.destination_identity,
+                record.destination_identity.matches(file_id(&candidate)?),
                 "Prepared Core store was replaced"
             );
             rename_unoccupied(&candidate, &paths.destination)?;
             crate::io_utils::sync_parent_directory(&candidate)?;
         }
         ensure!(
-            file_id(&paths.destination)? == record.destination_identity,
+            record
+                .destination_identity
+                .matches(file_id(&paths.destination)?),
             "Relocated Core store does not match its reserved identity"
         );
         validate_snapshot(
@@ -875,6 +1878,7 @@ mod migration {
             Some(record.id),
         )?;
         synchronize_snapshot(&paths.destination)?;
+        paths.witness_relocation(record)?;
         write_record(&paths.state_directory.join(ACTIVE), record)?;
         Ok(())
     }
@@ -924,6 +1928,7 @@ mod migration {
                 None,
             )?;
             validate_opened(&snapshot(&paths.destination)?, Some(active.id))?;
+            paths.witness_relocation(&active)?;
             return Ok(receipt(&paths, &active, true));
         }
         let pending_path = paths.state_directory.join(PENDING);
@@ -935,6 +1940,7 @@ mod migration {
         let mut legacy = StorePathBinding::new(&paths.legacy)?
             .open(true, false)?
             .context("No legacy Core state to migrate")?;
+        super::InitialAuthority::load(root, &paths.legacy, true)?.verify(&paths.legacy, &legacy)?;
         let source_identity = file_id(&paths.legacy)?;
         legacy.pragma_update(None, "synchronous", "FULL")?;
         let tx = legacy
@@ -945,18 +1951,22 @@ mod migration {
             let record =
                 pending.context("Retired Core database has no pending relocation record")?;
             ensure!(
-                retired == record.id && source_identity == record.source_identity,
+                retired == record.id && record.source_identity.matches(source_identity),
                 "Retired Core database does not match its prepared relocation record"
             );
             tx.commit()?;
             publish(&paths, &record)?;
             return Ok(receipt(&paths, &record, true));
         }
+        ensure!(
+            paths.witnessed.is_none(),
+            "Previously sealed Core source lost its retirement fence; state retained"
+        );
         let version = inspect_database(&tx)?;
         if let Some(previous) = pending {
             ensure!(
                 !database_present(&paths.destination)?
-                    && source_identity == previous.source_identity,
+                    && previous.source_identity.matches(source_identity),
                 "Unfenced Core relocation has a conflicting source or destination"
             );
             let previous_backup = paths.backup_directory(previous.id).join(BACKUP);
@@ -1025,6 +2035,397 @@ mod migration {
                  PRAGMA user_version=9;",
             )?;
             Ok(paths)
+        }
+
+        fn create_bound_state(root: &Path) -> Result<(StatePaths, InitialRecord)> {
+            let paths = StatePaths::at(root)?;
+            create_private_state_directory(&paths.state_directory)?;
+            let mut connection = StorePathBinding::new(&paths.destination)?
+                .open(true, true)?
+                .unwrap();
+            crate::mfb_sqlite_store::init_schema(&mut connection)?;
+            crate::mfb_sqlite_store::upsert_blob(
+                &connection,
+                crate::mfb_sqlite_store::NS_CHECKPOINT,
+                "preserved-task",
+                1,
+                None,
+                b"task checkpoint",
+                1,
+            )?;
+            connection.execute_batch(
+                "CREATE TABLE retained_test_data(value TEXT NOT NULL);
+                 INSERT INTO retained_test_data VALUES('preserve me');",
+            )?;
+            InitialAuthority::load(root, &paths.destination, true)?
+                .register(&paths.destination, &mut connection)?;
+            let authority =
+                InitialRecord::read(&root.join(super::super::INITIAL_AUTHORITY))?.unwrap();
+            drop(connection);
+            Ok((paths, authority))
+        }
+
+        fn replace_bound_database(paths: &StatePaths) -> Result<()> {
+            let old = tempfile::NamedTempFile::new_in(&paths.state_directory)?;
+            fs::copy(&paths.destination, old.path())?;
+            fs::rename(old.path(), &paths.destination)?;
+            Ok(())
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn core_binding_survives_renumbered_mount_but_rejects_replacements() -> Result<()> {
+            use super::super::{
+                device_binding, matches_initial_binding, volume_binding, volume_uuid,
+            };
+            let parent = tempfile::tempdir()?;
+            let root = parent.path().canonicalize()?;
+            let (paths, record) = create_bound_state(&root)?;
+            let path = &paths.destination;
+            let mut file = StoreFileIdentity::inspect(path, false)?.unwrap();
+            let uuid = volume_uuid(path)?;
+            assert_eq!(record.binding, volume_binding(&file, &uuid));
+            let legacy = device_binding(&file);
+            assert!(matches_initial_binding(path, &legacy)?);
+            file.device ^= 1;
+            assert_ne!(legacy, device_binding(&file));
+            assert!(!matches_initial_binding(path, &device_binding(&file))?);
+            assert_eq!(record.binding, volume_binding(&file, &uuid));
+            let mut another = uuid;
+            another[0] ^= 1;
+            assert_ne!(record.binding, volume_binding(&file, &another));
+            file.canonical.set_file_name("another.sqlite");
+            assert_ne!(record.binding, volume_binding(&file, &uuid));
+            replace_bound_database(&paths)?;
+            assert!(!matches_initial_binding(path, &record.binding)?);
+            assert!(!matches_initial_binding(path, &legacy)?);
+            Ok(())
+        }
+
+        #[test]
+        fn origin_repair_rebinds_database_and_receipt_without_losing_rows() -> Result<()> {
+            let parent = tempfile::tempdir()?;
+            let root = parent.path().canonicalize()?.join("state-root");
+            fs::create_dir(&root)?;
+            let (paths, previous) = create_bound_state(&root)?;
+            replace_bound_database(&paths)?;
+            let backup = parent.path().canonicalize()?.join("core-snapshot.sqlite");
+            let snapshot = snapshot_origin_at(&root, &backup)?;
+
+            assert!(super::super::formal_store_path_at(&root).is_err());
+            let receipt = repair_origin_at(&root, &backup, &snapshot.snapshot_blake3)?;
+            assert_eq!(receipt.previous_binding, previous.binding);
+            assert_ne!(receipt.current_binding, previous.binding);
+            assert_eq!(
+                receipt.store_schema_version,
+                crate::mfb_sqlite_store::STORE_SCHEMA_VERSION
+            );
+            assert_eq!(
+                super::super::formal_store_path_at(&root)?,
+                paths.destination
+            );
+            let connection = StorePathBinding::new(&paths.destination)?
+                .open(false, false)?
+                .unwrap();
+            super::super::verify_formal_store_connection(&root, &paths.destination, &connection)?;
+            assert_eq!(
+                connection
+                    .query_row("SELECT value FROM retained_test_data", [], |row| row
+                        .get::<_, String>(0),)?,
+                "preserve me"
+            );
+            assert_eq!(
+                connection.query_row(
+                    "SELECT payload FROM blob_store WHERE namespace=?1 AND cache_key=?2",
+                    rusqlite::params![crate::mfb_sqlite_store::NS_CHECKPOINT, "preserved-task",],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )?,
+                b"task checkpoint"
+            );
+            assert!(
+                !paths
+                    .state_directory
+                    .join(ORIGIN_REPAIR_PREPARATION)
+                    .exists()
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn origin_repair_finishes_after_database_commit_before_receipt_publication() -> Result<()> {
+            let parent = tempfile::tempdir()?;
+            let root = parent.path().canonicalize()?.join("state-root");
+            fs::create_dir(&root)?;
+            let (paths, previous) = create_bound_state(&root)?;
+            replace_bound_database(&paths)?;
+            let backup = parent.path().canonicalize()?.join("core-snapshot.sqlite");
+            let snapshot = snapshot_origin_at(&root, &backup)?;
+            let snapshot_blake3 = snapshot.snapshot_blake3;
+
+            let database_identity = file_id(&paths.destination)?;
+            let repaired = InitialRecord {
+                schema_version: 1,
+                binding: initial_binding(&paths.destination)?,
+                nonce: previous.nonce,
+            };
+            let preparation = OriginRepairPreparation {
+                schema_version: 1,
+                database_identity,
+                previous: previous.clone(),
+                repaired: repaired.clone(),
+                snapshot_blake3: snapshot_blake3.clone(),
+            };
+            assert!(publish_private_record(
+                &paths.state_directory.join(ORIGIN_REPAIR_PREPARATION),
+                &preparation
+            )?);
+            let connection = StorePathBinding::new(&paths.destination)?
+                .open(true, false)?
+                .unwrap();
+            connection.execute(
+                "UPDATE store_metadata SET key=?1 WHERE key=?2 AND value=?3",
+                rusqlite::params![
+                    format!("{INITIAL_KEY_PREFIX}{}", repaired.binding),
+                    format!("{INITIAL_KEY_PREFIX}{}", previous.binding),
+                    previous.nonce,
+                ],
+            )?;
+            drop(connection);
+
+            repair_origin_at(&root, &backup, &snapshot_blake3)?;
+            assert_eq!(
+                InitialRecord::read(&root.join(super::super::INITIAL_AUTHORITY))?,
+                Some(repaired)
+            );
+            assert!(
+                !paths
+                    .state_directory
+                    .join(ORIGIN_REPAIR_PREPARATION)
+                    .exists()
+            );
+            assert_eq!(
+                super::super::formal_store_path_at(&root)?,
+                paths.destination
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn origin_repair_waits_for_the_writer_before_publishing_preparation() -> Result<()> {
+            let parent = tempfile::tempdir()?;
+            let root = parent.path().canonicalize()?.join("state-root");
+            fs::create_dir(&root)?;
+            let (paths, previous) = create_bound_state(&root)?;
+            replace_bound_database(&paths)?;
+            let backup = parent.path().canonicalize()?.join("core-snapshot.sqlite");
+            let snapshot = snapshot_origin_at(&root, &backup)?;
+            let mut writer = StorePathBinding::new(&paths.destination)?
+                .open(true, false)?
+                .unwrap();
+            let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT INTO retained_test_data VALUES('concurrent row')",
+                [],
+            )?;
+            assert!(repair_origin_at(&root, &backup, &snapshot.snapshot_blake3).is_err());
+            assert!(
+                !paths
+                    .state_directory
+                    .join(ORIGIN_REPAIR_PREPARATION)
+                    .exists()
+            );
+            tx.commit()?;
+            assert!(repair_origin_at(&root, &backup, &snapshot.snapshot_blake3).is_err());
+            assert_eq!(
+                InitialRecord::read(&root.join(INITIAL_AUTHORITY))?,
+                Some(previous)
+            );
+            assert_eq!(
+                writer.query_row("SELECT count(*) FROM retained_test_data", [], |row| row
+                    .get::<_, i64>(0))?,
+                2
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn origin_repair_rejects_a_stale_snapshot_without_changing_authority() -> Result<()> {
+            let parent = tempfile::tempdir()?;
+            let root = parent.path().canonicalize()?.join("state-root");
+            fs::create_dir(&root)?;
+            let (paths, previous) = create_bound_state(&root)?;
+            replace_bound_database(&paths)?;
+            let backup = parent.path().canonicalize()?.join("core-snapshot.sqlite");
+            let snapshot = snapshot_origin_at(&root, &backup)?;
+            let snapshot_blake3 = snapshot.snapshot_blake3;
+            let changed = StorePathBinding::new(&paths.destination)?
+                .open(true, false)?
+                .unwrap();
+            changed.execute(
+                "INSERT INTO retained_test_data(value) VALUES('newer row')",
+                [],
+            )?;
+            drop(changed);
+
+            assert!(repair_origin_at(&root, &backup, &snapshot_blake3).is_err());
+            assert_eq!(
+                InitialRecord::read(&root.join(super::super::INITIAL_AUTHORITY))?,
+                Some(previous)
+            );
+            assert!(
+                read_private_record::<OriginRepairPreparation>(
+                    &paths.state_directory.join(ORIGIN_REPAIR_PREPARATION)
+                )?
+                .is_none()
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn core_backup_origin_refuses_a_relocation_during_snapshot_inspection() -> Result<()> {
+            use super::super::{CoreBackupOrigin, InitialAuthority, check_core_backup_origin};
+            use std::cell::RefCell;
+
+            let parent = tempfile::tempdir()?;
+            let root = parent.path().join("state-root");
+            fs::create_dir(&root)?;
+            let paths = seed(&root)?;
+            let mut source = StorePathBinding::new(&paths.legacy)?
+                .open(true, false)?
+                .unwrap();
+            InitialAuthority::load(&root, &paths.legacy, true)?
+                .register(&paths.legacy, &mut source)?;
+            let backup = parent.path().join("synthetic-backup.sqlite");
+            copy_snapshot(&source, &backup)?;
+            drop(source);
+            let backup_hash = digest(&backup)?;
+            let mut verified = snapshot(&backup)?;
+            assert_eq!(
+                check_core_backup_origin(&root, &verified)?,
+                CoreBackupOrigin::MatchedRootRecord
+            );
+
+            // A real SQLite read lock boundary lets relocation finish between the
+            // first root observation and the query of the unchanged backup.
+            let lock = Connection::open(&backup)?;
+            lock.execute_batch("BEGIN EXCLUSIVE")?;
+            thread_local! {
+                static RELOCATE: RefCell<Option<Box<dyn FnOnce() -> bool>>> = const { RefCell::new(None) };
+            }
+            let (done, observation) = std::sync::mpsc::channel();
+            let migrating_root = root.clone();
+            RELOCATE.set(Some(Box::new(move || {
+                let outcome = migrate_at(&migrating_root);
+                drop(lock);
+                let ok = outcome.is_ok();
+                done.send(outcome).is_ok() && ok
+            })));
+            verified.busy_handler(Some(|_| RELOCATE.take().is_some_and(|relocate| relocate())))?;
+            let checked = check_core_backup_origin(&root, &verified);
+            observation.try_recv()??;
+            let error = checked.unwrap_err();
+            assert!(
+                error.to_string().contains("authority records changed"),
+                "{error:#}"
+            );
+            assert!(check_core_backup_origin(&root, &verified).is_err());
+            assert_eq!(formal_store_path_at(&root)?, paths.destination);
+            assert_eq!(digest(&backup)?, backup_hash);
+            Ok(())
+        }
+
+        #[test]
+        fn core_recovery_restores_formal_state_and_preserves_snapshot() -> Result<()> {
+            let parent = tempfile::tempdir()?;
+            let root = parent.path().canonicalize()?.join("original");
+            fs::create_dir(&root)?;
+            let _home = crate::common_utils::EnvGuard::set(
+                crate::constants::ENV_MFB_HOME_ROOT,
+                root.to_str().unwrap(),
+            );
+            let paths = seed(&root)?;
+            let source = parent.path().canonicalize()?.join("synthetic-input");
+            fs::create_dir(&source)?;
+            let working = parent.path().canonicalize()?.join("synthetic-output");
+            let marker =
+                crate::pipeline::verification::WorkingCopyMarker::new(source, working.clone(), 1);
+            crate::fast_img_store::write_marker(&marker).context("seed Fast IMG marker")?;
+            let migration = migrate_at(&root).context("migrate synthetic state")?;
+            // Migration and recovery normally run in a separate, idle process.
+            *crate::mfb_sqlite_store::STORE_PATH_BINDING.lock().unwrap() = None;
+            let backup = fs::read(&migration.backup)?;
+            fs::rename(
+                &paths.destination,
+                paths.state_directory.join("lost-current.sqlite"),
+            )?;
+            let preview = recovery_preview_at(&root)?;
+            assert!(recover_at(&root, &"0".repeat(64)).is_err());
+            let active = paths.active_relocation()?.unwrap();
+            let candidate = paths
+                .backup_directory(active.id)
+                .join(".restore-candidate.sqlite");
+            fs::write(&candidate, b"interrupted synthetic copy")?;
+            assert!(recover_at(&root, &preview.snapshot_blake3).is_err());
+            assert_eq!(fs::read(&candidate)?, b"interrupted synthetic copy");
+            let preparation = RecoveryPreparation {
+                schema_version: 1,
+                relocation_id: active.id,
+                original_identity: active.destination_identity,
+                candidate_identity: file_id(&candidate)?,
+                snapshot_blake3: preview.snapshot_blake3.clone(),
+            };
+            assert!(super::super::publish_private_record(
+                &paths.state_directory.join(RECOVERY_PREPARATION),
+                &preparation
+            )?);
+            recover_at(&root, &preview.snapshot_blake3).context("recover interrupted candidate")?;
+            assert_eq!(fs::read(&migration.backup)?, backup);
+            let authority: RecoveryAuthority =
+                super::super::read_private_record(&paths.state_directory.join(RECOVERY_AUTHORITY))?
+                    .unwrap();
+            let candidate = paths
+                .backup_directory(authority.relocation_id)
+                .join(&authority.candidate_name);
+            fs::rename(&paths.destination, &candidate)?;
+            recover_at(&root, &preview.snapshot_blake3)
+                .context("recover interrupted publication")?;
+            assert_eq!(
+                super::super::formal_store_path_at(&root)?,
+                paths.destination
+            );
+            assert_eq!(
+                crate::fast_img_store::read_marker(&working).context("read restored marker")?,
+                marker
+            );
+            assert_eq!(
+                crate::pipeline::verification::resolve_working_copy_dir(&marker.src_dir, "jxl")?,
+                working
+            );
+            crate::fast_img_store::write_marker(&marker)?;
+            let conn = StorePathBinding::new(&paths.destination)?
+                .open(true, false)?
+                .unwrap();
+            assert_eq!(
+                crate::mfb_sqlite_store::read_blob(&conn, "unknown-state", "first", 1)?,
+                Some(b"unknown retained data".to_vec())
+            );
+            crate::mfb_sqlite_store::upsert_blob(
+                &conn,
+                "unknown-state",
+                "continued",
+                1,
+                None,
+                b"new",
+                3,
+            )?;
+            drop(conn);
+            assert_eq!(
+                super::super::formal_store_path_at(&root)?,
+                paths.destination
+            );
+            assert!(recover_at(&root, &preview.snapshot_blake3).is_err());
+            *crate::mfb_sqlite_store::STORE_PATH_BINDING.lock().unwrap() = None;
+            Ok(())
         }
 
         #[test]
@@ -1305,6 +2706,62 @@ mod migration {
         }
 
         #[test]
+        fn relocated_core_survives_loss_of_its_managed_directories() -> Result<()> {
+            let root = tempfile::tempdir()?;
+            let held = tempfile::tempdir()?;
+            let paths = seed(root.path())?;
+            let migration = migrate_at(root.path())?;
+            let receipt = fs::read(&paths.root_receipt)?;
+            assert_eq!(receipt, fs::read(paths.state_directory.join(ACTIVE))?);
+            assert!(!root.path().join(super::super::INITIAL_AUTHORITY).exists());
+
+            // Emulate an installation migrated before the independent receipt existed.
+            fs::remove_file(&paths.root_receipt)?;
+            assert_eq!(formal_store_path_at(root.path())?, paths.destination);
+            assert!(!paths.root_receipt.exists());
+            assert_eq!(
+                super::super::resolve(root.path(), true)?.path,
+                paths.destination
+            );
+            assert_eq!(fs::read(&paths.root_receipt)?, receipt);
+            let active = paths.state_directory.join(ACTIVE);
+            fs::remove_file(&active)?;
+            assert!(formal_store_path_at(root.path()).is_err());
+            assert!(migrate_at(root.path())?.recovered);
+            assert_eq!(fs::read(&active)?, receipt);
+
+            let backup = fs::read(migration.backup)?;
+            for dir in ["state", "cache"] {
+                fs::rename(root.path().join(dir), held.path().join(dir))?;
+            }
+            assert!(
+                formal_store_path_at(root.path())
+                    .unwrap_err()
+                    .is::<super::super::MissingCoreDatabase>()
+            );
+            assert!(super::super::resolve(root.path(), true).is_err());
+            assert!(migrate_at(root.path()).is_err());
+            assert!(!paths.state_directory.exists() && !paths.legacy.exists());
+            assert_eq!(fs::read(&paths.root_receipt)?, receipt);
+            let retained = snapshot(&held.path().join("state").join(STORE_FILE_NAME))?;
+            assert_eq!(
+                super::super::check_core_backup_origin(root.path(), &retained)?,
+                super::super::CoreBackupOrigin::MatchedRootRecord,
+            );
+            let other = tempfile::tempdir()?;
+            let other_paths = seed(other.path())?;
+            let unrelated = snapshot(&other_paths.legacy)?;
+            assert!(super::super::check_core_backup_origin(root.path(), &unrelated).is_err());
+            drop(retained);
+            for dir in ["cache", "state"] {
+                fs::rename(held.path().join(dir), root.path().join(dir))?;
+            }
+            assert_eq!(formal_store_path_at(root.path())?, paths.destination);
+            assert_eq!(fs::read(migrate_at(root.path())?.backup)?, backup);
+            Ok(())
+        }
+
+        #[test]
         fn activated_core_requires_matching_prepared_record_before_maintenance() -> Result<()> {
             let root = tempfile::tempdir()?;
             let paths = seed(root.path())?;
@@ -1378,6 +2835,10 @@ pub(super) fn create_private_state_directory(path: &Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),
     }
+    require_private_state_directory(path)
+}
+
+pub(super) fn require_private_state_directory(path: &Path) -> Result<()> {
     let metadata = StoreFileIdentity::inspect_metadata(path, true)?
         .context("Core state directory disappeared")?;
     #[cfg(unix)]

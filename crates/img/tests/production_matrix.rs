@@ -1,9 +1,7 @@
 //! Production-facing image matrix regressions.
 //!
-//! The first test is dependency-free and locks the content-identity boundary.
-//! The encoder tests are deliberately tool-gated: when a platform does not
-//! provide the authoritative encoder/decoder, the test reports that fact
-//! instead of pretending that the path was exercised.
+//! A selected encoder or decoder regression requires its tools. Verify actual output,
+//! even when a delegate returns success without encoding the requested format.
 
 use anyhow::{Context, Result, anyhow, ensure};
 use foundation::common_utils::resolve_tool_path;
@@ -13,29 +11,13 @@ use foundation::image_detection::{DetectedFormat, detect_animation};
 use img::lossless_converter::{ConvertFlags, ConvertOptions, convert_jpeg_to_jxl, convert_to_jxl};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
-fn tool_available(tool: &str) -> bool {
-    let Some(path) = resolve_tool_path(tool) else {
-        return false;
-    };
-    ["--help", "--version", "-version"].iter().any(|argument| {
-        match Command::new(&path)
-            .arg(argument)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-        {
-            Ok(status) => status.success(),
-            Err(error) => {
-                eprintln!(
-                    "image matrix tool probe failed for {} ({argument}): {error}",
-                    path.display()
-                );
-                false
-            }
-        }
-    })
+fn require_tools(tools: &[&str]) -> Result<()> {
+    for tool in tools {
+        tool_path(tool)?;
+    }
+    Ok(())
 }
 
 fn tool_path(tool: &str) -> Result<PathBuf> {
@@ -51,24 +33,6 @@ fn run_status(mut command: Command, description: &str) -> Result<()> {
         "{description} exited with {status}; test fixture was not created"
     );
     Ok(())
-}
-
-fn magick_supports_format(format: &str) -> bool {
-    let Some(path) = resolve_tool_path("magick") else {
-        return false;
-    };
-    let Ok(output) = Command::new(path).args(["-list", "format"]).output() else {
-        return false;
-    };
-    if !output.status.success() {
-        return false;
-    }
-    let wanted = format.to_ascii_uppercase();
-    String::from_utf8_lossy(&output.stdout).lines().any(|line| {
-        line.split_whitespace()
-            .next()
-            .is_some_and(|name| name.trim_end_matches('*') == wanted)
-    })
 }
 
 fn write_signature_fixture(root: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf> {
@@ -140,12 +104,7 @@ fn exact_jpeg_options(output_dir: &Path) -> ConvertOptions {
 
 #[test]
 fn lossless_delivery_rejects_sample_changes_before_replacing_output() -> Result<()> {
-    for tool in ["cjxl", "djxl", "exiftool"] {
-        if !tool_available(tool) {
-            eprintln!("SKIP lossless delivery sample audit: {tool} unavailable");
-            return Ok(());
-        }
-    }
+    require_tools(&["cjxl", "djxl", "exiftool"])?;
     let root = tempfile::tempdir()?;
     for (name, changed) in [
         ("alpha", [0x1200_u16, 0x3400, 0x5600, 0x7801]),
@@ -199,10 +158,6 @@ fn lossless_delivery_rejects_sample_changes_before_replacing_output() -> Result<
 
 #[test]
 fn tiff_archive_retains_compound_and_associated_alpha_sources() -> Result<()> {
-    if !tool_available("magick") || !magick_supports_format("TIFF") {
-        eprintln!("SKIP TIFF archive boundary: ImageMagick TIFF support unavailable");
-        return Ok(());
-    }
     let root = tempfile::tempdir()?;
     for kind in ["multipage", "associated-alpha", "cmyk"] {
         let source = root.path().join(format!("{kind}.tiff"));
@@ -233,6 +188,10 @@ fn tiff_archive_retains_compound_and_associated_alpha_sources() -> Result<()> {
         }
         fixture.arg(&source);
         run_status(fixture, "create TIFF semantic boundary fixture")?;
+        ensure!(
+            detect_true_format(&source)? == FormatKind::Tiff,
+            "expected a TIFF fixture"
+        );
         let before = fs::read(&source)?;
         let options = ConvertOptions {
             output_dir: Some(root.path().join("output")),
@@ -264,9 +223,10 @@ fn tiff_archive_retains_compound_and_associated_alpha_sources() -> Result<()> {
 fn isolate_conversion_tools(command: &mut Command, root: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    // Unlike GNU true, this no-op has no --version output on either platform.
-    let no_op = root.join("versionless-conversion-tool");
-    fs::write(&no_op, "#!/bin/sh\nexit 0\n")?;
+    // A successful ExifTool with empty stdout is a failed metadata audit,
+    // not an absent tool. Report unavailability for every invocation.
+    let no_op = root.join("unavailable-conversion-tool");
+    fs::write(&no_op, "#!/bin/sh\nexit 127\n")?;
     fs::set_permissions(&no_op, fs::Permissions::from_mode(0o700))?;
     for tool in ["CJXL", "DJXL", "EXIFTOOL", "FFMPEG"] {
         command.env(format!("MFB_TOOL_{tool}"), &no_op);
@@ -289,7 +249,7 @@ fn verify_original_archive_cli(source: &Path, root: &Path) -> Result<()> {
     let sidecar = source.with_extension("xmp");
     fs::write(&sidecar, MATRIX_XMP)?;
     let mut command = Command::new(env!("CARGO_BIN_EXE_img"));
-    // Native custody needs no codec or metadata rewrite. A versionless no-op
+    // Native custody needs no codec or metadata rewrite. A failing stub
     // executable prevents host tool installations from hiding a codec preflight.
     #[cfg(unix)]
     isolate_conversion_tools(&mut command, root)?;
@@ -449,36 +409,39 @@ fn provenance_png_and_cursor_use_byte_preserving_archive_delivery() -> Result<()
     );
     verify_original_archive_cli(&png, root.path())?;
 
-    if tool_available("magick") && magick_supports_format("CUR") {
-        let cursor = root.path().join("hotspot.cur");
-        let mut command = Command::new(tool_path("magick")?);
-        command.args(["-size", "16x16", "xc:red"]).arg(&cursor);
-        run_status(command, "create cursor archive fixture")?;
-        let mut bytes = fs::read(&cursor)?;
-        ensure!(
-            bytes.len() >= 22 && matches!(bytes[2], 1 | 2) && bytes[3] == 0,
-            "invalid icon/cursor fixture"
-        );
-        bytes[2] = 2;
-        bytes[10..12].copy_from_slice(&3_u16.to_le_bytes());
-        bytes[12..14].copy_from_slice(&5_u16.to_le_bytes());
-        fs::write(&cursor, bytes)?;
-        verify_original_archive_cli(&cursor, root.path())?;
-    } else {
-        eprintln!("CUR native archive fixture not executed: delegate unavailable");
-    }
+    let cursor = root.path().join("hotspot.cur");
+    let mut command = Command::new(tool_path("magick")?);
+    command.args(["-size", "16x16", "xc:red"]).arg(&cursor);
+    run_status(command, "create cursor archive fixture")?;
+    let mut bytes = fs::read(&cursor)?;
+    ensure!(
+        bytes.len() >= 22 && matches!(bytes[2], 1 | 2) && bytes[3] == 0,
+        "invalid icon/cursor fixture"
+    );
+    bytes[2] = 2;
+    bytes[10..12].copy_from_slice(&3_u16.to_le_bytes());
+    bytes[12..14].copy_from_slice(&5_u16.to_le_bytes());
+    fs::write(&cursor, bytes)?;
+    verify_original_archive_cli(&cursor, root.path())?;
     Ok(())
 }
+
+// Allow enough image data for jbrd and sidecar overhead. Even --force
+// cannot publish a larger archive. Avoid a random outcome from plasma.
+const JPEG_FIXTURE: [&str; 7] = [
+    "-seed",
+    "4271",
+    "-size",
+    "384x256",
+    "plasma:fractal",
+    "-quality",
+    "82",
+];
 
 fn write_jpeg_variant(path: &Path, variant: &str) -> Result<()> {
     let magick = tool_path("magick")?;
     let mut command = Command::new(magick);
-    command
-        .arg("-size")
-        .arg("96x64")
-        .arg("plasma:fractal")
-        .arg("-quality")
-        .arg("82");
+    command.args(JPEG_FIXTURE);
     match variant {
         "baseline" => {
             command.arg("-interlace").arg("none");
@@ -628,13 +591,12 @@ fn convert_exact_jpeg_fixture(source: &Path, output_dir: &Path) -> Result<PathBu
 
 #[test]
 fn jpeg_with_bad_icc_length_has_separate_display_and_metadata_verdicts() -> Result<()> {
-    for tool in ["magick", "cjxl", "djxl", "jxlinfo", "exiftool"] {
-        if !tool_available(tool) {
-            eprintln!("Skipping ICC fixture: {tool} is unavailable");
-            return Ok(());
-        }
-    }
+    require_tools(&["magick", "cjxl", "djxl", "jxlinfo", "exiftool"])?;
     let Some(profile) = find_icc_profile() else {
+        ensure!(
+            !cfg!(target_os = "macos"),
+            "required system ICC profile is missing"
+        );
         eprintln!("Skipping ICC fixture: no system RGB profile available");
         return Ok(());
     };
@@ -683,12 +645,7 @@ fn jpeg_with_bad_icc_length_has_separate_display_and_metadata_verdicts() -> Resu
 
 #[test]
 fn jpeg_orientation_matrix_and_encoding_variants_are_fail_closed() -> Result<()> {
-    for tool in ["magick", "cjxl", "djxl", "jxlinfo", "exiftool"] {
-        if !tool_available(tool) {
-            eprintln!("Skipping JPEG production matrix: {tool} is unavailable");
-            return Ok(());
-        }
-    }
+    require_tools(&["magick", "cjxl", "djxl", "jxlinfo", "exiftool"])?;
 
     let root = tempfile::tempdir()?;
     let input_root = root.path().join("input");
@@ -818,19 +775,13 @@ fn jpeg_orientation_matrix_and_encoding_variants_are_fail_closed() -> Result<()>
 
 #[test]
 fn high_precision_jpegs_fail_closed_without_source_or_output_mutation() -> Result<()> {
-    for tool in ["cjpeg", "cjxl", "jpegtran", "exiftool"] {
-        if !tool_available(tool) {
-            eprintln!("Skipping high-precision JPEG regression: {tool} is unavailable");
-            return Ok(());
-        }
-    }
+    require_tools(&["cjpeg", "cjxl", "jpegtran", "exiftool"])?;
     let cjpeg_help = Command::new(tool_path("cjpeg")?).arg("-help").output()?;
-    if !String::from_utf8_lossy(&cjpeg_help.stderr).contains("-precision")
-        && !String::from_utf8_lossy(&cjpeg_help.stdout).contains("-precision")
-    {
-        eprintln!("High-precision JPEG branch not executed: cjpeg lacks -precision support");
-        return Ok(());
-    }
+    ensure!(
+        String::from_utf8_lossy(&cjpeg_help.stderr).contains("-precision")
+            || String::from_utf8_lossy(&cjpeg_help.stdout).contains("-precision"),
+        "high-precision JPEG regression requires cjpeg with -precision"
+    );
 
     let root = tempfile::tempdir()?;
     let ppm = root.path().join("source.ppm");
@@ -915,12 +866,7 @@ fn high_precision_jpegs_fail_closed_without_source_or_output_mutation() -> Resul
 
 #[test]
 fn jpeg_metadata_matrix_preserves_xmp_and_icc_without_breaking_jbrd() -> Result<()> {
-    for tool in ["magick", "cjxl", "djxl", "jxlinfo", "exiftool"] {
-        if !tool_available(tool) {
-            eprintln!("Skipping JPEG metadata matrix: {tool} is unavailable");
-            return Ok(());
-        }
-    }
+    require_tools(&["magick", "cjxl", "djxl", "jxlinfo", "exiftool"])?;
 
     let root = tempfile::tempdir()?;
     let input_root = root.path().join("input");
@@ -972,13 +918,17 @@ fn jpeg_metadata_matrix_preserves_xmp_and_icc_without_breaking_jbrd() -> Result<
     }
 
     let Some(profile) = find_icc_profile() else {
+        ensure!(
+            !cfg!(target_os = "macos"),
+            "required system ICC profile is missing"
+        );
         eprintln!("ICC branch not executed: no system ICC profile is installed");
         return Ok(());
     };
     let source = input_root.join("with-icc.jpg");
     let mut command = Command::new(tool_path("magick")?);
     command
-        .args(["-size", "96x64", "plasma:fractal", "-quality", "82"])
+        .args(JPEG_FIXTURE)
         .arg("-profile")
         .arg(profile)
         .arg(&source);
@@ -1011,12 +961,7 @@ fn jpeg_metadata_matrix_preserves_xmp_and_icc_without_breaking_jbrd() -> Result<
 
 #[test]
 fn float32_display_p3_tiff_to_jxl_preserves_samples_icc_and_xmp() -> Result<()> {
-    for tool in ["magick", "ffprobe", "cjxl", "djxl", "jxlinfo", "exiftool"] {
-        if !tool_available(tool) {
-            eprintln!("Skipping float32 Display P3 matrix: {tool} is unavailable");
-            return Ok(());
-        }
-    }
+    require_tools(&["magick", "ffprobe", "cjxl", "djxl", "jxlinfo", "exiftool"])?;
     let Some(profile) = [
         "/System/Library/ColorSync/Profiles/Display P3.icc",
         "/System/Library/ColorSync/Profiles/DCI(P3) RGB.icc",
@@ -1024,6 +969,10 @@ fn float32_display_p3_tiff_to_jxl_preserves_samples_icc_and_xmp() -> Result<()> 
     .iter()
     .map(PathBuf::from)
     .find(|path| path.is_file()) else {
+        ensure!(
+            !cfg!(target_os = "macos"),
+            "required system ICC profile is missing"
+        );
         eprintln!("Skipping float32 Display P3 matrix: no P3 ICC profile is installed");
         return Ok(());
     };
@@ -1084,6 +1033,20 @@ fn float32_display_p3_tiff_to_jxl_preserves_samples_icc_and_xmp() -> Result<()> 
         options.flags.set(ConvertFlags::ULTIMATE, true);
         let conversion = convert_to_jxl(&source, &options, 0.0, None);
         let result = match conversion {
+            // A float TIFF needs native custody until the delivery verifier can
+            // prove its full sample range. Retain the precision checks below for
+            // any future encoder path which actually accepts these inputs.
+            Err(error)
+                if error
+                    .to_string()
+                    .contains("TIFF sample, channel or directory semantics") =>
+            {
+                ensure!(foundation::image_formats::original_archive_reason(&source)?.is_some());
+                ensure!(fs::read(&source)? == source_before && fs::read(&sidecar)? == MATRIX_XMP);
+                ensure!(fs::read_dir(&output_root)?.next().is_none());
+                verify_original_archive_cli(&source, root.path())?;
+                continue;
+            }
             // Some libjxl versions reject valid negative float32 samples. Preserve
             // them unchanged on failure; a supporting encoder must pass exact proof.
             Err(error) if negative => {
@@ -1181,11 +1144,15 @@ fn float32_display_p3_tiff_to_jxl_preserves_samples_icc_and_xmp() -> Result<()> 
 }
 
 fn decode_static_fixture_to_png(input: &Path, format: FormatKind, root: &Path) -> Result<PathBuf> {
-    let stem = input
-        .file_stem()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| anyhow!("fixture has no UTF-8 stem: {}", input.display()))?;
-    let output = root.join(format!("{stem}-decoded.png"));
+    // All formats share the stem "pattern". A no-op decoder must never reuse
+    // the preceding format's PNG.
+    let mut name = input
+        .file_name()
+        .context("missing fixture name")?
+        .to_owned();
+    name.push("-decoded.png");
+    let output = root.join(name);
+    ensure!(!output.try_exists()?, "decoder destination already exists");
     let command = match format {
         FormatKind::Jxl => {
             let mut command = Command::new(tool_path("djxl")?);
@@ -1215,8 +1182,8 @@ fn decode_static_fixture_to_png(input: &Path, format: FormatKind, root: &Path) -
     };
     run_status(command, &format!("decode {} fixture", input.display()))?;
     ensure!(
-        output.is_file(),
-        "decoder did not create {}",
+        output.is_file() && detect_true_format(&output)? == FormatKind::Png,
+        "decoder did not create a PNG at {}",
         output.display()
     );
     Ok(output)
@@ -1259,10 +1226,16 @@ fn detected_format_for_kind(kind: FormatKind) -> DetectedFormat {
 
 #[test]
 fn real_static_format_matrix_is_decoded_and_extension_spoofing_is_rejected() -> Result<()> {
-    if !tool_available("magick") {
-        eprintln!("Skipping real static format matrix: magick is unavailable");
-        return Ok(());
-    }
+    require_tools(&[
+        "magick",
+        "heif-enc",
+        "heif-convert",
+        "dwebp",
+        "avifenc",
+        "avifdec",
+        "cjxl",
+        "djxl",
+    ])?;
 
     let root = tempfile::tempdir()?;
     let fixture_root = root.path().join("fixtures");
@@ -1285,55 +1258,38 @@ fn real_static_format_matrix_is_decoded_and_extension_spoofing_is_rejected() -> 
     .save(&png)?;
 
     let mut cases = vec![(png.clone(), FormatKind::Png)];
-    for extension in ["tiff", "webp", "heic"] {
-        if !magick_supports_format(&extension.to_ascii_uppercase()) {
-            eprintln!("{extension} branch not executed: ImageMagick delegate is unavailable");
-            continue;
-        }
+    for (extension, format) in [
+        ("tiff", FormatKind::Tiff),
+        ("webp", FormatKind::WebP),
+        ("heic", FormatKind::Heic),
+        ("gif", FormatKind::Gif),
+    ] {
         let path = fixture_root.join(format!("pattern.{extension}"));
-        let mut command = Command::new(tool_path("magick")?);
-        command.arg(&png).arg(&path);
-        run_status(command, &format!("magick {extension} fixture"))?;
-        cases.push((
-            path,
-            match extension {
-                "tiff" => FormatKind::Tiff,
-                "webp" => FormatKind::WebP,
-                "heic" => FormatKind::Heic,
-                _ => unreachable!("extension is fixed above"),
-            },
-        ));
+        // A decode-only ImageMagick delegate can write PNG under a .heic name and exit 0.
+        let command = if format == FormatKind::Heic {
+            let mut encode = Command::new(tool_path("heif-enc")?);
+            encode.args(["-q", "60", "-o"]).arg(&path).arg(&png);
+            encode
+        } else {
+            let mut convert = Command::new(tool_path("magick")?);
+            convert.arg(&png).arg(&path);
+            convert
+        };
+        run_status(command, &format!("{extension} fixture"))?;
+        cases.push((path, format));
     }
 
-    let gif = fixture_root.join("pattern.gif");
-    if magick_supports_format("GIF") {
-        let mut gif_command = Command::new(tool_path("magick")?);
-        gif_command.arg(&png).arg(&gif);
-        run_status(gif_command, "magick static GIF fixture")?;
-        cases.push((gif, FormatKind::Gif));
-    } else {
-        eprintln!("GIF branch not executed: ImageMagick delegate is unavailable");
-    }
+    let avif = fixture_root.join("pattern.avif");
+    let mut command = Command::new(tool_path("avifenc")?);
+    command.args(["-s", "8", "-y", "420"]).arg(&png).arg(&avif);
+    run_status(command, "avifenc static fixture")?;
+    cases.push((avif, FormatKind::Avif));
 
-    if tool_available("avifenc") {
-        let avif = fixture_root.join("pattern.avif");
-        let mut command = Command::new(tool_path("avifenc")?);
-        command.args(["-s", "8", "-y", "420"]).arg(&png).arg(&avif);
-        run_status(command, "avifenc static fixture")?;
-        cases.push((avif, FormatKind::Avif));
-    } else {
-        eprintln!("AVIF branch not executed: avifenc is unavailable");
-    }
-
-    if tool_available("cjxl") {
-        let jxl = fixture_root.join("pattern.jxl");
-        let mut command = Command::new(tool_path("cjxl")?);
-        command.args(["-d", "0", "-e", "3"]).arg(&png).arg(&jxl);
-        run_status(command, "cjxl static fixture")?;
-        cases.push((jxl, FormatKind::Jxl));
-    } else {
-        eprintln!("JXL branch not executed: cjxl is unavailable");
-    }
+    let jxl = fixture_root.join("pattern.jxl");
+    let mut command = Command::new(tool_path("cjxl")?);
+    command.args(["-d", "0", "-e", "3"]).arg(&png).arg(&jxl);
+    run_status(command, "cjxl static fixture")?;
+    cases.push((jxl, FormatKind::Jxl));
 
     for (path, expected) in cases {
         let before = fs::read(&path)?;
@@ -1364,43 +1320,21 @@ fn real_static_format_matrix_is_decoded_and_extension_spoofing_is_rejected() -> 
             path.display()
         );
 
-        let decoded = if expected == FormatKind::Avif && !tool_available("avifdec") {
-            eprintln!("AVIF pixel branch not executed: avifdec is unavailable");
-            None
-        } else if matches!(expected, FormatKind::Heic | FormatKind::Heif)
-            && !tool_available("heif-convert")
-        {
-            eprintln!("HEIC pixel branch not executed: heif-convert is unavailable");
-            None
-        } else if expected == FormatKind::WebP && !tool_available("dwebp") {
-            eprintln!("WebP pixel branch not executed: dwebp is unavailable");
-            None
-        } else if expected == FormatKind::Jxl && !tool_available("djxl") {
-            eprintln!("JXL pixel branch not executed: djxl is unavailable");
-            None
-        } else {
-            Some(decode_static_fixture_to_png(
-                &path,
-                expected,
-                &decoded_root,
-            )?)
-        };
-        if let Some(decoded) = decoded {
-            let image = foundation::image_detection::open_image_with_limits(&decoded)?;
-            ensure!(
-                (image.width(), image.height()) == (32, 24),
-                "decoded {} dimensions changed to {}x{}",
-                path.display(),
-                image.width(),
-                image.height()
-            );
-            let pixels = image.to_rgb8();
-            ensure!(
-                pixels.as_raw().iter().any(|channel| *channel != 0),
-                "decoded {} unexpectedly contains only black pixels",
-                path.display()
-            );
-        }
+        let decoded = decode_static_fixture_to_png(&path, expected, &decoded_root)?;
+        let image = foundation::image_detection::open_image_with_limits(&decoded)?;
+        ensure!(
+            (image.width(), image.height()) == (32, 24),
+            "decoded {} dimensions changed to {}x{}",
+            path.display(),
+            image.width(),
+            image.height()
+        );
+        let pixels = image.to_rgb8();
+        ensure!(
+            pixels.as_raw().iter().any(|channel| *channel != 0),
+            "decoded {} unexpectedly contains only black pixels",
+            path.display()
+        );
         ensure!(
             fs::read(&path)? == before,
             "format probe changed source {}",
@@ -1424,28 +1358,26 @@ fn add_magick_lossless_fixtures(
         ("pnm", FormatKind::Pnm),
         ("pam", FormatKind::Pnm),
     ] {
-        if !magick_supports_format(&extension.to_ascii_uppercase()) {
-            eprintln!("{extension} lossless JXL branch not executed: delegate unavailable");
-            continue;
-        }
         let source = fixture_root.join(format!("pattern.{extension}"));
         let mut command = Command::new(tool_path("magick")?);
         command.arg(png).arg(&source);
         run_status(command, &format!("create lossless {extension} fixture"))?;
+        ensure!(
+            detect_true_format(&source)? == format,
+            "wrong encoded format for {extension}"
+        );
         fs::write(source.with_extension("xmp"), MATRIX_XMP)?;
         fixtures.push((source, format));
     }
-    if magick_supports_format("WEBP") {
-        let source = fixture_root.join("pattern.webp");
-        let mut command = Command::new(tool_path("magick")?);
-        command
-            .arg(png)
-            .args(["-define", "webp:lossless=true"])
-            .arg(&source);
-        run_status(command, "create lossless WebP fixture")?;
-        fs::write(source.with_extension("xmp"), MATRIX_XMP)?;
-        fixtures.push((source, FormatKind::WebP));
-    }
+    let source = fixture_root.join("pattern.webp");
+    let mut command = Command::new(tool_path("magick")?);
+    command
+        .arg(png)
+        .args(["-define", "webp:lossless=true"])
+        .arg(&source);
+    run_status(command, "create lossless WebP fixture")?;
+    fs::write(source.with_extension("xmp"), MATRIX_XMP)?;
+    fixtures.push((source, FormatKind::WebP));
     Ok(())
 }
 
@@ -1504,32 +1436,43 @@ fn add_avif_lossless_fixture(
     png: &Path,
     fixtures: &mut Vec<(PathBuf, FormatKind)>,
 ) -> Result<()> {
-    if tool_available("avifenc") && tool_available("avifdec") {
-        let source = fixture_root.join("pattern.avif");
-        let mut command = Command::new(tool_path("avifenc")?);
-        command
-            .args(["--lossless", "--speed", "8"])
-            .arg(png)
-            .arg(&source);
-        run_status(command, "create lossless AVIF fixture")?;
-        fs::write(source.with_extension("xmp"), MATRIX_XMP)?;
-        fixtures.push((source, FormatKind::Avif));
-    }
+    let source = fixture_root.join("pattern.avif");
+    let mut command = Command::new(tool_path("avifenc")?);
+    command
+        .args(["--lossless", "--speed", "8"])
+        .arg(png)
+        .arg(&source);
+    run_status(command, "create lossless AVIF fixture")?;
+    fs::write(source.with_extension("xmp"), MATRIX_XMP)?;
+    fixtures.push((source, FormatKind::Avif));
     Ok(())
+}
+
+// Keep the positive pixel/XMP cases independent of PNG encoder compression.
+// The small-file rejection contract is checked separately below.
+fn uncompressed_png(path: &Path) -> Result<image::codecs::png::PngEncoder<fs::File>> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    Ok(PngEncoder::new_with_quality(
+        fs::File::create(path)?,
+        CompressionType::Uncompressed,
+        FilterType::NoFilter,
+    ))
 }
 
 fn create_lossless_raster_fixtures(root: &Path) -> Result<Vec<(PathBuf, FormatKind)>> {
     let fixture_root = root.join("lossless-input");
     fs::create_dir_all(&fixture_root)?;
     let png = fixture_root.join("pattern.png");
-    image::RgbImage::from_fn(96, 64, |x, y| {
+    // A linear ramp compresses to under 100 bytes in WebP, smaller than
+    // the XMP alone. Use a reproducible non-linear input for this matrix.
+    image::RgbImage::from_fn(192, 128, |x, y| {
         image::Rgb([
-            (x * 5 + y * 3).to_le_bytes()[0],
+            (x * y).to_le_bytes()[0],
             (x * 7 + y * 11).to_le_bytes()[0],
-            (x * 13 + y * 17).to_le_bytes()[0],
+            ((x ^ y) * 13).to_le_bytes()[0],
         ])
     })
-    .save(&png)?;
+    .write_with_encoder(uncompressed_png(&png)?)?;
     fs::write(png.with_extension("xmp"), MATRIX_XMP)?;
 
     let mut fixtures = vec![(png.clone(), FormatKind::Png)];
@@ -1537,14 +1480,14 @@ fn create_lossless_raster_fixtures(root: &Path) -> Result<Vec<(PathBuf, FormatKi
     image::ImageBuffer::from_fn(16, 16, |x, y| {
         image::LumaA([low_u16(x * 257 + y * 31 + 1), low_u16(x * 4093 + y * 17)])
     })
-    .save(&gray_alpha)?;
+    .write_with_encoder(uncompressed_png(&gray_alpha)?)?;
     fs::write(gray_alpha.with_extension("xmp"), MATRIX_XMP)?;
     fixtures.push((gray_alpha, FormatKind::Png));
     let transparent = fixture_root.join("hidden-rgb.png");
     image::RgbaImage::from_fn(16, 16, |x, y| {
         image::Rgba([(x * 13).to_le_bytes()[0], (y * 17).to_le_bytes()[0], 91, 0])
     })
-    .save(&transparent)?;
+    .write_with_encoder(uncompressed_png(&transparent)?)?;
     fs::write(transparent.with_extension("xmp"), MATRIX_XMP)?;
     fixtures.push((transparent, FormatKind::Png));
     let high_bit_depth =
@@ -1556,30 +1499,28 @@ fn create_lossless_raster_fixtures(root: &Path) -> Result<Vec<(PathBuf, FormatKi
             image::Rgba([low_u16(red), low_u16(green), low_u16(blue), low_u16(alpha)])
         });
     let high_bit_png = fixture_root.join("pattern-16.png");
-    high_bit_depth.save(&high_bit_png)?;
+    high_bit_depth.write_with_encoder(uncompressed_png(&high_bit_png)?)?;
     fs::write(high_bit_png.with_extension("xmp"), MATRIX_XMP)?;
     fixtures.push((high_bit_png, FormatKind::Png));
-    if magick_supports_format("TIFF") {
-        let high_bit_tiff = fixture_root.join("pattern-16.tiff");
-        let mut command = Command::new(tool_path("magick")?);
-        command
-            .arg(fixture_root.join("pattern-16.png"))
-            .args(["-depth", "16", "-define", "tiff:alpha=unassociated"])
-            .arg(&high_bit_tiff);
-        run_status(command, "create standards-valid 16-bit RGBA TIFF fixture")?;
-        let mut command = Command::new(tool_path("exiftool")?);
-        command
-            .args([
-                "-overwrite_original",
-                "-XResolution=300",
-                "-YResolution=150",
-                "-ResolutionUnit#=2",
-            ])
-            .arg(&high_bit_tiff);
-        run_status(command, "set TIFF print-resolution fixture metadata")?;
-        fs::write(high_bit_tiff.with_extension("xmp"), MATRIX_XMP)?;
-        fixtures.push((high_bit_tiff, FormatKind::Tiff));
-    }
+    let high_bit_tiff = fixture_root.join("pattern-16.tiff");
+    let mut command = Command::new(tool_path("magick")?);
+    command
+        .arg(fixture_root.join("pattern-16.png"))
+        .args(["-depth", "16", "-define", "tiff:alpha=unassociated"])
+        .arg(&high_bit_tiff);
+    run_status(command, "create standards-valid 16-bit RGBA TIFF fixture")?;
+    let mut command = Command::new(tool_path("exiftool")?);
+    command
+        .args([
+            "-overwrite_original",
+            "-XResolution=300",
+            "-YResolution=150",
+            "-ResolutionUnit#=2",
+        ])
+        .arg(&high_bit_tiff);
+    run_status(command, "set TIFF print-resolution fixture metadata")?;
+    fs::write(high_bit_tiff.with_extension("xmp"), MATRIX_XMP)?;
+    fixtures.push((high_bit_tiff, FormatKind::Tiff));
     add_magick_lossless_fixtures(&fixture_root, &png, &mut fixtures)?;
     add_avif_lossless_fixture(&fixture_root, &png, &mut fixtures)?;
     Ok(fixtures)
@@ -1803,14 +1744,53 @@ fn read_numeric_print_resolution(path: &Path) -> Result<(f64, f64, u64)> {
 }
 
 #[test]
-fn lossless_static_to_jxl_matrix_is_pixel_exact_and_preserves_xmp() -> Result<()> {
-    if let Some(tool) = ["cjxl", "djxl", "jxlinfo", "exiftool", "magick"]
-        .into_iter()
-        .find(|tool| !tool_available(tool))
-    {
-        eprintln!("Skipping lossless raster JXL matrix: {tool} is unavailable");
-        return Ok(());
+fn force_keeps_tiny_png_and_sidecar_if_jxl_would_grow() -> Result<()> {
+    require_tools(&["cjxl", "djxl", "jxlinfo", "exiftool", "magick"])?;
+    let dir = tempfile::tempdir()?;
+    let src = dir.path().join("tiny.png");
+    let xmp = src.with_extension("xmp");
+    image::RgbImage::from_pixel(16, 16, image::Rgb([12, 34, 56])).save(&src)?;
+    fs::write(&xmp, MATRIX_XMP)?;
+    let before = fs::read(&src)?;
+    let out = dir.path().join("output");
+    fs::create_dir_all(&out)?;
+    let mut options = ConvertOptions {
+        output_dir: Some(out.clone()),
+        child_threads: 1,
+        ..ConvertOptions::default()
+    };
+    options.flags.set(ConvertFlags::FORCE, true);
+    options.flags.set(ConvertFlags::ULTIMATE, true);
+    let result = convert_to_jxl(&src, &options, 0.0, None)?;
+    ensure!(
+        result.skipped && result.skip_reason.as_deref() == Some("size_increase"),
+        "unexpected size verdict: {}",
+        result.message
+    );
+    ensure!(fs::read(&src)? == before && fs::read(&xmp)? == MATRIX_XMP);
+    // An explicit output directory receives a preservation copy. The XMP
+    // packet can be merged into the copy or kept alongside it.
+    let preserved = out.join("tiny.png");
+    ensure!(image::open(&preserved)?.to_rgba16() == image::open(&src)?.to_rgba16());
+    let marker = b"production-matrix";
+    ensure!(
+        fs::read(&preserved)?
+            .windows(marker.len())
+            .any(|data| data == marker)
+            || fs::read(preserved.with_extension("xmp"))? == MATRIX_XMP
+    );
+    for entry in fs::read_dir(&out)? {
+        let path = entry?.path();
+        ensure!(path == preserved || path == preserved.with_extension("xmp"));
     }
+    Ok(())
+}
+
+#[test]
+fn lossless_static_to_jxl_matrix_is_pixel_exact_and_preserves_xmp() -> Result<()> {
+    require_tools(&[
+        "cjxl", "djxl", "jxlinfo", "exiftool", "magick", "avifenc", "avifdec",
+    ])?;
 
     let root = tempfile::tempdir()?;
     for (source, format) in create_lossless_raster_fixtures(root.path())? {
@@ -1821,15 +1801,9 @@ fn lossless_static_to_jxl_matrix_is_pixel_exact_and_preserves_xmp() -> Result<()
 
 #[test]
 fn hdr_avif_without_clli_to_jxl_preserves_pq() -> Result<()> {
-    if let Some(tool) = [
+    require_tools(&[
         "avifenc", "avifdec", "cjxl", "djxl", "jxlinfo", "exiftool", "magick",
-    ]
-    .into_iter()
-    .find(|tool| !tool_available(tool))
-    {
-        eprintln!("Skipping HDR AVIF no-CLLI JXL regression: {tool} is unavailable");
-        return Ok(());
-    }
+    ])?;
 
     let root = tempfile::tempdir()?;
     for (stem, alpha) in [("pattern-rgb-hdr", false), ("pattern-rgba-hdr", true)] {
@@ -1842,13 +1816,7 @@ fn hdr_avif_without_clli_to_jxl_preserves_pq() -> Result<()> {
 
 #[test]
 fn avif_clli_to_jxl_fails_closed_without_source_or_sidecar_mutation() -> Result<()> {
-    if let Some(tool) = ["avifenc", "avifdec", "cjxl", "djxl", "exiftool", "magick"]
-        .into_iter()
-        .find(|tool| !tool_available(tool))
-    {
-        eprintln!("Skipping AVIF CLLI fail-closed regression: {tool} is unavailable");
-        return Ok(());
-    }
+    require_tools(&["avifenc", "avifdec", "cjxl", "djxl", "exiftool", "magick"])?;
 
     let root = tempfile::tempdir()?;
     let input = root.path().join("input");
@@ -1938,7 +1906,10 @@ fn synthetic_animated_webp() -> Result<Vec<u8>> {
         payload[12] = u8::try_from(duration_ms & 0xff).context("duration low byte")?;
         payload[13] = u8::try_from((duration_ms >> 8) & 0xff).context("duration middle byte")?;
         payload[14] = u8::try_from((duration_ms >> 16) & 0xff).context("duration high byte")?;
-        payload.extend_from_slice(b"VP8L\x00\x00\x00\x00");
+        // Complete 1x1 lossless frame. A VP8L label alone is not compression evidence.
+        payload.extend_from_slice(
+            b"VP8L\x11\0\0\0/\0\0\0\0\x07\xd0\xa8\xc6\x34\xae\xff\x81\x88\xe8\x7f\0\0",
+        );
         let size = u32::try_from(payload.len()).context("synthetic WebP payload fits u32")?;
         let mut chunk = b"ANMF".to_vec();
         chunk.extend_from_slice(&size.to_le_bytes());
@@ -2061,6 +2032,7 @@ fn tier2_cleanup_prunes_only_verified_source_directories() -> Result<()> {
         quarantined: false,
         photos_uuid: Some("uuid".to_string()),
         library_blake3: None,
+        mov_stream_copy: false,
         xmp_sidecar_blake3: None,
         gif_source_quarantine_blake3: None,
         gif_photos_quarantine_blake3: None,
@@ -2079,14 +2051,6 @@ fn tier2_cleanup_prunes_only_verified_source_directories() -> Result<()> {
 
 #[test]
 fn generated_static_and_animated_inputs_keep_domain_boundaries() -> Result<()> {
-    if !tool_available("magick") {
-        eprintln!("Skipping generated image-domain matrix: magick is unavailable");
-        return Ok(());
-    }
-    if !magick_supports_format("GIF") {
-        eprintln!("Skipping generated image-domain matrix: GIF delegate is unavailable");
-        return Ok(());
-    }
     let root = tempfile::tempdir()?;
     let png = root.path().join("still.png");
     run_status(

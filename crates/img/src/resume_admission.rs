@@ -16,11 +16,15 @@ pub(super) enum SettingsError {
     Unknown,
     Changed(String),
     ToolModeChanged { saved_pinned: bool },
+    CleanupChanged,
+    DestinationChanged,
 }
 
 impl std::fmt::Display for SettingsError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::CleanupChanged => formatter.write_str("MFB_RESUME_CLEANUP_CONFLICT: saved task has a different source-cleanup choice; sources retained"),
+            Self::DestinationChanged => formatter.write_str("MFB_RESUME_DESTINATION_CONFLICT: saved task has a different destination; sources retained"),
             Self::Unknown => formatter.write_str(
                 "MFB_RESUME_CONFIG_UNKNOWN: saved fast-img task has no processing-settings identity; its outputs and recovery evidence were retained. Use --no-resume for an isolated new task instead of assigning current settings to old results",
             ),
@@ -62,6 +66,8 @@ impl Blocked {
             .chain()
             .find_map(|cause| cause.downcast_ref::<SettingsError>())
         {
+            Some(SettingsError::CleanupChanged) => "resume_cleanup_changed",
+            Some(SettingsError::DestinationChanged) => "resume_destination_changed",
             Some(SettingsError::Unknown) => "resume_config_unknown",
             Some(SettingsError::Changed(_)) => "resume_config_changed",
             Some(SettingsError::ToolModeChanged { .. }) => "resume_tool_mode_changed",

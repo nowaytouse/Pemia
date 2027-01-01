@@ -443,6 +443,16 @@ impl FfmpegBuilder {
         Ok(String::from_utf8_lossy(&output.stdout).to_string())
     }
 
+    // Only the name column identifies the encoder. Descriptions can mention other codecs.
+    pub(crate) fn video_encoder_names(listing: &str) -> impl Iterator<Item = &str> {
+        listing.lines().filter_map(|line| {
+            let mut columns = line.split_ascii_whitespace();
+            let flags = columns.next()?;
+            let name = columns.next()?;
+            (flags.starts_with('V') && name != "=").then_some(name)
+        })
+    }
+
     /// List available `FFmpeg` demuxers.
     ///
     /// # Errors
@@ -586,7 +596,7 @@ impl ToolBuilder for FfmpegBuilder {
                 cmd.arg("-");
             }
             Some(output) => {
-                cmd.arg(crate::safe_path_arg(output).as_ref());
+                cmd.arg(crate::safe_path_arg(output));
             }
         }
 
@@ -717,8 +727,12 @@ impl ToolBuilder for FfprobeBuilder {
 
     /// Construct the `std::process::Command`.
     fn build(&self) -> Command {
-        let mut cmd = self.get_resolved_command();
+        self.build_command(self.get_resolved_command())
+    }
+}
 
+impl FfprobeBuilder {
+    pub(crate) fn build_command(&self, mut cmd: Command) -> Command {
         if self.flags.output.show_streams {
             cmd.arg(constants::FFPROBE_ARG_SHOW_STREAMS);
         }
@@ -772,7 +786,7 @@ impl ToolBuilder for FfprobeBuilder {
         }
 
         if let Some(input) = &self.input {
-            cmd.arg("--").arg(crate::safe_path_arg(input).as_ref());
+            cmd.arg("--").arg(crate::safe_path_arg(input));
         }
 
         cmd
@@ -784,6 +798,15 @@ mod tests {
     use super::FfmpegBuilder;
     use crate::builder_base::ToolBuilder;
     use std::path::Path;
+
+    #[test]
+    fn video_encoder_names_exclude_legends_descriptions_and_audio() {
+        let listing = " V..... = Video\n V....D libx264rgb libx264 RGB\n A..... libx265\n  V..... hevc_videotoolbox HEVC\n";
+        assert_eq!(
+            FfmpegBuilder::video_encoder_names(listing).collect::<Vec<_>>(),
+            ["libx264rgb", "hevc_videotoolbox"]
+        );
+    }
 
     #[test]
     fn input_format_is_emitted_before_input_paths() {

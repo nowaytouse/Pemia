@@ -13,9 +13,13 @@ use crate::runtime_config::CachePolicy;
 
 mod state_location;
 pub use state_location::{
-    FormalStateMigrationReceipt, FormalStateRecoveryPreview, FormalStateRecoveryReceipt,
-    formal_store_path_at, inspect_formal_state_recovery, migrate_formal_state_location,
-    restore_formal_state_snapshot_to, verify_formal_store_connection,
+    CoreBackupOrigin, CoreFileIdentityMismatch, FormalStateMigrationReceipt,
+    FormalStateOriginRepairReceipt, FormalStateOriginRepairSnapshot, FormalStateRecoveryPreview,
+    FormalStateRecoveryReceipt, MissingCoreDatabase, check_core_backup_origin,
+    formal_store_path_at, inspect_formal_state_recovery, is_core_root_receipt_name,
+    migrate_formal_state_location, recover_formal_state, repair_formal_state_origin,
+    restore_formal_state_snapshot_to, snapshot_formal_state_for_origin_repair,
+    verify_formal_store_connection,
 };
 
 /// Copy one committed SQLite snapshot, including explicit and implicit row identities.
@@ -56,7 +60,16 @@ pub fn copy_sqlite_snapshot(source: &Connection, destination: &mut Connection) -
     Ok(())
 }
 
-pub const STORE_SCHEMA_VERSION: i32 = 17;
+pub const STORE_SCHEMA_VERSION: i32 = 18;
+pub(super) const FAST_IMG_FINAL_DECODE_SCHEMA_VERSION: i32 = 18;
+const FAST_IMG_FINAL_DECODE_SCHEMA: &str = "CREATE TABLE fast_img_final_jpeg_decode (
+        ordinal INTEGER PRIMARY KEY,
+        task_key TEXT NOT NULL REFERENCES fast_img_tasks(task_key) ON DELETE RESTRICT,
+        source_rel TEXT NOT NULL,
+        receipt_key BLOB NOT NULL CHECK(length(receipt_key) = 32),
+        payload BLOB NOT NULL CHECK(length(payload) BETWEEN 1 AND 32768),
+        UNIQUE(task_key,source_rel,receipt_key)
+    ) STRICT";
 pub(super) const FAST_IMG_GIF_QUARANTINE_SCHEMA_VERSION: i32 = 17;
 pub const FAST_IMG_PUBLICATION_SCHEMA_VERSION: i32 = 16;
 pub const FAST_IMG_PRIMARY_RESULT_SCHEMA_VERSION: i32 = 15;
@@ -661,11 +674,18 @@ impl StorePathBinding {
 static STORE_PATH_BINDING: Mutex<Option<StorePathBinding>> = Mutex::new(None);
 static CACHE_PATH_BINDING: Mutex<Option<StorePathBinding>> = Mutex::new(None);
 
-fn open_bound_store(path: &Path, write: bool) -> Result<Option<Connection>> {
-    open_bound_database(path, write, false)
+#[derive(Clone, Copy)]
+enum StoreOpenMode {
+    Inspect,
+    WriteExisting,
+    WriteOrCreate,
 }
 
-fn open_bound_database(path: &Path, write: bool, cache: bool) -> Result<Option<Connection>> {
+fn open_bound_database(
+    path: &Path,
+    mode: StoreOpenMode,
+    cache: bool,
+) -> Result<Option<Connection>> {
     let operation = |binding: &mut Option<StorePathBinding>| {
         if binding.is_none() {
             *binding = Some(StorePathBinding::new(path)?);
@@ -677,7 +697,10 @@ fn open_bound_database(path: &Path, write: bool, cache: bool) -> Result<Option<C
             bound.path == path,
             "formal store path changed after binding"
         );
-        bound.open(write, write)
+        bound.open(
+            !matches!(mode, StoreOpenMode::Inspect),
+            matches!(mode, StoreOpenMode::WriteOrCreate),
+        )
     };
     #[cfg(test)]
     if TEST_STORE_PATH.with(|path| path.borrow().is_some()) {
@@ -1264,6 +1287,11 @@ fn validate_fast_img_state_schema(conn: &Connection, version: i32) -> Result<()>
             FAST_IMG_PUBLICATION_SCHEMA_VERSION,
             FAST_IMG_PUBLICATION_SCHEMA,
         ),
+        (
+            "fast_img_final_jpeg_decode",
+            FAST_IMG_FINAL_DECODE_SCHEMA_VERSION,
+            FAST_IMG_FINAL_DECODE_SCHEMA,
+        ),
     ] {
         let cleanup_sql: Option<String> = conn
             .query_row(
@@ -1626,23 +1654,35 @@ fn init_schema(conn: &mut Connection) -> Result<()> {
             "UPDATE store_metadata SET value=?1 WHERE key='schema_version'",
             [FAST_IMG_GIF_QUARANTINE_SCHEMA_VERSION],
         )?;
+        version = FAST_IMG_GIF_QUARANTINE_SCHEMA_VERSION;
+    }
+    if version == FAST_IMG_GIF_QUARANTINE_SCHEMA_VERSION {
+        tx.execute_batch(FAST_IMG_FINAL_DECODE_SCHEMA)?;
+        tx.execute(
+            "UPDATE store_metadata SET value=?1 WHERE key='schema_version'",
+            [FAST_IMG_FINAL_DECODE_SCHEMA_VERSION],
+        )?;
     }
     validate_current_store_schema(&tx)?;
     tx.commit()
         .context("Failed to commit SQLite schema transaction")
 }
 
-fn store_location(write: bool) -> Result<(PathBuf, Option<i64>)> {
+fn store_location(write: bool) -> Result<state_location::StoreLocation> {
     #[cfg(test)]
     if let Some(path) = TEST_STORE_PATH.with(|p| p.borrow().clone()) {
-        return Ok((path, None));
+        return Ok(state_location::StoreLocation {
+            path,
+            relocation_id: None,
+            origin: None,
+        });
     }
     let root = if write {
         crate::process_lock::get_mfb_root()?
     } else {
         crate::process_lock::inspect_mfb_root_path()?
     };
-    state_location::resolve(&root)
+    state_location::resolve(&root, write)
 }
 
 /// Resolve the same formal store path without creating its root or storage.
@@ -1650,24 +1690,56 @@ fn store_location(write: bool) -> Result<(PathBuf, Option<i64>)> {
 /// # Errors
 /// Rejects an invalid, replaced or unavailable formal application root.
 pub(crate) fn store_path_current_for_read() -> Result<PathBuf> {
-    Ok(store_location(false)?.0)
+    Ok(store_location(false)?.path)
+}
+
+fn open_formal_location(
+    location: &state_location::StoreLocation,
+    write: bool,
+) -> Result<Option<Connection>> {
+    let path = &location.path;
+    let required = location.relocation_id.is_some()
+        || location
+            .origin
+            .as_ref()
+            .is_some_and(|origin| origin.require_existing);
+    if write
+        && let Some(parent) = path
+            .parent()
+            .filter(|p| p.file_name().is_some_and(|name| name == "state"))
+    {
+        if required {
+            state_location::require_private_state_directory(parent)?;
+        } else {
+            state_location::create_private_state_directory(parent)?;
+        }
+    }
+    let mode = if !write {
+        StoreOpenMode::Inspect
+    } else if required {
+        StoreOpenMode::WriteExisting
+    } else {
+        StoreOpenMode::WriteOrCreate
+    };
+    let connection = open_bound_database(path, mode, false)?;
+    anyhow::ensure!(connection.is_some() || !required, MissingCoreDatabase);
+    if let Some(conn) = &connection {
+        state_location::validate_opened(conn, location.relocation_id)?;
+        if let Some(origin) = &location.origin {
+            origin.verify(path, conn)?;
+        }
+    }
+    Ok(connection)
 }
 
 fn open_connection() -> Result<Connection> {
-    let (path, id) = store_location(true)?;
-    if path
-        .parent()
-        .and_then(Path::file_name)
-        .is_some_and(|name| name == "state")
-    {
-        state_location::create_private_state_directory(
-            path.parent().context("Core state location has no parent")?,
-        )?;
-    }
-    let mut conn = open_bound_store(&path, true)?
+    let location = store_location(true)?;
+    let mut conn = open_formal_location(&location, true)?
         .context("formal writer did not open its selected database")?;
-    state_location::validate_opened(&conn, id)?;
     init_schema(&mut conn)?;
+    if let Some(origin) = &location.origin {
+        origin.register(&location.path, &mut conn)?;
+    }
     Ok(conn)
 }
 
@@ -1676,12 +1748,7 @@ fn open_connection() -> Result<Connection> {
 /// An existing file with an unknown schema is returned for strict validation;
 /// it is never converted into `None` or repaired here.
 pub(crate) fn open_store_readonly() -> Result<Option<Connection>> {
-    let (path, id) = store_location(false)?;
-    let connection = open_bound_store(&path, false)?;
-    if let Some(conn) = &connection {
-        state_location::validate_opened(conn, id)?;
-    }
-    Ok(connection)
+    open_formal_location(&store_location(false)?, false)
 }
 
 const CACHE_OBJECTS: [(&str, &str); 4] = [
@@ -1785,8 +1852,8 @@ pub(crate) fn open_cache_store_connection() -> Result<Connection> {
             .join("cache")
             .join(CACHE_STORE_FILE_NAME),
     };
-    let mut conn =
-        open_bound_database(&path, true, true)?.context("Cannot open rebuildable cache")?;
+    let mut conn = open_bound_database(&path, StoreOpenMode::WriteOrCreate, true)?
+        .context("Cannot open rebuildable cache")?;
     let present = {
         let snapshot = conn.transaction()?;
         cache_schema_exists(&snapshot)?
@@ -1934,16 +2001,7 @@ fn preview_path_tree_at(
     let now = clock()?;
     anyhow::ensure!(now >= 0, "cache pruning preview clock is before UNIX epoch");
     let cutoff = now.saturating_sub(i64::try_from(policy.path_tree_ttl_seconds)?);
-    let invalid: i64 = snapshot.query_row(
-        "SELECT COUNT(*) FROM blob_store WHERE namespace = ?1 AND
-         (typeof(cache_key) != 'text' OR typeof(updated_at) != 'integer' OR typeof(payload) != 'blob')",
-        [NS_PATH_TREE],
-        |row| row.get(0),
-    )?;
-    anyhow::ensure!(
-        invalid == 0,
-        "cache pruning preview found malformed path-tree rows; database retained"
-    );
+    validate_path_tree_pruning_rows(snapshot)?;
     let counts = snapshot.query_row(
         "WITH records AS (
              SELECT cache_key, updated_at, length(payload) AS payload_bytes,
@@ -2053,7 +2111,10 @@ fn prune_path_tree_at(
     policy.validate()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     cache_pruning_schema(&tx, true)?;
-    let expired_rows = expire_path_trees(&tx, policy, clock()?)?;
+    validate_path_tree_pruning_rows(&tx)?;
+    let now = clock()?;
+    anyhow::ensure!(now >= 0, "cache pruning clock is before UNIX epoch");
+    let expired_rows = expire_path_trees(&tx, policy, now)?;
     let evicted_rows = evict_path_trees(&tx, None, i64::try_from(policy.path_tree_max_bytes)?)?;
     tx.commit()?;
     Ok(CachePruneResult {
@@ -2062,16 +2123,33 @@ fn prune_path_tree_at(
     })
 }
 
+fn validate_path_tree_pruning_rows(conn: &Connection) -> Result<()> {
+    let invalid: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM blob_store WHERE namespace = ?1 AND
+         (typeof(cache_key) != 'text' OR typeof(updated_at) != 'integer' OR typeof(payload) != 'blob')",
+        [NS_PATH_TREE],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        invalid == 0,
+        "cache pruning found malformed path-tree rows; database retained"
+    );
+    Ok(())
+}
+
 fn expire_path_trees(conn: &Connection, policy: CachePolicy, now: i64) -> Result<u64> {
     let cutoff = now.saturating_sub(i64::try_from(policy.path_tree_ttl_seconds)?);
     rows_affected_u64(conn.execute(
-        "DELETE FROM blob_store WHERE namespace = ?1 AND (updated_at <= ?2 OR updated_at > ?3)",
+        "DELETE FROM blob_store WHERE namespace = ?1
+         AND typeof(cache_key)='text' AND typeof(updated_at)='integer' AND typeof(payload)='blob'
+         AND (updated_at <= ?2 OR updated_at > ?3)",
         params![NS_PATH_TREE, cutoff, now],
     )?)
 }
 
 fn evict_path_trees(conn: &Connection, reserved_key: Option<&str>, budget: i64) -> Result<u64> {
     // Retain the newest prefix using lengths only; an admitted payload can reserve space.
+    // Malformed rows stay outside the eviction budget until maintenance can report them.
     rows_affected_u64(conn.execute(
         "DELETE FROM blob_store WHERE namespace = ?1 AND cache_key IN (
              SELECT cache_key FROM (
@@ -2079,6 +2157,7 @@ fn evict_path_trees(conn: &Connection, reserved_key: Option<&str>, budget: i64) 
                      ORDER BY updated_at DESC, cache_key DESC ROWS UNBOUNDED PRECEDING
                  ) AS retained_bytes
                  FROM blob_store WHERE namespace = ?1 AND (?2 IS NULL OR cache_key != ?2)
+                   AND typeof(cache_key)='text' AND typeof(updated_at)='integer' AND typeof(payload)='blob'
              ) WHERE retained_bytes > ?3
          )",
         params![NS_PATH_TREE, reserved_key, budget],
@@ -2294,7 +2373,18 @@ fn path_tree_put(
         "path_tree cache not saved: payload {payload_bytes} bytes exceeds cache.path_tree_max_bytes={max_bytes}; existing cache retained"
     );
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let malformed_target: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM blob_store WHERE namespace=?1 AND cache_key=?2
+         AND (typeof(cache_key)!='text' OR typeof(updated_at)!='integer' OR typeof(payload)!='blob'))",
+        params![NS_PATH_TREE, cache_key],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        !malformed_target,
+        "path_tree cache target is malformed; database retained"
+    );
     let now = clock()?;
+    anyhow::ensure!(now >= 0, "cache pruning clock is before UNIX epoch");
     let expired = expire_path_trees(&tx, policy, now)?;
     upsert_blob(
         &tx,
@@ -2933,6 +3023,64 @@ mod tests {
             0
         );
         snapshot.commit()?;
+        Ok(())
+    }
+
+    #[test]
+    fn pruning_rejects_malformed_rows_without_deleting_other_state() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut conn = Connection::open(directory.path().join(STORE_FILE_NAME))?;
+        init_schema(&mut conn)?;
+        upsert_blob(&conn, NS_PATH_TREE, "malformed", 3, None, b"keep", 1)?;
+        upsert_blob(&conn, NS_PATH_TREE, "expired", 3, None, b"expired", 1)?;
+        upsert_blob(&conn, NS_CHECKPOINT, "protected", 2, None, b"protected", 1)?;
+        assert!(prune_path_tree_at(&mut conn, CachePolicy::default(), || Ok(-1)).is_err());
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM blob_store", [], |row| row
+                .get::<_, i64>(0))?,
+            3
+        );
+        conn.execute(
+            "UPDATE blob_store SET updated_at='not an integer' WHERE namespace=?1 AND cache_key='malformed'",
+            [NS_PATH_TREE],
+        )?;
+        assert!(prune_path_tree_at(&mut conn, CachePolicy::default(), || Ok(100)).is_err());
+        assert!(
+            path_tree_put(
+                &mut conn,
+                "malformed",
+                3,
+                None,
+                b"replacement",
+                CachePolicy::default(),
+                || Ok(100)
+            )
+            .is_err()
+        );
+        path_tree_put(
+            &mut conn,
+            "new",
+            3,
+            None,
+            b"new",
+            CachePolicy::default(),
+            || Ok(100),
+        )?;
+        let rows: Vec<(String, String)> = conn
+            .prepare("SELECT namespace, cache_key FROM blob_store ORDER BY namespace, cache_key")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(rows.len(), 4);
+        assert!(rows.contains(&(NS_CHECKPOINT.to_owned(), "protected".to_owned())));
+        assert!(rows.contains(&(NS_PATH_TREE.to_owned(), "expired".to_owned())));
+        assert!(rows.contains(&(NS_PATH_TREE.to_owned(), "malformed".to_owned())));
+        assert!(rows.contains(&(NS_PATH_TREE.to_owned(), "new".to_owned())));
+        let original: (String, Vec<u8>) = conn.query_row(
+            "SELECT updated_at, payload FROM blob_store WHERE namespace=?1 AND cache_key='malformed'",
+            [NS_PATH_TREE],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(original, ("not an integer".to_owned(), b"keep".to_vec()));
         Ok(())
     }
 
@@ -3581,7 +3729,8 @@ mod tests {
         let conn = open_connection()?;
         seed_fast_img_schema_rows(&conn)?;
         conn.execute_batch(
-            "ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_photos_quarantine_blake3;
+            "DROP TABLE fast_img_final_jpeg_decode;
+             ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_photos_quarantine_blake3;
              ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_source_quarantine_blake3;
              DROP TABLE fast_img_pending_publications;
              DROP TABLE fast_img_primary_results;
@@ -3641,7 +3790,8 @@ mod tests {
         let conn = open_connection()?;
         seed_fast_img_schema_rows(&conn)?;
         conn.execute_batch(
-            "ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_photos_quarantine_blake3;
+            "DROP TABLE fast_img_final_jpeg_decode;
+             ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_photos_quarantine_blake3;
              ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_source_quarantine_blake3;
              DROP TABLE fast_img_pending_publications;
              DROP TABLE fast_img_primary_results;
@@ -3701,6 +3851,7 @@ mod tests {
         seed_fast_img_schema_rows(&conn)?;
         conn.execute_batch(
             "INSERT INTO fast_img_jpeg_execution VALUES('task','one.jpg',zeroblob(32),x'42',zeroblob(32));
+             DROP TABLE fast_img_final_jpeg_decode;
              ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_photos_quarantine_blake3;
              ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_source_quarantine_blake3;
              DROP TABLE fast_img_pending_publications;
@@ -3755,7 +3906,8 @@ mod tests {
         let conn = open_connection()?;
         seed_fast_img_schema_rows(&conn)?;
         conn.execute_batch(
-            "ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_photos_quarantine_blake3;
+            "DROP TABLE fast_img_final_jpeg_decode;
+             ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_photos_quarantine_blake3;
              ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_source_quarantine_blake3;
              DROP TABLE fast_img_pending_publications;
              DROP TABLE fast_img_primary_results;
@@ -3813,7 +3965,8 @@ mod tests {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         conn.execute_batch(
-            "ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_photos_quarantine_blake3;
+            "DROP TABLE fast_img_final_jpeg_decode;
+             ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_photos_quarantine_blake3;
              ALTER TABLE fast_img_photos_receipts DROP COLUMN gif_source_quarantine_blake3;
              DROP TABLE fast_img_pending_publications;
              DROP TABLE fast_img_primary_results;
@@ -4428,6 +4581,120 @@ mod tests {
                 Some(b"resume-state".to_vec())
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cold_processes_preserve_initialized_core_authority() -> Result<()> {
+        use std::process::{Command, Stdio};
+        const ACTION: &str = "MFB_TEST_COLD_CORE_STEP";
+        if let Some(step) = std::env::var_os(ACTION) {
+            let root = crate::process_lock::inspect_mfb_root_path()?;
+            let path = root.join("state").join(STORE_FILE_NAME);
+            let lookup = || crate::fast_img_store::is_reserved(&root.join("synthetic-output"));
+            match step.to_str().context("invalid test step")? {
+                "empty" => {
+                    assert!(!lookup()?);
+                    assert!(!path.exists());
+                }
+                "missing" => {
+                    assert!(lookup().is_err());
+                    assert!(formal_store_path_at(&root).is_err());
+                    assert!(blob_get(NS_CHECKPOINT, "original", 1).is_err());
+                    assert!(blob_put(NS_CHECKPOINT, "new", 1, None, b"new").is_err());
+                    assert!(!path.exists());
+                }
+                "race" => {
+                    let location = store_location(false)?;
+                    let held = root.join("held");
+                    std::fs::rename(&path, &held)?;
+                    for write in [false, true] {
+                        assert!(open_formal_location(&location, write).is_err());
+                        assert!(!path.exists());
+                    }
+                    std::fs::rename(held, path)?;
+                }
+                "legacy" => {
+                    assert_eq!(
+                        blob_get(NS_CHECKPOINT, "legacy", 7)?.as_deref(),
+                        Some(&b"resume-state"[..])
+                    );
+                    assert!(!path.exists());
+                }
+                "reopened" => {
+                    for key in ["one", "two", "three", "four"] {
+                        assert_eq!(
+                            blob_get(NS_CHECKPOINT, key, 1)?.as_deref(),
+                            Some(key.as_bytes())
+                        );
+                    }
+                }
+                key => blob_put(NS_CHECKPOINT, key, 1, None, key.as_bytes())?,
+            }
+            return Ok(());
+        }
+        let new = tempfile::tempdir()?;
+        let root = new.path().canonicalize()?;
+        let child = |root: &Path, action: &str| -> Result<std::process::Child> {
+            let test = std::thread::current();
+            Ok(Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    test.name().context("test name missing")?,
+                    "--nocapture",
+                ])
+                .env(ACTION, action)
+                .env(crate::constants::ENV_MFB_HOME_ROOT, root)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?)
+        };
+        let check = |child: std::process::Child| -> Result<()> {
+            let output = child.wait_with_output()?;
+            anyhow::ensure!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "cold Core probe failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(())
+        };
+        check(child(&root, "empty")?)?;
+        assert!(std::fs::read_dir(&root)?.next().is_none());
+        let concurrent = ["one", "two", "three", "four"]
+            .map(|key| child(&root, key))
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        for process in concurrent {
+            check(process)?;
+        }
+        check(child(&root, "race")?)?;
+        let path = root.join("state").join(STORE_FILE_NAME);
+        let held = root.join("held");
+        std::fs::rename(&path, &held)?;
+        check(child(&root, "missing")?)?;
+        let saved = Connection::open_with_flags(&held, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let count: u32 = saved.query_row(
+            "SELECT count(*) FROM blob_store WHERE namespace='checkpoint'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(count, 4);
+        drop(saved);
+        std::fs::rename(held, path)?;
+        let receipt = root.join(state_location::INITIAL_AUTHORITY);
+        let evidence = std::fs::read(&receipt)?;
+        std::fs::remove_file(&receipt)?;
+        check(child(&root, "reopened")?)?;
+        assert_eq!(std::fs::read(receipt)?, evidence);
+
+        let legacy = tempfile::tempdir()?;
+        let cache = legacy.path().join("cache");
+        std::fs::create_dir(&cache)?;
+        seed_v1_store(&cache.join(STORE_FILE_NAME), NS_PATH_TREE);
+        check(child(legacy.path(), "legacy")?)?;
+        std::fs::rename(cache.join(STORE_FILE_NAME), legacy.path().join("v1-held"))?;
+        check(child(legacy.path(), "missing")?)?;
         Ok(())
     }
 

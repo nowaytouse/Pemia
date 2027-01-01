@@ -30,7 +30,7 @@
 use crate::Rational;
 use crate::constants::MIN_OUTPUT_SIZE_BEFORE_DELETE_IMAGE;
 use crate::conversion_types::SelectedCodec;
-use crate::ffprobe::probe_video;
+use crate::ffprobe::probe_dimensions;
 use crate::metadata::preserve;
 use crate::modern_ui::{colors, symbols};
 use crate::quality_matcher::is_apple_native_format;
@@ -551,7 +551,7 @@ impl TaskResult {
     fn copy_original_for_fallback(
         input: &Path,
         options: &ConvertOptions,
-        _phase: &str,
+        outcome: Outcome,
     ) -> anyhow::Result<Option<PathBuf>> {
         if options.should_copy_original_on_skip(input) {
             crate::smart_file_copier::copy_on_skip_or_fail(
@@ -564,18 +564,24 @@ impl TaskResult {
                 crate::infra::static_logs::messages::MSG_CONVERSION_FALLBACK_FAIL
                     .replace("{}", &input.display().to_string())
             })
+        } else if outcome == Outcome::Skipped
+            && options.output_dir.is_some()
+            && !options.in_place()
+            && std::env::var_os("PEMIA_ADVANCED_PHOTOS").is_none()
+        {
+            // Apple compatibility restricts conversion and Photos admission. A local
+            // output tree still needs the rejected original and its exact sidecars.
+            crate::smart_file_copier::copy_original_on_skip(
+                input,
+                options.output_dir.as_deref(),
+                options.base_dir.as_deref(),
+            )
         } else {
             crate::media_conversion_gate::apple_compat_fallback_audit(
                 "apple_compat_no_copy_on_skip",
                 input,
-                "not copying original on skip; using slower re-encode",
+                "incompatible original retained at source",
             );
-            if options.verbose() {
-                crate::log_hint!(
-                    crate::infra::static_logs::messages::LABEL_CONVERSION,
-                    crate::infra::static_logs::messages::APPLE_COMPAT_NOT_COPYING_DETAILED
-                );
-            }
             Ok(None)
         }
     }
@@ -824,7 +830,7 @@ impl TaskResult {
                     .replace("{}", &input.display().to_string())
             })?
             .len();
-        let copied_dest = Self::copy_original_for_fallback(input, options, "skip")?;
+        let copied_dest = Self::copy_original_for_fallback(input, options, Outcome::Skipped)?;
         let copied_size = copied_dest
             .as_ref()
             .map(|p| {
@@ -895,7 +901,7 @@ impl TaskResult {
                     .replace("{}", &input.display().to_string())
             })?
             .len();
-        let copied_dest = Self::copy_original_for_fallback(input, options, "failure")?;
+        let copied_dest = Self::copy_original_for_fallback(input, options, Outcome::Failed)?;
         let copied_size = copied_dest
             .as_ref()
             .map(|p| {
@@ -1153,6 +1159,10 @@ bitflags::bitflags! {
         const ARCHIVE = 1 << 15;
         const JXL_FIXED_FEATURES = 1 << 16;
         const AVIF_PROGRESSIVE = 1 << 17;
+        /// The Fast IMG publication journal delivers AAE beside the final media.
+        const DEFER_AAE_PUBLICATION = 1 << 18;
+        /// Advanced IMG ranks and accepts conversions by encoded media bytes.
+        const IMAGE_PAYLOAD_ONLY = 1 << 19;
     }
 }
 
@@ -1225,15 +1235,14 @@ impl ConvertOptions {
         self.flags.contains(ConvertFlags::ALLOW_SIZE_TOLERANCE)
     }
 
-    /// Honours [`crate::media_conversion_gate::effective_allow_size_tolerance`]
-    /// (strict layer may veto).
+    /// Resolve the explicitly requested size-growth policy.
     #[must_use]
-    pub fn effective_allow_size_tolerance(&self) -> bool {
+    pub const fn effective_allow_size_tolerance(&self) -> bool {
         crate::media_conversion_gate::effective_allow_size_tolerance(self.allow_size_tolerance())
     }
 
     #[must_use]
-    pub fn effective_size_tolerance_bytes(&self) -> u64 {
+    pub const fn effective_size_tolerance_bytes(&self) -> u64 {
         if self.effective_allow_size_tolerance() {
             self.size_tolerance_bytes
         } else {
@@ -1242,7 +1251,7 @@ impl ConvertOptions {
     }
 
     #[must_use]
-    pub fn effective_size_policy(&self) -> crate::exploration_policy::SizePolicy {
+    pub const fn effective_size_policy(&self) -> crate::exploration_policy::SizePolicy {
         crate::exploration_policy::SizePolicy::strict_or_allow_growth(
             self.effective_allow_size_tolerance(),
             self.size_tolerance_bytes,
@@ -1311,7 +1320,16 @@ impl ConvertOptions {
 
     #[must_use]
     pub const fn should_delete_original(&self) -> bool {
-        self.delete_original() || self.in_place()
+        self.delete_original()
+    }
+
+    fn deliver_aae_before_cleanup(&self, input: &Path, output: &Path) -> std::io::Result<()> {
+        if !self.flags.contains(ConvertFlags::DEFER_AAE_PUBLICATION)
+            || self.should_delete_original()
+        {
+            crate::metadata::handle_aae_sidecar(input, output)?;
+        }
+        Ok(())
     }
 
     /// Determine the flag mode from options.
@@ -1377,7 +1395,7 @@ pub fn determine_output_path(
     if input_canonical == output_canonical || input == output {
         return Err(format!(
             "Input and output paths are identical: {}\nTip: use --output/-o for a different \
-             output dir, or --in-place to replace in place (deletes original)",
+             output directory",
             input.display()
         ));
     }
@@ -1416,7 +1434,8 @@ pub fn determine_output_path_with_base(
                 input,
                 Some(base_dir),
                 Some(dir),
-            );
+            )
+            .map_err(|error| error.to_string())?;
             fs::create_dir_all(&out_subdir).map_err(|e| {
                 format!(
                     "Failed to create output directory {}: {}",
@@ -1440,7 +1459,7 @@ pub fn determine_output_path_with_base(
     if input_canonical == output_canonical || input == output {
         return Err(format!(
             "Input and output paths are identical: {}\nTip: use --output/-o for a different \
-             output dir, or --in-place to replace in place (deletes original)",
+             output directory",
             input.display()
         ));
     }
@@ -1543,16 +1562,23 @@ pub fn finalize_task(
 
     // Metadata already preserved by commit_temp_to_output_with_metadata
     // (includes EXIF, XMP, xattrs, permissions, and timestamps)
-    crate::metadata::handle_aae_sidecar(input, output)?;
+    options.deliver_aae_before_cleanup(input, output)?;
 
+    if options.should_delete_original() {
+        if output_size > 0 && output_size < MIN_OUTPUT_SIZE_BEFORE_DELETE_IMAGE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                crate::UnifiedError::analysis_error(format!(
+                    "Output too small for source removal ({output_size} < {MIN_OUTPUT_SIZE_BEFORE_DELETE_IMAGE} bytes). Original retained"
+                )),
+            ));
+        }
+        safe_delete_original(input, output, MIN_OUTPUT_SIZE_BEFORE_DELETE_IMAGE)?;
+    }
     mark_as_processed(input);
 
     if format_name.eq_ignore_ascii_case("JXL") {
         crate::progress_mode::jxl_success();
-    }
-
-    if options.should_delete_original() {
-        safe_delete_original(input, output, MIN_OUTPUT_SIZE_BEFORE_DELETE_IMAGE)?;
     }
 
     Ok(TaskResult::success(
@@ -1576,13 +1602,12 @@ pub fn post_conversion_actions(
     options: &ConvertOptions,
 ) -> std::io::Result<()> {
     preserve(input, output)?;
-    crate::metadata::handle_aae_sidecar(input, output)?;
-
-    mark_as_processed(input);
+    options.deliver_aae_before_cleanup(input, output)?;
 
     if options.should_delete_original() {
         safe_delete_original(input, output, MIN_OUTPUT_SIZE_BEFORE_DELETE_IMAGE)?;
     }
+    mark_as_processed(input);
 
     Ok(())
 }
@@ -1727,6 +1752,8 @@ pub fn commit_temp_to_output_preserving_exact_payload_checked(
     original: Option<&Path>,
     accept: impl FnOnce(&Path) -> std::io::Result<bool>,
 ) -> std::io::Result<bool> {
+    #[cfg(windows)]
+    crate::metadata::check_disposable_candidate(temp, output, original)?;
     commit_validated_candidate(temp, output, force, |candidate| {
         prepare_exact_payload_candidate(candidate, original)?;
         accept(candidate)
@@ -1862,6 +1889,28 @@ impl<'a> JpegEffortMetadata<'a> {
         Ok(())
     }
 
+    /// Windows cannot persist a staged gain map or XMP over an open encoder reservation.
+    ///
+    /// # Errors
+    /// Rejects a replaced or aliased candidate before releasing the reserved handle.
+    #[cfg(windows)]
+    pub fn enrich_reserved(&self, reserved: tempfile::NamedTempFile) -> std::io::Result<()> {
+        use crate::io_utils::{open_regular_nofollow, windows_file_identity};
+        use std::os::windows::fs::MetadataExt as _;
+
+        let (file, mut name) = reserved.into_parts();
+        // An error must never unlink an unverified entry at this path.
+        name.disable_cleanup(true);
+        let current = open_regular_nofollow(&name)?.metadata()?;
+        if current.number_of_links() != Some(1)
+            || windows_file_identity(&current)? != windows_file_identity(&file.metadata()?)?
+        {
+            return Err(std::io::Error::other("JPEG effort reservation changed"));
+        }
+        drop(file);
+        self.enrich(&name)
+    }
+
     /// Rediscover the live sidecar, including an initially absent or now ambiguous name.
     /// # Errors
     /// Rejects any change in the selected name or bytes before accepting a winner.
@@ -1896,6 +1945,15 @@ fn prepare_reconstructible_jxl_candidate(source: &Path, output: &Path) -> std::i
             "JXL delivery integrity failed before publication",
             output,
         );
+        // A measured image mismatch belongs to this file. Missing proof or I/O stays fatal.
+        if let crate::UnifiedError::ImageAnalysisError(detail) = error {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                crate::UnifiedError::ImageAnalysisError(format!(
+                    "JXL delivery integrity failed before publication: {detail}"
+                )),
+            ));
+        }
         return Err(std::io::Error::other(format!(
             "JXL delivery integrity failed before publication: {error}"
         )));
@@ -1983,16 +2041,35 @@ pub fn commit_temp_to_output_with_metadata_checked(
             "JPEG-reconstructible JXL commit requires its source JPEG",
         ));
     }
+    #[cfg(windows)]
+    crate::metadata::check_disposable_candidate(temp, output, original)?;
     commit_validated_candidate(temp, output, force, |candidate| {
         if preserve_codec_embedded_metadata && let Some(source) = original {
             prepare_reconstructible_jxl_candidate(source, candidate)?;
         } else {
+            #[cfg(unix)]
+            if let Some(source) = original
+                && temp != output
+            {
+                crate::ffprobe::align_staged_presentation(source, candidate)?;
+            }
             prepare_output_metadata(candidate, original, pixel_audit_already_done, false)?;
             if let Some(source) = original {
                 audit_lossless_jxl_samples_for_delivery(source, candidate)?;
             }
         }
-        accept(candidate)
+        if !accept(candidate)? {
+            return Ok(false);
+        }
+        // In-place overlay edits can have a history of their own. The caller
+        // promoting one to a delivery checks it in its acceptance callback.
+        if preserve_codec_embedded_metadata
+            && temp != output
+            && let Some(source) = original
+        {
+            verify_jpeg_delivery_metadata(source, candidate)?;
+        }
+        Ok(true)
     })
 }
 
@@ -2029,10 +2106,12 @@ fn commit_validated_candidate(
         parent,
         ".mfb-delivery-",
         &suffix,
-    )?
-    .into_temp_path();
+    )?;
     if in_place_commit {
-        fs::copy(temp, &staged)?;
+        crate::metadata::stage_payload(temp, &staged)?;
+    }
+    let staged = staged.into_temp_path();
+    if in_place_commit {
         let report = crate::metadata::preserve_filesystem_for_delivery(temp, &staged)?;
         if [report.xattr, report.timestamps]
             .contains(&crate::metadata::MetadataLayerOutcome::PartialAudit)
@@ -2041,8 +2120,7 @@ fn commit_validated_candidate(
                 "In-place candidate filesystem metadata preservation was partial",
             ));
         }
-        crate::metadata::verify_exact_metadata_copy(temp, &staged)
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        crate::metadata::verify_exact_metadata_copy(temp, &staged)?;
     } else {
         crate::io_utils::robust_move(temp, &staged)?;
     }
@@ -2100,9 +2178,9 @@ fn prepare_output_metadata(
         // but we must not treat "source missing" as a partial failure.
         // EACCES/EIO are NOT "missing" — log them so a skipped Spotlight xattr
         // reapply is distinguishable from a genuinely absent source.
-        let src_exists = match std::fs::metadata(src) {
-            Ok(_) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        let src_metadata = match std::fs::metadata(src) {
+            Ok(metadata) => Some(metadata),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
                 crate::log_upstream_error!(
                     "Metadata preservation",
@@ -2119,13 +2197,21 @@ fn prepare_output_metadata(
             }
         };
 
-        // Step 1: Preserve metadata (EXIF, XMP, xattrs, permissions)
-        // This may modify the file (e.g., ExifTool writes EXIF/XMP), which changes
-        // timestamps
-        let metadata_result = if preserve_codec_embedded_metadata {
-            crate::metadata::preserve_filesystem_for_delivery(src, output)
-        } else {
-            crate::metadata::preserve_for_delivery(src, output)
+        let src_exists = src_metadata.is_some();
+        #[cfg(target_os = "macos")]
+        let defer_access = src_metadata
+            .as_ref()
+            .is_some_and(crate::metadata::defer_source_permissions);
+        // Applying read-only source permissions now blocks later Spotlight and XMP writes.
+        let metadata_result = match preserve_codec_embedded_metadata {
+            #[cfg(target_os = "macos")]
+            _ if defer_access => crate::metadata::prepare_readonly_delivery(
+                src,
+                output,
+                !preserve_codec_embedded_metadata,
+            ),
+            true => crate::metadata::preserve_filesystem_for_delivery(src, output),
+            false => crate::metadata::preserve_for_delivery(src, output),
         };
         match metadata_result {
             Ok(report)
@@ -2179,9 +2265,8 @@ fn prepare_output_metadata(
                 )));
             }
         }
-        if !preserve_codec_embedded_metadata {
-            crate::metadata::merge_xmp_sidecar_into_dest(src, output)?;
-        }
+        let merged_xmp = !preserve_codec_embedded_metadata
+            && crate::metadata::merge_xmp_sidecar_into_dest(src, output)?;
         if pixel_audit_already_done {
             tracing::debug!(
                 target: "orientation_pixel_diff",
@@ -2194,6 +2279,29 @@ fn prepare_output_metadata(
         }
         if !preserve_codec_embedded_metadata {
             strip_residual_orientation_tag_for_delivery(output)?;
+            // Orientation cleanup can rewrite an otherwise verified movie packet.
+            if merged_xmp
+                && matches!(
+                    crate::format_detect::detect_regular_file_format(output)
+                        .map_err(std::io::Error::other)?,
+                    crate::format_detect::FormatKind::Mov | crate::format_detect::FormatKind::Mp4
+                )
+            {
+                let sidecar = crate::metadata::find_xmp_sidecar(src)?.ok_or_else(|| {
+                    std::io::Error::other("Movie sidecar disappeared during delivery")
+                })?;
+                let packet =
+                    crate::pipeline::verification::FinalInputObservation::capture(&sidecar)?;
+                if !crate::metadata::has_exact_embedded_xmp(output, &packet)? {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        crate::UnifiedError::analysis_error(
+                            "Movie XMP changed during final metadata cleanup. Originals retained",
+                        ),
+                    ));
+                }
+                packet.verify_unchanged()?;
+            }
             repair_corrupt_jxl_brotli_exif_for_delivery(output, Some(src))?;
             repaired_jxl_exif_after_commit = true;
         }
@@ -2265,39 +2373,31 @@ fn prepare_output_metadata(
                 )));
             }
 
+            #[cfg(target_os = "macos")]
+            if defer_access {
+                crate::metadata::seal_private_delivery(src, output)?;
+            }
             // CONTRACT: per-file delivery metadata verification — catch source/output
             // pair misalignment (wrong temp metadata, ordering bugs) before release.
-            crate::metadata::verify_exact_metadata_copy(src, output).map_err(|e| {
+            crate::metadata::verify_exact_metadata_copy(src, output).inspect_err(|_| {
                 crate::media_conversion_gate::delivery_remove_file_or_audit(
                     "exact metadata mismatch output cleanup",
                     output,
                 );
-                std::io::Error::other(format!(
-                    "Delivery metadata verification failed for {}: {e}",
-                    output.display()
-                ))
             })?;
-            // A reconstructible JXL keeps the source JPEG (including private
-            // MakerNote/MPF payloads) inside JBRD. ExifTool does not necessarily
-            // expose those tags through the outer JXL container, so a cross-format
-            // tag-map comparison produces false loss reports. The wrapper performs
-            // the stronger byte-identical JPEG reconstruction proof after this
-            // commit; the JXL XML overlay path audits any external XMP separately.
+            // Reconstructible JPEG winners are audited after acceptance, once the
+            // complete JXL and its native metadata are ready for publication.
             if !preserve_codec_embedded_metadata {
                 crate::metadata::verify_output_embedded_metadata(
                     src,
                     output,
                     metadata_output_policy_for_delivery(src, output)?,
                 )
-                .map_err(|e| {
+                .inspect_err(|_| {
                     crate::media_conversion_gate::delivery_remove_file_or_audit(
                         "embedded metadata mismatch output cleanup",
                         output,
                     );
-                    std::io::Error::other(format!(
-                        "Delivery embedded metadata verification failed for {}: {e}",
-                        output.display()
-                    ))
                 })?;
             }
         }
@@ -2309,6 +2409,20 @@ fn prepare_output_metadata(
 
     crate::io_utils::sync_committed_file_and_parent(output)?;
 
+    Ok(())
+}
+
+/// Apply the same native metadata policy as Gate 1 to an accepted JPEG transcode.
+///
+/// # Errors
+/// Returns an error when the staged JXL fails to expose required source metadata,
+/// even if reconstruction recovers the original JPEG bytes.
+pub fn verify_jpeg_delivery_metadata(source: &Path, candidate: &Path) -> std::io::Result<()> {
+    crate::metadata::verify_output_embedded_metadata(
+        source,
+        candidate,
+        crate::metadata::MetadataOutputPolicy::Preserve,
+    )?;
     Ok(())
 }
 
@@ -2340,8 +2454,7 @@ fn repair_corrupt_jxl_brotli_exif_for_delivery(
         ));
     }
 
-    let initial = jxl_exiftool_validate_output(output)?;
-    if !jxl_validate_reports_corrupt_brotli_exif(&initial) {
+    if !jxl_has_corrupt_brotli_exif(output)? {
         return Ok(());
     }
 
@@ -2406,8 +2519,7 @@ fn repair_corrupt_jxl_brotli_exif_for_delivery(
         }
     }
 
-    let repaired = jxl_exiftool_validate_output(output)?;
-    if jxl_validate_reports_corrupt_brotli_exif(&repaired) {
+    if jxl_has_corrupt_brotli_exif(output)? {
         return Err(std::io::Error::other(format!(
             "JXL EXIF metadata repair did not clear corrupt Brotli EXIF for {}",
             output.display()
@@ -2416,11 +2528,12 @@ fn repair_corrupt_jxl_brotli_exif_for_delivery(
     Ok(())
 }
 
-fn jxl_exiftool_validate_output(output: &Path) -> std::io::Result<std::process::Output> {
+fn jxl_has_corrupt_brotli_exif(output: &Path) -> std::io::Result<bool> {
     use crate::builder_base::ToolBuilder;
 
     let mut validate_command = crate::ExiftoolBuilder::new()
         .arg("-validate")
+        .arg("-a")
         .arg("-warning")
         .arg("-error")
         .input(output)
@@ -2438,6 +2551,7 @@ fn jxl_exiftool_validate_output(output: &Path) -> std::io::Result<std::process::
         &String::from_utf8_lossy(&validate.stdout),
         &String::from_utf8_lossy(&validate.stderr),
     );
+    let damaged = check_jxl_reader(&validate.stdout, &validate.stderr)?;
     if !validate.status.success() {
         return Err(std::io::Error::other(format!(
             "JXL metadata validation failed for {}: stdout={} stderr={}",
@@ -2446,14 +2560,37 @@ fn jxl_exiftool_validate_output(output: &Path) -> std::io::Result<std::process::
             String::from_utf8_lossy(&validate.stderr).trim()
         )));
     }
-    Ok(validate)
+    Ok(damaged)
 }
 
-fn jxl_validate_reports_corrupt_brotli_exif(output: &std::process::Output) -> bool {
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    stdout.contains("Corrupted Brotli 'Exif' data")
-        || stderr.contains("Corrupted Brotli 'Exif' data")
+// Validate must have produced a report. Only a diagnostic about this box
+// can authorize repair. In particular, a filename is not a diagnostic.
+fn check_jxl_reader(stdout: &[u8], stderr: &[u8]) -> std::io::Result<bool> {
+    let mut damaged = false;
+    let mut reported = false;
+    for bytes in [stdout, stderr] {
+        for line in String::from_utf8_lossy(bytes).lines() {
+            let Some((label, text)) = line.split_once(':') else {
+                continue;
+            };
+            match label.trim() {
+                "Validate" => reported |= !text.trim().is_empty(),
+                "Warning" | "Error" => {
+                    let message = text.trim().split(" - ").next().unwrap_or_default();
+                    crate::metadata::verify_brotli_reader(message)?;
+                    damaged |= crate::metadata::exiftool_warning_text(message)
+                        == "Corrupted Brotli 'Exif' data";
+                }
+                _ => {}
+            }
+        }
+    }
+    if !reported {
+        return Err(std::io::Error::other(
+            "ExifTool returned no JXL validation report",
+        ));
+    }
+    Ok(damaged)
 }
 
 fn strip_residual_orientation_tag_for_delivery(output: &Path) -> std::io::Result<()> {
@@ -2521,6 +2658,14 @@ fn audit_lossless_jxl_samples_for_delivery(source: &Path, output: &Path) -> std:
         ) {
             return Ok(());
         }
+        if format == DetectedFormat::PNG
+            && crate::image::png_validation::presentation_reason(source, true)?.is_some()
+        {
+            return crate::image::special_media::require_verified_replacement(source, output)
+                .map_err(|error| {
+                    crate::unified_error::ImgQualityError::AnalysisError(error.to_string())
+                });
+        }
         // Do not reinterpret unproven compression as lossless. Modern native
         // archival admission and HDR decoder-domain/color proofs are separate
         // contracts; cross-decoder RGB rounding is not an exact sample oracle.
@@ -2568,6 +2713,12 @@ fn audit_orientation_pixel_verification_for_delivery(
                 "delivery orientation pixel verification matched"
             );
         }
+        Ok(crate::image::orientation::PixelDiffResult::QualityRejected(reason)) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Delivery pixel proof rejected: {reason}"),
+            ));
+        }
         Ok(crate::image::orientation::PixelDiffResult::SkippedToolAbsent { tool }) => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -2576,19 +2727,21 @@ fn audit_orientation_pixel_verification_for_delivery(
                 ),
             ));
         }
-        Ok(crate::image::orientation::PixelDiffResult::Mismatch { max_delta, channel }) => {
-            let contract = if format == crate::image::format_detect::FormatKind::Jxl {
-                " Strict JXL delivery requires exact decoded samples; changed samples need a separately validated lossy acceptance contract."
-            } else {
-                ""
-            };
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "Delivery orientation pixel verification mismatch for {}: max delta {max_delta}, channel {channel}; source retained.{contract}",
-                    output.display()
-                ),
-            ));
+        Ok(crate::image::orientation::PixelDiffResult::Mismatch { delta, channel }) => {
+            let message = format!(
+                "Delivery orientation pixel verification mismatch for {}: sample delta {delta}, channel {channel}; source retained.",
+                output.display()
+            );
+            let kind = std::io::ErrorKind::InvalidData;
+            if format == crate::image::format_detect::FormatKind::Jxl {
+                return Err(std::io::Error::new(
+                    kind,
+                    crate::UnifiedError::conversion_error(format!(
+                        "{message} This JXL delivery requires exact decoded samples."
+                    )),
+                ));
+            }
+            return Err(std::io::Error::new(kind, message));
         }
         Err(err) => {
             return Err(std::io::Error::other(format!(
@@ -3205,20 +3358,8 @@ pub fn dimensions_without_ffprobe(input: &Path) -> anyhow::Result<Option<(u32, u
 /// # Errors
 /// Returns an error message if every method fails.
 pub fn get_input_dimensions(input: &Path) -> Result<(u32, u32), String> {
-    match probe_video(input) {
-        Ok(probe) if probe.width > 0 && probe.height > 0 => {
-            return Ok((probe.width, probe.height));
-        }
-        Ok(probe) => {
-            crate::media_conversion_gate::probe_layer_audit(
-                "ffprobe_dimension_zero",
-                input,
-                format!(
-                    "ffprobe returned invalid dimensions {}x{}",
-                    probe.width, probe.height
-                ),
-            );
-        }
+    match probe_dimensions(input) {
+        Ok(size) => return Ok(size),
         Err(err) => {
             crate::media_conversion_gate::probe_layer_audit(
                 "ffprobe_dimension_failed",
@@ -3319,12 +3460,13 @@ impl SizeToleranceCheck<'_> {
         crate::quality_matcher::is_size_guard_active(&input_ext, self.options.apple_compat())
     }
 
-    fn active_size_policy(&self) -> crate::exploration_policy::SizePolicy {
+    const fn active_size_policy(&self) -> crate::exploration_policy::SizePolicy {
         self.options.effective_size_policy()
     }
 
     fn evaluate(&self) -> Option<SizeGuardFailure> {
-        if self.options.require_output_delivery() {
+        if self.options.require_output_delivery() && !self.options.effective_allow_size_tolerance()
+        {
             return None;
         }
 
@@ -3333,7 +3475,9 @@ impl SizeToleranceCheck<'_> {
         // Primary size gate: candidate must fit within the active policy envelope.
         // Uses SizePolicy::fits() as the single acceptance truth, consistent with
         // the JXL explorer, including the configured inclusive byte allowance.
-        if self.is_guard_active() && !policy.fits(self.output_size, self.input_size) {
+        if (self.is_guard_active() || self.options.effective_allow_size_tolerance())
+            && !policy.fits(self.output_size, self.input_size)
+        {
             return Some(SizeGuardFailure::ToleranceExceeded);
         }
 
@@ -3538,7 +3682,7 @@ impl SizeToleranceCheck<'_> {
     }
 }
 
-/// Enforce a saving on the complete, metadata-finalized image before publication.
+/// Require a complete-file saving unless a pure-media growth budget was requested.
 ///
 /// # Errors
 /// Propagates size reads, cleanup, and any required passthrough copy failure.
@@ -3550,7 +3694,7 @@ pub fn check_complete_image_savings(
     format_label: &str,
 ) -> std::io::Result<Option<TaskResult>> {
     let output_size = fs::metadata(candidate)?.len();
-    if output_size < input_size {
+    if output_size < input_size || options.effective_allow_size_tolerance() {
         return Ok(None);
     }
     let check = SizeToleranceCheck {
@@ -3593,6 +3737,11 @@ pub fn check_size_tolerance(
         .transpose()
 }
 
+/// Observe the selected file itself, preserving supported directory aliases.
+pub fn input_file_is_symlink(input: &Path) -> std::io::Result<bool> {
+    Ok(fs::symlink_metadata(input)?.file_type().is_symlink())
+}
+
 /// Validate input file for conversion.
 /// Checks:
 /// - File exists and is a regular file (not directory or special file)
@@ -3605,6 +3754,11 @@ pub fn check_size_tolerance(
 /// # Errors
 /// Returns an error message if validation fails.
 pub fn validate_input_file(input: &Path) -> Result<(), String> {
+    open_validated_input(input).map(drop)
+}
+
+pub(crate) fn open_validated_input(input: &Path) -> Result<fs::File, String> {
+    use crate::infra::static_logs::messages;
     crate::path_validator::validate_path(input).map_err(|e| e.to_string())?;
 
     if input.to_str().is_none() {
@@ -3614,16 +3768,20 @@ pub fn validate_input_file(input: &Path) -> Result<(), String> {
         );
     }
 
-    // Check if path exists
-    if !input.exists() {
-        return Err(
-            crate::infra::static_logs::messages::MSG_CONVERSION_VALIDATE_EXIST
-                .replace("{}", &input.display().to_string()),
-        );
-    }
-
-    // Check if it's a symbolic link (security risk)
-    if input.is_symlink() {
+    let read_error = |error: std::io::Error| {
+        format!(
+            "{} ({error})",
+            messages::MSG_CONVERSION_VALIDATE_READ.replace("{}", &input.display().to_string())
+        )
+    };
+    let metadata = fs::symlink_metadata(input).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            messages::MSG_CONVERSION_VALIDATE_EXIST.replace("{}", &input.display().to_string())
+        } else {
+            read_error(error)
+        }
+    })?;
+    if metadata.file_type().is_symlink() {
         return Err(
             crate::infra::static_logs::messages::MSG_CONVERSION_VALIDATE_SYMLINK
                 .replace("{}", &input.display().to_string()),
@@ -3631,23 +3789,14 @@ pub fn validate_input_file(input: &Path) -> Result<(), String> {
     }
 
     // Check if it's a regular file
-    if !input.is_file() {
+    if !metadata.is_file() {
         return Err(
             crate::infra::static_logs::messages::MSG_CONVERSION_VALIDATE_REGULAR
                 .replace("{}", &input.display().to_string()),
         );
     }
 
-    // Check if file is readable by attempting to open it
-    if let Err(e) = fs::File::open(input) {
-        return Err(
-            crate::infra::static_logs::messages::MSG_CONVERSION_VALIDATE_READ
-                .replacen("{}", &input.display().to_string(), 1)
-                .replacen("{}", &e.to_string(), 1),
-        );
-    }
-
-    Ok(())
+    crate::io_utils::open_regular_input_leaf(input).map_err(read_error)
 }
 
 /// Validate output path for conversion.
@@ -3779,6 +3928,33 @@ mod tests {
     use proptest::test_runner::FileFailurePersistence;
     use std::process::Command;
     use tempfile::{NamedTempFile, tempdir_in};
+
+    #[cfg(windows)]
+    #[test]
+    fn jpeg_reservation_rejects_links_and_retains_replacements() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("sample.jpg");
+        fs::write(&source, [0xff, 0xd8, 0xff, 0xd9])?;
+        let hash = crate::common_utils::calculate_blake3_hash(&source)?;
+        let prepared = JpegEffortMetadata::prepare(&source, &hash)?;
+        let linked = NamedTempFile::new_in(root.path())?;
+        let alias = root.path().join("link.jxl");
+        let name = linked.path().to_owned();
+        fs::write(&name, b"reserved")?;
+        fs::hard_link(&name, &alias)?;
+        assert!(prepared.enrich_reserved(linked).is_err());
+        assert_eq!(fs::read(&name)?, b"reserved");
+        assert_eq!(fs::read(&alias)?, b"reserved");
+
+        let other = NamedTempFile::new_in(root.path())?;
+        let foreign = other.path().to_owned();
+        fs::rename(&foreign, root.path().join("held.jxl"))?;
+        fs::write(&foreign, b"foreign")?;
+        assert!(prepared.enrich_reserved(other).is_err());
+        assert_eq!(fs::read(&foreign)?, b"foreign");
+        assert_eq!(crate::common_utils::calculate_blake3_hash(&source)?, hash);
+        Ok(())
+    }
 
     #[test]
     fn jpeg_effort_search_binds_xmp_bytes_and_rechecks_the_directory() -> anyhow::Result<()> {
@@ -4268,6 +4444,59 @@ mod tests {
     }
 
     #[test]
+    fn reconstructible_commit_rejects_missing_native_exif_before_publication() -> anyhow::Result<()>
+    {
+        if !generated_jxl_toolchain_available_or_skip("staged JXL native EXIF gate") {
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("source.jpg");
+        let candidate = root.path().join("candidate.JXL");
+        let output = root.path().join("final.JXL");
+        image::RgbImage::from_pixel(4, 3, image::Rgb([18, 52, 86])).save(&source)?;
+        command_status_success(
+            Command::new(crate::constants::TOOL_EXIFTOOL)
+                .args(["-overwrite_original", "-IFD0:Model=Synthetic"])
+                .arg(&source),
+            "add native camera model",
+        );
+        // cjxl keeps the second APP1 in reconstruction data but only exposes the first.
+        let mut original = fs::read(&source)?;
+        let start = original.windows(6).position(|w| w == b"Exif\0\0").unwrap() - 4;
+        let end = start
+            + 2
+            + usize::from(u16::from_be_bytes([
+                original[start + 2],
+                original[start + 3],
+            ]));
+        let mut other = original[start..end].to_vec();
+        let model = other.windows(9).position(|w| w == b"Synthetic").unwrap();
+        other[model] = b'X';
+        original.splice(end..end, other);
+        fs::write(&source, &original)?;
+        command_status_success(
+            Command::new(crate::constants::TOOL_CJXL)
+                .arg(&source)
+                .arg(&candidate)
+                .args(["--lossless_jpeg=1", "--effort=1"]),
+            "encode a reconstructible JPEG with two EXIF APP1 segments",
+        );
+        crate::image::fast_img::verify_final_jxl_delivery_integrity(&source, &candidate)?;
+        fs::write(&output, b"previous verified artifact")?;
+        let error = commit_reconstructible_jxl_to_output_with_metadata(
+            &candidate,
+            &output,
+            true,
+            Some(&source),
+        )
+        .expect_err("byte recovery alone must not authorize publication");
+        assert!(error.to_string().contains("Model"), "{error}");
+        assert_eq!(fs::read(&output)?, b"previous verified artifact");
+        assert_eq!(fs::read(&source)?, original);
+        Ok(())
+    }
+
+    #[test]
     fn reconstructible_jxl_embeds_xmp_without_breaking_jpeg_reconstruction() {
         let contract_label = "JPEG-reconstructible JXL embedded XMP custody";
         if !generated_jxl_toolchain_available_or_skip(contract_label) {
@@ -4470,6 +4699,39 @@ mod tests {
     }
 
     #[test]
+    fn missing_brotli_reader_preempts_any_repair() {
+        let absent = b"Warning   : Install IO::Uncompress::Brotli to process Brotli-compressed metadata [x2]";
+        let damaged = b"Warning : Corrupted Brotli 'Exif' data";
+        for (stdout, stderr) in [
+            (absent.as_slice(), damaged.as_slice()),
+            (damaged.as_slice(), absent.as_slice()),
+        ] {
+            assert_eq!(
+                super::check_jxl_reader(stdout, stderr).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+        }
+        assert!(super::check_jxl_reader(b"Validate : 1 Warning", damaged).unwrap());
+        assert!(
+            super::check_jxl_reader(
+                b"Validate : 2 Warnings\nWarning : Corrupted Brotli 'Exif' data [x2]",
+                b""
+            )
+            .unwrap()
+        );
+        assert!(super::check_jxl_reader(b"", b"").is_err());
+        assert!(super::check_jxl_reader(damaged, b"").is_err());
+        assert!(
+            !super::check_jxl_reader(
+                b"Validate : 1 Warning",
+                b"Warning: unrelated - Corrupted Brotli 'Exif' data.jxl",
+            )
+            .unwrap()
+        );
+        assert!(super::check_jxl_reader(b"", b"Warning: Uncompress error. Try updating to IO::Uncompress::Brotli 0.004 or later - example.jxl").is_err());
+    }
+
+    #[test]
     fn commit_temp_to_output_repairs_corrupt_jxl_brotli_exif_box() {
         let contract_label = "JXL corrupt Brotli EXIF delivery repair";
         if !generated_jxl_toolchain_available_or_skip(contract_label) {
@@ -4503,7 +4765,9 @@ mod tests {
             Command::new(crate::constants::TOOL_CJXL)
                 .arg(&source)
                 .arg(&temp)
-                .arg("--lossless_jpeg=1")
+                // The fixture edits EXIF. A JPEG reconstruction stream forbids that edit.
+                .arg("--lossless_jpeg=0")
+                .arg("--distance=0")
                 .arg("--effort=7"),
             "encode source JXL",
         );
@@ -4701,7 +4965,7 @@ mod tests {
             (
                 "lossy-distance",
                 &source,
-                Some("separately validated lossy acceptance contract"),
+                Some("requires exact decoded samples"),
                 false,
                 "8",
             ),
@@ -4727,6 +4991,13 @@ mod tests {
             if let Some(expected_error) = expected_error {
                 let error = result.expect_err("wrong pixels must not be reported as delivered");
                 assert!(error.to_string().contains(expected_error), "{error}");
+                if matches!(label, "wrong" | "in-place" | "lossy-distance") {
+                    let rejection = crate::UnifiedError::from(error);
+                    assert!(rejection.is_recoverable(), "{rejection}");
+                    let reported = anyhow::Error::new(rejection);
+                    assert!(!crate::BatchErrorMode::LogAndContinue.should_abort_error(&reported));
+                    assert!(crate::BatchErrorMode::FailFast.should_abort_error(&reported));
+                }
                 assert_eq!(
                     output.exists(),
                     in_place,
@@ -4847,6 +5118,55 @@ mod tests {
             .err()
             .unwrap_or_else(|| panic!("newline path should be rejected before filesystem access"));
         assert!(err.contains("PATH SECURITY ERROR"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn input_validation_preserves_directory_aliases_and_refuses_special_leaves()
+    -> anyhow::Result<()> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir()?;
+        let directory = root.path().join("media");
+        fs::create_dir(&directory)?;
+        fs::write(directory.join("image"), b"synthetic")?;
+        let alias = root.path().join("alias");
+        symlink(&directory, &alias)?;
+        let file = open_validated_input(&alias.join("image")).map_err(anyhow::Error::msg)?;
+        // SAFETY: F_GETFL only reads flags from this live descriptor.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0 && flags & libc::O_NONBLOCK != 0);
+        let link = alias.join("link");
+        symlink("image", &link)?;
+        assert!(
+            validate_input_file(&link)
+                .unwrap_err()
+                .contains("symbolic link")
+        );
+        fs::remove_file(directory.join("image"))?;
+        assert!(
+            validate_input_file(&link)
+                .unwrap_err()
+                .contains("symbolic link")
+        );
+        assert!(
+            validate_input_file(&alias.join("absent"))
+                .unwrap_err()
+                .contains("does not exist")
+        );
+        let fifo = directory.join("pipe");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()?
+                .success()
+        );
+        assert!(
+            validate_input_file(&fifo)
+                .unwrap_err()
+                .contains("regular file")
+        );
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -5075,6 +5395,56 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
+    fn apple_webp_skip_copies_original_and_xmp_only_locally() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let base = root.path().join("source");
+        let input = base.join("nested/loop.webp");
+        let sidecar = input.with_added_extension("xmp");
+        let media = crate::image_formats::webp::synthetic_two_frame_animated_webp_for_test();
+        let packet = b"<x:xmpmeta xmlns:x='adobe:ns:meta/'/>";
+        fs::create_dir_all(input.parent().unwrap())?;
+        fs::write(&input, &media)?;
+        fs::write(&sidecar, packet)?;
+        let output = root.path().join("output");
+        let dest = output.join("nested/loop.webp");
+        let options = ConvertOptions {
+            flags: ConvertFlags::APPLE_COMPAT,
+            base_dir: Some(base),
+            output_dir: Some(output),
+            ..Default::default()
+        };
+        let skip = || {
+            TaskResult::skipped_with_fallback(
+                &input,
+                &options,
+                "No smaller GIF",
+                "size_increase_beyond_tolerance",
+            )
+        };
+        {
+            let _photos = crate::common_utils::EnvGuard::set("PEMIA_ADVANCED_PHOTOS", "1");
+            let result = skip()?;
+            assert_eq!(result.outcome(), Outcome::Skipped);
+            assert_eq!(result.output_size, None);
+            assert!(!dest.exists());
+            assert!(!dest.with_added_extension("xmp").exists());
+        }
+        let result = skip()?;
+        assert_eq!(result.outcome(), Outcome::Skipped);
+        assert_eq!(result.output_path, Some(dest.display().to_string()));
+        assert_eq!(result.output_size, Some(fs::metadata(&input)?.len()));
+        assert_eq!(fs::read(&dest)?, media);
+        assert_eq!(fs::read(dest.with_added_extension("xmp"))?, packet);
+        fs::write(&dest, b"other")?;
+        assert!(skip().is_err());
+        assert_eq!(fs::read(&dest)?, b"other");
+        assert_eq!(fs::read(input)?, media);
+        assert_eq!(fs::read(sidecar)?, packet);
+        Ok(())
+    }
+
+    #[test]
     fn test_conversion_result_failed_fallback_is_not_a_skip() {
         let temp = tempfile::tempdir().expect("create temp dir");
         let input = temp.path().join("input.webp");
@@ -5137,14 +5507,47 @@ mod tests {
     }
 
     #[test]
+    fn finalize_task_rejected_removal_does_not_mark_source_complete() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let input = temp.path().join("still.bmp");
+        let output = temp.path().join("still.JXL");
+        fs::write(&input, b"original")?;
+        fs::write(&output, [0u8; 99])?;
+        let options = ConvertOptions {
+            flags: ConvertFlags::DELETE_ORIGINAL,
+            ..Default::default()
+        };
+        let rejection = finalize_task(&input, &output, 8, "JXL", None, &options).unwrap_err();
+        assert!(
+            rejection
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<crate::UnifiedError>())
+                .is_some_and(crate::UnifiedError::is_recoverable)
+        );
+        assert_eq!(fs::read(&input)?, b"original");
+        assert!(!is_already_processed(&input));
+        Ok(())
+    }
+
+    #[test]
     fn finalize_task_preserves_aae_beside_output() {
         let temp = tempfile::tempdir().expect("tempdir");
         let input = temp.path().join("IMG_0001.HEIC");
         let source_aae = temp.path().join("IMG_0001.AAE");
-        let output = temp.path().join("IMG_0001.JXL");
+        let stage = temp.path().join("stage");
+        fs::create_dir(&stage).expect("create stage");
+        let output = stage.join("IMG_0001.JXL");
         fs::write(&input, b"heic").expect("write input");
         fs::write(&source_aae, b"adjustments").expect("write AAE");
         fs::write(&output, b"jxl").expect("write output");
+
+        let options = ConvertOptions {
+            flags: ConvertFlags::DEFER_AAE_PUBLICATION,
+            ..Default::default()
+        };
+        finalize_task(&input, &output, 4, "JXL", None, &options).expect("stage candidate");
+        assert!(!output.with_extension("AAE").exists());
+        assert!(source_aae.is_file());
 
         finalize_task(&input, &output, 4, "JXL", None, &ConvertOptions::default())
             .expect("finalize task");
@@ -5154,6 +5557,42 @@ mod tests {
             b"adjustments"
         );
         assert!(source_aae.is_file(), "finalization must retain source AAE");
+    }
+
+    #[test]
+    fn explicit_tolerance_allows_complete_growth_but_limits_payload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = tmp.path().join("source.jpg");
+        let candidate = tmp.path().join("candidate.jxl");
+        fs::write(&input, [0; 100]).unwrap();
+        fs::write(&candidate, [0; 200]).unwrap();
+        let options = ConvertOptions {
+            flags: ConvertFlags::ALLOW_SIZE_TOLERANCE | ConvertFlags::COMPRESS,
+            size_tolerance_bytes: 17,
+            ..Default::default()
+        };
+        assert!(
+            check_complete_image_savings(&input, &candidate, 100, &options, "JXL")
+                .unwrap()
+                .is_none()
+        );
+        let mut options = options;
+        for required in [false, true] {
+            options
+                .flags
+                .set(ConvertFlags::REQUIRE_OUTPUT_DELIVERY, required);
+            let mut check = SizeToleranceCheck {
+                input: &input,
+                output: &candidate,
+                input_size: 100,
+                output_size: 118,
+                options: &options,
+                format_label: "JXL",
+            };
+            assert_eq!(check.evaluate(), Some(SizeGuardFailure::ToleranceExceeded));
+            check.output_size = 117;
+            assert_eq!(check.evaluate(), None);
+        }
     }
 
     #[test]
@@ -5188,7 +5627,7 @@ mod tests {
         let mut opts = ConvertOptions::default();
         opts.flags.set(ConvertFlags::IN_PLACE, true);
 
-        assert!(opts.should_delete_original());
+        assert!(!opts.should_delete_original());
     }
 
     #[test]
@@ -5397,12 +5836,8 @@ mod tests {
             crate::constants::ENV_DISABLE_STRICT_MEDIA_CONVERSION,
             "0",
         );
-        assert_eq!(options.effective_size_tolerance_bytes(), 0);
-        assert_eq!(
-            options.effective_size_policy(),
-            crate::exploration_policy::SizePolicy::StrictlySmaller
-        );
-        assert!(!options.effective_size_policy().fits(100, 100));
+        assert_eq!(options.effective_size_tolerance_bytes(), u64::MAX);
+        assert!(options.effective_size_policy().fits(100, 100));
     }
 
     #[test]

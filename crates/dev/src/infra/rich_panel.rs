@@ -37,30 +37,9 @@ pub fn clear_screen() {
     }
 }
 
-/// Brand banner panel (mirrors Python `draw_header`).
+/// Show the version without promising a particular repair or quality policy.
 pub fn draw_banner(version: &str) {
-    let title = format!("MODERN FORMAT BOOST v{version}");
-    let width = 70usize;
-    if colors_enabled() {
-        println!();
-        println!("{BORDER}╭{}╮{RESET}", "─".repeat(width.saturating_sub(2)));
-        let pad = width.saturating_sub(title.len() + 2) / 2;
-        println!(
-            "{BORDER}│{RESET}{} {BOLD}{WHITE}{title}{RESET}{BORDER} │{RESET}",
-            " ".repeat(pad)
-        );
-        println!("{BORDER}│{RESET}  {DIM}PREMIUM MEDIA OPTIMIZER{RESET}{BORDER}│{RESET}");
-        println!(
-            "{BORDER}│{RESET}  {GREEN}-{RESET} {DIM}No Data Loss{RESET}   {GREEN}-{RESET} \
-             {DIM}Smart Conversion{RESET}   {GREEN}-{RESET} \
-             {DIM}Auto-Repair{RESET}{BORDER}│{RESET}"
-        );
-        println!("{BORDER}╰{}╯{RESET}", "─".repeat(width.saturating_sub(2)));
-    } else {
-        println!("\n=== {title} ===");
-        println!("PREMIUM MEDIA OPTIMIZER");
-        println!("- No Data Loss | Smart Conversion | Auto-Repair");
-    }
+    println!("\n=== Pemia v{version} ===");
     println!(
         "   {} Always keep a backup of your original media before optimization.\n",
         styled("WARNING:", RED)
@@ -235,6 +214,20 @@ impl std::fmt::Display for SuccessRate {
     }
 }
 
+/// Repair bytes are separate from compression. Photos custody has its own receipt.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct VidRepair {
+    pub delivery: &'static str,
+    pub run_id: Option<String>,
+    pub delete_requested: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repaired_deleted: Option<usize>,
+    pub recovered: usize,
+    pub retained: usize,
+    pub input_bytes: u64,
+    pub output_bytes: u64,
+}
+
 /// Combined pipeline stats for summary table.
 #[derive(Debug, Clone, Default)]
 pub struct PipelineSummary {
@@ -250,12 +243,11 @@ pub struct PipelineSummary {
     pub fast_img_session_output_bytes: Option<u64>,
     /// Newly converted files; zero denotes resume-only byte totals.
     pub fast_img_session_converted: Option<u64>,
-    /// Post-delivery size override for drag summary when output dir is cleaned
-    /// (Shortest Path).
-    pub fast_img_size_after_override: Option<u64>,
     /// Names (relative) of files that failed conversion, for terminal and
     /// session-log enumeration. Each entry is "filename: reason".
     pub failed_file_names: Vec<String>,
+    pub inventory_failures: std::collections::BTreeMap<String, &'static str>,
+    pub vid_repair: Option<VidRepair>,
     /// Names (relative) of files that were skipped, for terminal and
     /// session-log enumeration. Each entry is "filename: reason".
     pub skipped_file_names: Vec<String>,
@@ -336,6 +328,9 @@ impl PipelineSummary {
 
     #[must_use]
     pub fn total_unprocessed(&self) -> Option<usize> {
+        if self.img.unprocessed_invalid || self.vid.unprocessed_invalid {
+            return None;
+        }
         let img = if self.image_seen() {
             self.img.unprocessed
         } else {
@@ -347,6 +342,12 @@ impl PipelineSummary {
             Some(0)
         }?;
         img.checked_add(vid)
+    }
+
+    #[must_use]
+    pub fn inventory_total(&self) -> Option<usize> {
+        self.has_file_count_receipt().then_some(())?;
+        totals_as_stats(self).inventory_total()
     }
 
     #[must_use]
@@ -371,6 +372,14 @@ impl PipelineSummary {
         })
     }
 
+    /// True when at least one processor supplied a file count, even if aggregate totals are unknown.
+    #[must_use]
+    pub fn has_file_count_receipt(&self) -> bool {
+        [&self.img, &self.vid].iter().any(|stats| {
+            stats.reported.iter().any(|reported| *reported) || stats.unprocessed.is_some()
+        })
+    }
+
     #[must_use]
     pub fn has_image_stats(&self) -> bool {
         self.image_seen() || self.img.total() > 0 || self.img.exit_code != 0
@@ -379,6 +388,16 @@ impl PipelineSummary {
     #[must_use]
     pub fn has_video_stats(&self) -> bool {
         self.video_seen() || self.vid.total() > 0 || self.vid.exit_code != 0
+    }
+
+    #[must_use]
+    pub fn missing_count_message(&self) -> &'static str {
+        if self.img.no_counts_stop_reason().is_some() || self.vid.no_counts_stop_reason().is_some()
+        {
+            "Source cleanup paused for a pending Photos repair. No final file counts were reported."
+        } else {
+            "No file count receipt was recorded."
+        }
     }
 
     fn image_seen(&self) -> bool {
@@ -425,9 +444,12 @@ fn add_processor_stats(total: &mut ProcessorStats, next: &ProcessorStats, first:
                 .merge(right.unwrap_or_else(super::process_stream::ProcessorByteTotals::unknown)),
         ),
     };
-    if next.exit_code != 0 {
+    if !next.only_prelaunch_rejections && (total.only_prelaunch_rejections || next.exit_code != 0) {
         total.exit_code = next.exit_code;
     }
+    // A group of workers cannot attest to one worker's reason for stopping.
+    total.stop = super::process_stream::WorkerStop::NotReported;
+    total.only_prelaunch_rejections &= next.only_prelaunch_rejections;
 }
 
 fn set_stat_value(stats: &mut ProcessorStats, index: usize, value: usize) {
@@ -459,6 +481,15 @@ fn totals_as_stats(summary: &PipelineSummary) -> ProcessorStats {
 pub fn print_summary_report(summary: &PipelineSummary) {
     draw_separator("Task Summary");
 
+    if !summary.has_file_count_receipt() {
+        println!("{}", summary.missing_count_message());
+        if let Some(state) = summary.integrity_state {
+            println!("Integrity: {state}");
+        }
+        println!();
+        flush();
+        return;
+    }
     let rate = summary.success_rate();
 
     if colors_enabled() {
@@ -497,16 +528,20 @@ pub fn print_summary_report(summary: &PipelineSummary) {
                 RED
             };
             println!(
-                "   {BOLD}{GRAY}Success Rate:{RESET} [{rate_color}]{bar}{RESET} {success_rate}"
+                "   {BOLD}{GRAY}Conversion attempts:{RESET} [{rate_color}]{bar}{RESET} {success_rate}"
             );
         } else {
-            println!("   {BOLD}{GRAY}Success Rate:{RESET} N/A");
+            println!("   {BOLD}{GRAY}Conversion attempts:{RESET} N/A");
         }
         if let Some(state) = summary.integrity_state {
             let color = if state == "WARNINGS" { YELLOW } else { GREEN };
             println!("   {BOLD}{GRAY}Integrity:{RESET} [{color}]{state}{RESET}");
         }
     } else {
+        if summary.has_image_stats() && summary.has_video_stats() {
+            print_plain_processor_summary("Images", &summary.img);
+            print_plain_processor_summary("Videos", &summary.vid);
+        }
         println!(
             "[Summary] succeeded={} failed={} skipped={} ignored={}",
             summary
@@ -523,7 +558,7 @@ pub fn print_summary_report(summary: &PipelineSummary) {
                 .map_or_else(|| "?".to_owned(), |n| n.to_string())
         );
         println!(
-            "Success rate: {}",
+            "Conversion attempts: {}",
             rate.map_or_else(|| "N/A".to_owned(), |rate| rate.to_string())
         );
     }
@@ -533,12 +568,48 @@ pub fn print_summary_report(summary: &PipelineSummary) {
             .total_unprocessed()
             .map_or_else(|| "?".to_owned(), |n| n.to_string())
     );
-    println!("Counts summarize processor outcomes, not unique files or Photos assets.");
+    println!(
+        "Processor inventory including unprocessed: {}",
+        summary
+            .inventory_total()
+            .map_or_else(|| "?".to_owned(), |n| n.to_string())
+    );
+    println!(
+        "Rates cover conversion attempts only. Counts are processor outcomes, not unique files or Photos assets."
+    );
     println!();
     flush();
 }
 
+fn print_plain_processor_summary(label: &str, stats: &ProcessorStats) {
+    if !stats.reported.iter().any(|reported| *reported) && stats.unprocessed.is_none() {
+        println!("{label}: no file count receipt");
+        return;
+    }
+    let count = |index: usize, value: usize| {
+        if stats.reported[index] {
+            value.to_string()
+        } else {
+            "?".to_owned()
+        }
+    };
+    println!(
+        "{label}: succeeded={} skipped={} ignored={} failed={} unprocessed={}",
+        count(0, stats.succeeded),
+        count(1, stats.skipped),
+        count(2, stats.ignored),
+        count(3, stats.failed),
+        stats
+            .unprocessed
+            .map_or_else(|| "?".to_owned(), |n| n.to_string())
+    );
+}
+
 fn print_summary_row(label: &str, stats: &ProcessorStats) {
+    if !stats.reported.iter().any(|reported| *reported) && stats.unprocessed.is_none() {
+        println!("  {label:<16} no file count receipt");
+        return;
+    }
     let count = |index: usize, value: usize| {
         if stats.reported[index] {
             value.to_string()
@@ -735,6 +806,63 @@ mod tests {
             assert!(!panel.contains("did not complete"));
             assert!(!panel.contains("PROCESSING FAILED"));
         }
+    }
+
+    #[test]
+    fn file_count_receipt_distinguishes_absent_partial_and_mixed_evidence() {
+        let mut summary = PipelineSummary::default();
+        summary.add_image_stats(&ProcessorStats {
+            exit_code: 1,
+            ..ProcessorStats::default()
+        });
+        assert!(!summary.has_file_count_receipt());
+        summary.add_video_stats(&ProcessorStats {
+            succeeded: 3,
+            reported: [true, false, false, false],
+            ..ProcessorStats::default()
+        });
+        assert!(summary.has_file_count_receipt());
+        assert_eq!(summary.vid.succeeded, 3);
+        assert_eq!(summary.total_count(0), None);
+        let mut pending = PipelineSummary::default();
+        pending.add_image_stats(&ProcessorStats {
+            unprocessed: Some(0),
+            ..ProcessorStats::default()
+        });
+        assert!(pending.has_file_count_receipt());
+    }
+
+    #[test]
+    fn inventory_counts_all_outcomes_across_workers_without_guessing() {
+        let mut summary = PipelineSummary::default();
+        assert_eq!(summary.inventory_total(), None);
+        summary.add_image_stats(&ProcessorStats {
+            succeeded: 1,
+            skipped: 2,
+            ignored: 3,
+            unprocessed: Some(4),
+            reported: [true; 4],
+            ..ProcessorStats::default()
+        });
+        assert_eq!(summary.inventory_total(), Some(10));
+        assert_eq!(summary.success_rate().map(|rate| rate.attempts), Some(1));
+        summary.add_video_stats(&ProcessorStats {
+            failed: 5,
+            unprocessed: Some(6),
+            reported: [true; 4],
+            ..ProcessorStats::default()
+        });
+        assert_eq!(summary.inventory_total(), Some(21));
+        summary.vid.unprocessed_invalid = true;
+        assert_eq!(summary.inventory_total(), None);
+        summary.vid.unprocessed_invalid = false;
+        summary.vid.unprocessed = Some(usize::MAX);
+        assert_eq!(summary.inventory_total(), None);
+        summary.vid.unprocessed = None;
+        assert_eq!(summary.inventory_total(), None);
+        summary.vid.unprocessed = Some(0);
+        summary.img.reported[1] = false;
+        assert_eq!(summary.inventory_total(), None);
     }
 
     #[test]

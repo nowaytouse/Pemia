@@ -1,13 +1,14 @@
 //! GUI processing session and delivery helpers.
 
 use crate::infra::hardening::delegated_exit_code;
-use crate::infra::log_paths::append_jsonl_audit_record;
+use crate::infra::log_paths::{append_jsonl_audit_record, append_jsonl_audit_records};
 use crate::infra::rich_panel::draw_separator;
 use crate::infra::ui_tokens::{colors_enabled, pick_symbol};
 use crate::media::scope::format_bytes;
 use crate::media::scope::{
-    PIPELINE_IMAGE, PIPELINE_VIDEO, classify_media_owner, format_audit_event,
-    format_session_audit_routed,
+    INVENTORY_REJECTED_PREFIX, InventoryRejection, PIPELINE_IMAGE, PIPELINE_VIDEO,
+    content_probe_failure_code, damaged_animation_outside_img, format_audit_event,
+    format_session_audit_routed, observe_scanned_media,
 };
 use anyhow::{Context, Result, bail};
 use foundation::io_utils::remove_verified_fast_img_output_from_root;
@@ -62,7 +63,15 @@ pub struct ContentScan {
     pub routed_images: Vec<String>,
     pub routed_videos: Vec<String>,
     pub entries: Vec<ScanEntry>,
+    /// Entry indices admitted by verified video recovery after worker planning.
+    pub recovered_videos: Vec<usize>,
+    /// Observed HEIC/MOV resources for one native Photos request per pair.
+    pub live_photos: Vec<foundation::advanced_photos::LivePair>,
+    pub excluded_non_regular_count: usize,
+    pub excluded_regular_count: usize,
+    pub probe_failures: usize,
     pub source_root: Option<PathBuf>,
+    pub directories: Vec<ScannedDirectory>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -70,8 +79,16 @@ pub struct ContentScan {
 pub enum ScanRoute {
     Image,
     Video,
+    Unclassified,
     Sidecar,
     CopyOnly,
+}
+
+impl ScanRoute {
+    #[must_use]
+    pub const fn is_media(self) -> bool {
+        matches!(self, Self::Image | Self::Video | Self::Unclassified)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -79,10 +96,62 @@ pub struct ScanEntry {
     pub relative_path: PathBuf,
     pub route: ScanRoute,
     pub selected: bool,
+    pub probe_failure: Option<&'static str>,
     pub source: foundation::batch::DiscoveredSource,
 }
 
+#[derive(Debug, Clone)]
+pub struct ScannedDirectory {
+    path: PathBuf,
+    resolved: PathBuf,
+    stamp: foundation::batch::fast_img_scope::DirectoryStamp,
+    times: fs::FileTimes,
+}
+
+impl ScannedDirectory {
+    /// Bind an output directory to its current path and filesystem identity.
+    ///
+    /// # Errors
+    /// Returns an error for an unavailable directory or a leaf link.
+    pub fn observe_output(path: &Path) -> Result<Self> {
+        let metadata = fs::symlink_metadata(path)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            stamp: foundation::batch::fast_img_scope::DirectoryStamp::from_metadata(&metadata)?,
+            times: fs::FileTimes::new()
+                .set_accessed(metadata.accessed()?)
+                .set_modified(metadata.modified()?),
+            resolved: fs::canonicalize(path)?,
+        })
+    }
+
+    #[must_use]
+    pub fn resolved(&self) -> &Path {
+        &self.resolved
+    }
+
+    /// Recheck children first, including the actual target of each logical directory.
+    pub fn verify_all(directories: &[Self]) -> Result<()> {
+        for directory in directories.iter().rev() {
+            let resolved = fs::canonicalize(&directory.path)?;
+            let current = foundation::batch::fast_img_scope::DirectoryStamp::from_metadata(
+                &fs::symlink_metadata(&resolved)?,
+            )?;
+            anyhow::ensure!(
+                resolved == directory.resolved && current == directory.stamp,
+                "directory changed during content scan {}; inventory is incomplete",
+                directory.path.display()
+            );
+        }
+        Ok(())
+    }
+}
+
 impl ContentScan {
+    pub fn verify_directories(&self) -> Result<()> {
+        ScannedDirectory::verify_all(&self.directories)
+    }
+
     /// The selected media inventory at discovery time. Sidecars and other files
     /// are outside this history grouping identity.
     #[must_use]
@@ -325,18 +394,31 @@ pub fn scan_content(
     filter: ProcessingFilter,
     session_audit: Option<&Path>,
 ) -> Result<ContentScan> {
-    scan_content_with_link_check(target, filter, session_audit, |resolved| {
-        safety_check(resolved)?;
-        foundation::safety::check_dangerous_directory(resolved).map_err(anyhow::Error::msg)
-    })
+    scan_content_with_link_check(target, filter, session_audit, check_source_link)
+}
+
+/// Scan while reporting each regular file whose classification has completed.
+pub fn scan_content_with_progress(
+    target: &Path,
+    filter: ProcessingFilter,
+    session_audit: Option<&Path>,
+    fail_fast: bool,
+    inspected: impl FnMut(),
+) -> Result<ContentScan> {
+    scan_content_with_options(
+        target,
+        filter,
+        session_audit,
+        true,
+        fail_fast,
+        check_source_link,
+        inspected,
+    )
 }
 
 /// The same inventory policy without progress output, audit writes, or processing.
 pub fn inspect_content(target: &Path, filter: ProcessingFilter) -> Result<ContentScan> {
-    scan_content_with_options(target, filter, None, false, |resolved| {
-        safety_check(resolved)?;
-        foundation::safety::check_dangerous_directory(resolved).map_err(anyhow::Error::msg)
-    })
+    scan_content_with_options(target, filter, None, false, false, check_source_link, || {})
 }
 
 fn scan_content_with_link_check(
@@ -345,30 +427,33 @@ fn scan_content_with_link_check(
     session_audit: Option<&Path>,
     check_link: impl Fn(&Path) -> Result<()>,
 ) -> Result<ContentScan> {
-    scan_content_with_options(target, filter, session_audit, true, check_link)
+    scan_content_with_options(target, filter, session_audit, true, true, check_link, || {})
 }
 
-fn scan_content_with_options(
+fn check_source_link(resolved: &Path) -> Result<()> {
+    safety_check(resolved)?;
+    foundation::safety::check_dangerous_directory(resolved).map_err(anyhow::Error::msg)
+}
+
+/// Visit logical source names under the same directory-link policy as preflight.
+/// The visitor chooses which regular files to read and how to handle file links.
+pub fn visit_source_entries(
     target: &Path,
-    filter: ProcessingFilter,
-    session_audit: Option<&Path>,
-    display_summary: bool,
+    visit: impl FnMut(&Path, Option<&Path>, Option<&Path>, &fs::Metadata) -> Result<()>,
+) -> Result<Vec<ScannedDirectory>> {
+    visit_source_entries_with(target, check_source_link, visit)
+}
+
+fn visit_source_entries_with(
+    target: &Path,
     check_link: impl Fn(&Path) -> Result<()>,
-) -> Result<ContentScan> {
-    let dim = if colors_enabled() { "\x1b[2m" } else { "" };
-    let reset = if colors_enabled() { "\x1b[0m" } else { "" };
-    if display_summary {
-        draw_separator("Scanning Content");
-        println!("{dim}   Analyzing directory structure...{reset}");
-    }
-
-    let mut scan = ContentScan::default();
-    let mut routed_images = std::collections::HashSet::new();
-    let mut routed_videos = std::collections::HashSet::new();
-
+    mut visit: impl FnMut(&Path, Option<&Path>, Option<&Path>, &fs::Metadata) -> Result<()>,
+) -> Result<Vec<ScannedDirectory>> {
+    let mut observed = Vec::new();
     let mut root = Some(target.to_path_buf());
     let mut directories = Vec::<(PathBuf, PathBuf, fs::ReadDir)>::new();
     loop {
+        foundation::batch_control::checkpoint()?;
         let path = if let Some(path) = root.take() {
             path
         } else {
@@ -376,27 +461,32 @@ fn scan_content_with_options(
                 break;
             };
             match entries.next() {
-                Some(entry) => entry
-                    .with_context(|| {
-                        format!(
-                            "Cannot read content scan directory {}; inventory is incomplete",
-                            directory.display()
-                        )
-                    })?
-                    .path(),
+                Some(entry) => directory.join(
+                    entry
+                        .with_context(|| {
+                            format!(
+                                "Cannot read content scan directory {}; inventory is incomplete",
+                                directory.display()
+                            )
+                        })?
+                        .file_name(),
+                ),
                 None => {
                     directories.pop();
                     continue;
                 }
             }
         };
+        if path != target && foundation::is_hidden_file(&path) {
+            continue;
+        }
         let link_metadata = fs::symlink_metadata(&path).with_context(|| {
             format!(
                 "Cannot inspect content scan path {}; inventory is incomplete",
                 path.display()
             )
         })?;
-        let metadata = if link_metadata.file_type().is_symlink() {
+        let (metadata, checked_target) = if link_metadata.file_type().is_symlink() {
             let resolved = fs::canonicalize(&path).with_context(|| {
                 format!(
                     "Cannot resolve content scan link {}; inventory is incomplete",
@@ -410,22 +500,30 @@ fn scan_content_with_options(
                     resolved.display()
                 )
             })?;
-            fs::metadata(&path).with_context(|| {
+            let metadata = fs::symlink_metadata(&resolved).with_context(|| {
                 format!(
                     "Cannot stat content scan path {}; inventory is incomplete",
                     path.display()
                 )
-            })?
+            })?;
+            anyhow::ensure!(
+                !metadata.is_symlink() && fs::canonicalize(&path)? == resolved,
+                "content scan link changed {}; inventory is incomplete",
+                path.display()
+            );
+            (metadata, Some(resolved))
         } else {
-            link_metadata
+            (link_metadata, None)
         };
         if metadata.is_dir() {
-            let resolved = fs::canonicalize(&path).with_context(|| {
-                format!(
-                    "Cannot resolve content scan directory {}; inventory is incomplete",
-                    path.display()
-                )
-            })?;
+            let resolved = checked_target
+                .map_or_else(|| fs::canonicalize(&path), Ok)
+                .with_context(|| {
+                    format!(
+                        "Cannot resolve content scan directory {}; inventory is incomplete",
+                        path.display()
+                    )
+                })?;
             if directories
                 .iter()
                 .any(|(_, ancestor, _)| ancestor == &resolved)
@@ -435,20 +533,58 @@ fn scan_content_with_options(
                     path.display()
                 );
             }
-            // Validate links before opening their target directories.
-            let entries = fs::read_dir(&path).with_context(|| {
+            // Open the approved target; report children under the selected directory name.
+            let entries = fs::read_dir(&resolved).with_context(|| {
                 format!(
                     "Cannot open content scan directory {}; inventory is incomplete",
                     path.display()
                 )
             })?;
-            if path == target {
-                scan.source_root = Some(resolved.clone());
-            }
+            observed.push(ScannedDirectory {
+                path: path.clone(),
+                resolved: resolved.clone(),
+                stamp: foundation::batch::fast_img_scope::DirectoryStamp::from_metadata(&metadata)?,
+                times: fs::FileTimes::new()
+                    .set_accessed(metadata.accessed()?)
+                    .set_modified(metadata.modified()?),
+            });
             directories.push((path, resolved, entries));
             continue;
         }
-        let path = path.as_path();
+        let approved_parent = directories
+            .last()
+            .map(|(_, resolved, _)| resolved.as_path());
+        visit(&path, approved_parent, checked_target.as_deref(), &metadata)?;
+    }
+    ScannedDirectory::verify_all(&observed)?;
+    Ok(observed)
+}
+
+fn scan_content_with_options(
+    target: &Path,
+    filter: ProcessingFilter,
+    session_audit: Option<&Path>,
+    display_summary: bool,
+    fail_fast: bool,
+    check_link: impl Fn(&Path) -> Result<()>,
+    mut inspected: impl FnMut(),
+) -> Result<ContentScan> {
+    let dim = if colors_enabled() { "\x1b[2m" } else { "" };
+    let reset = if colors_enabled() { "\x1b[0m" } else { "" };
+    if display_summary {
+        draw_separator("Scanning Content");
+        println!("{dim}   Analyzing directory structure...{reset}");
+    }
+
+    let mut scan = ContentScan::default();
+
+    let exclusive = foundation::delivery_codec_strategy::exclude_regular();
+    let regular_only = foundation::runtime_config::regular_vid_only();
+    // The launcher applies fail-fast to the repair outcome before dispatching workers.
+    let repair_video =
+        filter == ProcessingFilter::VideosOnly && foundation::runtime_config::advanced_vid_repair();
+    let mut live = foundation::live_photo::LivePhotoScan::default();
+    scan.directories = visit_source_entries_with(target, check_link, |path, _, link, metadata| {
         path.file_name().and_then(|n| n.to_str()).with_context(|| {
             format!(
                 "Cannot represent content scan path {}; inventory is incomplete",
@@ -456,7 +592,7 @@ fn scan_content_with_options(
             )
         })?;
         if foundation::is_hidden_file(path) {
-            continue;
+            return Ok(());
         }
         if path.to_str().is_none() {
             bail!(
@@ -465,7 +601,11 @@ fn scan_content_with_options(
             );
         }
         if !metadata.is_file() {
-            continue;
+            scan.excluded_non_regular_count = scan
+                .excluded_non_regular_count
+                .checked_add(1)
+                .context("content scan excluded entry count overflow")?;
+            return Ok(());
         }
         scan.total_files = scan
             .total_files
@@ -476,63 +616,100 @@ fn scan_content_with_options(
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let observed = foundation::batch::DiscoveredSource::from_metadata(path, &metadata)
-            .with_context(|| {
-                format!(
-                    "observe content scan source {}; inventory is incomplete",
-                    path.display()
-                )
-            })?;
-        let route = classify_media_owner(path).with_context(|| {
+        let incomplete = || {
             format!(
                 "Cannot classify content scan path {}; inventory is incomplete",
                 path.display()
             )
-        })?;
+        };
+        let (observed, owner) = observe_scanned_media(path, metadata).with_context(incomplete)?;
+        let (route, mut probe_failure) = match owner {
+            Ok(route) => (route, None),
+            Err(error)
+                if filter == ProcessingFilter::ImagesOnly
+                    && link.is_none()
+                    && damaged_animation_outside_img(observed.resolved_path(), &error) =>
+            {
+                (Some(PIPELINE_VIDEO.to_owned()), None)
+            }
+            Err(error) => {
+                foundation::batch_control::checkpoint()?;
+                let Some(code) =
+                    content_probe_failure_code(&error).filter(|_| !fail_fast || repair_video)
+                else {
+                    return Err(error.context(incomplete()));
+                };
+                (None, Some(code))
+            }
+        };
+        let is_img = route.as_deref() == Some(PIPELINE_IMAGE);
+        let is_vid = route.as_deref() == Some(PIPELINE_VIDEO);
+        let in_scope = (filter.accepts_image() && is_img) || (filter.accepts_video() && is_vid);
+        // Without scope exclusion, only probe the first audio sample, not every frame.
+        if !exclusive
+            && repair_video
+            && is_vid
+            && ext == "mp4"
+            && foundation::ffprobe::first_aac_is_config(path)
+        {
+            probe_failure = Some("movie_aac_config_sample");
+        }
+        let covered = if in_scope && (exclusive || regular_only) && probe_failure.is_none() {
+            match foundation::delivery_codec_strategy::scope_excludes(path, &mut live) {
+                Ok(covered) => covered,
+                Err(error) => {
+                    foundation::batch_control::checkpoint()?;
+                    let code =
+                        foundation::delivery_codec_strategy::regular_probe_failure_code(&error);
+                    let recoverable = repair_video && code == "movie_aac_config_sample";
+                    if fail_fast && !recoverable {
+                        return Err(error);
+                    }
+                    if display_summary && !recoverable {
+                        eprintln!(
+                            "[FAIL] Regular scope inspection failed, source retained: {code}"
+                        );
+                    }
+                    probe_failure = Some(code);
+                    false
+                }
+            }
+        } else {
+            false
+        };
         observed.verify_discovery_metadata().with_context(|| {
             format!(
                 "source changed during content scan {}; inventory is incomplete",
                 path.display()
             )
         })?;
-        let is_img = route.as_deref() == Some(PIPELINE_IMAGE);
-        let is_vid = route.as_deref() == Some(PIPELINE_VIDEO);
-        if is_img {
+        if probe_failure.is_some() {
+            scan.probe_failures += 1;
+        } else if covered {
+            scan.excluded_regular_count += 1;
+        } else if is_img {
             scan.img_count = scan
                 .img_count
                 .checked_add(1)
                 .context("content scan image count overflow")?;
-            routed_images.insert(
-                path.strip_prefix(target)
-                    .unwrap_or(path)
-                    .display()
-                    .to_string(),
-            );
-        }
-        if is_vid {
+        } else if is_vid {
             scan.vid_count = scan
                 .vid_count
                 .checked_add(1)
                 .context("content scan video count overflow")?;
-            routed_videos.insert(
-                path.strip_prefix(target)
-                    .unwrap_or(path)
-                    .display()
-                    .to_string(),
-            );
         }
-        if ext == "xmp" && !is_img && !is_vid {
+        if ext == "xmp" && !is_img && !is_vid && probe_failure.is_none() {
             scan.xmp_count = scan
                 .xmp_count
                 .checked_add(1)
                 .context("content scan sidecar count overflow")?;
-        } else if !is_img && !is_vid {
+        } else if !is_img && !is_vid && probe_failure.is_none() {
             scan.other_count = scan
                 .other_count
                 .checked_add(1)
                 .context("content scan other file count overflow")?;
         }
-        let include_size = (filter.accepts_image() && is_img) || (filter.accepts_video() && is_vid);
+        let include_size = in_scope && !covered && probe_failure.is_none();
         let relative = path
             .strip_prefix(target)
             .context("content scan source is outside its root")?;
@@ -547,12 +724,15 @@ fn scan_content_with_options(
                 ScanRoute::Image
             } else if is_vid {
                 ScanRoute::Video
+            } else if probe_failure.is_some() {
+                ScanRoute::Unclassified
             } else if ext == "xmp" {
                 ScanRoute::Sidecar
             } else {
                 ScanRoute::CopyOnly
             },
             selected: include_size,
+            probe_failure,
             source: observed,
         });
         if include_size {
@@ -561,23 +741,30 @@ fn scan_content_with_options(
                 .checked_add(metadata.len())
                 .context("content scan media byte total overflow")?;
         }
-    }
-
+        inspected();
+        Ok(())
+    })?;
+    live.verify_unchanged()?;
+    scan.source_root = scan.directories.first().map(|dir| dir.resolved.clone());
     if !filter.accepts_video() {
         scan.vid_count = 0;
-        routed_videos.clear();
     }
     if !filter.accepts_image() {
         scan.img_count = 0;
-        routed_images.clear();
     }
 
-    scan.routed_images = routed_images.into_iter().collect();
-    scan.routed_videos = routed_videos.into_iter().collect();
-    scan.routed_images.sort();
-    scan.routed_videos.sort();
     scan.entries
         .sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
+    for entry in scan.entries.iter().filter(|entry| entry.selected) {
+        let routes = match entry.route {
+            ScanRoute::Image => &mut scan.routed_images,
+            ScanRoute::Video => &mut scan.routed_videos,
+            ScanRoute::Unclassified | ScanRoute::CopyOnly | ScanRoute::Sidecar => continue,
+        };
+        routes.push(entry.relative_path.display().to_string());
+    }
+    scan.routed_images.sort_unstable();
+    scan.routed_videos.sort_unstable();
 
     if display_summary {
         let bold = if colors_enabled() { "\x1b[1m" } else { "" };
@@ -610,29 +797,53 @@ fn scan_content_with_options(
         );
     }
 
-    audit_line(
-        session_audit,
-        &format!(
+    if let Some(audit) = session_audit {
+        let summary = format!(
             "ROUTING_SUMMARY images={} videos={} mode={}",
             scan.routed_images.len(),
             scan.routed_videos.len(),
             filter.verify_mode_label()
-        ),
-    )
-    .context("record content scan routing summary")?;
-    for rel in &scan.routed_images {
-        audit_line(
-            session_audit,
-            &format_session_audit_routed(PIPELINE_IMAGE, rel),
+        );
+        let images = scan
+            .routed_images
+            .iter()
+            .map(|rel| format_session_audit_routed(PIPELINE_IMAGE, rel));
+        let videos = scan
+            .routed_videos
+            .iter()
+            .map(|rel| format_session_audit_routed(PIPELINE_VIDEO, rel));
+        let rejected = scan
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.route == ScanRoute::Unclassified
+                    || entry
+                        .probe_failure
+                        .is_some_and(|code| code.starts_with("movie_"))
+            })
+            .map(|entry| -> Result<String> {
+                let record = InventoryRejection {
+                    relative_path: entry.relative_path.display().to_string(),
+                    blake3: entry.source.content_blake3(),
+                    reason: entry
+                        .probe_failure
+                        .context("missing content failure reason")?
+                        .to_owned(),
+                };
+                Ok(format!(
+                    "{INVENTORY_REJECTED_PREFIX}{}",
+                    serde_json::to_string(&record)?
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        append_jsonl_audit_records(
+            audit,
+            std::iter::once(summary)
+                .chain(images)
+                .chain(videos)
+                .chain(rejected),
         )
-        .with_context(|| format!("record content scan image route {rel}"))?;
-    }
-    for rel in &scan.routed_videos {
-        audit_line(
-            session_audit,
-            &format_session_audit_routed(PIPELINE_VIDEO, rel),
-        )
-        .with_context(|| format!("record content scan video route {rel}"))?;
+        .context("record content scan routes")?;
     }
     Ok(scan)
 }
@@ -996,123 +1207,95 @@ pub fn sync_non_media_files(
     target: &Path,
     output: &Path,
     scan: &ContentScan,
-    img_bin: &Path,
     session_audit: Option<&Path>,
 ) -> Result<()> {
     draw_separator("Syncing Non-Media Files");
-    let rsync = if Path::new("/opt/homebrew/opt/rsync/bin/rsync").is_file() {
-        "/opt/homebrew/opt/rsync/bin/rsync"
-    } else {
-        "rsync"
+    use foundation::pipeline::verification::FinalInputObservation;
+    let output_root = foundation::metadata::ScannedCopyRoot::open(output)?;
+    let mut published = 0usize;
+    let mut matched = 0usize;
+    let mut retained = 0usize;
+    let mut mirrored = std::collections::HashSet::new();
+    let mut include_parents = |relative: &Path| {
+        for parent in relative.ancestors().skip(1) {
+            if !mirrored.insert(parent.to_owned()) {
+                break;
+            }
+        }
     };
-    let mut excludes = vec!["--exclude=*.[xX][mM][pP]".to_string()];
-    if scan.img_count > 0 {
-        for rel in &scan.routed_images {
-            excludes.push(format!("--exclude=/{}", Path::new(rel).display()));
-        }
+    for entry in scan.entries.iter().filter(|entry| entry.selected) {
+        include_parents(&entry.relative_path);
     }
-    if scan.vid_count > 0 {
-        for rel in &scan.routed_videos {
-            excludes.push(format!("--exclude=/{}", Path::new(rel).display()));
-        }
-    }
-    let _ = audit_line(
-        session_audit,
-        &format!("RSYNC_START excludes={}", excludes.len()),
-    );
-    for exclude in &excludes {
-        let _ = audit_line(session_audit, &format!("RSYNC_EXCLUDE {exclude}"));
-    }
-    let src = format!("{}/", target.display());
-    let dest = format!("{}/", output.display());
-    let mut cmd = vec![
-        rsync.to_string(),
-        "-av".to_string(),
-        "--ignore-existing".to_string(),
-    ];
-    cmd.extend(excludes);
-    cmd.push(src);
-    cmd.push(dest);
-    let _ = audit_line(session_audit, &format!("RSYNC_CMD {}", cmd.join(" ")));
-    let proc = {
+    for entry in scan.entries.iter().filter(|entry| {
+        entry.route == ScanRoute::CopyOnly
+            && !foundation::delivery_codec_strategy::exclude_regular()
+            && !foundation::runtime_config::regular_vid_only()
+    }) {
         let _transaction = foundation::batch_control::begin_transaction()?;
-        Command::new(rsync)
-            .args(&cmd[1..])
-            .output()
-            .context("run rsync for non-media sync")?
-    };
-    if proc.status.success() {
-        let _ = audit_line(session_audit, "RSYNC_OK");
-        println!("   {} Non-media files synced.", pick_symbol("✅", "[OK]"));
-    } else {
-        let stderr = String::from_utf8_lossy(&proc.stderr);
-        let _ = audit_line(
-            session_audit,
-            &format!(
-                "RSYNC_FAIL code={} stderr={}",
-                delegated_exit_code(proc.status, rsync, "sync_non_media_files rsync"),
-                stderr.chars().take(500).collect::<String>()
-            ),
+        if foundation::conversion::input_file_is_symlink(entry.source.path())? {
+            retained += 1;
+            eprintln!(
+                "   [RETAIN] {}: source is a symbolic link",
+                entry.relative_path.display()
+            );
+            continue;
+        }
+        entry.source.verify_discovery_metadata()?;
+        if foundation::media_conversion_gate::reject_suspected_apate_wrapper(entry.source.path())
+            .is_err()
+        {
+            entry.source.verify_unchanged()?;
+            retained += 1;
+            eprintln!(
+                "   [RETAIN] {}: possible wrapped file or inspection failure",
+                entry.relative_path.display()
+            );
+            continue;
+        }
+        let source = FinalInputObservation::capture(entry.source.path())?;
+        anyhow::ensure!(
+            source.blake3() == entry.source.content_blake3(),
+            "copy source differs from scan: {}",
+            entry.source.path().display()
         );
-        eprintln!(
-            "   {} rsync exited {} (see session log).",
-            pick_symbol("⚠", "[WARN]"),
-            delegated_exit_code(proc.status, rsync, "sync_non_media_files rsync")
-        );
+        entry.source.verify_discovery_metadata()?;
+        if output_root.publish(&entry.relative_path, &source)? {
+            published += 1;
+        } else {
+            matched += 1;
+        }
+        include_parents(&entry.relative_path);
     }
-
-    let ts_cmd = [
-        img_bin.to_string_lossy().to_string(),
-        "restore-timestamps".to_string(),
-        target.display().to_string(),
-        output.display().to_string(),
-    ];
-    let _ = audit_line(
+    audit_line(
         session_audit,
-        &format!("TIMESTAMP_RESTORE_CMD {}", ts_cmd.join(" ")),
+        &format!(
+            "NON_MEDIA_SYNC_OK published={published} already_matched={matched} retained={retained}"
+        ),
+    )?;
+    println!(
+        "   Non-media files: {published} copied, {matched} already matched, {retained} retained."
     );
-    let ts_proc = run_timestamp_restore(img_bin, target, output)?;
-    if ts_proc.status.success() {
-        let _ = audit_line(session_audit, "TIMESTAMP_RESTORE_OK");
-        println!("   {} Timestamps restored.", pick_symbol("✅", "[OK]"));
-    } else {
-        let stderr = String::from_utf8_lossy(&ts_proc.stderr);
-        let _ = audit_line(
-            session_audit,
-            &format!(
-                "TIMESTAMP_RESTORE_FAIL code={} stderr={}",
-                delegated_exit_code(
-                    ts_proc.status,
-                    "img",
-                    "sync_non_media_files restore-timestamps"
-                ),
-                stderr.chars().take(300).collect::<String>()
-            ),
-        );
-        eprintln!(
-            "   {} Timestamp restore exited {} (see session log).",
-            pick_symbol("⚠", "[WARN]"),
-            delegated_exit_code(
-                ts_proc.status,
-                "img",
-                "sync_non_media_files restore-timestamps"
-            )
-        );
-    }
-    Ok(())
-}
 
-fn run_timestamp_restore(
-    img_bin: &Path,
-    target: &Path,
-    output: &Path,
-) -> Result<std::process::Output> {
-    let _transaction = foundation::batch_control::begin_transaction()?;
-    let mut command = Command::new(img_bin);
-    command.arg("restore-timestamps").arg(target).arg(output);
-    foundation::production_lock::inherit_active_lease(&mut command)
-        .context("inherit the parent production-task lease for timestamp restore")?;
-    command.output().context("run img restore-timestamps")
+    let mut restored = 0;
+    for directory in scan.directories.iter().rev() {
+        let relative = directory.path.strip_prefix(target)?;
+        if mirrored.contains(relative) {
+            let _transaction = foundation::batch_control::begin_transaction()?;
+            if output_root
+                .restore_directory_times(relative, directory.times)
+                .with_context(|| {
+                    format!("restore scanned directory times for {}", relative.display())
+                })?
+            {
+                restored += 1;
+            }
+        }
+    }
+    audit_line(
+        session_audit,
+        &format!("TIMESTAMP_RESTORE_OK directories={restored}"),
+    )?;
+    Ok(())
 }
 
 #[must_use]
@@ -1152,7 +1335,7 @@ pub fn build_size_comparison_summary(
         None
     };
     format!(
-        "{} Before/After Size Comparison\n   Operation Mode:  {operation_mode}\n   Processing Type: {processing_type}\n   Total Before:    {}\n   Total After:     {}\n   Difference:      {}\n   Change:          {}",
+        "{} Before/After Size Comparison (files converted this run)\n   Operation Mode:  {operation_mode}\n   Processing Type: {processing_type}\n   Total Before:    {}\n   Total After:     {}\n   Difference:      {}\n   Change:          {}",
         pick_symbol("📊", "[STATS]"),
         format_bytes(before_bytes),
         format_bytes(after_bytes),
@@ -1394,8 +1577,7 @@ fn fast_img_file_failure_receipt(
 ) -> Option<Value> {
     let report = fast_img_counted_failure_receipt(text, stats)?;
     let count = |key| usize::try_from(report.get(key)?.as_u64()?).ok();
-    if failures_outside_checkpoint(&report, stats.failed)? != 0
-        || count("failed_sources_retained") != Some(stats.failed)
+    if count("failed_sources_retained") != Some(stats.failed)
         || count("failed_sources_verified") != Some(stats.failed)
         || !report.get("finalization_error")?.is_null()
         || !report.get("retention_unknown_reason")?.is_null()
@@ -1415,6 +1597,9 @@ pub fn fast_img_partial_cleanup_verified(
     photos: bool,
 ) -> Option<usize> {
     let report = fast_img_file_failure_receipt(text, stats)?;
+    if failures_outside_checkpoint(&report, stats.failed)? != 0 {
+        return None;
+    }
     (fast_img_delivery_matches(&report, stats, source, output, photos)
         && report["retained_only_complete"].as_bool() != Some(true))
     .then_some(stats.failed)
@@ -1422,6 +1607,22 @@ pub fn fast_img_partial_cleanup_verified(
 
 // Shared delivery checks are necessary evidence, never sufficient authority for cleanup.
 fn fast_img_delivery_matches(
+    report: &Value,
+    stats: &crate::infra::process_stream::ProcessorStats,
+    source: &Path,
+    output: &Path,
+    photos: bool,
+) -> bool {
+    fast_img_delivery_scope_matches(report, stats, source, output, photos)
+        && (report["primary_verification_complete"].as_bool() == Some(true)
+            || (photos
+                && report["encoded"].as_u64() == Some(0)
+                && report["retained_delivery_complete"].as_bool() == Some(true)))
+        && (report["primary_cleanup_complete"].as_bool() == Some(true)
+            || report["retained_delivery_complete"].as_bool() == Some(true))
+}
+
+fn fast_img_delivery_scope_matches(
     report: &Value,
     stats: &crate::infra::process_stream::ProcessorStats,
     source: &Path,
@@ -1445,8 +1646,6 @@ fn fast_img_delivery_matches(
     delivered
         && report["source_directory"].as_str().map(Path::new) == Some(source)
         && report["output_directory"].as_str().map(Path::new) == Some(output)
-        && report["primary_verification_complete"].as_bool() == Some(true)
-        && report["primary_cleanup_complete"].as_bool() == Some(true)
 }
 
 /// Display evidence only; does not authorize output cleanup or retry.
@@ -1474,7 +1673,11 @@ pub fn fast_img_partial_delivery_presentation(
         let Some(verified) = original["photos_verified"].as_u64() else {
             return false;
         };
-        if verified == 0 || original["source_cleanup_confirmed"].as_u64() != Some(verified) {
+        if verified == 0
+            || (original["source_cleanup_confirmed"].as_u64() != Some(verified)
+                && !(report["retained_delivery_complete"].as_bool() == Some(true)
+                    && original["source_cleanup_confirmed"].as_u64() == Some(0)))
+        {
             return false;
         }
         verified
@@ -1511,15 +1714,29 @@ pub fn fast_img_partial_delivery_presentation(
         || verified.as_u64() != Some(failed)
         || !reason.is_null()
         || !verification_error.is_null();
+    // Original-only imports have no encoded-output gate. Their own proof can
+    // explain a partial result, never authorize cleanup of the working copy.
+    let originals_complete = photos
+        && original_count == succeeded
+        && original["source_cleanup_confirmed"].as_u64() == Some(succeeded)
+        && report["primary_verification_complete"].as_bool() == Some(false)
+        && report["primary_cleanup_complete"].as_bool() == Some(true)
+        && report["original_verification_deferred"].as_bool() == Some(false)
+        && report["verification_deferred"].as_bool() == Some(false)
+        && report["source_retained"]
+            .as_u64()
+            .is_some_and(|n| n >= failed)
+        && !retention_unverified
+        && fast_img_delivery_scope_matches(&report, stats, source, output, photos);
     stats.succeeded > 0
-        && fast_img_delivery_matches(&report, stats, source, output, photos)
+        && (originals_complete || fast_img_delivery_matches(&report, stats, source, output, photos))
         && report["encoded"]
             .as_u64()
             .and_then(|count| count.checked_add(original_count))
             == Some(succeeded)
         && report["photos_delivery_deferred"].as_bool() == Some(false)
         && finalization.is_null()
-        && (retention_unverified || outside_checkpoint > 0)
+        && (originals_complete || retention_unverified || outside_checkpoint > 0)
 }
 
 pub fn fast_img_retained_only_verified(
@@ -1531,7 +1748,14 @@ pub fn fast_img_retained_only_verified(
     let Some(report) = fast_img_file_failure_receipt(text, stats) else {
         return false;
     };
-    stats.succeeded == 0
+    // A retained-only receipt never authorizes cleanup or expands a retry.
+    let activity = &report["photos_import_activity"];
+    failures_outside_checkpoint(&report, stats.failed).is_some()
+        && stats.succeeded == 0
+        && (activity.is_null()
+            || (activity["submitted"].as_u64() == Some(0)
+                && activity["acknowledged"].as_u64() == Some(0)))
+        && report["retained_delivery_complete"].as_bool() != Some(true)
         && report["encoded"].as_u64() == Some(0)
         && report["photos_verified"].as_u64() == Some(0)
         && report["retained_only_complete"].as_bool() == Some(true)
@@ -1941,6 +2165,21 @@ pub struct FastImgCleanupInventory {
     directories: Option<u64>,
     symlinks: Option<u64>,
     other_entries: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    adjacent_candidates: Option<AdjacentCandidates>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum AdjacentCandidates {
+    Observed {
+        roots: u64,
+        regular_files: u64,
+        logical_bytes: u64,
+    },
+    Unknown {
+        reason: &'static str,
+    },
 }
 
 /// Read-only metadata measured after a cleanup leaves its output directory behind.
@@ -1974,7 +2213,7 @@ enum ResidualEntryKind {
 
 #[derive(Debug, Default)]
 struct ResidualInventoryCounts {
-    entries: usize,
+    adjacent_roots: u64,
     regular_files: u64,
     regular_bytes: u64,
     directories: u64,
@@ -1990,11 +2229,8 @@ impl ResidualInventoryCounts {
         path: &Path,
         kind: ResidualEntryKind,
         size: u64,
+        collect_sample: bool,
     ) -> Result<(), &'static str> {
-        self.entries += 1;
-        if self.entries > RESIDUAL_ENTRY_LIMIT {
-            return Err("entry_limit");
-        }
         let count = match kind {
             ResidualEntryKind::RegularFile => {
                 self.regular_bytes = self
@@ -2008,6 +2244,9 @@ impl ResidualInventoryCounts {
             ResidualEntryKind::Other => &mut self.other_entries,
         };
         *count += 1; // Every category is bounded by RESIDUAL_ENTRY_LIMIT.
+        if !collect_sample {
+            return Ok(());
+        }
         if let Some(relative_path) = path
             .to_str()
             .filter(|value| value.len() <= RESIDUAL_SAMPLE_PATH_BYTES)
@@ -2056,11 +2295,104 @@ fn output_residual_inventory(root: &Path, root_metadata: &fs::Metadata) -> Outpu
     }
 }
 
+struct ResidualScanBudget {
+    remaining_entries: usize,
+    collect_sample: bool,
+    // When set, descend only into unbound publication directory names at depth zero.
+    adjacent_exclusions: Option<std::collections::HashSet<std::ffi::OsString>>,
+}
+
+impl ResidualScanBudget {
+    const fn for_output() -> Self {
+        Self {
+            remaining_entries: RESIDUAL_ENTRY_LIMIT,
+            collect_sample: true,
+            adjacent_exclusions: None,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct PublicationContents {
+    state: &'static str,
+    measured_directories: usize,
+    regular_files_observed: Option<u64>,
+    logical_bytes_observed: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FastImgStagingInventory {
+    #[serde(flatten)]
+    scratch: foundation::jxl_effort_policy::JpegScratchInventory,
+    publication_contents: PublicationContents,
+}
+
+/// Count observed regular-file entries and logical lengths in bounded global publication roots.
+pub fn inspect_fast_img_staging_inventory() -> anyhow::Result<FastImgStagingInventory> {
+    let scratch = foundation::jxl_effort_policy::list_jpeg_effort_scratch()?;
+    let publication_contents = measure_publication_contents(&scratch, 4096);
+    Ok(FastImgStagingInventory {
+        scratch,
+        publication_contents,
+    })
+}
+
+fn measure_publication_contents(
+    scratch: &foundation::jxl_effort_policy::JpegScratchInventory,
+    entry_limit: usize,
+) -> PublicationContents {
+    let mut budget = ResidualScanBudget {
+        remaining_entries: entry_limit,
+        collect_sample: false,
+        adjacent_exclusions: None,
+    };
+    let mut measured_directories = 0;
+    let mut files = 0_u64;
+    let mut bytes = 0_u64;
+    for (root, expected) in scratch.publication_roots() {
+        if budget.remaining_entries == 0 {
+            break;
+        }
+        if let Ok(counts) = observe_output_residuals_with(root, expected, None, &mut budget)
+            && let Some(total) = bytes.checked_add(counts.regular_bytes)
+        {
+            files += counts.regular_files; // The entire observation shares one entry limit.
+            bytes = total;
+            measured_directories += 1;
+        }
+    }
+    let current = scratch.publication_listing_is_current().ok();
+    if current.is_none() {
+        // Observed files can no longer be attributed to this global temporary root.
+        measured_directories = 0;
+    }
+    let complete =
+        current == Some(true) && scratch.all_publication_roots_measured(measured_directories);
+    let measured = complete || measured_directories > 0;
+    PublicationContents {
+        state: if complete {
+            "complete"
+        } else if measured {
+            "partial"
+        } else {
+            "unmeasured"
+        },
+        measured_directories,
+        regular_files_observed: measured.then_some(files),
+        logical_bytes_observed: measured.then_some(bytes),
+    }
+}
+
 fn observe_output_residuals(
     root: &Path,
     root_metadata: &fs::Metadata,
 ) -> Result<ResidualInventoryCounts, &'static str> {
-    observe_output_residuals_with(root, root_metadata, None)
+    observe_output_residuals_with(
+        root,
+        root_metadata,
+        None,
+        &mut ResidualScanBudget::for_output(),
+    )
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -2068,6 +2400,7 @@ fn observe_output_residuals_with(
     root: &Path,
     root_metadata: &fs::Metadata,
     mut classification: Option<&mut CleanupInventoryClassification<'_>>,
+    budget: &mut ResidualScanBudget,
 ) -> Result<ResidualInventoryCounts, &'static str> {
     use std::ffi::{CStr, CString, OsStr};
     use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
@@ -2283,6 +2616,7 @@ fn observe_output_residuals_with(
         depth: usize,
         counts: &mut ResidualInventoryCounts,
         classification: &mut Option<&mut CleanupInventoryClassification<'_>>,
+        budget: &mut ResidualScanBudget,
     ) -> Result<(), &'static str> {
         let before = directory.metadata().map_err(|_| "inspection_failed")?;
         let listing = directory.try_clone().map_err(|_| "inspection_failed")?;
@@ -2315,6 +2649,24 @@ fn observe_output_residuals_with(
             if matches!(name.to_bytes(), b"." | b"..") {
                 continue;
             }
+            budget.remaining_entries = budget
+                .remaining_entries
+                .checked_sub(1)
+                .ok_or("entry_limit")?;
+            let adjacent_root = depth == 0 && budget.adjacent_exclusions.is_some();
+            if adjacent_root {
+                let leaf = OsStr::from_bytes(name.to_bytes());
+                if !leaf
+                    .to_str()
+                    .is_some_and(foundation::fast_img_store::PendingPublication::matches_stage_name)
+                    || budget
+                        .adjacent_exclusions
+                        .as_ref()
+                        .is_some_and(|names| names.contains(leaf))
+                {
+                    continue;
+                }
+            }
             let metadata = entry_metadata(directory, name)?;
             let kind = match metadata.st_mode & libc::S_IFMT {
                 libc::S_IFREG => ResidualEntryKind::RegularFile,
@@ -2322,13 +2674,19 @@ fn observe_output_residuals_with(
                 libc::S_IFLNK => ResidualEntryKind::Symlink,
                 _ => ResidualEntryKind::Other,
             };
+            if adjacent_root {
+                if kind != ResidualEntryKind::Directory {
+                    continue;
+                }
+                counts.adjacent_roots += 1;
+            }
             let path = relative.join(OsStr::from_bytes(name.to_bytes()));
             let size = if kind == ResidualEntryKind::RegularFile {
                 u64::try_from(metadata.st_size).map_err(|_| "count_overflow")?
             } else {
                 0
             };
-            counts.record(&path, kind, size)?;
+            counts.record(&path, kind, size, budget.collect_sample)?;
             if kind == ResidualEntryKind::RegularFile {
                 if let Some(classification) = classification.as_deref_mut() {
                     classify_file(classification, directory, name, &path, &metadata, size)?;
@@ -2346,7 +2704,7 @@ fn observe_output_residuals_with(
                 if !same_entry(&metadata, &entry_metadata(&child, c".")?) {
                     return Err("directory_changed");
                 }
-                walk(&child, &path, depth + 1, counts, classification)?;
+                walk(&child, &path, depth + 1, counts, classification, budget)?;
                 entries_to_recheck.push((name.to_owned(), metadata));
             }
         }
@@ -2375,6 +2733,7 @@ fn observe_output_residuals_with(
         0,
         &mut counts,
         &mut classification,
+        budget,
     )?;
     let after = open_root(root)?
         .metadata()
@@ -2390,6 +2749,7 @@ fn observe_output_residuals_with(
     _root: &Path,
     _root_metadata: &fs::Metadata,
     classification: Option<&mut CleanupInventoryClassification<'_>>,
+    _budget: &mut ResidualScanBudget,
 ) -> Result<ResidualInventoryCounts, &'static str> {
     Err(if classification.is_some() {
         "unsupported_platform"
@@ -2412,6 +2772,19 @@ pub fn inspect_fast_img_cleanup_inventory(output: &Path) -> FastImgCleanupInvent
         directories: None,
         symlinks: None,
         other_entries: None,
+        adjacent_candidates: None,
+    };
+    let bound_marker = || {
+        let marker = foundation::fast_img_store::read_marker(output)
+            .map_err(|_| "checkpoint_unavailable")?;
+        if marker.working_copy.as_os_str() != output.as_os_str()
+            || marker.src_dir.starts_with(output)
+            || output.starts_with(&marker.src_dir)
+            || foundation::safety::check_apple_photos_library(&marker.src_dir).is_err()
+        {
+            return Err("unsafe_path");
+        }
+        Ok(marker)
     };
     let observation = (|| -> Result<Option<_>, &'static str> {
         if !output.is_absolute()
@@ -2442,6 +2815,22 @@ pub fn inspect_fast_img_cleanup_inventory(output: &Path) -> FastImgCleanupInvent
                             {
                                 return Err("unsafe_path");
                             }
+                            let adjacent = bound_marker().and_then(|marker| {
+                                let adjacent = observe_adjacent_candidates(&marker)?;
+                                if bound_marker()? != marker {
+                                    return Err("directory_changed");
+                                }
+                                Ok(adjacent)
+                            });
+                            match fs::symlink_metadata(output) {
+                                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                                Ok(_) => return Err("directory_changed"),
+                                Err(_) => return Err("inspection_failed"),
+                            }
+                            report.adjacent_candidates =
+                                Some(adjacent.unwrap_or_else(|reason| {
+                                    AdjacentCandidates::Unknown { reason }
+                                }));
                             return Ok(None);
                         }
                         Ok(_) => return Err("unsafe_path"),
@@ -2461,26 +2850,22 @@ pub fn inspect_fast_img_cleanup_inventory(output: &Path) -> FastImgCleanupInvent
         {
             return Err("unsafe_path");
         }
-        let marker = foundation::fast_img_store::read_marker(output)
-            .map_err(|_| "checkpoint_unavailable")?;
-        if marker.working_copy.as_os_str() != output.as_os_str()
-            || marker.src_dir.starts_with(output)
-            || output.starts_with(&marker.src_dir)
-            || foundation::safety::check_apple_photos_library(&marker.src_dir).is_err()
-        {
-            return Err("unsafe_path");
-        }
+        let marker = bound_marker()?;
         let mut classification = CleanupInventoryClassification::new(&marker);
-        let counts = observe_output_residuals_with(output, &metadata, Some(&mut classification))?;
-        let current = foundation::fast_img_store::read_marker(output)
-            .map_err(|_| "checkpoint_unavailable")?;
-        if current != marker {
+        let counts = observe_output_residuals_with(
+            output,
+            &metadata,
+            Some(&mut classification),
+            &mut ResidualScanBudget::for_output(),
+        )?;
+        let adjacent = observe_adjacent_candidates(&marker);
+        if bound_marker()? != marker {
             return Err("directory_changed");
         }
-        Ok(Some((counts, classification.groups)))
+        Ok(Some((counts, classification.groups, adjacent)))
     })();
     match observation {
-        Ok(Some((counts, mut groups))) => {
+        Ok(Some((counts, mut groups, adjacent))) => {
             for group in &mut groups {
                 group.sample.sort_unstable();
             }
@@ -2489,6 +2874,8 @@ pub fn inspect_fast_img_cleanup_inventory(output: &Path) -> FastImgCleanupInvent
             report.directories = Some(counts.directories);
             report.symlinks = Some(counts.symlinks);
             report.other_entries = Some(counts.other_entries);
+            report.adjacent_candidates =
+                Some(adjacent.unwrap_or_else(|reason| AdjacentCandidates::Unknown { reason }));
         }
         Ok(None) => {
             report.state = "absent";
@@ -2500,6 +2887,51 @@ pub fn inspect_fast_img_cleanup_inventory(output: &Path) -> FastImgCleanupInvent
         Err(reason) => report.reason = Some(reason),
     }
     report
+}
+
+fn observe_adjacent_candidates(
+    marker: &foundation::pipeline::verification::WorkingCopyMarker,
+) -> Result<AdjacentCandidates, &'static str> {
+    let parent = marker.working_copy.parent().ok_or("unsafe_path")?;
+    foundation::safety::check_dangerous_directory(parent).map_err(|_| "unsafe_path")?;
+    let excluded = || -> Result<_, &'static str> {
+        let records = foundation::fast_img_store::pending_publications(marker)
+            .map_err(|_| "checkpoint_unavailable")?;
+        let mut names = std::collections::HashSet::new();
+        for record in records {
+            if matches!(
+                record
+                    .stage_location()
+                    .map_err(|_| "checkpoint_unavailable")?,
+                foundation::fast_img_store::PublicationStageLocation::OutputParent
+            ) {
+                names.insert(std::ffi::OsString::from(record.stage_name));
+            }
+        }
+        for path in [&marker.working_copy, &marker.src_dir] {
+            if let Ok(relative) = path.strip_prefix(parent)
+                && let Some(first) = relative.components().next()
+            {
+                names.insert(first.as_os_str().to_owned());
+            }
+        }
+        Ok(names)
+    };
+    let metadata = fs::symlink_metadata(parent).map_err(|_| "inspection_failed")?;
+    let mut budget = ResidualScanBudget {
+        remaining_entries: 4096,
+        collect_sample: false,
+        adjacent_exclusions: Some(excluded()?),
+    };
+    let counts = observe_output_residuals_with(parent, &metadata, None, &mut budget)?;
+    if budget.adjacent_exclusions != Some(excluded()?) {
+        return Err("directory_changed");
+    }
+    Ok(AdjacentCandidates::Observed {
+        roots: counts.adjacent_roots,
+        regular_files: counts.regular_files,
+        logical_bytes: counts.regular_bytes,
+    })
 }
 
 fn fast_img_prune_empty_dirs(
@@ -2964,67 +3396,36 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(production_lease)]
-    fn timestamp_restore_inherits_production_lease() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-
-        const STATE: &str = "MFB_TEST_TIMESTAMP_LEASE_STATE";
-        let thread = std::thread::current();
-        let test = thread.name().context("libtest timestamp test name")?;
-        let executable = std::env::current_exe()?;
-        match std::env::var(STATE).as_deref() {
-            Ok("worker") => {
-                let _lease = foundation::production_lock::acquire_production_lease()?;
-            }
-            Ok("launcher") => {
-                let temporary = tempfile::tempdir()?;
-                let root = temporary.path().canonicalize()?;
-                let source = root.join("source");
-                let output = root.join("output");
-                fs::create_dir(&source)?;
-                fs::create_dir(&output)?;
-                let adapter = root.join("img");
-                fs::write(
-                    &adapter,
-                    r#"#!/bin/sh
-[ "$1" = "restore-timestamps" ] && [ -d "$2" ] && [ -d "$3" ] || exit 3
-export MFB_TEST_TIMESTAMP_LEASE_STATE=worker
-exec "$MFB_TEST_TIMESTAMP_TEST_EXE" "$MFB_TEST_TIMESTAMP_TEST_NAME" --exact --nocapture --test-threads=1
-"#,
-                )?;
-                fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700))?;
-                let _executable = foundation::common_utils::EnvGuard::set(
-                    "MFB_TEST_TIMESTAMP_TEST_EXE",
-                    executable
-                        .to_str()
-                        .context("timestamp test executable path")?,
-                );
-                let _name =
-                    foundation::common_utils::EnvGuard::set("MFB_TEST_TIMESTAMP_TEST_NAME", test);
-                let _lease = foundation::production_lock::acquire_production_lease()?;
-                let result = run_timestamp_restore(&adapter, &source, &output)?;
-                anyhow::ensure!(
-                    result.status.success()
-                        && String::from_utf8_lossy(&result.stdout).contains("running 1 test"),
-                    "timestamp worker did not inherit its launcher's lease:\n{}\n{}",
-                    String::from_utf8_lossy(&result.stdout),
-                    String::from_utf8_lossy(&result.stderr)
-                );
-            }
-            _ => {
-                let result = Command::new(executable)
-                    .args([test, "--exact", "--nocapture", "--test-threads=1"])
-                    .env(STATE, "launcher")
-                    .output()?;
-                anyhow::ensure!(
-                    result.status.success()
-                        && String::from_utf8_lossy(&result.stdout).contains("running 1 test"),
-                    "isolated timestamp lease regression failed:\n{}\n{}",
-                    String::from_utf8_lossy(&result.stdout),
-                    String::from_utf8_lossy(&result.stderr)
-                );
-            }
+    fn non_media_sync_keeps_scanned_dates_and_unrelated_output_files() -> Result<()> {
+        use std::time::{Duration, UNIX_EPOCH};
+        let temp = tempfile::tempdir()?;
+        let input = temp.path().join("input");
+        let output = temp.path().join("output");
+        for root in [&input, &output] {
+            fs::create_dir_all(root.join("album"))?;
         }
+        let note = input.join("album/note.txt");
+        let old_output = output.join("album/note.prev");
+        fs::write(&note, b"scanned content")?;
+        fs::write(input.join("album/note.jpg"), b"\xff\xd8\xff\xe0synthetic")?;
+        fs::write(&old_output, b"prior output with same stem")?;
+        let time = UNIX_EPOCH + Duration::from_secs(1_500_000_000);
+        fs::File::open(input.join("album"))?.set_modified(time)?;
+        fs::File::open(&old_output)?.set_modified(time - Duration::from_secs(15))?;
+        let scan = inspect_content(&input, ProcessingFilter::ImagesOnly)?;
+        fs::write(input.join("album/late.txt"), b"late")?;
+        sync_non_media_files(&input, &output, &scan, None)?;
+        assert_eq!(fs::metadata(output.join("album"))?.modified()?, time);
+        assert_eq!(
+            fs::metadata(&old_output)?.modified()?,
+            time - Duration::from_secs(15)
+        );
+        assert_eq!(fs::read(&old_output)?, b"prior output with same stem");
+        assert_eq!(
+            fs::metadata(output.join("album/note.txt"))?.modified()?,
+            fs::metadata(note)?.modified()?
+        );
+        assert!(!output.join("album/late.txt").exists());
         Ok(())
     }
 
@@ -3249,10 +3650,32 @@ printf '%s\n' "$MFB_TEST_VERIFY_SUMMARY"
         ));
     }
 
+    fn isolated_cleanup_test() -> Result<bool> {
+        let test = std::thread::current();
+        let name = test.name().context("cleanup inventory test name")?;
+        if std::env::var("MFB_CLEANUP_INVENTORY_TEST").as_deref() != Ok(name) {
+            let child = Command::new(std::env::current_exe()?)
+                .args([name, "--exact", "--nocapture", "--test-threads=1"])
+                .env("MFB_CLEANUP_INVENTORY_TEST", name)
+                .output()?;
+            anyhow::ensure!(
+                child.status.success()
+                    && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     #[test]
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[serial_test::serial]
     fn historical_output_inventory_never_removes_a_recreated_directory() {
+        if isolated_cleanup_test().unwrap() {
+            return;
+        }
         use foundation::pipeline::verification::{
             FastImgStageName, WorkingCopyMarker, write_marker_atomic,
         };
@@ -3332,19 +3755,7 @@ printf '%s\n' "$MFB_TEST_VERIFY_SUMMARY"
     #[test]
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn fast_img_cleanup_inventory_distinguishes_exact_copy_recovery_and_unknown() -> Result<()> {
-        let test = std::thread::current();
-        let name = test.name().context("cleanup inventory test name")?;
-        if std::env::var("MFB_CLEANUP_INVENTORY_TEST").as_deref() != Ok(name) {
-            let child = Command::new(std::env::current_exe()?)
-                .args([name, "--exact", "--nocapture", "--test-threads=1"])
-                .env("MFB_CLEANUP_INVENTORY_TEST", name)
-                .output()?;
-            anyhow::ensure!(
-                child.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&child.stdout),
-                String::from_utf8_lossy(&child.stderr)
-            );
+        if isolated_cleanup_test()? {
             return Ok(());
         }
         use foundation::pipeline::verification::{
@@ -3371,11 +3782,15 @@ printf '%s\n' "$MFB_TEST_VERIFY_SUMMARY"
         let mut marker = WorkingCopyMarker::new(src.clone(), output.clone(), 3);
         marker.stage = FastImgStageName::Gate1Passed;
         marker.processing_contract = Some(FastImgProcessingContract {
+            keep_xmp_pairs: false,
+            special_media: false,
             schema: 1,
+            size_tolerance_bytes: None,
             tool_policy: foundation::runtime_config::ToolPolicy::Single,
             fallback_policy: foundation::runtime_config::FallbackPolicy::Strict,
             encoding: FastImgEncodingParameters::Jxl {
                 pixel_effort_ceiling: None,
+                lossless_repair: false,
                 jpeg_effort: 11,
                 jpeg_effort_search: foundation::runtime_config::JpegEffortSearch::Full,
                 archive: true,
@@ -3409,9 +3824,46 @@ printf '%s\n' "$MFB_TEST_VERIFY_SUMMARY"
         marker.encoded_count = 3;
         write_marker_atomic(&marker)?;
 
+        let stage = root.join(".mfb-fast-img-publish-synthetic");
+        fs::create_dir_all(stage.join("nested"))?;
+        fs::write(stage.join("nested/private-name"), b"fixture")?;
+        std::os::unix::fs::symlink(&untracked, stage.join("elsewhere"))?;
+        std::os::unix::fs::symlink(&untracked, root.join(".mfb-fast-img-publish-link"))?;
+        fs::write(
+            root.join(".mfb-fast-img-publish-regular"),
+            b"not a staging directory",
+        )?;
         let source_times = fs::metadata(&src)?.modified()?;
         let output_times = fs::metadata(&output)?.modified()?;
         let report = inspect_fast_img_cleanup_inventory(&output);
+        assert!(matches!(
+            report.adjacent_candidates,
+            Some(AdjacentCandidates::Observed {
+                roots: 1,
+                regular_files: 1,
+                logical_bytes: 7
+            })
+        ));
+        assert!(!serde_json::to_string(&report)?.contains("private-name"));
+        assert_eq!(fs::read(stage.join("nested/private-name"))?, b"fixture");
+        let registration = foundation::fast_img_store::PendingPublication {
+            source_rel: "copy.jxl".into(),
+            source_blake3: blake3::hash(b"exact").to_hex().to_string(),
+            output_rel: "copy.JXL".into(),
+            output_blake3: blake3::hash(b"exact").to_hex().to_string(),
+            stage_name: ".mfb-fast-img-publish-synthetic".into(),
+            proof: serde_json::json!({"location": "OutputParent"}),
+        };
+        foundation::fast_img_store::prepare_publication(&marker, &registration)?;
+        assert!(matches!(
+            observe_adjacent_candidates(&marker),
+            Ok(AdjacentCandidates::Observed {
+                roots: 0,
+                regular_files: 0,
+                logical_bytes: 0
+            })
+        ));
+        foundation::fast_img_store::forget_publication(&marker, &registration)?;
         assert_eq!(report.state, "observed", "{:?}", report.reason);
         assert_eq!(
             (report.directories, report.symlinks, report.other_entries),
@@ -3461,6 +3913,139 @@ printf '%s\n' "$MFB_TEST_VERIFY_SUMMARY"
         let imported = inspect_fast_img_cleanup_inventory(&output);
         assert_eq!(imported.categories[0].files, 0);
         assert_eq!(imported.categories[1].files, 2);
+        fs::rename(&output, root.join("retained-fixture"))?;
+        let absent = inspect_fast_img_cleanup_inventory(&output);
+        assert_eq!(absent.state, "absent", "{:?}", absent.reason);
+        assert!(matches!(
+            absent.adjacent_candidates,
+            Some(AdjacentCandidates::Observed {
+                roots: 1,
+                regular_files: 1,
+                logical_bytes: 7
+            })
+        ));
+        assert!(matches!(
+            inspect_fast_img_cleanup_inventory(&root.join("unregistered")).adjacent_candidates,
+            Some(AdjacentCandidates::Unknown {
+                reason: "checkpoint_unavailable"
+            })
+        ));
+        assert_eq!(fs::read(stage.join("nested/private-name"))?, b"fixture");
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn global_publication_inventory_counts_only_fully_measured_roots() -> Result<()> {
+        if isolated_cleanup_test()? {
+            return Ok(());
+        }
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let state = root.join("state");
+        let _state = foundation::common_utils::EnvGuard::set(
+            "MFB_HOME_ROOT",
+            state.to_str().context("synthetic state")?,
+        );
+        let absent_report = inspect_fast_img_staging_inventory()?;
+        let absent = absent_report.publication_contents;
+        assert_eq!(
+            (absent.state, absent.logical_bytes_observed),
+            ("complete", Some(0))
+        );
+        assert!(!state.exists());
+        let tmp = foundation::process_lock::get_mfb_tmp_dir()?;
+        let appeared = measure_publication_contents(&absent_report.scratch, 10);
+        assert_eq!(
+            (appeared.state, appeared.logical_bytes_observed),
+            ("unmeasured", None)
+        );
+        let first = tmp.join(".mfb-fast-img-publish-first");
+        let second = tmp.join(".mfb-fast-img-publish-second");
+        fs::create_dir(&first)?;
+        fs::create_dir_all(second.join("nested"))?;
+        fs::write(first.join("independent-note"), [1; 37])?;
+        fs::write(second.join("nested/private-name"), [2; 4])?;
+        fs::write(second.join("empty"), [])?;
+        fs::write(root.join("outside"), [3; 80])?;
+        symlink(root.join("outside"), second.join("external"))?;
+        let full = inspect_fast_img_staging_inventory()?;
+        let serialized = serde_json::to_string(&full)?;
+        for name in [
+            "independent-note",
+            "private-name",
+            "external",
+            "publish-first",
+        ] {
+            assert!(!serialized.contains(name));
+        }
+        let scanned = full.publication_contents;
+        assert_eq!(
+            (
+                scanned.state,
+                scanned.measured_directories,
+                scanned.regular_files_observed,
+                scanned.logical_bytes_observed
+            ),
+            ("complete", 2, Some(3), Some(41))
+        );
+        let partial = measure_publication_contents(&full.scratch, 2);
+        assert_eq!(
+            (
+                partial.state,
+                partial.measured_directories,
+                partial.regular_files_observed,
+                partial.logical_bytes_observed
+            ),
+            ("partial", 1, Some(1), Some(37))
+        );
+        fs::create_dir(tmp.join(".mfb-fast-img-publish-later"))?;
+        let added = measure_publication_contents(&full.scratch, 10);
+        assert_eq!(
+            (
+                added.state,
+                added.measured_directories,
+                added.logical_bytes_observed
+            ),
+            ("partial", 2, Some(41))
+        );
+        // Put the very same stage directories into a new global parent.
+        // The parent identity must invalidate the subtotal independently of its children.
+        let old_tmp = state.join("saved-tmp");
+        fs::rename(&tmp, &old_tmp)?;
+        fs::create_dir(&tmp)?;
+        for name in [
+            ".mfb-fast-img-publish-first",
+            ".mfb-fast-img-publish-second",
+        ] {
+            fs::rename(old_tmp.join(name), tmp.join(name))?;
+        }
+        assert!(full.scratch.publication_listing_is_current().is_err());
+        let replaced_parent = measure_publication_contents(&full.scratch, 10);
+        assert_eq!(
+            (
+                replaced_parent.state,
+                replaced_parent.measured_directories,
+                replaced_parent.logical_bytes_observed
+            ),
+            ("unmeasured", 0, None)
+        );
+        let fresh = inspect_fast_img_staging_inventory()?;
+        fs::rename(&first, root.join("saved-first"))?;
+        symlink(&second, &first)?;
+        fs::rename(&second, root.join("saved-second"))?;
+        fs::create_dir(&second)?;
+        let changed = measure_publication_contents(&fresh.scratch, 10);
+        assert_eq!(
+            (
+                changed.state,
+                changed.measured_directories,
+                changed.regular_files_observed,
+                changed.logical_bytes_observed
+            ),
+            ("unmeasured", 0, None, None)
+        );
         Ok(())
     }
 
@@ -3530,8 +4115,10 @@ printf '%s\n' "$MFB_TEST_VERIFY_SUMMARY"
     }
 
     #[test]
-    #[serial_test::serial]
     fn output_cleanup_receipt_distinguishes_removed_residual_and_unmeasured_states() {
+        if isolated_cleanup_test().unwrap() {
+            return;
+        }
         use foundation::pipeline::verification::{
             Blake3Entry, FastImgStageName, WorkingCopyMarker, write_marker_atomic,
         };
@@ -3879,10 +4466,21 @@ printf '%s\n' "$MFB_TEST_VERIFY_SUMMARY"
             )
         };
         assert!(verified(&receipt));
+        let mut scanned = receipt.clone();
+        scanned["failures_outside_retry_inventory"] = 1.into();
+        scanned["photos_import_activity"] = serde_json::json!({"submitted":0,"acknowledged":0});
+        assert!(verified(&scanned));
+        scanned["failures_outside_retry_inventory"] = 2.into();
+        assert!(!verified(&scanned));
         for (key, value) in [
             ("source_directory", "/other".into()),
             ("output_directory", "/other".into()),
             ("retained_only_complete", false.into()),
+            ("retained_delivery_complete", true.into()),
+            (
+                "photos_import_activity",
+                serde_json::json!({"submitted":1,"acknowledged":0}),
+            ),
             ("source_retained", 1.into()),
             ("encoded", 1.into()),
             ("photos_verified", 1.into()),
@@ -3989,6 +4587,85 @@ printf '%s\n' "$MFB_TEST_VERIFY_SUMMARY"
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn non_media_sync_retains_suspected_wrapper_and_copies_other_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("input");
+        let output = temp.path().join("output");
+        fs::create_dir_all(input.join("nested")).unwrap();
+        fs::create_dir(&output).unwrap();
+        let suspect = input.join("nested/wrapped[1].mov");
+        let bytes = b"moov....GNP\x89\x04\0\0\0";
+        fs::write(&suspect, bytes).unwrap();
+        fs::write(input.join("nested/wrapped\\\\name.mov"), bytes).unwrap();
+        fs::write(
+            input.join("nested/wrappedname.mov"),
+            b"ordinary backslash control",
+        )
+        .unwrap();
+        fs::write(input.join("nested/wrapped1.mov"), b"ordinary file").unwrap();
+        let scan = inspect_content(&input, ProcessingFilter::Both).unwrap();
+        sync_non_media_files(&input, &output, &scan, None).unwrap();
+        assert_eq!(fs::read(&suspect).unwrap(), bytes);
+        assert!(!output.join("nested/wrapped[1].mov").exists());
+        assert!(!output.join("nested/wrapped\\\\name.mov").exists());
+        assert_eq!(
+            fs::read(output.join("nested/wrappedname.mov")).unwrap(),
+            b"ordinary backslash control"
+        );
+        assert_eq!(
+            fs::read(output.join("nested/wrapped1.mov")).unwrap(),
+            b"ordinary file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_media_sync_uses_only_scanned_copy_entries_and_rejects_conflicts() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let input = temp.path().join("input");
+        let output = temp.path().join("output");
+        fs::create_dir(&input)?;
+        fs::create_dir(&output)?;
+        fs::write(input.join("photo.jpg"), b"\xff\xd8\xff\xe0synthetic")?;
+        fs::write(
+            input.join("video.bin"),
+            b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isommp42",
+        )?;
+        fs::write(input.join("photo.xmp"), b"<xmp/>")?;
+        fs::write(input.join("photo.aae"), b"adjustment")?;
+        fs::write(input.join("odd[1]*?.txt"), b"ordinary")?;
+        fs::write(input.join(".hidden"), b"hidden")?;
+        fs::create_dir(input.join(".hidden-folder"))?;
+        fs::write(input.join(".hidden-folder/ordinary.txt"), b"private")?;
+        std::os::unix::fs::symlink("absent", input.join(".hidden-link"))?;
+        let scan = inspect_content(&input, ProcessingFilter::ImagesOnly)?;
+        fs::write(input.join("late.txt"), b"late")?;
+        sync_non_media_files(&input, &output, &scan, None)?;
+        assert_eq!(fs::read(output.join("photo.aae"))?, b"adjustment");
+        assert_eq!(fs::read(output.join("odd[1]*?.txt"))?, b"ordinary");
+        for absent in [
+            "photo.jpg",
+            "video.bin",
+            "photo.xmp",
+            ".hidden",
+            ".hidden-folder",
+            ".hidden-link",
+            "late.txt",
+        ] {
+            assert!(!output.join(absent).exists(), "{absent}");
+        }
+        fs::write(output.join("odd[1]*?.txt"), b"different")?;
+        assert!(sync_non_media_files(&input, &output, &scan, None).is_err());
+        assert_eq!(fs::read(output.join("odd[1]*?.txt"))?, b"different");
+        assert_eq!(fs::read(input.join("odd[1]*?.txt"))?, b"ordinary");
+        fs::write(input.join("photo.aae"), b"changed")?;
+        fs::create_dir(temp.path().join("other"))?;
+        assert!(sync_non_media_files(&input, &temp.path().join("other"), &scan, None).is_err());
+        Ok(())
+    }
+
     #[test]
     fn read_only_inventory_retains_every_visible_entry_and_selected_source() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4069,6 +4746,103 @@ printf '%s\n' "$MFB_TEST_VERIFY_SUMMARY"
         assert_eq!(scan.entries[0].route, ScanRoute::Image);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn standard_scan_pauses_resumes_and_cancels_at_entry_boundaries() {
+        use std::time::{Duration, Instant};
+        const CHILD: &str = "MFB_SYNTHETIC_SCAN_CONTROL_TEST";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let result = scan_content_with_link_check(
+                &root.join("input"),
+                ProcessingFilter::Both,
+                None,
+                |_| {
+                    fs::write(root.join("link-entered"), "ready")?;
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while !root.join("continue").exists() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    anyhow::ensure!(root.join("continue").exists(), "test release timed out");
+                    Ok(())
+                },
+            );
+            if std::env::var_os("MFB_SYNTHETIC_SCAN_CANCEL").is_some() {
+                let error = result.expect_err("cancel must stop the inventory");
+                assert!(error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|error| error.kind() == io::ErrorKind::Interrupted)
+                }));
+            } else {
+                assert_eq!(result.unwrap().img_count, 1);
+            }
+            fs::write(root.join("finished"), "done").unwrap();
+            return;
+        }
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        for cancel in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(temp.path()).unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::create_dir(root.join("input")).unwrap();
+            fs::create_dir(root.join("linked")).unwrap();
+            fs::write(root.join("linked/photo.jpg"), b"\xff\xd8\xff\xe0synthetic").unwrap();
+            symlink(root.join("linked"), root.join("input/link")).unwrap();
+            let control = root.join("control");
+            fs::write(&control, "running\ntoken-1").unwrap();
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", "infra::drag_drop::tests::standard_scan_pauses_resumes_and_cancels_at_entry_boundaries", "--nocapture"])
+                .env(CHILD, &root).env("MFB_BATCH_CONTROL_FILE", &control);
+            if cancel {
+                command.env("MFB_SYNTHETIC_SCAN_CANCEL", "1");
+            }
+            let mut child = command.spawn().unwrap();
+            let wait_for = |path: &Path| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !path.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                path.exists()
+            };
+            if !wait_for(&root.join("link-entered")) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("scan did not reach linked directory");
+            }
+            let staged = root.join("next-control");
+            fs::write(&staged, "paused\ntoken-2").unwrap();
+            fs::rename(&staged, &control).unwrap();
+            fs::write(root.join("continue"), "go").unwrap();
+            if !wait_for(&root.join("control.ack")) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("scan did not acknowledge pause");
+            }
+            assert_eq!(
+                fs::read_to_string(root.join("control.ack")).unwrap(),
+                "paused\ntoken-2"
+            );
+            assert!(!root.join("finished").exists());
+            fs::write(
+                &staged,
+                if cancel {
+                    "cancelled\ntoken-3"
+                } else {
+                    "running\ntoken-3"
+                },
+            )
+            .unwrap();
+            fs::rename(&staged, &control).unwrap();
+            if !wait_for(&root.join("finished")) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("scan did not finish after control update");
+            }
+            assert!(child.wait().unwrap().success());
+        }
+    }
+
     #[test]
     fn scan_content_rejects_incomplete_inventory() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4087,6 +4861,61 @@ printf '%s\n' "$MFB_TEST_VERIFY_SUMMARY"
         assert!(diagnostic.contains("inventory is incomplete"));
         assert!(diagnostic.contains(&missing.display().to_string()));
         assert!(error.downcast_ref::<io::Error>().is_some());
+    }
+
+    #[test]
+    fn scan_content_retains_malformed_gif_without_routing_or_copying_it() -> Result<()> {
+        let repair =
+            std::env::var_os("PEMIA_ADVANCED_VID_REPAIR").is_some_and(|value| value == "1");
+        if !repair {
+            let thread = std::thread::current();
+            let child = Command::new(std::env::current_exe()?)
+                .args(["--exact", thread.name().context("missing test name")?])
+                .env("PEMIA_ADVANCED_VID_REPAIR", "1")
+                .output()?;
+            assert!(
+                child.status.success()
+                    && String::from_utf8_lossy(&child.stdout).contains("running 1 test")
+            );
+        }
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("input");
+        fs::create_dir(&source)?;
+        let path = source.join("bad.mp4");
+        let gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00;";
+        let bytes = [gif.as_slice(), b"unexpected attachment"].concat();
+        fs::write(&path, &bytes)?;
+        fs::write(source.join("good.gif"), gif)?;
+        for filter in [ProcessingFilter::ImagesOnly, ProcessingFilter::VideosOnly] {
+            let audit = root.path().join(filter.verify_mode_label());
+            let scan = scan_content_with_progress(&source, filter, Some(&audit), false, || {})?;
+            assert_eq!(
+                (scan.total_files, scan.probe_failures, scan.other_count),
+                (2, 1, 0)
+            );
+            assert_eq!(scan.img_count, usize::from(filter.accepts_image()));
+            assert_eq!(scan.vid_count, 0);
+            assert_eq!(scan.entries[0].route, ScanRoute::Unclassified);
+            assert!(!scan.entries[0].selected);
+            let evidence = crate::media::scope::load_session_routing_evidence(&[audit])?;
+            assert_eq!(evidence.rejected["bad.mp4"].reason, "gif_trailing_data");
+            assert_eq!(
+                evidence.rejected["bad.mp4"].blake3,
+                blake3::hash(&bytes).to_hex().as_str()
+            );
+            let strict = scan_content_with_progress(&source, filter, None, true, || {});
+            if repair && filter == ProcessingFilter::VideosOnly {
+                let pending = strict?;
+                assert_eq!((pending.probe_failures, pending.vid_count), (1, 0));
+            } else {
+                assert!(strict.is_err());
+            }
+        }
+        assert_eq!(fs::read(&path)?, bytes);
+        fs::write(&path, b"GIF89a\x01\x00")?;
+        let inspected = inspect_content(&source, ProcessingFilter::Both)?;
+        assert_eq!(inspected.entries[0].probe_failure, Some("gif_incomplete"));
+        Ok(())
     }
 
     #[test]
@@ -4125,6 +4954,18 @@ printf '%s\n' "$MFB_TEST_VERIFY_SUMMARY"
         assert!(diagnostic.contains(&dangling.display().to_string()));
         let error = scan_content(&dangling, ProcessingFilter::Both, None).unwrap_err();
         assert!(format!("{error:#}").contains("Cannot resolve content scan link"));
+    }
+
+    #[test]
+    fn directory_change_after_classification_invalidates_empty_subtree() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let nested = root.path().join("nested");
+        fs::create_dir(&nested)?;
+        let scan = inspect_content(root.path(), ProcessingFilter::Both)?;
+        scan.verify_directories()?;
+        fs::write(nested.join("late.jpeg"), b"late")?;
+        assert!(scan.verify_directories().is_err());
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -4168,12 +5009,17 @@ printf '%s\n' "$MFB_TEST_VERIFY_SUMMARY"
         let linked_file = selected.path().join("single.bin");
         std::os::unix::fs::symlink(&image, &linked_file).unwrap();
         for input in [&image, &linked_file] {
-            let scan = scan_content(input, ProcessingFilter::Both, None).unwrap();
+            let audit = external.path().join("routing.jsonl");
+            let scan = scan_content(input, ProcessingFilter::Both, Some(&audit)).unwrap();
             assert_eq!(scan.total_files, 1);
             assert_eq!(scan.img_count, 1);
             assert_eq!(scan.media_total_size, u64::try_from(jpeg.len()).unwrap());
-            assert_eq!(scan.routed_images, [""]);
+            let name = input.file_name().unwrap().to_str().unwrap();
+            assert_eq!(scan.routed_images, [name]);
+            let routes = crate::media::scope::load_session_routing(&[audit]).unwrap();
+            assert_eq!(routes[name], PIPELINE_IMAGE);
         }
+        fs::remove_file(external.path().join("routing.jsonl")).unwrap();
         fs::remove_file(linked_file).unwrap();
 
         std::os::unix::fs::symlink(external.path(), selected.path().join("alias")).unwrap();

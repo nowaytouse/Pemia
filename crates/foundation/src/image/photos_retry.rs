@@ -143,10 +143,13 @@ fn prior_intents<'a>(
     admitted: &BTreeMap<String, String>,
     entries: &[PhotosImportPendingEntry],
     kind: PhotosSubmissionKind,
-    enriched: &BTreeMap<String, (String, String, String)>,
+    enriched: &super::StagedOriginals,
     library: Option<&Path>,
 ) -> Result<Vec<Vec<&'a PhotosSubmissionIntent>>> {
-    let mut selected = Vec::with_capacity(entries.len());
+    let Some(first) = entries.first() else {
+        return Ok(Vec::new());
+    };
+    let mut by_source = std::collections::HashMap::with_capacity(entries.len());
     for entry in entries {
         let source_hash = enriched
             .get(&entry.source_rel)
@@ -157,42 +160,50 @@ fn prior_intents<'a>(
                 entry.source_rel
             )));
         }
-        let mut intents = Vec::new();
-        for ancestor in ancestors {
-            let history = ancestor
-                .photos_submission_history()
-                .filter(|history| history.complete_from_creation)
-                .ok_or_else(|| {
-                    unresolved(format!(
-                        "historical submission coverage is unknown for {}",
-                        entry.source_rel
-                    ))
-                })?;
-            for intent in history.intents.iter().filter(|intent| {
-                intent.source_rel == entry.source_rel && &intent.source_blake3 == source_hash
-            }) {
-                if intent.kind != kind
+        by_source.insert(entry.source_rel.as_str(), (source_hash, Vec::new()));
+    }
+    for ancestor in ancestors {
+        let history = ancestor
+            .photos_submission_history()
+            .filter(|history| history.complete_from_creation)
+            .ok_or_else(|| {
+                unresolved(format!(
+                    "historical submission coverage is unknown for {}",
+                    first.source_rel
+                ))
+            })?;
+        for (index, intent) in history.intents.iter().enumerate() {
+            if let Some((source_hash, intents)) = by_source.get_mut(intent.source_rel.as_str())
+                && *source_hash == &intent.source_blake3
+                && !history.confirmed_unsent.contains(&index)
+                && !intents.contains(&intent)
+            {
+                intents.push(intent);
+            }
+        }
+    }
+    entries
+        .iter()
+        .map(|entry| {
+            let intents = &by_source[entry.source_rel.as_str()].1;
+            if intents.iter().any(|intent| {
+                intent.kind != kind
                     || intent.output_rel != entry.rel_path
                     || intent.output_blake3 != entry.blake3_entry.out
                     || intent.album_name != entry.album_name
                     || intent.photos_library_path.as_deref() != library
-                {
-                    return Err(unresolved(format!(
-                        "prior submission differs from current output, route, album, or library for {}",
-                        entry.source_rel
-                    )));
-                }
-                if !intents.contains(&intent) {
-                    intents.push(intent);
-                }
+            }) {
+                return Err(unresolved(format!(
+                    "prior submission differs from current output, route, album, or library for {}",
+                    entry.source_rel
+                )));
             }
-        }
-        selected.push(intents);
-    }
-    Ok(selected)
+            Ok(intents.clone())
+        })
+        .collect()
 }
 
-fn read_journal(path: &Path) -> Result<Value> {
+pub(super) fn read_journal(path: &Path) -> Result<Value> {
     let root = crate::process_lock::inspect_mfb_root_path()
         .map_err(unresolved)?
         .join("photos-native");
@@ -308,6 +319,7 @@ where
         gif_photos_quarantine_blake3: quarantine.gif_photos_quarantine_blake3,
         photos_uuid: Some(probe.uuid),
         library_blake3: None,
+        mov_stream_copy: false,
         xmp_sidecar_blake3: None,
     }))
 }
@@ -317,7 +329,7 @@ fn reconcile_with<Q, P, D, J>(
     admitted: &BTreeMap<String, String>,
     entries: &[PhotosImportPendingEntry],
     kind: PhotosSubmissionKind,
-    enriched: &BTreeMap<String, (String, String, String)>,
+    enriched: &super::StagedOriginals,
     library: Option<&Path>,
     query: &mut Q,
     quarantined: &mut P,
@@ -409,7 +421,7 @@ pub(super) fn reconcile<Q, P>(
     marker: &mut WorkingCopyMarker,
     entries: &[PhotosImportPendingEntry],
     kind: PhotosSubmissionKind,
-    enriched: &BTreeMap<String, (String, String, String)>,
+    enriched: &super::StagedOriginals,
     library: Option<&Path>,
     query: &mut Q,
     quarantined: &mut P,
@@ -432,7 +444,9 @@ where
         crate::db::fast_img_store::verify_failed_retry_admission(&marker.src_dir, admission)
             .map_err(unresolved)?;
         if admission.route == Some(crate::db::fast_img_store::FailedRetrySourceRoute::Original) {
-            let staged_xmp = enriched.get(&entry.source_rel).map(|(_, _, xmp)| xmp);
+            let staged_xmp = enriched
+                .get(&entry.source_rel)
+                .and_then(|(_, _, xmp)| xmp.as_ref());
             let admitted_xmp = match &admission.xmp {
                 crate::db::fast_img_store::FailedRetrySidecar::Absent => None,
                 crate::db::fast_img_store::FailedRetrySidecar::Present { blake3, .. } => {
@@ -461,6 +475,7 @@ where
     // A resumed child can itself have an unacknowledged request. Its own
     // append-only history is subject to the same gate as the parent's history.
     ancestors.push(marker.clone());
+    let album_identifiers = marker.photos_album_identifiers.clone();
     let assets = reconcile_with(
         &ancestors,
         &admitted,
@@ -473,10 +488,12 @@ where
         &mut |entry| {
             let candidate = super::photos_import_candidate_from_pending(entry);
             let candidates = std::slice::from_ref(&candidate);
+            let entries = super::photos_import_candidate_manifest_entries(candidates);
+            let targets = super::album_binding::targets(&entries, &album_identifiers)?;
             let output = super::run_photos_import_applescript_session_mode_in_library(
                 "failed-only prior submission reconciliation",
-                &super::photos_import_candidate_manifest_entries(candidates),
-                "reconcile_all",
+                &targets,
+                "reconcile_all_by_id",
                 library,
             )?;
             super::photos_reconciled_candidate_ids(candidates, &output)?
@@ -791,6 +808,77 @@ mod tests {
             )?[0],
             [] as [&PhotosSubmissionIntent; 0]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_retry_matches_each_source_in_requested_order() -> anyhow::Result<()> {
+        let mut fixture = fixture()?;
+        let base = fixture.parent.photos_submission_history().unwrap().intents[0].clone();
+        let mut requests = Vec::new();
+        let mut entries = Vec::new();
+        for index in 0..4096 {
+            let mut intent = base.clone();
+            intent.source_rel = format!("{index}.jpg");
+            intent.output_rel = format!("{index}.JXL");
+            let mut entry = fixture.entry.clone();
+            entry.source_rel.clone_from(&intent.source_rel);
+            entry.rel_path.clone_from(&intent.output_rel);
+            entry.blake3_entry.out_rel = Some(entry.rel_path.clone());
+            fixture
+                .admitted
+                .insert(intent.source_rel.clone(), intent.source_blake3.clone());
+            requests.push(intent);
+            entries.push(entry);
+        }
+        fixture
+            .parent
+            .record_photos_submissions(&requests)
+            .map_err(anyhow::Error::msg)?;
+        entries.reverse();
+        let start = std::time::Instant::now();
+        let selected = prior_intents(
+            std::slice::from_ref(&fixture.parent),
+            &fixture.admitted,
+            &entries,
+            PhotosSubmissionKind::Encoded,
+            &BTreeMap::new(),
+            None,
+        )?;
+        eprintln!("4096-entry retry history lookup: {:?}", start.elapsed());
+        assert_eq!(selected.len(), entries.len());
+        for (matches, expected) in selected.iter().zip(requests.iter().rev()) {
+            assert_eq!(matches, &[expected]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_only_reconciliation_skips_only_the_exact_proven_unsent_reservation()
+    -> anyhow::Result<()> {
+        let mut fixture = fixture()?;
+        let possible = fixture.parent.photos_submission_history().unwrap().intents[0].clone();
+        let mut refused = possible.clone();
+        refused.backend = PhotosSubmissionBackend::Applescript {
+            request_id: "refused-before-import".into(),
+        };
+        fixture
+            .parent
+            .record_photos_submissions(std::slice::from_ref(&refused))
+            .map_err(anyhow::Error::msg)?;
+        fixture
+            .parent
+            .confirm_photos_submission_unsent(&refused)
+            .map_err(anyhow::Error::msg)?;
+        let selected = prior_intents(
+            std::slice::from_ref(&fixture.parent),
+            &fixture.admitted,
+            std::slice::from_ref(&fixture.entry),
+            PhotosSubmissionKind::Encoded,
+            &BTreeMap::new(),
+            None,
+        )?;
+        assert_eq!(selected[0], [&possible]);
         Ok(())
     }
 

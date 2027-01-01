@@ -11,7 +11,6 @@ import tempfile
 from pathlib import Path
 
 MFB_DEFAULT_HOME_DIRNAME = ".pemia"
-FAST_IMG_FORCE_SMART_BUILD = False
 
 
 def default_mfb_state_root() -> Path:
@@ -22,6 +21,14 @@ def default_mfb_state_root() -> Path:
     if home := os.environ.get("HOME"):
         return Path(home).expanduser() / MFB_DEFAULT_HOME_DIRNAME
     return Path(tempfile.gettempdir()) / MFB_DEFAULT_HOME_DIRNAME
+
+
+def managed_training_python(project_root: Path) -> Path:
+    """Use the state environment for the Python ABI selected by this checkout."""
+    version = (project_root / ".python-version").read_text(encoding="ascii").strip()
+    root = default_mfb_state_root()
+    existing = root / ".venv" / "bin" / f"python{version}"
+    return existing if existing.is_file() else root / ".venvs" / version / "bin" / f"python{version}"
 
 
 def _adjacent_dir(target_dir: Path, suffix_name: str) -> Path:
@@ -66,12 +73,12 @@ def build_fast_img_restore_command(
     photos_album_id: str | None = None,
     photos_folder_id: str | None = None,
 ) -> list[str]:
-    """Build the Rust JXL-to-JPEG restore command for drag-and-drop launches."""
+    """Build the Photos-only recoverability audit command."""
     if photos_album_id and photos_folder_id:
         raise ValueError("select either a Photos album or folder UUID")
     command = [
         str(img_binary),
-        "restore-jpeg",
+        "audit-photos-jxl",
         str(target_dir),
         "--recursive",
     ]

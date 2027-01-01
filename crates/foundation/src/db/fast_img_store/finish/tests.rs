@@ -18,7 +18,7 @@ fn fixture(root: &Path, journaled: bool) -> Result<(WorkingCopyMarker, WorkingCo
     let source = root.join("source");
     std::fs::create_dir(&source)?;
     let input = source.join("retained.jpg");
-    std::fs::write(&input, b"synthetic retained source")?;
+    std::fs::write(&input, [0xAB; 128])?;
     let observed = DiscoveredSource::from_metadata(&input, &std::fs::metadata(&input)?)?;
     let source_hash = observed.content_blake3();
     let xmp = if journaled {
@@ -37,11 +37,15 @@ fn fixture(root: &Path, journaled: bool) -> Result<(WorkingCopyMarker, WorkingCo
     parent.stage = FastImgStageName::CleanupComplete;
     parent.primary_cleanup_journal = journaled;
     parent.processing_contract = Some(FastImgProcessingContract {
+        keep_xmp_pairs: false,
+        special_media: false,
         schema: 1,
+        size_tolerance_bytes: None,
         tool_policy: crate::runtime_config::ToolPolicy::Single,
         fallback_policy: crate::runtime_config::FallbackPolicy::Strict,
         encoding: FastImgEncodingParameters::Jxl {
             pixel_effort_ceiling: None,
+            lossless_repair: false,
             jpeg_effort: 11,
             jpeg_effort_search: crate::runtime_config::JpegEffortSearch::Full,
             archive: true,

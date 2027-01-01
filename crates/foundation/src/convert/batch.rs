@@ -23,11 +23,11 @@ pub mod planned_source;
 // Advisory discovery freshness, not a content hash or delivery proof.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CachedFileIdentity {
+pub(crate) struct CachedFileIdentity {
     size: u64,
     modified_time: SystemTime,
     #[cfg(unix)]
-    device: u64,
+    device: crate::infra::volume::Volume,
     #[cfg(unix)]
     inode: u64,
     #[cfg(unix)]
@@ -35,7 +35,35 @@ struct CachedFileIdentity {
 }
 
 impl CachedFileIdentity {
-    fn from_metadata(metadata: &fs::Metadata) -> io::Result<Self> {
+    /// Bind only cross-run receipts. A launcher and its worker always compare
+    /// the current mount number, even on a volume with an identical UUID.
+    pub(crate) fn bind_volume(&mut self, path: &Path) -> io::Result<()> {
+        #[cfg(not(unix))]
+        let _ = path;
+        #[cfg(unix)]
+        {
+            self.device =
+                crate::infra::volume::Volume::observe(path, self.device.device(), self.inode)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn matches_receipt(&self, current: &Self) -> bool {
+        #[cfg(unix)]
+        {
+            self.device.matches(current.device)
+                && self.inode == current.inode
+                && self.changed_time == current.changed_time
+                && self.size == current.size
+                && self.modified_time == current.modified_time
+        }
+        #[cfg(not(unix))]
+        {
+            self == current
+        }
+    }
+
+    pub(crate) fn from_metadata(metadata: &fs::Metadata) -> io::Result<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
 
@@ -48,7 +76,7 @@ impl CachedFileIdentity {
             size: metadata.len(),
             modified_time: metadata.modified()?,
             #[cfg(unix)]
-            device: metadata.dev(),
+            device: crate::infra::volume::Volume::Device(metadata.dev()),
             #[cfg(unix)]
             inode: metadata.ino(),
             #[cfg(unix)]
@@ -65,26 +93,43 @@ pub struct DiscoveredSource {
     resolved: PathBuf,
     identity: CachedFileIdentity,
     content_blake3: blake3::Hash,
+    format: Option<crate::format_detect::FormatKind>,
 }
 
 impl DiscoveredSource {
     pub fn from_metadata(path: &Path, metadata: &fs::Metadata) -> io::Result<Self> {
+        Self::observe(path, metadata, false)
+    }
+
+    /// Observe the media header on the same open file used for the complete digest.
+    /// # Errors
+    /// Returns an error if the file changes or its contents cannot be read.
+    pub fn from_media_metadata(path: &Path, metadata: &fs::Metadata) -> io::Result<Self> {
+        Self::observe(path, metadata, true)
+    }
+
+    fn observe(path: &Path, metadata: &fs::Metadata, probe_format: bool) -> io::Result<Self> {
+        crate::path_safety::text_path(path)?;
         let resolved = fs::canonicalize(path)?;
+        crate::path_safety::text_path(&resolved)?;
         let identity = CachedFileIdentity::from_metadata(metadata)?;
-        let content_blake3 = Self::read_content_hash(path, &resolved, &identity)?;
+        let (content_blake3, format) =
+            Self::read_content(path, &resolved, &identity, probe_format)?;
         Ok(Self {
             path: path.to_path_buf(),
             resolved,
             identity,
             content_blake3,
+            format,
         })
     }
 
-    fn read_content_hash(
+    fn read_content(
         path: &Path,
         resolved: &Path,
         identity: &CachedFileIdentity,
-    ) -> io::Result<blake3::Hash> {
+        probe_format: bool,
+    ) -> io::Result<(blake3::Hash, Option<crate::format_detect::FormatKind>)> {
         let mut options = fs::OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
@@ -99,6 +144,15 @@ impl DiscoveredSource {
                 "Source changed before content observation",
             ));
         }
+        let format = if probe_format {
+            use std::io::Seek;
+            let kind = crate::format_detect::detect_open_format(path, &mut file)
+                .map_err(io::Error::other)?;
+            file.rewind()?;
+            Some(kind)
+        } else {
+            None
+        };
         let mut hasher = blake3::Hasher::new();
         let bytes = io::copy(&mut file, &mut hasher)?;
         if bytes != identity.size
@@ -110,12 +164,23 @@ impl DiscoveredSource {
                 "Source changed during content observation",
             ));
         }
-        Ok(hasher.finalize())
+        Ok((hasher.finalize(), format))
     }
 
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Target bound during discovery, for read-only secondary probes.
+    #[must_use]
+    pub fn resolved_path(&self) -> &Path {
+        &self.resolved
+    }
+
+    #[must_use]
+    pub const fn observed_format(&self) -> Option<crate::format_detect::FormatKind> {
+        self.format
     }
 
     #[must_use]
@@ -174,7 +239,7 @@ impl DiscoveredSource {
     /// Workers must still validate the actual input and final artifact they consume.
     pub fn verify_unchanged(&self) -> io::Result<()> {
         self.verify_discovery_metadata()?;
-        if Self::read_content_hash(&self.path, &self.resolved, &self.identity)?
+        if Self::read_content(&self.path, &self.resolved, &self.identity, false)?.0
             != self.content_blake3
         {
             return Err(io::Error::other(format!(
@@ -186,19 +251,22 @@ impl DiscoveredSource {
     }
 }
 
-/// File identity captured during discovery, before image routing or delivery.
+/// File identity captured during discovery, before media routing or delivery.
 #[derive(Debug, Clone)]
-pub struct AdmittedImageFile {
+pub struct AdmittedMediaFile {
     path: PathBuf,
     identity: CachedFileIdentity,
 }
 
-impl AdmittedImageFile {
+pub use AdmittedMediaFile as AdmittedImageFile;
+
+impl AdmittedMediaFile {
     /// Capture the identity from an existing observation before probing content.
     ///
     /// # Errors
     /// Returns an error for non-regular files or incomplete metadata.
     pub fn from_metadata(path: &Path, metadata: &fs::Metadata) -> io::Result<Self> {
+        crate::path_safety::text_path(path)?;
         Ok(Self {
             path: path.to_path_buf(),
             identity: CachedFileIdentity::from_metadata(metadata)?,
@@ -211,8 +279,8 @@ impl AdmittedImageFile {
     /// Returns an error if the file changed or cannot be read consistently.
     pub fn content_blake3(&self) -> io::Result<String> {
         let resolved = fs::canonicalize(&self.path)?;
-        DiscoveredSource::read_content_hash(&self.path, &resolved, &self.identity)
-            .map(|hash| hash.to_hex().to_string())
+        DiscoveredSource::read_content(&self.path, &resolved, &self.identity, false)
+            .map(|(hash, _)| hash.to_hex().to_string())
     }
 
     /// Check the discovery identity without following a new symlink at the source.
@@ -235,10 +303,16 @@ impl AdmittedImageFile {
         &self.path
     }
 
+    /// File length observed when this input was admitted.
+    #[must_use]
+    pub const fn bytes(&self) -> u64 {
+        self.identity.size
+    }
+
     pub fn verify_unchanged(&self) -> crate::unified_error::Result<()> {
         ensure_cache_file_unchanged(&self.path, &self.identity).map_err(|error| {
             crate::unified_error::UnifiedError::analysis_error(format!(
-                "Image source changed or became unreadable after discovery: {} ({error}); task refused and source retained",
+                "Media source changed or became unreadable after discovery: {} ({error}); task refused and source retained",
                 self.path.display()
             ))
         })
@@ -342,6 +416,9 @@ struct CachedVideoSortEntry {
 /// runs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedVideoTreeSnapshot {
+    // Earlier snapshots omitted QuickTime containers with an unknown codec.
+    #[serde(default)]
+    admission_version: u8,
     /// The schema version of this cache format.
     schema_version: u32,
     /// The root directory path for this tree.
@@ -553,6 +630,17 @@ pub fn collect_video_files_for_perceived_speed(
     extensions: &[&str],
     recursive: bool,
 ) -> crate::unified_error::Result<Vec<PathBuf>> {
+    Ok(collect_admitted_video_files(dir, extensions, recursive)?
+        .into_iter()
+        .map(|file| file.path)
+        .collect())
+}
+
+pub(crate) fn collect_admitted_video_files(
+    dir: &Path,
+    extensions: &[&str],
+    recursive: bool,
+) -> crate::unified_error::Result<Vec<AdmittedMediaFile>> {
     let cached = load_cached_video_tree(dir, extensions, recursive);
     let snapshot = if let Some(snapshot) = cached {
         snapshot
@@ -571,7 +659,14 @@ pub fn collect_video_files_for_perceived_speed(
         snapshot
     };
 
-    Ok(snapshot.files.into_iter().map(|entry| entry.path).collect())
+    Ok(snapshot
+        .files
+        .into_iter()
+        .map(|entry| AdmittedMediaFile {
+            path: entry.path,
+            identity: entry.identity,
+        })
+        .collect())
 }
 
 pub fn calculate_directory_size_by_extensions(
@@ -795,12 +890,24 @@ impl Summary {
         self.unprocessed = remaining;
     }
 
+    fn checked_processed(&self) -> Option<usize> {
+        self.succeeded
+            .checked_add(self.failed)?
+            .checked_add(self.skipped)?
+            .checked_add(self.ignored)
+    }
+
+    /// Processed outcomes plus work that still has no disposition.
+    #[must_use]
+    pub(crate) fn inventory_total(&self) -> Option<usize> {
+        let processed = self.checked_processed()?;
+        (processed == self.total).then_some(())?;
+        processed.checked_add(self.unprocessed)
+    }
+
     pub fn reconcile_inventory(&mut self, discovered: usize) -> anyhow::Result<()> {
         let handled = self
-            .succeeded
-            .checked_add(self.failed)
-            .and_then(|count| count.checked_add(self.skipped))
-            .and_then(|count| count.checked_add(self.ignored))
+            .checked_processed()
             .ok_or_else(|| anyhow::anyhow!("Batch disposition count overflow"))?;
         anyhow::ensure!(
             handled == self.total,
@@ -924,6 +1031,7 @@ fn cached_directories_are_current(directories: &[CachedDirectoryState], root: &P
 }
 
 fn cache_file_metadata(path: &Path) -> crate::unified_error::Result<fs::Metadata> {
+    crate::path_safety::text_path(path)?;
     fs::metadata(path).map_err(|source| {
         crate::media_conversion_gate::delivery_pipeline_path_audit(
             "delivery_pipeline_batch",
@@ -1420,6 +1528,9 @@ fn cached_video_tree_freshness(
     extensions: &[&str],
     recursive: bool,
 ) -> Result<(), &'static str> {
+    if snapshot.admission_version != 1 {
+        return Err("video_admission_changed");
+    }
     if snapshot.schema_version != crate::path_tree_cache::PATH_TREE_SCHEMA_VERSION {
         return Err("snapshot_schema_mismatch");
     }
@@ -1676,6 +1787,30 @@ fn build_cached_video_entry(
     })
 }
 
+fn video_container_candidate(
+    path: &Path,
+    extensions: &[&str],
+) -> crate::unified_error::Result<bool> {
+    use crate::image::format_detect::{FormatKind, detect_regular_file_format};
+    use crate::quality_matcher::SourceCodec;
+    if let Some(codec) = identify_source_codec_for_batch(path, "scan_video_tree_snapshot")
+        && codec != SourceCodec::Unknown
+    {
+        return Ok(codec_matches_requested_extensions(codec, extensions)
+            && (codec.is_video() || codec.can_be_animated()));
+    }
+    // The QuickTime brand identifies the container, not the video codec.
+    let kind = detect_regular_file_format(path)?;
+    Ok(matches!(
+        kind,
+        FormatKind::Mov | FormatKind::Mp4 | FormatKind::Mkv | FormatKind::Webm
+    ) && (extensions.is_empty()
+        || extensions.iter().any(|ext| {
+            kind.valid_extensions()
+                .contains(&ext.trim_start_matches('.'))
+        })))
+}
+
 /// Scans the filesystem to create a fresh video tree snapshot.
 ///
 /// Walks the directory tree, collecting metadata for all directories
@@ -1723,18 +1858,8 @@ fn scan_video_tree_snapshot(
                     let path = entry.path();
                     let metadata = cache_file_metadata(path)?;
                     let identity = CachedFileIdentity::from_metadata(&metadata)?;
-                    if let Some(codec) =
-                        identify_source_codec_for_batch(path, "scan_video_tree_snapshot")
-                        && codec_matches_requested_extensions(codec, extensions)
-                    {
-                        // Admission: it's a video OR it's an animated image candidate for the 'vid'
-                        // tool
-                        if codec.is_video() || codec.can_be_animated() {
-                            let file_entry = build_cached_video_entry(&root, path, &metadata)?;
-                            files.push(file_entry);
-                        } else {
-                            ensure_cache_file_unchanged(path, &identity)?;
-                        }
+                    if video_container_candidate(path, extensions)? {
+                        files.push(build_cached_video_entry(&root, path, &metadata)?);
                     } else {
                         ensure_cache_file_unchanged(path, &identity)?;
                     }
@@ -1781,6 +1906,7 @@ fn scan_video_tree_snapshot(
     }
 
     Ok(CachedVideoTreeSnapshot {
+        admission_version: 1,
         schema_version: crate::path_tree_cache::PATH_TREE_SCHEMA_VERSION,
         root,
         recursive,
@@ -1857,7 +1983,8 @@ mod tests {
             let mut mismatch = snapshot.clone();
             mismatch.recursive = false;
             let key = crate::path_tree_cache::path_tree_cache_key(&media, &["png"], true, "image");
-            crate::path_tree_cache::save_path_tree_snapshot(&key, &media, 4, &mismatch)?;
+            let schema = crate::path_tree_cache::PATH_TREE_SCHEMA_VERSION;
+            crate::path_tree_cache::save_path_tree_snapshot(&key, &media, schema, &mismatch)?;
             assert!(load_cached_image_tree(&media, &["png"], true).is_none());
             save_cached_image_tree(&snapshot)?;
             fs::write(&source, b"changed after cached scan")?;
@@ -1865,7 +1992,7 @@ mod tests {
             crate::mfb_sqlite_store::blob_put(
                 crate::mfb_sqlite_store::NS_PATH_TREE,
                 &key,
-                4,
+                i32::try_from(schema)?,
                 Some(&media),
                 b"invalid JSON",
             )?;
@@ -2003,7 +2130,10 @@ mod tests {
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("admitted image test mode is not UTF-8"))?;
             anyhow::ensure!(
-                matches!(mode.as_str(), "filesystem" | "cache"),
+                matches!(
+                    mode.as_str(),
+                    "filesystem" | "heuristic" | "database" | "cache"
+                ),
                 "unknown admitted image test mode"
             );
             let root = TempDir::new()?;
@@ -2015,25 +2145,42 @@ mod tests {
                 root.path().join("store.sqlite"),
             );
             let mut config = crate::runtime_config::RuntimeConfig::default();
-            config.img.quality_heuristic = mode == "cache";
-            config.img.allow_database = mode == "cache";
+            config.img.quality_heuristic = matches!(mode.as_str(), "heuristic" | "cache");
+            config.img.allow_database = matches!(mode.as_str(), "database" | "cache");
             crate::runtime_config::install(config)?;
-            assert_eq!(
-                crate::algorithm_runtime::static_quality_db_lookup_enabled(),
-                mode == "cache"
-            );
+            // Verify the installed configuration in each child, including both legacy opt-ins.
+            assert!(!crate::algorithm_runtime::image_quality_heuristic_enabled());
+            assert!(!crate::algorithm_runtime::static_quality_db_lookup_enabled());
+            assert!(!crate::algorithm_runtime::static_quality_inference_logging_enabled());
+            for pipeline in [
+                "video_detection",
+                "video_quality_detector",
+                "image_detection_static",
+                "image_detection_animated",
+            ] {
+                assert!(!crate::algorithm_runtime::quality_db_fusion_enabled(
+                    pipeline
+                ));
+                assert!(!crate::algorithm_runtime::quality_db_lookup_enabled(
+                    pipeline
+                ));
+            }
             let files = collect_admitted_image_files_for_perceived_speed(&media, &["png"], true)?;
             assert_eq!(files.len(), 1);
             files[0].verify_unchanged()?;
-            if mode == "cache" {
+            assert!(!root.path().join("store.sqlite").exists());
+            let again = if mode == "cache" {
+                // Exercise persisted identities independently of the product lookup policy.
+                save_cached_image_tree(&scan_image_tree_snapshot(&media, &["png"], true)?)?;
                 let cached = load_cached_image_tree(&media, &["png"], true)
                     .context("cached image inventory")?;
                 assert!(validate_cached_image_tree(&cached, &media, &["png"], true));
+                admitted_image_files(cached)
             } else {
-                assert!(!root.path().join("store.sqlite").exists());
-            }
-            let again = collect_admitted_image_files_for_perceived_speed(&media, &["png"], true)?;
+                collect_admitted_image_files_for_perceived_speed(&media, &["png"], true)?
+            };
             assert_eq!(again.len(), 1);
+            again[0].verify_unchanged()?;
             assert_eq!(files[0].path(), again[0].path());
             assert_eq!(
                 collect_image_files_for_perceived_speed(&media, &["png"], true)?,
@@ -2049,7 +2196,7 @@ mod tests {
             module_path!()
         );
         let (_, name) = name.split_once("::").context("test module path")?;
-        for mode in ["filesystem", "cache"] {
+        for mode in ["filesystem", "heuristic", "database", "cache"] {
             let root = TempDir::new()?;
             let output = std::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", name])
@@ -2120,6 +2267,7 @@ mod tests {
 
     fn file_freshness_for_both(image: &CachedImageTreeSnapshot) -> (bool, bool) {
         let video = CachedVideoTreeSnapshot {
+            admission_version: 1,
             schema_version: image.schema_version,
             root: image.root.clone(),
             recursive: image.recursive,
@@ -2713,6 +2861,23 @@ mod tests {
     }
 
     #[test]
+    fn complete_inventory_includes_pending_outcomes_and_refuses_inconsistent_counts() {
+        let mut summary = Summary::new();
+        summary.success();
+        summary.skip();
+        summary.ignore();
+        summary.unprocessed = 4;
+        assert_eq!(summary.inventory_total(), Some(7));
+        summary.total += 1;
+        assert_eq!(summary.inventory_total(), None);
+        summary.total -= 1;
+        summary.unprocessed = usize::MAX;
+        assert_eq!(summary.inventory_total(), None);
+        summary.failed = usize::MAX;
+        assert_eq!(summary.inventory_total(), None);
+    }
+
+    #[test]
     fn skipped_and_ignored_only_batches_have_no_conversion_success_rate() {
         let mut result = Summary::new();
         result.skip();
@@ -2954,6 +3119,7 @@ mod tests {
         let original = scan_image_tree_snapshot(&root, &["jpg"], true)?;
         let valid = |image: &CachedImageTreeSnapshot| {
             let video = CachedVideoTreeSnapshot {
+                admission_version: 1,
                 schema_version: image.schema_version,
                 root: image.root.clone(),
                 recursive: image.recursive,
@@ -3063,12 +3229,31 @@ mod tests {
     }
 
     #[test]
+    fn special_media_video_tree_admits_quicktime_for_probe_and_expires_old_scans()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let movie = root.join("misnamed.bin");
+        std::fs::write(&movie, b"\0\0\0\x14ftypqt  \0\0\0\0qt  ")?;
+        std::fs::write(root.join("pretend.mov"), b"plain text")?;
+        let mut tree = scan_video_tree_snapshot(&root, &["mov"], false)?;
+        assert_eq!(tree.files.len(), 1);
+        assert_eq!(tree.files[0].path, movie);
+        tree.admission_version = 0;
+        assert_eq!(
+            cached_video_tree_freshness(&tree, &root, &["mov"], false),
+            Err("video_admission_changed")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_video_sort_entries_prioritize_depth_then_size_then_resolution() {
         let identity = |size| CachedFileIdentity {
             size,
             modified_time: std::time::UNIX_EPOCH,
             #[cfg(unix)]
-            device: 0,
+            device: crate::infra::volume::Volume::Device(0),
             #[cfg(unix)]
             inode: 0,
             #[cfg(unix)]

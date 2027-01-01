@@ -15,6 +15,54 @@ use crate::crf_constants::{CRF_CACHE_KEY_MULTIPLIER, CRF_CACHE_MAX_VALID};
 
 pub const CRF_PRECISION: f32 = crate::constants::CRF_PRECISION;
 
+/// User limits may tighten the existing delivery contract, never relax it.
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoQualityLimits {
+    pub(super) vmaf: f64,
+    pub(super) psnr: f64,
+    pub(super) cambi: f64,
+    pub(super) ssim: f64,
+}
+
+impl VideoQualityLimits {
+    pub const KEY: &'static str = "PEMIA_ADVANCED_VIDEO_QUALITY";
+    pub(super) const DEFAULT: Self = Self {
+        vmaf: crate::constants::EXPLORATION_VMAF_Y_SANITY_FLOOR,
+        psnr: crate::constants::EXPLORATION_PSNR_UV_SANITY_FLOOR,
+        cambi: crate::constants::EXPLORATION_CAMBI_MAX,
+        ssim: crate::constants::MIN_SSIM_DEFAULT,
+    };
+
+    pub(crate) fn binding(self) -> Option<[u64; 4]> {
+        let bits = |v: Self| [v.vmaf, v.psnr, v.cambi, v.ssim].map(f64::to_bits);
+        (bits(self) != bits(Self::DEFAULT)).then(|| bits(self))
+    }
+
+    fn parse(text: &str) -> anyhow::Result<Self> {
+        let value: Self = serde_json::from_str(text)
+            .map_err(|_| anyhow::anyhow!("Invalid advanced video quality settings"))?;
+        anyhow::ensure!(
+            (Self::DEFAULT.vmaf..=100.0).contains(&value.vmaf)
+                && (Self::DEFAULT.psnr..=60.0).contains(&value.psnr)
+                && (0.0..=Self::DEFAULT.cambi).contains(&value.cambi)
+                && (Self::DEFAULT.ssim..=1.0).contains(&value.ssim),
+            "Advanced video quality settings exceed permitted bounds"
+        );
+        Ok(value)
+    }
+
+    /// # Errors
+    /// An invalid override must not silently revert to weaker defaults.
+    pub fn current() -> anyhow::Result<Self> {
+        match std::env::var(Self::KEY) {
+            Ok(s) => Self::parse(&s),
+            Err(std::env::VarError::NotPresent) => Ok(Self::DEFAULT),
+            Err(_) => anyhow::bail!("Invalid advanced video quality settings"),
+        }
+    }
+}
+
 pub const SEARCH_STEP_COARSE: f32 = crate::constants::SEARCH_STEP_COARSE;
 pub const SEARCH_STEP_FINE: f32 = crate::constants::SEARCH_STEP_FINE;
 pub const SEARCH_STEP_ULTRA_FINE: f32 = crate::constants::SEARCH_STEP_ULTRA_FINE;
@@ -46,7 +94,7 @@ pub fn seal_exploration_crf(crf: f32) -> f32 {
 #[inline]
 #[must_use]
 pub fn cache_key_to_crf(key: i32) -> f32 {
-    if key <= 0_i32 {
+    if key < 0 {
         return f32::NAN;
     }
     crate::numeric_cast::f64_to_f32_lossy(
@@ -367,23 +415,46 @@ pub fn ultimate_metrics_meet_exploration_sanity(
     cambi: Option<f64>,
     psnr_uv: Option<(f64, f64)>,
 ) -> bool {
-    let Some(vmaf) = vmaf_y else {
-        return false;
-    };
-    let Some(cambi) = cambi else {
-        return false;
-    };
-    let Some((u, v)) = psnr_uv else {
-        return false;
-    };
-    vmaf.is_finite()
-        && cambi.is_finite()
-        && u.is_finite()
-        && v.is_finite()
-        && vmaf >= crate::constants::EXPLORATION_VMAF_Y_SANITY_FLOOR
-        && u >= crate::constants::EXPLORATION_PSNR_UV_SANITY_FLOOR
-        && v >= crate::constants::EXPLORATION_PSNR_UV_SANITY_FLOOR
-        && cambi <= crate::constants::EXPLORATION_CAMBI_MAX
+    VideoQualityLimits::DEFAULT.accepts(vmaf_y, psnr_uv, cambi, None, false)
+}
+
+impl VideoQualityLimits {
+    pub(super) const fn ssim_floor(self, adaptive: f64) -> f64 {
+        adaptive.max(self.ssim)
+    }
+
+    pub(super) fn ceiling(self, source: f64, exact: bool) -> f64 {
+        // A source defect is not a new artifact if every decoded sample is identical.
+        // An explicitly tighter absolute user ceiling still wins.
+        if exact && self.cambi == Self::DEFAULT.cambi {
+            return source.max(self.cambi);
+        }
+        self.cambi
+            .min(source + crate::constants::EXPLORATION_CAMBI_CLEAN_ALLOWED_RISE)
+    }
+
+    pub(super) fn accepts(
+        self,
+        y: Option<f64>,
+        uv: Option<(f64, f64)>,
+        cambi: Option<f64>,
+        source: Option<f64>,
+        exact: bool,
+    ) -> bool {
+        let (Some(y), Some((u, v)), Some(c)) = (y, uv, cambi) else {
+            return false;
+        };
+        is_valid_vmaf_y(y)
+            && y >= self.vmaf
+            && u.is_finite()
+            && v.is_finite()
+            && u >= self.psnr
+            && v >= self.psnr
+            && is_valid_cambi(c)
+            && source.is_none_or(is_valid_cambi)
+            && (!exact || source == Some(c))
+            && c <= source.map_or(self.cambi, |s| self.ceiling(s, exact))
+    }
 }
 
 /// Do not use for fixed-width terminal alignment; string length != display
@@ -491,6 +562,9 @@ mod seal_tests {
 
     #[test]
     fn seal_exploration_crf_snaps_to_cache_grid() {
+        assert_eq!(seal_exploration_crf(0.0).to_bits(), 0.0_f32.to_bits());
+        assert!(seal_exploration_crf(-0.01).is_nan());
+        assert!(cache_key_to_crf(-1).is_nan());
         assert!((seal_exploration_crf(23.126) - 23.13).abs() < f32::EPSILON);
         assert!((seal_exploration_crf(23.0) - 23.0).abs() < f32::EPSILON);
         assert!(seal_exploration_crf(f32::NAN).is_nan());
@@ -501,6 +575,37 @@ mod seal_tests {
         assert_eq!(seal_vmaf_y(95.5), Some(95.5));
         assert!(seal_vmaf_y(101.0).is_none());
         assert!(seal_vmaf_y(f64::NAN).is_none());
+    }
+
+    #[test]
+    fn limits_reject_weaker_invalid_and_incomplete_requests() -> anyhow::Result<()> {
+        let request = r#"{"vmaf":96,"psnr":35,"cambi":3,"ssim":0.99}"#;
+        let limits = VideoQualityLimits::parse(request)?;
+        assert!(VideoQualityLimits::DEFAULT.binding().is_none());
+        assert_eq!(limits.ssim_floor(0.92), 0.99);
+        assert_eq!(limits.ssim_floor(0.995), 0.995);
+        assert_ne!(
+            limits.binding(),
+            VideoQualityLimits::parse(&request.replace("35", "40"))?.binding()
+        );
+        let accept = |y, v, c| limits.accepts(Some(y), Some((40.0, v)), Some(c), Some(3.0), false);
+        assert!(accept(96.0, 35.0, 3.0));
+        assert!(!accept(95.9, 35.0, 3.0));
+        assert!(!accept(96.0, 34.9, 3.0));
+        assert!(!accept(96.0, 35.0, 3.1));
+        assert!(!limits.accepts(Some(99.0), Some((55.0, 55.0)), Some(10.0), Some(10.0), true));
+        for (key, bad) in [
+            ("96", "85"),
+            ("35", "29"),
+            (":3,", ":7,"),
+            ("0.99", "0.94"),
+            ("96", "null"),
+            ("96", "NaN"),
+        ] {
+            assert!(VideoQualityLimits::parse(&request.replace(key, bad)).is_err());
+        }
+        assert!(VideoQualityLimits::parse("{}").is_err());
+        Ok(())
     }
 
     #[test]

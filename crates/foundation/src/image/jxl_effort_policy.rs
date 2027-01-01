@@ -21,6 +21,7 @@
 //! encoder_effort_for_mode(ultimate, archive)
 //! ```
 
+use crate::candidate_trace::{self as trace, Trial};
 use crate::constants;
 
 mod scratch;
@@ -87,7 +88,59 @@ pub fn run_effort_search<T>(
     input: &std::path::Path,
     output: &std::path::Path,
     efforts: &[u8],
+    run: impl FnMut(u8, &std::path::Path) -> anyhow::Result<T>,
+    successful: impl Fn(&T) -> bool,
+    verify_payload: impl FnMut(&std::path::Path) -> anyhow::Result<u64>,
+) -> anyhow::Result<(T, u8)> {
+    run_effort_search_at_distance(
+        input,
+        output,
+        efforts,
+        Some(0.0),
+        run,
+        successful,
+        verify_payload,
+    )
+}
+
+/// Compare efforts at the actual encoder distance. JPEG reconstruction has no pixel distance.
+/// # Errors
+/// Rejects an incomplete plan or unverifiable candidate before selecting an effort.
+pub fn run_effort_search_at_distance<T>(
+    input: &std::path::Path,
+    output: &std::path::Path,
+    efforts: &[u8],
+    distance: Option<f32>,
     mut run: impl FnMut(u8, &std::path::Path) -> anyhow::Result<T>,
+    successful: impl Fn(&T) -> bool,
+    verify_payload: impl FnMut(&std::path::Path) -> anyhow::Result<u64>,
+) -> anyhow::Result<(T, u8)> {
+    run_effort_search_observed(
+        input,
+        output,
+        efforts,
+        JxlSizeBasis::Codestream,
+        |effort, path| {
+            let trial = match distance {
+                Some(d) => Trial::new("jxl", "pixel").effort(effort).distance(d),
+                None => Trial::new("jxl", "jpeg").effort(effort),
+            };
+            Ok((run(effort, path)?, trial))
+        },
+        successful,
+        verify_payload,
+    )
+}
+
+/// Let the encoder report the actual trial when it can retry at a different effort.
+/// # Errors
+/// Propagates encoding, verification, input stability or publication errors.
+pub fn run_effort_search_observed<T>(
+    input: &std::path::Path,
+    output: &std::path::Path,
+    efforts: &[u8],
+    basis: JxlSizeBasis,
+    mut run: impl FnMut(u8, &std::path::Path) -> anyhow::Result<(T, Trial)>,
     successful: impl Fn(&T) -> bool,
     mut verify_payload: impl FnMut(&std::path::Path) -> anyhow::Result<u64>,
 ) -> anyhow::Result<(T, u8)> {
@@ -99,7 +152,12 @@ pub fn run_effort_search<T>(
         "invalid effort search plan"
     );
     if let [effort] = efforts {
-        return Ok((run(*effort, output)?, *effort));
+        let (result, trial) = run(*effort, output)?;
+        if successful(&result) {
+            // This fast path has no measured payload until the caller's delivery check.
+            trial.finish(None, basis.unit(), "tested").select("tested");
+        }
+        return Ok((result, *effort));
     }
     crate::log_detail!(&format!(
         "Effort search plan: requested efforts {efforts:?}"
@@ -110,11 +168,12 @@ pub fn run_effort_search<T>(
         .prefix("mfb-effort-")
         .tempdir_in(parent)?;
     let mut best = None;
+    let mut best_id = trace::Id::default();
     for effort in efforts {
         let candidate = scratch.path().join(format!("e{effort}.jxl"));
         crate::log_detail!(&format!("Effort search starting requested e{effort}"));
         let started = std::time::Instant::now();
-        let observation = run(*effort, &candidate)
+        let (observation, trial) = run(*effort, &candidate)
             .with_context(|| format!("effort search incomplete at requested e{effort}"))?;
         if !successful(&observation) {
             anyhow::ensure!(
@@ -130,9 +189,21 @@ pub fn run_effort_search<T>(
             std::fs::symlink_metadata(&candidate)?.file_type().is_file(),
             "effort search candidate is not a regular file"
         );
-        let size = verify_payload(&candidate)
+        let candidate_hash = crate::common_utils::calculate_blake3_hash(&candidate)?;
+        let verified = verify_payload(&candidate);
+        let id = trial.finish(
+            verified.as_ref().ok().copied(),
+            basis.unit(),
+            "verification_failed",
+        );
+        let size = verified
             .with_context(|| format!("effort search candidate e{effort} verification failed"))?;
         anyhow::ensure!(size > 0, "effort search candidate has no media payload");
+        anyhow::ensure!(
+            std::fs::symlink_metadata(&candidate)?.file_type().is_file()
+                && crate::common_utils::calculate_blake3_hash(&candidate)? == candidate_hash,
+            "effort search candidate changed during verification"
+        );
         anyhow::ensure!(
             crate::common_utils::calculate_blake3_hash(input)? == identity,
             "effort search input changed"
@@ -143,24 +214,42 @@ pub fn run_effort_search<T>(
         ));
         if best
             .as_ref()
-            .is_none_or(|(_, _, previous_size, _)| size < *previous_size)
+            .is_none_or(|(_, _, previous_size, _, _)| size < *previous_size)
         {
-            if let Some((_, _, _, previous)) = best.take() {
+            if let Some((_, _, _, previous, _)) = best.take() {
+                best_id.reason("larger");
                 std::fs::remove_file(previous).context("remove superseded effort candidate")?;
             }
-            best = Some((observation, *effort, size, candidate));
+            id.reason("tested");
+            best_id = id;
+            best = Some((observation, *effort, size, candidate, candidate_hash));
         } else {
+            id.reason(if best.as_ref().is_some_and(|(_, _, n, _, _)| *n == size) {
+                "tie_higher_effort"
+            } else {
+                "larger"
+            });
             std::fs::remove_file(candidate).context("remove larger effort candidate")?;
         }
     }
-    let (observation, effort, size, candidate) =
+    let (observation, effort, size, candidate, verified_hash) =
         best.context("effort search has no verified candidate")?;
+    anyhow::ensure!(
+        !crate::batch_control::is_cancelled()?,
+        "effort search cancelled before publication"
+    );
+    anyhow::ensure!(
+        std::fs::symlink_metadata(&candidate)?.file_type().is_file()
+            && crate::common_utils::calculate_blake3_hash(&candidate)? == verified_hash,
+        "effort search winner changed before selection"
+    );
     anyhow::ensure!(
         crate::common_utils::calculate_blake3_hash(input)? == identity,
         "effort search input changed before selection"
     );
     std::fs::rename(candidate, output)
         .context("publish selected effort candidate to caller staging")?;
+    best_id.select("smallest");
     crate::log_detail!(&format!(
         "Effort search selected requested e{effort}: payload={size}B, tried={} (permitted compatibility retries are logged separately; final delivery verification remains required)",
         efforts.len()
@@ -207,10 +296,17 @@ pub fn run_jpeg_full_effort_search_for_worker<T>(
     verify_reconstruction: impl FnMut(&std::path::Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<(T, u8)> {
     let mut run = run;
+    let original_output = match std::fs::symlink_metadata(output) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
     run_jpeg_full_effort_search_for_worker_observed(
         input,
         output,
+        original_output.as_ref(),
         attempt,
+        JxlSizeBasis::CompleteFile,
         |effort, path, _| run(effort, path),
         successful,
         verify_reconstruction,
@@ -224,6 +320,42 @@ pub struct JpegFullEffortDigests {
     pub winner_blake3: String,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum JxlSizeBasis {
+    CompleteFile,
+    Codestream,
+}
+
+impl JxlSizeBasis {
+    const fn unit(self) -> &'static str {
+        match self {
+            Self::CompleteFile => "file",
+            Self::Codestream => "payload",
+        }
+    }
+
+    #[must_use]
+    pub const fn for_conversion(options: &crate::conversion::ConvertOptions) -> Self {
+        if options
+            .flags
+            .contains(crate::conversion::ConvertFlags::IMAGE_PAYLOAD_ONLY)
+        {
+            Self::Codestream
+        } else {
+            Self::CompleteFile
+        }
+    }
+
+    /// # Errors
+    /// An unreadable or ambiguous codestream cannot participate in ranking.
+    pub fn measure(self, path: &std::path::Path) -> anyhow::Result<u64> {
+        match self {
+            Self::CompleteFile => Ok(std::fs::metadata(path)?.len()),
+            Self::Codestream => crate::image::static_payload::jxl(path),
+        }
+    }
+}
+
 /// Select the full-effort winner and return the exact identities verified before its rename.
 ///
 /// # Errors
@@ -231,7 +363,9 @@ pub struct JpegFullEffortDigests {
 pub fn run_jpeg_full_effort_search_for_worker_observed<T>(
     input: &std::path::Path,
     output: &std::path::Path,
+    reserved_output: Option<&std::fs::Metadata>,
     attempt: Option<&crate::fast_img_store::JpegExecutionAttempt>,
+    basis: JxlSizeBasis,
     mut run: impl FnMut(u8, &std::path::Path, &str) -> anyhow::Result<T>,
     successful: impl Fn(&T) -> bool,
     mut verify_reconstruction: impl FnMut(&std::path::Path) -> anyhow::Result<()>,
@@ -248,42 +382,40 @@ pub fn run_jpeg_full_effort_search_for_worker_observed<T>(
         );
     }
     let identity = crate::common_utils::calculate_blake3_hash(input)?;
-    let scratch = tempfile::Builder::new()
-        .prefix("mfb-jpeg-full-effort-")
-        .tempdir_in(output.parent().context("JPEG full effort output parent")?)?;
-    #[cfg(unix)]
-    std::fs::set_permissions(
-        scratch.path(),
-        std::os::unix::fs::PermissionsExt::from_mode(0o700),
-    )?;
+    let mut scratch =
+        scratch::ActiveSearch::new(input, output, reserved_output, &identity, attempt)?;
+    // The generated scratch basename identifies concurrent searches without logging source identity.
+    let search_id = scratch
+        .path()
+        .file_name()
+        .context("JPEG search scratch has no directory name")?;
+    let _span = tracing::debug_span!(target: "mfb.algorithm", "jpeg_full_effort_search",
+        search_id = %search_id.to_string_lossy()
+    )
+    .entered();
     let result = (|| {
-        if let Some(attempt) = attempt {
-            scratch::reserve(
-                scratch.path(),
-                &identity,
-                attempt.run_id.as_deref(),
-                &attempt.invocation_id,
-            )
-            .context("record JPEG effort scratch owner before encoding")?;
-        }
         crate::log_detail!(&format!(
             "JPEG full effort execution order: {JPEG_FULL_EFFORT_ORDER:?}; every effort remains required; ties prefer lower effort"
         ));
-        let mut best = None;
+        let mut best: Option<(T, u8, u64, std::path::PathBuf, String)> = None;
+        let mut best_id = trace::Id::default();
         for effort in JPEG_FULL_EFFORT_ORDER {
             // Pausing here would retain the file guard needed by the outer pause acknowledgment.
             anyhow::ensure!(
                 !crate::batch_control::is_cancelled()?,
                 "JPEG full effort search cancelled; no candidate selected"
             );
-            let candidate = scratch.path().join(format!("e{effort}.jxl"));
+            let candidate = scratch.prepare(effort)?;
             let started = std::time::Instant::now();
+            let trial = Trial::new_at("jxl", "jpeg", started).effort(effort);
             let observation = run(effort, &candidate, &identity)
                 .with_context(|| format!("JPEG full effort search incomplete at e{effort}"))?;
             anyhow::ensure!(
                 successful(&observation),
                 "JPEG full effort search incomplete: e{effort} encoding failed"
             );
+            // A failed callback cannot identify the writer of a partial or newly arrived file.
+            scratch.observe(&candidate)?;
             let metadata = std::fs::symlink_metadata(&candidate)
                 .with_context(|| format!("JPEG full effort search incomplete: e{effort} output"))?;
             anyhow::ensure!(
@@ -294,7 +426,7 @@ pub fn run_jpeg_full_effort_search_for_worker_observed<T>(
                 !crate::checkpoint::files_alias_same_inode(input, &candidate)?,
                 "JPEG full effort search incomplete: e{effort} candidate aliases its source"
             );
-            let size = metadata.len();
+            let size = basis.measure(&candidate)?;
             anyhow::ensure!(
                 crate::common_utils::calculate_blake3_hash(input)? == identity,
                 "JPEG full effort search incomplete: input changed after e{effort}"
@@ -306,9 +438,12 @@ pub fn run_jpeg_full_effort_search_for_worker_observed<T>(
                 });
             if contender {
                 let candidate_hash = crate::common_utils::calculate_blake3_hash(&candidate)?;
-                verify_reconstruction(&candidate).with_context(|| {
+                let verified = verify_reconstruction(&candidate).with_context(|| {
                     format!("JPEG full effort search incomplete: e{effort} reconstruction")
-                })?;
+                });
+                let id = trial.finish(Some(size), basis.unit(), "verification_failed");
+                verified?;
+                id.proof("jpeg");
                 anyhow::ensure!(
                     std::fs::symlink_metadata(&candidate)?.file_type().is_file()
                         && crate::common_utils::calculate_blake3_hash(&candidate)?
@@ -319,16 +454,33 @@ pub fn run_jpeg_full_effort_search_for_worker_observed<T>(
                     crate::common_utils::calculate_blake3_hash(input)? == identity,
                     "JPEG full effort search incomplete: input changed during e{effort} verification"
                 );
-                if let Some((_, _, _, previous, _)) = best.take() {
-                    std::fs::remove_file(previous)
+                if let Some((_, _, previous_size, previous, _)) = best.take() {
+                    best_id.reason(if previous_size == size {
+                        "tie_higher_effort"
+                    } else {
+                        "larger"
+                    });
+                    scratch
+                        .remove(&previous)
                         .context("remove superseded JPEG effort candidate")?;
                 }
+                id.reason("tested");
+                best_id = id;
                 best = Some((observation, effort, size, candidate, candidate_hash));
             } else {
-                std::fs::remove_file(candidate).context("remove larger JPEG effort candidate")?;
+                let reason = if best.as_ref().is_some_and(|(_, _, n, _, _)| *n == size) {
+                    "tie_higher_effort"
+                } else {
+                    "larger"
+                };
+                let _ = trial.finish(Some(size), basis.unit(), reason);
+                scratch
+                    .remove(&candidate)
+                    .context("remove larger JPEG effort candidate")?;
             }
             crate::log_detail!(&format!(
-                "JPEG full effort candidate e{effort}: file={size}B, reconstruction_verified={contender}, elapsed_ms={}",
+                "JPEG full effort candidate e{effort}: file={}B, reconstruction_verified={contender}, basis={basis:?}, measured={size}B, candidate_total_ms={}",
+                metadata.len(),
                 started.elapsed().as_millis()
             ));
         }
@@ -345,13 +497,17 @@ pub fn run_jpeg_full_effort_search_for_worker_observed<T>(
         let metadata = std::fs::symlink_metadata(&candidate)?;
         anyhow::ensure!(
             metadata.file_type().is_file()
-                && metadata.len() == size
+                && basis.measure(&candidate)? == size
                 && crate::common_utils::calculate_blake3_hash(&candidate)? == verified_hash,
             "JPEG full effort search incomplete: verified winner changed before selection"
         );
-        std::fs::rename(candidate, output).context("publish complete JPEG effort search winner")?;
+        scratch
+            .publish(&candidate)
+            .context("publish complete JPEG effort search winner")?;
+        best_id.select("smallest");
         crate::log_detail!(&format!(
-            "JPEG full effort selected e{effort}: file={size}B, covered=11/11, equivalent_efforts_skipped=0, winning_file_reused=true; final delivery verification remains required"
+            "JPEG full effort selected e{effort}: file={}B, covered=11/11, equivalent_efforts_skipped=0, winning_file_reused=true, basis={basis:?}, measured={size}B; final delivery verification remains required",
+            metadata.len()
         ));
         Ok((
             observation,
@@ -461,6 +617,122 @@ fn jpeg_transcode_effort(configured: Option<u8>) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effort_trace_tracks_actual_winner_tie_and_failed_verification() -> anyhow::Result<()> {
+        use anyhow::Context;
+        const CHILD: &str = "PEMIA_TEST_TRACE_EFFORT";
+        if let Ok(mode) = std::env::var(CHILD) {
+            let _capture = trace::capture().context("missing synthetic capture")?;
+            let root = tempfile::tempdir()?;
+            let source = root.path().join("private-fixture");
+            std::fs::write(&source, b"synthetic input")?;
+            let result = run_effort_search_at_distance(
+                &source,
+                &root.path().join("winner"),
+                &[1, 2, 3, 4],
+                Some(0.125),
+                |effort, candidate| {
+                    std::fs::write(candidate, [effort])?;
+                    Ok(())
+                },
+                |()| true,
+                |candidate| {
+                    let e = std::fs::read(candidate)?[0];
+                    anyhow::ensure!(mode != "reject" || e != 3, "private-fixture");
+                    Ok(if e == 2 || e == 3 { 100 } else { 120 })
+                },
+            );
+            if mode == "reject" {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result?.1, 2);
+            }
+            return Ok(());
+        }
+
+        let name = format!(
+            "{}::effort_trace_tracks_actual_winner_tie_and_failed_verification",
+            module_path!()
+        );
+        let (_, name) = name.split_once("::").context("test module path")?;
+        for mode in ["accept", "reject"] {
+            let root = tempfile::tempdir()?;
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", name])
+                .env(CHILD, mode)
+                .env("MFB_HOME_ROOT", root.path())
+                .env("MFB_LOG_DIR", root.path().join("logs"))
+                .env("MFB_INVOCATION_ID", "synthetic")
+                .env("PEMIA_CANDIDATE_TRACE", "1")
+                .output()?;
+            assert!(result.status.success());
+            let stdout = String::from_utf8(result.stdout)?;
+            let payload = stdout
+                .lines()
+                .find_map(|line| line.split_once(trace::PREFIX))
+                .context("worker did not emit a candidate trace")?
+                .1;
+            assert!(!payload.contains("private-fixture"));
+            let route = if mode == "accept" {
+                "encoded"
+            } else {
+                "failed"
+            };
+            let record = trace::for_history(payload, route).context("invalid worker trace")?;
+            let record: serde_json::Value = serde_json::from_str(&record)?;
+            let rows = record["rows"].as_array().context("no candidates")?;
+            assert_eq!(rows[0]["r"], "larger");
+            assert_eq!(rows[1]["d"], 0.125);
+            assert_eq!(rows[1]["b"], 100);
+            if mode == "accept" {
+                assert_eq!(rows.len(), 4);
+                assert_eq!(rows[1]["w"], true);
+                assert_eq!(rows[1]["r"], "smallest");
+                assert_eq!(rows[2]["r"], "tie_higher_effort");
+                assert_eq!(rows[3]["r"], "larger");
+            } else {
+                assert_eq!(rows.len(), 3);
+                assert_eq!(rows[2]["r"], "verification_failed");
+                assert!(rows.iter().all(|row| row["w"] != true));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn jpeg_effort_winner_uses_the_selected_byte_basis() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("source");
+        std::fs::write(&source, b"synthetic JPEG")?;
+        for (basis, expected) in [
+            (JxlSizeBasis::CompleteFile, 1),
+            (JxlSizeBasis::Codestream, 7),
+        ] {
+            let output = dir.path().join(format!("winner-{expected}"));
+            let ((), effort, _) = run_jpeg_full_effort_search_for_worker_observed(
+                &source,
+                &output,
+                None,
+                None,
+                basis,
+                |effort, path, _| {
+                    let mut data = b"\0\0\0\x0cJXL \x0d\x0a\x87\x0a".to_vec();
+                    if effort == 7 {
+                        data.extend_from_slice(b"\0\0\0\x0cxml test\0\0\0\x0ajxlcAB");
+                    } else {
+                        data.extend_from_slice(b"\0\0\0\x0bjxlcABC");
+                    }
+                    std::fs::write(path, data)?;
+                    Ok(())
+                },
+                |()| true,
+                |_| Ok(()),
+            )?;
+            assert_eq!(effort, expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn jpeg_full_search_starts_with_a_reference_but_low_efforts_can_still_win() -> anyhow::Result<()>
@@ -693,10 +965,12 @@ mod tests {
                 "{cause} must not publish a partial minimum"
             );
             assert_eq!(std::fs::read(&output)?, b"previous staging");
+            let retained = cfg!(any(target_os = "macos", target_os = "linux"))
+                && matches!(cause, "failed" | "directory" | "candidate" | "winner");
             assert_eq!(
                 std::fs::read_dir(root.path())?.count(),
-                2,
-                "{cause}: owned scratch leaked"
+                2 + usize::from(retained),
+                "{cause}: keep changed or unknown entries, clean up proven candidates"
             );
         }
         let root = tempfile::tempdir()?;
@@ -867,6 +1141,44 @@ mod tests {
             status.success(),
             "isolated JPEG full search config test failed"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn effort_search_rejects_a_changed_winner_before_publication() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("source");
+        let output = root.path().join("output");
+        std::fs::write(&source, b"original")?;
+        for phase in ["verification", "later trial"] {
+            std::fs::write(&output, b"existing")?;
+            let result = run_effort_search(
+                &source,
+                &output,
+                &[1, 2],
+                |effort, candidate| {
+                    if effort == 2 && phase == "later trial" {
+                        std::fs::write(candidate.with_file_name("e1.jxl"), b"BBBB")?;
+                    }
+                    std::fs::write(candidate, if effort == 1 { "AAAA" } else { "larger" })?;
+                    Ok(effort)
+                },
+                |_| true,
+                |candidate| {
+                    let size = std::fs::metadata(candidate)?.len();
+                    if phase == "verification" && size == 4 {
+                        std::fs::write(candidate, b"CCCC")?;
+                    }
+                    Ok(size)
+                },
+            );
+            assert!(
+                result.is_err(),
+                "{phase} must not change the selected bytes"
+            );
+            assert_eq!(std::fs::read(&output)?, b"existing");
+            assert_eq!(std::fs::read(&source)?, b"original");
+        }
         Ok(())
     }
 

@@ -21,12 +21,13 @@
 
 #[path = "photos_original_lookup.rs"]
 mod photos_original_lookup;
+pub use photos_original_lookup::{MissingPhotosIdentifiers, PhotosItemsInTrash};
 
 use crate::infra::runtime_config::AvifMetadataPolicy;
-use crate::infra::static_logs::{FileFailurePhase, log_file_failure_at_phase};
+use crate::infra::static_logs::{FileFailurePhase, log_file_failure_with_source_hash};
 use crate::pipeline::verification::{
-    Blake3Entry, FailedSourceLog, LibraryAssetRecord, LibraryHandle, SkippedSourceEntry,
-    WorkingCopyMarker, write_marker_atomic,
+    Blake3Entry, FailedSourceLog, FinalInputObservation, FinalVerificationInputs,
+    LibraryAssetRecord, LibraryHandle, SkippedSourceEntry, WorkingCopyMarker, write_marker_atomic,
 };
 use crate::unified_error::{BatchErrorMode, ImgQualityError, Result};
 use serde::Deserialize;
@@ -106,6 +107,28 @@ pub struct FinalJxlVerificationTimings {
     /// Child execution, reconstructed JPEG output, and diagnostic capture.
     pub decoder_wait: Duration,
     pub orientation_and_gain_map: Duration,
+    capture_decoder: bool,
+    pub decoder_execution: Option<FinalJpegDecode>,
+}
+
+/// A successful JPEG reconstruction in the current process, before persistence.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinalJpegDecode {
+    pub(crate) source_blake3: String,
+    pub(crate) output_blake3: String,
+    pub(crate) reconstructed_blake3: String,
+    pub(crate) decoder: crate::fast_img_store::JpegDecoderInvocation,
+}
+
+impl FinalJxlVerificationTimings {
+    #[must_use]
+    pub fn for_cleanup() -> Self {
+        Self {
+            capture_decoder: true,
+            ..Self::default()
+        }
+    }
 }
 
 fn verify_jxl_roundtrip_hashes(
@@ -146,7 +169,10 @@ fn verify_jxl_roundtrip_hashes(
     timings.temp_file += started.elapsed();
     let temp_path = temp.path();
 
-    let mut decoder = crate::image::jxl_utils::JpegReconstructionTimings::default();
+    let mut decoder = crate::image::jxl_utils::JpegReconstructionTimings {
+        capture: timings.capture_decoder,
+        ..Default::default()
+    };
     crate::image::jxl_utils::run_exact_jpeg_reconstruction_profiled(
         jxl_output,
         temp_path,
@@ -186,6 +212,12 @@ fn verify_jxl_roundtrip_hashes(
         )));
     }
 
+    timings.decoder_execution = decoder.invocation.map(|decoder| FinalJpegDecode {
+        source_blake3: source_hash.clone(),
+        output_blake3: output_hash.clone(),
+        reconstructed_blake3: decoded_hash,
+        decoder,
+    });
     Ok((source_hash, output_hash))
 }
 
@@ -243,15 +275,20 @@ pub fn verify_pixel_equivalence_integrity(
     })?;
     match verify_orientation_pixel_diff(source_jpeg, output, format, tolerance)? {
         PixelDiffResult::Match => {}
+        PixelDiffResult::QualityRejected(reason) => {
+            return Err(ImgQualityError::AnalysisError(format!(
+                "Pixel proof rejected: {reason}"
+            )));
+        }
         PixelDiffResult::SkippedToolAbsent { tool } => {
             return Err(ImgQualityError::AnalysisError(format!(
                 "pixel-equivalence: proof unavailable for {}: missing {tool}",
                 output.display()
             )));
         }
-        PixelDiffResult::Mismatch { max_delta, channel } => {
+        PixelDiffResult::Mismatch { delta, channel } => {
             return Err(ImgQualityError::AnalysisError(format!(
-                "pixel-equivalence: proof failed for {}: max_delta={max_delta} channel={channel}",
+                "pixel-equivalence: proof failed for {}: sample_delta={delta} channel={channel}",
                 output.display()
             )));
         }
@@ -310,12 +347,17 @@ pub fn verify_final_jxl_delivery_integrity_with_timings(
     jxl_output: &Path,
     timings: &mut FinalJxlVerificationTimings,
 ) -> Result<IntegrityResult> {
-    verify_final_delivery_integrity_profiled(
+    timings.decoder_execution = None;
+    let result = verify_final_delivery_integrity_profiled(
         source_jpeg,
         jxl_output,
         crate::image::format_detect::FormatKind::Jxl,
         timings,
-    )
+    );
+    if result.is_err() {
+        timings.decoder_execution = None;
+    }
+    result
 }
 
 /// Same as [`verify_final_jxl_delivery_integrity`] but for AVIF meme mode.
@@ -568,15 +610,20 @@ fn verify_final_delivery_integrity_profiled(
     let started = Instant::now();
     match verify_orientation_pixel_diff(source_jpeg, output, format, tolerance)? {
         PixelDiffResult::Match => {}
+        PixelDiffResult::QualityRejected(reason) => {
+            return Err(ImgQualityError::AnalysisError(format!(
+                "Pixel proof rejected: {reason}"
+            )));
+        }
         PixelDiffResult::SkippedToolAbsent { tool } => {
             return Err(ImgQualityError::AnalysisError(format!(
                 "final-integrity: orientation proof unavailable for {}: missing {tool}",
                 output.display()
             )));
         }
-        PixelDiffResult::Mismatch { max_delta, channel } => {
+        PixelDiffResult::Mismatch { delta, channel } => {
             return Err(ImgQualityError::AnalysisError(format!(
-                "final-integrity: orientation proof failed for {}: max_delta={max_delta} \
+                "final-integrity: orientation proof failed for {}: sample_delta={delta} \
                  channel={channel}",
                 output.display()
             )));
@@ -675,6 +722,10 @@ pub fn safe_delete_jpeg_source(
 pub enum SourceUnlinkEvent {
     /// A verified path and complete content hash are proposed for this operation.
     Intent,
+    /// The verified XMP is shared and must remain available to its other owner.
+    RetainSharedXmp,
+    /// Tier-2 media was delivered, but the complete sidecar packet was not recoverable.
+    RetainUnprovenXmp,
     /// All intents for this operation have been emitted. A durable observer must
     /// commit them before returning success.
     Ready,
@@ -702,7 +753,7 @@ pub trait Tier2CleanupObserver {
     ) -> Result<()>;
 
     /// Validate an absent source and its exact companion against saved intents.
-    /// Returns whether the media unlink was recorded and whether its saved XMP is still present.
+    /// Returns whether the media unlink was recorded and whether the saved XMP still needs cleanup.
     fn observed_absent(
         &mut self,
         asset: &LibraryAssetRecord,
@@ -728,11 +779,12 @@ pub fn safe_delete_jpeg_source_recorded(
 }
 
 /// Prove the live AAE of a primary source still has the admitted bytes and a verified copy.
-fn verify_primary_aae_before_source_cleanup(
+fn verify_primary_companions_before_source_cleanup(
     source: &Path,
     output: &Path,
     admitted: Option<(&Path, &crate::fast_img_store::FastImgAdmissionSidecar)>,
-) -> Result<()> {
+    final_inputs: Option<&FinalVerificationInputs>,
+) -> Result<Option<PathBuf>> {
     use crate::fast_img_store::FastImgAdmissionSidecar::{Absent, Present, Unresolved};
     use crate::metadata::{aae_sidecar_destination, find_aae_sidecar};
     use crate::pipeline::verification::{FinalInputObservation, fast_img_relative_key};
@@ -743,9 +795,23 @@ fn verify_primary_aae_before_source_cleanup(
             source.display(),
         ))
     };
-    let selected = find_aae_sidecar(source)?;
+    let companions = match final_inputs {
+        Some(inputs) => inputs
+            .verified_companions(source)
+            .map_err(ImgQualityError::CleanupInputChanged)?,
+        None => crate::metadata::find_xmp_and_aae(source)?,
+    };
+    let selected = companions.aae;
     if let Some((root, expected)) = admitted {
-        let copied = find_aae_sidecar(output)?;
+        let copied = match final_inputs {
+            Some(inputs) => {
+                inputs
+                    .verified_companions(output)
+                    .map_err(ImgQualityError::CleanupInputChanged)?
+                    .aae
+            }
+            None => find_aae_sidecar(output)?,
+        };
         match (expected, selected.as_ref(), copied.as_ref()) {
             (Absent, None, None) => {}
             (
@@ -774,16 +840,23 @@ fn verify_primary_aae_before_source_cleanup(
             }
             (Absent | Present { .. } | Unresolved, _, _) => return Err(failure()),
         }
-    } else if let Some(sidecar) = selected {
-        let destination = aae_sidecar_destination(&sidecar, output)?;
-        crate::metadata::verify_aae_sidecar_copy(&sidecar, &destination).map_err(|error| {
-            ImgQualityError::AnalysisError(format!(
-                "delete-gate AAE companion custody failed for {}; source retained: {error}",
-                source.display()
-            ))
-        })?;
+    } else {
+        if let Some(inputs) = final_inputs {
+            inputs
+                .verified_xmp(output)
+                .map_err(ImgQualityError::CleanupInputChanged)?;
+        }
+        if let Some(sidecar) = selected {
+            let destination = aae_sidecar_destination(&sidecar, output)?;
+            crate::metadata::verify_aae_sidecar_copy(&sidecar, &destination).map_err(|error| {
+                ImgQualityError::AnalysisError(format!(
+                    "delete-gate AAE companion custody failed for {}; source retained: {error}",
+                    source.display()
+                ))
+            })?;
+        }
     }
-    Ok(())
+    Ok(companions.xmp)
 }
 
 /// Verify a source and its companion, emit intents, then report each successful unlink.
@@ -796,6 +869,29 @@ pub fn safe_delete_jpeg_source_observed(
     integrity: &IntegrityResult,
     removed_files: &mut Vec<PathBuf>,
     admitted_aae: Option<(&Path, &crate::fast_img_store::FastImgAdmissionSidecar)>,
+    observer: &mut impl FnMut(SourceUnlinkEvent, SourceUnlinkKind, &Path, &str) -> Result<()>,
+) -> Result<()> {
+    unlink_verified_media(
+        source,
+        output,
+        integrity,
+        removed_files,
+        admitted_aae,
+        None,
+        observer,
+    )
+}
+
+/// Recheck the final gate's exact pair and elected companions after the durable intent.
+/// # Errors
+/// Returns an error if the current files or their companions differ from the delivery evidence.
+pub fn unlink_verified_media(
+    source: &Path,
+    output: &Path,
+    integrity: &IntegrityResult,
+    removed_files: &mut Vec<PathBuf>,
+    admitted_aae: Option<(&Path, &crate::fast_img_store::FastImgAdmissionSidecar)>,
+    final_inputs: Option<&FinalVerificationInputs>,
     observer: &mut impl FnMut(SourceUnlinkEvent, SourceUnlinkKind, &Path, &str) -> Result<()>,
 ) -> Result<()> {
     use crate::pipeline::verification::FinalInputObservation;
@@ -887,6 +983,14 @@ pub fn safe_delete_jpeg_source_observed(
 
     let source_observation = FinalInputObservation::capture(source)?;
     let output_observation = FinalInputObservation::capture(output)?;
+    if let Some(inputs) = final_inputs {
+        inputs
+            .verify_observation(&source_observation)
+            .map_err(ImgQualityError::CleanupInputChanged)?;
+        inputs
+            .verify_observation(&output_observation)
+            .map_err(ImgQualityError::CleanupInputChanged)?;
+    }
     let current_source_hash = source_observation.blake3();
     let current_output_hash = output_observation.blake3();
     if current_source_hash != claimed_source_hash || current_output_hash != claimed_output_hash {
@@ -905,10 +1009,28 @@ pub fn safe_delete_jpeg_source_observed(
         ));
     }
 
-    let matching_xmp_sidecar = xmp_sidecar_for_verified_output_cleanup(source, output)?;
+    // The checkpoint and standalone callers can reach this gate without the
+    // batch preflight. A hash match alone cannot prove presentation equivalence.
+    if current_source_hash != current_output_hash {
+        super::special_media::require_verified_replacement(source, output)
+            .map_err(|error| ImgQualityError::AnalysisError(error.to_string()))?;
+    }
+
+    let matching_xmp_sidecar = current_cleanup_xmp(source, final_inputs)?
+        .map(|path| verify_xmp_sidecar_for_output(path, output))
+        .transpose()?;
+    let shared_xmp = matching_xmp_sidecar
+        .as_ref()
+        .map(|sidecar| sidecar.is_shared_companion(source, output))
+        .transpose()?
+        .unwrap_or(false);
     if let Some(sidecar) = &matching_xmp_sidecar {
         observer(
-            SourceUnlinkEvent::Intent,
+            if shared_xmp {
+                SourceUnlinkEvent::RetainSharedXmp
+            } else {
+                SourceUnlinkEvent::Intent
+            },
             SourceUnlinkKind::Xmp,
             &sidecar.path,
             sidecar.observation.blake3(),
@@ -926,9 +1048,20 @@ pub fn safe_delete_jpeg_source_observed(
         source,
         current_source_hash,
     )?;
-    source_observation.verify_unchanged()?;
-    output_observation.verify_unchanged()?;
-    let current_sidecar = crate::metadata::find_xmp_sidecar(source)?;
+    if let Some(inputs) = final_inputs {
+        inputs
+            .verify_pair_files(source, output)
+            .map_err(ImgQualityError::CleanupInputChanged)?;
+    } else {
+        source_observation.verify_unchanged()?;
+        output_observation.verify_unchanged()?;
+    }
+    let current_sidecar = verify_primary_companions_before_source_cleanup(
+        source,
+        output,
+        admitted_aae,
+        final_inputs,
+    )?;
     if current_sidecar.as_ref() != matching_xmp_sidecar.as_ref().map(|sidecar| &sidecar.path) {
         return Err(ImgQualityError::AnalysisError(
             "delete-gate XMP identity changed before source unlink".into(),
@@ -936,9 +1069,12 @@ pub fn safe_delete_jpeg_source_observed(
     }
     if let Some(sidecar) = &matching_xmp_sidecar {
         sidecar.verify_unchanged()?;
+        if sidecar.is_shared_companion(source, output)? != shared_xmp {
+            return Err(ImgQualityError::AnalysisError(
+                "output XMP selection changed before source unlink".into(),
+            ));
+        }
     }
-    verify_primary_aae_before_source_cleanup(source, output, admitted_aae)?;
-
     // Gate 3: audit log after all custody checks pass.
     tracing::info!(
         target: "fast_img_delete",
@@ -946,7 +1082,7 @@ pub fn safe_delete_jpeg_source_observed(
         source_blake3 = %current_source_hash,
         output = %output.display(),
         output_blake3 = %current_output_hash,
-        "delete-gate PASS: removing source JPEG"
+        "delete-gate PASS: removing verified source image"
     );
 
     std::fs::remove_file(source).map_err(|e| {
@@ -964,9 +1100,16 @@ pub fn safe_delete_jpeg_source_observed(
         current_source_hash,
     )?;
 
-    if let Some(sidecar) = &matching_xmp_sidecar {
+    if let Some(sidecar) = &matching_xmp_sidecar
+        && !shared_xmp
+    {
         output_observation.verify_unchanged()?;
-        delete_matching_xmp_sidecar_path(source, output, Some(sidecar), removed_files, false)?;
+        if let Some(inputs) = final_inputs {
+            inputs
+                .verified_xmp(output)
+                .map_err(ImgQualityError::CleanupInputChanged)?;
+        }
+        delete_matching_xmp_sidecar_path(source, output, sidecar, removed_files)?;
         observer(
             SourceUnlinkEvent::Removed,
             SourceUnlinkKind::Xmp,
@@ -1002,7 +1145,7 @@ pub fn safe_delete_matching_xmp_sidecar_recorded(
 }
 
 /// Resume deletion of an exact previously authorized companion.
-/// With an expected output hash, also require the primary source to remain absent.
+/// Always require the primary source to remain absent. If supplied, bind the output hash too.
 /// # Errors
 /// Returns an error on failed custody, filesystem changes, or observer failure.
 /// If an observer fails after removal, the removed path remains in `removed_files`.
@@ -1013,16 +1156,53 @@ pub fn safe_delete_matching_xmp_sidecar_observed(
     removed_files: &mut Vec<PathBuf>,
     observer: &mut impl FnMut(SourceUnlinkEvent, SourceUnlinkKind, &Path, &str) -> Result<()>,
 ) -> Result<bool> {
-    let Some(sidecar) = crate::metadata::find_xmp_sidecar(source)? else {
+    unlink_remaining_xmp(
+        source,
+        output,
+        expected_output_blake3,
+        removed_files,
+        None,
+        observer,
+    )
+}
+
+/// Resume a companion-only unlink against the same final gate evidence as a media unlink.
+/// # Errors
+/// Refuses a changed delivery pair or companion.
+pub fn unlink_remaining_xmp(
+    source: &Path,
+    output: &Path,
+    expected_output_blake3: Option<&str>,
+    removed_files: &mut Vec<PathBuf>,
+    final_inputs: Option<&FinalVerificationInputs>,
+    observer: &mut impl FnMut(SourceUnlinkEvent, SourceUnlinkKind, &Path, &str) -> Result<()>,
+) -> Result<bool> {
+    let selected = current_cleanup_xmp(source, final_inputs)?;
+    let Some(sidecar) = selected else {
+        if let Some(inputs) = final_inputs {
+            inputs
+                .verify_pair_after_source_xmp(source, output)
+                .map_err(ImgQualityError::CleanupInputChanged)?;
+        }
         return Ok(false);
     };
     let output_observation = crate::pipeline::verification::FinalInputObservation::capture(output)?;
+    if let Some(inputs) = final_inputs {
+        inputs
+            .verify_observation(&output_observation)
+            .map_err(ImgQualityError::CleanupInputChanged)?;
+    }
     if expected_output_blake3.is_some_and(|expected| output_observation.blake3() != expected) {
         return Err(ImgQualityError::AnalysisError(
             "delete-gate output differs from the saved companion delivery proof".into(),
         ));
     }
     let sidecar = verify_xmp_sidecar_for_output(sidecar, output)?;
+    if sidecar.is_shared_companion(source, output)? {
+        return Err(ImgQualityError::AnalysisError(
+            "remaining XMP is shared with another file; companion retained".into(),
+        ));
+    }
     let hash = sidecar.observation.blake3();
     observer(
         SourceUnlinkEvent::Intent,
@@ -1036,36 +1216,42 @@ pub fn safe_delete_matching_xmp_sidecar_observed(
         &sidecar.path,
         hash,
     )?;
-    output_observation.verify_unchanged()?;
-    let removed = delete_matching_xmp_sidecar_path(
-        source,
-        output,
-        Some(&sidecar),
-        removed_files,
-        expected_output_blake3.is_some(),
-    )?;
-    if removed {
-        observer(
-            SourceUnlinkEvent::Removed,
-            SourceUnlinkKind::Xmp,
-            &sidecar.path,
-            hash,
-        )?;
+    if let Some(inputs) = final_inputs {
+        inputs
+            .verify_pair_after_source_xmp(source, output)
+            .map_err(ImgQualityError::CleanupInputChanged)?;
+    } else {
+        output_observation.verify_unchanged()?;
     }
-    Ok(removed)
+    delete_matching_xmp_sidecar_path(source, output, &sidecar, removed_files)?;
+    observer(
+        SourceUnlinkEvent::Removed,
+        SourceUnlinkKind::Xmp,
+        &sidecar.path,
+        hash,
+    )?;
+    Ok(true)
 }
 
-fn xmp_sidecar_for_verified_output_cleanup(
+fn current_cleanup_xmp(
     source: &Path,
-    output: &Path,
-) -> Result<Option<VerifiedXmpCleanup>> {
-    crate::metadata::find_xmp_sidecar(source)?
-        .map(|sidecar| verify_xmp_sidecar_for_output(sidecar, output))
-        .transpose()
+    final_inputs: Option<&FinalVerificationInputs>,
+) -> Result<Option<PathBuf>> {
+    match final_inputs {
+        Some(inputs) => inputs
+            .verified_xmp(source)
+            .map_err(ImgQualityError::CleanupInputChanged),
+        None => Ok(crate::metadata::find_xmp_sidecar(source)?),
+    }
 }
 
 fn verify_xmp_sidecar_for_output(path: PathBuf, output: &Path) -> Result<VerifiedXmpCleanup> {
     let sidecar = VerifiedXmpCleanup::capture(path)?;
+    if let Some(reason) = super::special_media::sidecar_reason(&sidecar.path)
+        .map_err(|error| ImgQualityError::AnalysisError(error.to_string()))?
+    {
+        return Err(ImgQualityError::AnalysisError(reason.into()));
+    }
     if crate::image::format_detect::detect_true_format(output)?
         == crate::image::format_detect::FormatKind::Jxl
     {
@@ -1085,6 +1271,19 @@ struct VerifiedXmpCleanup {
 }
 
 impl VerifiedXmpCleanup {
+    fn is_shared_companion(&self, source: &Path, output: &Path) -> Result<bool> {
+        Ok(self.is_output_companion(output)?
+            || crate::metadata::xmp_has_other_source(source, &self.path)?)
+    }
+
+    fn is_output_companion(&self, output: &Path) -> Result<bool> {
+        match crate::metadata::find_xmp_sidecar(output)? {
+            Some(selected) => Ok(crate::checkpoint::files_alias_same_inode(
+                &self.path, &selected,
+            )?),
+            None => Ok(false),
+        }
+    }
     fn capture(path: PathBuf) -> Result<Self> {
         let observation = crate::pipeline::verification::FinalInputObservation::capture(&path)
             .map_err(|error| {
@@ -1107,66 +1306,46 @@ impl VerifiedXmpCleanup {
 fn delete_matching_xmp_sidecar_path(
     source: &Path,
     output: &Path,
-    matching_xmp_sidecar: Option<&VerifiedXmpCleanup>,
+    verified: &VerifiedXmpCleanup,
     removed_files: &mut Vec<PathBuf>,
-    require_source_absent: bool,
-) -> Result<bool> {
-    let Some(verified) = matching_xmp_sidecar else {
-        return Ok(false);
-    };
-    verified.verify_unchanged()?;
+) -> Result<()> {
     let xmp_sidecar = &verified.path;
-    let metadata = std::fs::metadata(xmp_sidecar).map_err(|err| {
-        ImgQualityError::AnalysisError(format!(
-            "delete-gate sidecar FAIL: cannot stat matching XMP sidecar {} for {}: {err}",
-            xmp_sidecar.display(),
-            source.display()
-        ))
-    })?;
-    if !metadata.is_file() {
-        return Err(ImgQualityError::AnalysisError(format!(
-            "delete-gate sidecar FAIL: matching XMP sidecar is not a file: {}",
-            xmp_sidecar.display()
-        )));
+    if source != output && verified.is_output_companion(output)? {
+        return Err(ImgQualityError::AnalysisError(
+            "XMP also belongs to the output; companion retained".into(),
+        ));
     }
-    tracing::info!(
-        target: "fast_img_delete",
-        source = %source.display(),
-        output = %output.display(),
-        xmp_sidecar = %xmp_sidecar.display(),
-        "delete-gate PASS: removing source XMP after verified delivery"
-    );
-    if require_source_absent {
-        match std::fs::symlink_metadata(source) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-            Ok(_) => {
-                return Err(ImgQualityError::AnalysisError(
-                    "delete-gate primary source reappeared before companion unlink".into(),
-                ));
-            }
-        }
-    }
-    std::fs::remove_file(xmp_sidecar).map_err(|err| {
+    crate::metadata::unlink_selected_xmp(source, &verified.observation).map_err(|err| {
         ImgQualityError::AnalysisError(format!(
-            "delete-gate sidecar FAIL: failed to delete matching XMP sidecar {} for {} (output \
-             preserved at {}): {err}",
+            "delete-gate sidecar FAIL: {} for {} (output preserved at {}): {err}",
             xmp_sidecar.display(),
             source.display(),
             output.display()
         ))
     })?;
     removed_files.push(xmp_sidecar.clone());
-    Ok(true)
+    tracing::info!(
+        target: "fast_img_delete",
+        source = %source.display(),
+        output = %output.display(),
+        xmp_sidecar = %xmp_sidecar.display(),
+        "removed source XMP after verified delivery"
+    );
+    Ok(())
 }
 
 fn verified_tier2_sidecar_for_cleanup(
     source: &Path,
     expected_hash: Option<&str>,
 ) -> Result<Option<VerifiedXmpCleanup>> {
-    let matching = crate::metadata::find_xmp_sidecar(source)?;
+    let matching = crate::metadata::standalone_delivery_xmp(source)?;
     match (expected_hash, matching) {
         (Some(expected), Some(sidecar)) => {
+            if crate::metadata::xmp_has_other_source(source, &sidecar)? {
+                return Err(ImgQualityError::AnalysisError(
+                    "Tier-2 XMP is associated with multiple sources; originals retained".into(),
+                ));
+            }
             let metadata = std::fs::symlink_metadata(&sidecar).map_err(|error| {
                 ImgQualityError::AnalysisError(format!(
                     "delete-gate 4 FAIL: cannot inspect XMP sidecar {}: {error}",
@@ -1212,6 +1391,7 @@ fn safe_delete_modern_lossy_static_source_after_reverify(
         import_proof,
         &mut Vec::new(),
         &targets,
+        None,
     )
 }
 
@@ -1220,12 +1400,14 @@ fn safe_delete_modern_lossy_static_source_after_reverify_recorded(
     import_proof: &crate::pipeline::verification::LibraryAssetRecord,
     removed_files: &mut Vec<PathBuf>,
     deletion_targets: &BTreeSet<PathBuf>,
+    original: Option<&FinalInputObservation>,
 ) -> Result<()> {
     safe_delete_modern_lossy_static_source_after_reverify_observed(
         source,
         import_proof,
         removed_files,
         deletion_targets,
+        original,
         &mut |_, _, _, _| Ok(()),
     )
 }
@@ -1235,10 +1417,9 @@ fn safe_delete_modern_lossy_static_source_after_reverify_observed(
     import_proof: &LibraryAssetRecord,
     removed_files: &mut Vec<PathBuf>,
     deletion_targets: &BTreeSet<PathBuf>,
+    original: Option<&FinalInputObservation>,
     observer: &mut impl FnMut(SourceUnlinkEvent, SourceUnlinkKind, &Path, &str) -> Result<()>,
 ) -> Result<()> {
-    use crate::pipeline::verification::FinalInputObservation;
-
     let claimed_blake3 = import_proof.blake3.as_str();
     let photos_uuid = import_proof
         .photos_uuid
@@ -1260,7 +1441,22 @@ fn safe_delete_modern_lossy_static_source_after_reverify_observed(
         .library_blake3
         .as_deref()
         .unwrap_or(claimed_blake3);
-    if library_blake3 != claimed_blake3 && import_proof.xmp_sidecar_blake3.is_none() {
+    if import_proof.mov_stream_copy
+        && (!import_proof.has_mov_stream_copy()
+            || (crate::ffprobe::hvc1_container(source).map_err(std::io::Error::other)?
+                != Some(crate::format_detect::FormatKind::Mp4)
+                && super::vid_delivery::lossless_mov::source_format(source)
+                    .map_err(std::io::Error::other)?
+                    .is_none()))
+    {
+        return Err(ImgQualityError::AnalysisError(
+            "MOV delivery source is not a verified hvc1 MP4 or lossless movie".into(),
+        ));
+    }
+    if library_blake3 != claimed_blake3
+        && import_proof.xmp_sidecar_blake3.is_none()
+        && !import_proof.has_mov_stream_copy()
+    {
         return Err(ImgQualityError::AnalysisError(format!(
             "delete-gate 1 FAIL: Tier-2 archive original has no byte-identical Photos proof for {}; pixel equivalence alone cannot preserve its metadata or auxiliary resources",
             source.display()
@@ -1323,14 +1519,11 @@ fn safe_delete_modern_lossy_static_source_after_reverify_observed(
         ));
     }
 
-    if crate::live_photo::is_live(source) {
-        return Err(ImgQualityError::AnalysisError(format!(
-            "delete-gate FAIL: Live Photo companion is not covered by the standalone Tier-2 import proof; retaining {}",
-            source.display()
-        )));
-    }
+    verify_tier2_rewrite(source, import_proof)?;
     let matching_xmp_sidecar =
         verified_tier2_sidecar_for_cleanup(source, import_proof.xmp_sidecar_blake3.as_deref())?;
+    // Complete fallible packet extraction before either source unlink.
+    let exact = tier2_xmp_custody(original, matching_xmp_sidecar.as_ref())?;
     if let Some(sidecar) = &matching_xmp_sidecar {
         if !deletion_targets.contains(&sidecar.path.canonicalize()?) {
             return Err(ImgQualityError::AnalysisError(
@@ -1356,7 +1549,10 @@ fn safe_delete_modern_lossy_static_source_after_reverify_observed(
         source,
         current_source_hash,
     )?;
-    let current_sidecar = crate::metadata::find_xmp_sidecar(source)?;
+    if let Some(original) = original {
+        original.verify_unchanged()?;
+    }
+    let current_sidecar = crate::metadata::standalone_delivery_xmp(source)?;
     if current_sidecar.as_ref() != matching_xmp_sidecar.as_ref().map(|sidecar| &sidecar.path) {
         return Err(ImgQualityError::AnalysisError(
             "Tier-2 XMP identity changed before source unlink; originals retained".into(),
@@ -1366,7 +1562,6 @@ fn safe_delete_modern_lossy_static_source_after_reverify_observed(
         sidecar.verify_unchanged()?;
     }
     verify_tier2_source_quarantine(source, import_proof)?;
-    require_standalone_tier2_source(source)?;
     source_observation.verify_unchanged()?;
 
     tracing::info!(
@@ -1390,9 +1585,9 @@ fn safe_delete_modern_lossy_static_source_after_reverify_observed(
         current_source_hash,
     )?;
     if let Some(sidecar) = &matching_xmp_sidecar {
-        delete_matching_xmp_sidecar_path(source, source, Some(sidecar), removed_files, true)?;
+        let outcome = finish_tier2_xmp(source, exact, sidecar, removed_files)?;
         observer(
-            SourceUnlinkEvent::Removed,
+            outcome,
             SourceUnlinkKind::Xmp,
             &sidecar.path,
             sidecar.observation.blake3(),
@@ -1409,6 +1604,7 @@ pub fn reverify_modern_lossy_static_photos_custody(
     library_handle: &crate::pipeline::verification::LibraryHandle,
 ) -> Result<()> {
     reverify_modern_lossy_static_photos_custody_excluding(library_handle, &BTreeSet::new())
+        .map(drop)
 }
 
 /// Refresh legacy Tier-2 quarantine evidence against the bound Photos library.
@@ -1424,6 +1620,7 @@ pub fn refresh_tier2_quarantine_receipts(marker: &mut WorkingCopyMarker) -> Resu
     {
         return Ok(0);
     }
+    check_photos_package(marker)?;
     let library =
         selected_photos_library(marker.photos_library_path.as_deref())?.ok_or_else(|| {
             ImgQualityError::AnalysisError(
@@ -1495,11 +1692,12 @@ fn refresh_tier2_quarantine_receipts_with(
                     || (marker.strategy == "apple-vid"
                         && !crate::media_meta_utils::is_verified_gif(&source)?)
                 {
-                    if !crate::ffprobe::is_hevc_quicktime_mov(&source)
+                    if crate::ffprobe::hvc1_container(&source)
                         .map_err(std::io::Error::other)?
+                        .is_none()
                     {
                         return Err(ImgQualityError::AnalysisError(
-                            "Expected HEVC MOV source during quarantine refresh".into(),
+                            "Expected an hvc1 video during quarantine refresh".into(),
                         ));
                     }
                 } else if !crate::media_meta_utils::is_verified_gif(&source)? {
@@ -1579,19 +1777,28 @@ fn refresh_tier2_quarantine_receipts_with(
 fn reverify_modern_lossy_static_photos_custody_excluding(
     library_handle: &LibraryHandle,
     deletion_targets: &BTreeSet<PathBuf>,
-) -> Result<()> {
+) -> Result<Option<FinalInputObservation>> {
     reverify_tier2_photos_custody_excluding(
         library_handle,
         deletion_targets,
         Tier2CleanupMode::Original,
+        None,
     )
+}
+
+pub fn reverify_tier2_photos_custody(
+    library_handle: &LibraryHandle,
+    mode: Tier2CleanupMode,
+) -> Result<()> {
+    reverify_tier2_photos_custody_excluding(library_handle, &BTreeSet::new(), mode, None).map(drop)
 }
 
 fn reverify_tier2_photos_custody_excluding(
     library_handle: &LibraryHandle,
     deletion_targets: &BTreeSet<PathBuf>,
     mode: Tier2CleanupMode,
-) -> Result<()> {
+    cleanup_root: Option<&Path>,
+) -> Result<Option<FinalInputObservation>> {
     use crate::ui::progress::{GateActivity, GateActivityKind, GateActivityState, LogPhase};
     crate::ui::progress::emit_log_phase(LogPhase::Verification);
     let activity = GateActivity::new(GateActivityKind::PhotosCustody);
@@ -1612,6 +1819,33 @@ fn reverify_tier2_photos_custody_excluding(
             Ok(probes)
         },
         &mut |asset, path| {
+            if let Some(root) = cleanup_root
+                && (asset.has_mov_stream_copy()
+                    || (matches!(mode, Tier2CleanupMode::AppleVid)
+                        && asset.xmp_sidecar_blake3.is_some()))
+            {
+                let source = root.join(&asset.rel_path);
+                // Older XMP receipts record the delivered digest without a separate remux flag.
+                let brand = |file: &Path| {
+                    crate::format_detect::movie_brand(&mut crate::io_utils::open_regular_nofollow(
+                        file,
+                    )?)
+                };
+                if source.try_exists()?
+                    && (asset.has_mov_stream_copy()
+                        || (brand(path)? == Some(crate::format_detect::FormatKind::Mov)
+                            && (brand(&source)? == Some(crate::format_detect::FormatKind::Mp4)
+                                || super::vid_delivery::lossless_mov::source_format(&source)
+                                    .map_err(std::io::Error::other)?
+                                    .is_some())))
+                {
+                    super::vid_delivery::reverify_mov(&source, path).map_err(|error| {
+                        ImgQualityError::AnalysisError(format!(
+                            "Photos MOV verification failed: {error:#}"
+                        ))
+                    })?;
+                }
+            }
             tier2_custody_quarantined(asset, path, library_handle.photos_library_path.as_deref())
         },
         &mut |check, completed, state, files| activity.emit(check, completed, 1, state, files),
@@ -1694,7 +1928,7 @@ pub(crate) fn check_absent_tier2_source_xmp(source: &Path) -> Result<()> {
     let parent = crate::media_conversion_gate::path_parent_or_dot(source);
     match std::fs::symlink_metadata(parent) {
         Ok(metadata) if metadata.is_dir() => {
-            if let Some(sidecar) = crate::metadata::find_xmp_sidecar(source)? {
+            if let Some(sidecar) = crate::metadata::standalone_delivery_xmp(source)? {
                 return Err(ImgQualityError::AnalysisError(format!(
                     "Tier-2 source is absent and no durable XMP cleanup intent identifies {}; sidecar retained",
                     sidecar.display()
@@ -1730,7 +1964,7 @@ fn reverify_modern_lossy_static_photos_custody_with(
         crate::ui::progress::GateActivityState,
         Option<crate::ui::progress::GateFileProgress>,
     ),
-) -> Result<()> {
+) -> Result<Option<FinalInputObservation>> {
     use crate::ui::progress::{GateActivityState, GateFileProgress};
     let mut verified = 0;
     let mut inventory_ready = false;
@@ -1773,7 +2007,7 @@ fn reverify_modern_lossy_static_photos_custody_with(
             }),
         );
         if library_handle.imported_assets.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
 
         println!(
@@ -1790,6 +2024,7 @@ fn reverify_modern_lossy_static_photos_custody_with(
         let probe_by_uuid = index_photos_probes_by_uuid(&uuids, probes)?;
 
         let mut last_emit = std::time::Instant::now();
+        let mut xmp_original = None;
         for (index, asset) in library_handle.imported_assets.iter().enumerate() {
             let Some(uuid) = asset.photos_uuid.as_deref() else {
                 return Err(ImgQualityError::AnalysisError(format!(
@@ -1830,6 +2065,27 @@ fn reverify_modern_lossy_static_photos_custody_with(
             }
             let expected_library_blake3 = crate::fast_img_store::tier2_library_hash(asset)?;
             let mixed = matches!(mode, Tier2CleanupMode::AppleVid);
+            if asset.mov_stream_copy
+                && (!mixed
+                    || !asset.has_mov_stream_copy()
+                    || crate::ffprobe::hvc1_container(&probe.path)
+                        .map_err(std::io::Error::other)?
+                        != Some(crate::format_detect::FormatKind::Mov))
+            {
+                return Err(ImgQualityError::AnalysisError(
+                    "Expected verified hvc1 MOV in Photos".into(),
+                ));
+            }
+            // Only the per-item check can bind an unlink to this exact Photos original.
+            if total == 1 && asset.xmp_sidecar_blake3.is_some() {
+                let observed = FinalInputObservation::capture(&probe.path)?;
+                if observed.blake3() != expected_library_blake3 {
+                    return Err(ImgQualityError::AnalysisError(
+                        "tier-2 delete gate Photos BLAKE3 drift for sidecar delivery".into(),
+                    ));
+                }
+                xmp_original = Some(observed);
+            }
             if matches!(mode, Tier2CleanupMode::AnimatedGif)
                 || (mixed && crate::media_meta_utils::is_verified_gif(&probe.path)?)
             {
@@ -1843,25 +2099,27 @@ fn reverify_modern_lossy_static_photos_custody_with(
                 )?;
             } else {
                 if mixed || matches!(mode, Tier2CleanupMode::HevcMov) {
-                    require_hevc_mov(&probe.path).map_err(|error| {
+                    require_hvc1_video(&probe.path).map_err(|error| {
                         ImgQualityError::AnalysisError(format!(
-                            "MOV Photos original is not verified HEVC for {}: {error}",
+                            "Photos original is not verified hvc1 video for {}: {error}",
                             asset.rel_path
                         ))
                     })?;
                 }
-                let library_blake3 = crate::common_utils::calculate_blake3_hash(&probe.path)
-                    .map_err(|err| {
-                        ImgQualityError::AnalysisError(format!(
-                            "tier-2 delete gate Photos BLAKE3 failed for {}: {err}",
-                            probe.path.display()
-                        ))
-                    })?;
-                if library_blake3 != expected_library_blake3 {
-                    return Err(ImgQualityError::AnalysisError(format!(
-                        "tier-2 delete gate Photos BLAKE3 drift for {} (uuid={uuid}): expected={expected_library_blake3} library={library_blake3}",
-                        asset.rel_path
-                    )));
+                if xmp_original.is_none() {
+                    let library_blake3 = crate::common_utils::calculate_blake3_hash(&probe.path)
+                        .map_err(|err| {
+                            ImgQualityError::AnalysisError(format!(
+                                "tier-2 delete gate Photos BLAKE3 failed for {}: {err}",
+                                probe.path.display()
+                            ))
+                        })?;
+                    if library_blake3 != expected_library_blake3 {
+                        return Err(ImgQualityError::AnalysisError(format!(
+                            "tier-2 delete gate Photos BLAKE3 drift for {} (uuid={uuid}): expected={expected_library_blake3} library={library_blake3}",
+                            asset.rel_path
+                        )));
+                    }
                 }
             }
             if is_quarantined(asset, &probe.path)? {
@@ -1884,7 +2142,7 @@ fn reverify_modern_lossy_static_photos_custody_with(
                 last_emit = now;
             }
         }
-        Ok(())
+        Ok(xmp_original)
     })();
     emit(
         if inventory_ready {
@@ -1928,12 +2186,14 @@ pub fn safe_delete_modern_lossy_static_source(
     };
     let targets = tier2_cleanup_targets(&[source.to_path_buf()])?;
     tier2_cleanup_source_present(source, &targets)?;
-    reverify_modern_lossy_static_photos_custody_excluding(&library_handle, &targets)?;
+    let original =
+        reverify_modern_lossy_static_photos_custody_excluding(&library_handle, &targets)?;
     safe_delete_modern_lossy_static_source_after_reverify_recorded(
         source,
         import_proof,
         &mut Vec::new(),
         &targets,
+        original.as_ref(),
     )
 }
 
@@ -2005,14 +2265,60 @@ fn preflight_modern_lossy_static_source_deletion(
                     source.display()
                 )));
             }
-            Ok(())
+            verify_tier2_rewrite(&source, asset)
         })()
         .inspect_err(|error| {
-            log_file_failure_at_phase("img", &source, &error.to_string(),
-                Some("cleanup_input_changed"), FileFailurePhase::SourceCleanup);
+            log_file_failure_with_source_hash("img", &source, &error.to_string(),
+                Some("cleanup_input_changed"), FileFailurePhase::SourceCleanup, Some(&asset.blake3));
         })?;
     }
     Ok(())
+}
+
+fn verify_tier2_rewrite(source: &Path, receipt: &LibraryAssetRecord) -> Result<()> {
+    use crate::format_detect::FormatKind;
+    let Some(delivered) = receipt.library_blake3.as_deref() else {
+        return Ok(());
+    };
+    if let Some(hash) = receipt.xmp_sidecar_blake3.as_deref()
+        && crate::format_detect::detect_true_format(source)? == FormatKind::Psd
+    {
+        let sidecar = crate::metadata::standalone_delivery_xmp(source)?.ok_or_else(|| {
+            ImgQualityError::AnalysisError("PSD sidecar missing at cleanup".into())
+        })?;
+        if super::psd::with_sidecar(source, &sidecar, &receipt.blake3, hash, None)?
+            .to_hex()
+            .as_str()
+            != delivered
+        {
+            return Err(ImgQualityError::AnalysisError(
+                "PSD delivery differs from the verified document and XMP".into(),
+            ));
+        }
+        return Ok(());
+    }
+    if delivered == receipt.blake3 || receipt.has_mov_stream_copy() {
+        return Ok(());
+    }
+    // An appended XMP atom changes the hash, but the entire movie can still be proven intact.
+    if let Some(hash) = receipt.xmp_sidecar_blake3.as_deref()
+        && matches!(
+            crate::format_detect::movie_brand(&mut crate::io_utils::open_regular_nofollow(
+                source
+            )?)?,
+            Some(FormatKind::Mov | FormatKind::Mp4)
+        )
+    {
+        let sidecar = crate::metadata::standalone_delivery_xmp(source)?.ok_or_else(|| {
+            ImgQualityError::AnalysisError("Missing original movie XMP at cleanup".into())
+        })?;
+        let exact =
+            crate::XmpMerger::original_mov_xmp_digest(source, &sidecar, &receipt.blake3, hash)?;
+        if exact.to_hex().as_str() == delivered {
+            return Ok(());
+        }
+    }
+    require_safe_original_rewrite(source)
 }
 
 fn verify_tier2_source_quarantine(source: &Path, receipt: &LibraryAssetRecord) -> Result<()> {
@@ -2039,7 +2345,8 @@ fn verify_tier2_source_quarantine(source: &Path, receipt: &LibraryAssetRecord) -
     }
     // An enriched receipt binds three distinct files: source, XMP, and the
     // staged submission verified in Photos. Only direct imports submit source.
-    let staged = receipt.xmp_sidecar_blake3.is_some() && receipt.library_blake3.is_some();
+    let staged = receipt.has_mov_stream_copy()
+        || (receipt.xmp_sidecar_blake3.is_some() && receipt.library_blake3.is_some());
     if strict_photos_quarantine(source)? && (!staged || receipt.quarantined) {
         return Err(ImgQualityError::AnalysisError(
             "Tier-2 cleanup cannot prove a clean Photos submission for the marked source; originals retained".into(),
@@ -2049,7 +2356,11 @@ fn verify_tier2_source_quarantine(source: &Path, receipt: &LibraryAssetRecord) -
 }
 
 fn require_standalone_tier2_source(source: &Path) -> Result<()> {
-    if crate::metadata::find_aae_sidecar(source)?.is_some() {
+    check_tier2_aae(crate::metadata::find_aae_sidecar(source)?.is_some())
+}
+
+fn check_tier2_aae(present: bool) -> Result<()> {
+    if present {
         return Err(ImgQualityError::AnalysisError(
             "Tier-2 Photos delivery cannot verify the adjacent AAE; source and companion retained"
                 .into(),
@@ -2105,7 +2416,7 @@ pub fn delete_verified_modern_lossy_static_sources_observed(
 /// Select the original-format custody proof required before cleanup.
 #[derive(Clone, Copy)]
 pub enum Tier2CleanupMode {
-    /// Require fresh animated GIF or HEVC MOV evidence for each Photos original.
+    /// Require fresh animated GIF or HEVC hvc1 (MOV/MP4) evidence for each Photos original.
     AppleVid,
     /// Preserve the existing original-format custody policy.
     Original,
@@ -2128,7 +2439,9 @@ pub fn delete_verified_tier2_sources(
         library_handle,
         removed_files,
         observer,
-        |handle, targets| reverify_tier2_photos_custody_excluding(handle, targets, mode),
+        |handle, targets| {
+            reverify_tier2_photos_custody_excluding(handle, targets, mode, Some(src_dir))
+        },
     )
 }
 
@@ -2137,7 +2450,10 @@ fn delete_verified_modern_lossy_static_sources_with(
     library_handle: &LibraryHandle,
     removed_files: &mut Vec<PathBuf>,
     mut observer: Option<&mut dyn Tier2CleanupObserver>,
-    mut reverify: impl FnMut(&LibraryHandle, &BTreeSet<PathBuf>) -> Result<()>,
+    mut reverify: impl FnMut(
+        &LibraryHandle,
+        &BTreeSet<PathBuf>,
+    ) -> Result<Option<FinalInputObservation>>,
 ) -> Result<(usize, usize)> {
     if library_handle.imported_assets.is_empty() {
         return Ok((0, 0));
@@ -2163,9 +2479,13 @@ fn delete_verified_modern_lossy_static_sources_with(
     if cleanup.imported_assets.is_empty() {
         return Ok((0, 0));
     }
+    let mut settled = BTreeSet::new();
     preflight_modern_lossy_static_source_deletion(src_dir, cleanup, |asset, source| {
         if let Some(observer) = observer.as_deref_mut() {
-            observer.observed_absent(asset, source)?;
+            let (removed, pending_xmp) = observer.observed_absent(asset, source)?;
+            if removed && !pending_xmp {
+                settled.insert(source.to_owned());
+            }
             Ok(())
         } else {
             check_absent_tier2_source_xmp(source)
@@ -2193,39 +2513,60 @@ fn delete_verified_modern_lossy_static_sources_with(
     let mut already_deleted = 0usize;
     for asset in &cleanup.imported_assets {
         let source = src_dir.join(&asset.rel_path);
+        // The fresh batch check covers completed unlinks. Recheck absence before counting them.
+        if settled.contains(&source)
+            && let Some(observer) = observer.as_deref_mut()
+        {
+            crate::pipeline::verification::validate_no_symlink_components(
+                src_dir,
+                Path::new(&asset.rel_path),
+            )
+            .map_err(ImgQualityError::AnalysisError)?;
+            if observer.observed_absent(asset, &source)? != (true, false) {
+                return Err(ImgQualityError::AnalysisError(
+                    "Completed source cleanup changed during Photos verification; files retained"
+                        .into(),
+                ));
+            }
+            already_deleted += 1;
+            continue;
+        }
         let current = LibraryHandle {
             imported_assets: vec![asset.clone()],
             import_error_count: 0,
             photos_library_path: library_handle.photos_library_path.clone(),
         };
-        reverify(&current, &targets).inspect_err(|error| {
-            log_file_failure_at_phase(
+        let original = reverify(&current, &targets).inspect_err(|error| {
+            log_file_failure_with_source_hash(
                 "img",
                 &source,
                 &error.to_string(),
                 Some("cleanup_photos_custody_failed"),
                 FileFailurePhase::SourceCleanup,
+                Some(&asset.blake3),
             );
         })?;
         let rel = Path::new(&asset.rel_path);
         crate::pipeline::verification::validate_no_symlink_components(src_dir, rel)
             .map_err(ImgQualityError::AnalysisError)
             .inspect_err(|error| {
-                log_file_failure_at_phase(
+                log_file_failure_with_source_hash(
                     "img",
                     &source,
                     &error.to_string(),
                     Some("cleanup_input_changed"),
                     FileFailurePhase::SourceCleanup,
+                    Some(&asset.blake3),
                 );
             })?;
         let present = tier2_cleanup_source_present(&source, &targets).inspect_err(|error| {
-            log_file_failure_at_phase(
+            log_file_failure_with_source_hash(
                 "img",
                 &source,
                 &error.to_string(),
                 Some("cleanup_inspection_failed"),
                 FileFailurePhase::SourceCleanup,
+                Some(&asset.blake3),
             );
         })?;
         if !present {
@@ -2238,10 +2579,9 @@ fn delete_verified_modern_lossy_static_sources_with(
                             asset,
                             removed_files,
                             &targets,
+                            original.as_ref(),
                             observer,
                         )?;
-                    } else {
-                        check_absent_tier2_source_xmp(&source)?;
                     }
                     Ok(recorded_unlink)
                 } else {
@@ -2250,12 +2590,13 @@ fn delete_verified_modern_lossy_static_sources_with(
                 }
             })()
             .inspect_err(|error: &ImgQualityError| {
-                log_file_failure_at_phase(
+                log_file_failure_with_source_hash(
                     "img",
                     &source,
                     &error.to_string(),
                     Some("cleanup_companion_failed"),
                     FileFailurePhase::SourceCleanup,
+                    Some(&asset.blake3),
                 );
             })?;
             already_deleted += 1;
@@ -2272,18 +2613,20 @@ fn delete_verified_modern_lossy_static_sources_with(
             asset,
             removed_files,
             &targets,
+            original.as_ref(),
             &mut |event, kind, path, hash| match observer.as_deref_mut() {
                 Some(observer) => observer.observe(asset, event, kind, path, hash),
                 None => Ok(()),
             },
         )
         .inspect_err(|error| {
-            log_file_failure_at_phase(
+            log_file_failure_with_source_hash(
                 "img",
                 &source,
                 &error.to_string(),
                 Some("cleanup_source_failed"),
                 FileFailurePhase::SourceCleanup,
+                Some(&asset.blake3),
             );
         })
         .map_err(|err| {
@@ -2297,11 +2640,41 @@ fn delete_verified_modern_lossy_static_sources_with(
     Ok((deleted, already_deleted))
 }
 
+fn tier2_xmp_custody<'a>(
+    original: Option<&'a FinalInputObservation>,
+    sidecar: Option<&VerifiedXmpCleanup>,
+) -> Result<Option<&'a FinalInputObservation>> {
+    if let (Some(original), Some(sidecar)) = (original, sidecar)
+        && crate::metadata::has_exact_embedded_xmp(original.path(), &sidecar.observation)?
+    {
+        return Ok(Some(original));
+    }
+    Ok(None)
+}
+
+fn finish_tier2_xmp(
+    source: &Path,
+    exact: Option<&FinalInputObservation>,
+    sidecar: &VerifiedXmpCleanup,
+    removed_files: &mut Vec<PathBuf>,
+) -> Result<SourceUnlinkEvent> {
+    sidecar.verify_unchanged()?;
+    if let Some(original) = exact {
+        original.verify_unchanged()?;
+        delete_matching_xmp_sidecar_path(source, source, sidecar, removed_files)?;
+        return Ok(SourceUnlinkEvent::Removed);
+    }
+    tracing::warn!(target: "fast_img_delete",
+        "Photos original lacks byte-exact XMP custody, retaining sidecar");
+    Ok(SourceUnlinkEvent::RetainUnprovenXmp)
+}
+
 fn delete_tier2_remaining_companion(
     source: &Path,
     asset: &LibraryAssetRecord,
     removed_files: &mut Vec<PathBuf>,
     targets: &BTreeSet<PathBuf>,
+    original: Option<&FinalInputObservation>,
     observer: &mut dyn Tier2CleanupObserver,
 ) -> Result<()> {
     let sidecar = verified_tier2_sidecar_for_cleanup(source, asset.xmp_sidecar_blake3.as_deref())?
@@ -2317,20 +2690,15 @@ fn delete_tier2_remaining_companion(
     for event in [SourceUnlinkEvent::Intent, SourceUnlinkEvent::Ready] {
         observer.observe(asset, event, SourceUnlinkKind::Xmp, &sidecar.path, hash)?;
     }
-    if crate::metadata::find_xmp_sidecar(source)?.as_ref() != Some(&sidecar.path) {
+    if crate::metadata::standalone_delivery_xmp(source)?.as_ref() != Some(&sidecar.path) {
         return Err(ImgQualityError::AnalysisError(
             "Tier-2 XMP identity changed before recovered companion unlink; sidecar retained"
                 .into(),
         ));
     }
-    delete_matching_xmp_sidecar_path(source, source, Some(&sidecar), removed_files, true)?;
-    observer.observe(
-        asset,
-        SourceUnlinkEvent::Removed,
-        SourceUnlinkKind::Xmp,
-        &sidecar.path,
-        hash,
-    )
+    let exact = tier2_xmp_custody(original, Some(&sidecar))?;
+    let outcome = finish_tier2_xmp(source, exact, &sidecar, removed_files)?;
+    observer.observe(asset, outcome, SourceUnlinkKind::Xmp, &sidecar.path, hash)
 }
 
 /// Persist tier-2 Photos import proof on the working-copy marker for resume/delete.
@@ -2352,19 +2720,24 @@ pub fn apply_tier2_library_assets_to_marker(
     Ok(())
 }
 
+// Source digest, exact Photos transport digest, and optional sidecar digest.
+// A missing sidecar here is an explicitly verified hvc1 stream copy.
+type StagedOriginals = BTreeMap<String, (String, String, Option<String>)>;
+
 fn checkpoint_tier2_library_assets(
     marker: &mut WorkingCopyMarker,
     library: &LibraryHandle,
-    enriched: &BTreeMap<String, (String, String, String)>,
+    enriched: &StagedOriginals,
 ) -> Result<()> {
     let mut library = library.clone();
     apply_tier2_enriched_delivery_proofs(&mut library, enriched)?;
     let mut updated = marker.clone();
     apply_tier2_library_assets_to_marker(&mut updated, &library)?;
     write_marker_atomic(&updated).map_err(|error| {
-        ImgQualityError::AnalysisError(format!(
-            "write tier-2 Photos import checkpoint failed: {error}; in-memory receipts not advanced"
-        ))
+        submission_checkpoint::checkpoint_error(
+            "write tier-2 Photos import checkpoint failed; in-memory receipts not advanced",
+            error,
+        )
     })?;
     *marker = updated;
     Ok(())
@@ -2391,6 +2764,24 @@ pub fn prune_empty_source_dirs_for_tier2_assets(
     imported_assets: &[crate::pipeline::verification::LibraryAssetRecord],
     remove_selected_root: bool,
 ) -> Result<usize> {
+    prune_tier2_source_dirs_recorded(
+        src_dir,
+        imported_assets,
+        remove_selected_root,
+        &mut Vec::new(),
+    )
+}
+
+/// Prune delivered tier-2 source directories and record Finder file removals.
+///
+/// # Errors
+/// Returns an error if the scoped directory cleanup fails.
+pub fn prune_tier2_source_dirs_recorded(
+    src_dir: &Path,
+    imported_assets: &[crate::pipeline::verification::LibraryAssetRecord],
+    remove_selected_root: bool,
+    removed_files: &mut Vec<PathBuf>,
+) -> Result<usize> {
     let mut dirs = Vec::new();
     for asset in imported_assets {
         let source = src_dir.join(&asset.rel_path);
@@ -2398,11 +2789,12 @@ pub fn prune_empty_source_dirs_for_tier2_assets(
             dirs.push(dir.to_path_buf());
         }
     }
-    let result = if remove_selected_root {
-        crate::io_utils::prune_delivered_directories_within(src_dir, &dirs)
-    } else {
-        crate::io_utils::prune_delivered_descendants_within(src_dir, &dirs)
-    };
+    let result = crate::io_utils::prune_delivered_directories_recorded(
+        src_dir,
+        &dirs,
+        remove_selected_root,
+        removed_files,
+    );
     result.map_err(|err| {
         ImgQualityError::AnalysisError(format!(
             "prune empty tier-2 source directories under {}: {err}",
@@ -2546,6 +2938,7 @@ fn checkpoint_photos_library_with(
     marker: &WorkingCopyMarker,
     discover: impl FnOnce(Option<&Path>) -> Result<BTreeSet<PathBuf>>,
 ) -> Result<Option<PathBuf>> {
+    check_photos_package(marker)?;
     let selected = selected_photos_library(marker.photos_library_path.as_deref())?;
     let databases = discover(selected.as_deref()).map_err(|error| {
         let no_prior_submission = marker.photos_submission_history().is_some_and(|history| {
@@ -2584,6 +2977,25 @@ fn checkpoint_photos_library(marker: &WorkingCopyMarker) -> Result<Option<PathBu
     checkpoint_photos_library_with(marker, discover)
 }
 
+/// Prepare a first library binding in memory so it can be committed together with cleanup consent.
+pub(crate) fn prepare_legacy_photos_binding(marker: &mut WorkingCopyMarker) -> anyhow::Result<()> {
+    bind_photos_import_naming_policy(marker)?;
+    let selected = checkpoint_photos_library(marker)?;
+    bind_photos_library_proof(marker, selected.as_deref())?;
+    Ok(())
+}
+
+/// Recheck that the task-bound Photos library is still the active library.
+pub fn verify_marker_active_photos_library(marker: &WorkingCopyMarker) -> Result<()> {
+    let selected = checkpoint_photos_library(marker)?;
+    if selected.is_none() || selected != marker.photos_library_path {
+        return Err(ImgQualityError::AnalysisError(
+            "Photos library binding changed; sources retained".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn require_selected_photos_database(
     selected: &Path,
     active_databases: &BTreeSet<PathBuf>,
@@ -2613,7 +3025,11 @@ fn active_photos_library_command() -> std::process::Command {
 }
 
 fn active_photos_library_databases() -> Result<BTreeSet<PathBuf>> {
-    Ok(probe_photos_library_databases()?.unwrap_or_default())
+    probe_photos_library_databases()?.ok_or_else(|| {
+        ImgQualityError::AnalysisError(
+            "Photos is not open; the active library could not be verified".into(),
+        )
+    })
 }
 
 // None means lsof found no Photos process. Some(empty) means Photos is running
@@ -2685,7 +3101,43 @@ fn remove_photos_system_side_database(
     Ok(())
 }
 
-fn bind_photos_library_proof(
+// The package directory survives normal Photos.sqlite replacement and sidecar rotation.
+// Do not use the mutable database inode, album name, or transient mount number here.
+#[cfg(target_os = "macos")]
+fn photos_package_binding(library: &Path) -> Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    let before = std::fs::symlink_metadata(library)?;
+    let uuid = crate::infra::volume::volume_uuid(library).map_err(ImgQualityError::from)?;
+    let after = std::fs::symlink_metadata(library)?;
+    if !before.is_dir() || before.dev() != after.dev() || before.ino() != after.ino() {
+        return Err(ImgQualityError::AnalysisError(
+            "Photos library package changed while reading its identity; sources retained".into(),
+        ));
+    }
+    let mut binding = blake3::Hasher::new_derive_key("Pemia Photos package v1");
+    binding.update(&uuid);
+    binding.update(&before.ino().to_le_bytes());
+    binding.update(library.as_os_str().as_encoded_bytes());
+    Ok(binding.finalize().to_hex().to_string())
+}
+
+fn check_photos_package(marker: &WorkingCopyMarker) -> Result<()> {
+    if let Some(expected) = &marker.photos_package_binding {
+        #[cfg(target_os = "macos")]
+        if let Some(path) = &marker.photos_library_path
+            && &photos_package_binding(path)? == expected
+        {
+            return Ok(());
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = expected;
+        return Err(ImgQualityError::AnalysisError(
+            "Photos library binding mismatch: package replaced at the saved path or identity unavailable; checkpoint and sources retained".into()));
+    }
+    Ok(())
+}
+
+pub(crate) fn bind_photos_library_proof(
     marker: &mut WorkingCopyMarker,
     selected: Option<&Path>,
 ) -> Result<()> {
@@ -2695,6 +3147,11 @@ fn bind_photos_library_proof(
         return Err(ImgQualityError::AnalysisError(
             "Photos proof belongs to a different or unbound library; checkpoint and sources retained".to_string(),
         ));
+    }
+    check_photos_package(marker)?;
+    #[cfg(target_os = "macos")]
+    if marker.photos_library_path.is_none() {
+        marker.photos_package_binding = selected.map(photos_package_binding).transpose()?;
     }
     marker.photos_library_path = selected.map(Path::to_path_buf);
     Ok(())
@@ -2734,38 +3191,120 @@ pub fn photos_import_naming_policy_for(
 
 /// Check resume policy without Photos access or marker writes.
 pub fn validate_photos_import_naming_policy(marker: &WorkingCopyMarker) -> Result<()> {
-    bind_photos_import_naming_policy(&mut marker.clone()).map(|_| ())
+    require_compatible_delivery(saved_photos_naming_conflict(
+        marker,
+        &current_photos_import_naming_policy(),
+    ))
+}
+
+fn require_compatible_delivery(conflict: Option<&'static str>) -> Result<()> {
+    match conflict {
+        Some(reason) => Err(ImgQualityError::AnalysisError(reason.into())),
+        None => Ok(()),
+    }
+}
+
+fn saved_photos_naming_conflict(marker: &WorkingCopyMarker, policy: &str) -> Option<&'static str> {
+    match marker.photos_import_naming_policy.as_deref() {
+        Some(bound) if bound != policy => Some(
+            "Photos import naming policy changed during resume; checkpoint and sources retained",
+        ),
+        None if (!marker.photos_imported_assets.is_empty()
+            || !marker.tier2_imported_assets.is_empty()
+            || marker.tier2_in_progress)
+            && policy != photos_import_naming_policy_with(None) =>
+        {
+            Some("Legacy Photos proof has no naming policy; restore legacy names before resume")
+        }
+        _ => None,
+    }
+}
+
+/// Check an ordinary saved task's delivery contract using only checkpoint facts.
+/// A local checkpoint may still be continued to import its verified outputs.
+pub fn saved_delivery_conflict(
+    marker: &WorkingCopyMarker,
+    requested: &crate::fast_img_store::FailedRetryDeliveryIntent,
+) -> Result<Option<&'static str>> {
+    use crate::fast_img_store::FailedRetryDeliveryIntent;
+    use crate::pipeline::verification::{FastImgStageName, Gate2Checks, Gate3Checks};
+    match requested {
+        FailedRetryDeliveryIntent::Local => {
+            // Local delivery goes straight from Gate 1 to cleanup. A terminal
+            // stage alone, or missing legacy history, establishes no Photos intent.
+            let photos_bound = marker.photos_library_path.is_some()
+                || marker.photos_import_naming_policy.is_some()
+                || !marker.photos_imported_assets.is_empty()
+                || !marker.tier2_imported_assets.is_empty()
+                || marker.tier2_in_progress
+                || marker
+                    .photos_submission_history()
+                    .is_some_and(|h| !h.intents.is_empty())
+                || marker.gate2_checks != Gate2Checks::default()
+                || marker.gate3_checks != Gate3Checks::default()
+                || matches!(
+                    marker.stage,
+                    FastImgStageName::Importing
+                        | FastImgStageName::ImportComplete
+                        | FastImgStageName::Gate2Passed
+                        | FastImgStageName::Gate2Failed
+                        | FastImgStageName::DeepScanComplete
+                        | FastImgStageName::Gate3Passed
+                        | FastImgStageName::Gate3Failed
+                );
+            if photos_bound {
+                return Ok(Some(
+                    "Saved Photos delivery cannot be continued as local delivery; checkpoint and sources retained",
+                ));
+            }
+            // A completed legacy local delivery can be reported or promoted to
+            // Photos. A retry child has a separate immutable delivery contract.
+            if !marker.local_delivery_requested
+                && !marker.is_terminal()
+                && marker.failed_retry_manifest_blake3.is_none()
+                && !crate::fast_img_store::has_started_local_cleanup(marker)?
+            {
+                return Ok(Some(
+                    "Incomplete saved task has no recorded local delivery intent; start a new local task to authorize source cleanup",
+                ));
+            }
+            Ok(None)
+        }
+        FailedRetryDeliveryIntent::Photos {
+            library_path,
+            naming_policy,
+        } => {
+            if let (Some(bound), Some(requested)) = (&marker.photos_library_path, library_path)
+                && bound != requested
+            {
+                return Ok(Some(
+                    "Photos library binding mismatch; checkpoint and sources retained",
+                ));
+            }
+            Ok(saved_photos_naming_conflict(marker, naming_policy))
+        }
+    }
+}
+
+/// Enforce the same conflict decision as the read-only launch preview.
+pub fn validate_saved_delivery(
+    marker: &WorkingCopyMarker,
+    requested: &crate::fast_img_store::FailedRetryDeliveryIntent,
+) -> Result<()> {
+    require_compatible_delivery(saved_delivery_conflict(marker, requested)?)
 }
 
 fn bind_photos_import_naming_policy_with(
     marker: &mut WorkingCopyMarker,
     photos: Option<&crate::infra::runtime_config::PhotosPolicy>,
 ) -> Result<bool> {
-    let root = photos.and_then(|config| config.import_root.as_deref());
-    let album = photos.and_then(|config| config.album_name.as_deref());
-    let preserve = photos.is_none_or(|config| config.preserve_folder_structure);
     let policy = photos_import_naming_policy_with(photos);
-    let legacy = root.is_none() && album.is_none() && preserve;
-    match marker.photos_import_naming_policy.as_deref() {
-        Some(bound) if bound != policy => Err(ImgQualityError::AnalysisError(
-            "Photos import naming policy changed during resume; checkpoint and sources retained"
-                .into(),
-        )),
-        None if !legacy
-            && (!marker.photos_imported_assets.is_empty()
-                || !marker.tier2_imported_assets.is_empty()
-                || marker.tier2_in_progress) =>
-        {
-            Err(ImgQualityError::AnalysisError(
-                "Legacy Photos proof has no naming policy; restore legacy names before resume"
-                    .into(),
-            ))
-        }
-        Some(_) => Ok(false),
-        None => {
-            marker.photos_import_naming_policy = Some(policy);
-            Ok(true)
-        }
+    require_compatible_delivery(saved_photos_naming_conflict(marker, &policy))?;
+    if marker.photos_import_naming_policy.is_some() {
+        Ok(false)
+    } else {
+        marker.photos_import_naming_policy = Some(policy);
+        Ok(true)
     }
 }
 
@@ -2795,6 +3334,7 @@ fn bind_marker_to_selected_photos_library_with(
     verify_tier2: impl FnOnce(&LibraryHandle) -> Result<()>,
     persist: impl FnOnce(&WorkingCopyMarker) -> std::io::Result<()>,
 ) -> Result<()> {
+    check_photos_package(marker)?;
     let mut prepared = marker.clone();
     let naming_bound = bind_photos_import_naming_policy(&mut prepared)?;
     if prepared.photos_library_path.as_deref() == selected && !naming_bound {
@@ -2876,6 +3416,14 @@ pub fn import_media_outputs_with_checkpointed_library_verifier(
     marker: &mut WorkingCopyMarker,
     reconcile_existing: bool,
 ) -> Result<LibraryHandle> {
+    if marker.strategy != "advanced-photos"
+        && !marker.blake3_log.is_empty()
+        && !marker.gate1_checks.all_passed()
+    {
+        return Err(ImgQualityError::AnalysisError(
+            "Photos import requires full local Gate 1 verification of encoded outputs".into(),
+        ));
+    }
     let _photos_import_lock = acquire_photos_import_lock()?;
     let selected = checkpoint_photos_library(marker)?;
     #[cfg(not(target_os = "macos"))]
@@ -2965,6 +3513,242 @@ fn photos_import_report_pairs_from_persisted_assets(
         .collect()
 }
 
+/// Inspect saved identifiers before expensive local proofs on a resumed Photos task.
+/// A successful inventory never certifies an original or authorizes deletion.
+pub fn preflight_saved_photos_identifiers(marker: &WorkingCopyMarker) -> anyhow::Result<()> {
+    let Some(library) = marker.photos_library_path.as_deref() else {
+        return Ok(());
+    };
+    if marker.photos_imported_assets.is_empty() {
+        return Ok(());
+    }
+    check_photos_package(marker)?;
+    let selected = selected_photos_library(Some(library))?
+        .ok_or_else(|| anyhow::anyhow!("saved Photos task has no selected library"))?;
+    check_saved_photos_identifiers(&marker.photos_imported_assets, &selected, 1)
+}
+
+/// Snapshot the exact absent primary UUIDs in the task's bound library.
+/// Presence is not a custody proof, and unsupported layouts cannot authorize repair.
+pub fn saved_missing_photos_identifiers(
+    marker: &WorkingCopyMarker,
+) -> anyhow::Result<Option<Vec<String>>> {
+    let library = marker
+        .photos_library_path
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("saved Photos task has no bound library"))?;
+    check_photos_package(marker)?;
+    let selected = selected_photos_library(Some(library))?
+        .ok_or_else(|| anyhow::anyhow!("saved Photos task has no selected library"))?;
+    let pairs = photos_import_report_pairs_from_persisted_assets(&marker.photos_imported_assets)?;
+    let uuids = fast_img_import_probe_targets(&pairs)?
+        .into_iter()
+        .map(|target| target.osxphotos_uuid)
+        .collect::<Vec<_>>();
+    photos_original_lookup::inventory_saved_identifiers(
+        &uuids,
+        &selected,
+        fast_img_icloud_upload_verify_attempts(),
+        || std::thread::sleep(fast_img_icloud_upload_verify_delay()),
+    )
+}
+
+/// Repair only an explicitly approved missing-UUID inventory. A running repair
+/// resumes from its durable selection and never expands to newly absent UUIDs.
+#[cfg(target_os = "macos")]
+pub fn repair_saved_photos_identifiers(
+    marker: &mut WorkingCopyMarker,
+    approved: &[String],
+) -> anyhow::Result<()> {
+    use crate::pipeline::verification::{PhotosSubmissionBackend, PhotosSubmissionKind};
+    let _lock = acquire_photos_import_lock()?;
+    validate_fast_img_marker_path_contract(marker)?;
+    let selected = checkpoint_photos_library(marker)?
+        .ok_or_else(|| anyhow::anyhow!("repair requires the task's bound Photos library"))?;
+    require_active_photos_library(Some(&selected))?;
+    let active = crate::fast_img_store::photos_repair_active(marker);
+    let mut selected_assets = if active {
+        anyhow::ensure!(
+            approved.is_empty(),
+            "an active repair cannot accept a new selection"
+        );
+        marker
+            .photos_repair_history
+            .iter()
+            .filter(|record| record.replacement.is_none() && !record.restored)
+            .map(|record| record.old_receipt.clone())
+            .collect::<Vec<_>>()
+    } else {
+        let approved_set = approved.iter().cloned().collect::<BTreeSet<_>>();
+        anyhow::ensure!(
+            !approved_set.is_empty() && approved_set.len() == approved.len(),
+            "repair selection is empty or ambiguous"
+        );
+        let mut assets = Vec::new();
+        for asset in &marker.photos_imported_assets {
+            let id = asset
+                .photos_uuid
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("receipt missing UUID"))?;
+            if approved_set.contains(osxphotos_uuid_from_photos_import_identifier(id)?) {
+                assets.push(asset.clone());
+            }
+        }
+        anyhow::ensure!(
+            assets.len() == approved_set.len(),
+            "repair selection does not match saved receipts"
+        );
+        assets
+    };
+    let mut entries = Vec::new();
+    for asset in &selected_assets {
+        let mut matches = marker
+            .blake3_log
+            .iter()
+            .filter(|(source, entry)| marker_entry_out_rel(source, entry) == asset.rel_path);
+        let (source, entry) = matches
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("repair receipt has no output"))?;
+        anyhow::ensure!(
+            matches.next().is_none()
+                && entry.library_asset.as_deref() == Some(entry.out.as_str())
+                && asset.blake3 == entry.out,
+            "repair output receipt is ambiguous or changed"
+        );
+        let path = marker.working_copy.join(&asset.rel_path);
+        let mut file = crate::io_utils::open_regular_nofollow(&path)?;
+        let mut hash = blake3::Hasher::new();
+        hash.update_reader(&mut file)?;
+        anyhow::ensure!(
+            hash.finalize().to_hex().as_str() == entry.out,
+            "repair staging output hash changed"
+        );
+        let album_name = fast_img_optimized_import_album_name(marker, &asset.rel_path);
+        // A historical native request is sufficient to recover a missing album ID,
+        // but a name lookup is not sufficient to choose a repair destination.
+        let has_native_binding = marker.photos_submission_history().is_some_and(|history| {
+            history.intents.iter().enumerate().any(|(i, intent)| {
+                !history.confirmed_unsent.contains(&i)
+                    && intent.kind == PhotosSubmissionKind::Encoded
+                    && intent.source_rel == *source
+                    && intent.output_rel == asset.rel_path
+                    && intent.output_blake3 == entry.out
+                    && intent.album_name == album_name
+                    && intent.photos_library_path.as_deref() == Some(selected.as_path())
+                    && matches!(&intent.backend, PhotosSubmissionBackend::Native { .. })
+            })
+        });
+        anyhow::ensure!(
+            marker.photos_album_identifiers.contains_key(&album_name) || has_native_binding,
+            "repair has no prior bound album identifier"
+        );
+        entries.push(PhotosImportPendingEntry {
+            source_rel: source.clone(),
+            rel_path: asset.rel_path.clone(),
+            path,
+            album_name,
+            blake3_entry: entry.clone(),
+        });
+    }
+    let destinations = entries
+        .iter()
+        .map(|e| (e.path.clone(), e.album_name.clone()))
+        .collect::<Vec<_>>();
+    album_binding::prepare(marker, &destinations, Some(&selected))?;
+    album_binding::targets(&destinations, &marker.photos_album_identifiers)?;
+    if !active {
+        let actual = photos_original_lookup::inventory_saved_identifiers(
+            &photos_import_report_pairs_from_persisted_assets(&marker.photos_imported_assets)?
+                .iter()
+                .map(|(_, id)| osxphotos_uuid_from_photos_import_identifier(id).map(str::to_owned))
+                .collect::<Result<Vec<_>>>()?,
+            &selected,
+            1,
+            || unreachable!(),
+        )?
+        .ok_or_else(|| {
+            anyhow::anyhow!("Photos layout cannot establish exact missing identifiers")
+        })?;
+        let actual = actual.into_iter().collect::<BTreeSet<_>>();
+        let consent = approved.iter().cloned().collect::<BTreeSet<_>>();
+        if !actual.is_subset(&consent) {
+            // No submission has been made. Ask for consent against the new inventory.
+            return Err(MissingPhotosIdentifiers {
+                requested: marker.photos_imported_assets.len(),
+                missing: actual.len(),
+            }
+            .into());
+        }
+        let restored = selected_assets
+            .iter()
+            .filter(|asset| {
+                asset
+                    .photos_uuid
+                    .as_deref()
+                    .and_then(|id| osxphotos_uuid_from_photos_import_identifier(id).ok())
+                    .is_some_and(|id| !actual.contains(id))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if !restored.is_empty() {
+            reverify_checkpointed_photos_assets(
+                marker,
+                &restored,
+                &mut |ids| query_selected_photos_asset_probes(ids, Some(&selected)),
+                &mut path_has_quarantine_xattr,
+            )?;
+        }
+        selected_assets.retain(|asset| !restored.contains(asset));
+        entries.retain(|entry| {
+            selected_assets
+                .iter()
+                .any(|asset| asset.rel_path == entry.rel_path)
+        });
+        if actual.is_empty() {
+            return Ok(());
+        }
+        native_checkpoint::require_repair_backend()?;
+        crate::fast_img_store::begin_photos_repair(
+            marker,
+            &actual.into_iter().collect::<Vec<_>>(),
+        )?;
+    }
+    for (entry, old) in entries.into_iter().zip(&selected_assets) {
+        let mut file = crate::io_utils::open_regular_nofollow(&entry.path)?;
+        let mut hash = blake3::Hasher::new();
+        hash.update_reader(&mut file)?;
+        anyhow::ensure!(
+            hash.finalize().to_hex().as_str() == entry.blake3_entry.out,
+            "repair staging output changed before submission"
+        );
+        native_checkpoint::repair_one(marker, entry, old, &selected)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn repair_saved_photos_identifiers(
+    _marker: &mut WorkingCopyMarker,
+    _approved: &[String],
+) -> anyhow::Result<()> {
+    anyhow::bail!("Photos repair requires macOS and the PhotoKit helper")
+}
+
+fn check_saved_photos_identifiers(
+    assets: &[LibraryAssetRecord],
+    library: &Path,
+    attempts: usize,
+) -> anyhow::Result<()> {
+    let pairs = photos_import_report_pairs_from_persisted_assets(assets)?;
+    let uuids = fast_img_import_probe_targets(&pairs)?
+        .into_iter()
+        .map(|t| t.osxphotos_uuid)
+        .collect::<Vec<_>>();
+    photos_original_lookup::check_saved_identifiers(&uuids, library, attempts, || {
+        std::thread::sleep(fast_img_icloud_upload_verify_delay());
+    })
+}
+
 /// Re-query previously imported Photos UUIDs without importing the files again.
 pub fn reverify_media_outputs_with_library_verifier(
     candidates: &[PhotosImportCandidate],
@@ -3010,6 +3794,30 @@ pub fn reverify_media_outputs_in_library_with_quarantine(
     persisted_assets: &[LibraryAssetRecord],
     bound_library: Option<&Path>,
 ) -> Result<(LibraryHandle, PhotosQuarantineLocations)> {
+    reverify_saved_media_outputs(candidates, persisted_assets, bound_library, None)
+}
+
+pub(super) fn reverify_media_output_for_cleanup(
+    source: &Path,
+    candidate: &PhotosImportCandidate,
+    asset: &LibraryAssetRecord,
+    library: &Path,
+) -> Result<LibraryHandle> {
+    reverify_saved_media_outputs(
+        std::slice::from_ref(candidate),
+        std::slice::from_ref(asset),
+        Some(library),
+        Some(source),
+    )
+    .map(|(handle, _)| handle)
+}
+
+fn reverify_saved_media_outputs(
+    candidates: &[PhotosImportCandidate],
+    persisted_assets: &[LibraryAssetRecord],
+    bound_library: Option<&Path>,
+    cleanup_source: Option<&Path>,
+) -> Result<(LibraryHandle, PhotosQuarantineLocations)> {
     use crate::ui::progress::{
         GateActivity, GateActivityKind, GateActivityState, GateFileProgress,
     };
@@ -3029,7 +3837,7 @@ pub fn reverify_media_outputs_in_library_with_quarantine(
         let quarantine_probe = path_has_quarantine_xattr;
         #[cfg(not(target_os = "macos"))]
         let quarantine_probe = |path: &Path| Ok(path_has_quarantine_xattr(path));
-        let (mut handle, locations) = library_handle_from_media_output_probes_with_pixel_verifier(
+        let proof = library_handle_from_media_output_probes_with_pixel_verifier(
             candidates,
             &report_pairs,
             |uuids| query_selected_photos_asset_probes(uuids, selected.as_deref()),
@@ -3039,6 +3847,7 @@ pub fn reverify_media_outputs_in_library_with_quarantine(
                 .map(|library| (library, ManagedOriginalKind::ConvertedOutput)),
             Some(SavedPhotosVerification {
                 assets: persisted_assets,
+                cleanup_source,
                 on_verified: &mut |processed| {
                     verified = Some(processed);
                     let now = std::time::Instant::now();
@@ -3056,7 +3865,17 @@ pub fn reverify_media_outputs_in_library_with_quarantine(
                 },
             }),
             crate::image::orientation::verify_orientation_pixel_diff,
-        )?;
+        );
+        // An asset can disappear after preflight (or during a new import). Count the
+        // whole saved set in a fresh snapshot; a partial window cannot describe the batch.
+        if let Err(ImgQualityError::Other(cause)) = &proof
+            && (cause.is::<photos_original_lookup::AssetRowAbsent>()
+                || cause.is::<PhotosItemsInTrash>())
+            && let Some(library) = selected.as_deref()
+        {
+            check_saved_photos_identifiers(persisted_assets, library, 1)?;
+        }
+        let (mut handle, locations) = proof?;
         handle.photos_library_path = selected;
         Ok((handle, locations))
     })();
@@ -3481,7 +4300,10 @@ pub fn import_modern_lossy_static_tier_checkpointed_with_failures(
     marker: &mut WorkingCopyMarker,
     candidates: &[super::modern_lossy_static::ModernLossyStaticCandidate],
 ) -> Result<Tier2ImportReport> {
-    if marker.failed_retry_manifest_blake3.is_some() && !candidates.is_empty() {
+    check_photos_package(marker)?;
+    if (marker.photos_library_path.is_none() || marker.failed_retry_manifest_blake3.is_some())
+        && !candidates.is_empty()
+    {
         bind_marker_to_selected_photos_library(marker)?;
     }
     let source = marker.src_dir.clone();
@@ -3534,7 +4356,7 @@ fn import_modern_lossy_static_tier_with_checkpoint(
         .map(crate::fast_img_store::read_admission_plan)
         .transpose()?
         .flatten();
-    let (gif_names, mov_names) = if let Some(original) = original_format.filter(|_| {
+    let (gif_names, mov_names, mp4_names) = if let Some(original) = original_format.filter(|_| {
         checkpoint
             .as_deref()
             .and_then(|marker| marker.processing_contract.as_ref())
@@ -3555,17 +4377,38 @@ fn import_modern_lossy_static_tier_with_checkpoint(
         } else {
             BTreeMap::new()
         };
-        let movs = if matches!(original, HevcMov | AppleVid) {
-            corrected_original_import_names(src_dir, sources, "mov")?
+        let (movs, mp4s) = if matches!(original, HevcMov | AppleVid) {
+            (
+                corrected_original_import_names(src_dir, sources.clone(), "mov")?,
+                corrected_original_import_names(src_dir, sources, "mp4")?,
+            )
         } else {
-            BTreeMap::new()
+            (BTreeMap::new(), BTreeMap::new())
         };
-        (gifs, movs)
+        (gifs, movs, mp4s)
     } else {
-        (BTreeMap::new(), BTreeMap::new())
+        (BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
     };
 
-    for (index, mut candidate) in base_candidates.into_iter().enumerate() {
+    let psd_names = if candidates
+        .iter()
+        .any(|item| item.format == crate::format_detect::FormatKind::Psd)
+    {
+        let sources = admissions.as_ref().map_or_else(
+            || candidates.iter().map(|c| c.rel_path.as_str()).collect(),
+            |plan| plan.keys().map(String::as_str).collect(),
+        );
+        corrected_original_import_names(src_dir, sources, "psd")?
+    } else {
+        BTreeMap::new()
+    };
+    let paths = candidates
+        .iter()
+        .map(|candidate| candidate.path.clone())
+        .collect::<Vec<_>>();
+    let sidecars = crate::metadata::XmpSidecarIndex::capture_xmp_and_aae(&paths)?;
+    for (index, (mut candidate, input)) in base_candidates.into_iter().zip(candidates).enumerate() {
+        let psd = input.format == crate::format_detect::FormatKind::Psd;
         let relative = crate::pipeline::verification::fast_img_relative_key(
             &candidate.path,
             src_dir,
@@ -3586,7 +4429,10 @@ fn import_modern_lossy_static_tier_with_checkpoint(
                 matches!(aae, crate::fast_img_store::FastImgAdmissionSidecar::Absent)
             });
         let aae_check = if aae_admitted_absent {
-            require_standalone_tier2_source(&candidate.path)
+            sidecars
+                .find_aae(&candidate.path)
+                .map_err(ImgQualityError::from)
+                .and_then(|aae| check_tier2_aae(aae.is_some()))
         } else {
             Err(ImgQualityError::AnalysisError(
                 "Tier-2 admitted AAE is present or unresolved; source and companion retained"
@@ -3594,12 +4440,13 @@ fn import_modern_lossy_static_tier_with_checkpoint(
             ))
         };
         if let Err(error) = aae_check {
-            log_file_failure_at_phase(
+            log_file_failure_with_source_hash(
                 "img",
                 &candidate.path,
                 &error.to_string(),
                 Some("original_aae_unverified"),
                 FileFailurePhase::MetadataPreparation,
+                Some(&candidate.blake3),
             );
             metadata_failures += 1;
             record_tier2_preparation_failure(
@@ -3616,22 +4463,24 @@ fn import_modern_lossy_static_tier_with_checkpoint(
             continue;
         }
         let expected_xmp = admitted.and_then(|entry| entry.xmp.as_ref());
-        let traced_xmp = crate::metadata::find_xmp_sidecar(&candidate.path).and_then(|observed| {
-            use crate::fast_img_store::FastImgAdmissionSidecar::{Absent, Present, Unresolved};
-            let matches = match (expected_xmp, observed.as_ref()) {
-                (None, _) | (Some(Absent), None) => true,
-                (Some(Present { relative_path, .. }), Some(path)) => {
-                    path.as_os_str() == src_dir.join(relative_path).as_os_str()
+        let traced_xmp = sidecars
+            .find_exclusive(&candidate.path)
+            .and_then(|observed| {
+                use crate::fast_img_store::FastImgAdmissionSidecar::{Absent, Present, Unresolved};
+                let matches = match (expected_xmp, observed.as_ref()) {
+                    (None, _) | (Some(Absent), None) => true,
+                    (Some(Present { relative_path, .. }), Some(path)) => {
+                        path.as_os_str() == src_dir.join(relative_path).as_os_str()
+                    }
+                    (Some(Absent | Unresolved | Present { .. }), _) => false,
+                };
+                if !matches {
+                    return Err(std::io::Error::other(
+                        "Tier-2 XMP changed or was unresolved at admission",
+                    ));
                 }
-                (Some(Absent | Unresolved | Present { .. }), _) => false,
-            };
-            if !matches {
-                return Err(std::io::Error::other(
-                    "Tier-2 XMP changed or was unresolved at admission",
-                ));
-            }
-            Ok(observed)
-        });
+                Ok(observed)
+            });
         let gif_originals = match original_format {
             Some(FastVidOriginal::AnimatedGif) => true,
             Some(FastVidOriginal::AppleVid) => {
@@ -3640,27 +4489,125 @@ fn import_modern_lossy_static_tier_with_checkpoint(
             _ => false,
         };
         let mov_originals = original_format.is_some() && !gif_originals;
-        let gif_name = if mov_originals {
-            &mov_names
-        } else {
-            &gif_names
-        }
-        .get(&candidate.rel_path)
-        .map(String::as_str);
-        if mov_originals || (gif_originals && !matches!(traced_xmp, Ok(Some(_)))) {
-            let transport = traced_xmp.and_then(|xmp| {
-                if mov_originals && xmp.is_some() {
-                    return Err(std::io::Error::other(
-                        "MOV with XMP cannot be imported byte-exactly",
+        let contract = checkpoint
+            .as_deref()
+            .and_then(|m| m.processing_contract.as_ref());
+        let lossless = mov_originals
+            && original_format == Some(AppleVid)
+            && contract.is_some_and(
+                crate::pipeline::verification::FastImgProcessingContract::admits_lossless_mov,
+            )
+            && super::vid_delivery::lossless_mov::source_format(&candidate.path)
+                .map_err(std::io::Error::other)?
+                .is_some();
+        let (mut extension, mut names) = if lossless {
+            ("mov", &mov_names)
+        } else if mov_originals {
+            match crate::format_detect::movie_brand(&mut crate::io_utils::open_regular_nofollow(
+                &candidate.path,
+            )?)? {
+                Some(crate::format_detect::FormatKind::Mp4) => ("mp4", &mp4_names),
+                Some(crate::format_detect::FormatKind::Mov) => ("mov", &mov_names),
+                _ => {
+                    return Err(ImgQualityError::AnalysisError(
+                        "VID movie container changed before import".into(),
                     ));
                 }
-                original_transport(
+            }
+        } else if psd {
+            ("psd", &psd_names)
+        } else {
+            ("gif", &gif_names)
+        };
+        let mut remux = None;
+        if (lossless
+            || (extension == "mp4"
+                && contract.is_some_and(
+                    crate::pipeline::verification::FastImgProcessingContract::prefers_mov,
+                )))
+            && let Ok(sidecar) = &traced_xmp
+        {
+            let prepare = || -> std::io::Result<Option<(PathBuf, String)>> {
+                let name = original_transport_name(
                     &candidate,
-                    staging.path(),
-                    index,
-                    gif_name,
-                    if mov_originals { "mov" } else { "gif" },
+                    mov_names.get(&candidate.rel_path).map(String::as_str),
+                    "mov",
+                )?;
+                let dir = staging.path().join(format!("mov-{index}"));
+                std::fs::create_dir(&dir)?;
+                let path = dir.join(name);
+                let prepare_movie = if lossless {
+                    super::vid_delivery::lossless_mov::prepare
+                } else {
+                    super::vid_delivery::prepare_hvc1_mov
+                };
+                let Some(hash) = prepare_movie(
+                    &candidate.path,
+                    &candidate.blake3,
+                    &path,
+                    sidecar.as_deref(),
                 )
+                .map_err(std::io::Error::other)?
+                else {
+                    if lossless {
+                        return Err(std::io::Error::other(
+                            "No smaller verified lossless MOV, original retained",
+                        ));
+                    }
+                    return Ok(None);
+                };
+                require_hvc1_video(&path)?;
+                #[cfg(target_os = "macos")]
+                clear_generated_import_quarantine(&path, &hash).map_err(std::io::Error::other)?;
+                Ok(Some((path, hash)))
+            };
+            match prepare() {
+                Ok(Some((path, hash))) if matches!(traced_xmp, Ok(None)) => {
+                    enriched_proofs.insert(
+                        candidate.rel_path.clone(),
+                        (candidate.blake3.clone(), hash.clone(), None),
+                    );
+                    import_candidates.push(PhotosImportCandidate {
+                        path,
+                        blake3: hash,
+                        ..candidate
+                    });
+                    continue;
+                }
+                Ok(Some(verified)) => {
+                    remux = Some(verified);
+                    extension = "mov";
+                    names = &mov_names;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    metadata_failures += 1;
+                    record_tier2_preparation_failure(
+                        &mut failures,
+                        previous.as_ref(),
+                        &candidate,
+                        "MOV staging failed",
+                    );
+                    log_file_failure_with_source_hash(
+                        "img",
+                        &candidate.path,
+                        &error.to_string(),
+                        Some("mov_preparation_failed"),
+                        FileFailurePhase::MetadataPreparation,
+                        Some(&candidate.blake3),
+                    );
+                    println!(
+                        "[FAIL    ]   {}: MOV staging failed: {error}",
+                        candidate.rel_path.escape_debug()
+                    );
+                    continue;
+                }
+            }
+        }
+        let transport_name = names.get(&candidate.rel_path).map(String::as_str);
+        if (original_format.is_some() || psd) && !matches!(traced_xmp, Ok(Some(_))) {
+            let transport = traced_xmp.and_then(|_| {
+                original_transport(&candidate, staging.path(), index, transport_name, extension)
             });
             match transport {
                 Ok(path) => {
@@ -3669,16 +4616,19 @@ fn import_modern_lossy_static_tier_with_checkpoint(
                 }
                 Err(error) => {
                     metadata_failures += 1;
-                    log_file_failure_at_phase(
+                    log_file_failure_with_source_hash(
                         "img",
                         &candidate.path,
                         &error.to_string(),
-                        Some(if mov_originals {
+                        Some(if psd {
+                            "psd_original_preparation_failed"
+                        } else if mov_originals {
                             "mov_original_preparation_failed"
                         } else {
                             "gif_original_preparation_failed"
                         }),
                         FileFailurePhase::MetadataPreparation,
+                        Some(&candidate.blake3),
                     );
                     record_tier2_preparation_failure(
                         &mut failures,
@@ -3703,12 +4653,13 @@ fn import_modern_lossy_static_tier_with_checkpoint(
             }
             Err(error) => {
                 metadata_failures += 1;
-                log_file_failure_at_phase(
+                log_file_failure_with_source_hash(
                     "img",
                     &candidate.path,
                     &error.to_string(),
                     Some("original_xmp_discovery_failed"),
                     FileFailurePhase::MetadataPreparation,
+                    Some(&candidate.blake3),
                 );
                 record_tier2_preparation_failure(
                     &mut failures,
@@ -3726,11 +4677,13 @@ fn import_modern_lossy_static_tier_with_checkpoint(
                 continue;
             }
         };
-        let staged_path = if gif_originals {
-            staging
-                .path()
-                .join(index.to_string())
-                .join(gif_transport_name(&candidate, gif_name)?)
+        let staged_path = if original_format.is_some() || psd {
+            let name = if mov_originals || psd {
+                original_transport_name(&candidate, transport_name, extension)?
+            } else {
+                gif_transport_name(&candidate, transport_name)?
+            };
+            staging.path().join(index.to_string()).join(name)
         } else {
             staging.path().join(&candidate.rel_path)
         };
@@ -3790,7 +4743,15 @@ fn import_modern_lossy_static_tier_with_checkpoint(
                     ))
                 })?;
             }
-            if gif_originals {
+            let expected_delivery = if psd {
+                Some(super::psd::with_sidecar(
+                    &candidate.path,
+                    &xmp_path,
+                    &source_hash_before,
+                    &xmp_hash_before,
+                    Some(&staged_path),
+                )?)
+            } else if gif_originals {
                 crate::XmpMerger::write_gif_delivery(
                     &candidate.path,
                     &xmp_path,
@@ -3799,9 +4760,32 @@ fn import_modern_lossy_static_tier_with_checkpoint(
                     &xmp_hash_before,
                 )?;
                 require_animated_gif(&staged_path)?;
+                None
+            } else if mov_originals {
+                let (movie, hash) = remux
+                    .as_ref()
+                    .map_or((&candidate.path, &source_hash_before), |(path, hash)| {
+                        (path, hash)
+                    });
+                let digest = crate::XmpMerger::write_mov_delivery(
+                    movie,
+                    &xmp_path,
+                    &staged_path,
+                    hash,
+                    &xmp_hash_before,
+                )?;
+                require_hvc1_video(&staged_path)?;
+                Some(digest)
             } else {
-                stage_original_with_xmp(&candidate, &staged_path, &xmp_path, &source_hash_before)?;
-            }
+                stage_original_with_xmp(
+                    &candidate.path,
+                    &candidate.rel_path,
+                    &staged_path,
+                    &xmp_path,
+                    &source_hash_before,
+                )?;
+                None
+            };
             let metadata_report =
                 crate::metadata::preserve_filesystem_for_delivery(&candidate.path, &staged_path)
                     .map_err(|error| {
@@ -3835,6 +4819,19 @@ fn import_modern_lossy_static_tier_with_checkpoint(
                         candidate.rel_path
                     ))
                 })?;
+            if expected_delivery.is_some_and(|hash| hash.to_hex().as_str() != delivery_hash) {
+                return Err(ImgQualityError::AnalysisError(
+                    "Delivery does not preserve the exact original and XMP".into(),
+                ));
+            }
+            if lossless
+                && std::fs::metadata(&staged_path)?.len()
+                    >= std::fs::metadata(&candidate.path)?.len()
+            {
+                return Err(ImgQualityError::AnalysisError(
+                    "Lossless MOV with XMP is not smaller, source retained".into(),
+                ));
+            }
             #[cfg(target_os = "macos")]
             clear_generated_import_quarantine(&staged_path, &delivery_hash)?;
             let source_hash_after = crate::common_utils::calculate_blake3_hash(&candidate.path)
@@ -3863,7 +4860,7 @@ fn import_modern_lossy_static_tier_with_checkpoint(
                 source_blake3 = %source_hash_before,
                 xmp_blake3 = %xmp_hash_before,
                 delivery_blake3 = %delivery_hash,
-                "tier-2 XMP delivery proved A-to-X-to-C custody and unchanged image payload"
+                "tier-2 XMP delivery proved A-to-X-to-C custody and unchanged media payload"
             );
             Ok((delivery_hash, xmp_hash_before))
         })();
@@ -3872,7 +4869,11 @@ fn import_modern_lossy_static_tier_with_checkpoint(
             Ok((delivery_hash, xmp_hash)) => {
                 enriched_proofs.insert(
                     candidate.rel_path.clone(),
-                    (candidate.blake3.clone(), delivery_hash.clone(), xmp_hash),
+                    (
+                        candidate.blake3.clone(),
+                        delivery_hash.clone(),
+                        Some(xmp_hash),
+                    ),
                 );
                 import_candidates.push(PhotosImportCandidate {
                     path: staged_path,
@@ -3882,18 +4883,30 @@ fn import_modern_lossy_static_tier_with_checkpoint(
             }
             Err(error) => {
                 metadata_failures += 1;
-                log_file_failure_at_phase(
+                let (code, reason) = match &error {
+                    ImgQualityError::IoError(e) => crate::metadata::OriginalXmpError::from_io(e),
+                    _ => None,
+                }
+                .map_or(
+                    (
+                        "original_xmp_preparation_failed",
+                        "Original-media XMP delivery verification failed",
+                    ),
+                    crate::metadata::OriginalXmpError::failure,
+                );
+                log_file_failure_with_source_hash(
                     "img",
                     &candidate.path,
                     &error.to_string(),
-                    Some("original_xmp_preparation_failed"),
+                    Some(code),
                     FileFailurePhase::MetadataPreparation,
+                    Some(&candidate.blake3),
                 );
                 record_tier2_preparation_failure(
                     &mut failures,
                     previous.as_ref(),
                     &candidate,
-                    "Original-media XMP delivery verification failed",
+                    reason,
                 );
                 tracing::error!(
                     target: "photos_import",
@@ -3902,13 +4915,25 @@ fn import_modern_lossy_static_tier_with_checkpoint(
                     "tier-2 XMP delivery failed; source and sidecar retained"
                 );
                 println!(
-                    "[FAIL    ]   {}: original-media XMP delivery verification failed; source and sidecar retained",
+                    "[FAIL    ]   {}: {reason}; source and sidecar retained",
                     candidate.rel_path.replace(['\r', '\n'], " ")
                 );
             }
         }
     }
 
+    sidecars.verify_unchanged()?;
+    if let Some(marker) = checkpoint.as_deref_mut() {
+        let entries = original_photos_checkpoint_plan(marker, &import_candidates)?
+            .pending_entries
+            .into_iter()
+            .map(|entry| (entry.path, entry.album_name))
+            .collect::<Vec<_>>();
+        if !entries.is_empty() && marker.photos_library_path.as_deref() != selected.as_deref() {
+            bind_marker_to_selected_photos_library(marker)?;
+        }
+        album_binding::prepare(marker, &entries, selected.as_deref())?;
+    }
     let held = if let Some(marker) = checkpoint.as_deref_mut() {
         reconcile_uncertain_tier2_imports(
             marker,
@@ -3961,66 +4986,127 @@ fn import_modern_lossy_static_tier_with_checkpoint(
     )
 }
 
+// A match of the primary raster cannot prove a depth plane, gain map or motion
+// component. This also applies to saved receipts issued under the old policy.
+fn require_safe_original_rewrite(path: &Path) -> Result<()> {
+    super::special_media::require_replaceable(path)
+        .map_err(|error| ImgQualityError::AnalysisError(error.to_string()))
+}
+
+/// Prepare a regular static original for an advanced Photos checkpoint. The
+/// destination must be a new file inside the caller's private staging directory.
+///
+/// # Errors
+/// Refuses unexpected companions, changed files and unverified metadata merges.
+pub fn stage_advanced_static_original(
+    candidate: &super::modern_lossy_static::ModernLossyStaticCandidate,
+    staged: &Path,
+) -> anyhow::Result<()> {
+    use crate::common_utils::calculate_blake3_hash as digest;
+    let source = &candidate.path;
+    let xmp = crate::metadata::standalone_delivery_xmp(source)?;
+    if let Some(packet) = &xmp {
+        anyhow::ensure!(
+            crate::delivery_codec_strategy::advanced_regular_policy().merge_xmp,
+            "XMP merging is disabled; source and companion retained"
+        );
+        anyhow::ensure!(
+            !crate::metadata::xmp_has_other_source(source, packet)?,
+            "Ambiguous IMG sidecar: another source can claim this XMP"
+        );
+        crate::metadata::validate_xmp_sidecar(packet)?;
+        let hash = digest(packet)?;
+        if candidate.format == crate::format_detect::FormatKind::Psd {
+            let expected =
+                super::psd::with_sidecar(source, packet, &candidate.blake3, &hash, Some(staged))?;
+            anyhow::ensure!(
+                expected.to_hex().as_str() == digest(staged)?,
+                "PSD staging mismatch"
+            );
+        } else {
+            stage_original_with_xmp(
+                source,
+                &candidate.rel_path,
+                staged,
+                packet,
+                &candidate.blake3,
+            )?;
+        }
+        anyhow::ensure!(digest(packet)? == hash, "XMP changed while staging");
+    } else {
+        let mut input = crate::io_utils::open_regular_nofollow(source)?;
+        std::io::copy(&mut input, &mut File::create_new(staged)?)?;
+        anyhow::ensure!(
+            digest(staged)? == candidate.blake3,
+            "Original copy mismatch"
+        );
+    }
+    anyhow::ensure!(
+        digest(source)? == candidate.blake3
+            && crate::metadata::standalone_delivery_xmp(source)? == xmp,
+        "Static original or its companion changed during staging"
+    );
+    Ok(())
+}
+
 fn stage_original_with_xmp(
-    candidate: &PhotosImportCandidate,
+    source: &Path,
+    rel_path: &str,
     staged_path: &Path,
     xmp_path: &Path,
     source_hash_before: &str,
 ) -> Result<()> {
-    let source_image_data_hash = image_data_sha256(&candidate.path)?;
-    let copied = std::fs::copy(&candidate.path, staged_path).map_err(|error| {
+    require_safe_original_rewrite(source)?;
+    let source_image_data_hash = image_data_sha256(source)?;
+    let copied = std::io::copy(
+        &mut crate::io_utils::open_regular_nofollow(source)?,
+        &mut File::create_new(staged_path)?,
+    )
+    .map_err(|error| {
         ImgQualityError::AnalysisError(format!(
-            "tier-2 XMP staging copy failed for {}: {error}",
-            candidate.rel_path
+            "tier-2 XMP staging copy failed for {rel_path}: {error}"
         ))
     })?;
-    let source_len = std::fs::metadata(&candidate.path)
+    let source_len = std::fs::metadata(source)
         .map_err(|error| {
             ImgQualityError::AnalysisError(format!(
-                "tier-2 XMP source stat failed for {}: {error}",
-                candidate.rel_path
+                "tier-2 XMP source stat failed for {rel_path}: {error}"
             ))
         })?
         .len();
     if copied != source_len {
         return Err(ImgQualityError::AnalysisError(format!(
-            "tier-2 XMP staging copy length mismatch for {}: source={source_len} copied={copied}",
-            candidate.rel_path
+            "tier-2 XMP staging copy length mismatch for {rel_path}: source={source_len} copied={copied}"
         )));
     }
     let staged_source_hash =
         crate::common_utils::calculate_blake3_hash(staged_path).map_err(|error| {
             ImgQualityError::AnalysisError(format!(
-                "tier-2 staged source hash failed for {}: {error}",
-                candidate.rel_path
+                "tier-2 staged source hash failed for {rel_path}: {error}"
             ))
         })?;
     if staged_source_hash != source_hash_before {
         return Err(ImgQualityError::AnalysisError(format!(
-            "tier-2 source changed while it was copied for {}; source and sidecar retained",
-            candidate.rel_path
+            "tier-2 source changed while it was copied for {rel_path}; source and sidecar retained"
         )));
     }
     let staged_image_data_hash = image_data_sha256(staged_path)?;
     if staged_image_data_hash != source_image_data_hash {
         return Err(ImgQualityError::AnalysisError(format!(
-            "tier-2 staging changed the admitted image payload for {}; source and sidecar retained",
-            candidate.rel_path
+            "tier-2 staging changed the admitted image payload for {rel_path}; source and sidecar retained"
         )));
     }
     crate::XmpMerger::new(crate::XmpMergerConfig::default())
         .merge_xmp(xmp_path, staged_path)
         .map_err(|error| {
             ImgQualityError::AnalysisError(format!(
-                "tier-2 XMP merge failed for {}: {error}",
-                candidate.rel_path
+                "tier-2 XMP merge failed for {rel_path}: {error}"
             ))
         })?;
     let merged_image_data_hash = image_data_sha256(staged_path)?;
     if merged_image_data_hash != source_image_data_hash {
         return Err(ImgQualityError::AnalysisError(format!(
-            "tier-2 XMP merge changed the image payload for {}; source and sidecar retained",
-            candidate.rel_path
+            "tier-2 XMP merge changed the image payload for {rel_path}; source and sidecar retained"
         )));
     }
     Ok(())
@@ -4030,7 +5116,7 @@ fn reconcile_uncertain_tier2_imports(
     marker: &mut WorkingCopyMarker,
     base_paths: &BTreeSet<String>,
     candidates: &mut Vec<PhotosImportCandidate>,
-    enriched: &BTreeMap<String, (String, String, String)>,
+    enriched: &StagedOriginals,
     selected_library: Option<&Path>,
 ) -> Result<usize> {
     use crate::pipeline::verification::PhotosSubmissionKind;
@@ -4062,7 +5148,9 @@ fn reconcile_uncertain_tier2_imports(
             .collect::<BTreeMap<_, _>>();
         for asset in &held_receipts {
             if let Some(candidate) = candidate_index.get(asset.rel_path.as_str()) {
-                let current_xmp = enriched.get(&asset.rel_path).map(|(_, _, xmp)| xmp);
+                let current_xmp = enriched
+                    .get(&asset.rel_path)
+                    .and_then(|(_, _, xmp)| xmp.as_ref());
                 if asset.xmp_sidecar_blake3.as_ref() != current_xmp
                     || held[asset.rel_path.as_str()].iter().any(|intent| {
                         intent.source_blake3 != asset.blake3
@@ -4099,7 +5187,12 @@ fn reconcile_uncertain_tier2_imports(
             continue;
         }
         let candidate = photos_import_candidate_from_pending(&entry);
-        match reconcile_exact_original(&candidate, selected_library, selected_library) {
+        match reconcile_exact_original(
+            &candidate,
+            selected_library,
+            selected_library,
+            Some(&marker.photos_album_identifiers),
+        ) {
             Ok(Some(asset)) => {
                 let handle = LibraryHandle {
                     imported_assets: vec![asset],
@@ -4170,7 +5263,7 @@ fn record_tier2_preparation_failure(
 
 fn finish_tier2_import_report(
     mut library: LibraryHandle,
-    enriched_proofs: &BTreeMap<String, (String, String, String)>,
+    enriched_proofs: &StagedOriginals,
     failures: FailedSourceLog,
     metadata_failures: usize,
     expected: usize,
@@ -4204,7 +5297,7 @@ fn finish_tier2_import_report(
 
 fn apply_tier2_enriched_delivery_proofs(
     handle: &mut LibraryHandle,
-    enriched_proofs: &BTreeMap<String, (String, String, String)>,
+    enriched_proofs: &StagedOriginals,
 ) -> Result<()> {
     for asset in &mut handle.imported_assets {
         let Some((source_hash, delivery_hash, xmp_hash)) = enriched_proofs.get(&asset.rel_path)
@@ -4213,22 +5306,24 @@ fn apply_tier2_enriched_delivery_proofs(
         };
         if asset.blake3 != *delivery_hash {
             return Err(ImgQualityError::AnalysisError(format!(
-                "tier-2 XMP Photos proof drift for {}: expected={delivery_hash} actual={}",
+                "tier-2 staged Photos proof drift for {}: expected={delivery_hash} actual={}",
                 asset.rel_path, asset.blake3
             )));
         }
         asset.library_blake3 = Some(delivery_hash.clone());
-        asset.xmp_sidecar_blake3 = Some(xmp_hash.clone());
+        asset.xmp_sidecar_blake3.clone_from(xmp_hash);
+        asset.mov_stream_copy = xmp_hash.is_none();
         asset.blake3.clone_from(source_hash);
         tracing::info!(
             target: "photos_import",
-            event_id = "MFB-XMP-002",
+            event_id = if asset.mov_stream_copy { "PEMIA-MOV-001" } else { "MFB-XMP-002" },
             rel_path = %asset.rel_path,
             source_blake3 = %source_hash,
-            xmp_blake3 = %xmp_hash,
+            xmp_blake3 = ?xmp_hash,
+            staged_mov_without_sidecar = asset.mov_stream_copy,
             photos_delivery_blake3 = %delivery_hash,
             photos_uuid = asset.photos_uuid.as_deref().unwrap_or("<missing>"),
-            "tier-2 sidecar metadata delivered inside the verified Photos original"
+            "tier-2 staged media matched the Photos original"
         );
     }
     Ok(())
@@ -4388,7 +5483,7 @@ fn import_or_reconcile_modern_lossy_static_candidates(
     candidates: &[PhotosImportCandidate],
     selected_library: Option<&Path>,
     checkpoint: Option<&mut WorkingCopyMarker>,
-    enriched: &BTreeMap<String, (String, String, String)>,
+    enriched: &StagedOriginals,
 ) -> Result<LibraryHandle> {
     require_applescript_only_import_backend()?;
     // On macOS the native attempt reverified these receipts before backend handoff.
@@ -4421,7 +5516,7 @@ fn import_or_reconcile_original_candidates_with(
     candidates: &[PhotosImportCandidate],
     selected_library: Option<&Path>,
     mut checkpoint: Option<&mut WorkingCopyMarker>,
-    enriched: &BTreeMap<String, (String, String, String)>,
+    enriched: &StagedOriginals,
     run_candidate: &mut impl FnMut(
         &PhotosImportCandidate,
         Option<&mut crate::progress::PhotosImportProgress>,
@@ -4590,13 +5685,21 @@ fn reconcile_single_modern_lossy_candidate(
     selected_library: Option<&Path>,
     direct_library: Option<&Path>,
     require_unique: bool,
+    album_identifiers: Option<&BTreeMap<String, String>>,
 ) -> Result<Option<LibraryAssetRecord>> {
     let candidates = std::slice::from_ref(candidate);
-    let manifest_entries = photos_import_candidate_manifest_entries(candidates);
+    let mut manifest_entries = photos_import_candidate_manifest_entries(candidates);
+    if let Some(bindings) = album_identifiers {
+        manifest_entries = album_binding::targets(&manifest_entries, bindings)?;
+    }
     let stdout = run_photos_import_applescript_session_mode_in_library(
         "tier-2 media reconciliation",
         &manifest_entries,
-        "reconcile_all",
+        if album_identifiers.is_some() {
+            "reconcile_all_by_id"
+        } else {
+            "reconcile_all"
+        },
         selected_library,
     )?;
     let candidate_ids = photos_reconciled_candidate_ids(candidates, &stdout)?;
@@ -4647,16 +5750,24 @@ fn reconcile_exact_original(
     candidate: &PhotosImportCandidate,
     selected_library: Option<&Path>,
     direct_library: Option<&Path>,
+    album_identifiers: Option<&BTreeMap<String, String>>,
 ) -> Result<Option<LibraryAssetRecord>> {
     let _uncached = crate::common_utils::UncachedVerificationScope::new()?;
     crate::pipeline::verification::verify_regular_file_blake3(&candidate.path, &candidate.blake3)?;
-    reconcile_single_modern_lossy_candidate(candidate, selected_library, direct_library, true)
+    reconcile_single_modern_lossy_candidate(
+        candidate,
+        selected_library,
+        direct_library,
+        true,
+        album_identifiers,
+    )
 }
 
 fn reconcile_single_modern_lossy_candidate_with_recovery(
     candidate: &PhotosImportCandidate,
     selected_library: Option<&Path>,
     direct_library: Option<&Path>,
+    album_identifiers: Option<&BTreeMap<String, String>>,
 ) -> Result<Option<LibraryAssetRecord>> {
     let mut poisoned_attempts = 0usize;
     loop {
@@ -4665,6 +5776,7 @@ fn reconcile_single_modern_lossy_candidate_with_recovery(
             selected_library,
             direct_library,
             false,
+            album_identifiers,
         ) {
             Ok(asset) => return Ok(asset),
             Err(err) => {
@@ -4698,7 +5810,7 @@ fn photos_reconciliation_content_mismatch(detail: &str) -> bool {
 fn run_original_photos_submission_with(
     candidate: &PhotosImportCandidate,
     checkpoint: Option<&mut WorkingCopyMarker>,
-    enriched: &BTreeMap<String, (String, String, String)>,
+    enriched: &StagedOriginals,
     permit: Option<submission_checkpoint::AppleScriptSubmissionPermit>,
     run_import: impl FnOnce((PathBuf, String), &mut dyn FnMut() -> Result<()>) -> Result<String>,
 ) -> Result<String> {
@@ -4784,10 +5896,18 @@ fn import_or_reconcile_single_modern_lossy_candidate(
     selected_library: Option<&Path>,
     mut progress: Option<&mut crate::progress::PhotosImportProgress>,
     mut checkpoint: Option<&mut WorkingCopyMarker>,
-    enriched: &BTreeMap<String, (String, String, String)>,
+    enriched: &StagedOriginals,
     mut permit: Option<submission_checkpoint::AppleScriptSubmissionPermit>,
 ) -> Result<LibraryHandle> {
     let direct_library = selected_library;
+    let album_identifiers = checkpoint.as_deref().map(|marker| {
+        marker
+            .photos_album_identifiers
+            .get(&candidate.album_name)
+            .map(|id| (candidate.album_name.clone(), id.clone()))
+            .into_iter()
+            .collect::<BTreeMap<_, _>>()
+    });
     if let Some(progress) = &mut progress {
         progress.phase(crate::progress::PhotosImportPhase::Reconciling)?;
     }
@@ -4795,6 +5915,7 @@ fn import_or_reconcile_single_modern_lossy_candidate(
         candidate,
         selected_library,
         direct_library,
+        album_identifiers.as_ref(),
     )? {
         if let Some(progress) = &mut progress {
             progress.phase(crate::progress::PhotosImportPhase::Verifying)?;
@@ -4820,10 +5941,18 @@ fn import_or_reconcile_single_modern_lossy_candidate(
                     enriched,
                     permit.take(),
                     |manifest_entry, before_spawn| {
+                        let mut entries = vec![manifest_entry];
+                        if let Some(bindings) = &album_identifiers {
+                            entries = album_binding::targets(&entries, bindings)?;
+                        }
                         run_photos_import_applescript_with_dispatch(
                             "media",
-                            std::slice::from_ref(&manifest_entry),
-                            "import",
+                            &entries,
+                            if album_identifiers.is_some() {
+                                "import_by_id"
+                            } else {
+                                "import"
+                            },
                             selected_library,
                             before_spawn,
                         )
@@ -4870,12 +5999,18 @@ fn import_or_reconcile_single_modern_lossy_candidate(
                     progress.phase(crate::progress::PhotosImportPhase::Reconciling)?;
                 }
                 let reconciled = if reconcile_exact {
-                    reconcile_exact_original(candidate, selected_library, direct_library)
+                    reconcile_exact_original(
+                        candidate,
+                        selected_library,
+                        direct_library,
+                        album_identifiers.as_ref(),
+                    )
                 } else {
                     reconcile_single_modern_lossy_candidate_with_recovery(
                         candidate,
                         selected_library,
                         direct_library,
+                        album_identifiers.as_ref(),
                     )
                 };
                 let reconciled = if reconcile_exact {
@@ -4994,6 +6129,20 @@ on run argv
     set digestPauseSecs to (item 5 of argv) as integer
     set hardTimeoutSecs to (item 6 of argv) as integer
     set operationMode to item 7 of argv
+    set resolveById to false
+    if operationMode is "prepare_albums_by_id" then
+        set operationMode to "prepare_albums"
+        set resolveById to true
+    else if operationMode is "import_by_id" then
+        set operationMode to "import"
+        set resolveById to true
+    else if operationMode is "reconcile_by_id" then
+        set operationMode to "reconcile"
+        set resolveById to true
+    else if operationMode is "reconcile_all_by_id" then
+        set operationMode to "reconcile_all"
+        set resolveById to true
+    end if
     if batchSize < 1 then
         error "Photos import batch size must be at least 1"
     end if
@@ -5010,16 +6159,19 @@ on run argv
         error "Photos import manifest expected path/album line pairs"
     end if
     set createMissing to operationMode is "prepare_albums" or operationMode is "import"
-    if not createMissing and operationMode is not "reconcile" and operationMode is not "reconcile_all" then
+    if not createMissing and operationMode is not "reconcile" and operationMode is not "reconcile_all" and operationMode is not "lookup_album_ids" then
         error "Photos import received an invalid operation"
     end if
     with timeout of hardTimeoutSecs seconds
         try
             if operationMode is "import" then tell application "Photos" to launch
-            set albumTargets to my mfbResolveManifestAlbums(manifestLines, createMissing)
+            set albumTargets to my mfbResolveManifestAlbums(manifestLines, createMissing, resolveById)
         on error errMsg number errNum
             if operationMode is "import" and errNum is -1743 then
                 error "MFB_APPLEEVENT_DENIED_BEFORE_MEDIA_SUBMISSION" number -1743
+            end if
+            if operationMode is "import" and errNum is -600 then
+                error "MFB_PHOTOS_UNAVAILABLE_BEFORE_MEDIA_SUBMISSION" number -600
             end if
             error errMsg number errNum
         end try
@@ -5028,7 +6180,8 @@ on run argv
             repeat with lineIndex from 1 to (count of manifestLines) by 2
                 set rawPath to item lineIndex of manifestLines
                 set {targetAlbum, targetAlbumId} to item ((lineIndex + 1) div 2) of albumTargets
-                if operationMode is "prepare_albums" then
+                if operationMode is "prepare_albums" or operationMode is "lookup_album_ids" then
+                    if targetAlbumId is missing value then error "Photos destination album is missing; no media submitted"
                     set end of resultIds to targetAlbumId
                 else if operationMode is "reconcile_all" then
                     set end of resultIds to my mfbFindExistingImportIds(rawPath, targetAlbum)
@@ -5088,17 +6241,21 @@ on run argv
     return resultText
 end run
 
-on mfbResolveManifestAlbums(manifestLines, createMissing)
+on mfbResolveManifestAlbums(manifestLines, createMissing, resolveById)
     set previousName to missing value
     set albumTargets to {}
     repeat with lineIndex from 2 to (count of manifestLines) by 2
         set albumName to item lineIndex of manifestLines
         considering case
             if albumName is not previousName then
-                set targetAlbum to my mfbResolveAlbum(my mfbAlbumPathItems(albumName), createMissing)
-                set targetAlbumId to missing value
-                if targetAlbum is not missing value then
-                    tell application "Photos" to set targetAlbumId to id of targetAlbum as text
+                if resolveById then
+                    set {targetAlbum, targetAlbumId} to my mfbResolveAlbumById(albumName)
+                else
+                    set targetAlbum to my mfbResolveAlbum(my mfbAlbumPathItems(albumName), createMissing)
+                    set targetAlbumId to missing value
+                    if targetAlbum is not missing value then
+                        tell application "Photos" to set targetAlbumId to id of targetAlbum as text
+                    end if
                 end if
                 set previousName to albumName
             end if
@@ -5107,6 +6264,18 @@ on mfbResolveManifestAlbums(manifestLines, createMissing)
     end repeat
     return albumTargets
 end mfbResolveManifestAlbums
+
+on mfbResolveAlbumById(albumIdentifier)
+    if albumIdentifier is "" then error "Photos destination album identifier is empty"
+    tell application "Photos"
+        set targetAlbum to album id albumIdentifier
+        set actualId to id of targetAlbum as text
+    end tell
+    considering case
+        if actualId is not albumIdentifier then error "Photos destination album identifier changed; no media submitted"
+    end considering
+    return {targetAlbum, actualId}
+end mfbResolveAlbumById
 
 on mfbImportFileList(fileList, rawPaths, targetAlbum, skipDuplicateCheck, batchNumber)
     set firstPath to item 1 of rawPaths
@@ -5238,6 +6407,12 @@ where
         &mut reverify_modern_lossy_static_photos_custody,
         write_marker_atomic,
     )?;
+    let album_entries = plan
+        .pending_entries
+        .iter()
+        .map(|entry| (entry.path.clone(), entry.album_name.clone()))
+        .collect::<Vec<_>>();
+    album_binding::prepare(marker, &album_entries, selected_library)?;
     retry_checkpoint::reconcile(
         marker,
         &plan.pending_entries,
@@ -5247,14 +6422,17 @@ where
         &mut query_assets,
         &mut is_quarantined,
     )?;
-    if marker.failed_retry_manifest_blake3.is_some() {
+    let failed_only = marker.failed_retry_manifest_blake3.is_some();
+    if failed_only {
         plan = photos_import_checkpoint_plan(marker, &mut is_quarantined)?;
     }
+    let album_identifiers = marker.photos_album_identifiers.clone();
     let mut reconcile_imports = |entries: &[(PathBuf, String)]| {
+        let targets = album_binding::targets(entries, &album_identifiers)?;
         run_photos_import_applescript_session_mode_in_library(
             "media reconciliation",
-            entries,
-            "reconcile",
+            &targets,
+            "reconcile_by_id",
             selected_library,
         )
     };
@@ -5285,10 +6463,11 @@ where
     }
     let mut run_import_batch =
         |batch_entries: &[(PathBuf, String)], before_spawn: &mut dyn FnMut() -> Result<()>| {
+            let targets = album_binding::targets(batch_entries, &album_identifiers)?;
             run_photos_import_applescript_with_dispatch(
                 "fast-img",
-                batch_entries,
-                "import",
+                &targets,
+                "import_by_id",
                 selected_library,
                 before_spawn,
             )
@@ -5296,7 +6475,9 @@ where
     import_marker_outputs_with_photos_checkpoint_with(
         marker,
         plan,
-        reconcile_existing,
+        // The manifest-bound pass above already checked the child and every ancestor.
+        // A second album/name lookup can collide with unrelated assets.
+        reconcile_existing && !failed_only,
         held,
         &mut query_assets,
         &mut is_quarantined,
@@ -5331,9 +6512,11 @@ where
     )?;
     if reconcile_existing {
         progress.phase(crate::progress::PhotosImportPhase::Reconciling)?;
+        let lookup_entries =
+            submission_checkpoint::resume_lookup_entries(marker, &plan.pending_entries);
         reconcile_uncheckpointed_photos_assets(
             marker,
-            &plan.pending_entries,
+            &lookup_entries,
             query_assets,
             is_quarantined,
             reconcile_imports,
@@ -5379,12 +6562,18 @@ where
         run_import_batch,
         &mut progress,
     );
-    profile.report(
-        held == 0
-            && pending_result
-                .as_ref()
-                .is_ok_and(|report| report.uncertain_count == 0),
-    );
+    if held == 0
+        && matches!(&pending_result, Err(ImgQualityError::Other(error)) if error.is::<crate::unified_error::PhotosDeliveryDeferred>())
+    {
+        profile.deferred();
+    } else {
+        profile.report(
+            held == 0
+                && pending_result
+                    .as_ref()
+                    .is_ok_and(|report| report.uncertain_count == 0),
+        );
+    }
     let mut pending_report = pending_result?;
     let uncertain_count = held + pending_report.uncertain_count;
     if uncertain_count > 0 {
@@ -5663,6 +6852,7 @@ where
         None,
         Some(SavedPhotosVerification {
             assets: persisted_assets,
+            cleanup_source: None,
             on_verified: &mut |_| {},
         }),
         crate::image::orientation::verify_orientation_pixel_diff,
@@ -6060,13 +7250,15 @@ fn corrected_original_import_names(
             .and_then(|name| name.to_str())
             .ok_or_else(|| std::io::Error::other("Original source has no filename"))?;
         let names = used
-            .entry(photos_import_album_name(root, rel).to_lowercase())
+            .entry(crate::metadata::sidecar_key(&photos_import_album_name(
+                root, rel,
+            )))
             .or_default();
         if path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
         {
-            names.insert(basename.to_lowercase());
+            names.insert(crate::metadata::sidecar_key(basename));
             continue;
         }
         let stem = path
@@ -6081,7 +7273,7 @@ fn corrected_original_import_names(
         } else {
             format!("{stem}.{extension}")
         };
-        if name.len() > 255 || !names.insert(name.to_lowercase()) {
+        if name.len() > 255 || !names.insert(crate::metadata::sidecar_key(&name)) {
             let digest = blake3::hash(rel.as_bytes()).to_hex();
             name = format!("{digest}.{extension}");
             for suffix in 2.. {
@@ -6149,12 +7341,44 @@ fn require_animated_gif(staged: &Path) -> std::io::Result<()> {
     }
 }
 
-fn require_hevc_mov(path: &Path) -> std::io::Result<()> {
-    if crate::ffprobe::validate_hevc_quicktime_mov(path).map_err(std::io::Error::other)? {
+fn require_hvc1_video(path: &Path) -> std::io::Result<()> {
+    if crate::ffprobe::validate_hvc1_video(path)
+        .map_err(std::io::Error::other)?
+        .is_some_and(|kind| {
+            kind.canonical_extension().is_some_and(|expected| {
+                path.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case(expected))
+            })
+        })
+    {
         Ok(())
     } else {
-        Err(std::io::Error::other("expected an HEVC QuickTime movie"))
+        Err(std::io::Error::other(
+            "expected an hvc1 video matching its MOV or MP4 container",
+        ))
     }
+}
+
+fn original_transport_name(
+    candidate: &PhotosImportCandidate,
+    corrected_name: Option<&str>,
+    extension: &str,
+) -> std::io::Result<std::ffi::OsString> {
+    if let Some(name) = corrected_name {
+        return Ok(name.into());
+    }
+    if candidate
+        .path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
+    {
+        return candidate
+            .path
+            .file_name()
+            .map(std::ffi::OsStr::to_owned)
+            .ok_or_else(|| std::io::Error::other("Photos original has no filename"));
+    }
+    Ok(format!("{}.{extension}", candidate.blake3).into())
 }
 
 fn original_transport(
@@ -6176,20 +7400,8 @@ fn original_transport(
     std::fs::create_dir(&parent)?;
     let staged = parent.join(if extension == "gif" {
         gif_transport_name(candidate, corrected_name)?
-    } else if let Some(name) = corrected_name {
-        name.into()
-    } else if candidate
-        .path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("mov"))
-    {
-        candidate
-            .path
-            .file_name()
-            .ok_or_else(|| std::io::Error::other("MOV source has no filename"))?
-            .to_os_string()
     } else {
-        format!("{}.mov", candidate.blake3).into()
+        original_transport_name(candidate, corrected_name, extension)?
     });
     #[cfg(target_os = "macos")]
     observe_file_quarantine(&candidate.path, |_, _, source_mark| {
@@ -6209,7 +7421,7 @@ fn original_transport(
         verify_quarantine_file_identity(&staged, &output, &identity)?;
         if read_quarantine(&output)?.as_deref() != source_mark {
             return Err(
-                std::io::Error::other("GIF transport quarantine changed during copy").into(),
+                std::io::Error::other("Photos original quarantine changed during copy").into(),
             );
         }
         Ok(())
@@ -6219,14 +7431,20 @@ fn original_transport(
     copy_photos_transport(&candidate.path, &staged, &candidate.blake3)?;
     if extension == "gif" {
         require_animated_gif(&staged)?;
+    } else if extension == "psd" {
+        if !super::psd::static_original(&staged)? {
+            return Err(std::io::Error::other(
+                "PSD timeline cannot be archived as a still",
+            ));
+        }
     } else {
-        require_hevc_mov(&staged)?;
+        require_hvc1_video(&staged)?;
     }
     Ok(staged)
 }
 
 #[cfg(target_os = "macos")]
-fn preserve_gif_transport_quarantine(
+pub(crate) fn preserve_gif_transport_quarantine(
     staged: &Path,
     output: &std::fs::File,
     source_mark: Option<&[u8]>,
@@ -6338,7 +7556,7 @@ fn stage_applescript_media_transport(
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("aae"))
                     && let Some(stem) = name.file_stem().and_then(|stem| stem.to_str())
                 {
-                    stems.insert(stem.to_lowercase());
+                    stems.insert(crate::metadata::sidecar_key(stem));
                 }
             }
             directory.insert(stems);
@@ -6348,7 +7566,7 @@ fn stage_applescript_media_transport(
                 "Photos working-copy media has no valid filename stem".into(),
             ));
         };
-        if !aae_by_directory[parent].contains(&stem.to_lowercase()) {
+        if !aae_by_directory[parent].contains(&crate::metadata::sidecar_key(stem)) {
             continue;
         }
         // Photos' AppleScript importer may consume a neighboring adjustment
@@ -6594,7 +7812,7 @@ fn library_records_from_pending_import<'a, Q, P>(
     report_pairs: &[(String, String)],
     query_assets: &mut Q,
     is_quarantined: &mut P,
-    direct_library: impl FnMut(&str) -> Option<&'a Path>,
+    mut direct_library: impl FnMut(&str) -> Option<&'a Path>,
 ) -> Result<Vec<LibraryAssetRecord>>
 where
     Q: FnMut(&[String]) -> Result<Vec<FastImgLibraryAssetProbe>>,
@@ -6605,7 +7823,7 @@ where
         report_pairs,
         query_assets,
         is_quarantined,
-        direct_library,
+        |rel| direct_library(rel).map(|path| (path, ManagedOriginalKind::Tier2Original)),
     )?;
     match error {
         Some(error) => Err(error),
@@ -6618,7 +7836,7 @@ fn library_records_from_pending_import_partial<'a, Q, P>(
     report_pairs: &[(String, String)],
     query_assets: &mut Q,
     is_quarantined: &mut P,
-    mut direct_library: impl FnMut(&str) -> Option<&'a Path>,
+    mut direct_library: impl FnMut(&str) -> Option<(&'a Path, ManagedOriginalKind)>,
 ) -> Result<(Vec<LibraryAssetRecord>, Option<ImgQualityError>)>
 where
     Q: FnMut(&[String]) -> Result<Vec<FastImgLibraryAssetProbe>>,
@@ -6667,7 +7885,7 @@ where
                 &entry.path,
                 "Import aborted before checkpoint because Photos library bytes do not match the working copy.",
             )?;
-            let quarantine = tier2_import_quarantine(
+            let quarantine = import_quarantine_with_kind(
                 &entry.path,
                 &verified_probe.probe.path,
                 &entry.blake3_entry.out,
@@ -6683,6 +7901,7 @@ where
                 gif_photos_quarantine_blake3: quarantine.gif_photos_quarantine_blake3,
                 photos_uuid: Some(verified_probe.probe.uuid.clone()),
                 library_blake3: None,
+                mov_stream_copy: false,
                 xmp_sidecar_blake3: None,
             })
         })();
@@ -6800,9 +8019,7 @@ fn checkpoint_photos_import_window(
         .photos_imported_assets
         .sort_by(|left, right| left.rel_path.cmp(&right.rel_path));
     write_marker_atomic(&updated).map_err(|err| {
-        ImgQualityError::AnalysisError(format!(
-            "write Photos import checkpoint marker failed: {err}"
-        ))
+        submission_checkpoint::checkpoint_error("write Photos import checkpoint marker failed", err)
     })?;
     *marker = updated;
     super::photos_import_metrics::verified(assets.len());
@@ -6996,12 +8213,15 @@ fn run_photos_import_applescript_with_dispatch(
             })?;
 
         let timeout = photos_import_session_timeout(batch_count)?;
-        let timeout =
-            if matches!(operation, "reconcile" | "reconcile_all") && manifest_entries.len() == 1 {
-                timeout.min(FAST_IMG_SYSTEM_COMMAND_TIMEOUT)
-            } else {
-                timeout
-            };
+        let timeout = if matches!(
+            operation,
+            "reconcile" | "reconcile_all" | "reconcile_by_id" | "reconcile_all_by_id"
+        ) && manifest_entries.len() == 1
+        {
+            timeout.min(FAST_IMG_SYSTEM_COMMAND_TIMEOUT)
+        } else {
+            timeout
+        };
         let osascript = resolve_osascript_command();
         let mut command = std::process::Command::new(&osascript);
         command
@@ -7024,6 +8244,9 @@ fn run_photos_import_applescript_with_dispatch(
                     super::photos_import_metrics::timer("osascript_process_and_import");
                 crate::process_runner::ManagedProcess::spawn(&mut command)
                     .and_then(|process| {
+                        if matches!(operation, "import" | "import_by_id") {
+                            super::photos_import_metrics::submitted_media(chunk.len());
+                        }
                         process.wait_liveness_timeout(
                             timeout,
                             timeout,
@@ -7050,18 +8273,11 @@ fn run_photos_import_applescript_with_dispatch(
             // The actual osascript diagnostic is authoritative here, rather
             // than text from a downstream verifier or from an input filename.
             // The guarded request contains only one Photos media import.
-            if operation == "import"
+            if matches!(operation, "import" | "import_by_id")
                 && manifest_entries.len() == 1
-                && output.stderr.trim().lines().count() == 1
-                && output
-                    .stderr
-                    .trim()
-                    .rsplit_once("execution error: ")
-                    .is_some_and(|(_, message)| {
-                        message == "MFB_APPLEEVENT_DENIED_BEFORE_MEDIA_SUBMISSION (-1743)"
-                    })
+                && photos_applescript_reported_unsent(&output.stderr)
             {
-                return Err(ImgQualityError::Other(PhotosAppleEventDenied(error).into()));
+                return Err(ImgQualityError::Other(PhotosMediaNotSent(error).into()));
             }
             return Err(error);
         }
@@ -7070,6 +8286,16 @@ fn run_photos_import_applescript_with_dispatch(
         log_photos_resource_state(chunk_number, "after");
 
         let chunk_stdout = output.stdout.trim();
+        if matches!(operation, "import" | "import_by_id")
+            && chunk_stdout.lines().count() == chunk.len()
+            && chunk_stdout
+                .lines()
+                .map(osxphotos_uuid_from_photos_import_identifier)
+                .collect::<Result<BTreeSet<_>>>()
+                .is_ok_and(|ids| ids.len() == chunk.len())
+        {
+            super::photos_import_metrics::acknowledged_media(chunk.len());
+        }
         if !chunk_stdout.is_empty() {
             if !all_results.is_empty() {
                 all_results.push('\n');
@@ -7108,18 +8334,33 @@ fn run_photos_import_applescript_with_dispatch(
 }
 
 #[derive(Debug)]
-struct PhotosAppleEventDenied(ImgQualityError);
+struct PhotosMediaNotSent(ImgQualityError);
 
-impl std::fmt::Display for PhotosAppleEventDenied {
+impl std::fmt::Display for PhotosMediaNotSent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(&self.0, f)
     }
 }
 
-impl std::error::Error for PhotosAppleEventDenied {}
+impl std::error::Error for PhotosMediaNotSent {}
+
+fn photos_applescript_reported_unsent(stderr: &str) -> bool {
+    let Some((position, reason)) = stderr.trim().split_once(": execution error: ") else {
+        return false;
+    };
+    let decimal = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    position
+        .split_once(':')
+        .is_some_and(|(start, end)| decimal(start) && decimal(end))
+        && matches!(
+            reason,
+            "MFB_APPLEEVENT_DENIED_BEFORE_MEDIA_SUBMISSION (-1743)"
+                | "MFB_PHOTOS_UNAVAILABLE_BEFORE_MEDIA_SUBMISSION (-600)"
+        )
+}
 
 fn photos_dispatch_error_is_known_unsent(error: &ImgQualityError) -> bool {
-    matches!(error, ImgQualityError::Other(error) if error.is::<PhotosAppleEventDenied>())
+    matches!(error, ImgQualityError::Other(error) if error.is::<PhotosMediaNotSent>())
 }
 
 fn arm_applescript_submission(
@@ -7127,14 +8368,15 @@ fn arm_applescript_submission(
     intent: &crate::pipeline::verification::PhotosSubmissionIntent,
 ) -> Result<()> {
     crate::fast_img_store::arm_photos_submission(marker, intent).map_err(|error| {
-        ImgQualityError::AnalysisError(format!(
-            "Photos dispatch identity could not be persisted; this media import was not sent: {error}"
-        ))
+        submission_checkpoint::checkpoint_error(
+            "Photos dispatch identity could not be persisted; this media import was not sent",
+            error,
+        )
     })
 }
 
 fn pause_between_photos_chunks(operation: &str, completed: usize, total: usize) -> bool {
-    operation == "import" && completed < total
+    matches!(operation, "import" | "import_by_id") && completed < total
 }
 
 fn photos_import_session_timeout(batch_count: usize) -> Result<Duration> {
@@ -7790,7 +9032,9 @@ fn photos_applescript_import_chunk_error(
         if stderr.contains("-1743") || stderr.contains("Not authorized to send Apple events") {
             " ❌ Import Failed: Missing AppleScript Automation Privilege! Please open macOS System \
              Settings -> Privacy & Security -> Automation, check 'Photos' under your terminal app \
-             (or Modern Format Boost), and try again."
+             (or Pemia), and try again."
+        } else if photos_applescript_reported_unsent(stderr) {
+            " Photos was unavailable before media submission. Continue when Photos is available."
         } else if context.is_some() {
             " Photos returned an empty import result for this file; creation of a Photos asset \
              remains unconfirmed. The verifier fails closed and preserves sources until \
@@ -8074,7 +9318,9 @@ fn fast_img_photos_import_manifest_entries(
         .collect()
 }
 
-fn osxphotos_uuid_from_photos_import_identifier(import_identifier: &str) -> Result<&str> {
+pub(super) fn osxphotos_uuid_from_photos_import_identifier(
+    import_identifier: &str,
+) -> Result<&str> {
     let identifier = import_identifier.trim();
     let mut components = identifier.split('/');
     let Some(uuid) = components.next().filter(|uuid| !uuid.is_empty()) else {
@@ -8241,6 +9487,7 @@ pub fn library_handle_from_media_output_probes(
 
 struct SavedPhotosVerification<'a> {
     assets: &'a [LibraryAssetRecord],
+    cleanup_source: Option<&'a Path>,
     on_verified: &'a mut dyn FnMut(usize),
 }
 
@@ -8328,6 +9575,7 @@ fn library_handle_from_media_output_probes_with_pixel_verifier(
     let mut imported_assets = Vec::new();
     let mut locations = PhotosQuarantineLocations::default();
     for target in import_targets {
+        crate::batch_control::checkpoint().map_err(ImgQualityError::IoError)?;
         let Some(candidate) = candidate_index.get(target.rel_path.as_str()) else {
             return Err(ImgQualityError::AnalysisError(format!(
                 "Photos verifier asset has no import candidate: {}",
@@ -8350,6 +9598,21 @@ fn library_handle_from_media_output_probes_with_pixel_verifier(
         }
         let library_blake3 = if persisted_index.is_some() {
             let metadata = std::fs::symlink_metadata(&probe.path)?;
+            // osxphotos can resolve a referenced asset to the working copy itself.
+            // Matching bytes and a clean quarantine state alone cannot authorize deletion.
+            if let Some(source) = saved.as_ref().and_then(|proof| proof.cleanup_source) {
+                let (library, _) = managed_exact_library.ok_or_else(|| {
+                    ImgQualityError::AnalysisError("Photos cleanup requires a bound library".into())
+                })?;
+                if !managed_original_path(&probe.path, library)?
+                    || crate::checkpoint::files_alias_same_inode(source, &probe.path)?
+                    || crate::checkpoint::files_alias_same_inode(&candidate.path, &probe.path)?
+                {
+                    return Err(ImgQualityError::AnalysisError(
+                        "Photos cleanup requires an independent managed original in the bound library; source retained".into(),
+                    ));
+                }
+            }
             if !metadata.is_file() || metadata.len() == 0 {
                 return Err(ImgQualityError::AnalysisError(format!(
                     "Photos original is not a nonempty regular file for {}; sources retained",
@@ -8381,6 +9644,7 @@ fn library_handle_from_media_output_probes_with_pixel_verifier(
             }
             final_library_blake3.clone_from(&asset.library_blake3);
         } else if library_blake3 != candidate.blake3 {
+            require_safe_original_rewrite(&candidate.path)?;
             let fmt = crate::image::format_detect::detect_true_format(&candidate.path)?;
             if let Some(tolerance) =
                 crate::image::orientation::pixel_equivalence_diff_tolerance_for_format(fmt)
@@ -8396,18 +9660,20 @@ fn library_handle_from_media_output_probes_with_pixel_verifier(
                         );
                         final_library_blake3 = Some(library_blake3);
                     }
+                    Ok(crate::image::orientation::PixelDiffResult::QualityRejected(reason)) => {
+                        return Err(ImgQualityError::AnalysisError(format!(
+                            "Photos pixel proof rejected: {reason}"
+                        )));
+                    }
                     Ok(crate::image::orientation::PixelDiffResult::SkippedToolAbsent { tool }) => {
                         return Err(ImgQualityError::AnalysisError(format!(
                             "Photos verifier pixel-equivalence: proof unavailable for {} (uuid={}): missing {tool}",
                             target.rel_path, probe.uuid
                         )));
                     }
-                    Ok(crate::image::orientation::PixelDiffResult::Mismatch {
-                        max_delta,
-                        channel,
-                    }) => {
+                    Ok(crate::image::orientation::PixelDiffResult::Mismatch { delta, channel }) => {
                         return Err(ImgQualityError::AnalysisError(format!(
-                            "Photos verifier pixel-equivalence: mismatch for {} (uuid={}): max_delta={max_delta} channel={channel:?}",
+                            "Photos verifier pixel-equivalence: mismatch for {} (uuid={}): sample_delta={delta} channel={channel:?}",
                             target.rel_path, probe.uuid
                         )));
                     }
@@ -8468,6 +9734,7 @@ fn library_handle_from_media_output_probes_with_pixel_verifier(
             gif_photos_quarantine_blake3: quarantine.gif_photos_quarantine_blake3,
             photos_uuid: Some(probe.uuid.clone()),
             library_blake3: final_library_blake3,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: None,
         });
         if let Some(verification) = &mut saved {
@@ -8566,6 +9833,7 @@ fn library_handle_from_batch_probes(
             library_blake3: None,
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: None,
         });
     }
@@ -8695,7 +9963,14 @@ fn complete_photos_original_lookup(
     library: &Path,
 ) -> Result<Vec<FastImgLibraryAssetProbe>> {
     match lookup.map_err(|error| {
-        ImgQualityError::AnalysisError(format!("Photos original-resource query failed: {error:#}"))
+        if error.is::<photos_original_lookup::AssetRowAbsent>() || error.is::<PhotosItemsInTrash>()
+        {
+            ImgQualityError::Other(error)
+        } else {
+            ImgQualityError::AnalysisError(format!(
+                "Photos original-resource query failed: {error:#}"
+            ))
+        }
     })? {
         photos_original_lookup::Lookup::Probes(probes) => Ok(probes),
         photos_original_lookup::Lookup::UnsupportedLayout(reason) => {
@@ -9279,6 +10554,9 @@ where
             };
             let queried = match query_result {
                 Ok(probes) => probes,
+                Err(ImgQualityError::Other(cause)) if cause.is::<PhotosItemsInTrash>() => {
+                    return Err(ImgQualityError::Other(cause));
+                }
                 Err(err)
                     if attempt < attempts
                         && photos_import_retry_reason(&err.to_string()).is_some() =>
@@ -9424,40 +10702,12 @@ fn format_pending_upload_states(
     }
 }
 
-fn osxphotos_candidate_paths(home: Option<&Path>) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(home) = home {
-        candidates.push(home.join(".local/bin/osxphotos"));
-        candidates.push(home.join(".cargo/bin/osxphotos"));
-    }
-    candidates.push(PathBuf::from("/opt/homebrew/bin/osxphotos"));
-    candidates.push(PathBuf::from("/usr/local/bin/osxphotos"));
-    candidates
-}
-
 fn resolve_osxphotos_command() -> Result<PathBuf> {
-    if crate::common_utils::explicit_tool_override("osxphotos").is_some() {
-        return crate::common_utils::resolve_tool_path("osxphotos").ok_or_else(|| {
-            ImgQualityError::AnalysisError(
-                "The selected osxphotos executable is unavailable".into(),
-            )
-        });
-    }
-    let home = std::env::var_os(crate::constants::ENV_HOME).map(PathBuf::from);
-    for candidate in osxphotos_candidate_paths(home.as_deref()) {
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-    if let Some(path) = crate::common_utils::resolve_tool_path("osxphotos") {
-        return Ok(path);
-    }
-    Err(ImgQualityError::AnalysisError(
-        "osxphotos not found; tried ~/.local/bin, ~/.cargo/bin, /opt/homebrew/bin, \
-         /usr/local/bin, and PATH. Install osxphotos or ensure its directory is visible to the \
-         app launch environment."
-            .to_string(),
-    ))
+    crate::common_utils::resolve_tool_path("osxphotos").ok_or_else(|| {
+        ImgQualityError::AnalysisError(
+            "Selected Photos helper is unavailable; check the osxphotos tool setting".into(),
+        )
+    })
 }
 
 fn resolve_osascript_command() -> PathBuf {
@@ -9710,10 +10960,26 @@ fn tier2_import_quarantine(
     direct_library: Option<&Path>,
     is_quarantined: &mut impl FnMut(&Path) -> Result<bool>,
 ) -> Result<OriginalImportQuarantine> {
+    import_quarantine_with_kind(
+        submitted,
+        original,
+        submitted_hash,
+        direct_library.map(|library| (library, ManagedOriginalKind::Tier2Original)),
+        is_quarantined,
+    )
+}
+
+fn import_quarantine_with_kind(
+    submitted: &Path,
+    original: &Path,
+    submitted_hash: &str,
+    direct_library: Option<(&Path, ManagedOriginalKind)>,
+    is_quarantined: &mut impl FnMut(&Path) -> Result<bool>,
+) -> Result<OriginalImportQuarantine> {
     let submitted_marked = is_quarantined(submitted)?;
     #[cfg(target_os = "macos")]
     if submitted_marked
-        && let Some(library) = direct_library
+        && let Some((library, ManagedOriginalKind::Tier2Original)) = direct_library
         && let Some((source_digest, photos_digest)) =
             verified_marked_gif_delivery(submitted, original, library, submitted_hash)?
     {
@@ -9724,12 +10990,9 @@ fn tier2_import_quarantine(
         });
     }
     let original_marked = match direct_library.filter(|_| !submitted_marked) {
-        Some(library) => managed_photos_quarantine(
-            original,
-            library,
-            ManagedOriginalKind::Tier2Original,
-            submitted_hash,
-        )?,
+        Some((library, kind)) => {
+            managed_photos_quarantine(original, library, kind, submitted_hash)?
+        }
         None => is_quarantined(original)?,
     };
     let blocked = submitted_marked || original_marked;
@@ -9752,6 +11015,10 @@ fn tier2_import_quarantine(
 
 #[cfg(target_os = "macos")]
 fn valid_source_quarantine(mark: &[u8]) -> bool {
+    // A source-only placeholder can be paired with a separately proven Photos mark.
+    if mark == b"0081;00000000;;" {
+        return true;
+    }
     let Ok(value) = std::str::from_utf8(mark) else {
         return false;
     };
@@ -9791,8 +11058,11 @@ fn verified_marked_gif_delivery(
             Some(ext) if ext.eq_ignore_ascii_case("gif") => {
                 crate::media_meta_utils::verify_gif_reader(&mut *file)?
             }
-            Some(ext) if ext.eq_ignore_ascii_case("mov") => {
-                crate::ffprobe::is_hevc_quicktime_mov(source).map_err(std::io::Error::other)?
+            Some(ext) if ext.eq_ignore_ascii_case("mov") || ext.eq_ignore_ascii_case("mp4") => {
+                crate::ffprobe::hvc1_container(source)
+                    .map_err(std::io::Error::other)?
+                    .and_then(super::format_detect::FormatKind::canonical_extension)
+                    .is_some_and(|expected| ext.eq_ignore_ascii_case(expected))
             }
             _ => false,
         };
@@ -9932,6 +11202,10 @@ fn inspect_managed_photos_quarantine(
     )
 }
 
+fn managed_original_path(path: &Path, library: &Path) -> std::io::Result<bool> {
+    Ok(path.starts_with(library.join("originals")) && path.canonicalize()? == path)
+}
+
 #[cfg(target_os = "macos")]
 fn verified_managed_quarantine<T>(
     path: &Path,
@@ -9955,13 +11229,28 @@ fn verified_managed_quarantine<T>(
             if mark.is_none() && !verify_clean && attempt == 1 {
                 return Ok(Some(proof));
             }
-            if !path.starts_with(library.join("originals"))
-                || metadata.nlink() != 1
-                || path.canonicalize()? != path
-            {
+            if metadata.nlink() != 1 || !managed_original_path(path, library)? {
                 return Ok(None);
             }
             let supported_format = match kind {
+                ManagedOriginalKind::ConvertedOutput
+                    if path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("gif")) =>
+                {
+                    file.rewind()?;
+                    crate::media_meta_utils::verify_gif_reader(&mut *file)?
+                }
+                ManagedOriginalKind::ConvertedOutput
+                    if path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")) =>
+                {
+                    super::format_detect::detect_open_format(path, file)?
+                        == super::format_detect::FormatKind::Mp4
+                        && crate::ffprobe::hvc1_container(path).map_err(std::io::Error::other)?
+                            == Some(super::format_detect::FormatKind::Mp4)
+                }
                 ManagedOriginalKind::ConvertedOutput => path
                     .extension()
                     .and_then(|extension| extension.to_str())
@@ -9976,12 +11265,16 @@ fn verified_managed_quarantine<T>(
                     } else if format == super::format_detect::FormatKind::Gif {
                         file.rewind()?;
                         crate::media_meta_utils::verify_gif_reader(&mut *file)?
-                    } else if format == super::format_detect::FormatKind::Mov {
-                        crate::ffprobe::is_hevc_quicktime_mov(path)
-                            .map_err(std::io::Error::other)?
+                    } else if matches!(
+                        format,
+                        super::format_detect::FormatKind::Mov
+                            | super::format_detect::FormatKind::Mp4
+                    ) {
+                        crate::ffprobe::hvc1_container(path).map_err(std::io::Error::other)?
+                            == Some(format)
                     } else {
                         matches!(kind, ManagedOriginalKind::Tier2Original)
-                            && super::modern_lossy_static::is_modern_static_image_format(format)
+                            && super::modern_lossy_static::supports_original_delivery(format)
                     }
                 }
             };
@@ -10117,12 +11410,15 @@ mod photos_import_bench;
 #[path = "fast_img_finish.rs"]
 mod finish_checkpoint;
 pub use finish_checkpoint::{
-    VerifiedFailedRetryFinish, VerifiedOutputPhotosCustody, verify_failed_retry_finish,
-    verify_output_photos_custody,
+    VerifiedFailedRetryFinish, VerifiedOutputPhotosCustody, inspect_saved_photos_originals,
+    inspect_saved_photos_overlap, verify_failed_retry_finish, verify_output_photos_custody,
 };
 
 #[path = "photos_submission.rs"]
 mod submission_checkpoint;
+
+#[path = "photos_album_binding.rs"]
+mod album_binding;
 
 #[path = "photos_retry.rs"]
 pub(super) mod retry_checkpoint;
@@ -10130,6 +11426,10 @@ pub(super) mod retry_checkpoint;
 #[cfg(target_os = "macos")]
 #[path = "photos_native_checkpoint.rs"]
 mod native_checkpoint;
+
+#[cfg(target_os = "macos")]
+#[path = "photos_live.rs"]
+pub(super) mod live_delivery;
 
 #[cfg(test)]
 mod tests {
@@ -10145,6 +11445,29 @@ mod tests {
         image
             .save_with_format(path, image::ImageFormat::Jpeg)
             .unwrap();
+    }
+
+    #[test]
+    fn apng_repack_tier2_requires_the_original_when_only_a_hash_is_available() -> anyhow::Result<()>
+    {
+        use crate::image::vid_delivery::tests::apng_with_default;
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("poster.png");
+        let bytes = apng_with_default(255, 8, Some([255, 0, 0, 255]), 0)?;
+        std::fs::write(&source, &bytes)?;
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+        let mut receipt = LibraryAssetRecord {
+            rel_path: "poster.png".into(),
+            blake3: hash.clone(),
+            library_blake3: Some(hash),
+            ..Default::default()
+        };
+        verify_tier2_rewrite(&source, &receipt)?;
+        let played = apng_with_default(255, 8, None, 0)?;
+        receipt.library_blake3 = Some(blake3::hash(&played).to_hex().to_string());
+        assert!(verify_tier2_rewrite(&source, &receipt).is_err());
+        assert_eq!(std::fs::read(&source)?, bytes);
+        Ok(())
     }
 
     #[test]
@@ -10431,6 +11754,7 @@ mod tests {
                 library_blake3: None,
                 gif_source_quarantine_blake3: None,
                 gif_photos_quarantine_blake3: None,
+                mov_stream_copy: false,
                 xmp_sidecar_blake3: None,
             }],
             import_error_count: 0,
@@ -10441,7 +11765,7 @@ mod tests {
             (
                 "original-source".to_string(),
                 "enriched-delivery".to_string(),
-                "xmp-sidecar".to_string(),
+                Some("xmp-sidecar".to_string()),
             ),
         )]);
 
@@ -10524,15 +11848,6 @@ mod tests {
                 "true JPEG rejected because filename looked like {rel}"
             );
         }
-    }
-
-    #[test]
-    fn osxphotos_candidates_include_user_local_bin_for_gui_launches() {
-        let candidates = osxphotos_candidate_paths(Some(Path::new("/Users/example")));
-
-        assert!(candidates.contains(&PathBuf::from("/Users/example/.local/bin/osxphotos")));
-        assert!(candidates.contains(&PathBuf::from("/opt/homebrew/bin/osxphotos")));
-        assert!(candidates.contains(&PathBuf::from("/usr/local/bin/osxphotos")));
     }
 
     #[test]
@@ -10699,6 +12014,38 @@ mod tests {
             fast_img_optimized_import_album_name(&marker, "root.JXL"),
             "✨/✨Batch_optimized"
         );
+    }
+
+    #[test]
+    fn ordinary_saved_delivery_requires_positive_photos_evidence() {
+        use crate::fast_img_store::FailedRetryDeliveryIntent::{Local, Photos};
+        use crate::pipeline::verification::FastImgStageName;
+        let root = tempfile::tempdir().unwrap();
+        let mut marker = WorkingCopyMarker::new(root.path().join("src"), root.path().join("wc"), 0);
+        marker.stage = FastImgStageName::CleanupComplete;
+        let mut old = serde_json::to_value(marker).unwrap();
+        old.as_object_mut()
+            .unwrap()
+            .remove("photos_submission_history");
+        let mut marker: WorkingCopyMarker = serde_json::from_value(old).unwrap();
+        assert!(marker.photos_submission_history().is_none());
+        let photos = Photos {
+            library_path: None,
+            naming_policy: photos_import_naming_policy_with(None),
+        };
+        validate_saved_delivery(&marker, &Local).unwrap();
+        validate_saved_delivery(&marker, &photos).unwrap();
+        marker.stage = FastImgStageName::OutputPrepared;
+        assert!(validate_saved_delivery(&marker, &Local).is_err());
+        validate_saved_delivery(&marker, &photos).unwrap();
+        Local.bind_new_marker(&mut marker).unwrap();
+        validate_saved_delivery(&marker, &Local).unwrap();
+        marker.photos_library_path = Some(root.path().join("Saved.photoslibrary"));
+        assert!(validate_saved_delivery(&marker, &Local).is_err());
+        validate_saved_delivery(&marker, &photos).unwrap();
+        marker.photos_library_path = None;
+        marker.stage = FastImgStageName::Gate2Failed;
+        assert!(validate_saved_delivery(&marker, &Local).is_err());
     }
 
     #[test]
@@ -11047,6 +12394,67 @@ mod tests {
 
     #[test]
     fn mov_transport_keeps_original_bytes_and_rejects_drift() -> anyhow::Result<()> {
+        for container in ["mov", "mp4"] {
+            check_hvc1_transport(container, false)?;
+        }
+        check_hvc1_transport("mp4", true)
+    }
+
+    // Recent MOV muxers subtract a common start time. Insert an actual empty
+    // edit into this single-track, version-0 fixture, leaving mdat untouched.
+    fn delay_test_movie(source: &std::path::Path) -> anyhow::Result<()> {
+        let mut bytes = std::fs::read(source)?;
+        let atom = |mut pos: usize, name: &[u8; 4]| {
+            loop {
+                let (kind, _, next) = crate::common_utils::parse_isobmff_box(&bytes, pos)
+                    .expect("expected a standard FFmpeg box");
+                if kind == *name {
+                    return pos;
+                }
+                pos = next;
+            }
+        };
+        let moov = atom(0, b"moov");
+        let mvhd = atom(moov + 8, b"mvhd");
+        let trak = atom(moov + 8, b"trak");
+        let tkhd = atom(trak + 8, b"tkhd");
+        let edts = atom(trak + 8, b"edts");
+        let elst = atom(edts + 8, b"elst");
+        assert!(atom(0, b"mdat") < moov);
+        assert_eq!((bytes[mvhd + 8], bytes[tkhd + 8]), (0, 0));
+        assert_eq!(&bytes[mvhd + 20..mvhd + 24], &1000_u32.to_be_bytes());
+        assert_eq!(&bytes[elst + 8..elst + 16], &1_u64.to_be_bytes());
+        for (pos, extra) in [
+            (moov, 12),
+            (trak, 12),
+            (edts, 12),
+            (elst, 12),
+            (mvhd + 24, 1000),
+            (tkhd + 28, 1000),
+            (elst + 12, 1),
+        ] {
+            let value = u32::from_be_bytes(bytes[pos..pos + 4].try_into()?);
+            bytes[pos..pos + 4].copy_from_slice(&(value + extra).to_be_bytes());
+        }
+        bytes.splice(
+            elst + 16..elst + 16,
+            [1000_i32, -1, 1 << 16]
+                .into_iter()
+                .flat_map(i32::to_be_bytes),
+        );
+        std::fs::write(source, bytes)?;
+        let (_, reason) = crate::ffprobe::probe_presentation(source)?;
+        assert_eq!(
+            reason.map(crate::ffprobe::presentation_code),
+            Some("video_offset")
+        );
+        Ok(())
+    }
+
+    fn check_hvc1_transport(container: &str, offset: bool) -> anyhow::Result<()> {
+        use crate::fast_img_store::{
+            FastImgAdmissionRoute, FastImgAdmissionSidecar, FastImgSourceAdmission,
+        };
         let dir = tempfile::tempdir()?;
         let source = dir.path().join("clip.jpg");
         let generated = std::process::Command::new("ffmpeg")
@@ -11061,39 +12469,48 @@ mod tests {
                 "1",
                 "-c:v",
                 "libx265",
+                "-tag:v",
+                "hvc1",
                 "-threads",
                 "1",
+                "-use_editlist",
+                "1",
+                "-movie_timescale",
+                "1000",
                 "-f",
-                "mov",
+                container,
                 "-y",
             ])
             .arg(&source)
-            .output();
-        let Ok(generated) = generated else {
-            eprintln!("ffmpeg unavailable; synthetic MOV test skipped");
-            return Ok(());
-        };
+            .output()?;
         assert!(
             generated.status.success(),
             "{}",
             String::from_utf8_lossy(&generated.stderr)
         );
+        if offset {
+            delay_test_movie(&source)?;
+        }
         let candidate = PhotosImportCandidate {
             rel_path: "clip.jpg".into(),
             path: source.clone(),
             album_name: "Synthetic".into(),
             blake3: crate::common_utils::calculate_blake3_hash(&source)?,
         };
-        let names = corrected_original_import_names(dir.path(), vec![&candidate.rel_path], "mov")?;
+        let names =
+            corrected_original_import_names(dir.path(), vec![&candidate.rel_path], container)?;
         let staging = tempfile::tempdir()?;
         let output = original_transport(
             &candidate,
             staging.path(),
             0,
             Some(&names["clip.jpg"]),
-            "mov",
+            container,
         )?;
-        assert_eq!(output.file_name().unwrap(), "clip.mov");
+        assert_eq!(
+            output.file_name().unwrap().to_str().unwrap(),
+            format!("clip.{container}")
+        );
         assert_eq!(std::fs::read(&source)?, std::fs::read(&output)?);
         let probe = FastImgLibraryAssetProbe {
             uuid: "UUID".into(),
@@ -11122,12 +12539,192 @@ mod tests {
         };
         verify(&candidate.blake3)?;
         assert!(verify(blake3::hash(b"different").to_hex().as_str()).is_err());
+        if offset {
+            assert!(require_safe_original_rewrite(&source).is_err());
+            assert!(
+                crate::image::vid_delivery::prepare_hvc1_mov(
+                    &source,
+                    &candidate.blake3,
+                    &staging.path().join("blocked.mov"),
+                    None
+                )?
+                .is_none()
+            );
+        } else if container == "mp4" && crate::ExiftoolBuilder::check_available() {
+            let mov = staging.path().join("normalized.mov");
+            let hash = crate::image::vid_delivery::prepare_hvc1_mov(
+                &source,
+                &candidate.blake3,
+                &mov,
+                None,
+            )?
+            .expect("ordinary synthetic hvc1 must be eligible for a stream copy");
+            let mut library = LibraryHandle {
+                imported_assets: vec![LibraryAssetRecord {
+                    rel_path: candidate.rel_path.clone(),
+                    blake3: hash.clone(),
+                    photos_uuid: Some(probe.uuid.clone()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            apply_tier2_enriched_delivery_proofs(
+                &mut library,
+                &BTreeMap::from([(
+                    candidate.rel_path.clone(),
+                    (candidate.blake3.clone(), hash, None),
+                )]),
+            )?;
+            let receipt = &library.imported_assets[0];
+            assert!(receipt.has_mov_stream_copy());
+            assert_eq!(receipt.blake3, candidate.blake3);
+            let check = |path: &Path| {
+                reverify_modern_lossy_static_photos_custody_with(
+                    Tier2CleanupMode::AppleVid,
+                    &library,
+                    &mut |_| {
+                        Ok(vec![FastImgLibraryAssetProbe {
+                            path: path.to_owned(),
+                            ..probe.clone()
+                        }])
+                    },
+                    &mut |_, _| Ok(false),
+                    &mut |_, _, _, _| {},
+                )
+            };
+            check(&mov)?;
+            assert!(check(&source).is_err());
+        }
+        if crate::ExiftoolBuilder::check_available() {
+            let xmp = dir.path().join("clip.xmp");
+            let packet = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" photoshop:DateCreated="2020-10-01T01:02:03+08:00"/></rdf:RDF></x:xmpmeta>"#;
+            std::fs::write(&xmp, packet)?;
+            let enriched = staging.path().join(format!("enriched.{container}"));
+            let digest = crate::common_utils::calculate_blake3_hash(&xmp)?;
+            let expected = crate::XmpMerger::write_mov_delivery(
+                &source,
+                &xmp,
+                &enriched,
+                &candidate.blake3,
+                &digest,
+            )?;
+            require_hvc1_video(&enriched)?;
+            let bytes = std::fs::read(&enriched)?;
+            assert!(bytes.starts_with(&std::fs::read(&source)?));
+            assert!(bytes.ends_with(packet));
+            assert_eq!(expected, blake3::hash(&bytes));
+            let handle = LibraryHandle {
+                imported_assets: vec![LibraryAssetRecord {
+                    rel_path: candidate.rel_path.clone(),
+                    blake3: candidate.blake3.clone(),
+                    photos_uuid: Some(probe.uuid.clone()),
+                    library_blake3: Some(expected.to_hex().to_string()),
+                    mov_stream_copy: false,
+                    xmp_sidecar_blake3: Some(digest.clone()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let verify_enriched = |path: &std::path::Path| {
+                reverify_modern_lossy_static_photos_custody_with(
+                    Tier2CleanupMode::AppleVid,
+                    &handle,
+                    &mut |_| {
+                        Ok(vec![FastImgLibraryAssetProbe {
+                            path: path.to_owned(),
+                            ..probe.clone()
+                        }])
+                    },
+                    &mut |_, _| Ok(false),
+                    &mut |_, _, _, _| {},
+                )
+            };
+            verify_enriched(&enriched)?;
+            assert!(verify_enriched(&source).is_err());
+            if offset {
+                let mut stale = handle.imported_assets[0].clone();
+                stale.library_blake3 = Some(blake3::hash(b"wrong movie").to_hex().to_string());
+                assert!(verify_tier2_rewrite(&source, &stale).is_err());
+                let cleanup = || {
+                    delete_verified_modern_lossy_static_sources_with(
+                        dir.path(),
+                        &handle,
+                        &mut Vec::new(),
+                        None,
+                        |_, _| verify_enriched(&enriched),
+                    )
+                };
+                std::fs::write(&xmp, b"changed")?;
+                assert!(cleanup().is_err());
+                assert!(source.exists() && xmp.exists());
+                std::fs::write(&xmp, packet)?;
+                assert_eq!(cleanup()?, (1, 0));
+                assert!(!source.exists() && !xmp.exists());
+                assert_eq!(std::fs::read(enriched)?, bytes);
+                return Ok(());
+            }
+            if container == "mp4" {
+                let remux = staging.path().join("normalized.mov");
+                let with_sidecar = staging.path().join("normalized-xmp.mov");
+                crate::XmpMerger::write_mov_delivery(
+                    &remux,
+                    &xmp,
+                    &with_sidecar,
+                    &crate::common_utils::calculate_blake3_hash(&remux)?,
+                    &digest,
+                )?;
+                crate::image::vid_delivery::reverify_mov(&source, &with_sidecar)?;
+            }
+            let mut entry = FastImgSourceAdmission {
+                source_blake3: candidate.blake3.clone(),
+                route: FastImgAdmissionRoute::Original,
+                xmp: Some(FastImgAdmissionSidecar::Present {
+                    relative_path: "clip.xmp".into(),
+                    blake3: digest.clone(),
+                }),
+                aae: Some(FastImgAdmissionSidecar::Absent),
+            };
+            for mode in [
+                crate::delivery_codec_strategy::FastVidOriginal::HevcMov,
+                crate::delivery_codec_strategy::FastVidOriginal::AppleVid,
+            ] {
+                assert!(entry.matches_fast_vid_receipt(mode, &handle.imported_assets[0]));
+            }
+            entry.xmp = Some(FastImgAdmissionSidecar::Absent);
+            assert!(!entry.matches_fast_vid_receipt(
+                crate::delivery_codec_strategy::FastVidOriginal::HevcMov,
+                &handle.imported_assets[0]
+            ));
+            let duplicate = staging.path().join(format!("duplicate.{container}"));
+            assert!(
+                crate::XmpMerger::write_mov_delivery(
+                    &enriched,
+                    &xmp,
+                    &duplicate,
+                    &crate::common_utils::calculate_blake3_hash(&enriched)?,
+                    &digest
+                )
+                .is_err()
+            );
+            assert!(!duplicate.exists());
+            assert!(
+                crate::XmpMerger::write_mov_delivery(
+                    &source,
+                    &xmp,
+                    &duplicate,
+                    &candidate.blake3,
+                    "stale"
+                )
+                .is_err()
+            );
+            assert!(!duplicate.exists());
+        }
         #[cfg(target_os = "macos")]
         {
             let library = dir.path().join("Synthetic.photoslibrary");
             let originals = library.join("originals/00");
             std::fs::create_dir_all(&originals)?;
-            let managed = originals.join("clip.mov");
+            let managed = originals.join(format!("clip.{container}"));
             std::fs::copy(&source, &managed)?;
             let mark = b"0081;61ee20ff;SyntheticMOV;";
             xattr::set(&source, "com.apple.quarantine", mark)?;
@@ -11146,7 +12743,14 @@ mod tests {
         }
         std::fs::write(&source, b"changed")?;
         assert!(
-            original_transport(&candidate, staging.path(), 1, Some("clip.mov"), "mov").is_err()
+            original_transport(
+                &candidate,
+                staging.path(),
+                1,
+                Some(&names["clip.jpg"]),
+                container
+            )
+            .is_err()
         );
         Ok(())
     }
@@ -11370,6 +12974,7 @@ mod tests {
             library_blake3: None,
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: None,
         };
         apply_tier2_library_assets_to_marker(
@@ -11403,6 +13008,29 @@ mod tests {
         Ok(())
     }
 
+    fn synthetic_webp() -> Vec<u8> {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(4, 4)
+            .write_to(&mut cursor, image::ImageFormat::WebP)
+            .expect("encode synthetic WebP");
+        cursor.into_inner()
+    }
+
+    fn synthetic_webp_with_xmp(packet: &[u8]) -> Vec<u8> {
+        let mut bytes = synthetic_webp();
+        // Declare the XMP feature and the 4x4 canvas before the existing VP8L image.
+        bytes.splice(12..12, *b"VP8X\x0a\0\0\0\x02\0\0\0\x03\0\0\x03\0\0");
+        bytes.extend_from_slice(b"XMP ");
+        bytes.extend_from_slice(&u32::try_from(packet.len()).unwrap().to_le_bytes());
+        bytes.extend_from_slice(packet);
+        if bytes.len() % 2 != 0 {
+            bytes.push(0);
+        }
+        let size = u32::try_from(bytes.len() - 8).unwrap();
+        bytes[4..8].copy_from_slice(&size.to_le_bytes());
+        bytes
+    }
+
     #[test]
     fn generic_media_import_handle_records_library_blake3_after_pixel_proof() -> Result<()> {
         let temp_dir = tempfile::TempDir::new().unwrap();
@@ -11415,8 +13043,12 @@ mod tests {
                 .expect("test Photos asset path has parent"),
         )
         .unwrap();
-        std::fs::write(&out, b"RIFF\x08\x00\x00\x00WEBPsource")?;
-        std::fs::write(&photos_asset, b"RIFF\x08\x00\x00\x00WEBPlibrary")?;
+        let mut bytes = synthetic_webp();
+        std::fs::write(&out, &bytes)?;
+        bytes.extend_from_slice(b"JUNK\x04\0\0\0test");
+        let size = u32::try_from(bytes.len() - 8).expect("small fixture");
+        bytes[4..8].copy_from_slice(&size.to_le_bytes());
+        std::fs::write(&photos_asset, bytes)?;
         let out_hash = crate::common_utils::calculate_blake3_hash(&out)?;
         let library_hash = crate::common_utils::calculate_blake3_hash(&photos_asset)?;
         let candidates = vec![PhotosImportCandidate {
@@ -11489,6 +13121,7 @@ mod tests {
                 None,
                 Some(SavedPhotosVerification {
                     assets: saved,
+                    cleanup_source: None,
                     on_verified: &mut |count| verified.push(count),
                 }),
                 |_, _, _, _| panic!("fresh custody cannot replace previously recorded bytes"),
@@ -11592,7 +13225,7 @@ mod tests {
                 (
                     original_source_hash.clone(),
                     candidates[1].blake3.clone(),
-                    "sidecar-hash".into(),
+                    Some("sidecar-hash".into()),
                 ),
             )]);
             let mut calls = Vec::new();
@@ -11903,7 +13536,7 @@ mod tests {
             (
                 source_hash.clone(),
                 candidate.blake3.clone(),
-                blake3::hash(b"synthetic XMP").to_hex().to_string(),
+                Some(blake3::hash(b"synthetic XMP").to_hex().to_string()),
             ),
         )]);
         let working_copy = marker.working_copy.clone();
@@ -12488,7 +14121,7 @@ mod tests {
         handle: &LibraryHandle,
         targets: &BTreeSet<PathBuf>,
         probes: &[FastImgLibraryAssetProbe],
-    ) -> Result<()> {
+    ) -> Result<Option<FinalInputObservation>> {
         reverify_modern_lossy_static_photos_custody_with(
             Tier2CleanupMode::Original,
             handle,
@@ -12528,12 +14161,13 @@ mod tests {
         let other_mark = b"0083;6af525b4;Browser;download";
         let gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x01\x04\x00;";
         let opaque = b"\xffopaque;synthetic";
-        let fixtures: [(&str, &Path, &[u8], &[u8]); 5] = [
+        let fixtures: [(&str, &Path, &[u8], &[u8]); 6] = [
             ("good.gif", &originals, gif, opaque),
             ("normalized.gif", &originals, gif, photos_mark),
             ("browser.gif", &originals, gif, other_mark),
             ("outside.gif", &root, gif, photos_mark),
             ("fake.gif", &originals, b"GIF89a", photos_mark),
+            ("anonymous.gif", &originals, gif, photos_mark),
         ];
         let mut probes = Vec::new();
         for (name, parent, bytes, mark) in fixtures {
@@ -12558,11 +14192,12 @@ mod tests {
         }
         xattr::set(src.join("good.gif"), key, opaque)?;
         xattr::set(src.join("normalized.gif"), key, other_mark)?;
+        xattr::set(src.join("anonymous.gif"), key, b"0081;00000000;;")?;
         let refreshed = refresh_tier2_quarantine_receipts_with(&mut marker, &library, |ids| {
             assert_eq!(ids.len(), probes.len());
             Ok(probes.clone())
         })?;
-        assert_eq!(refreshed, 2);
+        assert_eq!(refreshed, 3);
         for (asset, expected_source, expected_target) in [
             (&marker.tier2_imported_assets[0], opaque.as_slice(), None),
             (
@@ -12593,7 +14228,10 @@ mod tests {
         for asset in &marker.tier2_imported_assets {
             assert_eq!(
                 asset.quarantined,
-                !matches!(asset.rel_path.as_str(), "good.gif" | "normalized.gif")
+                !matches!(
+                    asset.rel_path.as_str(),
+                    "good.gif" | "normalized.gif" | "anonymous.gif"
+                )
             );
         }
         assert!(
@@ -12624,15 +14262,35 @@ mod tests {
             Some(&mut journal),
             |eligible, targets| reverify_synthetic_photos_custody(eligible, targets, &probes),
         )?;
-        assert_eq!(counts, (2, 0));
-        assert_eq!(removed, [src.join("good.gif"), src.join("normalized.gif")]);
+        assert_eq!(counts, (3, 0));
+        let mut checks = Vec::new();
+        let replay = delete_verified_modern_lossy_static_sources_with(
+            &src,
+            &handle,
+            &mut removed,
+            Some(&mut journal),
+            |eligible, targets| {
+                checks.push(eligible.imported_assets.len());
+                reverify_synthetic_photos_custody(eligible, targets, &probes)
+            },
+        )?;
+        assert_eq!(replay, (0, 3));
+        assert_eq!(checks, [3]);
+        assert_eq!(
+            removed,
+            [
+                src.join("good.gif"),
+                src.join("normalized.gif"),
+                src.join("anonymous.gif")
+            ]
+        );
         assert_eq!(
             crate::fast_img_store::count_recorded_tier2_unlinks(&marker)?,
-            2
+            3
         );
         for (name, parent, bytes, mark) in fixtures {
             let source = src.join(name);
-            if matches!(name, "good.gif" | "normalized.gif") {
+            if matches!(name, "good.gif" | "normalized.gif" | "anonymous.gif") {
                 assert!(!source.try_exists()?);
             } else {
                 assert_eq!(std::fs::read(source)?, bytes);
@@ -12688,6 +14346,19 @@ mod tests {
             (download.as_slice(), Some(photos.as_slice()), true),
             (opaque.as_slice(), Some(opaque.as_slice()), true),
             (opaque.as_slice(), Some(photos.as_slice()), false),
+            (b"0081;00000000;;".as_slice(), Some(photos.as_slice()), true),
+            (b"0081;00000000;;".as_slice(), Some(other.as_slice()), false),
+            (b"0081;00000000;;".as_slice(), None, false),
+            (
+                b"0081;00000000;;event".as_slice(),
+                Some(photos.as_slice()),
+                false,
+            ),
+            (
+                b"0082;00000000;;".as_slice(),
+                Some(photos.as_slice()),
+                false,
+            ),
             (download.as_slice(), Some(other.as_slice()), false),
             (download.as_slice(), None, false),
             (&[][..], Some(&[][..]), false),
@@ -12851,9 +14522,23 @@ mod tests {
     #[test]
     #[cfg(target_os = "macos")]
     fn gif_xmp_cleanup_requires_current_sidecar_and_delivered_photos_bytes() -> anyhow::Result<()> {
+        use md5::{Digest, Md5};
         if !crate::ExiftoolBuilder::check_available() {
             return Ok(());
         }
+        let gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00;";
+        check_gif_xmp_cleanup(gif)?;
+        let mut animated = [
+            &gif[..gif.len() - 1],
+            b",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00;",
+        ]
+        .concat();
+        animated.extend_from_slice(&Md5::digest(&animated));
+        check_gif_xmp_cleanup(&animated)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn check_gif_xmp_cleanup(gif: &[u8]) -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
         let input = root.join("input");
@@ -12864,7 +14549,6 @@ mod tests {
         let source = input.join("clip.unknown");
         let sidecar = input.join("clip.unknown.xmp");
         let original = originals.join("clip.gif");
-        let gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00;";
         let packet = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="4"/></rdf:RDF></x:xmpmeta>"#;
         std::fs::write(&source, gif)?;
         std::fs::write(&sidecar, packet)?;
@@ -12886,6 +14570,7 @@ mod tests {
                 rel_path: "clip.unknown".into(),
                 photos_uuid: Some("synthetic".into()),
                 blake3: source_hash,
+                mov_stream_copy: false,
                 xmp_sidecar_blake3: Some(sidecar_hash),
                 library_blake3: Some(blake3::hash(&delivered).to_hex().to_string()),
                 sync_status: "photos_local".into(),
@@ -12936,9 +14621,10 @@ mod tests {
         let xmp = input.join("photo.xmp");
         let staged = root.path().join("submitted.webp");
         let original = originals.join("photo.webp");
-        let raw = b"RIFF\x00\x00\x00\x00WEBPsynthetic";
+        let webp = synthetic_webp();
+        let raw = webp.as_slice();
         let packet = b"<x:xmpmeta/>";
-        let delivered = [raw.as_slice(), packet.as_slice()].concat();
+        let delivered = synthetic_webp_with_xmp(packet);
         std::fs::write(&source, raw)?;
         std::fs::write(&xmp, packet)?;
         std::fs::write(&staged, &delivered)?;
@@ -12965,6 +14651,7 @@ mod tests {
             blake3: blake3::hash(raw).to_hex().to_string(),
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: Some(blake3::hash(packet).to_hex().to_string()),
             library_blake3: Some(digest),
             quarantined: blocked,
@@ -13026,11 +14713,28 @@ mod tests {
         );
         xattr::remove(&original, key)?;
         let targets = tier2_cleanup_targets(std::slice::from_ref(&source))?;
+        let observed = FinalInputObservation::capture(&original)?;
         let changed = safe_delete_modern_lossy_static_source_after_reverify_observed(
             &source,
             &receipt,
             &mut removed,
             &targets,
+            Some(&observed),
+            &mut |event, kind, _, _| {
+                if (event, kind) == (SourceUnlinkEvent::Ready, SourceUnlinkKind::Media) {
+                    std::fs::write(&original, raw)?;
+                }
+                Ok(())
+            },
+        );
+        assert!(changed.is_err() && removed.is_empty() && source.is_file() && xmp.is_file());
+        std::fs::write(&original, &delivered)?;
+        let changed = safe_delete_modern_lossy_static_source_after_reverify_observed(
+            &source,
+            &receipt,
+            &mut removed,
+            &targets,
+            None,
             &mut |event, kind, path, _| {
                 if (event, kind) == (SourceUnlinkEvent::Ready, SourceUnlinkKind::Media) {
                     xattr::set(path, key, b"0083;6af525b5;Browser;new-event")?;
@@ -13063,18 +14767,23 @@ mod tests {
         let provenance = b"0082;6af525b4;Photos;";
         let download = b"0083;6af525b4;Browser;download-event";
         let mut probes = Vec::new();
+        let webp = synthetic_webp();
+        // Distinct stems give each enriched original its own XMP companion.
         for (name, header) in [
             (
                 "recover.heic",
                 b"\x00\x00\x00\x10ftypheic\x00\x00\x00\x00".as_slice(),
             ),
-            ("recover.webp", b"RIFF\x00\x00\x00\x00WEBP"),
-            ("recover.avif", b"\x00\x00\x00\x10ftypavif\x00\x00\x00\x00"),
-            ("active.webp", b"RIFF\x00\x00\x00\x00WEBP"),
-            ("marked-input.webp", b"RIFF\x00\x00\x00\x00WEBP"),
-            ("drifted-xmp.webp", b"RIFF\x00\x00\x00\x00WEBP"),
-            ("changed-bytes.webp", b"RIFF\x00\x00\x00\x00WEBP"),
-            ("out-of-library.webp", b"RIFF\x00\x00\x00\x00WEBP"),
+            ("recover-webp.webp", webp.as_slice()),
+            (
+                "recover-avif.avif",
+                b"\x00\x00\x00\x10ftypavif\x00\x00\x00\x00",
+            ),
+            ("active.webp", webp.as_slice()),
+            ("marked-input.webp", webp.as_slice()),
+            ("drifted-xmp.webp", webp.as_slice()),
+            ("changed-bytes.webp", webp.as_slice()),
+            ("out-of-library.webp", webp.as_slice()),
         ] {
             let source = input.join(name);
             let original = if name.starts_with("out-of-library") {
@@ -13129,6 +14838,7 @@ mod tests {
                 library_blake3: Some(delivered_hash),
                 gif_source_quarantine_blake3: None,
                 gif_photos_quarantine_blake3: None,
+                mov_stream_copy: false,
                 xmp_sidecar_blake3: Some(blake3::hash(xmp).to_hex().to_string()),
                 quarantined: true,
                 sync_status: "local".into(),
@@ -13604,6 +15314,65 @@ on mfbUniqueAlbumMatch({selector}
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn photos_manifest_id_resolution_never_falls_back_to_a_name() {
+        let (_, resolver) = FAST_IMG_PHOTOS_IMPORT_APPLESCRIPT
+            .split_once("on mfbResolveManifestAlbums(")
+            .unwrap();
+        let (resolver, _) = resolver.split_once("end mfbResolveManifestAlbums").unwrap();
+        // Replace the unused name-mode Photos tell so this test never opens Photos.
+        let resolver = resolver.replace(
+            "tell application \"Photos\" to set targetAlbumId to id of targetAlbum as text",
+            "set targetAlbumId to my syntheticId(targetAlbum)",
+        );
+        let script = format!(
+            r#"
+on run
+    set targets to my mfbResolveManifestAlbums({{"/a", "id-one", "/b", "id-one", "/c", "id-two"}}, true, true)
+    if targets is not {{{{"object-id-one", "id-one"}}, {{"object-id-one", "id-one"}}, {{"object-id-two", "id-two"}}}} then error "wrong ID target"
+    try
+        my mfbResolveManifestAlbums({{"/a", "missing"}}, true, true)
+    on error detail
+        if detail is "missing ID" then return
+        error detail
+    end try
+    error "missing ID accepted"
+end run
+on mfbResolveManifestAlbums({resolver}end mfbResolveManifestAlbums
+on mfbResolveAlbumById(albumIdentifier)
+    if albumIdentifier is "missing" then error "missing ID"
+    return {{"object-" & albumIdentifier, albumIdentifier}}
+end mfbResolveAlbumById
+on mfbResolveAlbum(pathItems, createMissing)
+    error "ID mode fell back to a name"
+end mfbResolveAlbum
+on mfbAlbumPathItems(albumName)
+    error "ID mode parsed a name"
+end mfbAlbumPathItems
+on syntheticId(targetAlbum)
+    error "unexpected name target"
+end syntheticId
+"#
+        );
+        let result = std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", &script])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let (_, by_id) = FAST_IMG_PHOTOS_IMPORT_APPLESCRIPT
+            .split_once("on mfbResolveAlbumById(")
+            .unwrap();
+        let (by_id, _) = by_id.split_once("end mfbResolveAlbumById").unwrap();
+        assert!(by_id.contains("album id albumIdentifier"));
+        assert!(!by_id.contains("mfbResolveAlbum("));
+        assert!(!by_id.contains("on error"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn photos_album_traversal_retains_scoped_parents_without_accessing_photos() {
         let (_, walker) = FAST_IMG_PHOTOS_IMPORT_APPLESCRIPT
             .split_once("on mfbResolveAlbum(")
@@ -13706,7 +15475,12 @@ end mfbResolveAlbumComponent
         let (preflight, import) = FAST_IMG_PHOTOS_IMPORT_APPLESCRIPT
             .split_once("set importedIds to {}")
             .unwrap();
-        assert!(preflight.contains("mfbResolveManifestAlbums(manifestLines, createMissing)"));
+        assert!(
+            preflight
+                .contains("mfbResolveManifestAlbums(manifestLines, createMissing, resolveById)")
+        );
+        assert!(preflight.contains("MFB_PHOTOS_UNAVAILABLE_BEFORE_MEDIA_SUBMISSION"));
+        assert!(!import.contains("MFB_PHOTOS_UNAVAILABLE_BEFORE_MEDIA_SUBMISSION"));
         assert!(import.contains("targetAlbumId is not currentAlbumId"));
         assert!(import.contains("import fileList into targetAlbum"));
         assert!(preflight.contains("set end of resultIds to targetAlbumId"));
@@ -13726,10 +15500,43 @@ end mfbResolveAlbumComponent
     }
 
     #[test]
+    fn only_exact_applescript_reports_prove_a_media_request_was_not_sent() {
+        for message in [
+            "MFB_APPLEEVENT_DENIED_BEFORE_MEDIA_SUBMISSION (-1743)",
+            "MFB_PHOTOS_UNAVAILABLE_BEFORE_MEDIA_SUBMISSION (-600)",
+        ] {
+            let report = format!("1925:1931: execution error: {message}\n");
+            assert!(photos_applescript_reported_unsent(&report));
+            assert!(!photos_applescript_reported_unsent(&format!(
+                "filename {report}"
+            )));
+            assert!(!photos_applescript_reported_unsent(&format!(
+                "10:20: execution error: {report}"
+            )));
+            assert!(!photos_applescript_reported_unsent(&format!(
+                "additional failure\n{report}"
+            )));
+        }
+        assert!(!photos_applescript_reported_unsent(
+            "1925:1931: execution error: Application isn't running. (-600)"
+        ));
+    }
+
+    #[test]
     fn only_media_submission_waits_between_applescript_chunks() {
         assert!(pause_between_photos_chunks("import", 1, 2));
         assert!(!pause_between_photos_chunks("import", 2, 2));
-        for operation in ["prepare_albums", "reconcile", "reconcile_all"] {
+        assert!(pause_between_photos_chunks("import_by_id", 1, 2));
+        assert!(!pause_between_photos_chunks("import_by_id", 2, 2));
+        for operation in [
+            "prepare_albums",
+            "prepare_albums_by_id",
+            "lookup_album_ids",
+            "reconcile",
+            "reconcile_all",
+            "reconcile_by_id",
+            "reconcile_all_by_id",
+        ] {
             assert!(!pause_between_photos_chunks(operation, 1, 2));
         }
     }
@@ -13784,6 +15591,7 @@ end mfbResolveAlbumComponent
             library_blake3: None,
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: None,
         });
         marker.blake3_log.insert(
@@ -14014,6 +15822,7 @@ end mfbResolveAlbumComponent
             library_blake3: None,
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: None,
         });
         let mut is_quarantined = |_path: &Path| Ok(false);
@@ -14052,6 +15861,7 @@ end mfbResolveAlbumComponent
             library_blake3: None,
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: None,
         };
         assert!(
@@ -14397,8 +16207,50 @@ end mfbResolveAlbumComponent
                 assert_eq!(target, Some(library.as_path()));
                 Ok(BTreeSet::from([database]))
             })?,
-            Some(library)
+            Some(library.clone())
         );
+        let other = root.path().join("Other.photoslibrary");
+        std::fs::create_dir_all(other.join("database"))?;
+        std::fs::write(other.join("database/Photos.sqlite"), b"synthetic database")?;
+        unsafe { std::env::set_var("MFB_PHOTOS_LIBRARY_PATH", &other) };
+        let mismatch = checkpoint_photos_library_with(&marker, |_| {
+            panic!("mismatch must fail before discovery")
+        });
+        unsafe { std::env::remove_var("MFB_PHOTOS_LIBRARY_PATH") };
+        assert!(
+            mismatch
+                .unwrap_err()
+                .to_string()
+                .contains("binding mismatch")
+        );
+        assert_eq!(marker.photos_library_path, Some(library));
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn photos_package_binding_allows_database_rotation_and_refuses_same_path_replacement()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let library = root.path().canonicalize()?.join("Synthetic.photoslibrary");
+        let database = library.join("database/Photos.sqlite");
+        std::fs::create_dir_all(database.parent().unwrap())?;
+        std::fs::write(&database, b"synthetic database")?;
+        let mut marker =
+            WorkingCopyMarker::new(root.path().join("source"), root.path().join("output"), 0);
+        bind_photos_library_proof(&mut marker, Some(&library))?;
+        assert!(marker.photos_package_binding.is_some());
+        let restored: WorkingCopyMarker =
+            serde_json::from_slice(&serde_json::to_vec(&marker).unwrap()).unwrap();
+        std::fs::rename(&database, database.with_extension("old"))?;
+        std::fs::write(&database, b"rotated")?;
+        check_photos_package(&restored)?;
+        std::fs::rename(&library, root.path().join("old.photoslibrary"))?;
+        std::fs::create_dir_all(database.parent().unwrap())?;
+        std::fs::write(&database, b"rotated")?;
+        assert!(check_photos_package(&restored).is_err());
+        assert!(bind_photos_library_proof(&mut marker, Some(&library)).is_err());
+        assert_eq!(marker, restored);
         Ok(())
     }
 
@@ -14410,6 +16262,7 @@ end mfbResolveAlbumComponent
         }
         let root = tempfile::tempdir()?;
         let selected = root.path().join("Synthetic.photoslibrary");
+        std::fs::create_dir(&selected)?;
         let mut marker =
             WorkingCopyMarker::new(root.path().join("source"), root.path().join("output"), 0);
         for (assets, name) in [
@@ -14551,6 +16404,7 @@ end mfbResolveAlbumComponent
             ..Default::default()
         });
         let selected = temp.path().join("Selected.photoslibrary");
+        std::fs::create_dir(&selected)?;
         let before = marker.clone();
         for failure in ["primary-proof", "tier2-proof", "write"] {
             let mut primary_queries = 0;
@@ -14684,6 +16538,7 @@ end mfbResolveAlbumComponent
                 library_blake3: None,
                 gif_source_quarantine_blake3: None,
                 gif_photos_quarantine_blake3: None,
+                mov_stream_copy: false,
                 xmp_sidecar_blake3: None,
             });
         }
@@ -14716,6 +16571,184 @@ end mfbResolveAlbumComponent
             .blake3_log
             .insert("duplicate-source.jpg".into(), duplicate);
         assert!(apply_library_assets_to_marker(&mut marker, &library).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn gif_recovery_submits_the_verified_copy_once_and_rechecks_library_bytes() -> anyhow::Result<()>
+    {
+        check_repaired_media_submission(false)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires FFmpeg with libx265, aac_fixed and AudioToolbox"]
+    fn aac_recovery_submits_the_verified_copy_once_and_rechecks_library_bytes() -> anyhow::Result<()>
+    {
+        check_repaired_media_submission(true)
+    }
+
+    fn check_repaired_media_submission(aac: bool) -> anyhow::Result<()> {
+        use crate::advanced_photos::SourceSnapshot;
+        use crate::common_utils::EnvGuard;
+        use crate::gif_recovery::Destination;
+        use std::fs;
+        if crate::common_utils::isolated_test_process() {
+            return Ok(());
+        }
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let _home = EnvGuard::set(crate::constants::ENV_MFB_HOME_ROOT, root.to_str().unwrap());
+        let _repair = EnvGuard::set("PEMIA_ADVANCED_VID_REPAIR", "1");
+        let source = root.join("source");
+        let output = root.join("work");
+        let asset = root
+            .join("Synthetic.photoslibrary/originals/A/asset")
+            .with_extension(if aac { "mp4" } else { "gif" });
+        fs::create_dir_all(asset.parent().unwrap())?;
+        fs::create_dir(&source)?;
+        fs::create_dir(&output)?;
+        let input = source.join("clip.mp4");
+        if aac {
+            #[cfg(target_os = "macos")]
+            crate::aac_recovery::write_test_movie(&input)?;
+        } else {
+            fs::write(&input, b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0,\0\0\0\0\x01\0\x01\0\0\x02\x01\x0c\0;")?;
+        }
+        let bytes = fs::read(&input)?;
+        // Use a local checkpoint so this test never discovers or opens the user's library.
+        crate::advanced_local_delete::open(&source, &output, &source, true)?;
+        let snapshot = SourceSnapshot::for_repair(&input, &source, &output, "repair", false)?;
+        let file = crate::batch::DiscoveredSource::from_metadata(&input, &fs::metadata(&input)?)?;
+        let relative = Path::new("clip.mp4");
+        let (repaired, _) = if aac {
+            crate::aac_recovery::recover(&file, &output, relative, Destination::Photos)
+        } else {
+            Destination::Local.recover(&file, &output, relative)
+        }
+        .map_err(anyhow::Error::msg)?;
+        snapshot.record(&repaired)?;
+        let mut marker = crate::pipeline::verification::read_marker(&output)?;
+        let plan = photos_import_checkpoint_plan(&marker, |_| Ok(false))?;
+        let mut query = |ids: &[String]| -> Result<Vec<FastImgLibraryAssetProbe>> {
+            assert_eq!(ids, ["SYNTHETIC"]);
+            Ok(vec![FastImgLibraryAssetProbe {
+                uuid: ids[0].clone(),
+                path: asset.clone(),
+                iscloudasset: false,
+                incloud: Some(false),
+                ismissing: false,
+            }])
+        };
+        let mut sends = 0;
+        let result = import_marker_outputs_with_photos_checkpoint_with(
+            &mut marker,
+            plan,
+            false,
+            0,
+            &mut query,
+            &mut |_| Ok(false),
+            &mut |_| panic!("unexpected reconciliation"),
+            &mut |_| panic!("unexpected warmup"),
+            &mut |entries: &[(PathBuf, String)], before_spawn: &mut dyn FnMut() -> Result<()>| {
+                before_spawn()?;
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].0, repaired);
+                fs::copy(&repaired, &asset)?;
+                sends += 1;
+                Ok("SYNTHETIC\n".into())
+            },
+            None,
+        )?;
+        assert_eq!((sends, result.imported_assets.len()), (1, 1));
+        #[cfg(target_os = "macos")]
+        {
+            let key = "com.apple.quarantine";
+            let blocked = || {
+                managed_photos_quarantine(
+                    &asset,
+                    &root.join("Synthetic.photoslibrary"),
+                    ManagedOriginalKind::ConvertedOutput,
+                    &result.imported_assets[0].blake3,
+                )
+            };
+            xattr::set(&asset, key, b"0082;6af525b4;Photos;")?;
+            assert!(!blocked()?);
+            xattr::set(&asset, key, b"0082;6af525b4;Other;")?;
+            assert!(blocked()?);
+            xattr::remove(&asset, key)?;
+        }
+        let saved = crate::pipeline::verification::read_marker(&output)?;
+        let resume = photos_import_checkpoint_plan(&saved, |_| Ok(false))?;
+        assert!(resume.pending_entries.is_empty());
+        assert_eq!(resume.proven_assets.len(), 1);
+        reverify_checkpointed_photos_assets(
+            &saved,
+            &resume.proven_assets,
+            &mut query,
+            &mut |_| Ok(false),
+        )?;
+        let library = root.join("Synthetic.photoslibrary");
+        let candidates = build_fast_img_output_import_candidates(&saved)?;
+        let pairs = photos_import_report_pairs_from_persisted_assets(&resume.proven_assets)?;
+        let verify = |path: &Path, cleanup_source: Option<&Path>| {
+            library_handle_from_media_output_probes_with_pixel_verifier(
+                &candidates,
+                &pairs,
+                |ids| {
+                    let mut probes = query(ids)?;
+                    probes[0].path = path.to_owned();
+                    Ok(probes)
+                },
+                |_| Ok(false),
+                Some((&library, ManagedOriginalKind::ConvertedOutput)),
+                Some(SavedPhotosVerification {
+                    assets: &resume.proven_assets,
+                    cleanup_source,
+                    on_verified: &mut |_| {},
+                }),
+                |_, _, _, _| panic!("repaired video requires exact bytes"),
+            )
+        };
+        verify(&asset, Some(&input))?;
+        verify(&repaired, None)?;
+        let referenced = verify(&repaired, Some(&input)).unwrap_err().to_string();
+        assert!(referenced.contains("independent managed original"));
+        #[cfg(unix)]
+        {
+            std::fs::hard_link(&asset, library.join("originals/duplicate"))?;
+            verify(&asset, Some(&input))?;
+            for (name, original) in [("work", &repaired), ("source", &input)] {
+                let alias = library.join("originals").join(name);
+                std::fs::hard_link(original, &alias)?;
+                assert!(
+                    verify(&alias, Some(&input))
+                        .unwrap_err()
+                        .to_string()
+                        .contains("independent managed original")
+                );
+            }
+            let redirected = library.join("originals/redirected");
+            std::os::unix::fs::symlink(&output, &redirected)?;
+            assert!(
+                verify(
+                    &redirected.join(repaired.file_name().unwrap()),
+                    Some(&input)
+                )
+                .is_err()
+            );
+        }
+        fs::write(&asset, b"changed")?;
+        assert!(
+            reverify_checkpointed_photos_assets(
+                &saved,
+                &resume.proven_assets,
+                &mut query,
+                &mut |_| Ok(false)
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&input)?, bytes);
         Ok(())
     }
 
@@ -14785,7 +16818,7 @@ end mfbResolveAlbumComponent
                     reserved_counts.push(saved.photos_submission_history().unwrap().intents.len());
                     if fail_second_send && sends == 2 {
                         return Err(ImgQualityError::Other(
-                            PhotosAppleEventDenied(ImgQualityError::AnalysisError(
+                            PhotosMediaNotSent(ImgQualityError::AnalysisError(
                                 "AppleEvents denied (-1743)".into(),
                             ))
                             .into(),
@@ -14797,16 +16830,44 @@ end mfbResolveAlbumComponent
                 None,
             );
             if fail_second_send {
-                assert!(
-                    result
-                        .unwrap_err()
-                        .to_string()
-                        .contains("AppleEvents denied (-1743)")
-                );
+                let detail = result.unwrap_err().to_string();
+                assert!(detail.contains("AppleEvents denied (-1743)"), "{detail}");
                 assert_eq!(marker.photos_imported_assets.len(), 1);
                 let armed = crate::fast_img_store::uncertain_photos_intents(&marker)?;
                 assert_eq!(armed.len(), 1, "typed denial releases only its own request");
                 assert_eq!(armed[0].source_rel, "a.jpg");
+                let saved = crate::pipeline::verification::read_marker(&output)?;
+                let history = saved.photos_submission_history().unwrap();
+                let mut pending =
+                    photos_import_checkpoint_plan(&saved, |_| Ok(false))?.pending_entries;
+                assert_eq!(pending.len(), 1);
+                assert!(submission_checkpoint::resume_lookup_entries(&saved, &pending).is_empty());
+                let mut mixed = saved.clone();
+                let mut possible = history.intents[1].clone();
+                possible.backend =
+                    crate::pipeline::verification::PhotosSubmissionBackend::Applescript {
+                        request_id: "possible-later-send".into(),
+                    };
+                mixed
+                    .record_photos_submissions(&[possible])
+                    .map_err(ImgQualityError::AnalysisError)?;
+                assert_eq!(
+                    submission_checkpoint::resume_lookup_entries(&mixed, &pending).len(),
+                    1
+                );
+                pending[0].album_name.push_str("-changed");
+                assert_eq!(
+                    submission_checkpoint::resume_lookup_entries(&saved, &pending).len(),
+                    1
+                );
+                assert_eq!(
+                    history.confirmed_unsent.iter().copied().collect::<Vec<_>>(),
+                    [1]
+                );
+                assert!(
+                    crate::fast_img_store::arm_photos_submission(&saved, &history.intents[1])
+                        .is_err()
+                );
             } else {
                 let handle = result?;
                 assert_eq!(handle.imported_assets.len(), 2);
@@ -16185,34 +18246,147 @@ end mfbResolveAlbumComponent
         );
         let output_paths = fast_img_marker_output_paths(&marker)?;
         let mut imported_uuid = None;
-        if std::env::var("MFB_LIVE_PHOTOS_SMOKE_NATIVE_FAILURE").as_deref() == Ok("1") {
+        let mut timeout_uuid = None;
+        let failure = std::env::var("MFB_LIVE_PHOTOS_SMOKE_NATIVE_FAILURE").ok();
+        if matches!(
+            failure.as_deref(),
+            Some("1" | "prefetch" | "between-batches" | "timeout")
+        ) {
             anyhow::ensure!(
                 std::env::var("MFB_PHOTOS_IMPORT_BACKEND").as_deref() == Ok("photokit"),
                 "native failure injection requires explicit photokit backend"
             );
             let mut config = crate::runtime_config::load(None, true)?.config;
             config.photos.native_batch_size = 1;
-            config.photos.verification_batch_size = 1;
+            config.photos.verification_batch_size = if failure.as_deref() == Some("between-batches")
+            {
+                2
+            } else {
+                1
+            };
             config.photos.adaptive_batching = false;
             crate::runtime_config::install(config)?;
+            let timed_out = failure.as_deref() == Some("timeout");
+            crate::image::photos_native::SHORTEN_NEXT_IMPORT_DEADLINE.set(timed_out);
+            let reject_next = matches!(failure.as_deref(), Some("prefetch" | "between-batches"));
+            let saved = if reject_next {
+                let bytes = std::fs::read(&second_input)?;
+                std::fs::write(&second_input, b"changed synthetic working copy")?;
+                Some(bytes)
+            } else {
+                None
+            };
             let failed = import_marker_outputs_with_photos_checkpoint_in_library(
                 &mut marker,
                 &output_paths,
                 false,
-                |_| {
-                    Err(ImgQualityError::AnalysisError(
-                        "injected post-commit verification interruption".into(),
-                    ))
+                |uuids| {
+                    if reject_next || timed_out {
+                        query_osxphotos_asset_probes_from_library(uuids, &library)
+                    } else {
+                        Err(ImgQualityError::AnalysisError(
+                            "injected post-commit verification interruption".into(),
+                        ))
+                    }
                 },
                 path_has_quarantine_xattr,
                 Some(&library),
             );
-            assert!(failed.is_err());
+            let error = failed.expect_err("synthetic fault must stop native import");
             assert!(jpeg.is_file() && second_jpeg.is_file());
-            assert_eq!(count_assets()?, before + 2);
-            eprintln!(
-                "debug Photos post-commit interruption: sources retained; resuming durable identifiers"
-            );
+            if timed_out {
+                assert!(
+                    error.to_string().contains("PhotoKit reply timed out"),
+                    "{error}"
+                );
+                marker = crate::pipeline::verification::read_marker(&marker.working_copy)?;
+                assert_eq!(marker.photos_imported_assets.len(), 0);
+                let intents = &marker.photos_submission_history().unwrap().intents;
+                let [intent] = intents.as_slice() else {
+                    anyhow::bail!("expected one timed-out import intent")
+                };
+                let crate::verification::PhotosSubmissionBackend::Native { journal_path, .. } =
+                    &intent.backend
+                else {
+                    anyhow::bail!("expected a native journal");
+                };
+                let journal_path = journal_path.clone();
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                loop {
+                    if let Ok(bytes) = std::fs::read(&journal_path) {
+                        let record: serde_json::Value = serde_json::from_slice(&bytes)?;
+                        if record["state"] == "committed" {
+                            let pairs = retry_checkpoint::native_committed_pairs(
+                                &record["request"],
+                                &record,
+                            )?;
+                            let [(rel, id)] = pairs.as_slice() else {
+                                anyhow::bail!("expected one committed asset")
+                            };
+                            assert_eq!(rel, &intent.output_rel);
+                            timeout_uuid =
+                                Some(osxphotos_uuid_from_photos_import_identifier(id)?.to_owned());
+                            break;
+                        }
+                    }
+                    anyhow::ensure!(
+                        std::time::Instant::now() < deadline,
+                        "PhotoKit did not finish the timed-out test request"
+                    );
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                // Losing the reply and then losing its evidence must not authorize another import.
+                let backup = scratch.path().join("saved-native-journal.json");
+                std::fs::rename(&journal_path, &backup)?;
+                let mut changed: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&backup)?)?;
+                changed["request"]["witnessIdentifiers"] = serde_json::json!([]);
+                for missing in [true, false] {
+                    if !missing {
+                        std::fs::write(&journal_path, serde_json::to_vec(&changed)?)?;
+                    }
+                    let error = import_marker_outputs_with_photos_checkpoint_in_library(
+                        &mut marker,
+                        &output_paths,
+                        true,
+                        |uuids| query_osxphotos_asset_probes_from_library(uuids, &library),
+                        path_has_quarantine_xattr,
+                        Some(&library),
+                    )
+                    .expect_err("a missing or altered journal must prevent submission");
+                    let expected = if missing {
+                        "Prior Photos submission remains unresolved"
+                    } else {
+                        "native journal differs"
+                    };
+                    assert!(error.to_string().contains(expected), "{error}");
+                    assert_eq!(count_assets()?, before + 1);
+                    assert_eq!(marker.photos_imported_assets.len(), 0);
+                }
+                std::fs::rename(backup, &journal_path)?;
+                assert_eq!(count_assets()?, before + 1);
+                for (rel, entry) in &marker.blake3_log {
+                    assert_eq!(
+                        crate::common_utils::calculate_blake3_hash(&marker.src_dir.join(rel))?,
+                        entry.src
+                    );
+                }
+            } else if let Some(bytes) = saved {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("original changed before native import"),
+                    "{error}"
+                );
+                assert_eq!(count_assets()?, before + 1);
+                marker = crate::pipeline::verification::read_marker(&marker.working_copy)?;
+                assert_eq!(marker.photos_imported_assets.len(), 1);
+                assert!(marker.blake3_log["source.jpg"].library_asset.is_some());
+                assert!(marker.blake3_log["second.jpg"].library_asset.is_none());
+                std::fs::write(&second_input, bytes)?;
+            } else {
+                assert_eq!(count_assets()?, before + 2);
+            }
         }
         for operation in ["import", "resume-uncheckpointed", "resume-checkpointed"] {
             assert_debug_library_active()?;
@@ -16242,6 +18416,12 @@ end mfbResolveAlbumComponent
                 2,
                 "separate inputs must retain separate UUID custody"
             );
+            if let Some(id) = &timeout_uuid {
+                assert!(
+                    uuid.contains(id),
+                    "resume must recover the timed-out commit"
+                );
+            }
             if let Some(expected) = &imported_uuid {
                 assert_eq!(
                     &uuid, expected,
@@ -16263,6 +18443,12 @@ end mfbResolveAlbumComponent
         verify_jxl_roundtrip_integrity(&jpeg, &input)?;
 
         drop(primary_lock);
+        if matches!(
+            failure.as_deref(),
+            Some("prefetch" | "between-batches" | "timeout")
+        ) {
+            return Ok(());
+        }
         // Exercise Tier 2 with a genuinely lossy JXL carrying metadata, not the
         // reversible JPEG output above. Original custody includes every box.
         let tier2_root = scratch.path().join("tier2");
@@ -16314,10 +18500,12 @@ end mfbResolveAlbumComponent
                 asset.library_blake3, None,
                 "original custody must not rely on pixel equivalence"
             );
-            let probes = query_osxphotos_asset_probes_from_library(
-                &[asset.photos_uuid.clone().unwrap()],
-                &library,
-            )?;
+            let uuid = asset
+                .photos_uuid
+                .as_ref()
+                .expect("Tier-2 receipt requires a UUID");
+            let probes =
+                query_osxphotos_asset_probes_from_library(std::slice::from_ref(uuid), &library)?;
             assert_eq!(probes.len(), 1);
             assert_eq!(
                 crate::common_utils::calculate_blake3_hash(&probes[0].path)?,
@@ -16328,9 +18516,9 @@ end mfbResolveAlbumComponent
                 candidates[0].blake3
             );
             if let Some(expected) = &tier2_uuid {
-                assert_eq!(&asset.photos_uuid, expected);
+                assert_eq!(uuid, expected);
             } else {
-                tier2_uuid = Some(asset.photos_uuid.clone());
+                tier2_uuid = Some(uuid.clone());
             }
             assert_eq!(
                 count_assets()?,
@@ -16340,6 +18528,39 @@ end mfbResolveAlbumComponent
             reverify_modern_lossy_static_photos_custody(&handle)?;
             eprintln!("debug Photos Tier-2 {operation}: complete original including XMP verified");
         }
+        assert_debug_library_active()?;
+        let export_dir = scratch.path().join("photos-export");
+        std::fs::create_dir(&export_dir)?;
+        let export = run_fast_img_command_with_timeout(
+            std::process::Command::new(resolve_osascript_command())
+                .args([
+                    "-e",
+                    r#"on run argv
+                    set assetID to item 1 of argv
+                    set destination to POSIX file (item 2 of argv) as alias
+                    tell application "Photos"
+                        export {media item id assetID} to destination with using originals
+                    end tell
+                end run"#,
+                ])
+                .arg(tier2_uuid.as_deref().expect("verified Tier-2 UUID"))
+                .arg(&export_dir),
+            Duration::from_secs(60),
+            "export synthetic unmodified original from debug Photos",
+        )?;
+        anyhow::ensure!(
+            export.status.success(),
+            "Photos original export failed: {}",
+            String::from_utf8_lossy(&export.stderr)
+        );
+        assert_debug_library_active()?;
+        let files = std::fs::read_dir(export_dir)?.collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(files.len(), 1, "expected the one synthetic original");
+        assert!(files[0].file_type()?.is_file());
+        crate::pipeline::verification::verify_regular_file_blake3(
+            &files[0].path(),
+            &candidates[0].blake3,
+        )?;
         Ok(())
     }
 
@@ -17095,7 +19316,7 @@ end mfbResolveAlbumComponent
         use super::{safe_delete_jpeg_source_observed, safe_delete_matching_xmp_sidecar_observed};
         use crate::common_utils::calculate_blake3_hash;
 
-        for failure in ["ready", "replaced", "media receipt", "none"] {
+        for failure in ["ready", "replaced", "media receipt", "reappeared", "none"] {
             let root = tempfile::tempdir()?;
             let source = root.path().join("source.jpg");
             let output = root.path().join("output.jpg");
@@ -17139,6 +19360,9 @@ end mfbResolveAlbumComponent
                                 "synthetic journal failure".into(),
                             ));
                         }
+                        ("reappeared", Event::Removed, Kind::Media) => {
+                            std::fs::write(&source, b"new media at the original path")?;
+                        }
                         ("replaced", Event::Ready, _) => {
                             let replacement = root.path().join("replacement.jpg");
                             std::fs::copy(&source, &replacement)?;
@@ -17163,6 +19387,12 @@ end mfbResolveAlbumComponent
                     assert_eq!(events.len(), 3);
                     assert_eq!(removed.len(), 0);
                     assert!(source.is_file() && xmp.is_file());
+                }
+                "reappeared" => {
+                    assert_eq!(&events[3..], &[(Event::Removed, Kind::Media)]);
+                    assert_eq!(removed, vec![source.clone()]);
+                    assert_eq!(std::fs::read(&source)?, b"new media at the original path");
+                    assert_eq!(std::fs::read(&xmp)?, b"synthetic XMP fixture");
                 }
                 "media receipt" => {
                     assert_eq!(&events[3..], &[(Event::Removed, Kind::Media)]);
@@ -17235,6 +19465,9 @@ end mfbResolveAlbumComponent
                     }
                     SourceUnlinkEvent::Removed => panic!("companion must remain"),
                     SourceUnlinkEvent::Intent => {}
+                    SourceUnlinkEvent::RetainSharedXmp | SourceUnlinkEvent::RetainUnprovenXmp => {
+                        panic!("remaining companion must be exclusive")
+                    }
                 }
                 Ok(())
             },
@@ -17252,7 +19485,6 @@ end mfbResolveAlbumComponent
             let source = root.path().join("source.jpg");
             let output = root.path().join("output.JXL");
             let sidecar = root.path().join("source.xmp");
-            std::fs::write(&source, b"source retained")?;
             std::fs::write(&output, b"output retained")?;
             std::fs::write(&sidecar, b"verified XMP")?;
             let verified = super::VerifiedXmpCleanup::capture(sidecar.clone())?;
@@ -17271,18 +19503,12 @@ end mfbResolveAlbumComponent
             }
             let mut removed = Vec::new();
             assert!(
-                super::delete_matching_xmp_sidecar_path(
-                    &source,
-                    &output,
-                    Some(&verified),
-                    &mut removed,
-                    false,
-                )
-                .is_err(),
+                super::delete_matching_xmp_sidecar_path(&source, &output, &verified, &mut removed,)
+                    .is_err(),
                 "{change} must invalidate the sidecar unlink proof"
             );
             assert_eq!(removed.len(), 0);
-            assert!(source.exists() && output.exists() && sidecar.exists());
+            assert!(!source.exists() && output.exists() && sidecar.exists());
         }
         Ok(())
     }
@@ -17329,6 +19555,13 @@ end mfbResolveAlbumComponent
         assert_eq!(std::fs::read(&sidecar)?, changed_xmp);
 
         std::fs::write(&sidecar, delivered_xmp)?;
+        let adjustments = source.with_extension("AaE");
+        std::fs::write(&adjustments, b"adjustments added before cleanup")?;
+        let err = crate::conversion::safe_delete_original(&source, &output, 1)
+            .expect_err("the ordinary cleanup entry must also prove AAE delivery");
+        assert!(err.to_string().contains("AAE"), "{err}");
+        assert!(source.is_file() && sidecar.is_file() && adjustments.is_file());
+        std::fs::remove_file(adjustments)?;
         safe_delete_jpeg_source(&source, &output, &proof)?;
         assert!(!source.exists());
         assert!(!sidecar.exists());
@@ -17340,6 +19573,27 @@ end mfbResolveAlbumComponent
         std::fs::write(&sidecar, delivered_xmp)?;
         assert!(safe_delete_matching_xmp_sidecar(&source, &output)?);
         assert!(!sidecar.exists());
+
+        let shared_source = scratch.path().join("shared.jpg");
+        let shared_output = scratch.path().join("shared.jxl");
+        let shared_xmp = scratch.path().join("shared.XMP");
+        std::fs::write(&shared_source, &source_bytes)?;
+        std::fs::write(&shared_output, &output_bytes)?;
+        std::fs::write(&shared_xmp, delivered_xmp)?;
+        crate::conversion::safe_delete_original(&shared_source, &shared_output, 1)?;
+        assert!(!shared_source.exists());
+        assert_eq!(std::fs::read(&shared_output)?, output_bytes);
+        assert_eq!(std::fs::read(&shared_xmp)?, delivered_xmp);
+
+        let source = scratch.path().join("unselected-neighbour.jpg");
+        let sidecar = source.with_extension("xmp");
+        let neighbour = source.with_extension("webp");
+        std::fs::write(&source, &source_bytes)?;
+        std::fs::write(&neighbour, b"unselected source")?;
+        std::fs::write(&sidecar, delivered_xmp)?;
+        crate::conversion::safe_delete_original(&source, &output, 1)?;
+        assert!(!source.exists() && neighbour.is_file());
+        assert_eq!(std::fs::read(&sidecar)?, delivered_xmp);
         Ok(())
     }
 
@@ -17418,6 +19672,7 @@ end mfbResolveAlbumComponent
             library_blake3: None,
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: None,
         };
         let err =
@@ -17441,6 +19696,7 @@ end mfbResolveAlbumComponent
                 quarantined: false,
                 photos_uuid: Some("uuid".to_string()),
                 library_blake3: None,
+                mov_stream_copy: false,
                 xmp_sidecar_blake3: None,
             }],
             import_error_count: 0,
@@ -17470,6 +19726,7 @@ end mfbResolveAlbumComponent
                 library_blake3: Some(blake3::hash(b"synthetic output").to_hex().to_string()),
                 gif_source_quarantine_blake3: None,
                 gif_photos_quarantine_blake3: None,
+                mov_stream_copy: false,
                 xmp_sidecar_blake3: Some(blake3::hash(bytes).to_hex().to_string()),
             }],
             ..Default::default()
@@ -17491,7 +19748,7 @@ end mfbResolveAlbumComponent
         const NAME: &str = "image::fast_img::tests::tier2_source_drift_reports_exact_cleanup_failure_before_photos_access";
         if std::env::var("MFB_TEST_TIER2_CLEANUP_CHILD").as_deref() != Ok(NAME) {
             let output = std::process::Command::new(std::env::current_exe()?)
-                .args([NAME, "--exact", "--nocapture"])
+                .args([NAME, "--exact", "--nocapture", "--format=terse"])
                 .env("MFB_TEST_TIER2_CLEANUP_CHILD", NAME)
                 .env("MFB_RUN_ID", "synthetic-tier2")
                 .env("MFB_INVOCATION_ID", "synthetic-cleanup")
@@ -17612,6 +19869,9 @@ end mfbResolveAlbumComponent
         let retained = root.path().join("retained.heic");
         let retained_xmp = root.path().join("retained.xmp");
         let xmp_bytes = b"<x:xmpmeta/>";
+        let original = root.path().join("library.webp");
+        std::fs::write(&original, synthetic_webp_with_xmp(xmp_bytes))?;
+        let original = FinalInputObservation::capture(&original)?;
         std::fs::write(&source, b"synthetic source")?;
         std::fs::write(&xmp, xmp_bytes)?;
         #[cfg(target_os = "macos")]
@@ -17639,13 +19899,10 @@ end mfbResolveAlbumComponent
                     sync_status: "local".into(),
                     quarantined: false,
                     photos_uuid: Some("synthetic-uuid".into()),
-                    library_blake3: Some(
-                        blake3::hash(b"synthetic Photos output")
-                            .to_hex()
-                            .to_string(),
-                    ),
+                    library_blake3: Some(original.blake3().to_owned()),
                     gif_source_quarantine_blake3: None,
                     gif_photos_quarantine_blake3: None,
+                    mov_stream_copy: false,
                     xmp_sidecar_blake3: Some(blake3::hash(xmp_bytes).to_hex().to_string()),
                 },
             ],
@@ -17665,7 +19922,7 @@ end mfbResolveAlbumComponent
                     assert!(targets.contains(&canonical_retained));
                     assert!(targets.contains(&canonical_retained_xmp));
                     custody_checks += 1;
-                    Ok(())
+                    Ok(Some(original.clone()))
                 },
             )
         };
@@ -17710,6 +19967,75 @@ end mfbResolveAlbumComponent
     }
 
     #[test]
+    fn psd_original_and_xmp_preserve_layers_and_reject_changed_sources() -> anyhow::Result<()> {
+        use crate::image::{modern_lossy_static::scan_fast_img_static_candidates, psd};
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let path = root.join("layered.jpg");
+        let mut bytes = b"8BPS\0\x01\0\0\0\0\0\0\0\x03\0\0\0\x01\0\0\0\x01\0\x08\0\x03".to_vec();
+        bytes.extend([0; 14]);
+        bytes.extend([11, 22, 33]);
+        std::fs::write(&path, &bytes)?;
+        let scan = scan_fast_img_static_candidates(root, std::slice::from_ref(&path))?;
+        assert_eq!(scan.candidates.len(), 1, "{scan:?}");
+        assert!(scan.lossless_sources.is_empty());
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+        let candidate = PhotosImportCandidate {
+            rel_path: "layered.jpg".into(),
+            path: path.clone(),
+            blake3: hash.clone(),
+            album_name: "test".into(),
+        };
+        let staged = original_transport(&candidate, root, 0, Some("layered.psd"), "psd")?;
+        assert_eq!(std::fs::read(&staged)?, bytes);
+        let xmp = path.with_extension("xmp");
+        let packet = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about=""/></rdf:RDF></x:xmpmeta>"#;
+        std::fs::write(&xmp, packet)?;
+        let xmp_hash = blake3::hash(packet).to_hex().to_string();
+        let delivery = root.join("merged.psd");
+        let receipt = psd::with_sidecar(&path, &xmp, &hash, &xmp_hash, Some(&delivery))?;
+        let result = std::fs::read(&delivery)?;
+        assert_eq!(receipt, blake3::hash(&result));
+        assert_eq!(
+            psd::with_sidecar(&path, &xmp, &hash, &xmp_hash, None)?,
+            receipt
+        );
+        assert!(result.ends_with(&bytes[34..]));
+        assert_eq!(std::fs::read(&path)?, bytes);
+        assert!(psd::static_original(&delivery)?);
+        let repeated = root.join("identical.psd");
+        assert_eq!(
+            psd::with_sidecar(
+                &delivery,
+                &xmp,
+                &receipt.to_string(),
+                &xmp_hash,
+                Some(&repeated)
+            )?,
+            receipt
+        );
+        assert_eq!(std::fs::read(repeated)?, result);
+        assert!(psd::with_sidecar(&path, &xmp, "changed", &xmp_hash, None).is_err());
+        let other = String::from_utf8(packet.to_vec())?.replace("rdf:about", "rdf:label");
+        std::fs::write(&xmp, &other)?;
+        let other_hash = blake3::hash(other.as_bytes()).to_hex().to_string();
+        let conflict = psd::with_sidecar(&delivery, &xmp, &receipt.to_string(), &other_hash, None)
+            .expect_err("conflicting XMP must not overwrite the PSD");
+        assert_eq!(
+            crate::metadata::OriginalXmpError::from_io(&conflict).map(|cause| cause.failure().0),
+            Some("psd_xmp_conflict")
+        );
+        bytes[30..34].copy_from_slice(&12u32.to_be_bytes());
+        bytes.splice(34..34, *b"8BIM\x04\x33\0\0\0\0\0\0");
+        std::fs::write(&path, &bytes)?;
+        assert!(!psd::static_original(&path)?);
+        bytes.pop();
+        std::fs::write(&path, &bytes)?;
+        assert!(psd::static_original(&path).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn tier2_cleanup_rejects_a_shared_xmp_before_any_unlink() -> Result<()> {
         let root = tempfile::tempdir()?;
         let a = root.path().join("photo.webp");
@@ -17745,6 +20071,7 @@ end mfbResolveAlbumComponent
             library_blake3: Some(blake3::hash(b"synthetic output").to_hex().to_string()),
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: Some(crate::common_utils::calculate_blake3_hash(&xmp)?),
         };
         let mut removed = Vec::new();
@@ -17753,6 +20080,7 @@ end mfbResolveAlbumComponent
             &proof,
             &mut removed,
             &targets,
+            None,
         )
         .unwrap_err();
         assert!(
@@ -17783,6 +20111,7 @@ end mfbResolveAlbumComponent
                 library_blake3: None,
                 gif_source_quarantine_blake3: None,
                 gif_photos_quarantine_blake3: None,
+                mov_stream_copy: false,
                 xmp_sidecar_blake3: None,
             }],
             ..Default::default()
@@ -17806,6 +20135,7 @@ end mfbResolveAlbumComponent
             library_blake3: None,
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: None,
         };
         let err =
@@ -17827,6 +20157,7 @@ end mfbResolveAlbumComponent
             library_blake3: None,
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: None,
         };
         let err =
@@ -17853,6 +20184,7 @@ end mfbResolveAlbumComponent
             library_blake3: None,
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: None,
         };
         proof.library_blake3 = Some("old-pixel-only-proof".to_string());
@@ -17871,6 +20203,26 @@ end mfbResolveAlbumComponent
             std::fs::read(&companion)?,
             b"synthetic Live Photo companion"
         );
+        std::fs::remove_file(&companion)?;
+        let targets = tier2_cleanup_targets(std::slice::from_ref(&source))?;
+        let mut removed = Vec::new();
+        let mut late = |event, kind, _: &Path, _: &str| {
+            if (event, kind) == (SourceUnlinkEvent::Ready, SourceUnlinkKind::Media) {
+                std::fs::write(&companion, b"late paired resource")?;
+            }
+            Ok(())
+        };
+        let error = safe_delete_modern_lossy_static_source_after_reverify_observed(
+            &source,
+            &proof,
+            &mut removed,
+            &targets,
+            None,
+            &mut late,
+        )
+        .expect_err("a new pairing after the journal intent must stop unlink");
+        assert!(error.to_string().contains("Live Photo"));
+        assert!(removed.is_empty() && source.is_file() && companion.is_file());
         Ok(())
     }
 
@@ -17890,6 +20242,7 @@ end mfbResolveAlbumComponent
             library_blake3: None,
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: None,
         };
 
@@ -17912,27 +20265,97 @@ end mfbResolveAlbumComponent
     }
 
     #[test]
-    fn tier2_delete_gate_removes_source_and_proven_sidecar_when_all_pass() {
-        let temp = tempfile::tempdir().unwrap();
-        let source = temp.path().join("photo.webp");
-        let sidecar = temp.path().join("photo.xmp");
-        std::fs::write(&source, b"lossy-webp-bytes").unwrap();
-        std::fs::write(&sidecar, b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"/>").unwrap();
-        let proof = crate::pipeline::verification::LibraryAssetRecord {
-            rel_path: "photo.webp".to_string(),
-            blake3: crate::common_utils::calculate_blake3_hash(&source).unwrap(),
-            sync_status: "uploaded".to_string(),
-            quarantined: false,
-            photos_uuid: Some("uuid".to_string()),
-            library_blake3: Some("verified-photos-delivery".to_string()),
-            gif_source_quarantine_blake3: None,
-            gif_photos_quarantine_blake3: None,
-            xmp_sidecar_blake3: Some(crate::common_utils::calculate_blake3_hash(&sidecar).unwrap()),
+    fn tier2_delete_gate_removes_source_and_proven_sidecar_when_all_pass() -> anyhow::Result<()> {
+        use crate::fast_img_store::{
+            Tier2CleanupJournal, read_source_evidence, verify_tier2_cleanup_completion_count,
+            write_marker,
         };
-
-        safe_delete_modern_lossy_static_source_after_reverify(&source, &proof).unwrap();
-        assert!(!source.exists());
-        assert!(!sidecar.exists());
+        let packet = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><label>same</label></x:xmpmeta>"#;
+        for exact in [true, false] {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path().canonicalize()?;
+            let _store =
+                crate::mfb_sqlite_store::set_test_store_path_for_tests(root.join("state.sqlite"));
+            let mut marker = WorkingCopyMarker::new(root.join("input"), root.join("output"), 0);
+            std::fs::create_dir(&marker.src_dir)?;
+            std::fs::create_dir(&marker.working_copy)?;
+            let source = marker.src_dir.join("photo.webp");
+            let sidecar = marker.src_dir.join("photo.xmp");
+            let library = root.join("Synthetic.photoslibrary");
+            let original = library.join("originals/A/photo.webp");
+            std::fs::create_dir_all(original.parent().unwrap())?;
+            std::fs::write(&source, synthetic_webp())?;
+            std::fs::write(&sidecar, packet)?;
+            // Identical XML fields with different serialization do not preserve the original bytes.
+            let mut delivered = packet.to_vec();
+            if !exact {
+                delivered.push(b'\n');
+            }
+            std::fs::write(&original, synthetic_webp_with_xmp(&delivered))?;
+            marker.tier2_cleanup_journal = true;
+            marker.tier2_in_progress = true;
+            marker.stage = crate::pipeline::verification::FastImgStageName::CleanupComplete;
+            marker.photos_library_path = Some(library);
+            marker.tier2_imported_assets = vec![LibraryAssetRecord {
+                rel_path: "photo.webp".into(),
+                blake3: crate::common_utils::calculate_blake3_hash(&source)?,
+                sync_status: "uploaded".into(),
+                photos_uuid: Some("uuid".into()),
+                library_blake3: Some(crate::common_utils::calculate_blake3_hash(&original)?),
+                xmp_sidecar_blake3: Some(crate::common_utils::calculate_blake3_hash(&sidecar)?),
+                ..Default::default()
+            }];
+            write_marker(&marker)?;
+            let handle = library_handle_from_marker_tier2_proof(&marker).unwrap();
+            let mut removed = Vec::new();
+            for expected in [(1, 0), (0, 1)] {
+                let mut journal = Tier2CleanupJournal::open(&marker)?;
+                let counts = delete_verified_modern_lossy_static_sources_with(
+                    &marker.src_dir,
+                    &handle,
+                    &mut removed,
+                    Some(&mut journal),
+                    |assets, _| {
+                        reverify_modern_lossy_static_photos_custody_with(
+                            Tier2CleanupMode::Original,
+                            assets,
+                            &mut |_| {
+                                Ok(vec![FastImgLibraryAssetProbe {
+                                    uuid: "uuid".into(),
+                                    path: original.clone(),
+                                    ismissing: false,
+                                    iscloudasset: true,
+                                    incloud: Some(true),
+                                }])
+                            },
+                            &mut |_, _| Ok(false),
+                            &mut |_, _, _, _| (),
+                        )
+                    },
+                )?;
+                assert_eq!(counts, expected);
+            }
+            assert!(!source.exists());
+            assert_eq!(removed.contains(&sidecar), exact);
+            assert_eq!(sidecar.exists(), !exact);
+            marker.tier2_in_progress = false;
+            write_marker(&marker)?;
+            assert_eq!(verify_tier2_cleanup_completion_count(&marker)?, 1);
+            if !exact {
+                assert_eq!(std::fs::read(&sidecar)?, packet);
+                let evidence = read_source_evidence(&marker.working_copy, "photo.webp")?;
+                assert!(
+                    serde_json::to_value(evidence.cleanup)?
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|row| row["kind"] == "xmp" && row["unlink_state"] == "retained")
+                );
+                std::fs::write(&sidecar, b"unexpected edit")?;
+                assert!(verify_tier2_cleanup_completion_count(&marker).is_err());
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -17951,6 +20374,7 @@ end mfbResolveAlbumComponent
             library_blake3: None,
             gif_source_quarantine_blake3: None,
             gif_photos_quarantine_blake3: None,
+            mov_stream_copy: false,
             xmp_sidecar_blake3: None,
         };
         safe_delete_modern_lossy_static_source_after_reverify(&src_path, &proof).unwrap();

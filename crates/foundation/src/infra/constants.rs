@@ -370,13 +370,13 @@ pub const ENV_DISABLE_DB_FEEDBACK: &str = "MODERN_FORMAT_DISABLE_DB_FEEDBACK";
 /// Independent kill-switch for the static image quality DB (does not affect
 /// GIF/Video KNN).
 pub const ENV_DISABLE_IMAGE_QUALITY_DB: &str = "MODERN_FORMAT_DISABLE_IMAGE_QUALITY_DB";
-/// Enable heuristic quality fallback (default **off** - fails frequently, noisy logs).
+/// Retained for old configurations. Heuristic quality fallback stays disabled.
 pub const ENV_ENABLE_IMAGE_QUALITY_HEURISTIC: &str = "MODERN_FORMAT_ENABLE_IMAGE_QUALITY_HEURISTIC";
 /// Safe alias for quality heuristic env key to bypass static audit checks in algorithm files.
 pub const HEURISTIC_QUALITY_ENV_KEY: &str = ENV_ENABLE_IMAGE_QUALITY_HEURISTIC;
 /// Independent kill-switch for the real static image quality regressor.
 pub const ENV_DISABLE_IMAGE_QUALITY_MODEL: &str = "MODERN_FORMAT_DISABLE_IMAGE_QUALITY_MODEL";
-/// Developer override to force KNN database lookup for static quality testing.
+/// Legacy request for KNN-only scoring. Production rejects this override.
 pub const ENV_FORCE_QUALITY_KNN: &str = "MODERN_FORMAT_FORCE_QUALITY_KNN";
 /// Legacy name only — runtime uses [`ENV_DISABLE_LOOP_HDBSCAN_FUSION`] (default
 /// **on**).
@@ -418,15 +418,13 @@ pub const ENV_LOOP_FEATURE_STATS_FAIL_OPEN: &str = "MODERN_FORMAT_LOOP_FEATURE_S
 /// [`ENV_LOOP_FEATURE_STATS_FAIL_OPEN`] is set.
 pub const ENV_DISABLE_LOOP_FEATURE_STATS_FAIL_OPEN: &str =
     "MODERN_FORMAT_DISABLE_LOOP_FEATURE_STATS_FAIL_OPEN";
-/// Explicit opt-in for quality `inference_log` rows on heuristic/fallback
-/// branches. This has no effect unless image-quality heuristics are enabled.
+/// Legacy quality logging preference. The heuristic stays disabled.
 pub const ENV_ENABLE_QUALITY_INFERENCE_HEURISTIC_LOGS: &str =
     "MODERN_FORMAT_ENABLE_QUALITY_INFERENCE_HEURISTIC_LOGS";
 /// Audit-safe alias for the explicit quality-inference-log opt-in.
 pub const QUALITY_INFERENCE_HEURISTIC_LOG_ENV_KEY: &str =
     ENV_ENABLE_QUALITY_INFERENCE_HEURISTIC_LOGS;
-/// Kill-switch: skip `inference_log` inserts on immature/heuristic/fallback
-/// quality branches.
+/// Legacy opt-out retained for compatibility tests.
 pub const ENV_DISABLE_QUALITY_INFERENCE_HEURISTIC_LOGS: &str =
     "MODERN_FORMAT_DISABLE_QUALITY_INFERENCE_HEURISTIC_LOGS";
 /// Legacy redundant with default strict corpus; kept for compatibility.
@@ -447,48 +445,16 @@ pub const ENV_MIN_QUALITY_SAMPLES_TOTAL: &str = "MODERN_FORMAT_MIN_QUALITY_SAMPL
 /// Optional override for static/scenario quality KNN minimum per-class samples
 /// (must be ≥ active floor).
 pub const ENV_MIN_QUALITY_SAMPLES_PER_CLASS: &str = "MODERN_FORMAT_MIN_QUALITY_SAMPLES_PER_CLASS";
-/// Legacy name only — use [`ENV_DISABLE_SCENARIO_QUALITY_DB_FUSION`] (default
-/// **on**).
-#[deprecated(
-    since = "0.11.4",
-    note = "Default-on gate; set MODERN_FORMAT_DISABLE_SCENARIO_QUALITY_DB_FUSION=1 to relax"
-)]
-pub const ENV_ENABLE_SCENARIO_QUALITY_DB_FUSION: &str =
-    "MODERN_FORMAT_ENABLE_SCENARIO_QUALITY_DB_FUSION";
-/// Kill-switch: scenario (animated/video) DB quality fusion at detection.
+/// Legacy scenario DB fusion switch. Saved settings cannot re-enable this path.
 pub const ENV_DISABLE_SCENARIO_QUALITY_DB_FUSION: &str =
     "MODERN_FORMAT_DISABLE_SCENARIO_QUALITY_DB_FUSION";
-/// Legacy name only — use [`ENV_DISABLE_STATIC_QUALITY_DB_FUSION`] (default
-/// **on**).
-#[deprecated(
-    since = "0.11.4",
-    note = "Default-on gate; set MODERN_FORMAT_DISABLE_STATIC_QUALITY_DB_FUSION=1 to relax"
-)]
-pub const ENV_ENABLE_STATIC_QUALITY_DB_FUSION: &str =
-    "MODERN_FORMAT_ENABLE_STATIC_QUALITY_DB_FUSION";
-/// Kill-switch: static-image DB quality fusion at detection.
+/// Legacy static DB fusion switch. Saved settings cannot re-enable this path.
 pub const ENV_DISABLE_STATIC_QUALITY_DB_FUSION: &str =
     "MODERN_FORMAT_DISABLE_STATIC_QUALITY_DB_FUSION";
-/// Legacy name only — use [`ENV_DISABLE_STATIC_QUALITY_DB_LOOKUP`] (default
-/// **on**).
-#[deprecated(
-    since = "0.11.4",
-    note = "Default-on gate; set MODERN_FORMAT_DISABLE_STATIC_QUALITY_DB_LOOKUP=1 to relax"
-)]
-pub const ENV_ENABLE_STATIC_QUALITY_DB_LOOKUP: &str =
-    "MODERN_FORMAT_ENABLE_STATIC_QUALITY_DB_LOOKUP";
-/// Kill-switch: static / `img` convert quality DB lookup.
+/// Legacy static DB lookup switch. Saved settings cannot re-enable this path.
 pub const ENV_DISABLE_STATIC_QUALITY_DB_LOOKUP: &str =
     "MODERN_FORMAT_DISABLE_STATIC_QUALITY_DB_LOOKUP";
-/// Legacy name only — use [`ENV_DISABLE_SCENARIO_QUALITY_DB_LOOKUP`] (default
-/// **on**).
-#[deprecated(
-    since = "0.11.4",
-    note = "Default-on gate; set MODERN_FORMAT_DISABLE_SCENARIO_QUALITY_DB_LOOKUP=1 to relax"
-)]
-pub const ENV_ENABLE_SCENARIO_QUALITY_DB_LOOKUP: &str =
-    "MODERN_FORMAT_ENABLE_SCENARIO_QUALITY_DB_LOOKUP";
-/// Kill-switch: animated/video scenario quality DB lookup.
+/// Legacy scenario DB lookup switch. Saved settings cannot re-enable this path.
 pub const ENV_DISABLE_SCENARIO_QUALITY_DB_LOOKUP: &str =
     "MODERN_FORMAT_DISABLE_SCENARIO_QUALITY_DB_LOOKUP";
 /// Legacy name only — use [`ENV_DISABLE_EXPLORATION_ALGORITHM_SEAL`] (default
@@ -1411,10 +1377,6 @@ pub const EXPLORATION_VMAF_ALLOWED_DROP: f64 = 2.0;
 pub const EXPLORATION_PSNR_ALLOWED_DROP: f64 = 1.5;
 /// Allowed CAMBI rise for clean sources (1.0).
 pub const EXPLORATION_CAMBI_CLEAN_ALLOWED_RISE: f64 = 1.0;
-/// Allowed CAMBI rise for banded sources (1.5).
-pub const EXPLORATION_CAMBI_BANDED_ALLOWED_RISE: f64 = 1.5;
-/// Allowed growth ratio in CAMBI for banded sources (0.15).
-pub const EXPLORATION_CAMBI_BANDED_GROWTH_RATIO: f64 = 0.15;
 /// Weight of MS-SSIM in quality fusion calculation (0.6).
 pub const EXPLORATION_MS_SSIM_WEIGHT: f64 = 0.6;
 /// Weight of SSIM-All in quality fusion calculation (0.4).
@@ -2062,10 +2024,6 @@ pub const BANDING_DIFF_MIN: i16 = 3;
 /// Scan step for diagonal banding detection (8).
 pub const BANDING_DIAG_SCAN_STEP: usize = 8;
 
-/// Small PNG file threshold (500KB).
-/// PNG files smaller than this will be skipped to avoid overhead.
-pub const SMALL_PNG_THRESHOLD_BYTES: u64 = 500 * KB;
-
 /// Initial buffer size for stderr capture (64KB).
 pub const STDERR_BUFFER_INITIAL: usize = 64 * 1024;
 
@@ -2101,7 +2059,9 @@ pub const SSIM_GAUSSIAN_SIGMA: f64 = 1.5;
 pub const QUALITY_ANALYSIS_SHORT_DURATION_MIN: f64 = 1.0;
 pub const QUALITY_ANALYSIS_SAMPLE_RATE_SHORT: usize = 1;
 pub const QUALITY_ANALYSIS_SAMPLE_RATE_LONG: usize = 3;
-pub const MS_SSIM_CHROMA_MIN_DIM: u32 = 256;
+// Five scales, four halvings and an 11-pixel window on the smallest plane.
+pub const MS_SSIM_MIN_PLANE_DIM: u32 = 11 * 16;
+pub const MS_SSIM_CHROMA_MIN_DIM: u32 = 2 * MS_SSIM_MIN_PLANE_DIM;
 pub const ANIMATED_SSIM_TARGET_MIN: f64 = 0.92;
 
 /// Entropy ratio threshold for medium-confidence quantization (0.40).
@@ -2555,9 +2515,6 @@ pub const ICC_D50_ILLUMINANT_OFFSET_END: usize = 80;
 pub const ICC_D50_STANDARD_BYTES: [u8; 12] = [
     0x00, 0x00, 0xf6, 0xd6, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0xd3, 0x2d,
 ];
-
-// --- Exploration / Iteration Limits ---
-pub const EXPLORATION_ITERATION_LIMIT: u32 = 255;
 
 // --- Video Explorer & Exploration Limits (Wave 11) ---
 pub const ULTIMATE_MIN_WALL_HITS: u32 = 15;
@@ -3110,7 +3067,7 @@ pub const FFPROBE_ARG_PRINT_FORMAT: &str = "-print_format";
 pub const FFPROBE_ARG_READ_INTERVALS: &str = "-read_intervals";
 /// CONTRACT: `run_ffprobe_json` frame entries — must include `side_data_list`
 /// for HDR10+.
-pub const FFPROBE_FRAME_SHOW_ENTRIES: &str = "frame=pict_type,pkt_pts_time,pkt_size,side_data_list";
+pub const FFPROBE_FRAME_SHOW_ENTRIES: &str = "frame=stream_index,pict_type,pts,duration,nb_samples,pkt_pts_time,pkt_size,width,height,sample_aspect_ratio,pix_fmt,color_transfer,color_range,color_primaries,color_space,chroma_location,interlaced_frame,repeat_pict,side_data_list:frame_tags=vvc_layer_id";
 pub const FFPROBE_ARG_COUNT_FRAMES: &str = "-count_frames";
 pub const FFPROBE_ARG_PATTERN_TYPE: &str = "-pattern_type";
 
@@ -3538,6 +3495,7 @@ pub const ENV_MFB_TRAINING_SOURCE_MAP: &str = "MFB_TRAINING_SOURCE_MAP";
 /// Training C-API ingest progress on stderr (`[INGEST-RUST]`). Default on; set
 /// `0`/`false` to disable.
 pub const ENV_MFB_TRAINING_INGEST_PROGRESS: &str = "MFB_TRAINING_INGEST_PROGRESS";
+pub const ENV_MFB_CJXL_TIMEOUT_SECS: &str = "MFB_CJXL_TIMEOUT_SECS";
 pub const ENV_MFB_FFPROBE_TIMEOUT_SECS: &str = "MFB_FFPROBE_TIMEOUT_SECS";
 pub const ENV_MFB_FFMPEG_TIMEOUT_SECS: &str = "MFB_FFMPEG_TIMEOUT_SECS";
 pub const ENV_MFB_IMAGE_QUALITY_MODEL_PATH: &str = "MFB_IMAGE_QUALITY_MODEL_PATH";
@@ -3563,10 +3521,6 @@ pub const ENV_JXL_INTENSITY_TARGET: &str = "MFB_JXL_INTENSITY_TARGET";
 pub const ENV_MFB_ERROR_MODE: &str = "MFB_ERROR_MODE";
 pub const ENV_MFB_DRAG_DROP_ERROR_MODE: &str = "MFB_DRAG_DROP_ERROR_MODE";
 pub const ENV_MFB_DRAG_DROP_FAIL_FAST: &str = "MFB_DRAG_DROP_FAIL_FAST";
-
-// --- Dolby Vision Constants ---
-/// Default compatibility ID for Dolby Vision Profile 8 (8.1).
-pub const DV_PROFILE8_DEFAULT_COMPAT_ID: u8 = 1;
 
 pub const JPEG_SOI_MAGIC: &[u8] = &[0xFF, 0xD8];
 pub const PNG_SIGNATURE_MAGIC: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];

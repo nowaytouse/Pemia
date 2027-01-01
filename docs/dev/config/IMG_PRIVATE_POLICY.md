@@ -31,6 +31,15 @@ Fast AVIF explores quality separately within its locator and final speed domains
 
 These are route summaries, not substitutes for detailed container admission.
 
+JXL output inspection recognizes either the raw codestream marker or the full
+12-byte container signature. It checks for a complete displayable frame in the
+native parser. When available, `jxlinfo` also inspects the output. Its decoder
+errors invalidate the result even on exit status zero. A dimensions line can
+be printed before the last frame is complete. Geometry, alpha and bit depth
+come from the image summary line. Text about profiles and boxes cannot supply
+those properties. Publication still requires the applicable pixel or exact
+JPEG reconstruction proof.
+
 ### JPEG Structure, Geometry And Color Evidence
 
 JPEG completeness follows the primary image's length-delimited segments and
@@ -63,15 +72,37 @@ remaining outputs. The JXL display and decode checks consume a complete independ
 binary raster. A header alone, a truncated raster or a JPEG reconstruction
 cannot establish successful rendering.
 
-Pixel-encoded JXL uses exact samples in the source display domain, preserving
+Archival pixel-encoded JXL uses exact samples in the source display domain, preserving
 integer precision, alpha and floating-point bit patterns through orientation
 transforms. Pearson correlation, flat-field exemptions and choosing whichever
 raw/oriented reference looks closer cannot authorize JXL delivery or recovery.
-The existing D/E search algorithms are not changed, but a changed-sample D>0
-candidate currently lacks a separately validated strict lossy acceptance
-contract. Such candidates are retained as failures rather than delivered by the
-old statistical check. This is an explicit remaining limitation, not completion
-of the private IMG algorithm/acceptance loop. The format-only default for AVIF,
+When independent decoding confirms a JXL sample mismatch, the worker records
+one failed file and retains the source. Record-and-continue proceeds to the
+next file. Fail-fast leaves pending files unprocessed.
+
+Ordinary IMG can publish a separate JXL copy with changed pixels when the winning
+encode used a positive distance and the source is a proven lossy, single-raster
+TIFF. The final staged JXL is decoded again after metadata delivery. In a
+matching 8-bit gray or RGB display domain, each visible color sample may differ
+by at most one code value. Alpha and all color samples under zero alpha must
+match exactly. The file log records how many samples changed and their maximum
+difference. An embedded TIFF ICC must match the original JXL profile byte for
+byte. Untagged input requires the corresponding default sRGB encoding. Other
+precision or color domains, including separate TIFF white-point, primaries or
+ExifIFD declarations, stay on the exact-sample path. A decode error, changed
+channel layout or conflicting profile rejects the bounded proof.
+
+In a single-strip JPEG-compressed TIFF, ExifTool can report the primary image
+as an IFD0 preview. The metadata audit excludes that alias only after matching
+the native strip's offset, length and complete bytes and ruling out separate
+metadata inside the JPEG. Embedded thumbnails and comments still require
+preservation.
+
+Source deletion, in-place replacement, archival mode and Fast IMG delivery
+retain their stricter proof. The measured allowance applies to pixels only.
+Payload size, complete-file savings where required, and metadata preservation
+are still checked on the staged output before publication.
+The format-only default for AVIF,
 HEIC/HEIF and WebP is also exact: choosing a codec does not opt into a statistical
 acceptance gate. Existing changed-sample lossy outputs can therefore be rejected
 until their separate strict acceptance contract is established; selecting a
@@ -260,7 +291,11 @@ filesystem/checkpoint journaling or complete failed-only retry.
 
 Photos delivery has two major verification gates. Gate 1 checks the local
 inventory, nonempty sizes, complete BLAKE3 identities, metadata, orientation and
-independent rendering decode. A filtered retry within the same running task can
+independent rendering decode before submitting any encoded IMG output to Photos.
+The same recovery proof required for cleanup is tested before submission and then
+discarded. In continue-on-error mode, independently identified file failures
+are retained and the remaining inventory must pass again. Ambiguous ownership,
+changed inputs and incomplete checks stop submission. A filtered retry can
 reuse successful per-file work only after rehashing the source, output and both
 XMP companions. Failed, interrupted or changed-input results are never reused.
 This bounded memory memo is advisory; it is not persistent tool authority or
@@ -275,6 +310,12 @@ fresh verification. Pending source deletion still requires the current attempt's
 typed integrity proof and the last content-drift guard at removal. Legacy saved
 Gate 2/deep-scan/Gate 3 stage names remain readable for recovery, but cannot bypass
 this final gate or authorize a new cleanup attempt from an old success flag.
+
+When resuming a readiness-only Photos import, a complete manifest with isolated
+metadata failures can be split before cleanup starts. The failed sources and
+their Photos receipts stay together as history. A fresh full check of the
+remaining pairs and their Photos originals must pass before any source removal.
+Do not split a task during a Photos repair or after cleanup has started.
 
 The final phase explicitly disables reusable proof reads and writes process-wide,
 including worker threads, tool-health observations and decoder-version audit
@@ -328,6 +369,16 @@ focus changes.
 
 ## Search Semantics
 
+Static TIFF size checks use the primary raster’s strip or tile extents. The
+reader checks both TIFF byte orders, classic TIFF and BigTIFF, the expected
+chunk geometry, file bounds, and overlap with the directory or metadata.
+Uncompressed chunks must match the raster dimensions. Self-contained JPEG
+chunks use the standalone JPEG payload rule, excluding APP and COM segments.
+Unsupported layouts, shared JPEG tables, and auxiliary directories have no
+proven payload size. An ordinary original copied on fallback retains its
+embedded bytes. A separately discovered XMP sidecar can still enrich the
+copy through the existing merge path.
+
 Pixel E exploration compares verified pure-media payloads at a common quality.
 It uses the configured effort ceiling and prefers lower E when payloads tie.
 JPEG `adaptive` E comparison independently proves exact reconstruction for every
@@ -360,6 +411,11 @@ shortlist. It distinguishes the caller-supplied baseline measurement from floor,
 ladder, discovery and binary probe requests, and records the measurement budget
 and actual stop condition. A probe request is not an encoder-process count: a
 request may include compatibility work or fail before launching an encoder.
+Each measured coordinate records the D sent to the encoder, both payload sizes
+in bytes and the active size policy's decision. Ladder records also give the
+signed byte change from the preceding measurement. If discovery still has
+budget when a step crosses its limit, it tests the last permitted coordinate
+once. The configured maximum applies within the perceptual hard ceiling.
 Empty payload measurements and invalid baseline coordinates are rejected rather
 than treated as evidence of a fitting or oversized candidate. Invalid final
 distance/telemetry evidence is not clamped into a valid delivery result.
@@ -385,12 +441,29 @@ probe; a recorded size alone cannot supply a candidate. Reuse checks complete
 file content before and after transport, then repeats health and payload checks.
 Transport refuses an occupied destination. Cancellation rejects a retained hit,
 and finishing the search explicitly cleans remaining owned candidates. The log
-separates probe requests, verified reuse, invalidation, eviction and direct launch
-attempts; fallback requests are not a count of their internal processes.
+separates probe requests, verified reuse, invalidation, eviction, direct launch
+attempts and actual direct encoder starts. Debug events record spawn errors and
+link each started child's wait time and exit status to its process ID, D, E and
+search stage. Each distance search has a separate diagnostic ID. Finalist and refinement rows give the actual
+D, E, verified payload bytes, source payload bytes and result of the active size
+test. These rows precede the final delivery checks. A fallback request may
+invoke several processes.
 
-ImageMagick fallback candidates are not retained because this path does not yet
-provide the complete fallback-pipeline identity. This pool is neither a persistent
-resume cache nor proof of dynamic-library or external configuration identity.
+After direct cjxl fails and the tool policy permits fallback, each ImageMagick
+attempt prepares its actual PNG again. Small prepared streams can reuse a
+candidate from the same search when the PNG digest, direct candidate identity,
+both executables, command arguments, working directories and environments match.
+This includes the actual bit depth, ICC and metadata treatments used by retries.
+The saved JXL must pass the same file and payload checks as a direct candidate.
+The probe uses that fresh measurement once. Final delivery verifies the output independently.
+Once a prepared PNG exceeds 1 MiB, its buffered prefix and remaining bytes
+stream into cjxl and subsequent attempts in that search use the ordinary pipeline.
+Both routes record each successful ImageMagick and cjxl start and its observed
+exit by PID. The measured intervals can overlap during streaming. Switching to
+streaming records the buffered prefix size; completion is recorded after the
+transfer and both successful exits. The pool lasts for
+one search. Executable identity does not independently attest all dynamic
+libraries or external configuration.
 Its fresh command builder captures the inherited environment once and executes
 that prepared command. It does not support arbitrary previously env-cleared
 commands. Final metadata enrichment, pixel/geometry, size and publication Gates
@@ -435,7 +508,9 @@ quality probes. The locator remains Speed6. A different final Speed requires
 fresh probes. At final Speed6, a repeated coordinate can reuse same-run
 proof of the candidate and its exact input and encoder parameters. Reuse
 preserves the final search's coordinates and keeps delivery verification
-independent. Confirmed-lossless input still attempts the
+independent. The locator stops when the encoder cannot read the source format.
+A failure specific to a quality coordinate leaves both size bounds unchanged.
+Confirmed-lossless input still attempts the
 existing true-lossless route first. A verified progressive AVIF can be adopted
 with its encoded media intact. A non-progressive AVIF with a proven, compatible
 8-bit RGB layout can be normalized in the selected final speed domain if its
@@ -494,6 +569,18 @@ child using the real batch-control protocol. Six existing distance/probe/final
 rejection regressions also passed. These probe tests do not establish the
 remaining strict D>0 acceptance contract or Photos acceptance.
 
+### Local distance search on synthetic pixel inputs (2026-12-02)
+
+With cjxl/djxl 0.14.0 (5c01630a, Apple Silicon), the positive-distance
+codestream size rose from 2,331 to 2,338 bytes on a smooth ramp at E3 and
+from 14,806 to 14,809 bytes on a tile pattern at E7 as D rose from 0.050 to
+0.051. Repeating each coordinate produced byte-identical codestreams.
+Three generated 128 × 96 RGB images (ramp, tiles and seeded texture) were
+encoded at E3 and E7 with one thread, D0 and 15 positive distances from
+0.001 to 0.999. All 114 codestreams decoded; the six D0 decodes reproduced
+every input sample. This measures the codec curve. Search and delivery
+still require actual measurements at the chosen coordinates.
+
 ### Full JPEG Search Order Comparison (2026-10-18)
 
 Compared the ascending implementation from `6675cccd` with the reference-first
@@ -550,6 +637,25 @@ order, 20 in descending order, and 9 in the project's reference-first order.
 These counts compare the same measured candidate files. This experiment
 excludes project metadata enrichment, final delivery checks, and Photos,
 so it does not measure end-to-end speed or justify changing the search order.
+
+### Signed worker measurements on synthetic JPEGs (2026-12-02)
+
+The signed Pemia 0.13.0 macOS IMG worker ran the local reversible JPEG route on an Apple M4 with 10 CPU cores, 16 GiB RAM and macOS 27.3 (26C5056a). The encoder and independent decoder were libjxl 0.14.0, revision `5c01630a`. Each search ran all eleven effort levels with the same reconstruction, metadata and local delivery checks. JPEG reconstruction uses no pixel distance setting. Two warmed scheduling profiles ran in tight, balanced, balanced, tight order. The encoder received one thread in tight and two in balanced.
+
+Single-file times are elapsed seconds from worker start to exit, two runs per profile. Peak memory is the highest observed sum of worker and descendant RSS in MiB, sampled about every 10 ms. Shared pages can appear in multiple processes. Candidate cost uses the worker's elapsed time including metadata handling and any contender reconstruction. Source and delivered sizes below are bytes.
+
+| Synthetic input | Source → JXL | Tight seconds | Balanced seconds | Peak MiB tight / balanced | Bytes E9 saved over best E1–E8 | E10+E11 share of candidate time |
+|---|---:|---:|---:|---:|---:|---:|
+| 320×192 smooth gradient | 1,371 → 457 | 1.91 both runs | 1.91–2.08 | 120 / 120 | 6 | 22% |
+| 1600×1024 textured gray | 87,333 → 75,260 | 2.49 both runs | 2.46–2.63 | 120 / 124 | 353 | 40% |
+| 960×640 fractal with a 321-byte XMP sidecar | 146,407 → 119,949 | 3.21–3.28 | 3.28–3.29 | 121 / 120 | 86 | 60% |
+| 1024×640 UltraHDR with an MPF gain map | 683,614 → 592,222 | 3.79–3.85 | 3.56–3.60 | 126 / 126 | 1,309 | 42% |
+| 2048×1536 seeded RGB noise, JPEG quality 94 | 6,031,616 → 5,493,496 | 16.71–30.55 | 17.58–28.09 | 399 / 393 | 16,012 | 52% |
+
+The first four files also ran together in a fresh directory per trial. Tight finished in 5.87 and 6.10 seconds with two concurrent `cjxl` processes observed and peak RSS of 226 and 232 MiB. Balanced finished in 4.77 and 4.57 seconds with four concurrent encoders and peaks of 401 and 428 MiB. The directory delivered 787,888 bytes from 918,725 JPEG bytes in both profiles. The high-entropy single-file trials overlapped a rise in the one-minute system load average from 2.9 to 11.9 across the series, which limits the timing comparison for that file.
+
+Across 24 measured worker invocations, 36 searches produced 396 completed candidates and 36 byte-identical independent JPEG reconstructions. E9 won on all five fixtures. The textured gray fixture tied at E9, E10 and E11. On the other four, E10 and E11 produced larger complete files. Each source produced the same delivered JXL SHA-256 across all its runs. Independent checks matched all eight embedded XMP packets to the sidecar and found a native `jhgm` gain-map box in all eight UltraHDR outputs. These local measurements retain full search and provide evidence for evaluating the memory cost of file-level concurrency. Photos and other platform builds remain outside this measurement.
+
 ## Standard IMG AVIF Fallback
 
 The standard extreme AVIF fallback can retain one direct, pixel-verified

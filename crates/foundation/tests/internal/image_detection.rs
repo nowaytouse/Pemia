@@ -337,14 +337,43 @@ Color space: RGB, D65, sRGB primaries, sRGB transfer function, rendering intent:
 }
 
 #[test]
-fn parse_jxlinfo_animation_hint_treats_zero_length_decoder_errors_as_static() {
+fn jxl_decoded_frame_count_requires_at_least_one_frame() {
+    assert!(classify_jxl_decoded_frame_count(0).is_err());
+    assert!(!classify_jxl_decoded_frame_count(1).unwrap());
+    assert!(classify_jxl_decoded_frame_count(2).unwrap());
+}
+
+#[test]
+fn parse_jxlinfo_animation_hint_rejects_decoder_errors_even_with_static_hints() {
     let output = "\
 Decoder error
 Animation length: 0.000 seconds
 Error reading file: /tmp/broken.jxl
 ";
 
-    assert_eq!(parse_jxlinfo_animation_hint(output), Some(false));
+    assert_eq!(parse_jxlinfo_animation_hint(output), None);
+    assert_eq!(
+        parse_jxlinfo_animation_hint("JPEG XL image, 2x2, lossy\nDecoder error\n"),
+        None
+    );
+    assert_eq!(
+        parse_jxlinfo_animation_hint("JPEG XL image, 2x2, lossy\nfilename: decoder error.jxl\n"),
+        Some(false)
+    );
+    assert_eq!(
+        parse_jxlinfo_animation_hint("have_animation: 1\n"),
+        Some(true)
+    );
+    assert_eq!(
+        parse_jxlinfo_animation_hint("JPEG XL animation, 2x2, 8-bit RGB\n"),
+        Some(true)
+    );
+    assert_eq!(
+        parse_jxlinfo_animation_hint(
+            "JPEG XL animation, 2x2, 8-bit RGB\nAnimation length: 0.000 seconds\n"
+        ),
+        Some(true)
+    );
 }
 
 #[test]
@@ -781,8 +810,16 @@ fn synthetic_avif_with_av1c(av1c_flags: u8) -> Vec<u8> {
     push_box(&mut data, *b"ftyp", b"avif\0\0\0\0");
     let mut meta = vec![0; 4];
     push_box(&mut meta, *b"pitm", &[0, 0, 0, 0, 0, 1]);
+    let mut iinf = vec![0, 0, 0, 0, 0, 1];
+    push_box(&mut iinf, *b"infe", b"\x02\0\0\0\0\x01\0\0av01\0");
+    push_box(&mut meta, *b"iinf", &iinf);
     let mut ipco = Vec::new();
-    push_box(&mut ipco, *b"av1C", &[0x81, 0, av1c_flags, 0]);
+    let profile = match av1c_flags {
+        0x08 | 0x60 => 2,
+        0x00 | 0x40 => 1,
+        _ => 0,
+    };
+    push_box(&mut ipco, *b"av1C", &[0x81, profile << 5, av1c_flags, 0]);
     let mut iprp = Vec::new();
     push_box(&mut iprp, *b"ipco", &ipco);
     push_box(
@@ -818,6 +855,8 @@ fn avif_compression_requires_positive_evidence() {
         detect_compression(&DetectedFormat::AVIF, &path).expect("422 avif"),
         CompressionType::Lossy
     );
+    let path = write("avif_bad_depth.avif", &synthetic_avif_with_av1c(0x2c));
+    assert!(detect_compression(&DetectedFormat::AVIF, &path).is_err());
 
     // 4:4:4 8-bit: pixel format proves nothing about AV1 quantization.
     let path = write("avif_444_8.avif", &synthetic_avif_with_av1c(0x00));

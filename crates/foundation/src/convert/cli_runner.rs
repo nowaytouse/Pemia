@@ -1,10 +1,10 @@
 use crate::batch::{PauseController, Summary, disk_full_pause_reason};
 use crate::common_utils::has_extension;
+use crate::delivery_codec_strategy::{RegularScope, covered_by_regular, exclude_regular};
 use crate::file_copier::{
     SUPPORTED_VIDEO_EXTENSIONS, VerifyDomain, copy_unsupported_files, verify_output_count,
 };
-use crate::report::{ConvertedByteTotals, print_summary};
-use crate::smart_file_copier::fix_extension_if_mismatch;
+use crate::report::{ConvertedByteTotals, finish_batch};
 use anyhow::{Context, Result};
 
 use rayon::prelude::*;
@@ -16,6 +16,10 @@ use std::time::Instant;
 
 pub trait CliProcessingResult {
     fn is_skipped(&self) -> bool;
+    /// A converter that already handled retention owns the choice of XMP policy.
+    fn handled_retention(&self) -> bool {
+        false
+    }
     fn is_success(&self) -> bool;
     /// True when the module is intentionally ignoring a file outside its
     /// processing domain. Unlike `is_skipped`, ignored results MUST NOT be
@@ -82,9 +86,33 @@ pub struct Config {
     pub label: String,
     pub base_dir: Option<PathBuf>,
     pub resume: bool,
-    pub protect_destructive_dirs: bool,
+    pub source_may_be_removed: bool,
     pub prune_empty_source_dirs: bool,
     pub error_mode: crate::BatchErrorMode,
+    pub delivery_settings_id: String,
+    pub force: bool,
+}
+
+/// Resolve the selected root once while preserving nested names and leaf links for validation.
+#[must_use]
+pub fn canonicalize_run_roots(input: &Path, base_dir: Option<&Path>) -> (PathBuf, Option<PathBuf>) {
+    let resolved_base = base_dir.map(crate::media_conversion_gate::canonicalize_for_tool_input);
+    if input.is_symlink() && !input.is_dir() {
+        return (input.to_owned(), resolved_base);
+    }
+    if let (Some(base), Some(resolved)) = (base_dir, resolved_base.as_ref())
+        && let Ok(relative) = input.strip_prefix(base)
+        && relative
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        // The relative name is the delivery location, including when an input directory is an alias.
+        return (resolved.join(relative), resolved_base);
+    }
+    (
+        crate::media_conversion_gate::canonicalize_for_tool_input(input),
+        resolved_base,
+    )
 }
 
 /// Resolve `base_dir` for video `run` command. Shared by `vid_hevc` and
@@ -138,7 +166,7 @@ where
     if let Err(e) = crate::safety::check_apple_photos_library(input) {
         anyhow::bail!("{e}");
     }
-    if config.protect_destructive_dirs
+    if config.source_may_be_removed
         && let Err(e) = crate::safety::check_dangerous_directory(input)
     {
         anyhow::bail!("{e}");
@@ -148,7 +176,7 @@ where
         if let Err(e) = crate::safety::check_apple_photos_library(out_dir) {
             anyhow::bail!("{e}");
         }
-        if config.protect_destructive_dirs
+        if config.source_may_be_removed
             && let Err(e) = crate::safety::check_dangerous_directory(out_dir)
         {
             anyhow::bail!("{e}");
@@ -157,31 +185,49 @@ where
 
     let saved_dir_timestamps = crate::metadata::save_directory_timestamps(input)
         .context("snapshot video source directory metadata before processing")?;
-    let files = crate::collect_video_files_for_perceived_speed(
-        input,
-        SUPPORTED_VIDEO_EXTENSIONS,
-        recursive,
-    )?;
+    let mut files =
+        crate::batch::collect_admitted_video_files(input, SUPPORTED_VIDEO_EXTENSIONS, recursive)?;
+    let total_files = files.len();
+    let audit_pipeline = crate::infra::static_logs::audit_pipeline_from_label(&config.label);
+    crate::infra::static_logs::log_batch_start_audit(audit_pipeline, &config.label, total_files);
+    let filtered = RegularScope::Video.filter(&mut files, config.error_mode)?;
 
     if files.is_empty() {
-        crate::media_conversion_gate::delivery_pipeline_path_audit(
-            "delivery_pipeline_batch",
-            input,
-            format!(
-                "No video files found in directory: {}\nSupported video formats: {}\nUse img for \
+        if total_files == 0 {
+            crate::media_conversion_gate::delivery_pipeline_path_audit(
+                "delivery_pipeline_batch",
+                input,
+                format!(
+                    "No video files found in directory: {}\nSupported video formats: {}\nUse img for \
                  images",
-                input.display(),
-                SUPPORTED_VIDEO_EXTENSIONS.join(", ")
-            ),
-        );
-        print_summary(
-            &Summary::new(),
+                    input.display(),
+                    SUPPORTED_VIDEO_EXTENSIONS.join(", ")
+                ),
+            );
+        }
+        finish_batch(
+            &filtered,
             start_time.elapsed(),
             ConvertedByteTotals::default(),
             &config.label,
         );
+        anyhow::ensure!(
+            filtered.failed == 0,
+            "Regular VID scope inspection failed for {} files",
+            filtered.failed
+        );
         return Ok(());
     }
+
+    crate::system_memory::check_batch_output_space(
+        crate::media_conversion_gate::delivery_disk_check_path_or_input(
+            config.output.as_deref(),
+            input,
+            "video worker disk preflight",
+        ),
+        files.iter().map(crate::batch::AdmittedMediaFile::bytes),
+        true,
+    )?;
 
     crate::log_info!(
         crate::infra::static_logs::messages::LABEL_BATCH,
@@ -197,13 +243,9 @@ where
     // current task.
     crate::progress_mode::reset_session_stats();
 
-    // Pre-flight disk space check: require at least the total input size free on
-    // the output volume. This catches "No space left on device" before encoding
-    // starts rather than mid-encode. Skip if MFB_SKIP_DISK_PRECHECK=1 (script
-    // has already done the check). Initialize checkpoint manager if resume is
-    // enabled
+    crate::clear_processed_list();
     let checkpoint = if config.resume {
-        let cp =
+        let mut cp =
             crate::checkpoint::Manager::new_resuming_with_context(input, config.output.as_deref())
                 .with_context(|| {
                     format!(
@@ -211,85 +253,25 @@ where
                         input.display()
                     )
                 })?;
-        // Detect when user deleted the output directory to start fresh:
-        // clear old checkpoint state so all files get reprocessed.
+        let paths: Vec<_> = files.iter().map(|file| file.path().to_path_buf()).collect();
+        cp.prepare_delivery_sources(&paths, config.delivery_settings_id.clone(), config.force)
+            .context("failed to prepare checkpoint delivery evidence")?;
         if cp.is_resume_mode() {
             crate::log_info!(
                 crate::infra::static_logs::messages::LABEL_CHECKPOINT,
                 &format!(
-                    "{} Resume: skipping {} already completed files",
-                    crate::media_conversion_gate::ui_icon_pick("📂", "[DIR]"),
-                    files.iter().filter(|path| cp.is_completed(path)).count()
+                    "{} Resume: checking saved delivery evidence for each file",
+                    crate::media_conversion_gate::ui_icon_pick("📂", "[DIR]")
                 )
             );
-        } else {
-            crate::clear_processed_list();
         }
         Some(cp)
     } else {
         None
     };
 
-    if std::env::var(crate::constants::ENV_MFB_SKIP_DISK_PRECHECK).as_deref() != Ok("1") {
-        let total_input_size: u64 = files
-            .iter()
-            .map(|f| match crate::io_utils::metadata_with_retry(f) {
-                Ok(metadata) => metadata.len(),
-                Err(err) => {
-                    crate::media_conversion_gate::delivery_pipeline_path_audit(
-                        "delivery_pipeline_cli",
-                        f,
-                        format!(
-                            "Failed to retrieve metadata for {}; skipping in total size \
-                             estimation: {}",
-                            f.display(),
-                            err
-                        ),
-                    );
-                    0
-                }
-            })
-            .sum();
-        let check_path = crate::media_conversion_gate::delivery_disk_check_path_or_input(
-            config.output.as_deref(),
-            input,
-            "cli_runner disk preflight",
-        );
-        if let Some(avail) = crate::system_memory::get_available_disk_bytes(check_path) {
-            // Reserve safety headroom on top of total input size (temp files, partial
-            // encodes, etc.)
-            let required =
-                total_input_size.saturating_add(crate::constants::DISK_SAFETY_HEADROOM_BYTES);
-            if avail < required {
-                let avail_gb = crate::numeric_cast::u64_to_f64(avail)
-                    / (1_024.0_f64 * 1_024.0_f64 * 1_024.0_f64);
-                let required_gb = crate::numeric_cast::u64_to_f64(required)
-                    / (1_024.0_f64 * 1_024.0_f64 * 1_024.0_f64);
-                anyhow::bail!(format!(
-                    "{}\n   💾 Available: {avail_gb:.2} GB\n   💾 Required:  {required_gb:.2} GB \
-                     (estimated input size + 1 GB safety headroom)\n   {} Free up space or \
-                     specify a different output volume via --output.",
-                    crate::media_conversion_gate::ui_user_facing_error(
-                        "Insufficient disk space on output volume."
-                    ),
-                    crate::media_conversion_gate::ui_icon_pick("💡", "[HINT]")
-                ));
-            }
-            crate::log_info!(
-                crate::infra::static_logs::messages::LABEL_DISK,
-                &format!(
-                    "Disk space OK: {:.2} GB available, {:.2} GB required",
-                    crate::numeric_cast::u64_to_f64(avail)
-                        / (1_024.0_f64 * 1_024.0_f64 * 1_024.0_f64),
-                    crate::numeric_cast::u64_to_f64(required)
-                        / (1_024.0_f64 * 1_024.0_f64 * 1_024.0_f64)
-                )
-            );
-        }
-    }
     let checkpoint = checkpoint.map(Arc::new);
 
-    let total_files = files.len();
     let pause_controller = Arc::new(PauseController::new());
     let progress_bar = Arc::new(crate::CoarseProgressBar::new_file_stage(
         crate::numeric_cast::usize_to_u64(total_files),
@@ -302,11 +284,11 @@ where
     let parallel_tasks = thread_config.parallel_tasks.max(1);
     let succeeded = AtomicUsize::new(0);
     let skipped = AtomicUsize::new(0);
-    let ignored = AtomicUsize::new(0);
-    let failed = AtomicUsize::new(0);
-    let processed = AtomicUsize::new(0);
+    let ignored = AtomicUsize::new(filtered.ignored);
+    let failed = AtomicUsize::new(filtered.failed);
+    let processed = AtomicUsize::new(filtered.total);
     let converted_bytes = Mutex::new(ConvertedByteTotals::default());
-    let errors: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+    let errors: Mutex<Vec<(PathBuf, String)>> = Mutex::new(filtered.errors);
     let abort_requested = AtomicBool::new(false);
     let abort_reason: Mutex<Option<String>> = Mutex::new(None);
 
@@ -390,8 +372,6 @@ where
         }
     };
 
-    let audit_pipeline = crate::infra::static_logs::audit_pipeline_from_label(&config.label);
-    crate::infra::static_logs::log_batch_start_audit(audit_pipeline, &config.label, files.len());
     let request_abort = |file: &Path, reason: &str| {
         if !abort_requested.swap(true, Ordering::SeqCst) {
             *crate::media_conversion_gate::mutex_guard_or_recover(
@@ -400,9 +380,63 @@ where
             ) = Some(format!("{}: {reason}", file.display()));
         }
     };
+    let record_skip = |file: &Path, message: &str, copy: bool| {
+        if copy
+            && let Err(error) = crate::smart_file_copier::copy_on_skip_or_fail(
+                file,
+                config.output.as_deref(),
+                config.base_dir.as_deref(),
+                true,
+            )
+        {
+            let reason = format!("failed to preserve skipped source: {error}");
+            crate::infra::static_logs::log_file_outcome_audit(
+                audit_pipeline,
+                "failed",
+                file,
+                &reason,
+            );
+            crate::media_conversion_gate::delivery_pipeline_batch_audit(
+                "delivery_pipeline_cli",
+                format!("{}: {reason}", file.display()),
+            );
+            failed.fetch_add(1, Ordering::Relaxed);
+            crate::media_conversion_gate::mutex_guard_or_recover("cli_batch_errors", errors.lock())
+                .push((file.to_path_buf(), reason.clone()));
+            crate::progress_mode::video_processed_failure();
+            if config.error_mode.should_abort_error(&error) {
+                request_abort(file, &reason);
+            }
+            return;
+        }
+        crate::infra::static_logs::log_file_outcome_audit(audit_pipeline, "skipped", file, message);
+        crate::log_info!(
+            crate::infra::static_logs::messages::LABEL_BATCH,
+            &format!(
+                "⏭️ {} → SKIP ({message})",
+                crate::media_conversion_gate::path_file_name_for_log(file)
+            )
+        );
+        skipped.fetch_add(1, Ordering::Relaxed);
+        crate::progress_mode::video_skipped(file, message);
+    };
+    let checkpoint_failure = |file: &Path, err: &std::io::Error, conflict: bool| {
+        let reason = format!("checkpoint delivery evidence failed: {err}");
+        crate::infra::static_logs::log_file_outcome_audit(audit_pipeline, "failed", file, &reason);
+        failed.fetch_add(1, Ordering::Relaxed);
+        crate::media_conversion_gate::mutex_guard_or_recover("cli_batch_errors", errors.lock())
+            .push((file.to_path_buf(), reason.clone()));
+        crate::progress_mode::video_processed_failure();
+        if !conflict || config.error_mode.is_fail_fast() {
+            request_abort(file, &reason);
+        }
+        let current = processed.fetch_add(1, Ordering::Relaxed) + 1;
+        progress_bar.set(crate::numeric_cast::usize_to_u64(current));
+    };
 
     pool.install(|| {
-        files.par_iter().for_each(|file| {
+        files.par_iter().for_each(|admitted| {
+            let file = admitted.path();
             if pause_controller.is_paused() || abort_requested.load(Ordering::SeqCst) {
                 return;
             }
@@ -426,19 +460,16 @@ where
 
             progress_bar.set_message(&display_name);
 
-            // Fix extension by content first; after fix, only treat as video if extension
-            // still matches. When writing to a separate output tree, keep the
-            // source immutable.
-            let fixed = match if config.output.is_some() {
-                crate::smart_file_copier::check_extension_mismatch_readonly(file)
-            } else {
-                fix_extension_if_mismatch(file)
-            } {
-                Ok(path) => path,
+            let video_candidate = match inspect_admitted_video(admitted) {
+                Ok(candidate) => candidate,
                 Err(err) => {
                     crate::media_conversion_gate::delivery_pipeline_batch_audit(
                         "delivery_pipeline_cli",
-                        format!("Extension fix failed for {}: {}", file.display(), err),
+                        format!(
+                            "Video input inspection failed for {}: {}",
+                            file.display(),
+                            err
+                        ),
                     );
                     if let Some(reason) = disk_full_pause_reason(&err.to_string()) {
                         if pause_controller.request_pause(file, reason.clone()) {
@@ -461,7 +492,7 @@ where
                         "cli_batch_errors",
                         errors.lock(),
                     )
-                    .push((file.clone(), err_msg));
+                    .push((file.to_path_buf(), err_msg));
                     crate::progress_mode::video_processed_failure();
                     if config.error_mode.should_abort_error(&err) {
                         request_abort(file, &err.to_string());
@@ -472,10 +503,10 @@ where
                 }
             };
 
-            if !has_extension(&fixed, SUPPORTED_VIDEO_EXTENSIONS) {
+            if !video_candidate {
                 const IGNORE_REASON: &str = "outside video domain after content check";
                 crate::progress_mode::video_ignored(
-                    &fixed,
+                    file,
                     IGNORE_REASON,
                     Some(crate::infra::static_logs::audit_ignore_class::VID_OUT_OF_DOMAIN),
                 );
@@ -483,7 +514,7 @@ where
                     crate::infra::static_logs::messages::LABEL_BATCH,
                     &format!(
                         "⏭️ {} → IGNORE ({})",
-                        crate::media_conversion_gate::path_file_name_for_log(&fixed),
+                        crate::media_conversion_gate::path_file_name_for_log(file),
                         IGNORE_REASON
                     )
                 );
@@ -493,39 +524,72 @@ where
                 return;
             }
 
-            if let Some(cp) = checkpoint.as_ref()
-                && cp.is_completed(&fixed)
-            {
+            let delivery_inputs = if let Some(cp) = checkpoint.as_ref() {
+                match cp.delivery_inputs(file) {
+                    Ok(inputs) => Some(inputs),
+                    Err(err) => {
+                        checkpoint_failure(file, &err, false);
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+            let reusable = match (checkpoint.as_ref(), delivery_inputs.as_ref()) {
+                (Some(cp), Some(inputs)) => match cp.can_reuse_delivery(file, inputs) {
+                    Ok(reusable) => reusable,
+                    Err(err) => {
+                        checkpoint_failure(
+                            file,
+                            &err,
+                            err.kind() == std::io::ErrorKind::InvalidData,
+                        );
+                        return;
+                    }
+                },
+                _ => false,
+            };
+            if reusable {
+                let checked = crate::advanced_photos::SourceSnapshot::from_environment(file)
+                    .and_then(|snapshot| {
+                        snapshot.map_or(Ok(()), |snapshot| snapshot.require_recorded())
+                    });
+                if let Err(error) = checked {
+                    checkpoint_failure(file, &std::io::Error::other(error), false);
+                    return;
+                }
                 if crate::progress_mode::is_verbose_mode() {
                     crate::log_info!(
                         crate::infra::static_logs::messages::LABEL_CHECKPOINT,
                         &format!(
-                            "SKIP: {} (Already recorded as completed in checkpoint)",
-                            crate::media_conversion_gate::path_file_name_for_log(&fixed)
+                            "SKIP: {} (checkpoint delivery verified)",
+                            crate::media_conversion_gate::path_file_name_for_log(file)
                         )
                     );
                 }
                 crate::infra::static_logs::log_file_outcome_audit(
                     audit_pipeline,
                     "skipped",
-                    &fixed,
-                    "checkpoint already completed",
+                    file,
+                    "checkpoint delivery verified",
                 );
                 skipped.fetch_add(1, Ordering::Relaxed);
-                crate::progress_mode::video_skipped(&fixed, "checkpoint already completed");
+                crate::progress_mode::video_skipped(file, "checkpoint delivery verified");
                 let current = processed.fetch_add(1, Ordering::Relaxed) + 1;
                 crate::progress_mode::write_progress_line_to_run_log(
                     start_time.elapsed().as_secs(),
                     crate::numeric_cast::usize_to_u64(current),
                     crate::numeric_cast::usize_to_u64(total_files),
-                    &crate::media_conversion_gate::path_file_name_for_log(&fixed),
+                    &crate::media_conversion_gate::path_file_name_for_log(file),
                 );
                 progress_bar.set(crate::numeric_cast::usize_to_u64(current));
                 return;
             }
 
-            match crate::progress_mode::with_deferred_skip_reporting(|| converter(fixed.as_path()))
-            {
+            match crate::progress_mode::with_deferred_skip_reporting(|| {
+                admitted.verify_unchanged()?;
+                converter(file)
+            }) {
                 Ok(result) => {
                     if result.is_ignored() {
                         // Domain ignore: do not copy here. Copying would create
@@ -539,13 +603,13 @@ where
                             crate::infra::static_logs::messages::LABEL_BATCH,
                             &format!(
                                 "⏭️ {} → IGNORE ({})",
-                                crate::media_conversion_gate::path_file_name_for_log(&fixed),
+                                crate::media_conversion_gate::path_file_name_for_log(file),
                                 ignore_reason.as_ref()
                             )
                         );
                         ignored.fetch_add(1, Ordering::Relaxed);
                         crate::progress_mode::video_ignored(
-                            &fixed,
+                            file,
                             ignore_reason.as_ref(),
                             Some(crate::infra::static_logs::audit_ignore_class::VID_OUT_OF_DOMAIN),
                         );
@@ -555,70 +619,29 @@ where
                             "unknown",
                             "cli_runner skip",
                         );
-                        // Copy original file to output directory for skips to ensure a complete
-                        // output set.
-                        if let Err(copy_err) = crate::smart_file_copier::copy_on_skip_or_fail(
-                            &fixed,
-                            config.output.as_deref(),
-                            config.base_dir.as_deref(),
-                            true,
-                        ) {
-                            crate::infra::static_logs::log_file_outcome_audit(
-                                audit_pipeline,
-                                "failed",
-                                &fixed,
-                                &format!("failed to preserve skipped source: {copy_err}"),
-                            );
-                            crate::media_conversion_gate::delivery_pipeline_batch_audit(
-                                "delivery_pipeline_cli",
-                                format!(
-                                    "Failed to copy skipped file {}: {}",
-                                    fixed.display(),
-                                    copy_err
-                                ),
-                            );
-                            failed.fetch_add(1, Ordering::Relaxed);
-                            crate::media_conversion_gate::mutex_guard_or_recover(
-                                "cli_batch_errors",
-                                errors.lock(),
-                            )
-                            .push((
-                                fixed.clone(),
-                                format!("failed to preserve skipped source: {copy_err}"),
-                            ));
-                            crate::progress_mode::video_processed_failure();
-                            request_abort(
-                                &fixed,
-                                &format!("failed to preserve skipped source: {copy_err}"),
-                            );
-                        } else {
-                            crate::infra::static_logs::log_file_outcome_audit(
-                                audit_pipeline,
-                                "skipped",
-                                &fixed,
-                                skip_reason.as_ref(),
-                            );
-                            crate::log_info!(
-                                crate::infra::static_logs::messages::LABEL_BATCH,
-                                &format!(
-                                    "⏭️ {} → SKIP ({})",
-                                    crate::media_conversion_gate::path_file_name_for_log(&fixed),
-                                    skip_reason.as_ref()
-                                )
-                            );
-                            skipped.fetch_add(1, Ordering::Relaxed);
-                            crate::progress_mode::video_skipped(&fixed, skip_reason.as_ref());
-                        }
+                        record_skip(file, skip_reason.as_ref(), !result.handled_retention());
                     } else if result.is_success() {
-                        let checkpoint_error = checkpoint
-                            .as_ref()
-                            .and_then(|cp| cp.mark_completed(&fixed).err());
+                        let checkpoint_error =
+                            match (checkpoint.as_ref(), delivery_inputs, result.output_path()) {
+                                (Some(cp), Some(before), Some(output)) => match file.try_exists() {
+                                    Ok(true) => {
+                                        cp.mark_delivered(file, Path::new(output), before).err()
+                                    }
+                                    Ok(false) if config.source_may_be_removed => None,
+                                    Ok(false) => Some(std::io::Error::new(
+                                        std::io::ErrorKind::NotFound,
+                                        "source disappeared without an enabled deletion policy",
+                                    )),
+                                    Err(err) => Some(err),
+                                },
+                                _ => None,
+                            };
                         if let Some(err) = checkpoint_error {
                             crate::media_conversion_gate::delivery_pipeline_batch_audit(
                                 "delivery_pipeline_batch",
                                 format!(
                                     "Integrity failure marking file as completed (path={}): {}",
-                                    fixed.display(),
+                                    file.display(),
                                     err
                                 ),
                             );
@@ -628,12 +651,12 @@ where
                                 errors.lock(),
                             )
                             .push((
-                                fixed.clone(),
+                                file.to_path_buf(),
                                 format!("failed to mark checkpoint complete: {err}"),
                             ));
                             crate::progress_mode::video_processed_failure();
                             request_abort(
-                                &fixed,
+                                file,
                                 &format!("failed to mark checkpoint complete: {err}"),
                             );
                         } else {
@@ -641,7 +664,7 @@ where
                                 crate::infra::static_logs::messages::LABEL_BATCH,
                                 &format!(
                                     "{} → {} ({}) ✅",
-                                    crate::media_conversion_gate::path_file_name_for_log(&fixed),
+                                    crate::media_conversion_gate::path_file_name_for_log(file),
                                     crate::media_conversion_gate::trace_label_or_default(
                                         result.output_path(),
                                         "?",
@@ -669,10 +692,10 @@ where
                         }
                     } else {
                         if let Some(reason) = disk_full_pause_reason(result.message()) {
-                            if pause_controller.request_pause(&fixed, reason.clone()) {
+                            if pause_controller.request_pause(file, reason.clone()) {
                                 crate::media_conversion_gate::delivery_pipeline_batch_audit(
                                     "delivery_pipeline_batch",
-                                    format!("Batch paused at {}: {}", fixed.display(), reason),
+                                    format!("Batch paused at {}: {}", file.display(), reason),
                                 );
                             }
                             return;
@@ -680,7 +703,7 @@ where
                         crate::infra::static_logs::log_file_outcome_audit_with_class(
                             audit_pipeline,
                             "failed",
-                            &fixed,
+                            file,
                             result.message(),
                             result.skip_reason(),
                         );
@@ -689,7 +712,7 @@ where
                             &format!(
                                 "{} → FAILED ({})",
                                 crate::media_conversion_gate::ui_user_facing_error(
-                                    crate::media_conversion_gate::path_file_name_for_log(&fixed),
+                                    crate::media_conversion_gate::path_file_name_for_log(file),
                                 ),
                                 result.message()
                             )
@@ -699,118 +722,34 @@ where
                             "cli_batch_errors",
                             errors.lock(),
                         )
-                        .push((fixed.clone(), result.message().to_string()));
+                        .push((file.to_path_buf(), result.message().to_string()));
                         crate::progress_mode::video_processed_failure();
                         if config.error_mode.is_fail_fast() {
-                            request_abort(&fixed, result.message());
+                            request_abort(file, result.message());
                         }
                     }
                 }
                 Err(err) => {
                     let should_abort = config.error_mode.should_abort_error(&err);
                     let error_msg = err.to_string();
-                    let maybe_ue = err.downcast_ref::<crate::unified_error::UnifiedError>();
+                    let failure = crate::UnifiedError::processing_failure(&err);
 
-                    // Fallback: search the error chain if direct downcast fails (handles multiple
-                    // wrapping layers)
-                    let ue_from_chain = if maybe_ue.is_none() {
-                        err.chain()
-                            .find_map(|e| e.downcast_ref::<crate::unified_error::UnifiedError>())
-                    } else {
-                        maybe_ue
-                    };
+                    let is_skip = failure.is_some_and(crate::UnifiedError::is_skip);
 
-                    let is_skip =
-                        ue_from_chain.is_some_and(crate::unified_error::UnifiedError::is_skip);
-
-                    let should_copy = ue_from_chain
-                        .is_some_and(crate::unified_error::UnifiedError::should_copy_original)
+                    let should_copy = failure
+                        .is_some_and(crate::UnifiedError::should_copy_original)
                         && !matches!(
-                            ue_from_chain,
+                            failure,
                             Some(crate::unified_error::UnifiedError::OutputExists { .. })
                         );
 
                     if is_skip {
-                        if should_copy {
-                            // Copy original file to output directory for skip errors to ensure a
-                            // complete output set.
-                            if let Err(copy_err) = crate::smart_file_copier::copy_on_skip_or_fail(
-                                &fixed,
-                                config.output.as_deref(),
-                                config.base_dir.as_deref(),
-                                true,
-                            ) {
-                                crate::infra::static_logs::log_file_outcome_audit(
-                                    audit_pipeline,
-                                    "failed",
-                                    &fixed,
-                                    &format!("failed to preserve skipped source: {copy_err}"),
-                                );
-                                crate::media_conversion_gate::delivery_pipeline_batch_audit(
-                                    "delivery_pipeline_cli",
-                                    format!(
-                                        "Failed to copy skipped file {}: {}",
-                                        fixed.display(),
-                                        copy_err
-                                    ),
-                                );
-                                failed.fetch_add(1, Ordering::Relaxed);
-                                crate::media_conversion_gate::mutex_guard_or_recover(
-                                    "cli_batch_errors",
-                                    errors.lock(),
-                                )
-                                .push((
-                                    fixed.clone(),
-                                    format!("failed to preserve skipped source: {copy_err}"),
-                                ));
-                                crate::progress_mode::video_processed_failure();
-                                request_abort(
-                                    &fixed,
-                                    &format!("failed to preserve skipped source: {copy_err}"),
-                                );
-                            } else {
-                                crate::infra::static_logs::log_file_outcome_audit(
-                                    audit_pipeline,
-                                    "skipped",
-                                    &fixed,
-                                    &error_msg,
-                                );
-                                crate::log_info!(
-                                    crate::infra::static_logs::messages::LABEL_BATCH,
-                                    &format!(
-                                        "⏭️ {} → SKIP ({})",
-                                        crate::media_conversion_gate::path_file_name_for_log(
-                                            &fixed
-                                        ),
-                                        error_msg
-                                    )
-                                );
-                                skipped.fetch_add(1, Ordering::Relaxed);
-                                crate::progress_mode::video_skipped(&fixed, &error_msg);
-                            }
-                        } else {
-                            crate::infra::static_logs::log_file_outcome_audit(
-                                audit_pipeline,
-                                "skipped",
-                                &fixed,
-                                &error_msg,
-                            );
-                            crate::log_info!(
-                                crate::infra::static_logs::messages::LABEL_BATCH,
-                                &format!(
-                                    "⏭️ {} → SKIP ({})",
-                                    crate::media_conversion_gate::path_file_name_for_log(&fixed),
-                                    error_msg
-                                )
-                            );
-                            skipped.fetch_add(1, Ordering::Relaxed);
-                            crate::progress_mode::video_skipped(&fixed, &error_msg);
-                        }
+                        record_skip(file, &error_msg, should_copy);
                     } else if let Some(reason) = disk_full_pause_reason(&error_msg) {
-                        if pause_controller.request_pause(&fixed, reason.clone()) {
+                        if pause_controller.request_pause(file, reason.clone()) {
                             crate::media_conversion_gate::delivery_pipeline_batch_audit(
                                 "delivery_pipeline_batch",
-                                format!("Batch paused at {}: {}", fixed.display(), reason),
+                                format!("Batch paused at {}: {}", file.display(), reason),
                             );
                         }
                         return;
@@ -818,14 +757,14 @@ where
                         crate::infra::static_logs::log_file_outcome_audit(
                             audit_pipeline,
                             "failed",
-                            &fixed,
+                            file,
                             &error_msg,
                         );
                         crate::media_conversion_gate::delivery_pipeline_batch_audit(
                             "delivery_pipeline_cli",
                             format!(
                                 "{} failed: {}",
-                                crate::media_conversion_gate::path_file_name_for_log(&fixed),
+                                crate::media_conversion_gate::path_file_name_for_log(file),
                                 err
                             ),
                         );
@@ -834,11 +773,11 @@ where
                             "cli_batch_errors",
                             errors.lock(),
                         )
-                        .push((fixed.clone(), error_msg));
+                        .push((file.to_path_buf(), error_msg));
 
                         crate::progress_mode::video_processed_failure();
                         if should_abort {
-                            request_abort(&fixed, &err.to_string());
+                            request_abort(file, &err.to_string());
                         }
                     }
                 }
@@ -849,7 +788,7 @@ where
                 start_time.elapsed().as_secs(),
                 crate::numeric_cast::usize_to_u64(current),
                 crate::numeric_cast::usize_to_u64(total_files),
-                &crate::media_conversion_gate::path_file_name_for_log(&fixed),
+                &crate::media_conversion_gate::path_file_name_for_log(file),
             );
             progress_bar.set(crate::numeric_cast::usize_to_u64(current));
         });
@@ -884,58 +823,7 @@ where
         progress_bar.finish();
     }
 
-    // Cleanup checkpoint only on 100% success.
-    let checkpoint_error = if let Some(cp) = checkpoint {
-        if batch_result.paused {
-            if let Err(err) = cp.release_lock() {
-                crate::media_conversion_gate::delivery_pipeline_batch_audit(
-                    "delivery_pipeline_batch",
-                    format!("Failed to release file lock during batch pause: {err}"),
-                );
-                Some(format!(
-                    "failed to release checkpoint lock during batch pause: {err}"
-                ))
-            } else {
-                None
-            }
-        } else if batch_result.failed == 0 && abort_reason.is_none() {
-            if let Err(err) = cp.cleanup() {
-                crate::media_conversion_gate::delivery_pipeline_batch_audit(
-                    "delivery_pipeline_batch",
-                    format!(
-                        "100% success reached, but failed to purge completed-list state: {err}"
-                    ),
-                );
-                Some(format!("failed to purge completed checkpoint state: {err}"))
-            } else {
-                None
-            }
-        } else if let Err(err) = cp.release_lock() {
-            crate::media_conversion_gate::delivery_pipeline_batch_audit(
-                "delivery_pipeline_batch",
-                format!("Failed to release file lock after batch failure: {err}"),
-            );
-            Some(format!(
-                "failed to release checkpoint lock after batch failure: {err}"
-            ))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    crate::infra::static_logs::log_batch_complete_audit(
-        audit_pipeline,
-        batch_result.succeeded,
-        batch_result.skipped,
-        batch_result.ignored,
-        batch_result.failed,
-        batch_result.total,
-        batch_result.unprocessed,
-    );
-
-    print_summary(
+    finish_batch(
         &batch_result,
         start_time.elapsed(),
         *crate::media_conversion_gate::mutex_guard_or_recover(
@@ -946,9 +834,6 @@ where
     );
 
     let finalization = (|| -> Result<()> {
-        if let Some(error) = checkpoint_error {
-            anyhow::bail!(error);
-        }
         if batch_result.paused {
             return Ok(());
         }
@@ -957,11 +842,15 @@ where
         }
 
         if let Some(ref output_dir) = config.output {
-            crate::log_info!(
-                crate::infra::static_logs::messages::LABEL_BATCH,
-                crate::infra::static_logs::messages::MSG_COPY_UNSUPPORTED
-            );
-            let copy_result = copy_unsupported_files(input, output_dir, recursive);
+            let copy_result = if exclude_regular() || crate::runtime_config::regular_vid_only() {
+                crate::file_copier::CopyResult::new()
+            } else {
+                crate::log_info!(
+                    crate::infra::static_logs::messages::LABEL_BATCH,
+                    crate::infra::static_logs::messages::MSG_COPY_UNSUPPORTED
+                );
+                copy_unsupported_files(input, output_dir, recursive)
+            };
             if copy_result.copied > 0 {
                 crate::log_info!(
                     crate::infra::static_logs::messages::LABEL_COPY,
@@ -1048,10 +937,10 @@ where
         (Err(error), _) | (_, Err(error)) => return Err(error),
         (Ok(()), Ok(())) => {}
     }
-    if config.prune_empty_source_dirs {
+    if !batch_result.paused && config.prune_empty_source_dirs {
         let source_dirs = files
             .iter()
-            .filter_map(|path| path.parent().map(Path::to_path_buf))
+            .filter_map(|file| file.path().parent().map(Path::to_path_buf))
             .collect::<Vec<_>>();
         crate::io_utils::prune_empty_directories_within(input, &source_dirs).with_context(
             || {
@@ -1062,8 +951,54 @@ where
             },
         )?;
     }
+    if let Some(cp) = checkpoint {
+        if batch_result.paused || batch_result.unprocessed != 0 {
+            cp.release_lock()
+                .context("release incomplete video checkpoint")?;
+        } else {
+            cp.cleanup().context("clear verified video checkpoint")?;
+        }
+    }
     Ok(())
 }
+fn inspect_admitted_video(file: &crate::batch::AdmittedMediaFile) -> Result<bool> {
+    file.verify_unchanged()?;
+    let candidate = is_video_input_candidate(file.path())?;
+    file.verify_unchanged()?;
+    Ok(candidate)
+}
+
+fn is_video_input_candidate(path: &Path) -> Result<bool> {
+    use std::io::{Read, Seek};
+    let mut file = crate::conversion::open_validated_input(path).map_err(anyhow::Error::msg)?;
+    let format = crate::format_detect::detect_open_format(path, &mut file)?;
+    if format == crate::format_detect::FormatKind::Png {
+        return Ok(crate::image::png_validation::is_apng_on_open_file(
+            path, &mut file,
+        )?);
+    }
+    if format == crate::format_detect::FormatKind::WebP {
+        return crate::image_formats::webp::declares_animation(&mut file)
+            .map_err(crate::UnifiedError::from)
+            .map_err(Into::into);
+    }
+    if let Some(extension) = format.canonical_extension() {
+        return Ok(SUPPORTED_VIDEO_EXTENSIONS.contains(&extension));
+    }
+    // Legacy containers without a known signature still reach the worker's full media probe.
+    file.rewind()?;
+    let mut header = [0; 64];
+    let count = file.read(&mut header)?;
+    Ok(
+        match crate::quality_matcher::SourceCodec::identify_by_header(&header[..count]) {
+            Some(codec) if codec != crate::quality_matcher::SourceCodec::Unknown => {
+                codec.is_video() || codec.can_be_animated()
+            }
+            _ => has_extension(path, SUPPORTED_VIDEO_EXTENSIONS),
+        },
+    )
+}
+
 fn process_single_file<F, R>(config: &Config, converter: F) -> Result<()>
 where
     F: Fn(&Path) -> Result<R> + Sync,
@@ -1081,36 +1016,32 @@ where
         anyhow::bail!("{e}");
     }
 
-    // Fix extension by content first so all downstream checks see the real format
-    // (avoids disguised-extension panic). When an output directory is
-    // configured the source tree must remain immutable: use the readonly
-    // variant that logs mismatches without renaming source files.
-    let fixed_input = if config.output.is_some() {
-        crate::smart_file_copier::check_extension_mismatch_readonly(&config.input)?
-    } else {
-        fix_extension_if_mismatch(&config.input)?
-    };
-    let input = fixed_input.as_path();
-
-    if !has_extension(input, SUPPORTED_VIDEO_EXTENSIONS) {
-        let ext_str = crate::media_conversion_gate::delivery_cli_extension_display_or_none(input);
-        let supported = SUPPORTED_VIDEO_EXTENSIONS.join(", ");
+    let input = config.input.as_path();
+    if !is_video_input_candidate(input)? {
         crate::log_info!(
             crate::infra::static_logs::messages::LABEL_BATCH,
-            &format!(
-                "IGNORED: outside video domain: {input_display} (extension after content check: \
-                 .{ext_str}; supported video formats: {supported})",
-                input_display = input.display(),
-            )
+            &format!("IGNORED: outside video domain: {}", input.display())
         );
         crate::report::print_single_file_outcome(crate::conversion::Outcome::Ignored);
         return Ok(());
     }
 
+    if exclude_regular() && covered_by_regular(input)? {
+        RegularScope::Video.report_exclusion(input);
+        crate::report::print_single_file_outcome(crate::conversion::Outcome::Ignored);
+        return Ok(());
+    }
     let result = match converter(input) {
         Ok(r) => r,
         Err(e) => {
-            crate::report::print_recoverable_single_file_error(&e);
+            crate::report::report_recoverable_single_file_error(
+                &e,
+                crate::infra::static_logs::audit_pipeline_from_label(&config.label),
+                input,
+                crate::infra::static_logs::FileFailurePhase::EncodeOrPublish,
+                None,
+                None,
+            );
             return Err(e);
         }
     };
@@ -1128,7 +1059,15 @@ where
             size = result.input_size()
         )
     );
-    if let Some(out_path) = result.output_path() {
+    if let Some(path) = result.output_path()
+        && result.is_skipped()
+        && result.output_size().is_none()
+    {
+        crate::log_info!(
+            crate::infra::static_logs::messages::LABEL_REPORT,
+            &format!("   Retained: {path}")
+        );
+    } else if let Some(out_path) = result.output_path() {
         let output_size = crate::media_conversion_gate::delivery_cli_output_size_label_or_unknown(
             result.output_size(),
             result.input_path(),
@@ -1270,6 +1209,7 @@ mod tests {
                 "--exact",
                 "convert::cli_runner::tests::failed_task_reason_survives_single_file_marker",
                 "--nocapture",
+                "--format=terse",
             ])
             .env(CHILD, &input)
             .env("MFB_RUN_ID", "synthetic-run")
@@ -1294,6 +1234,22 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn vid_admission_uses_the_media_content_without_renaming_the_source() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        for name in ["clip.mp4", "clip.jpg", "clip"] {
+            let input = temp.path().join(name);
+            std::fs::write(&input, MINIMAL_MP4)?;
+            assert!(is_video_input_candidate(&input)?);
+            assert_eq!(std::fs::read(&input)?, MINIMAL_MP4);
+        }
+        let still = temp.path().join("static.mp4");
+        std::fs::write(&still, b"\xff\xd8\xff\xe0synthetic JPEG")?;
+        assert!(!is_video_input_candidate(&still)?);
+        assert!(is_video_input_candidate(&temp.path().join("absent")).is_err());
+        Ok(())
+    }
+
     fn test_config(input: PathBuf) -> Config {
         Config {
             input,
@@ -1302,10 +1258,170 @@ mod tests {
             label: "test".to_string(),
             base_dir: None,
             resume: false,
-            protect_destructive_dirs: false,
+            source_may_be_removed: false,
             prune_empty_source_dirs: false,
             error_mode: crate::BatchErrorMode::LogAndContinue,
+            delivery_settings_id: "test-video-settings-v1".to_owned(),
+            force: false,
         }
+    }
+
+    #[test]
+    fn video_resume_rechecks_delivery_before_skipping() -> anyhow::Result<()> {
+        const CHILD: &str = "MFB_TEST_VIDEO_RESUME_ROOT";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let input = root.join("input");
+            let output = root.join("output");
+            std::fs::create_dir_all(&input)?;
+            std::fs::create_dir_all(&output)?;
+            std::fs::write(input.join("good.mp4"), MINIMAL_MP4)?;
+            std::fs::write(input.join("bad.mp4"), MINIMAL_MP4)?;
+            let mut config = test_config(input);
+            config.output = Some(output.clone());
+            config.resume = true;
+            let calls = AtomicUsize::new(0);
+            let other_calls = AtomicUsize::new(0);
+            let run = || {
+                process_directory(&config, |path| {
+                    if path.ends_with("bad.mp4") {
+                        other_calls.fetch_add(1, Ordering::SeqCst);
+                        return Err(crate::unified_error::UnifiedError::analysis_error(
+                            "synthetic failure",
+                        )
+                        .into());
+                    }
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let original = output.join("good.webm");
+                    let delivered = if original.exists() {
+                        output.join("good-new.webm")
+                    } else {
+                        original
+                    };
+                    std::fs::write(&delivered, b"synthetic delivery")?;
+                    Ok(crate::conversion::TaskResult::success(
+                        path, &delivered, 24, 18, "test", None, None,
+                    ))
+                })
+            };
+            assert!(run().is_err());
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(run().is_err());
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "unchanged delivery should be reused"
+            );
+            std::fs::write(output.join("good.webm"), b"replacement")?;
+            let other_before_conflict = other_calls.load(Ordering::SeqCst);
+            assert!(run().is_err());
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "replaced delivery must block conversion"
+            );
+            assert_eq!(
+                other_calls.load(Ordering::SeqCst),
+                other_before_conflict + 1,
+                "a file conflict must not stop other files"
+            );
+            assert_eq!(std::fs::read(output.join("good.webm"))?, b"replacement");
+            std::fs::remove_file(output.join("good.webm"))?;
+            assert!(run().is_err());
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                2,
+                "missing delivery must not be reused"
+            );
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "convert::cli_runner::tests::video_resume_rechecks_delivery_before_skipping",
+                "--nocapture",
+            ])
+            .env(CHILD, root.path())
+            .env("MFB_HOME_ROOT", root.path().join("home"))
+            .env("MFB_PROGRESS_DIR", root.path().join("progress"))
+            .env("MFB_SKIP_DISK_PRECHECK", "1")
+            .output()?;
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn video_finalization_failure_keeps_delivery_for_retry() -> anyhow::Result<()> {
+        const CHILD: &str = "MFB_TEST_VIDEO_FINALIZATION_ROOT";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let input = root.join("input");
+            let output = root.join("output");
+            std::fs::create_dir_all(&input)?;
+            std::fs::create_dir_all(&output)?;
+            std::fs::write(input.join("source.mp4"), MINIMAL_MP4)?;
+            std::fs::write(input.join("companion.txt"), b"synthetic companion")?;
+            std::fs::create_dir(output.join("companion.txt"))?;
+            let mut config = test_config(input);
+            config.output = Some(output.clone());
+            config.resume = true;
+            let calls = AtomicUsize::new(0);
+            let run = || {
+                process_directory(&config, |path| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let delivered = output.join("result.webm");
+                    std::fs::write(&delivered, b"synthetic delivery")?;
+                    Ok(crate::conversion::TaskResult::success(
+                        path, &delivered, 24, 18, "test", None, None,
+                    ))
+                })
+            };
+            let error = run().expect_err("passthrough conflict must fail after conversion");
+            assert!(error.to_string().contains("unsupported file copies failed"));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(output.join("companion.txt").is_dir());
+            std::fs::remove_dir(output.join("companion.txt"))?;
+            run()?;
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "verified delivery was reused"
+            );
+            assert_eq!(
+                std::fs::read(output.join("result.webm"))?,
+                b"synthetic delivery"
+            );
+            assert_eq!(
+                std::fs::read(output.join("companion.txt"))?,
+                b"synthetic companion"
+            );
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "convert::cli_runner::tests::video_finalization_failure_keeps_delivery_for_retry",
+                "--nocapture",
+            ])
+            .env(CHILD, root.path())
+            .env("MFB_HOME_ROOT", root.path().join("home"))
+            .env("MFB_PROGRESS_DIR", root.path().join("progress"))
+            .env("MFB_SKIP_DISK_PRECHECK", "1")
+            .output()?;
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed;"));
+        Ok(())
     }
 
     #[test]
@@ -1347,7 +1463,12 @@ mod tests {
         let result = process_directory(&test_config(temp.path().to_path_buf()), move |path| {
             let call = calls_in_converter.fetch_add(1, Ordering::SeqCst);
             if call == 0 {
-                Err(crate::unified_error::UnifiedError::analysis_error("bad media").into())
+                Err(crate::UnifiedError::analysis_error("bad media").into())
+            } else if call == 1 {
+                Err(crate::UnifiedError::verification_io_error(
+                    crate::UnifiedError::analysis_error("AAC timeline mismatch").into(),
+                )
+                .into())
             } else {
                 Ok(crate::conversion::TaskResult::skipped_custom(
                     path,
@@ -1367,6 +1488,61 @@ mod tests {
             total,
             "a per-file failure must not stop later files; result={result:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn queued_video_replaced_with_identical_bytes_is_not_dispatched() -> anyhow::Result<()> {
+        let _lock = crate::conversion::TEST_PROCESSED_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _serial_worker =
+            crate::common_utils::EnvGuard::set(crate::constants::ENV_MFB_LOW_MEMORY, "1");
+        let _skip_disk_precheck =
+            crate::common_utils::EnvGuard::set(crate::constants::ENV_MFB_SKIP_DISK_PRECHECK, "1");
+        let temp = tempfile::tempdir()?;
+        let input = temp.path().join("input");
+        std::fs::create_dir(&input)?;
+        let paths = [input.join("a.mp4"), input.join("b.mp4")];
+        let replacement = temp.path().join("replacement");
+        for path in [&paths[0], &paths[1], &replacement] {
+            std::fs::write(path, MINIMAL_MP4)?;
+        }
+        let calls = AtomicUsize::new(0);
+        let result = process_directory(&test_config(input), |path| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                let queued = if path.file_name() == paths[0].file_name() {
+                    &paths[1]
+                } else {
+                    &paths[0]
+                };
+                #[cfg(unix)]
+                std::fs::set_times(
+                    &replacement,
+                    std::fs::FileTimes::new().set_modified(std::fs::metadata(queued)?.modified()?),
+                )?;
+                #[cfg(not(unix))]
+                std::fs::set_times(
+                    &replacement,
+                    std::fs::FileTimes::new().set_modified(
+                        std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000),
+                    ),
+                )?;
+                std::fs::rename(&replacement, queued)?;
+            }
+            Ok(crate::conversion::TaskResult::skipped_custom(
+                path,
+                u64::try_from(MINIMAL_MP4.len())?,
+                "synthetic input retained",
+                "size_increase",
+            ))
+        });
+        assert!(result.is_err(), "queued replacement was silently accepted");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        for path in paths {
+            assert_eq!(std::fs::read(path)?, MINIMAL_MP4);
+        }
         Ok(())
     }
 

@@ -3,7 +3,7 @@ use std::fs;
 
 use fluxdown_media_jpeg::{
     Error as MediaError, Outcome, convert, optimize_with_effort, preview_rgba, reconstruct_jpeg,
-    restore, transcode_jpeg, verify_conversion,
+    transcode_jpeg, verify_conversion,
 };
 use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, Rgb, RgbImage};
@@ -57,11 +57,10 @@ fn exact_roundtrip_preserves_comment_and_rotated_exif() -> TestResult {
 }
 
 #[test]
-fn compact_file_is_published_and_restore_never_overwrites() -> TestResult {
+fn compact_file_is_published_and_reconstruction_verifies() -> TestResult {
     let dir = tempfile::tempdir()?;
     let source = dir.path().join("synthetic.jpg");
     let output = dir.path().join("synthetic.jpg.jxl");
-    let restored = dir.path().join("restored.jpg");
     let original = jpeg(240, 192)?;
     fs::write(&source, &original)?;
     assert_eq!(
@@ -70,11 +69,11 @@ fn compact_file_is_published_and_restore_never_overwrites() -> TestResult {
     );
     assert!(fs::metadata(&output)?.len() < fs::metadata(&source)?.len());
     assert!(optimize_with_effort(&source, &output, 4).is_err());
-    restore(&output, &restored)?;
-    assert_eq!(fs::read(&restored)?, original);
-    assert!(restore(&output, &restored).is_err());
+    assert_eq!(
+        reconstruct_jpeg(&fs::read(&output)?, original.len())?,
+        original
+    );
     assert_eq!(fs::read(&source)?, original);
-    assert_eq!(fs::read(&restored)?, original);
     Ok(())
 }
 

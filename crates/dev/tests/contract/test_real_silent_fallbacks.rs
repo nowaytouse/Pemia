@@ -6513,9 +6513,10 @@ fn media_conversion_unwrap_or_strict_defaults() {
     .expect("smart_file_copier.rs must be readable"); // audited: contract test assertion path; panic/expect is test-only failure signal
     assert!(
         smart.contains("path_extension_lowercase_or_empty_unchecked")
-            && smart.contains("strip_prefix_or_self")
+            && smart.contains("media_conversion_gate::resolve_output_dir_for_delivery")
+            && !smart.contains("strip_prefix_or_self")
             && !smart.contains("unwrap_or_default()"),
-        "smart_file_copier must use gate helpers for extension and strip_prefix"
+        "smart_file_copier must use checked output layout and shared extension handling"
     );
     let loop_intent = fs::read_to_string(join_legacy_aware(
         &root,
@@ -6609,6 +6610,28 @@ fn media_conversion_resume_gpu_cli_unwrap_or_strict_defaults() {
 }
 
 #[test]
+fn dolby_vision_requires_an_explicit_compatible_base_layer() {
+    use foundation::hdr::dv_x265_profile_string;
+    for (profile, compatibility) in [
+        (None, None),
+        (Some(8), None),
+        (Some(8), Some(9)),
+        (Some(7), Some(6)),
+        (Some(5), None),
+    ] {
+        assert_eq!(dv_x265_profile_string(profile, compatibility), None);
+    }
+    for (profile, compatibility, expected) in
+        [(5, 0, "5.0"), (8, 1, "8.1"), (8, 2, "8.2"), (8, 4, "8.4")]
+    {
+        assert_eq!(
+            dv_x265_profile_string(Some(profile), Some(compatibility)).as_deref(),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
 fn media_conversion_metadata_encode_unwrap_or_strict_defaults() {
     let root = workspace_root();
     let gate = fs::read_to_string(join_legacy_aware(
@@ -6622,7 +6645,6 @@ fn media_conversion_metadata_encode_unwrap_or_strict_defaults() {
         "path_file_stem_or_empty",
         "path_file_name_or_empty",
         "encode_stderr_last_line_or_unknown",
-        "dv_profile8_compat_id_or_default",
     ] {
         assert!(
             gate.contains(sym),
@@ -6661,8 +6683,11 @@ fn media_conversion_metadata_encode_unwrap_or_strict_defaults() {
         ),
         (
             "crates/foundation/src/hdr.rs",
-            &["dv_profile8_compat_id_or_default"][..],
-            &["compat_id.unwrap_or(crate::constants::DV_PROFILE8_DEFAULT_COMPAT_ID)"][..],
+            &["dv_x265_profile_string", "verify_hdr_candidate"][..],
+            &[
+                "dv_profile8_compat_id_or_default",
+                "DV_PROFILE8_DEFAULT_COMPAT_ID",
+            ][..],
         ),
         (
             "crates/foundation/src/jxl_utils.rs",
@@ -7248,8 +7273,11 @@ fn media_conversion_loop_numeric_unwrap_or_strict_defaults() {
     ] {
         let content = fs::read_to_string(join_legacy_aware(&root, rel))
             .unwrap_or_else(|e| panic!("{rel}: {e}")); // audited: contract test assertion path; panic/expect is test-only failure signal
-        let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
-        let scope = if use_full_file { &content } else { prod };
+        let scope = if use_full_file {
+            &content
+        } else {
+            production_scope(&content)
+        };
         for needle in needles {
             assert!(
                 scope.contains(needle),
@@ -12890,9 +12918,9 @@ fn media_conversion_delivery_batch_mutex_m165() {
     .expect("builder_base.rs must be readable"); // audited: contract test assertion path; panic/expect is test-only failure signal
     let prod_builders = production_scope(&builders);
     assert!(
-        prod_builders.contains("rwlock_read_guard_or_recover")
-            && prod_builders.contains("rwlock_write_guard_or_recover"),
-        "builder_base must use rwlock recovery helpers (M165)"
+        prod_builders.contains("selected_tool_is_available(self.get_command_name())")
+            && !prod_builders.contains("TOOL_CACHE"),
+        "builders must use the selected runtime's availability and final-gate checks (M165)"
     );
 }
 
@@ -15801,8 +15829,8 @@ fn media_conversion_delivery_path_layout_m87() {
     }
     let resolve = gate_fn_body(&gate, "resolve_output_dir_for_delivery");
     assert!(
-        resolve.contains("strip_prefix_or_self") && resolve.contains("path_parent_or_dot"),
-        "resolve_output_dir_for_delivery must use the audited path helpers (M87)"
+        resolve.contains("strip_prefix(base)") && !resolve.contains("strip_prefix_or_self"),
+        "explicit output must reject paths outside the input base (M87)"
     );
     let hits = offending_lines(
         &root,
@@ -17961,11 +17989,20 @@ fn progress_mode_stats_and_skip_lines_use_symbol_pick() {
             && content.contains("media_conversion_gate::ui_icon_pick"),
         "progress_mode stats prefix must use gate ui_icon_pick (M61/U7)"
     );
-    assert!(
-        content.contains("fn format_xmp_jxl_images_line")
-            && content.contains("let ok_mark = crate::media_conversion_gate::ui_icon_pick"),
-        "format_xmp_jxl_images_line must use gate ui_icon_pick for ok/fail marks (M61/U7)"
-    );
+    for formatter in ["fn format_image_stats_line(", "fn format_video_stats_line("] {
+        let body = content
+            .split_once(formatter)
+            .expect("stats formatter")
+            .1
+            .split_once("\n}")
+            .expect("stats formatter body")
+            .0;
+        assert!(
+            body.contains("let ok_mark = crate::media_conversion_gate::ui_icon_pick")
+                && body.contains("let fail_mark = crate::media_conversion_gate::ui_icon_pick"),
+            "{formatter} must use gate ui_icon_pick for both ok/fail marks (M61/U7)"
+        );
+    }
     assert!(
         !content.contains("⏭️  {}  {}{}{} — {}"),
         "skip/ignore stderr must not use raw skip emoji format literal"
@@ -18306,10 +18343,10 @@ fn ci_quality_workflow_runs_fail_loud_strict_clippy() {
         "rust-toolchain.toml must select the rolling nightly channel"
     );
     assert!(
-        workflow.contains("dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8"),
+        workflow.contains("dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31"),
         "ci-quality workflow must use the audited rust-toolchain commit"
     );
-    for job in ["dispatch2-macos", "dispatch2-linux"] {
+    for job in ["validation", "dispatch2-linux"] {
         let setup = workflow
             .split_once(&format!("\n  {job}:"))
             .expect("dispatch2 job must exist")
@@ -18319,7 +18356,7 @@ fn ci_quality_workflow_runs_fail_loud_strict_clippy() {
             .0;
         assert!(
             setup.contains(concat!(
-                "uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1\n",
+                "uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1\n",
                 "        with:\n",
                 "          toolchain: nightly\n"
             )),
@@ -18473,12 +18510,13 @@ fn nightly_publication_requires_all_production_gates() {
         .and_then(|(_, tail)| tail.split_once("\n    permissions:"))
         .map(|(needs, _)| needs)
         .expect("nightly release dependencies must exist");
+    assert!(workflow.contains("dispatch2_macos: ${{ steps.dispatch2_macos.outcome }}"));
+    assert!(release.contains("needs.validation.outputs.dispatch2_macos == 'success'"));
     for gate in [
         "validation",
         "package-quality",
         "health-check",
         "security-audit",
-        "dispatch2-macos",
         "dispatch2-linux",
         "deep-audit",
     ] {

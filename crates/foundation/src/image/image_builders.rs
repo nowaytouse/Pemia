@@ -95,6 +95,22 @@ impl MagickBuilder {
 
 crate::impl_base_builder_accessors_full!(MagickBuilder);
 
+// ImageMagick 7 expands escapes after "--". Preserve native separators as
+// literal backslashes without changing IM6 or interpreting the path as text.
+#[cfg(windows)]
+fn magick7_separators(path: &std::ffi::OsStr) -> std::ffi::OsString {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    let mut escaped = Vec::with_capacity(path.len());
+    for unit in path.encode_wide() {
+        if unit == u16::from(b'\\') {
+            escaped.push(unit);
+        }
+        escaped.push(unit);
+    }
+    std::ffi::OsString::from_wide(&escaped)
+}
+
 impl ToolBuilder for MagickBuilder {
     fn get_command_name(&self) -> &str {
         constants::TOOL_MAGICK
@@ -117,9 +133,11 @@ impl ToolBuilder for MagickBuilder {
         if let Some(input) = self.base.inputs.first() {
             let safe_input = crate::path_safety::magick_safe_path(input);
             if uses_magick7 {
-                cmd.arg("--").arg(safe_input.as_ref());
+                #[cfg(windows)]
+                let safe_input = magick7_separators(&safe_input);
+                cmd.arg("--").arg(safe_input);
             } else {
-                cmd.arg(safe_input.as_ref());
+                cmd.arg(safe_input);
             }
         }
 
@@ -151,7 +169,12 @@ impl ToolBuilder for MagickBuilder {
         }
 
         if self.use_stdout {
-            if !self.base.extra_args.iter().any(|a| a.ends_with(":-")) {
+            if !self
+                .base
+                .extra_args
+                .iter()
+                .any(|a| a.as_encoded_bytes().ends_with(b":-"))
+            {
                 cmd.arg("png:-");
             }
             cmd.stdin(Stdio::null()); // Default for IM piped
@@ -352,7 +375,7 @@ impl ToolBuilder for WebpmuxBuilder {
         for (path, dur, x, y, blend) in &self.frames {
             let blend_str = if *blend { "+b" } else { "-b" };
             cmd.arg("-frame")
-                .arg(crate::safe_path_arg(path).as_ref())
+                .arg(crate::safe_path_arg(path))
                 .arg(format!("+{dur}+{x}+{y}+{blend_str}"));
         }
 
@@ -755,6 +778,7 @@ impl ToolBuilder for SipsBuilder {
 #[derive(Debug, Default)]
 pub struct ExiftoolBuilder {
     base: crate::builder_base::BaseBuilder,
+    pub(crate) schema: Option<tempfile::NamedTempFile>,
     overwrite_original: bool,
     use_stdin: bool,
 }
@@ -772,9 +796,7 @@ impl ExiftoolBuilder {
 
     pub fn tags_from_file<P: AsRef<Path>>(&mut self, path: P) -> &mut Self {
         self.arg(constants::EXIFTOOL_ARG_TAGS_FROM_FILE);
-        // ExifTool format-interprets % in tagsfromfile argument, so we must double
-        // them.
-        self.arg(crate::path_safety::property_safe_path(path.as_ref()));
+        self.arg(crate::path_safety::exiftool_source_path(path.as_ref()));
         self
     }
 
@@ -814,6 +836,104 @@ impl ExiftoolBuilder {
         self.arg(constants::EXIFTOOL_ARG_UNSAFE);
         self
     }
+
+    fn command_prefix(&self) -> Command {
+        let mut cmd = self.get_resolved_command();
+        if let Some(schema) = &self.schema {
+            cmd.arg("-config").arg(schema.path());
+        }
+        if self.overwrite_original {
+            cmd.arg(constants::EXIFTOOL_ARG_OVERWRITE_ORIGINAL);
+        }
+
+        cmd
+    }
+
+    pub(crate) fn file_command(&self) -> std::io::Result<Command> {
+        let [input] = self.base.inputs.as_slice() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "expected one ExifTool input",
+            ));
+        };
+        let filename = crate::safe_path_arg(input);
+        self.paths_command(std::iter::once(std::path::Path::new(&filename)))
+    }
+
+    /// File arguments have already passed the caller's shielding rules.
+    /// On Windows a legacy code page can corrupt argv before `ExifTool` parses
+    /// -charset. Use a UTF-8 argument file over stdin, also for paired audits.
+    pub(crate) fn paths_command<'a>(
+        &'a self,
+        paths: impl Iterator<Item = &'a std::path::Path>,
+    ) -> std::io::Result<Command> {
+        self.paths_command_with_prefix(self.command_prefix(), paths)
+    }
+
+    /// Keep caller-selected tool and configuration arguments ahead of the
+    /// file arguments, including an explicit empty MOV configuration.
+    pub(crate) fn paths_command_with_prefix<'a>(
+        &'a self,
+        mut command: Command,
+        paths: impl Iterator<Item = &'a Path>,
+    ) -> std::io::Result<Command> {
+        // This path only accepts explicit file operands. A piped image needs
+        // the streaming builder, not an ignored pipe or an argument file.
+        if self.use_stdin {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot use image stdin for an ExifTool file command",
+            ));
+        }
+        #[cfg(not(windows))]
+        {
+            self.base.apply_to_command(&mut command);
+            command.args(paths);
+        }
+        #[cfg(windows)]
+        {
+            use std::io::{Seek, Write};
+            let invalid = || {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "ambiguous ExifTool file arguments",
+                )
+            };
+            // -config has to stay first on the command line. Never let a
+            // lossy conversion select a different configuration file.
+            if command
+                .get_args()
+                .any(|arg| !arg.as_encoded_bytes().is_ascii())
+            {
+                return Err(invalid());
+            }
+            let mut arguments = tempfile::tempfile()?;
+            for arg in self
+                .base
+                .extra_args
+                .iter()
+                .map(std::ffi::OsString::as_os_str)
+                .chain(paths.map(std::path::Path::as_os_str))
+            {
+                let value = arg.to_str().ok_or_else(invalid)?;
+                // Empty, trimmed and comment lines would silently change the
+                // argument sequence. Reject line breaks inside any argument.
+                if value.is_empty()
+                    || value.trim() != value
+                    || value.starts_with('#')
+                    || value.contains(['\r', '\n', '\0'])
+                {
+                    return Err(invalid());
+                }
+                writeln!(arguments, "{value}")?;
+            }
+            arguments.rewind()?;
+            command
+                .args(["-charset", "filename=UTF8", "-@", "-"])
+                .stdin(arguments);
+        }
+        Ok(command)
+    }
 }
 
 crate::impl_base_builder_accessors!(ExiftoolBuilder);
@@ -828,11 +948,7 @@ impl ToolBuilder for ExiftoolBuilder {
     }
 
     fn build(&self) -> Command {
-        let mut cmd = self.get_resolved_command();
-        if self.overwrite_original {
-            cmd.arg(constants::EXIFTOOL_ARG_OVERWRITE_ORIGINAL);
-        }
-
+        let mut cmd = self.command_prefix();
         self.base.apply_to_command(&mut cmd);
         self.base.apply_first_input(&mut cmd, None);
 
@@ -884,6 +1000,16 @@ impl ToolBuilder for DwebpBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn magick7_preserves_windows_separators_and_percent_literals() {
+        let path = Path::new(r"folder one\图像%%f.bmp");
+        let safe = crate::path_safety::magick_safe_path(path);
+        assert_eq!(magick7_separators(&safe), r"./folder one\\图像%%%%f.bmp");
+        let unc = std::ffi::OsStr::new(r"\\?\D:\tmp\test.bmp");
+        assert_eq!(magick7_separators(unc), r"\\\\?\\D:\\tmp\\test.bmp");
+    }
 
     #[test]
     fn test_magick_builder() {
@@ -1008,6 +1134,47 @@ mod tests {
         assert!(args.contains(&"--ignore-exif"));
         assert!(args.contains(&"--ignore-xmp"));
         assert!(args.contains(&"--ignore-icc"));
+    }
+
+    #[test]
+    fn exiftool_source_path_copies_the_literal_file_not_a_filename_template() -> anyhow::Result<()>
+    {
+        if !ExiftoolBuilder::check_available() {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("result.jpg");
+        let src = dir.path().join("a%20b%f%3F%%.jpg");
+        image::RgbImage::new(8, 8).save(&src)?;
+        std::fs::copy(&src, &dest)?;
+        let mut write = ExiftoolBuilder::new();
+        write
+            .arg("-Artist=fixture")
+            .overwrite_original()
+            .input(&src);
+        assert!(write.build().output()?.status.success());
+        let mut copy = ExiftoolBuilder::new();
+        copy.tags_from_file(&src)
+            .arg("-Artist")
+            .overwrite_original()
+            .input(&dest);
+        assert!(copy.build().output()?.status.success());
+        let mut read = ExiftoolBuilder::new();
+        read.arg("-b").arg("-Artist").input(&dest);
+        assert_eq!(read.build().output()?.stdout, b"fixture");
+        Ok(())
+    }
+
+    #[test]
+    fn exiftool_file_commands_reject_an_ambiguous_stdin_source() {
+        let mut builder = ExiftoolBuilder::new();
+        builder.input(Path::new("fixture.jpg"));
+        assert!(builder.file_command().is_ok());
+        builder.use_stdin();
+        assert_eq!(
+            builder.file_command().unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
     }
 
     #[test]

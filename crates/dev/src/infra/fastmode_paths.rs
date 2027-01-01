@@ -77,7 +77,7 @@ pub fn build_fast_img_restore_command(
     debug_assert!(photos_album_id.is_none() || photos_folder_id.is_none());
     let mut command = vec![
         img_binary.to_string_lossy().to_string(),
-        "restore-jpeg".to_string(),
+        "audit-photos-jxl".to_string(),
         target_dir.to_string_lossy().to_string(),
         "--recursive".to_string(),
     ];
@@ -324,7 +324,7 @@ mod tests {
             command,
             vec![
                 "/opt/mfb/img".to_string(),
-                "restore-jpeg".to_string(),
+                "audit-photos-jxl".to_string(),
                 "/Users/example/Pictures/Album_optimized".to_string(),
                 "--recursive".to_string(),
                 "--output".to_string(),

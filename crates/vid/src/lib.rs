@@ -10,10 +10,7 @@
 #[macro_use]
 extern crate foundation;
 
-#[cfg(not(feature = "high-precision"))]
 pub use foundation::Rational;
-#[cfg(feature = "high-precision")]
-pub use rug::Rational;
 
 pub mod animated_image;
 pub mod codecs;

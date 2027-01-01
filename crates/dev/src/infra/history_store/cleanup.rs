@@ -3,8 +3,11 @@
 use super::*;
 use rusqlite::OptionalExtension as _;
 use std::collections::{BTreeSet, HashMap};
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(unix)]
+use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -37,11 +40,35 @@ fn lock_target(directory: &Path, session: &str) -> Result<PathBuf> {
 }
 
 fn owner_table_exists(connection: &Connection) -> Result<bool> {
+    table_exists(connection, OWNER_TABLE)
+}
+
+fn table_exists(connection: &Connection, name: &str) -> Result<bool> {
     Ok(connection.query_row(
         "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name=?1",
-        [OWNER_TABLE],
+        [name],
         |row| row.get::<_, i64>(0),
     )? == 1)
+}
+
+fn hash_candidates(db: &Connection, session: &str, hash: &mut blake3::Hasher) -> Result<()> {
+    if table_exists(db, "history_candidates")? {
+        let mut statement = db.prepare(
+            "SELECT sequence,queue_index,run_id,invocation_id,pipeline,trace FROM history_candidates
+             WHERE session_id=?1 ORDER BY run_id,queue_index"
+        )?;
+        let mut rows = statement.query([session])?;
+        while let Some(row) = rows.next()? {
+            hash_snapshot_field(hash, b"candidates")?;
+            for i in 0..=1 {
+                hash_snapshot_field(hash, &row.get::<_, i64>(i)?.to_le_bytes())?;
+            }
+            for i in 2..=5 {
+                hash_snapshot_field(hash, row.get_ref(i)?.as_str()?.as_bytes())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_owner_table(connection: &Connection) -> Result<()> {
@@ -175,7 +202,7 @@ pub fn acquire_history_session_lease(
 #[serde(deny_unknown_fields)]
 struct OwnedArtifact {
     relative_path: String,
-    device: u64,
+    device: foundation::infra::volume::Volume,
     inode: u64,
 }
 
@@ -261,6 +288,77 @@ fn relative_artifact(root: &Path, path: &Path) -> Result<String> {
         .to_owned())
 }
 
+#[derive(Debug, Eq, PartialEq)]
+struct Stamp {
+    device: u64,
+    inode: u64,
+    len: u64,
+    // ctime seconds/nanoseconds, then mtime seconds/nanoseconds, as in v1.
+    times: [i64; 4],
+}
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use crate::infra::log_paths::process_is_absent as writer_absent;
+#[cfg(windows)]
+use windows::{artifact_file, private_directory, regular_at, stamp};
+
+#[cfg(unix)]
+fn stat(metadata: &fs::Metadata) -> Stamp {
+    Stamp {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        len: metadata.len(),
+        times: [
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+            metadata.mtime(),
+            metadata.mtime_nsec(),
+        ],
+    }
+}
+
+#[cfg(unix)]
+fn stamp(file: &fs::File) -> Result<Stamp> {
+    Ok(stat(&file.metadata()?))
+}
+
+#[cfg(unix)]
+fn regular_at(path: &Path) -> Result<Stamp> {
+    // Do not open a second descriptor to SQLite here. Closing it could drop
+    // the process's POSIX record locks on an active database.
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(
+        metadata.is_file() && !metadata.file_type().is_symlink(),
+        "History snapshot entry is not a regular file"
+    );
+    Ok(stat(&metadata))
+}
+
+#[cfg(unix)]
+fn private_directory(directory: &Path) -> Result<Stamp> {
+    let metadata = fs::symlink_metadata(directory)?;
+    ensure!(
+        metadata.is_dir() && !metadata.file_type().is_symlink(),
+        "History cleanup directory must be a real directory"
+    );
+    ensure!(
+        metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o022 == 0,
+        "History cleanup directory is not privately owned"
+    );
+    Ok(stat(&metadata))
+}
+
+#[cfg(unix)]
+fn writer_absent(pid: i32) -> bool {
+    // SAFETY: signal zero only checks existence/permission; it never sends a signal.
+    let status = unsafe { libc::kill(pid, 0) };
+    let error = std::io::Error::last_os_error();
+    status == -1 && error.raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(unix)]
 fn artifact_file(path: &Path) -> Result<std::fs::File> {
     let file = OpenOptions::new()
         .read(true)
@@ -312,11 +410,15 @@ pub fn register_history_artifacts(
                 "History artifact identity is not a unique session-owned log"
             );
         }
-        let metadata = artifact_file(&path)?.metadata()?;
+        let metadata = stamp(&artifact_file(&path)?)?;
         artifacts.push(OwnedArtifact {
             relative_path,
-            device: metadata.dev(),
-            inode: metadata.ino(),
+            device: foundation::infra::volume::Volume::observe(
+                &path,
+                metadata.device,
+                metadata.inode,
+            )?,
+            inode: metadata.inode,
         });
     }
     ensure!(
@@ -349,7 +451,7 @@ pub fn register_history_artifacts(
                     .iter()
                     .any(
                         |artifact| Path::new(&artifact.relative_path).file_name() == name
-                            && artifact.device == old.device
+                            && old.device.matches(artifact.device)
                             && artifact.inode == old.inode
                     ),
                 "History archive replaced or lost an authoritative artifact"
@@ -466,7 +568,7 @@ struct RunRange {
 
 struct DeletableArtifact {
     path: PathBuf,
-    device: u64,
+    device: foundation::infra::volume::Volume,
     inode: u64,
     hash: String,
 }
@@ -490,21 +592,14 @@ fn cleanup_root(directory: &Path) -> Result<PathBuf> {
         directory.is_absolute(),
         "History cleanup directory must be explicit and absolute"
     );
-    let metadata = fs::symlink_metadata(directory)?;
-    ensure!(
-        metadata.is_dir() && !metadata.file_type().is_symlink(),
-        "History cleanup directory must be a real directory"
-    );
-    ensure!(
-        metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o022 == 0,
-        "History cleanup directory is not privately owned"
-    );
+    private_directory(directory)?;
     let root = directory.canonicalize()?;
     foundation::safety::check_dangerous_directory(&root).map_err(anyhow::Error::msg)?;
     foundation::safety::check_apple_photos_library(&root).map_err(anyhow::Error::msg)?;
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let path = root.join(format!("{HISTORY_DATABASE}{suffix}"));
         match fs::symlink_metadata(&path) {
+            #[cfg(unix)]
             Ok(metadata) => ensure!(
                 metadata.is_file()
                     && !metadata.file_type().is_symlink()
@@ -512,6 +607,10 @@ fn cleanup_root(directory: &Path) -> Result<PathBuf> {
                     && metadata.nlink() == 1,
                 "History database or sidecar is not an exclusively owned regular file"
             ),
+            #[cfg(windows)]
+            Ok(_) => {
+                regular_at(&path)?;
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error).context("inspect History cleanup database or sidecar"),
         }
@@ -522,6 +621,8 @@ fn cleanup_root(directory: &Path) -> Result<PathBuf> {
     );
     for variable in ["HOME", "USERPROFILE"] {
         if let Some(home) = std::env::var_os(variable) {
+            #[cfg(windows)]
+            let home = fs::canonicalize(home).context("History home identity unavailable")?;
             ensure!(
                 root.as_path() != Path::new(&home),
                 "History cleanup refuses a home directory"
@@ -648,6 +749,7 @@ fn validate_cleanup_objects(snapshot: &Transaction<'_>, version: i64) -> Result<
                 "history_sessions",
                 "history_events",
                 "history_output",
+                "history_candidates",
                 OWNER_TABLE,
                 REMOVED_TABLE
             ]
@@ -685,11 +787,8 @@ fn legacy_session_is_inactive(session: &str, runs: &[RunRange]) -> Result<()> {
             "legacy History run and process identity disagree"
         );
     }
-    // SAFETY: signal zero only checks existence/permission; it never sends a signal.
-    let status = unsafe { libc::kill(pid, 0) };
-    let error = std::io::Error::last_os_error();
     ensure!(
-        status == -1 && error.raw_os_error() == Some(libc::ESRCH),
+        writer_absent(pid),
         "legacy History writer is alive or its activity is unknown; nothing removed"
     );
     Ok(())
@@ -703,10 +802,8 @@ fn registered_writer_is_inactive(pid: i64) -> Result<()> {
         return Ok(());
     }
     // Locks can reside under different MFB roots; a live owner remains protected.
-    let status = unsafe { libc::kill(pid, 0) };
-    let error = std::io::Error::last_os_error();
     ensure!(
-        status == -1 && error.raw_os_error() == Some(libc::ESRCH),
+        writer_absent(pid),
         "History writer is alive or its activity is unknown; nothing removed"
     );
     Ok(())
@@ -736,11 +833,16 @@ fn checked_add(total: &mut u64, count: usize) -> Result<()> {
     Ok(())
 }
 
-fn file_hash(path: &Path, device: u64, inode: u64) -> Result<String> {
+fn file_hash(path: &Path, device: foundation::infra::volume::Volume, inode: u64) -> Result<String> {
     let mut file = artifact_file(path)?;
-    let before = file.metadata()?;
+    let before = stamp(&file)?;
     ensure!(
-        before.dev() == device && before.ino() == inode,
+        before.inode == inode
+            && device.matches(foundation::infra::volume::Volume::observe(
+                path,
+                before.device,
+                before.inode
+            )?),
         "registered History artifact identity changed"
     );
     let mut hasher = blake3::Hasher::new();
@@ -752,15 +854,8 @@ fn file_hash(path: &Path, device: u64, inode: u64) -> Result<String> {
         }
         hasher.update(&buffer[..bytes]);
     }
-    let after = file.metadata()?;
-    ensure!(
-        before.len() == after.len()
-            && before.mtime() == after.mtime()
-            && before.mtime_nsec() == after.mtime_nsec()
-            && before.ctime() == after.ctime()
-            && before.ctime_nsec() == after.ctime_nsec(),
-        "History artifact changed while hashing"
-    );
+    let after = stamp(&file)?;
+    ensure!(before == after, "History artifact changed while hashing");
     Ok(hasher.finalize().to_hex().to_string())
 }
 
@@ -796,11 +891,7 @@ fn build_plan(
             "History output high-water sequence is missing despite persisted output rows"
         );
     }
-    let database = fs::symlink_metadata(root.join(HISTORY_DATABASE))?;
-    ensure!(
-        database.is_file() && !database.file_type().is_symlink(),
-        "History database identity is not a regular file"
-    );
+    let database = regular_at(&root.join(HISTORY_DATABASE))?;
     let mut hasher = blake3::Hasher::new();
     let mut budget = 0_usize;
     hash_field(
@@ -808,8 +899,8 @@ fn build_plan(
         root.as_os_str().as_encoded_bytes(),
         &mut budget,
     )?;
-    hash_field(&mut hasher, &database.dev().to_le_bytes(), &mut budget)?;
-    hash_field(&mut hasher, &database.ino().to_le_bytes(), &mut budget)?;
+    hash_field(&mut hasher, &database.device.to_le_bytes(), &mut budget)?;
+    hash_field(&mut hasher, &database.inode.to_le_bytes(), &mut budget)?;
     hash_field(&mut hasher, &serde_json::to_vec(&selected)?, &mut budget)?;
     let mut ranges = Vec::new();
     let mut deletable = Vec::new();
@@ -1011,6 +1102,7 @@ fn build_plan(
                 .checked_add(bytes)
                 .context("History event byte count overflow")?;
         }
+        hash_candidates(snapshot, session, &mut hasher)?;
         let mut output_count = 0_u64;
         let mut selected_outputs = 0_u64;
         let mut query = snapshot.prepare("SELECT sequence,ts,pipeline,line FROM history_output WHERE session_id=?1 ORDER BY sequence")?;
@@ -1137,20 +1229,14 @@ fn build_plan(
                     .iter()
                     .all(|artifact| artifact.path.parent() == Some(directory.as_path()))
             {
-                let metadata = fs::symlink_metadata(&directory)?;
-                ensure!(
-                    metadata.is_dir()
-                        && metadata.uid() == unsafe { libc::geteuid() }
-                        && metadata.mode() & 0o022 == 0,
-                    "History archive is not a privately owned directory"
-                );
-                hash_field(&mut hasher, &metadata.dev().to_le_bytes(), &mut budget)?;
-                hash_field(&mut hasher, &metadata.ino().to_le_bytes(), &mut budget)?;
+                let metadata = private_directory(&directory)?;
+                hash_field(&mut hasher, &metadata.device.to_le_bytes(), &mut budget)?;
+                hash_field(&mut hasher, &metadata.inode.to_le_bytes(), &mut budget)?;
                 empty_archives.push(EmptyArchive {
                     path: directory,
                     session: session.clone(),
-                    device: metadata.dev(),
-                    inode: metadata.ino(),
+                    device: metadata.device,
+                    inode: metadata.inode,
                 });
             }
         }
@@ -1377,7 +1463,14 @@ pub fn execute_history_cleanup(
     let deletion = (|| -> Result<()> {
         let mut events = 0_u64;
         let mut outputs = 0_u64;
+        let candidates = table_exists(&transaction, "history_candidates")?;
         for range in &plan.ranges {
+            if candidates {
+                transaction.execute(
+                    "DELETE FROM history_candidates WHERE session_id=?1 AND run_id=?2",
+                    params![range.selection.session_id, range.selection.run_id],
+                )?;
+            }
             checked_add(&mut events,transaction.execute(
                 "DELETE FROM history_events WHERE session_id=?1 AND sequence>=?2 AND sequence<=?3",
                 params![range.selection.session_id,range.event_start,range.event_end],
@@ -1458,11 +1551,9 @@ pub fn execute_history_cleanup(
             continue;
         }
         let remove = (|| -> Result<()> {
-            let metadata = fs::symlink_metadata(&archive.path)?;
+            let metadata = private_directory(&archive.path)?;
             ensure!(
-                metadata.is_dir()
-                    && metadata.dev() == archive.device
-                    && metadata.ino() == archive.inode,
+                metadata.device == archive.device && metadata.inode == archive.inode,
                 "History archive directory identity changed"
             );
             // Never recursively remove a directory, even if it was empty at preview time.
@@ -1721,6 +1812,7 @@ fn build_force_plan(
                 exists = true;
                 hash_snapshot_field(&mut digest, b"database row")?;
                 hash_snapshot_field(&mut digest, &updated)?;
+                hash_candidates(db, session, &mut digest)?;
                 if owner_table_exists(db)? {
                     owner = db.query_row(
                         "SELECT owner_pid,artifacts_json FROM history_session_ownership_v1 WHERE session_id=?1",
@@ -1763,22 +1855,13 @@ fn build_force_plan(
             "selected History session is missing"
         );
         for audit in &audits {
-            let metadata = fs::symlink_metadata(audit)?;
-            ensure!(
-                metadata.is_file(),
-                "legacy History audit changed during preview"
-            );
+            let metadata = regular_at(audit)?;
             hash_snapshot_field(&mut digest, b"legacy audit")?;
             hash_snapshot_field(&mut digest, audit.as_os_str().as_encoded_bytes())?;
-            for value in [metadata.dev(), metadata.ino(), metadata.len()] {
+            for value in [metadata.device, metadata.inode, metadata.len] {
                 hash_snapshot_field(&mut digest, &value.to_le_bytes())?;
             }
-            for value in [
-                metadata.ctime(),
-                metadata.ctime_nsec(),
-                metadata.mtime(),
-                metadata.mtime_nsec(),
-            ] {
+            for value in metadata.times {
                 hash_snapshot_field(&mut digest, &value.to_le_bytes())?;
             }
         }
@@ -1971,6 +2054,10 @@ pub fn execute_history_force_cleanup(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::{symlink as symlink_dir, symlink as symlink_file};
+    #[cfg(windows)]
+    use std::os::windows::fs::{symlink_dir, symlink_file};
 
     // Fixture users share the default serial lock with other state-root tests.
     type HistoryFixture = (
@@ -1989,6 +2076,7 @@ mod tests {
             let output = std::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", name, "--nocapture", "--test-threads=1"])
                 .env("MFB_HISTORY_CLEANUP_TEST", name)
+                .env("MFB_HISTORY_TEST_PARENT", std::process::id().to_string())
                 .output()?;
             ensure!(
                 output.status.success()
@@ -2587,6 +2675,17 @@ mod tests {
         run(&logs, "session", "run-one", "one")?;
         run(&logs, "session", "run-two", "two")?;
         run(&logs, "other", "run-other", "unselected")?;
+        let mut output = HistoryOutputWriter::open(&logs, "session")?;
+        for run in ["run-one", "run-two"] {
+            output.flush_with_candidates(Some(CandidateRecord {
+                run,
+                invocation: "test",
+                pipeline: "img",
+                queue_index: 0,
+                trace: "{}",
+            }))?;
+        }
+        drop(output);
         let paths = owned_logs(&logs, "session")?;
         let mut selected = request("session", "run-one");
         let preview = preview_history_cleanup(&logs, &selected)?;
@@ -2624,6 +2723,14 @@ mod tests {
             2
         );
         assert_eq!(read_session_output_since(&logs, "session", 0)?, "two\n");
+        assert_eq!(
+            connection.query_row(
+                "SELECT group_concat(run_id) FROM history_candidates",
+                [],
+                |row| row.get::<_, String>(0)
+            )?,
+            "run-two"
+        );
         assert_eq!(
             read_session_output_since(&logs, "other", 0)?,
             "unselected\n"
@@ -2878,7 +2985,8 @@ mod tests {
         assert!(preview_history_cleanup(&logs, &duplicate).is_err());
         let connection = open_history_write(&logs)?;
         // A different MFB root cannot make a live process safe to remove.
-        let parent = unsafe { libc::getppid() };
+        let parent = std::env::var("MFB_HISTORY_TEST_PARENT")?.parse::<u32>()?;
+        assert_ne!(parent, std::process::id());
         connection.execute(
             "UPDATE history_session_ownership_v1 SET owner_pid=?1 WHERE session_id='session'",
             [parent],
@@ -2911,7 +3019,7 @@ mod tests {
         assert!(preview_history_cleanup(&logs, &request(&session, &id)).is_err());
         assert!(preview_history_cleanup(&logs, &request("unprovable", "unknown")).is_err());
         let link = logs.parent().context("logs parent")?.join("symlink-logs");
-        std::os::unix::fs::symlink(&logs, &link)?;
+        symlink_dir(&logs, &link)?;
         assert!(preview_history_cleanup(&link, &request(&session, &id)).is_err());
         assert_eq!(
             connection.query_row("SELECT COUNT(*) FROM history_events", [], |row| row
@@ -3038,10 +3146,10 @@ mod tests {
         assert!(prepare_history_read_only_access(&logs).is_err());
         assert_eq!(fs::read(&source)?, before);
         let linked = logs.parent().context("test parent")?.join("linked-history");
-        std::os::unix::fs::symlink(&logs, &linked)?;
+        symlink_dir(&logs, &linked)?;
         assert!(prepare_history_read_only_access(&linked).is_err());
         let sidecar = logs.join(format!("{HISTORY_DATABASE}-journal"));
-        std::os::unix::fs::symlink(&source, &sidecar)?;
+        symlink_file(&source, &sidecar)?;
         assert!(prepare_history_read_only_access(&logs).is_err());
         assert_eq!(fs::read(&source)?, before);
         Ok(())
@@ -3081,20 +3189,24 @@ mod tests {
         let protected = logs.parent().context("logs parent")?.join("protected");
         fs::write(&protected, b"unrelated private bytes")?;
         let journal = logs.join(format!("{HISTORY_DATABASE}-journal"));
-        std::os::unix::fs::symlink(&protected, &journal)?;
+        symlink_file(&protected, &journal)?;
         assert!(preview_history_cleanup(&logs, &request("other", "run-other")).is_err());
         assert_eq!(fs::read(&protected)?, b"unrelated private bytes");
         fs::remove_file(journal)?;
         let private_media = logs.join("private.jpg");
         fs::write(&private_media, b"not a History artifact")?;
-        let metadata = fs::metadata(&private_media)?;
+        let metadata = regular_at(&private_media)?;
         let connection = open_history_write(&logs)?;
         connection.execute(
             "UPDATE history_session_ownership_v1 SET artifacts_json=?1 WHERE session_id='other'",
             [serde_json::to_string(&vec![OwnedArtifact {
                 relative_path: "private.jpg".to_owned(),
-                device: metadata.dev(),
-                inode: metadata.ino(),
+                device: foundation::infra::volume::Volume::observe(
+                    &private_media,
+                    metadata.device,
+                    metadata.inode,
+                )?,
+                inode: metadata.inode,
             }])?],
         )?;
         assert!(preview_history_cleanup(&logs, &request("other", "run-other")).is_err());

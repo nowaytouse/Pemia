@@ -110,6 +110,17 @@ pub(crate) enum GateActivityKind {
     PhotosCustody,
     PhotosSidecars,
     PhotosRelationships,
+    SourceCleanup,
+}
+
+impl GateActivityKind {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Local => "Gate 1",
+            Self::PhotosCustody | Self::PhotosSidecars | Self::PhotosRelationships => "Gate 2",
+            Self::SourceCleanup => "Source cleanup",
+        }
+    }
 }
 
 pub(crate) struct GateActivity {
@@ -164,6 +175,59 @@ impl GateActivity {
                 "failed to write gate activity event");
         }
     }
+}
+
+/// Report only fresh output proofs bound to their admitted source. A passed
+/// check concerns these proofs alone; subsequent cleanup has its own receipts.
+pub fn with_source_cleanup_proof_progress<T>(
+    total: usize,
+    verify: impl FnOnce(&(dyn Fn() + Sync)) -> T,
+) -> T {
+    let activity = GateActivity::new(GateActivityKind::SourceCleanup);
+    if total == 0 || activity.stage_id.is_none() {
+        return verify(&|| {});
+    }
+    emit_log_phase(LogPhase::Verification);
+    track_output_proofs(total, verify, |processed, state| {
+        activity.emit(
+            "output_proof",
+            usize::from(state != GateActivityState::Running),
+            1,
+            state,
+            Some(GateFileProgress { processed, total }),
+        );
+    })
+}
+
+fn track_output_proofs<T>(
+    total: usize,
+    verify: impl FnOnce(&(dyn Fn() + Sync)) -> T,
+    emit: impl Fn(usize, GateActivityState) + Sync,
+) -> T {
+    use GateActivityState::{Failed, Passed, Running};
+
+    emit(0, Running);
+    let state = Mutex::new((0_usize, Instant::now()));
+    let result = verify(&|| {
+        let mut locked = crate::media_conversion_gate::mutex_guard_or_recover(
+            "source_cleanup_proof_progress",
+            state.lock(),
+        );
+        let (matched, last_emit) = &mut *locked;
+        *matched += 1;
+        if last_emit.elapsed() >= Duration::from_millis(250) {
+            emit(*matched, Running);
+            *last_emit = Instant::now();
+        }
+        drop(locked);
+    });
+    let matched = crate::media_conversion_gate::mutex_guard_or_recover(
+        "source_cleanup_proof_finish",
+        state.lock(),
+    )
+    .0;
+    emit(matched, if matched == total { Passed } else { Failed });
+    result
 }
 
 /// Run the existing final sidecar check with session-scoped activity.
@@ -371,8 +435,10 @@ impl Drop for PhotosImportProgress {
 pub enum FileProgressStage {
     ImageProcessing,
     VideoProcessing,
+    WorkerProcessing,
     FastImgEncode,
     ModernSourceInspection,
+    StandardInputInventory,
     FastImgSourcePreparation,
     FastImgSourceHashing,
 }
@@ -385,9 +451,12 @@ struct FileProgressEvent<'a> {
     processed: u64,
     total: u64,
     state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inspected_files: Option<u64>,
 }
 
 struct FileProgressState {
+    inspected_files: Option<u64>,
     processed: u64,
     total: u64,
     finished: bool,
@@ -430,6 +499,8 @@ impl FileStageProgress {
             stage,
             state: enabled.then(|| {
                 Mutex::new(FileProgressState {
+                    inspected_files: matches!(stage, FileProgressStage::StandardInputInventory)
+                        .then_some(0),
                     processed: 0,
                     total,
                     finished: false,
@@ -457,6 +528,7 @@ impl FileStageProgress {
             stage: self.stage,
             processed: state.processed,
             total: state.total,
+            inspected_files: state.inspected_files,
             state: if state.finished {
                 "finished"
             } else {
@@ -489,6 +561,23 @@ impl FileStageProgress {
             }
             if state.update(processed, false, Instant::now()) {
                 self.emit(&state);
+            }
+        }
+    }
+
+    /// Record one classified regular file for standard input inventory.
+    pub fn inspected_file(&self) {
+        if let Some(state) = &self.state {
+            let mut state = crate::media_conversion_gate::mutex_guard_or_recover(
+                "file_stage_progress_inspection",
+                state.lock(),
+            );
+            if let Some(inspected) = &mut state.inspected_files {
+                *inspected = inspected.saturating_add(1);
+                let processed = state.processed;
+                if state.update(processed, false, Instant::now()) {
+                    self.emit(&state);
+                }
             }
         }
     }
@@ -2350,6 +2439,36 @@ mod tests {
     use console::measure_text_width;
 
     #[test]
+    fn cleanup_proof_progress_counts_only_the_files_that_matched() {
+        use GateActivityState::{Failed, Passed, Running};
+
+        for (valid, expected) in [([true, false], (1, Failed)), ([true, true], (2, Passed))] {
+            let events = Mutex::new(Vec::new());
+            let actual = track_output_proofs(
+                2,
+                |matched| {
+                    std::thread::scope(|scope| {
+                        for succeeded in valid {
+                            scope.spawn(move || {
+                                if succeeded {
+                                    matched();
+                                }
+                            });
+                        }
+                    });
+                    valid
+                },
+                |count, state| events.lock().unwrap().push((count, state)),
+            );
+            assert_eq!(actual, valid);
+            let events = events.into_inner().unwrap();
+            assert_eq!(events.first(), Some(&(0, Running)));
+            assert_eq!(events.last(), Some(&expected));
+            assert!(events.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+        }
+    }
+
+    #[test]
     fn photos_operation_progress_counts_unique_checkpointed_pending_assets() -> anyhow::Result<()> {
         let mut progress = PhotosImportProgress::new(["first", "second"])?;
         let initial = serde_json::to_value(progress.event()?)?;
@@ -2572,6 +2691,7 @@ mod tests {
     fn file_stage_updates_are_monotonic_throttled_and_finish_at_actual_count() {
         let start = Instant::now();
         let mut state = FileProgressState {
+            inspected_files: None,
             processed: 0,
             total: 10,
             finished: false,
@@ -2597,6 +2717,10 @@ mod tests {
             (FileProgressStage::VideoProcessing, "video_processing"),
             (FileProgressStage::FastImgEncode, "fast_img_encode"),
             (
+                FileProgressStage::StandardInputInventory,
+                "standard_input_inventory",
+            ),
+            (
                 FileProgressStage::ModernSourceInspection,
                 "modern_source_inspection",
             ),
@@ -2612,6 +2736,7 @@ mod tests {
             let json = serde_json::to_value(FileProgressEvent {
                 schema_version: 1,
                 stage_id: "42-3",
+                inspected_files: None,
                 stage,
                 processed: 2,
                 total: 7,

@@ -14,6 +14,16 @@ pub enum ChildProcessObservation {
     Exited { pid: u32, status: ExitStatus },
 }
 
+/// A single structured worker stop. Conflicting or unrecognized records are never presented as a known cause.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WorkerStop {
+    #[default]
+    NotReported,
+    PhotosRepairPending,
+    RecoverableFile,
+    Ambiguous,
+}
+
 /// Statistics collected from process output.
 #[derive(Debug, Clone, Default)]
 pub struct ProcessorStats {
@@ -22,11 +32,14 @@ pub struct ProcessorStats {
     pub ignored: usize,
     pub failed: usize,
     pub exit_code: i32,
+    pub stop: WorkerStop,
+    /// Every recorded outcome in this group was refused by the launcher before spawning a worker.
+    pub only_prelaunch_rejections: bool,
     /// Observed counters in succeeded, skipped, ignored, failed order.
     pub reported: [bool; 4],
     /// Files still awaiting a terminal outcome, when the child reported it.
     pub unprocessed: Option<usize>,
-    /// Distinguish a malformed pending count from a legacy report without it.
+    /// A malformed or conflicting inventory is distinct from a legacy missing count.
     pub unprocessed_invalid: bool,
     /// Exact current-run measurements; absence is not a zero-byte result.
     pub converted_bytes: Option<ProcessorByteTotals>,
@@ -95,6 +108,49 @@ fn parse_converted_bytes(payload: &str) -> Option<ProcessorByteTotals> {
 
 impl ProcessorStats {
     #[must_use]
+    pub const fn prelaunch_rejection() -> Self {
+        Self {
+            succeeded: 0,
+            skipped: 0,
+            ignored: 0,
+            failed: 1,
+            exit_code: -1,
+            only_prelaunch_rejections: true,
+            stop: WorkerStop::NotReported,
+            reported: [true; 4],
+            unprocessed: Some(0),
+            unprocessed_invalid: false,
+            converted_bytes: Some(ProcessorByteTotals {
+                input_bytes: Some(0),
+                output_bytes: Some(0),
+            }),
+            converted_bytes_invalid: false,
+        }
+    }
+
+    /// An ambiguous result must never be repaired by later lines from the same process.
+    pub fn invalidate_inventory(&mut self) {
+        *self = Self {
+            exit_code: self.exit_code,
+            stop: self.stop,
+            unprocessed_invalid: true,
+            converted_bytes_invalid: true,
+            ..Self::default()
+        };
+    }
+
+    /// Only a normal early worker stop can explain a wholly absent count receipt.
+    #[must_use]
+    pub fn no_counts_stop_reason(&self) -> Option<&'static str> {
+        (self.exit_code == 2
+            && self.stop == WorkerStop::PhotosRepairPending
+            && self.reported == [false; 4]
+            && self.unprocessed.is_none()
+            && !self.unprocessed_invalid)
+            .then_some(foundation::unified_error::PendingPhotosRepairCleanup::REASON)
+    }
+
+    #[must_use]
     pub fn checked_total(&self) -> Option<usize> {
         self.succeeded
             .checked_add(self.skipped)
@@ -103,13 +159,26 @@ impl ProcessorStats {
     }
 
     #[must_use]
-    pub fn counts_complete(&self) -> bool {
-        self.reported.iter().all(|reported| *reported)
-            && !self.unprocessed_invalid
+    pub fn inventory_consistent(&self) -> bool {
+        !self.unprocessed_invalid
             && self.checked_total().is_some_and(|total| {
                 self.unprocessed
                     .is_none_or(|pending| total.checked_add(pending).is_some())
             })
+    }
+
+    #[must_use]
+    pub fn counts_complete(&self) -> bool {
+        self.reported.iter().all(|reported| *reported) && self.inventory_consistent()
+    }
+
+    /// Older workers may report all processed outcomes without a pending count.
+    #[must_use]
+    pub fn inventory_total(&self) -> Option<usize> {
+        if !self.reported.iter().all(|reported| *reported) || self.unprocessed_invalid {
+            return None;
+        }
+        self.checked_total()?.checked_add(self.unprocessed?)
     }
 
     #[must_use]
@@ -125,7 +194,7 @@ fn parse_stats_count(token: &str) -> Option<usize> {
     match token.parse::<usize>() {
         Ok(n) => Some(n),
         Err(err) => {
-            eprintln!("[PROCESS] stats count parse failed for {token:?}: {err}");
+            eprintln!("[PROCESS] stats count parse failed: {err}");
             None
         }
     }
@@ -219,6 +288,22 @@ fn is_video_progress_overlay(stats: &[&str]) -> bool {
 pub fn ingest_stats_line(stats: &mut ProcessorStats, line: &str) {
     let clean = strip_ansi_escapes(line);
     let mut text = clean.trim();
+    if text.starts_with("PEMIA_WORKER_STOP=") {
+        stats.stop = match (stats.stop, text) {
+            (
+                WorkerStop::NotReported,
+                foundation::unified_error::PendingPhotosRepairCleanup::RECEIPT,
+            ) => WorkerStop::PhotosRepairPending,
+            (WorkerStop::NotReported, foundation::report::FILE_REJECTION_RECEIPT) => {
+                WorkerStop::RecoverableFile
+            }
+            _ => WorkerStop::Ambiguous,
+        };
+        return;
+    }
+    if stats.unprocessed_invalid {
+        return;
+    }
     if let Some(payload) = text.strip_prefix("MFB_CONVERTED_BYTES=") {
         if stats.converted_bytes_invalid {
             return;
@@ -249,33 +334,33 @@ pub fn ingest_stats_line(stats: &mut ProcessorStats, line: &str) {
     }
     let parts: Vec<&str> = text.split_whitespace().collect();
     if let Some(label) = parts.first() {
-        let index = match *label {
-            "Succeeded:" => Some(0),
-            "Skipped:" => Some(1),
-            "Ignored:" => Some(2),
-            "Failed:" => Some(3),
-            _ => None,
-        };
-        if let Some(index) = index {
-            if parts.len() < 2 || !is_valid_counter_suffix(&parts[2..]) {
-                stats.reported[index] = false;
-            } else if let Some(value) = parse_stats_count(parts[1]) {
-                stats.reported[index] = true;
-                match index {
-                    0 => stats.succeeded = value,
-                    1 => stats.skipped = value,
-                    2 => stats.ignored = value,
-                    3 => stats.failed = value,
-                    _ => unreachable!(),
-                }
-            } else {
-                stats.reported[index] = false;
-            }
-        } else if *label == "Unprocessed:" {
-            stats.unprocessed = (parts.len() >= 2 && is_valid_counter_suffix(&parts[2..]))
+        let count = || {
+            (parts.len() >= 2 && is_valid_counter_suffix(&parts[2..]))
                 .then(|| parse_stats_count(parts[1]))
-                .flatten();
-            stats.unprocessed_invalid = stats.unprocessed.is_none();
+                .flatten()
+        };
+        let (index, counter) = match *label {
+            "Succeeded:" => (0, &mut stats.succeeded),
+            "Skipped:" => (1, &mut stats.skipped),
+            "Ignored:" => (2, &mut stats.ignored),
+            "Failed:" => (3, &mut stats.failed),
+            "Unprocessed:" => {
+                let pending = count();
+                if pending.is_none() || stats.unprocessed.is_some_and(|old| Some(old) != pending) {
+                    stats.invalidate_inventory();
+                } else {
+                    stats.unprocessed = pending;
+                }
+                return;
+            }
+            _ => return,
+        };
+        let value = count();
+        if stats.reported[index] && value != Some(*counter) {
+            stats.invalidate_inventory();
+        } else if let Some(value) = value {
+            *counter = value;
+            stats.reported[index] = true;
         }
     }
 }
@@ -437,6 +522,10 @@ fn strip_ansi_escapes(input: &str) -> String {
 }
 
 fn push_line<F: FnMut(&str)>(line: &str, stats: &mut ProcessorStats, line_handler: &mut F) {
+    if line.starts_with(foundation::candidate_trace::PREFIX) {
+        line_handler(line.trim_end_matches('\r'));
+        return;
+    }
     let mut line = line.trim_end_matches('\r').to_string();
     if let Some(pos) = line.rfind('\r') {
         line = line[pos + 1..].to_string();
@@ -779,6 +868,24 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conflicting_worker_counts_do_not_become_a_complete_receipt() {
+        let summary = "Succeeded: 0\nSkipped: 1\nIgnored: 0\nFailed: 0\nUnprocessed: 0";
+        let replay = parse_stats_from_output(&format!("{summary}\n{summary}"));
+        assert_eq!(replay.inventory_total(), Some(1));
+        for conflict in [
+            "Succeeded: 1",
+            "Skipped: 0",
+            "Ignored: 1",
+            "Failed: 1",
+            "Unprocessed: 1",
+        ] {
+            let stats = parse_stats_from_output(&format!("{summary}\n{conflict}\n{summary}"));
+            assert!(!stats.counts_complete(), "{conflict}");
+            assert_eq!(stats.inventory_total(), None);
+        }
+    }
 
     #[test]
     fn test_parse_stats_extracts_numbers() {

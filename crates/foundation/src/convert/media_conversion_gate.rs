@@ -412,23 +412,187 @@ pub fn output_stem_for_delivery(input: &Path) -> String {
     String::from("output")
 }
 
-/// Resolve output directory (shared by `img` / `vid` delivery).
-#[must_use]
+/// Refuse a media input with evidence of an Apate-style wrapper.
+/// This is a suspicion, not proof; the original is retained for manual review.
+///
+/// # Errors
+/// Returns an error for a suspicious wrapper or if the input cannot be inspected.
+pub fn reject_suspected_apate_wrapper(input: &Path) -> std::io::Result<()> {
+    let mut file = crate::io_utils::open_regular_input_leaf(input)?;
+    let source = crate::batch::AdmittedMediaFile::from_metadata(input, &file.metadata()?)?;
+    inspect_wrapper_contents(input, &mut file, source.bytes())?;
+    source.verify_regular_file_unchanged()
+}
+
+fn inspect_wrapper_contents(
+    input: &Path,
+    file: &mut std::fs::File,
+    len: u64,
+) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    if len < 8 {
+        return Ok(());
+    }
+    file.seek(SeekFrom::End(-4))?;
+    let mut footer = [0; 4];
+    file.read_exact(&mut footer)?;
+    let mask = u64::from(u32::from_le_bytes(footer));
+    // Apate's mask is bounded by its signed integer limit divided by seven.
+    if mask == 0 || mask > (i32::MAX as u64 / 7) || mask > len - 4 {
+        return Ok(());
+    }
+    let saved = mask.min(len - 4 - mask).min(16);
+    if saved < 3 {
+        return Ok(());
+    }
+    file.seek(SeekFrom::Start(len - 4 - saved))?;
+    let saved = saved as usize;
+    let mut head = [0; 16];
+    file.read_exact(&mut head[..saved])?;
+    head[..saved].reverse();
+    let h = &head[..saved];
+    file.seek(SeekFrom::Start(0))?;
+    let mut prefix = [0; 4];
+    file.read_exact(&mut prefix)?;
+    let simple_mov_template = mask == 4 && &prefix == b"moov";
+    let simple_jpeg_template = mask == 4 && prefix == [0xff, 0xd8, 0xff, 0xe1];
+    let recognized = h.starts_with(b"\x89PNG\r\n\x1a\n")
+        || ((simple_mov_template || simple_jpeg_template) && h.starts_with(b"\x89PNG"))
+        || h.starts_with(b"\xff\xd8\xff")
+        || h.starts_with(b"GIF87a")
+        || h.starts_with(b"GIF89a")
+        || h.starts_with(b"\x1a\x45\xdf\xa3")
+        || h.starts_with(b"PK\x03\x04")
+        || h.starts_with(b"7z\xbc\xaf\x27\x1c")
+        || h.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n")
+        || (h.len() >= 12
+            && &h[4..8] == b"ftyp"
+            && u32::from_be_bytes([h[0], h[1], h[2], h[3]]) >= 16)
+        || (h.len() >= 12 && h.starts_with(b"RIFF") && &h[8..12] == b"WEBP");
+    if recognized {
+        file.seek(SeekFrom::Start(0))?;
+        let outer = crate::image::format_detect::detect_open_format(input, file)
+            .map_err(std::io::Error::other)?;
+        if !simple_mov_template && outer == crate::image::format_detect::FormatKind::Unknown {
+            return Ok(());
+        }
+        return Err(std::io::Error::other(
+            "suspected Apate-style wrapped media; source retained for manual review",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod suspected_apate_tests {
+    #[test]
+    fn recognizes_builtin_templates_with_independent_tail_evidence() {
+        use std::io::{Seek, SeekFrom, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.bin");
+        let jpg = b"\xff\xd8\xff\xe1....GNP\x89\x04\0\0\0";
+        let mov = b"moov....GNP\x89\x04\0\0\0";
+        let mp4 =
+            b"\0\0\0\x20ftypisom\0\0\x02\0isomiso2avc1mp41........\n\x1a\n\rGNP\x89\x20\0\0\0";
+        for sample in [&jpg[..], &mov[..], &mp4[..]] {
+            std::fs::write(&path, sample).unwrap();
+            assert!(super::reject_suspected_apate_wrapper(&path).is_err());
+        }
+        let mut one_click = std::fs::File::create(&path).unwrap();
+        one_click
+            .write_all(b"\0\0\0\x18ftypmp42\0\0\0\0mp42mp41\0\0\x27\xffmoov")
+            .unwrap();
+        one_click.set_len(1_175_741 + 8 + 4).unwrap();
+        one_click.seek(SeekFrom::End(-12)).unwrap();
+        one_click.write_all(b"\n\x1a\n\rGNP\x89").unwrap();
+        one_click.write_all(&1_175_741u32.to_le_bytes()).unwrap();
+        drop(one_click);
+        assert!(super::reject_suspected_apate_wrapper(&path).is_err());
+        std::fs::write(&path, b"moov....ordinary trailing data").unwrap();
+        assert!(super::reject_suspected_apate_wrapper(&path).is_ok());
+        std::fs::write(&path, b"moov....GNP\x89\x05\0\0\0").unwrap();
+        assert!(super::reject_suspected_apate_wrapper(&path).is_ok());
+    }
+
+    #[test]
+    fn requires_outer_format_length_and_recognizable_inner_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input.png");
+        let sample: &[u8] = b"\x89PNG\r\n\x1a\nabcdefgh\n\x1a\n\rGNP\x89\x08\0\0\0";
+        std::fs::write(&path, sample).unwrap();
+        assert!(super::reject_suspected_apate_wrapper(&path).is_err());
+        let mut invalid_length = sample.to_vec();
+        *invalid_length.last_mut().unwrap() = 0xff;
+        std::fs::write(&path, &invalid_length).unwrap();
+        assert!(super::reject_suspected_apate_wrapper(&path).is_ok());
+        let mut unknown_outer = sample.to_vec();
+        unknown_outer[0] = 0;
+        std::fs::write(&path, &unknown_outer).unwrap();
+        assert!(super::reject_suspected_apate_wrapper(&path).is_ok());
+        let mut unknown_inner = sample.to_vec();
+        unknown_inner[16] = 0;
+        std::fs::write(&path, &unknown_inner).unwrap();
+        assert!(super::reject_suspected_apate_wrapper(&path).is_ok());
+    }
+}
+
+/// Before adjacent writes or source cleanup, ensure directory aliases stay in the selected source tree.
+///
+/// # Errors
+/// Returns an error if the selected base or source cannot be resolved, or the source resolves outside the base.
+pub fn verify_source_write_scope(input: &Path, base: Option<&Path>) -> std::io::Result<()> {
+    if let Some(base) = base
+        && !input.canonicalize()?.starts_with(base.canonicalize()?)
+    {
+        return Err(std::io::Error::other(
+            "source resolves outside the selected input root; source retained",
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve a delivery directory without letting the source path replace the chosen output root.
+///
+/// # Errors
+/// Refuses out-of-base inputs, parent traversal, and linked output subdirectories.
 pub fn resolve_output_dir_for_delivery(
     input: &Path,
     base_dir: Option<&Path>,
     user_out: Option<&Path>,
-) -> PathBuf {
-    if let (Some(user_out), Some(base)) = (user_out, base_dir) {
-        let rel = strip_prefix_or_self(input, base, "strip_base_dir");
-        let parent = path_parent_or_dot(rel);
-        return if parent == Path::new(".") {
-            user_out.to_path_buf()
-        } else {
-            user_out.join(parent)
-        };
+) -> std::io::Result<PathBuf> {
+    if let (Some(output), Some(base)) = (user_out, base_dir) {
+        let relative = input.strip_prefix(base).map_err(|_| {
+            std::io::Error::other(format!(
+                "source {} is outside the selected input root {}",
+                input.display(),
+                base.display()
+            ))
+        })?;
+        if relative
+            .components()
+            .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err(std::io::Error::other("invalid relative delivery path"));
+        }
+        let parent = relative.parent().unwrap_or_else(|| Path::new(""));
+        let mut directory = output.to_path_buf();
+        for component in parent {
+            directory.push(component);
+            match directory.symlink_metadata() {
+                Ok(metadata) if !metadata.is_dir() => {
+                    return Err(std::io::Error::other(format!(
+                        "delivery subdirectory is not a regular directory: {}",
+                        directory.display()
+                    )));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        return Ok(directory);
     }
-    user_out.map_or_else(
+    Ok(user_out.map_or_else(
         || {
             input.parent().map_or_else(
                 || {
@@ -445,7 +609,7 @@ pub fn resolve_output_dir_for_delivery(
             )
         },
         Path::to_path_buf,
-    )
+    ))
 }
 
 /// Probe / detection layer audit (same telemetry as delivery; pre-conversion
@@ -1357,8 +1521,7 @@ pub fn ui_explore_ssim_ref_or_none(value: Option<f64>) -> String {
     }
 }
 
-/// GPU coarse-search anchor CRF from warm-start hint (audited baseline when
-/// hint missing).
+/// The first run has no cached hint and starts at the codec baseline.
 #[must_use]
 pub fn explore_search_anchor_crf_or_baseline(
     warm_start_crf: Option<f32>,
@@ -1367,10 +1530,6 @@ pub fn explore_search_anchor_crf_or_baseline(
     if let Some(hint) = warm_start_crf {
         (hint - 2.0).max(crate::constants::ABSOLUTE_MIN_CRF)
     } else {
-        explore_gpu_coarse_fallback_audit(
-            "search_anchor_crf",
-            format!("missing warm_start_crf; using baseline_crf {baseline_crf:.2}"),
-        );
         baseline_crf
     }
 }
@@ -2570,34 +2729,44 @@ pub fn delivery_db_u64_to_usize_or_zero_with_notice(frames: u64, field: &'static
     }
 }
 
-/// Quality-model Python interpreter from env, or audited `python3` default.
+pub const PROJECT_PYTHON_VERSION: &str = include_str!("../../../../.python-version").trim_ascii();
+
+/// Reuse a matching environment or create a separate one beside an older ABI.
+#[must_use]
+pub fn project_python_environment(root: &std::path::Path) -> PathBuf {
+    let existing = root.join(".venv");
+    if existing
+        .join("bin")
+        .join(format!("python{PROJECT_PYTHON_VERSION}"))
+        .is_file()
+    {
+        existing
+    } else {
+        root.join(".venvs").join(PROJECT_PYTHON_VERSION)
+    }
+}
+
+/// Select the configured model interpreter, then the managed interpreter for this Python ABI.
 #[must_use]
 pub fn delivery_quality_model_python_command_or_default() -> String {
-    match std::env::var(crate::constants::ENV_MFB_QUALITY_MODEL_PYTHON) {
-        Ok(value) => {
-            let cmd = value.trim().to_string();
-            if !cmd.is_empty() {
-                return cmd;
-            }
-            delivery_runtime_batch_audit(
-                "delivery_quality_model",
-                "MFB_QUALITY_MODEL_PYTHON empty; using default python3 interpreter",
-            );
-        }
-        Err(std::env::VarError::NotPresent) => {
-            delivery_runtime_batch_audit(
-                "delivery_quality_model",
-                "MFB_QUALITY_MODEL_PYTHON unset; using default python3 interpreter",
-            );
-        }
-        Err(e) => {
-            delivery_runtime_batch_audit(
-                "delivery_quality_model",
-                format!("failed to read MFB_QUALITY_MODEL_PYTHON: {e}; using default python3"),
-            );
-        }
+    if let Ok(value) = std::env::var(crate::constants::ENV_MFB_QUALITY_MODEL_PYTHON)
+        && !value.trim().is_empty()
+    {
+        return value.trim().to_owned();
     }
-    "python3".to_string()
+    #[cfg(unix)]
+    {
+        let command = format!("python{PROJECT_PYTHON_VERSION}");
+        if let Ok(root) = crate::process_lock::inspect_mfb_root_path() {
+            let managed = project_python_environment(&root).join("bin").join(&command);
+            if managed.is_file() {
+                return managed.to_string_lossy().into_owned();
+            }
+        }
+        command
+    }
+    #[cfg(not(unix))]
+    String::from("python3")
 }
 
 /// Resolved `ImageMagick` CLI path, or the shared strict-gated unresolved path.
@@ -2713,13 +2882,8 @@ pub fn probe_encoder_settings_search_string<S: std::hash::BuildHasher>(
     if let Some(settings) = encoder_settings {
         return settings.to_string();
     }
-    tags.get("comment").cloned().unwrap_or_else(|| {
-        delivery_strict_batch_audit(
-            "encoder_settings_comment_missing",
-            "no encoder_settings or comment tag; using empty search string",
-        );
-        String::new()
-    })
+    // Encoder comments are optional. Their absence says nothing about HDR.
+    tags.get("comment").cloned().unwrap_or_default()
 }
 
 /// idet TFF/BFF token parse (`None` when token missing or unparseable).
@@ -4181,14 +4345,10 @@ pub fn warm_start_crf_or_predicted(
         "x264" | "h264" => crate::constants::CRF_X264_DEFAULT,
         _ => crate::constants::EXPLORE_DEFAULT_INITIAL_CRF,
     };
-    explore_gpu_coarse_fallback_audit(
-        "warm_start_predicted_anchor",
-        format!(
-            "{}: no warm-start CRF for {codec}; using codec default search anchor \
-             {codec_default:.2} (predicted {predicted:.2} ignored)",
-            input.display()
-        ),
-    );
+    crate::log_detail!(&format!(
+        "{}: cold start for {codec}, using default CRF {codec_default:.2} (prediction {predicted:.2} ignored)",
+        input.display()
+    ));
     codec_default
 }
 
@@ -4500,18 +4660,6 @@ pub fn path_file_name_or_empty(path: &Path, context: &str) -> String {
         },
         str::to_string,
     )
-}
-
-/// Dolby Vision profile-8 compat id when bitstream omits it (audited default).
-#[must_use]
-pub fn dv_profile8_compat_id_or_default(compat_id: Option<u8>) -> u8 {
-    compat_id.unwrap_or_else(|| {
-        delivery_strict_batch_audit(
-            "dv_compat_id",
-            "HDR AUDIT: missing DV profile-8 compat_id; using default compat id",
-        );
-        crate::constants::DV_PROFILE8_DEFAULT_COMPAT_ID
-    })
 }
 
 /// Byte at `index` for JPEG/MPF probes (audited sentinel when out of range).
@@ -5550,22 +5698,6 @@ pub fn delivery_log_detail_with_optional_path(path: Option<&Path>, reason: &str)
     path.map_or_else(
         || reason.to_string(), // Global operation without path - expected, no warning
         |p| format!("{} — {}", p.display(), reason),
-    )
-}
-
-/// Inline SSIM label for progress bars (`N/A` when unset; audited in strict
-/// delivery).
-#[must_use]
-pub fn ui_ssim_inline_or_na(value: Option<f64>) -> String {
-    value.filter(|v| v.is_finite()).map_or_else(
-        || {
-            delivery_runtime_batch_audit(
-                "ui_ssim_na",
-                "explore progress SSIM unset or non-finite; displaying N/A",
-            );
-            String::from("N/A")
-        },
-        |s| format!("SSIM {s:.4}"),
     )
 }
 
@@ -6763,17 +6895,78 @@ fn delivery_system_temp_dir_ssot() -> PathBuf {
     std::env::temp_dir()
 }
 
+/// Private system temporary directory for media probes and transient imports.
+/// # Errors
+/// Returns an error when the system temp directory cannot be resolved or created in.
+pub fn private_media_tempdir(prefix: &str) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder
+        .prefix(prefix)
+        .tempdir_in(delivery_system_temp_dir_ssot().canonicalize()?)
+}
+
 /// MFB state root under the gate-owned system temp SSOT.
 #[must_use]
 pub fn delivery_temp_mfb_root_ssot() -> PathBuf {
     delivery_system_temp_dir_ssot().join(crate::constants::MFB_DEFAULT_HOME_DIRNAME)
 }
 
+/// Formal scratch for operations that must retain the recorded storage location.
+pub use crate::process_lock::get_mfb_tmp_dir as delivery_managed_scratch_dir;
+
+static ARCHIVE_HEALTH_SCRATCH: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Route decoder scratch in a dedicated archive-health process to a private
+/// child of TMPDIR. The host removes TMPDIR even after forced cancellation.
+#[must_use]
+pub struct ArchiveHealthScratch {
+    _directory: tempfile::TempDir,
+}
+
+impl ArchiveHealthScratch {
+    /// # Errors
+    /// Rejects overlapping audits or an unavailable private temp directory.
+    pub fn new() -> std::io::Result<Self> {
+        let directory = private_media_tempdir("pemia-health-")?;
+        let mut active = ARCHIVE_HEALTH_SCRATCH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active.is_some() {
+            return Err(std::io::Error::other("Archive audit already active"));
+        }
+        *active = Some(directory.path().to_owned());
+        drop(active);
+        Ok(Self {
+            _directory: directory,
+        })
+    }
+}
+
+impl Drop for ArchiveHealthScratch {
+    fn drop(&mut self) {
+        *ARCHIVE_HEALTH_SCRATCH
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
 /// Scratch/temp directory for delivery artifacts (`get_mfb_tmp_dir` → audited
 /// system temp).
 #[must_use]
 pub fn delivery_scratch_temp_dir_or_system_temp(context: &str) -> PathBuf {
-    crate::process_lock::get_mfb_tmp_dir().unwrap_or_else(|err| {
+    if let Some(directory) = ARCHIVE_HEALTH_SCRATCH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+    {
+        return directory.clone();
+    }
+    delivery_managed_scratch_dir().unwrap_or_else(|err| {
         delivery_runtime_batch_audit(
             "scratch_temp_dir",
             format!("{context}: mfb tmp unavailable ({err}); using system temp_dir"),
@@ -6946,29 +7139,14 @@ pub fn delivery_log_dir_from_env_or_temp(context: &str) -> PathBuf {
 
 /// Relativize an absolute path for `ImageMagick` when cwd is available (M45).
 #[must_use]
-pub fn path_magick_relativized_lossy(path: &Path) -> Cow<'_, str> {
-    if path.is_relative() {
-        return path.to_string_lossy();
+pub fn path_magick_relativized(path: &Path) -> &Path {
+    if path.is_absolute() {
+        delivery_cwd_or_audit("path_magick_relativized")
+            .and_then(|cwd| path.strip_prefix(cwd).ok())
+            .unwrap_or(path)
+    } else {
+        path
     }
-    let Some(cwd) = delivery_cwd_or_audit("path_magick_relativized") else {
-        delivery_runtime_path_audit(
-            "magick_cwd",
-            path,
-            "cwd unavailable; using absolute lossy path",
-        );
-        return path.to_string_lossy();
-    };
-    path.strip_prefix(&cwd).map_or_else(
-        |_| {
-            delivery_runtime_path_audit(
-                "magick_strip_prefix",
-                path,
-                "path not under cwd; using absolute lossy path",
-            );
-            path.to_string_lossy()
-        },
-        |rel| Cow::Owned(rel.to_string_lossy().into_owned()),
-    )
 }
 
 /// Isolated search temp stem when `file_stem` is missing (M45).
@@ -7717,15 +7895,10 @@ impl StaticConversionVerdict {
     }
 }
 
-/// When strict media conversion is on, CLI/API size-growth allowance is
-/// suppressed.
+/// An explicit size-growth allowance changes only the size policy.
 #[must_use]
-pub fn effective_allow_size_tolerance(requested: bool) -> bool {
-    if crate::algorithm_runtime::strict_media_conversion_delivery_enabled() {
-        false
-    } else {
-        requested
-    }
+pub const fn effective_allow_size_tolerance(requested: bool) -> bool {
+    requested
 }
 
 #[must_use]
@@ -7759,11 +7932,7 @@ fn explore_quality_delivery_met(result: &ExploreResult, strict: bool) -> bool {
         if strict {
             return result.has_complete_ultimate_quality_metrics()
                 && result.ultimate_quality_passed.is_passed()
-                && precision::ultimate_metrics_meet_exploration_sanity(
-                    result.vmaf_y_score,
-                    result.cambi_score,
-                    result.psnr_uv_score,
-                );
+                && result.passes_ultimate_limits();
         }
         return result.ultimate_quality_passed.is_passed()
             || result.ultimate_quality_passed.is_skipped();
@@ -7808,7 +7977,8 @@ pub fn video_explore_pipeline_acceptable(
     }
 }
 
-fn analysis_format_can_be_animated(format: &str) -> bool {
+#[must_use]
+pub fn analysis_format_can_be_animated(format: &str) -> bool {
     matches!(
         format.to_ascii_uppercase().as_str(),
         "GIF" | "WEBP" | "PNG" | "APNG" | "AVIF" | "JXL" | "HEIC" | "HEIF"
@@ -8076,6 +8246,31 @@ mod tests {
     use crate::types::CheckResult;
     use serial_test::serial;
 
+    #[cfg(unix)]
+    #[test]
+    fn delivery_layout_cannot_redirect_outside_selected_roots() -> anyhow::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let base = fixture.path().join("input");
+        let chosen = fixture.path().join("output");
+        let other = fixture.path().join("other");
+        for dir in [&base, &chosen, &other] {
+            std::fs::create_dir(dir)?;
+        }
+        std::fs::write(other.join("a.jpg"), b"synthetic")?;
+        std::os::unix::fs::symlink(&other, base.join("album"))?;
+        let input = base.join("album/a.jpg");
+        let layout =
+            |path: &Path| resolve_output_dir_for_delivery(path, Some(&base), Some(&chosen));
+        assert_eq!(layout(&input)?, chosen.join("album"));
+        assert!(verify_source_write_scope(&input, Some(&base)).is_err());
+        assert!(layout(&input.canonicalize()?).is_err());
+        assert!(layout(&base.join("../other/a.jpg")).is_err());
+        std::os::unix::fs::symlink(&other, chosen.join("album"))?;
+        assert!(layout(&input).is_err());
+        assert_eq!(std::fs::read_dir(&other)?.count(), 1);
+        Ok(())
+    }
+
     #[test]
     fn root_level_delivery_path_does_not_report_a_missing_parent() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
@@ -8091,7 +8286,7 @@ mod tests {
 
         tracing::subscriber::with_default(subscriber, || -> anyhow::Result<()> {
             assert_eq!(
-                resolve_output_dir_for_delivery(&input, Some(root.path()), Some(&output_dir)),
+                resolve_output_dir_for_delivery(&input, Some(root.path()), Some(&output_dir))?,
                 output_dir
             );
             assert_eq!(
@@ -8118,6 +8313,26 @@ mod tests {
         let expected = std::env::current_dir().expect("test working directory");
         assert_eq!(delivery_cwd_or_err("unit_test").unwrap(), expected);
         assert_eq!(delivery_cwd_or_audit("unit_test"), Some(expected));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_media_scratch_uses_the_resolved_system_temp_and_owner_only_access()
+    -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = private_media_tempdir("pemia-synthetic-")?;
+        assert_eq!(
+            scratch.path().parent(),
+            Some(delivery_system_temp_dir_ssot().canonicalize()?.as_path())
+        );
+        assert_eq!(
+            std::fs::metadata(scratch.path())?.permissions().mode() & 0o777,
+            0o700
+        );
+        let path = scratch.path().to_owned();
+        scratch.close()?;
+        assert!(!path.try_exists()?);
+        Ok(())
     }
 
     #[test]
@@ -8394,12 +8609,12 @@ mod tests {
 
     #[test]
     #[serial]
-    fn strict_mode_suppresses_size_tolerance_even_when_requested() {
+    fn explicit_size_tolerance_applies_in_both_strict_modes() {
         let _strict = crate::common_utils::EnvGuard::set(
             crate::constants::ENV_DISABLE_STRICT_MEDIA_CONVERSION,
             "0",
         );
-        assert!(!effective_allow_size_tolerance(true));
+        assert!(effective_allow_size_tolerance(true));
         assert!(!effective_allow_size_tolerance(false));
 
         let _relax = crate::common_utils::EnvGuard::set(
@@ -8500,12 +8715,20 @@ mod tests {
             ultimate_mode: true,
             vmaf_y_score: Some(97.0),
             cambi_score: Some(5.0),
+            cambi_source: Some(5.0),
+            cambi_added: Some(0.0),
             psnr_uv_score: Some((50.0, 49.0)),
             confidence: Some(crate::constants::MIN_EXPLORATION_CONFIDENCE + 0.1),
             ssim: None,
             ..ExploreResult::default()
         };
         assert!(video_explore_pipeline_acceptable(&result, true, false));
+        let mut incomplete = result;
+        incomplete.cambi_added = None;
+        assert!(!video_explore_pipeline_acceptable(&incomplete, true, false));
+        incomplete.cambi_added = Some(0.0);
+        incomplete.cambi_source = None;
+        assert!(!video_explore_pipeline_acceptable(&incomplete, true, false));
     }
 
     #[test]
@@ -8521,6 +8744,8 @@ mod tests {
             ultimate_mode: true,
             vmaf_y_score: Some(97.0),
             cambi_score: Some(5.0),
+            cambi_source: Some(5.0),
+            cambi_added: Some(0.0),
             psnr_uv_score: Some((50.0, 49.0)),
             confidence: Some(0.05),
             ssim: None,
@@ -8542,6 +8767,8 @@ mod tests {
             ultimate_mode: true,
             vmaf_y_score: Some(97.0),
             cambi_score: Some(10.0),
+            cambi_source: Some(10.0),
+            cambi_added: Some(0.0),
             psnr_uv_score: Some((50.0, 49.0)),
             ..ExploreResult::default()
         }
@@ -8563,6 +8790,8 @@ mod tests {
             ultimate_mode: true,
             vmaf_y_score: Some(80.0),
             cambi_score: Some(5.0),
+            cambi_source: Some(5.0),
+            cambi_added: Some(0.0),
             psnr_uv_score: Some((40.0, 40.0)),
             confidence: Some(crate::constants::MIN_EXPLORATION_CONFIDENCE + 0.1),
             ..ExploreResult::default()
@@ -8605,6 +8834,8 @@ mod tests {
             ultimate_mode: false,
             vmaf_y_score: Some(97.0),
             cambi_score: Some(5.0),
+            cambi_source: Some(5.0),
+            cambi_added: Some(0.0),
             psnr_uv_score: Some((50.0, 49.0)),
             ms_ssim_passed: CheckResult::Failed("SSIM below target".into()),
             confidence: Some(0.05),

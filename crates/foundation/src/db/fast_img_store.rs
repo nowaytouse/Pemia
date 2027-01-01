@@ -23,6 +23,7 @@ pub use crate::pipeline::verification::{
 
 mod admission;
 mod cleanup;
+mod final_decode;
 mod finish;
 mod jpeg_execution;
 mod migration;
@@ -41,9 +42,14 @@ pub use crate::mfb_sqlite_store::{
 };
 pub use admission::{
     FastImgAdmissionPlan, FastImgAdmissionRoute, FastImgAdmissionSidecar, FastImgSourceAdmission,
-    initialize_with_admission, read_admission_plan, verify_single_source_scope,
+    admitted_primary_aae, check_admission_resume, initialize_with_admission, read_admission_plan,
+    verify_single_source_scope,
 };
-pub use cleanup::{PrimaryCleanupJournal, PrimaryCleanupScope, validate_primary_cleanup_resume};
+pub use cleanup::{
+    PrimaryCleanupJournal, PrimaryCleanupScope, exists as cleanup_entry_exists,
+    has_started_local_cleanup, inspect_primary_cleanup_evidence, validate_primary_cleanup_resume,
+};
+pub use final_decode::{ArchiveReceipt, archive_receipts};
 pub use finish::{
     FailedRetryFinishSnapshot, finalize_failed_retry_finish, inspect_failed_retry_finish,
     resolve_failed_retry_child_for_source,
@@ -51,9 +57,9 @@ pub use finish::{
 pub use jpeg_execution::{
     AVIF_EXECUTION_SCHEMA_VERSION, AvifEncoderInvocation, AvifExecutionReceipt,
     AvifExecutionReceiptPage, EXECUTION_TABLES, EncoderExecutionReceiptPage,
-    JPEG_EXECUTION_SCHEMA_VERSION, JpegEncoderInvocation, JpegExecutionAttempt,
-    JpegExecutionReceipt, JpegExecutionReceiptPage, ReconstructedJpegExecution,
-    read_avif_execution_receipt_page, read_jpeg_execution_receipt_page,
+    JPEG_EXECUTION_SCHEMA_VERSION, JpegDecoderInvocation, JpegEncoderInvocation,
+    JpegExecutionAttempt, JpegExecutionReceipt, JpegExecutionReceiptPage,
+    ReconstructedJpegExecution, read_avif_execution_receipt_page, read_jpeg_execution_receipt_page,
     read_jpeg_execution_receipts_for_source, write_marker_with_avif_execution,
     write_marker_with_jpeg_execution, write_marker_with_reconstructed_jpeg_execution,
 };
@@ -61,7 +67,8 @@ pub use primary_result::{
     PrimaryResultEvidence, PrimaryResultObservation, write_marker_with_primary_result,
 };
 pub use publication::{
-    PendingPublication, forget_publication, pending_publications, prepare_publication,
+    PUBLICATION_STAGE_PREFIX, PendingPublication, PublicationStageLocation, forget_publication,
+    pending_publications, prepare_publication,
 };
 pub use retry::{
     FailedRetryAdmission, FailedRetryContext, FailedRetryDeliveryIntent, FailedRetryParent,
@@ -70,21 +77,23 @@ pub use retry::{
     inspect_failed_retry_parent, inspect_failed_retry_parent_for_delivery,
 };
 pub use retry_admission::{
-    FailedRetryAdmissionBlocked, capture_failed_retry_admissions, verify_failed_retry_admission,
+    FailedRetryAdmissionBlocked, FailedRetryInputPlan, capture_failed_retry_admissions,
+    inspect_failed_retry_inputs, verify_failed_retry_admission,
     verify_failed_retry_retained_companions,
 };
 pub use source_evidence::{SourceEvidence, read_source_evidence};
 pub(crate) fn tier2_library_hash(asset: &LibraryAssetRecord) -> Result<&str> {
     match (asset.library_blake3.as_deref(), &asset.xmp_sidecar_blake3) {
         (Some(hash), Some(_)) => Ok(hash),
-        (Some(hash), None) if hash == asset.blake3 => Ok(hash),
+        (Some(hash), None) if hash == asset.blake3 || asset.has_mov_stream_copy() => Ok(hash),
         (None, None) => Ok(&asset.blake3),
         _ => bail!("Tier-2 cleanup receipt does not prove the exact Photos original"),
     }
 }
 pub use tier2_cleanup::{
-    Tier2CleanupJournal, count_recorded_tier2_unlinks, validate_tier2_cleanup_resume,
-    verify_tier2_cleanup_complete, verify_tier2_cleanup_completion_count,
+    Tier2CleanupJournal, count_recorded_tier2_unlinks, tier2_cleanup_has_intents,
+    validate_tier2_cleanup_resume, verify_tier2_cleanup_complete,
+    verify_tier2_cleanup_completion_count,
 };
 #[cfg(test)]
 mod tests;
@@ -350,7 +359,6 @@ fn read_snapshot_base(conn: &Connection, key: &str) -> Result<Option<WorkingCopy
     // Parse the typed header before editing its collections: duplicate or future
     // members must not disappear through a generic JSON object conversion.
     let parsed: WorkingCopyMarker = serde_json::from_slice(&header.bytes)?;
-    validate_marker_structure(&parsed)?;
     ensure!(
         parsed.working_copy == Path::new(&header.wc) && parsed.src_dir == Path::new(&header.source),
         "Fast IMG header paths disagree with their authoritative SQL locators"
@@ -367,6 +375,10 @@ fn read_snapshot_base(conn: &Connection, key: &str) -> Result<Option<WorkingCopy
                 .is_none_or(|h| h.intents.is_empty()),
         "Fast IMG header contains a second collection authority"
     );
+    let allows_staged_mov = parsed
+        .processing_contract
+        .as_ref()
+        .is_some_and(crate::pipeline::verification::FastImgProcessingContract::allows_staged_mov);
     let mut value = serde_json::to_value(parsed)?;
     let mut converted = BTreeMap::new();
     let mut skipped = BTreeMap::new();
@@ -558,14 +570,25 @@ fn read_snapshot_base(conn: &Connection, key: &str) -> Result<Option<WorkingCopy
             );
             let quarantined: i64 = row.get(4)?;
             ensure!(matches!(quarantined, 0 | 1), "Invalid quarantine state");
+            // Only the new MOV contract can issue a distinct original hash without XMP.
+            // The full snapshot digest includes this flag. Marker validation also
+            // requires the original submission with both hashes and the bound library.
+            let blake3: String = row.get(2)?;
+            let library_blake3: Option<String> = row.get(6)?;
+            let xmp_sidecar_blake3: Option<String> = row.get(7)?;
+            let mov_stream_copy = allows_staged_mov
+                && kind == "original"
+                && xmp_sidecar_blake3.is_none()
+                && library_blake3.as_ref().is_some_and(|hash| hash != &blake3);
             assets.push(LibraryAssetRecord {
                 rel_path: row.get(1)?,
-                blake3: row.get(2)?,
+                blake3,
                 sync_status: row.get(3)?,
                 quarantined: quarantined == 1,
                 photos_uuid: row.get(5)?,
-                library_blake3: row.get(6)?,
-                xmp_sidecar_blake3: row.get(7)?,
+                library_blake3,
+                xmp_sidecar_blake3,
+                mov_stream_copy,
                 gif_source_quarantine_blake3: row.get(8)?,
                 gif_photos_quarantine_blake3: row.get(9)?,
             });
@@ -573,6 +596,7 @@ fn read_snapshot_base(conn: &Connection, key: &str) -> Result<Option<WorkingCopy
         value[field] = serde_json::to_value(assets)?;
     }
     let marker: WorkingCopyMarker = serde_json::from_value(value)?;
+    // Cross-references such as unsent request ordinals need the normalized rows.
     validate_marker_structure(&marker)?;
     admission::validate_row_presence(conn, key, &marker, version)?;
     cleanup::validate_rows(conn, key, &marker)?;
@@ -623,12 +647,16 @@ fn photos_uncertainty_evidence(
         .photos_submission_history()
         .context("Photos uncertainty evidence lacks its owning submission history")?;
     let mut observed = Vec::with_capacity(saved.len());
-    for intent in &history.intents {
+    for (ordinal, intent) in history.intents.iter().enumerate() {
         if !matches!(intent.backend, PhotosSubmissionBackend::Applescript { .. }) {
             continue;
         }
         let request_key = request_identity(&intent.backend)?;
         if let Some(digest) = saved.get(&request_key) {
+            ensure!(
+                !history.confirmed_unsent.contains(&ordinal),
+                "Photos request is both armed and confirmed unsent"
+            );
             ensure!(
                 digest.as_slice() == blake3::hash(&canonical_bytes(intent)?).as_bytes(),
                 "Photos uncertainty evidence no longer matches its exact submission intent"
@@ -719,7 +747,9 @@ pub(crate) fn arm_photos_submission(
              WHERE t.task_key=?1 AND t.working_copy=?2 AND t.source_root=?3
                AND r.request_key=?4 AND r.backend='applescript' AND r.applescript_request_id=?5
                AND r.library_path IS ?6 AND e.kind=?7 AND e.source_rel=?8 AND e.source_blake3=?9
-               AND e.output_rel=?10 AND e.output_blake3=?11 AND e.album_name=?12",
+               AND e.output_rel=?10 AND e.output_blake3=?11 AND e.album_name=?12
+               AND NOT EXISTS (SELECT 1 FROM json_each(CAST(t.header_json AS TEXT),
+                   '$.photos_submission_history.confirmed_unsent') WHERE value=e.ordinal)",
             params![key, wc, source, request_key, request_id, library, route, intent.source_rel,
                 intent.source_blake3, intent.output_rel, intent.output_blake3, intent.album_name],
             |row| row.get(0),
@@ -749,7 +779,7 @@ pub(crate) fn arm_photos_submission(
 /// Release an armed permit after a typed result establishes that `AppleScript`
 /// could not submit any media. The original reservation remains in history.
 pub(crate) fn release_unsent_photos_submission(
-    marker: &WorkingCopyMarker,
+    marker: &mut WorkingCopyMarker,
     intent: &PhotosSubmissionIntent,
 ) -> io::Result<()> {
     (|| {
@@ -767,7 +797,32 @@ pub(crate) fn release_unsent_photos_submission(
             removed == 1,
             "Photos unsent proof does not match exactly one armed request"
         );
+        let mut saved =
+            read_snapshot(&tx, &key)?.context("Missing owner of unsent Photos request")?;
+        ensure!(
+            saved.photos_submission_history() == marker.photos_submission_history(),
+            "Unsent Photos proof refers to stale request history"
+        );
+        let mut next = marker.clone();
+        let ordinal = next
+            .confirm_photos_submission_unsent(intent)
+            .map_err(anyhow::Error::msg)?;
+        saved
+            .confirm_photos_submission_unsent(intent)
+            .map_err(anyhow::Error::msg)?;
+        write_snapshot_at_with_evidence(
+            &tx,
+            &saved,
+            text(&saved.working_copy)?,
+            text(&saved.src_dir)?,
+            true,
+            (None, None, Some(ordinal)),
+            None,
+            None,
+            None,
+        )?;
         tx.commit()?;
+        *marker = next;
         Ok(())
     })()
     .map_err(as_io)
@@ -945,6 +1000,227 @@ pub fn write_marker(marker: &WorkingCopyMarker) -> io::Result<()> {
     .map_err(as_io)
 }
 
+/// Persist explicit repair intent without withdrawing existing delivery evidence.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn begin_photos_repair(
+    marker: &mut WorkingCopyMarker,
+    confirmed_uuids: &[String],
+) -> Result<()> {
+    ensure!(
+        !confirmed_uuids.is_empty(),
+        "No missing Photos identifiers were confirmed"
+    );
+    let ids: BTreeSet<_> = confirmed_uuids.iter().collect();
+    ensure!(
+        ids.len() == confirmed_uuids.len(),
+        "Duplicate missing Photos identifier"
+    );
+    repair_transaction(marker, |next| {
+        ensure!(
+            !photos_repair_active(next),
+            "A Photos repair is already pending"
+        );
+        let library = next
+            .photos_library_path
+            .clone()
+            .context("Photos repair requires a bound library")?;
+        let albums_blake3 = blake3::hash(&canonical_bytes(&next.photos_album_identifiers)?)
+            .to_hex()
+            .to_string();
+        for id in confirmed_uuids {
+            let mut matches = next.photos_imported_assets.iter().filter(|r| {
+                r.photos_uuid
+                    .as_deref()
+                    .and_then(|full| full.split('/').next())
+                    == Some(id.as_str())
+            });
+            let receipt = matches
+                .next()
+                .context("Confirmed missing Photos identifier has no primary receipt")?
+                .clone();
+            ensure!(
+                matches.next().is_none(),
+                "Missing Photos identifier matches multiple receipts"
+            );
+            let mut outputs = next.blake3_log.iter().filter(|(source, entry)| {
+                let output = entry.out_rel.clone().unwrap_or_else(|| {
+                    PathBuf::from(source)
+                        .with_extension("JXL")
+                        .to_string_lossy()
+                        .into_owned()
+                });
+                output == receipt.rel_path && entry.out == receipt.blake3
+            });
+            ensure!(
+                outputs.next().is_some() && outputs.next().is_none(),
+                "Photos repair receipt does not match exactly one saved output"
+            );
+            let submission_count = next
+                .photos_submission_history()
+                .map_or(0, |h| h.intents.len());
+            next.photos_repair_history
+                .push(crate::pipeline::verification::PhotosRepairRecord {
+                    old_receipt: receipt,
+                    replacement: None,
+                    restored: false,
+                    submission_count,
+                    library: library.clone(),
+                    albums_blake3: albums_blake3.clone(),
+                });
+        }
+        Ok(())
+    })
+}
+
+#[must_use]
+pub fn photos_repair_active(marker: &WorkingCopyMarker) -> bool {
+    marker
+        .photos_repair_history
+        .iter()
+        .any(|r| r.replacement.is_none() && !r.restored)
+}
+
+/// A pending repair authorizes receipt recovery only. Source cleanup must wait.
+pub fn require_resolved_photos_repair(marker: &WorkingCopyMarker) -> Result<()> {
+    if photos_repair_active(marker) {
+        return Err(crate::unified_error::PendingPhotosRepairCleanup.into());
+    }
+    Ok(())
+}
+
+/// Commit a verified replacement only against the exact approved old receipt.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn repair_commit_verified(
+    marker: &mut WorkingCopyMarker,
+    old_receipt: &LibraryAssetRecord,
+    replacement: &LibraryAssetRecord,
+) -> Result<()> {
+    repair_transaction(marker, |next| {
+        let record = next
+            .photos_repair_history
+            .iter_mut()
+            .find(|r| r.old_receipt == *old_receipt && r.replacement.is_none() && !r.restored)
+            .context("No pending Photos repair matches the original receipt")?;
+        ensure!(
+            next.photos_library_path.as_ref() == Some(&record.library)
+                && blake3::hash(&canonical_bytes(&next.photos_album_identifiers)?)
+                    .to_hex()
+                    .as_str()
+                    == record.albums_blake3,
+            "Photos repair library or album identity changed"
+        );
+        ensure!(
+            replacement.rel_path == old_receipt.rel_path,
+            "Replacement Photos receipt output path changed"
+        );
+        ensure!(
+            replacement.blake3 == old_receipt.blake3,
+            "Replacement Photos receipt output digest changed"
+        );
+        ensure!(
+            replacement
+                .photos_uuid
+                .as_ref()
+                .is_some_and(|id| !id.is_empty()),
+            "Replacement Photos receipt has no identifier"
+        );
+        ensure!(
+            replacement.photos_uuid != old_receipt.photos_uuid,
+            "Replacement Photos receipt identifier did not change"
+        );
+        let current = next
+            .photos_imported_assets
+            .iter_mut()
+            .find(|r| r.rel_path == old_receipt.rel_path)
+            .context("Original Photos receipt disappeared")?;
+        ensure!(
+            *current == *old_receipt,
+            "Original Photos receipt changed before replacement"
+        );
+        *current = replacement.clone();
+        record.replacement = Some(replacement.clone());
+        Ok(())
+    })
+}
+
+/// Retire a repair only after the caller has freshly verified the old receipt.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn repair_retire_restored(
+    marker: &mut WorkingCopyMarker,
+    old_receipt: &LibraryAssetRecord,
+) -> Result<()> {
+    repair_transaction(marker, |next| {
+        let index = next
+            .photos_repair_history
+            .iter()
+            .position(|r| r.old_receipt == *old_receipt && r.replacement.is_none() && !r.restored)
+            .context("No pending Photos repair matches the restored receipt")?;
+        let record = &next.photos_repair_history[index];
+        ensure!(
+            next.photos_imported_assets.iter().any(|r| r == old_receipt),
+            "Original Photos receipt changed"
+        );
+        ensure!(
+            next.photos_library_path.as_ref() == Some(&record.library)
+                && blake3::hash(&canonical_bytes(&next.photos_album_identifiers)?)
+                    .to_hex()
+                    .as_str()
+                    == record.albums_blake3,
+            "Photos repair library or album identity changed"
+        );
+        let intents = next
+            .photos_submission_history()
+            .map_or(&[] as &[PhotosSubmissionIntent], |h| h.intents.as_slice());
+        ensure!(
+            record.submission_count <= intents.len()
+                && !intents[record.submission_count..]
+                    .iter()
+                    .any(|intent| intent.output_rel == old_receipt.rel_path),
+            "A replacement may already have been submitted; recovery must reconcile its journal"
+        );
+        next.photos_repair_history[index].restored = true;
+        Ok(())
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn repair_transaction(
+    marker: &mut WorkingCopyMarker,
+    change: impl FnOnce(&mut WorkingCopyMarker) -> Result<()>,
+) -> Result<()> {
+    migration::reject_unmigrated_for_working_copy(&marker.working_copy)?;
+    let wc = canonical_text(&marker.working_copy)?;
+    let source = canonical_text(&marker.src_dir)?;
+    let mut expected = marker.clone();
+    expected.working_copy = PathBuf::from(&wc);
+    expected.src_dir = PathBuf::from(&source);
+    let mut conn = open_store_connection()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let saved =
+        read_snapshot(&tx, &key_for_canonical(&wc))?.context("Photos repair task is missing")?;
+    ensure!(
+        saved == expected,
+        "Photos repair task changed; no stale snapshot was committed"
+    );
+    let mut next = saved.clone();
+    change(&mut next)?;
+    write_snapshot_at_with_evidence(
+        &tx,
+        &next,
+        &wc,
+        &source,
+        true,
+        (None, None, None),
+        None,
+        None,
+        Some(&saved),
+    )?;
+    tx.commit()
+        .context("Cannot commit Photos repair; previous state retained")?;
+    *marker = next;
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct SourceOutcome<'a> {
     disposition: &'static str,
@@ -1020,7 +1296,19 @@ fn source_outcomes(marker: &WorkingCopyMarker) -> BTreeMap<&str, SourceOutcome<'
     rows
 }
 
-fn preserve_history(old: &WorkingCopyMarker, next: &WorkingCopyMarker) -> Result<()> {
+fn preserve_history(
+    old: &WorkingCopyMarker,
+    next: &WorkingCopyMarker,
+    unsent: Option<usize>,
+) -> Result<()> {
+    ensure!(
+        old.photos_album_identifiers
+            .iter()
+            .all(|(name, id)| next.photos_album_identifiers.get(name) == Some(id))
+            && (old.photos_album_identifiers.is_empty()
+                || old.photos_library_path == next.photos_library_path),
+        "Saved Photos album identity changed; existing task retained"
+    );
     match (
         old.photos_submission_history(),
         next.photos_submission_history(),
@@ -1028,12 +1316,18 @@ fn preserve_history(old: &WorkingCopyMarker, next: &WorkingCopyMarker) -> Result
         (Some(old), Some(next)) => ensure!(
             old.schema == next.schema
                 && old.complete_from_creation == next.complete_from_creation
-                && next.intents.starts_with(&old.intents),
+                && next.intents.starts_with(&old.intents)
+                && old.confirmed_unsent.is_subset(&next.confirmed_unsent)
+                && next
+                    .confirmed_unsent
+                    .difference(&old.confirmed_unsent)
+                    .copied()
+                    .eq(unsent),
             "Saved Photos submission evidence is append-only; stale or truncated snapshot refused"
         ),
         (Some(_), None) => bail!("Saved Photos submission evidence cannot be removed"),
         (None, Some(next)) => ensure!(
-            !next.complete_from_creation,
+            !next.complete_from_creation && next.confirmed_unsent.is_empty(),
             "Historical missing submission coverage cannot be promoted to complete"
         ),
         (None, None) => {}
@@ -1224,6 +1518,109 @@ fn write_receipts(
     Ok(())
 }
 
+/// Whether a legacy Photos task has an unambiguous scope for explicit cleanup consent.
+#[must_use]
+pub fn legacy_cleanup_authorization_available(marker: &WorkingCopyMarker) -> bool {
+    marker.delete_source.is_none()
+        && !marker.local_delivery_requested
+        && marker.failed_retry_manifest_blake3.is_none()
+        && !marker.is_delivery_complete()
+        && (marker.photos_library_path.is_some() || is_unsubmitted_legacy_photos_task(marker))
+}
+
+fn is_unsubmitted_legacy_photos_task(marker: &WorkingCopyMarker) -> bool {
+    use crate::pipeline::verification::{
+        FastImgStageName, Gate2Checks, Gate3Checks, is_private_photos_working_copy,
+    };
+    matches!(
+        marker.stage,
+        FastImgStageName::ScanComplete
+            | FastImgStageName::OutputPrepared
+            | FastImgStageName::TranscodeComplete
+            | FastImgStageName::Gate1Failed
+    ) && !marker.in_source_directory
+        && !marker.retained_delivery_complete
+        && marker.advanced_source_inputs.is_empty()
+        && marker.advanced_single_source.is_none()
+        && marker
+            .photos_submission_history()
+            .is_some_and(|history| history.complete_from_creation && history.intents.is_empty())
+        && marker.photos_imported_assets.is_empty()
+        && marker.tier2_imported_assets.is_empty()
+        && marker.photos_album_identifiers.is_empty()
+        && marker.photos_repair_history.is_empty()
+        && !marker.tier2_in_progress
+        && marker.tier2_failed_sources.is_empty()
+        && marker.gate2_checks == Gate2Checks::default()
+        && marker.gate3_checks == Gate3Checks::default()
+        && marker
+            .blake3_log
+            .values()
+            .all(|entry| entry.library_asset.is_none())
+        && is_private_photos_working_copy(&marker.src_dir, &marker.working_copy)
+}
+
+/// Record an explicit cleanup choice for an unfinished legacy task.
+/// The full saved snapshot must still match the caller's locked observation.
+pub fn authorize_legacy_source_cleanup(marker: &mut WorkingCopyMarker) -> io::Result<()> {
+    authorize_legacy_cleanup_with(marker, crate::fast_img::prepare_legacy_photos_binding)
+}
+
+fn authorize_legacy_cleanup_with(
+    marker: &mut WorkingCopyMarker,
+    bind: impl FnOnce(&mut WorkingCopyMarker) -> Result<()>,
+) -> io::Result<()> {
+    (|| -> Result<()> {
+        ensure!(
+            legacy_cleanup_authorization_available(marker),
+            "legacy cleanup authorization requires an unfinished Photos task with proven scope"
+        );
+        migration::reject_unmigrated_for_working_copy(&marker.working_copy)?;
+        let wc = canonical_text(&marker.working_copy)?;
+        let source = canonical_text(&marker.src_dir)?;
+        let mut expected = marker.clone();
+        expected.working_copy = PathBuf::from(&wc);
+        expected.src_dir = PathBuf::from(&source);
+        let mut next = expected.clone();
+        if expected.photos_library_path.is_none() {
+            bind(&mut next)?;
+            ensure!(next.photos_library_path.is_some(), "active Photos library was not confirmed; source cleanup remains disabled");
+        }
+        let mut conn = open_store_connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let key = key_for_canonical(&wc);
+        let saved = read_snapshot(&tx, &key)?.context("missing legacy task")?;
+        ensure!(
+            saved == expected,
+            "legacy task changed before cleanup authorization"
+        );
+        if saved.photos_library_path.is_none() {
+            let previous_activity: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM fast_img_primary_cleanup WHERE task_key=?1
+                 UNION ALL SELECT 1 FROM fast_img_tier2_cleanup WHERE task_key=?1
+                 UNION ALL SELECT 1 FROM fast_img_photos_uncertain WHERE task_key=?1)",
+                [&key], |row| row.get(0))?;
+            ensure!(!previous_activity, "legacy task already has cleanup or submission activity; source cleanup remains disabled");
+        }
+        next.delete_source = Some(true);
+        write_snapshot_at_with_evidence(
+            &tx,
+            &next,
+            &wc,
+            &source,
+            true,
+            (None, None, None),
+            None,
+            Some(&saved),
+            None,
+        )?;
+        tx.commit().context("cannot commit cleanup authorization")?;
+        *marker = next;
+        Ok(())
+    })()
+    .map_err(as_io)
+}
+
 /// Caller must own an IMMEDIATE transaction, including when migrating legacy state.
 fn write_snapshot(conn: &Connection, marker: &WorkingCopyMarker) -> Result<()> {
     write_observed_snapshot(conn, marker, None)
@@ -1245,8 +1642,10 @@ fn write_observed_snapshot(
         &wc,
         &source,
         true,
-        (None, None),
+        (None, None, None),
         observation,
+        None,
+        None,
     )
 }
 
@@ -1275,7 +1674,9 @@ fn write_snapshot_at_with_finish(
         wc,
         source,
         validate_retry,
-        (finalization, new_admissions),
+        (finalization, new_admissions, None),
+        None,
+        None,
         None,
     )
 }
@@ -1286,11 +1687,14 @@ fn write_snapshot_at_with_evidence(
     wc: &str,
     source: &str,
     validate_retry: bool,
-    (finalization, new_admissions): (
+    (finalization, new_admissions, unsent): (
         Option<(&FailedRetryFinishSnapshot, &FailedRetryFinishEvidence)>,
         Option<&FastImgAdmissionPlan>,
+        Option<usize>,
     ),
     observation: Option<(&str, &PrimaryResultObservation)>,
+    legacy_authorization: Option<&WorkingCopyMarker>,
+    repair_authorization: Option<&WorkingCopyMarker>,
 ) -> Result<()> {
     ensure!(
         !conn.is_autocommit(),
@@ -1326,10 +1730,9 @@ fn write_snapshot_at_with_evidence(
         marker.working_copy == Path::new(wc) && marker.src_dir == Path::new(source),
         "Fast IMG snapshot paths differ from their canonical locators"
     );
-    ensure!(
-        wc != source && !Path::new(wc).starts_with(source) && !Path::new(source).starts_with(wc),
-        "Fast IMG source and output roots overlap"
-    );
+    marker
+        .validate_advanced_source_scope()
+        .map_err(anyhow::Error::msg)?;
     // Persist one canonical path authority. Display spellings must not create
     // a second task identity hidden inside the header JSON.
     let key = key_for_canonical(wc);
@@ -1351,11 +1754,88 @@ fn write_snapshot_at_with_evidence(
         ensure!(
             saved_source == source
                 && old.started_at == marker.started_at
-                && old.strategy == marker.strategy,
+                && old.strategy == marker.strategy
+                && old.advanced_single_source == marker.advanced_single_source,
             "Fast IMG output is reserved by a different task; saved state was not replaced"
         );
+        ensure!(
+            (old.delete_source == marker.delete_source
+                || (old.delete_source.is_none()
+                    && marker.delete_source == Some(true)
+                    && legacy_authorization == Some(old)))
+                && old.in_source_directory == marker.in_source_directory,
+            "Fast IMG source-cleanup choice cannot change within a saved task"
+        );
         finish::validate_write(old, marker, revision, finalization)?;
-        preserve_history(old, marker)?;
+        preserve_history(old, marker, unsent)?;
+        if repair_authorization != Some(old) {
+            ensure!(
+                old.photos_repair_history == marker.photos_repair_history,
+                "Photos repair history is protected against stale snapshots"
+            );
+            for record in &old.photos_repair_history {
+                let rel = &record.old_receipt.rel_path;
+                let identity = |asset: &LibraryAssetRecord| {
+                    (
+                        asset.rel_path.clone(),
+                        asset.blake3.clone(),
+                        asset.photos_uuid.clone(),
+                    )
+                };
+                ensure!(
+                    old.photos_imported_assets
+                        .iter()
+                        .find(|r| &r.rel_path == rel)
+                        .map(identity)
+                        == marker
+                            .photos_imported_assets
+                            .iter()
+                            .find(|r| &r.rel_path == rel)
+                            .map(identity),
+                    "Photos repair receipt identity cannot be overwritten by a stale snapshot"
+                );
+            }
+        }
+
+        if marker.withheld_photos_receipts != old.withheld_photos_receipts {
+            let previously_imported: BTreeMap<_, _> = old
+                .photos_imported_assets
+                .iter()
+                .map(|asset| (asset.rel_path.as_str(), asset))
+                .collect();
+            for (source, receipt) in &marker.withheld_photos_receipts {
+                if !old.withheld_photos_receipts.contains_key(source) {
+                    ensure!(
+                        previously_imported.get(receipt.rel_path.as_str()) == Some(&receipt)
+                            && old.blake3_log.get(source).is_some_and(|entry| entry
+                                .out_rel
+                                .as_ref()
+                                == Some(&receipt.rel_path)
+                                && entry.out == receipt.blake3
+                                && marker
+                                    .failed_sources
+                                    .get(source)
+                                    .is_some_and(|failed| failed.src == entry.src)),
+                        "Withheld Photos receipt must match the original source and output"
+                    );
+                }
+            }
+        }
+        ensure!(
+            marker.withheld_photos_receipts.is_empty()
+                || old.photos_library_path == marker.photos_library_path,
+            "Withheld Photos receipts cannot change libraries"
+        );
+        ensure!(
+            old.withheld_photos_receipts
+                .iter()
+                .all(
+                    |(source, receipt)| marker.withheld_photos_receipts.get(source)
+                        == Some(receipt)
+                        && old.failed_sources.get(source) == marker.failed_sources.get(source)
+                ),
+            "Saved Photos receipts for failed sources cannot be removed or replaced"
+        );
         ensure!(
             old.tier2_failed_sources
                 .iter()
@@ -1372,6 +1852,19 @@ fn write_snapshot_at_with_evidence(
             "Fast IMG original-format cleanup journal cannot be disabled"
         );
         tier2_cleanup::validate_rows(conn, &key, marker)?;
+        ensure!(
+            old.photos_package_binding
+                .as_ref()
+                .is_none_or(
+                    |saved| marker.photos_package_binding.as_ref() == Some(saved)
+                        && old.photos_library_path == marker.photos_library_path
+                ),
+            "The saved Photos package binding cannot be removed or replaced"
+        );
+        ensure!(
+            old.excluded_failures == marker.excluded_failures,
+            "The selected restart exclusions cannot change during a task"
+        );
         retry::validate_update(old, marker)?;
         if old == marker {
             match observation {
@@ -1392,6 +1885,16 @@ fn write_snapshot_at_with_evidence(
             .checked_add(1)
             .context("Fast IMG state revision overflow")?
     } else {
+        ensure!(
+            marker.withheld_photos_receipts.is_empty(),
+            "Withheld Photos receipts require an existing import checkpoint"
+        );
+        ensure!(
+            marker
+                .photos_submission_history()
+                .is_none_or(|history| history.confirmed_unsent.is_empty()),
+            "Unsent Photos proofs require a previously armed request"
+        );
         ensure!(
             new_admissions.is_some() == marker.admission_plan_blake3.is_some(),
             "New Fast IMG admission rows require their atomic task header"
@@ -1649,6 +2152,11 @@ pub fn inspect_integrity(conn: &Connection) -> Result<usize> {
             }
             if version.is_some_and(|version| version >= JPEG_EXECUTION_SCHEMA_VERSION) {
                 jpeg_execution::validate_receipts(conn, &key, &marker, version)?;
+            }
+            if version
+                .is_some_and(|v| v >= super::mfb_sqlite_store::FAST_IMG_FINAL_DECODE_SCHEMA_VERSION)
+            {
+                final_decode::validate_all(conn, &key, &marker)?;
             }
             if version.is_some_and(|version| version >= FAST_IMG_PRIMARY_RESULT_SCHEMA_VERSION) {
                 primary_result::validate_history(conn, &key, &marker)?;

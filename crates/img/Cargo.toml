@@ -11,9 +11,6 @@ categories.workspace = true
 description = "High-performance image format converter and analyzer"
 
 [dependencies]
-rug = { workspace = true, optional = true }
-gmp-mpfr-sys = { workspace = true, optional = true }
-
 clap = { workspace = true }
 image = { workspace = true }
 png = { workspace = true }
@@ -30,12 +27,8 @@ bitflags = { workspace = true }
 [features]
 default = ["v1_21", "foundation/default", "high-precision"]
 v1_21 = ["foundation/v1_21"]
-high-precision = ["dep:rug", "dep:gmp-mpfr-sys", "foundation/high-precision"]
-system-gmp = [
-  "dep:gmp-mpfr-sys",
-  "gmp-mpfr-sys/use-system-libs",
-  "foundation/system-gmp",
-]
+high-precision = ["foundation/high-precision"]
+system-gmp = ["foundation/system-gmp"]
 
 [dev-dependencies]
 vid = { path = "../vid", default-features = false }

@@ -15,7 +15,27 @@ pub enum SizePolicy {
     AllowGrowth { max_extra_bytes: u64 },
 }
 
+/// Byte ceiling for delivery checks on a settled candidate.
+#[must_use]
+pub fn configured_size_tolerance_bytes() -> u64 {
+    crate::runtime_config::active().map_or(crate::constants::DEFAULT_SIZE_TOLERANCE_BYTES, |cfg| {
+        cfg.img.size_tolerance_bytes
+    })
+}
+
 impl SizePolicy {
+    /// Growth is a delivery allowance. Never spend it on a different encode.
+    pub const SEARCH_TARGET: Self = Self::StrictlySmaller;
+
+    /// A saved zero-byte budget permits equality; a disabled budget requires a smaller file.
+    #[must_use]
+    pub const fn from_growth_budget(budget: Option<u64>) -> Self {
+        match budget {
+            Some(max_extra_bytes) => Self::AllowGrowth { max_extra_bytes },
+            None => Self::StrictlySmaller,
+        }
+    }
+
     /// Build the shared strict policy, optionally allowing a caller-selected
     /// bounded amount of growth.
     #[must_use]
@@ -37,6 +57,12 @@ impl SizePolicy {
                 candidate_size <= source_size.saturating_add(max_extra_bytes)
             }
         }
+    }
+
+    /// Check a complete saved delivery, including byte-identical originals.
+    #[must_use]
+    pub const fn fits_saved_file(self, output: u64, source: u64, identical: bool) -> bool {
+        output > 0 && (self.fits(output, source) || (output == source && identical))
     }
 }
 
@@ -258,6 +284,8 @@ mod tests {
 
     #[test]
     fn optional_growth_selects_one_shared_policy() {
+        assert!(!SizePolicy::from_growth_budget(None).fits(100, 100));
+        assert!(SizePolicy::from_growth_budget(Some(0)).fits(100, 100));
         assert_eq!(
             SizePolicy::strict_or_allow_growth(false, 20),
             SizePolicy::StrictlySmaller

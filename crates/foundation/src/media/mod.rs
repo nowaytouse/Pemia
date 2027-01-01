@@ -1,6 +1,8 @@
 //! `media` — grouped implementation modules (crate root re-exports via
 //! `lib.rs`).
 
+pub mod aac_recovery;
+pub mod gif_recovery;
 pub mod media_meta_utils;
 
 pub mod media_index_types;

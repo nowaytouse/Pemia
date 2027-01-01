@@ -10,8 +10,8 @@ use std::collections::HashMap;
 #[cfg(unix)]
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::time::{Duration, Instant};
+use std::process::Output;
+use std::time::Instant;
 
 // JXL is also protected as an archived still, not a claim of native Live playback.
 const LIVE_STILL_EXTENSIONS: &[&str] =
@@ -96,6 +96,33 @@ fn regular_companions(
     }
     companions.sort_unstable();
     Ok(companions)
+}
+
+// Apple MakerNote tag 0x0011 (ContentIdentifier) travels with the still
+// even when its companion is elsewhere. Check the IFD entry, never report
+// or persist the identifier. A matching name alone cannot establish a pair.
+pub(super) fn apple_pairing_tag(exif: &[u8]) -> bool {
+    const PREFIX: &[u8] = b"Apple iOS\0";
+    let Some(offset) = exif.windows(PREFIX.len()).position(|bytes| bytes == PREFIX) else {
+        return false;
+    };
+    let Some(note) = exif.get(offset + 12..) else {
+        return false;
+    };
+    let word = match note.get(..2) {
+        Some(b"MM") => u16::from_be_bytes,
+        Some(b"II") => u16::from_le_bytes,
+        _ => return false,
+    };
+    let [_, _, a, b, entries @ ..] = note else {
+        return false;
+    };
+    let count = usize::from(word([*a, *b]));
+    entries.as_chunks::<12>().0.iter().take(count).any(|entry| {
+        word([entry[0], entry[1]]) == 0x0011
+            && word([entry[2], entry[3]]) == 2
+            && entry[4..8] != [0; 4]
+    })
 }
 
 fn parse_content_identifier_json(stdout: &[u8]) -> anyhow::Result<Option<String>> {
@@ -187,33 +214,12 @@ pub fn inspect_identifier_pair(
         return LivePhotoIdentifierEvidence::Unavailable;
     }
 
-    // A health smoke test would launch an unbounded ExifTool process before
-    // the deadline. The actual read below checks execution within the budget.
-    let Some(exiftool) =
-        crate::common_utils::resolve_tool_path_with_health(crate::constants::TOOL_EXIFTOOL, |_| {
-            true
-        })
-    else {
-        return LivePhotoIdentifierEvidence::Unavailable;
-    };
     let probe = |path: &Path| {
-        let timeout = deadline
-            .checked_duration_since(Instant::now())?
-            .min(Duration::from_millis(500));
-        let mut command = Command::new(&exiftool);
-        // Disable executable Perl from ExifTool configuration. This must be
-        // the first option, before either the read arguments or input path.
-        command
-            .args(["-config", ""])
-            .args(CONTENT_IDENTIFIER_ARGS)
-            .arg(crate::safe_path_arg(path).as_ref());
-        let output = crate::process_runner::run_command_with_liveness_timeout(
-            &mut command,
-            timeout,
-            timeout,
-            "preflight Live Photo identifier",
-        )
-        .ok()?;
+        let output = crate::metadata::preflight_metadata_output(
+            &CONTENT_IDENTIFIER_ARGS,
+            &[path],
+            deadline,
+        )?;
         read_content_identifier(path, &output).ok().flatten()
     };
     match probe(image) {
@@ -308,9 +314,7 @@ fn find_live_companions_with(
     let Some(stem) = crate::media_conversion_gate::path_file_stem_os_or_none(path) else {
         return Ok(Vec::new());
     };
-    let Some(parent) = path.parent() else {
-        return Ok(Vec::new());
-    };
+    let parent = crate::media_conversion_gate::path_parent_or_dot(path);
     if stem.is_empty() {
         return Ok(Vec::new());
     }
@@ -466,6 +470,17 @@ mod tests {
     use tempfile::TempDir;
 
     #[cfg(unix)]
+    #[test]
+    fn relative_filename_uses_current_directory_for_companion_discovery() -> std::io::Result<()> {
+        let observed =
+            find_live_companions_with(Path::new("synthetic-uncreated.mov"), |dir, _, _| {
+                assert_eq!(dir, Path::new("."));
+                Ok(Vec::new())
+            })?;
+        assert_eq!(observed, Vec::<PathBuf>::new());
+        Ok(())
+    }
+
     #[test]
     fn indexed_companions_match_live_scan_and_reject_changed_namespace() -> std::io::Result<()> {
         let root = TempDir::new()?;

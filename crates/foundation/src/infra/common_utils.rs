@@ -180,8 +180,7 @@ pub fn has_extension(path: &Path, extensions: &[&str]) -> bool {
 #[must_use]
 pub fn is_hidden_file(path: &Path) -> bool {
     path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with('.'))
+        .is_some_and(|n| n.as_encoded_bytes().starts_with(b"."))
 }
 
 #[must_use]
@@ -216,7 +215,7 @@ pub fn ensure_parent_dir_exists(file_path: &Path) -> Result<()> {
 }
 
 /// Returns the user's global project cache directory
-/// (~/.`modern_format_boost/cache`/). Creates the directory if it doesn't
+/// (`~/.pemia/cache/`). Creates the directory if it doesn't
 /// exist.
 ///
 /// # Errors
@@ -383,7 +382,7 @@ pub fn detect_real_extension(path: &Path) -> Option<&'static str> {
     }
 
     if buffer[0] == 0x89 && buffer[1] == 0x50 && buffer[2] == 0x4E && buffer[3] == 0x47 {
-        match crate::image::png_validation::is_apng_file(path) {
+        match crate::image::png_validation::is_apng_on_open_file(path, &mut file) {
             Ok(true) => return Some("apng"),
             Ok(false) => {}
             Err(error) => {
@@ -630,12 +629,25 @@ pub fn find_box_data_recursive(data: &[u8], box_type: [u8; 4]) -> Option<&[u8]> 
 #[must_use]
 pub fn find_all_box_data_recursive(data: &[u8], box_type: [u8; 4]) -> Vec<&[u8]> {
     let mut results = Vec::new();
-    if collect_box_data_recursive(data, box_type, 0, &mut results) {
+    if visit_isobmff_boxes(data, 0, &mut |kind, payload| {
+        if kind == box_type {
+            results.push(payload);
+        }
+    }) {
         results
     } else {
         Vec::new()
     }
 }
+
+// ISO BMFF uses 16.16 for a and d, and 2.30 for w.
+pub(crate) const ISOBMFF_IDENTITY_MATRIX: [u8; 36] = {
+    let mut bytes = [0; 36];
+    bytes[1] = 1;
+    bytes[17] = 1;
+    bytes[32] = 64;
+    bytes
+};
 
 pub(crate) fn parse_isobmff_box(data: &[u8], pos: usize) -> Option<([u8; 4], &[u8], usize)> {
     if data.len().checked_sub(pos)? < 8 {
@@ -700,16 +712,16 @@ const fn is_isobmff_container(box_type: [u8; 4]) -> bool {
             | b"meta"
             | b"iprp"
             | b"ipco"
+            | b"grpl"
             | b"moof"
             | b"traf"
     )
 }
 
-fn collect_box_data_recursive<'a>(
+pub(crate) fn visit_isobmff_boxes<'a>(
     data: &'a [u8],
-    box_type: [u8; 4],
     depth: u32,
-    results: &mut Vec<&'a [u8]>,
+    visit: &mut impl FnMut([u8; 4], &'a [u8]),
 ) -> bool {
     if depth >= 32 {
         return false;
@@ -720,9 +732,7 @@ fn collect_box_data_recursive<'a>(
         let Some((current_type, payload, next)) = parse_isobmff_box(data, pos) else {
             return false;
         };
-        if current_type == box_type {
-            results.push(payload);
-        }
+        visit(current_type, payload);
         if is_isobmff_container(current_type) {
             let children = if current_type == *b"meta" {
                 let Some(children) = payload.get(4..) else {
@@ -732,7 +742,7 @@ fn collect_box_data_recursive<'a>(
             } else {
                 payload
             };
-            if !collect_box_data_recursive(children, box_type, depth + 1, results) {
+            if !visit_isobmff_boxes(children, depth + 1, visit) {
                 return false;
             }
         }
@@ -827,7 +837,15 @@ pub(crate) fn tool_identity(path: &Path) -> std::io::Result<ToolIdentity> {
 }
 
 const TOOL_HEALTH_FAILURE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
-const TOOL_HEALTH_SUCCESS_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+
+// A single video trial can start dozens of FFmpeg processes. Amortize only
+// the version smoke test. Identity and final verification stay independent.
+fn tool_health_window(path: &Path) -> std::time::Duration {
+    match path.file_stem().and_then(|s| s.to_str()) {
+        Some("ffprobe" | "ffmpeg") => std::time::Duration::from_secs(5),
+        _ => std::time::Duration::from_secs(1),
+    }
+}
 
 static UNCACHED_VERIFICATION_SCOPES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -926,8 +944,8 @@ fn multimedia_tool_is_healthy(path: &std::path::Path) -> bool {
             "healthy_tool_identity_cache",
             successes.lock(),
         );
-        successes.retain(|_, probe| {
-            checked_at.duration_since(probe.checked_at) < TOOL_HEALTH_SUCCESS_TTL
+        successes.retain(|exe, probe| {
+            checked_at.duration_since(probe.checked_at) < tool_health_window(exe)
         });
         if successes
             .get(path)
@@ -1286,7 +1304,6 @@ fn verify_tool_runtime_after_failure_with_budget(
 
 /// Probe one selected executable with the existing external-probe budget.
 /// A slow or incomplete observation never proves that the tool is damaged.
-#[cfg(target_os = "macos")]
 pub(crate) fn probe_tool_runtime(program: &Path, name: &str) -> Result<()> {
     probe_tool_runtime_with_budget(
         program,
@@ -1509,13 +1526,39 @@ pub fn resolve_tool_path(name: &str) -> Option<std::path::PathBuf> {
     resolve_tool_path_with_health(name, multimedia_tool_is_healthy)
 }
 
+/// Check only the executable selected by processing. An absent bound or explicit
+/// selection must not fall through to a different tool on PATH.
+pub(crate) fn selected_tool_is_available(name: &str) -> bool {
+    checked_tool_path(name).is_some()
+}
+
+/// Use the checked executable for this invocation without a second selection.
+pub(crate) fn checked_tool_path(name: &str) -> Option<PathBuf> {
+    let path = resolve_tool_path(name)?;
+    if verification_cache_disabled() && crate::runtime_config::IMG_MEDIA_TOOL_NAMES.contains(&name)
+    {
+        // The selected executable can still exist while one of its dependencies fails.
+        if let Err(error) = probe_tool_runtime(&path, name) {
+            crate::media_conversion_gate::delivery_runtime_path_audit(
+                "fresh_tool_availability",
+                &path,
+                format!("{error:#}"),
+            );
+            return None;
+        }
+        return Some(path);
+    }
+    std::path::absolute(&path)
+        .is_ok_and(|path| which::which(path).is_ok())
+        .then_some(path)
+}
+
 pub(crate) fn resolve_tool_path_with_health(
     name: &str,
     mut healthy: impl FnMut(&Path) -> bool,
 ) -> Option<PathBuf> {
-    // GUI-launched macOS apps often miss shell PATH. An explicit developer
-    // override and an explicitly selected PATH entry take priority over fixed
-    // install locations, so nightly or locally built tools can be used safely.
+    // Explicit selections win. Photos can use its project-managed Python
+    // installation even when the app inherits an older tool on PATH.
     let configured_override = crate::runtime_config::active()
         .and_then(|config| config.tools.paths.get(name))
         .map(|path| path.as_os_str().to_os_string());
@@ -1528,6 +1571,21 @@ pub(crate) fn resolve_tool_path_with_health(
     if let Some(path) = explicit_override.as_ref() {
         fallbacks.push(path.to_string_lossy().into_owned());
     } else {
+        let home = std::env::var(crate::constants::ENV_HOME);
+        if name == "osxphotos" {
+            if let Ok(dir) = &home
+                && Path::new(dir).is_absolute()
+            {
+                fallbacks.push(format!("{dir}/.local/share/pemia/tools/bin/osxphotos"));
+            }
+            if let Ok(root) = crate::process_lock::inspect_mfb_root_path() {
+                fallbacks.push(
+                    root.join("tools/bin/osxphotos")
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+        }
         match which::which(name) {
             Ok(path) => fallbacks.push(path.to_string_lossy().into_owned()),
             Err(error) => crate::media_conversion_gate::delivery_runtime_batch_audit(
@@ -1535,7 +1593,7 @@ pub(crate) fn resolve_tool_path_with_health(
                 format!("PATH lookup did not resolve {name}; checking fixed paths: {error}"),
             ),
         }
-        match std::env::var(crate::constants::ENV_HOME) {
+        match home {
             Ok(home_dir) => {
                 fallbacks.push(format!("{home_dir}/.local/bin/{name}"));
                 fallbacks.push(format!("{home_dir}/.cargo/bin/{name}"));
@@ -1572,7 +1630,7 @@ pub(crate) fn resolve_tool_path_with_health(
 
     for fallback in &fallbacks {
         let path = std::path::Path::new(fallback);
-        if path.is_file() {
+        if path.is_file() && (name != "osxphotos" || which::which(path).is_ok()) {
             let is_healthy = !is_multimedia_tool || healthy(path);
 
             if is_healthy {
@@ -1838,7 +1896,13 @@ pub(crate) fn isolated_test_process() -> bool {
     }
     let mut command = std::process::Command::new(std::env::current_exe().expect("test executable"));
     command
-        .args([name, "--exact", "--nocapture", "--test-threads=1"])
+        .args([
+            name,
+            "--exact",
+            "--include-ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
         .env(CHILD_TEST, name);
     #[cfg(target_os = "macos")]
     let child_temp = tempfile::tempdir().expect("create isolated test temporary directory");
@@ -1853,7 +1917,7 @@ pub(crate) fn isolated_test_process() -> bool {
     let output = command.output().expect("spawn isolated environment test");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        output.status.success() && stdout.contains("running 1 test"),
+        output.status.success() && stdout.contains("running 1 test") && stdout.contains("1 passed"),
         "isolated test {name} failed: {stdout}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -2292,6 +2356,40 @@ mod tests {
         assert_eq!(tool_override_env_name("avif-enc"), "MFB_TOOL_AVIF_ENC");
     }
 
+    #[test]
+    #[cfg(unix)]
+    fn managed_osxphotos_precedes_path_but_respects_explicit_selection() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        if isolated_test_process() {
+            return Ok(());
+        }
+        let root = TempDir::new()?;
+        let _root = EnvGuard::set("MFB_HOME_ROOT", &root.path().to_string_lossy());
+        let home = TempDir::new()?;
+        let _home = EnvGuard::set("HOME", &home.path().to_string_lossy());
+        let stable = home.path().join(".local/share/pemia/tools/bin/osxphotos");
+        let managed = root.path().join("tools/bin/osxphotos");
+        let other = root.path().join("other/osxphotos");
+        for path in [&stable, &managed, &other] {
+            ensure_parent_dir_exists(path)?;
+            fs::write(path, b"#!/bin/sh\nexit 0\n")?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        }
+        let _path = EnvGuard::set("PATH", &other.parent().unwrap().to_string_lossy());
+        assert_eq!(resolve_tool_path("osxphotos").as_ref(), Some(&stable));
+        {
+            let _override = EnvGuard::set("MFB_TOOL_OSXPHOTOS", &other.to_string_lossy());
+            assert_eq!(resolve_tool_path("osxphotos").as_ref(), Some(&other));
+        }
+        fs::remove_file(&managed)?;
+        assert_eq!(resolve_tool_path("osxphotos").as_ref(), Some(&stable));
+        fs::rename(&stable, &managed)?;
+        assert_eq!(resolve_tool_path("osxphotos").as_ref(), Some(&managed));
+        fs::set_permissions(&managed, fs::Permissions::from_mode(0o600))?;
+        assert_eq!(resolve_tool_path("osxphotos").as_ref(), Some(&other));
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     #[serial_test::serial(tool_health_cache)]
@@ -2373,15 +2471,25 @@ mod tests {
     #[test]
     #[serial_test::serial(tool_health_cache)]
     fn successful_tool_smoke_checks_are_brief_and_identity_bound() -> anyhow::Result<()> {
+        for (name, seconds) in [("djxl", 1), ("ffprobe", 5), ("ffmpeg", 5)] {
+            assert_eq!(tool_health_window(Path::new(name)).as_secs(), seconds);
+            check_tool_refresh(name)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn check_tool_refresh(name: &str) -> anyhow::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let tmp = TempDir::new()?;
-        let tool = tmp.path().join("djxl");
+        let tool = tmp.path().join(name);
+        let counter = tool.with_extension("count");
         // Keep the fixture independent of process-wide environment changes.
         fs::write(&tool, "#!/bin/sh\nprintf x >> \"$0.count\"\nexit 0\n")?;
         fs::set_permissions(&tool, fs::Permissions::from_mode(0o755))?;
         assert!(multimedia_tool_is_healthy(&tool));
         assert!(multimedia_tool_is_healthy(&tool));
-        assert_eq!(fs::read_to_string(tmp.path().join("djxl.count"))?, "x");
+        assert_eq!(fs::read_to_string(&counter)?, "x");
         let successes = HEALTHY_TOOL_IDENTITIES
             .get()
             .expect("health memo initialized");
@@ -2391,10 +2499,10 @@ mod tests {
             .get_mut(&tool)
             .expect("successful probe")
             .checked_at = std::time::Instant::now()
-            .checked_sub(TOOL_HEALTH_SUCCESS_TTL)
+            .checked_sub(tool_health_window(&tool))
             .expect("representable deadline");
         assert!(multimedia_tool_is_healthy(&tool));
-        assert_eq!(fs::read_to_string(tmp.path().join("djxl.count"))?, "xx");
+        assert_eq!(fs::read_to_string(counter)?, "xx");
         fs::write(
             &tool,
             "#!/bin/sh\necho 'dyld: Library not loaded' >&2\nexit 1\n",
@@ -2430,7 +2538,7 @@ mod tests {
         }
         let tmp = TempDir::new()?;
         let script = "#!/bin/sh\nprintf x >> \"$0.count\"\nif [ -f \"$0.fail\" ]; then echo 'dyld: Library not loaded' >&2; exit 1; fi\nexit 0\n";
-        let good = tmp.path().join("good");
+        let good = tmp.path().join("ffprobe");
         let bad = tmp.path().join("bad");
         for path in [&good, &bad] {
             fs::write(path, script)?;
@@ -2441,7 +2549,7 @@ mod tests {
         assert!(!multimedia_tool_is_healthy(&bad));
         let good_receipt = HEALTHY_TOOL_IDENTITIES.get().unwrap().lock().unwrap()[&good].clone();
         let bad_receipt = FAILED_TOOL_IDENTITIES.get().unwrap().lock().unwrap()[&bad].clone();
-        fs::write(tmp.path().join("good.fail"), b"dependency changed")?;
+        fs::write(good.with_extension("fail"), b"dependency changed")?;
         fs::remove_file(tmp.path().join("bad.fail"))?;
         let outer = UncachedVerificationScope::new()?;
         {
@@ -2461,7 +2569,7 @@ mod tests {
         assert!(verification_cache_disabled());
         assert!(!multimedia_tool_is_healthy(&good));
         assert!(multimedia_tool_is_healthy(&bad));
-        assert_eq!(fs::read_to_string(tmp.path().join("good.count"))?, "xxx");
+        assert_eq!(fs::read_to_string(good.with_extension("count"))?, "xxx");
         assert_eq!(fs::read_to_string(tmp.path().join("bad.count"))?, "xxx");
         assert_eq!(
             HEALTHY_TOOL_IDENTITIES.get().unwrap().lock().unwrap()[&good].checked_at,

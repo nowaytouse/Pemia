@@ -9,7 +9,9 @@
 use crate::VmafBuilder;
 use crate::builder_base::ToolBuilder;
 use anyhow::Context;
+use std::io;
 use std::path::Path;
+use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 /// Whether an otherwise healthy JXL can reproduce its original JPEG bytes.
@@ -27,7 +29,7 @@ fn first_nonempty_tool_line(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes)
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty())
+        .find(|line| !line.is_empty() && !line.starts_with("JPEG XL decoder v"))
         .unwrap_or("no diagnostic")
         .to_string()
 }
@@ -116,7 +118,7 @@ pub fn djxl_completed_exact_jpeg_reconstruction(output: &std::process::Output) -
         && djxl_reported_exact_jpeg_reconstruction(&diagnostic)
 }
 
-fn run_jxl_reconstruction_probe(
+fn run_jxl_inspection(
     command: &mut std::process::Command,
     context: &str,
 ) -> Result<std::process::Output, String> {
@@ -143,19 +145,54 @@ fn run_exact_jpeg_reconstruction_with_mode(
     if mode == DjxlReconstructionMode::ExplicitFlag {
         command.arg("--reconstruct_jpeg");
     }
+    let hard = crate::process_runner::image_process_hard_timeout();
+    let idle = Duration::from_secs(120);
+    let observed = if timings.capture {
+        let path = Path::new(command.get_program());
+        if !path.is_absolute() {
+            return Err("final JPEG decoder was not resolved to an absolute path".into());
+        }
+        let identity = crate::common_utils::tool_identity(path).map_err(|e| e.to_string())?;
+        let digest = crate::common_utils::calculate_blake3_hash(path).map_err(|e| e.to_string())?;
+        Some((identity, digest))
+    } else {
+        None
+    };
     let started = Instant::now();
     let process = crate::process_runner::ManagedProcess::spawn_captured(&mut command);
     timings.spawn += started.elapsed();
     let started = Instant::now();
-    let output = process.and_then(|process| {
-        process.wait_liveness_timeout_for_short_task(
-            Duration::from_secs(120),
-            crate::process_runner::image_process_hard_timeout(),
-            context,
-        )
-    });
+    let output = process
+        .and_then(|process| process.wait_liveness_timeout_for_short_task(idle, hard, context));
     timings.wait += started.elapsed();
     let output = output.map_err(|error| format!("{context} failed: {error}"))?;
+    if let Some((identity, digest)) = observed {
+        let path = Path::new(command.get_program());
+        if crate::common_utils::tool_identity(path).map_err(|e| e.to_string())? != identity {
+            return Err("final JPEG decoder changed during execution".into());
+        }
+        if output.status.success() {
+            let utf8 = |arg: &std::ffi::OsStr| {
+                arg.to_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "decoder invocation is not UTF-8".to_owned())
+            };
+            timings.invocation = Some(crate::fast_img_store::JpegDecoderInvocation {
+                executable: utf8(command.get_program())?,
+                executable_blake3: digest,
+                argv: command
+                    .get_args()
+                    .map(utf8)
+                    .collect::<Result<Vec<_>, _>>()?,
+                idle_timeout_seconds: idle.as_secs(),
+                hard_timeout_seconds: hard.as_secs(),
+                exit_code: output
+                    .status
+                    .code()
+                    .ok_or("decoder returned no exit code")?,
+            });
+        }
+    }
     Ok(std::process::Output {
         status: output.status,
         stdout: output.stdout.into_bytes(),
@@ -167,6 +204,8 @@ fn run_exact_jpeg_reconstruction_with_mode(
 pub(crate) struct JpegReconstructionTimings {
     pub spawn: Duration,
     pub wait: Duration,
+    pub capture: bool,
+    pub invocation: Option<crate::fast_img_store::JpegDecoderInvocation>,
 }
 
 fn run_strict_jpeg_reconstruction(
@@ -183,7 +222,10 @@ fn run_strict_jpeg_reconstruction(
         timings,
     )?;
     let explicit_diagnostic = djxl_diagnostic(&explicit);
-    if !djxl_rejected_explicit_reconstruction_option(&explicit_diagnostic) {
+    if explicit.status.success()
+        || explicit.status.code().is_none()
+        || !djxl_rejected_explicit_reconstruction_option(&explicit_diagnostic)
+    {
         return Ok((explicit, DjxlReconstructionMode::ExplicitFlag));
     }
 
@@ -248,7 +290,10 @@ pub(crate) fn run_exact_jpeg_reconstruction_profiled(
     context: &str,
     timings: &mut JpegReconstructionTimings,
 ) -> Result<std::process::Output, String> {
-    let (result, mode) = run_strict_jpeg_reconstruction(input, output, context, timings)?;
+    timings.invocation = None;
+    let result = run_strict_jpeg_reconstruction(input, output, context, timings);
+    let invocation = timings.invocation.take();
+    let (result, mode) = result?;
     if !djxl_completed_exact_jpeg_reconstruction(&result) {
         let diagnostic = djxl_diagnostic(&result);
         let reason = if djxl_used_pixel_to_jpeg_fallback(&diagnostic) {
@@ -277,8 +322,13 @@ pub(crate) fn run_exact_jpeg_reconstruction_profiled(
             return Err(format!("{context}: reconstructed JPEG is empty"));
         }
     }
+    timings.invocation = invocation;
     Ok(result)
 }
+
+/// Decoder disagreement is not proof that an archive is damaged.
+pub const JPEG_DECODER_DISAGREEMENT: &str =
+    "restored JPEG bytes do not match independent JBRD reconstruction";
 
 /// Verify the complete JPEG against an independent, typed JBRD reconstruction.
 ///
@@ -321,7 +371,7 @@ pub fn verify_reconstructed_jpeg_bytes(input: &Path, output: &Path) -> Result<St
     })?;
     if reconstructed.finalize().to_hex().as_str() != output_hash {
         return Err(format!(
-            "restored JPEG bytes do not match independent JBRD reconstruction: {} -> {}",
+            "{JPEG_DECODER_DISAGREEMENT}. Check djxl compatibility before retrying exact recovery: {} -> {}",
             input.display(),
             output.display()
         ));
@@ -342,29 +392,40 @@ pub fn verify_reconstructed_jpeg_bytes(input: &Path, output: &Path) -> Result<St
 pub fn probe_jpeg_reconstruction_eligibility(
     path: &Path,
 ) -> Result<JpegReconstructionEligibility, String> {
+    probe_jpeg_reconstruction_digest(path).map(|(status, _)| status)
+}
+
+/// Return the independently verified JPEG digest from the same decoder pass.
+/// # Errors
+/// Requires the same complete evidence as [`probe_jpeg_reconstruction_eligibility`].
+pub fn probe_jpeg_reconstruction_digest(
+    path: &Path,
+) -> Result<(JpegReconstructionEligibility, Option<String>), String> {
     use crate::{DjxlBuilder, tool_builders::JxlinfoBuilder};
 
     if !JxlinfoBuilder::new().check_available() || !DjxlBuilder::new().check_available() {
         return Err("jxlinfo and djxl are required for exact JPEG reconstruction probing".into());
     }
-    let mut info_command = JxlinfoBuilder::new().input(path).build();
-    let info = run_jxl_reconstruction_probe(&mut info_command, "JXL structure probe")?;
-    let mut info_diagnostic = info.stdout;
-    info_diagnostic.extend_from_slice(&info.stderr);
-    if !info.status.success() {
-        return Err(format!(
-            "jxlinfo rejected the JXL: {}",
-            first_nonempty_tool_line(&info_diagnostic)
-        ));
+    let info = inspect_jxlinfo(path, "JXL structure probe")?;
+    let info_diagnostic = crate::infra::logging::combined_tool_output(
+        &String::from_utf8_lossy(&info.stdout),
+        &String::from_utf8_lossy(&info.stderr),
+    );
+    let advertises_reconstruction = info_diagnostic.lines().any(|line| {
+        let line = line.to_ascii_lowercase();
+        line.contains("jpeg bitstream reconstruction")
+            && line.contains("available")
+            && !line.contains("not available")
+    });
+
+    // A pixel-encoded JXL has no JPEG to reconstruct. Do not rely on a missing
+    // jxlinfo line alone: inspect the actual boxes before skipping the strict probe.
+    let has_jbrd = super::static_payload::has_jxl_box(path, *b"jbrd")
+        .map_err(|error| format!("JXL reconstruction box scan failed: {error}"))?;
+    if !has_jbrd && !advertises_reconstruction {
+        verify_jxl_pixel_health(path)?;
+        return Ok((JpegReconstructionEligibility::PixelOnly, None));
     }
-    let advertises_reconstruction = String::from_utf8_lossy(&info_diagnostic)
-        .lines()
-        .any(|line| {
-            let line = line.to_ascii_lowercase();
-            line.contains("jpeg bitstream reconstruction")
-                && line.contains("available")
-                && !line.contains("not available")
-        });
 
     let strict_output = crate::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
         "jxl_exact_reconstruction_probe",
@@ -378,6 +439,12 @@ pub fn probe_jpeg_reconstruction_eligibility(
         "strict JPEG reconstruction probe",
         &mut JpegReconstructionTimings::default(),
     )?;
+    if strict.status.code().is_none() {
+        return Err(format!(
+            "strict JPEG decoder terminated ({})",
+            strict.status
+        ));
+    }
     if djxl_completed_exact_jpeg_reconstruction(&strict) {
         let strict_output_len = strict_output
             .as_file()
@@ -390,8 +457,8 @@ pub fn probe_jpeg_reconstruction_eligibility(
             })?
             .len();
         if strict_output_len > 0 {
-            verify_reconstructed_jpeg_bytes(path, strict_output.path())?;
-            return Ok(JpegReconstructionEligibility::Exact);
+            let digest = verify_reconstructed_jpeg_bytes(path, strict_output.path())?;
+            return Ok((JpegReconstructionEligibility::Exact, Some(digest)));
         }
     }
     let diagnostic = djxl_diagnostic(&strict);
@@ -413,28 +480,39 @@ pub fn probe_jpeg_reconstruction_eligibility(
         )
     };
 
+    verify_jxl_pixel_health(path)
+        .map_err(|error| format!("exact reconstruction failed ({strict_diagnostic}); {error}"))?;
+    Ok((
+        JpegReconstructionEligibility::AdvertisedButRejected {
+            diagnostic: strict_diagnostic,
+        },
+        None,
+    ))
+}
+
+fn verify_jxl_pixel_health(path: &Path) -> Result<(), String> {
     let pixel_temp_dir = crate::media_conversion_gate::delivery_temp_dir_in_scratch_or_err(
         "jxl_pixel_reconstruction_probe",
         "mfb-jxl-pixel-",
     )
     .map_err(|error| format!("pixel reconstruction temp allocation failed: {error}"))?;
     let pixel_output = pixel_temp_dir.path().join("decoded.png");
-    let mut pixel_command = DjxlBuilder::new().input(path).output(&pixel_output).build();
-    let pixel = run_jxl_reconstruction_probe(&mut pixel_command, "JXL pixel health probe")?;
+    let mut pixel_command = crate::DjxlBuilder::new()
+        .input(path)
+        .output(&pixel_output)
+        .build();
+    let pixel = run_jxl_inspection(&mut pixel_command, "JXL pixel health probe")?;
     if !pixel.status.success() {
         return Err(format!(
-            "djxl rejected both exact reconstruction ({strict_diagnostic}) and pixel decode ({})",
+            "djxl pixel decode failed ({}): {}",
+            pixel.status,
             first_nonempty_tool_line(&pixel.stderr)
         ));
     }
-
-    if advertises_reconstruction {
-        Ok(JpegReconstructionEligibility::AdvertisedButRejected {
-            diagnostic: strict_diagnostic,
-        })
-    } else {
-        Ok(JpegReconstructionEligibility::PixelOnly)
+    if !std::fs::metadata(&pixel_output).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
+        return Err("djxl pixel decode produced no image".into());
     }
+    Ok(())
 }
 
 /// Extract ICC Profile from source image and return temp file path
@@ -449,26 +527,6 @@ pub fn extract_icc_profile(src: &Path) -> Option<tempfile::NamedTempFile> {
         return None;
     }
 
-    let temp_icc = match crate::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
-        "jxl_icc_extract",
-        None,
-        Some(".icc"),
-    ) {
-        Ok(f) => f,
-        Err(e) => {
-            crate::media_conversion_gate::delivery_jxl_path_audit(
-                "delivery_jxl",
-                src,
-                format!(
-                    "JXL METADATA AUDIT: Failed to create temporary file for ICC extraction from \
-                     '{}' | System Error: {}",
-                    src.display(),
-                    e
-                ),
-            );
-            return None;
-        }
-    };
     let mut command = crate::image_builders::ExiftoolBuilder::new()
         .input(src)
         .extract_icc_profile()
@@ -515,13 +573,35 @@ pub fn extract_icc_profile(src: &Path) -> Option<tempfile::NamedTempFile> {
     }
 
     if output.stdout.is_empty() {
-        crate::media_conversion_gate::delivery_jxl_path_audit(
-            "delivery_jxl",
-            src,
-            "ExifTool returned no ICC payload; no profile was extracted",
-        );
+        if !output.stderr.iter().all(u8::is_ascii_whitespace) {
+            crate::media_conversion_gate::delivery_jxl_path_audit(
+                "delivery_jxl",
+                src,
+                "ICC extraction returned no profile and reported a diagnostic",
+            );
+        }
         return None;
     }
+    let temp_icc = match crate::media_conversion_gate::delivery_named_tempfile_in_scratch_or_err(
+        "jxl_icc_extract",
+        None,
+        Some(".icc"),
+    ) {
+        Ok(f) => f,
+        Err(e) => {
+            crate::media_conversion_gate::delivery_jxl_path_audit(
+                "delivery_jxl",
+                src,
+                format!(
+                    "JXL METADATA AUDIT: Failed to create temporary file for ICC extraction from \
+                     '{}' | System Error: {}",
+                    src.display(),
+                    e
+                ),
+            );
+            return None;
+        }
+    };
     if let Err(e) = std::fs::write(temp_icc.path(), &output.stdout) {
         crate::media_conversion_gate::delivery_jxl_path_audit(
             "delivery_jxl",
@@ -641,70 +721,113 @@ pub fn extract_icc_with_d50_patch(src: &Path) -> anyhow::Result<Option<tempfile:
     Ok(Some(temp_icc))
 }
 
-/// Verify that a JXL file is valid by checking its signature and optionally
-/// running jxlinfo. Verify the health of a JXL file.
-///
+/// Some jxlinfo builds return status zero even after the decoder rejects the file.
+pub(crate) fn jxlinfo_reported_decode_error(diagnostic: &str) -> bool {
+    diagnostic.lines().any(|line| {
+        let line = line.trim();
+        line.eq_ignore_ascii_case("decoder error") || line.starts_with("Error reading file:")
+    })
+}
+
+pub(crate) fn check_jxlinfo_result(output: &std::process::Output) -> Result<(), String> {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let diagnostic = stderr
+        .lines()
+        .chain(stdout.lines())
+        .find(|line| jxlinfo_reported_decode_error(line));
+    if output.status.success() && diagnostic.is_none() {
+        return Ok(());
+    }
+    Err(format!(
+        "jxlinfo failed ({}): {}",
+        output.status,
+        diagnostic
+            .or_else(|| stderr.lines().find(|s| !s.trim().is_empty()))
+            .unwrap_or("no diagnostic")
+    ))
+}
+
+pub(crate) fn inspect_jxlinfo(path: &Path, context: &str) -> Result<std::process::Output, String> {
+    let mut command = crate::tool_builders::JxlinfoBuilder::new()
+        .input(path)
+        .build();
+    let output = crate::process_runner::ManagedProcess::spawn_captured(&mut command)
+        .and_then(|child| {
+            child.wait_liveness_timeout_for_short_task(
+                Duration::from_secs(120),
+                crate::process_runner::image_process_hard_timeout(),
+                context,
+            )
+        })
+        .map_err(|error| format!("{context}: {error}"))?;
+    let output = std::process::Output {
+        status: output.status,
+        stdout: output.stdout.into_bytes(),
+        stderr: output.stderr.into_bytes(),
+    };
+    check_jxlinfo_result(&output)?;
+    Ok(output)
+}
+
+pub(crate) struct JxlinfoHeader<'a> {
+    pub dimensions: (u32, u32),
+    pub animation: bool,
+    pub description: &'a str,
+}
+
+/// Read only the image summary. Box names, profile descriptions and diagnostics can
+/// also contain dimensions or channel names.
+pub(crate) fn jxlinfo_header(report: &str) -> Option<JxlinfoHeader<'_>> {
+    let mut headers = report.lines().filter_map(|line| {
+        let line = line.trim();
+        line.strip_prefix("JPEG XL image, ")
+            .map(|rest| (false, rest))
+            .or_else(|| {
+                line.strip_prefix("JPEG XL animation, ")
+                    .map(|rest| (true, rest))
+            })
+    });
+    let (animation, header) = headers.next()?;
+    if headers.next().is_some() {
+        return None;
+    }
+    let (size, description) = header.split_once(',')?;
+    let (width, height) = size.split_once('x')?;
+    let dimensions = (width.parse::<u32>().ok()?, height.parse::<u32>().ok()?);
+    if dimensions.0 == 0 || dimensions.1 == 0 {
+        return None;
+    }
+    Some(JxlinfoHeader {
+        dimensions,
+        animation,
+        description,
+    })
+}
+
+/// Check the structure of an encoder output before further pixel or reconstruction checks.
 /// # Errors
-/// Returns an error message if the file is corrupt.
+/// Returns an error if the output is unavailable, malformed or cannot be inspected.
 pub fn verify_jxl_health(path: &Path) -> Result<(), String> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut sig = [0u8; 2];
-    file.read_exact(&mut sig).map_err(|e| e.to_string())?;
-
-    if sig != [0xFF, 0x0A] && sig != [0x00, 0x00] {
-        crate::media_conversion_gate::delivery_jxl_batch_fallback_audit(
-            "delivery_jxl",
-            format!(
-                "JXL AUDIT: Invalid signature | Forensic: Found {:02X}{:02X}; expected FF0A or \
-                 0000; refusing to parse non-JXL data",
-                sig[0], sig[1]
-            ),
-        );
-        return Err("Invalid JXL file signature".to_string());
+    if !crate::image_formats::jxl::verify_signature(path)
+        .map_err(|err| format!("cannot read JXL output signature: {err}"))?
+    {
+        return Err("output magic is not JXL".into());
     }
-
-    if crate::tool_builders::JxlinfoBuilder::new().check_available() {
-        let result = crate::tool_builders::JxlinfoBuilder::new()
-            .input(path)
-            .build()
-            .output();
-
-        match result {
-            Ok(output) if !output.status.success() => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let trimmed = stderr.trim();
-                crate::media_conversion_gate::delivery_jxl_batch_fallback_audit(
-                    "delivery_jxl",
-                    format!(
-                        "JXL AUDIT: Health check failed | Forensic: jxlinfo returned non-zero \
-                         exit; stderr: '{trimmed}'; bitstream is likely corrupt"
-                    ),
-                );
-                return Err(format!("JXL health check failed (jxlinfo): {trimmed}"));
-            }
-            Ok(_) => {}
-            Err(err) => {
-                crate::media_conversion_gate::delivery_jxl_batch_fallback_audit(
-                    "delivery_jxl",
-                    format!(
-                        "JXL AUDIT: Health check failed | Forensic: failed to execute jxlinfo \
-                         after availability check: {err}"
-                    ),
-                );
-                return Err(format!("JXL health check failed (jxlinfo exec): {err}"));
-            }
-        }
-    } else {
-        crate::media_conversion_gate::delivery_jxl_batch_fallback_audit(
-            "delivery_jxl",
-            format!(
-                "JXL AUDIT: jxlinfo unavailable; only the container signature was checked for {}",
-                path.display()
-            ),
-        );
+    if crate::tool_builders::JxlinfoBuilder::check_available() {
+        inspect_jxlinfo(path, "JXL output health")?;
     }
-
+    // jxlinfo can print a valid image header and exit zero on a truncated last frame.
+    let file = crate::io_utils::open_regular_nofollow(path).map_err(|err| err.to_string())?;
+    let limit = usize::try_from(crate::constants::MAX_IMAGE_DECODE_ALLOC_BYTES)
+        .map_err(|_| "JXL decoder allocation limit exceeds the platform address space")?;
+    let image = ::jxl_oxide::JxlImage::builder()
+        .alloc_tracker(::jxl_oxide::AllocTracker::with_limit(limit))
+        .read(file)
+        .map_err(|err| err.to_string())?;
+    if !image.is_loading_done() || image.num_loaded_keyframes() == 0 {
+        return Err("JXL health check found an incomplete codestream".into());
+    }
     Ok(())
 }
 
@@ -913,58 +1036,63 @@ fn try_confirmed_png_8bit_retry(
     input: &Path,
     base_request: ImagemagickCjxlPipelineRequest<'_>,
     attempt_label: &str,
-) -> bool {
-    match classify_png_eight_bit_retry(get_png_bit_depth(input)) {
-        PngEightBitRetryDisposition::ConfirmedEightBit => {
-            crate::progress_mode::emit_stderr(&format!(
-                "   {} {attempt_label}: 8-bit depth (-depth 8 -strip, 8-bit source confirmed)",
-                crate::modern_ui::symbols::styled_retry_icon()
-            ));
-            if run_imagemagick_cjxl_pipeline_with_effort(ImagemagickCjxlPipelineRequest {
-                metadata_policy: JxlMetadataPolicy::Strip,
-                output_depth: 8,
-                ..base_request
-            })
-            .is_ok()
-            {
+    pipeline: &mut impl FnMut(
+        ImagemagickCjxlPipelineRequest<'_>,
+    ) -> std::io::Result<ImagemagickPipelineResult>,
+) -> std::io::Result<bool> {
+    Ok(
+        match classify_png_eight_bit_retry(get_png_bit_depth(input)) {
+            PngEightBitRetryDisposition::ConfirmedEightBit => {
                 crate::progress_mode::emit_stderr(&format!(
-                    "   {} {attempt_label} succeeded",
-                    crate::modern_ui::symbols::styled_ok_fail_label(true)
+                    "   {} {attempt_label}: 8-bit depth (-depth 8 -strip, 8-bit source confirmed)",
+                    crate::modern_ui::symbols::styled_retry_icon()
                 ));
-                crate::progress_mode::fallback_success();
-                true
-            } else {
+                if pipeline(ImagemagickCjxlPipelineRequest {
+                    metadata_policy: JxlMetadataPolicy::Strip,
+                    output_depth: 8,
+                    ..base_request
+                })?
+                .is_ok()
+                {
+                    crate::progress_mode::emit_stderr(&format!(
+                        "   {} {attempt_label} succeeded",
+                        crate::modern_ui::symbols::styled_ok_fail_label(true)
+                    ));
+                    crate::progress_mode::fallback_success();
+                    true
+                } else {
+                    crate::progress_mode::emit_stderr(&format!(
+                        "   {} {attempt_label} failed",
+                        crate::modern_ui::symbols::styled_ok_fail_label(false)
+                    ));
+                    false
+                }
+            }
+            PngEightBitRetryDisposition::HigherBitDepth => {
                 crate::progress_mode::emit_stderr(&format!(
-                    "   {} {attempt_label} failed",
-                    crate::modern_ui::symbols::styled_ok_fail_label(false)
+                    "   {}  Higher-bit-depth PNG source confirmed; refusing to downgrade to 8-bit",
+                    crate::modern_ui::symbols::styled_warning_icon()
                 ));
                 false
             }
-        }
-        PngEightBitRetryDisposition::HigherBitDepth => {
-            crate::progress_mode::emit_stderr(&format!(
-                "   {}  Higher-bit-depth PNG source confirmed; refusing to downgrade to 8-bit",
-                crate::modern_ui::symbols::styled_warning_icon()
-            ));
-            false
-        }
-        PngEightBitRetryDisposition::Unknown => {
-            crate::media_conversion_gate::delivery_jxl_path_audit(
-                "delivery_jxl",
-                input,
-                format!(
-                    "JXL CONVERSION AUDIT: Failed to detect PNG bit depth for '{}' | Preserving \
+            PngEightBitRetryDisposition::Unknown => {
+                crate::media_conversion_gate::delivery_jxl_path_audit(
+                    "delivery_jxl",
+                    input,
+                    format!(
+                        "JXL CONVERSION AUDIT: Failed to detect PNG bit depth for '{}' | Preserving \
                      unknown precision; refusing speculative 8-bit retry",
-                    input.display()
-                ),
-            );
-            crate::progress_mode::emit_stderr(&format!(
-                "   {}  PNG bit depth unavailable; refusing speculative 8-bit downgrade",
-                crate::modern_ui::symbols::styled_warning_icon()
-            ));
-            false
-        }
-    }
+                        input.display()
+                    ),
+                );
+                crate::progress_mode::emit_stderr(&format!(
+                    "   {}  PNG bit depth unavailable; refusing speculative 8-bit downgrade",
+                    crate::modern_ui::symbols::styled_warning_icon()
+                ));
+                false
+            }
+        },
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1016,6 +1144,109 @@ pub struct ImagemagickCjxlPipelineRequest<'a> {
     pub flags: crate::ConvertFlags,
 }
 
+/// One running fallback process with its start time and actual candidate parameters.
+pub struct JxlFallbackChild<'a> {
+    /// Process handle for connecting pipes, collecting stderr, or requesting termination.
+    pub process: Child,
+    tool: &'static str,
+    stage: &'a str,
+    distance: f32,
+    effort: u8,
+    started: Instant,
+}
+
+impl JxlFallbackChild<'_> {
+    /// Wait for this process and record its exit status and elapsed wall time.
+    /// Concurrent pipeline stages can have overlapping intervals.
+    ///
+    /// # Errors
+    /// Returns the operating system's wait error if the exit status is unavailable.
+    pub fn wait(&mut self) -> io::Result<ExitStatus> {
+        let result = self.process.wait();
+        let status = result.as_ref().ok();
+        tracing::debug!(target: "mfb.algorithm", tool = self.tool, pid = self.process.id(),
+            stage = self.stage, distance = %self.distance, effort = self.effort,
+            wait_us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            wait_failed = result.is_err(), status = status.map(tracing::field::display),
+            exit_code = status.and_then(ExitStatus::code), success = status.map(ExitStatus::success),
+            error_kind = result.as_ref().err().map(|error| tracing::field::debug(error.kind())),
+            "JXL fallback child wait returned");
+        result
+    }
+}
+
+impl ImagemagickCjxlPipelineRequest<'_> {
+    /// Start one configured pipeline command and record its PID and candidate parameters.
+    ///
+    /// # Errors
+    /// Returns the operating system's spawn error when the command fails to start.
+    pub fn spawn_child<'stage>(
+        self,
+        command: &mut Command,
+        tool: &'static str,
+        stage: &'stage str,
+    ) -> io::Result<JxlFallbackChild<'stage>> {
+        let process = command.spawn().inspect_err(|error| {
+            tracing::debug!(target: "mfb.algorithm", tool, stage, distance = %self.distance,
+                effort = self.effort, error_kind = ?error.kind(), "JXL fallback child failed to start");
+        })?;
+        let started = Instant::now();
+        tracing::debug!(target: "mfb.algorithm", tool, pid = process.id(), stage,
+            distance = %self.distance, effort = self.effort, "JXL fallback child started");
+        Ok(JxlFallbackChild {
+            process,
+            tool,
+            stage,
+            distance: self.distance,
+            effort: self.effort,
+            started,
+        })
+    }
+
+    /// Complete commands for this concrete attempt, including the exact PNG transport and encoding policy.
+    #[must_use]
+    pub fn commands(self) -> (std::process::Command, std::process::Command) {
+        let ImagemagickCjxlPipelineRequest {
+            input,
+            output,
+            distance,
+            effort,
+            max_threads,
+            metadata_policy,
+            output_depth,
+            icc_policy,
+            flags,
+        } = self;
+        debug_assert!(crate::constants::is_supported_jxl_effort(effort));
+
+        let mut magick_builder = crate::image_builders::MagickBuilder::new();
+        magick_builder
+            .input(input)
+            .strip(metadata_policy.should_strip())
+            .use_stdout(true);
+
+        magick_builder.depth(output_depth);
+
+        if icc_policy.should_normalize() {
+            magick_builder
+                .define("png:preserve-colormap", "false")
+                .set("colorspace", "sRGB");
+        }
+
+        let mut cjxl_builder = crate::jxl_builder::CjxlBuilder::new();
+        cjxl_builder
+            .use_stdin(true)
+            .output(output)
+            .distance(distance)
+            .effort(effort)
+            .threads(max_threads)
+            .apple_compat(flags.contains(crate::ConvertFlags::APPLE_COMPAT))
+            .fixed_features(flags.contains(crate::ConvertFlags::JXL_FIXED_FEATURES));
+
+        (magick_builder.build(), cjxl_builder.build())
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ModeLockedImagemagickCjxlPipelineRequest<'a> {
     pub input: &'a Path,
@@ -1047,149 +1278,80 @@ pub struct ModeLockedImagemagickCjxlPipelineRequest<'a> {
 fn run_imagemagick_cjxl_pipeline_with_effort(
     request: ImagemagickCjxlPipelineRequest<'_>,
 ) -> std::result::Result<(), (bool, bool, String)> {
+    use crate::infra::logging::ChildStderrReader;
+    use std::fmt::Write as _;
     use std::process::Stdio;
-    let ImagemagickCjxlPipelineRequest {
-        input,
-        output,
-        distance,
-        effort,
-        max_threads,
-        metadata_policy,
-        output_depth,
-        icc_policy,
-        flags,
-    } = request;
-    debug_assert!(crate::constants::is_supported_jxl_effort(effort));
+    let (mut magick_command, mut cjxl_command) = request.commands();
+    let stage = "streaming pipeline";
+    let mut magick_proc = request
+        .spawn_child(magick_command.stderr(Stdio::piped()), "magick", stage)
+        .map_err(|e| {
+            let line = format!(
+                "   {} ImageMagick not available or failed to start: {e}",
+                crate::modern_ui::symbols::styled_ok_fail_label(false)
+            );
+            crate::progress_mode::emit_stderr(&line);
+            (false, false, line)
+        })?;
 
-    let mut magick_builder = crate::image_builders::MagickBuilder::new();
-    magick_builder
-        .input(input)
-        .strip(metadata_policy.should_strip())
-        .use_stdout(true);
-
-    magick_builder.depth(output_depth);
-
-    if icc_policy.should_normalize() {
-        magick_builder
-            .define("png:preserve-colormap", "false")
-            .set("colorspace", "sRGB");
-    }
-
-    let mut magick_proc = magick_builder.build().spawn().map_err(|e| {
-        let line = format!(
-            "   {} ImageMagick not available or failed to start: {e}",
-            crate::modern_ui::symbols::styled_ok_fail_label(false)
-        );
-        crate::progress_mode::emit_stderr(&line);
-        (false, false, String::new())
-    })?;
-
-    let magick_stdout = magick_proc.stdout.take().ok_or_else(|| {
-        if let Err(err) = magick_proc.kill() {
+    let magick_stdout = magick_proc.process.stdout.take().ok_or_else(|| {
+        if let Err(err) = magick_proc.process.kill() {
             crate::progress_mode::emit_stderr(&format!(
                 "   {} Failed to stop ImageMagick after stdout capture failure: {err}",
                 crate::modern_ui::symbols::styled_warning_icon()
             ));
         }
-        (false, false, String::new())
+        let _ = magick_proc.wait();
+        (
+            false,
+            false,
+            "ImageMagick stdout pipe unavailable".to_owned(),
+        )
     })?;
 
-    // Drain ImageMagick stderr in background to avoid blocking when pipe buffer
-    // fills. Limit to 1MB to prevent memory issues in low-memory scenarios.
-    let magick_stderr_thread = magick_proc.stderr.take().map(|stderr| {
-        std::thread::spawn(move || {
-            use std::io::Read;
-            let mut s = String::new();
-            if let Err(err) = stderr
-                .take(crate::numeric_cast::usize_to_u64(
-                    crate::constants::STDERR_DRAIN_LIMIT,
-                ))
-                .read_to_string(&mut s)
-            {
-                crate::log_rare_error!("Stderr Pipe", "Failed to read ImageMagick stderr: {err}");
-            }
-            s
-        })
-    });
-
-    let mut cjxl_builder = crate::jxl_builder::CjxlBuilder::new();
-    cjxl_builder
-        .use_stdin(true)
-        .output(output)
-        .distance(distance)
-        .effort(effort)
-        .threads(max_threads)
-        .apple_compat(flags.contains(crate::ConvertFlags::APPLE_COMPAT))
-        .fixed_features(flags.contains(crate::ConvertFlags::JXL_FIXED_FEATURES));
-
-    let mut cjxl_proc = cjxl_builder
-        .build()
-        .stdin(magick_stdout)
-        .stderr(Stdio::piped())
-        .spawn()
+    let mut cjxl_proc = request
+        .spawn_child(
+            cjxl_command.stdin(magick_stdout).stderr(Stdio::piped()),
+            "cjxl",
+            stage,
+        )
         .map_err(|e| {
             let line = format!(
                 "   {} Failed to start cjxl process: {e}",
                 crate::modern_ui::symbols::styled_ok_fail_label(false)
             );
             crate::progress_mode::emit_stderr(&line);
-            if let Err(err) = magick_proc.kill() {
+            if let Err(err) = magick_proc.process.kill() {
                 crate::progress_mode::emit_stderr(&format!(
                     "   {} Failed to stop ImageMagick after cjxl startup failure: {err}",
                     crate::modern_ui::symbols::styled_warning_icon()
                 ));
             }
-            (false, false, String::new())
+            let _ = magick_proc.wait();
+            (false, false, format!("Failed to start cjxl: {e}"))
         })?;
+    // Command retains its stdin handle for reuse; only cjxl should keep the pipe readable.
+    drop(cjxl_command);
 
-    // Drain cjxl stderr in background so cjxl does not block when pipe buffer
-    // fills. Limit to 1MB to prevent memory issues in low-memory scenarios.
-    let cjxl_stderr_thread = cjxl_proc.stderr.take().map(|stderr| {
-        std::thread::spawn(move || {
-            use std::io::Read;
-            let mut s = String::new();
-            if let Err(err) = stderr
-                .take(crate::numeric_cast::usize_to_u64(
-                    crate::constants::STDERR_DRAIN_LIMIT,
-                ))
-                .read_to_string(&mut s)
-            {
-                crate::log_rare_error!("Stderr Pipe", "Failed to read cjxl stderr: {err}");
-            }
-            s.trim().to_string()
-        })
-    });
+    let magick_reader = ChildStderrReader::start(magick_proc.process.stderr.take());
+    let cjxl_reader = ChildStderrReader::start(cjxl_proc.process.stderr.take());
 
     let magick_status = magick_proc.wait();
     let cjxl_status = cjxl_proc.wait();
 
-    let magick_stderr = match magick_stderr_thread {
-        Some(handle) => handle.join().map_err(|_| {
-            crate::log_rare_error!(
-                "Background Thread",
-                "ImageMagick stderr capture thread panicked"
-            );
+    let diagnostic = |reader: ChildStderrReader, tool| {
+        reader.finish().map_err(|err| {
             (
                 false,
                 false,
-                "ImageMagick stderr capture thread panicked".to_string(),
+                format!("Failed to capture {tool} stderr: {err}"),
             )
-        })?,
-        None => String::new(),
+        })
     };
-    let cjxl_stderr = match cjxl_stderr_thread {
-        Some(handle) => handle.join().map_err(|_| {
-            crate::log_rare_error!("Background Thread", "cjxl stderr capture thread panicked");
-            (
-                false,
-                false,
-                "cjxl stderr capture thread panicked".to_string(),
-            )
-        })?,
-        None => String::new(),
-    };
+    let magick_stderr = diagnostic(magick_reader, "ImageMagick")?;
+    let cjxl_stderr = diagnostic(cjxl_reader, "cjxl")?;
 
-    let magick_ok = match magick_status {
+    let magick_ok = match &magick_status {
         Ok(status) if status.success() => true,
         Ok(status) => {
             let line = format!(
@@ -1225,7 +1387,7 @@ fn run_imagemagick_cjxl_pipeline_with_effort(
         }
     };
 
-    let cjxl_ok = match cjxl_status {
+    let cjxl_ok = match &cjxl_status {
         Ok(status) if status.success() => true,
         Ok(status) => {
             let exit_code = status.code();
@@ -1274,7 +1436,29 @@ fn run_imagemagick_cjxl_pipeline_with_effort(
     if magick_ok && cjxl_ok {
         Ok(())
     } else {
-        Err((magick_ok, cjxl_ok, cjxl_stderr))
+        let status_text = |status: &std::io::Result<std::process::ExitStatus>| match status {
+            Ok(exit) => exit.to_string(),
+            Err(error) => error.to_string(),
+        };
+        let reason = if magick_ok {
+            format!("cjxl {}: {}", status_text(&cjxl_status), cjxl_stderr.trim())
+        } else {
+            let mut message = format!(
+                "ImageMagick {}: {}",
+                status_text(&magick_status),
+                crate::io_utils::tail_error_lines(&magick_stderr, 2)
+            );
+            if !cjxl_ok {
+                let _ = write!(
+                    message,
+                    "\ncjxl {}: {}",
+                    status_text(&cjxl_status),
+                    crate::io_utils::tail_error_lines(&cjxl_stderr, 2)
+                );
+            }
+            message
+        };
+        Err((magick_ok, cjxl_ok, reason))
     }
 }
 
@@ -1337,6 +1521,29 @@ pub fn try_imagemagick_fallback_with_effort(
     max_threads: usize,
     flags: crate::ConvertFlags,
 ) -> std::result::Result<(), std::io::Error> {
+    try_imagemagick_fallback_observed(input, output, distance, effort, max_threads, flags, |_| {
+        Ok(None)
+    })
+}
+
+/// Whether the producer and encoder succeeded, with the diagnostic used by classified retries.
+pub type ImagemagickPipelineResult = Result<(), (bool, bool, String)>;
+
+/// An observed attempt must use the exact commands in the request.
+/// Returning None preserves the normal streaming pipeline and all classified retries.
+/// # Errors
+/// Returns an I/O error on conversion or when the observer cannot validate its inputs.
+pub fn try_imagemagick_fallback_observed(
+    input: &Path,
+    output: &Path,
+    distance: f32,
+    effort: u8,
+    max_threads: usize,
+    flags: crate::ConvertFlags,
+    mut observe: impl FnMut(
+        ImagemagickCjxlPipelineRequest<'_>,
+    ) -> std::io::Result<Option<ImagemagickPipelineResult>>,
+) -> std::io::Result<()> {
     debug_assert!(crate::constants::is_supported_jxl_effort(effort));
     let base_request = ImagemagickCjxlPipelineRequest {
         input,
@@ -1356,7 +1563,10 @@ pub fn try_imagemagick_fallback_with_effort(
         crate::modern_ui::symbols::styled_retry_icon(),
         input.display()
     ));
-    match run_imagemagick_cjxl_pipeline_with_effort(base_request) {
+    let mut pipeline = |request: ImagemagickCjxlPipelineRequest<'_>| -> std::io::Result<ImagemagickPipelineResult> {
+        Ok(observe(request)?.unwrap_or_else(|| run_imagemagick_cjxl_pipeline_with_effort(request)))
+    };
+    let initial_error = match pipeline(base_request)? {
         Ok(()) => {
             crate::progress_mode::emit_stderr(&format!(
                 "   {} Attempt 1 succeeded",
@@ -1379,10 +1589,10 @@ pub fn try_imagemagick_fallback_with_effort(
                     "   {} Attempt 2: Grayscale ICC fix (-strip, 16-bit)",
                     crate::modern_ui::symbols::styled_retry_icon(),
                 ));
-                match run_imagemagick_cjxl_pipeline_with_effort(ImagemagickCjxlPipelineRequest {
+                match pipeline(ImagemagickCjxlPipelineRequest {
                     metadata_policy: JxlMetadataPolicy::Strip,
                     ..base_request
-                }) {
+                })? {
                     Ok(()) => {
                         crate::progress_mode::emit_stderr(&format!(
                             "   {} Attempt 2 succeeded",
@@ -1400,7 +1610,12 @@ pub fn try_imagemagick_fallback_with_effort(
                         ));
 
                         if m && !c && is_decode_or_pixel_cjxl_error(&stderr2) {
-                            if try_confirmed_png_8bit_retry(input, base_request, "Attempt 3") {
+                            if try_confirmed_png_8bit_retry(
+                                input,
+                                base_request,
+                                "Attempt 3",
+                                &mut pipeline,
+                            )? {
                                 return Ok(());
                             }
 
@@ -1411,12 +1626,11 @@ pub fn try_imagemagick_fallback_with_effort(
                                  depth)",
                                 crate::modern_ui::symbols::styled_retry_icon(),
                             ));
-                            if run_imagemagick_cjxl_pipeline_with_effort(
-                                ImagemagickCjxlPipelineRequest {
-                                    icc_policy: JxlIccPolicy::NormalizeToSrgb,
-                                    ..base_request
-                                },
-                            ) == Ok(())
+                            if pipeline(ImagemagickCjxlPipelineRequest {
+                                icc_policy: JxlIccPolicy::NormalizeToSrgb,
+                                ..base_request
+                            })?
+                            .is_ok()
                             {
                                 crate::progress_mode::emit_stderr(&format!(
                                     "   {} Attempt 3 succeeded",
@@ -1438,7 +1652,7 @@ pub fn try_imagemagick_fallback_with_effort(
                     }
                 }
             } else if magick_ok && !cjxl_ok && is_decode_or_pixel_cjxl_error(&stderr) {
-                if try_confirmed_png_8bit_retry(input, base_request, "Attempt 2") {
+                if try_confirmed_png_8bit_retry(input, base_request, "Attempt 2", &mut pipeline)? {
                     return Ok(());
                 }
 
@@ -1448,10 +1662,11 @@ pub fn try_imagemagick_fallback_with_effort(
                     "   {} Attempt 2: ICC normalization (sRGB, higher/unknown bit depth)",
                     crate::modern_ui::symbols::styled_retry_icon(),
                 ));
-                if run_imagemagick_cjxl_pipeline_with_effort(ImagemagickCjxlPipelineRequest {
+                if pipeline(ImagemagickCjxlPipelineRequest {
                     icc_policy: JxlIccPolicy::NormalizeToSrgb,
                     ..base_request
-                }) == Ok(())
+                })?
+                .is_ok()
                 {
                     crate::progress_mode::emit_stderr(&format!(
                         "   {} Attempt 2 succeeded",
@@ -1478,10 +1693,10 @@ pub fn try_imagemagick_fallback_with_effort(
                     crate::modern_ui::symbols::plain::RECYCLE,
                     "   Attempt (final): Last resort -strip",
                 );
-                match run_imagemagick_cjxl_pipeline_with_effort(ImagemagickCjxlPipelineRequest {
+                match pipeline(ImagemagickCjxlPipelineRequest {
                     metadata_policy: JxlMetadataPolicy::Strip,
                     ..base_request
-                }) {
+                })? {
                     Ok(()) => {
                         crate::progress_mode::emit_stderr(&format!(
                             "   {} Final attempt succeeded",
@@ -1509,10 +1724,10 @@ pub fn try_imagemagick_fallback_with_effort(
                     crate::modern_ui::symbols::styled_retry_icon(),
                     effort
                 ));
-                match run_imagemagick_cjxl_pipeline_with_effort(ImagemagickCjxlPipelineRequest {
+                match pipeline(ImagemagickCjxlPipelineRequest {
                     metadata_policy: JxlMetadataPolicy::Strip,
                     ..base_request
-                }) {
+                })? {
                     Ok(()) => {
                         crate::progress_mode::emit_stderr(&format!(
                             "   {} Signal-kill retry succeeded (effort {})",
@@ -1532,8 +1747,9 @@ pub fn try_imagemagick_fallback_with_effort(
                     }
                 }
             }
+            crate::io_utils::tail_error_lines(&stderr, 4)
         }
-    }
+    };
 
     crate::progress_mode::emit_stderr(&format!(
         "   {} All ImageMagick fallback attempts exhausted",
@@ -1545,9 +1761,9 @@ pub fn try_imagemagick_fallback_with_effort(
          image data, unsupported format variant, or cjxl crash/OOM",
         input.display()
     );
-    Err(std::io::Error::other(
-        "ImageMagick fallback pipeline failed",
-    ))
+    Err(std::io::Error::other(format!(
+        "ImageMagick fallback pipeline failed; initial attempt: {initial_error}"
+    )))
 }
 
 /// Fallback to `ImageMagick` for conversion if native tools fail, using the
@@ -1637,6 +1853,70 @@ mod tests {
     use std::io::Write;
     use tempfile::NamedTempFile;
 
+    #[cfg(unix)]
+    #[test]
+    fn streaming_fallback_reaps_producer_when_encoder_exits_early() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        const FIXTURE: &str = "PEMIA_TEST_JXL_PIPE_DIR";
+        if let Some(root) = std::env::var_os(FIXTURE) {
+            let root = Path::new(&root);
+            let input = root.join("pixels");
+            let output = root.join("output.jxl");
+            let error = run_imagemagick_cjxl_pipeline_with_effort(ImagemagickCjxlPipelineRequest {
+                input: &input,
+                output: &output,
+                distance: 0.01,
+                effort: 1,
+                max_threads: 1,
+                metadata_policy: JxlMetadataPolicy::Preserve,
+                output_depth: 16,
+                icc_policy: JxlIccPolicy::Preserve,
+                flags: crate::ConvertFlags::empty(),
+            })
+            .expect_err("synthetic encoder exits before reading stdin");
+            assert!(!error.0 && !error.1, "{error:?}");
+            assert!(error.2.contains("synthetic encoder exit"), "{error:?}");
+            return Ok(());
+        }
+
+        let root = tempfile::tempdir()?;
+        // The sparse input exceeds pipe capacity without allocating an image.
+        std::fs::File::create(root.path().join("pixels"))?.set_len(8 * 1024 * 1024)?;
+        for (name, script) in [
+            (
+                "magick",
+                r#"exec /bin/cat "$PEMIA_TEST_JXL_PIPE_DIR/pixels""#,
+            ),
+            ("cjxl", "echo 'synthetic encoder exit' >&2; exit 23"),
+        ] {
+            let path = root.path().join(name);
+            std::fs::write(
+                &path,
+                format!("#!/bin/sh\ncase \"$1\" in -version|--version) exit 0 ;; esac\n{script}\n"),
+            )?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let mut test = Command::new(std::env::current_exe()?);
+        test.args([
+            "--exact",
+            "image::jxl_utils::tests::streaming_fallback_reaps_producer_when_encoder_exits_early",
+        ])
+        .env(FIXTURE, root.path())
+        .env("MFB_TOOL_MAGICK", root.path().join("magick"))
+        .env("MFB_TOOL_CJXL", root.path().join("cjxl"))
+        .env("MFB_HOME_ROOT", root.path());
+        let result = crate::process_runner::ManagedProcess::spawn_captured_isolated(&mut test)?
+            .wait_timeout(Duration::from_secs(5), "early JXL encoder exit")?;
+        assert!(
+            result.status.success() && result.stdout.contains("1 passed"),
+            "{} {}",
+            result.stdout,
+            result.stderr
+        );
+        Ok(())
+    }
+
     #[test]
     fn exact_jpeg_reconstruction_requires_positive_evidence_and_rejects_fallback() {
         assert!(djxl_reported_exact_jpeg_reconstruction(
@@ -1698,6 +1978,59 @@ mod tests {
     }
 
     #[test]
+    fn final_decode_records_real_invocation_and_clears_it_on_failure() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let input = temp.path().join("synthetic.jxl");
+        let output = temp.path().join("reconstruction.jpg");
+        std::fs::write(
+            &input,
+            include_bytes!("../../tests/fixtures/synthetic_jpeg_lfs1.jxl.fixture"),
+        )?;
+        let mut timings = JpegReconstructionTimings {
+            capture: true,
+            ..Default::default()
+        };
+        run_exact_jpeg_reconstruction_profiled(&input, &output, "test final decode", &mut timings)
+            .map_err(anyhow::Error::msg)?;
+        let decoder = timings
+            .invocation
+            .as_ref()
+            .context("missing decoder invocation")?;
+        assert_eq!(
+            crate::safe_path_arg(&input),
+            std::ffi::OsStr::new(&decoder.argv[0])
+        );
+        assert_eq!(
+            crate::safe_path_arg(&output),
+            std::ffi::OsStr::new(&decoder.argv[1])
+        );
+        assert!(decoder.argv.len() == 2 || decoder.argv[2..] == ["--reconstruct_jpeg"]);
+        assert_eq!(
+            decoder.executable_blake3,
+            crate::common_utils::calculate_blake3_hash(Path::new(&decoder.executable))?
+        );
+        assert_eq!(
+            std::fs::read(&output)?,
+            include_bytes!("../../tests/fixtures/synthetic_jpeg_lfs1.jpg.fixture").as_slice()
+        );
+        std::fs::write(&input, b"invalid JXL")?;
+        assert!(
+            run_exact_jpeg_reconstruction_profiled(
+                &input,
+                &output,
+                "test failed final decode",
+                &mut timings
+            )
+            .is_err()
+        );
+        assert!(timings.invocation.is_none());
+        Ok(())
+    }
+
+    // Only the fixture producers require libjxl. The independent reconstruction
+    // checks below also run in builds without the optional encoder.
+    #[cfg(feature = "jpegxl-ffi")]
+    #[test]
     fn independent_jpeg_reconstruction_verifies_complete_bytes() -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let source = temp.path().join("source.jpg");
@@ -1721,12 +2054,25 @@ mod tests {
             blake3::hash(&original_jpeg).to_hex().as_str()
         );
 
-        let mut changed_jpeg = original_jpeg;
+        let mut changed_jpeg = original_jpeg.clone();
         changed_jpeg.extend_from_slice(b"changed-metadata-tail");
         std::fs::write(&source, changed_jpeg)?;
         let error = verify_reconstructed_jpeg_bytes(&jxl, &source)
             .expect_err("a byte-different JPEG must not pass original reconstruction proof");
         assert!(error.contains("do not match independent JBRD reconstruction"));
+
+        // An empty COM and a binary COM are two independent, byte-exact JPEG segments.
+        let mut commented = original_jpeg;
+        commented.splice(2..2, [0xff, 0xfe, 0, 2, 0xff, 0xfe, 0, 5, 0xfe, 0, 0xff]);
+        std::fs::write(&source, &commented)?;
+        std::fs::write(&jxl, encoder.encode_jpeg(&commented)?)?;
+        assert_eq!(
+            verify_reconstructed_jpeg_bytes(&jxl, &source).map_err(anyhow::Error::msg)?,
+            blake3::hash(&commented).to_hex().as_str()
+        );
+        commented[10] ^= 1;
+        std::fs::write(&source, commented)?;
+        assert!(verify_reconstructed_jpeg_bytes(&jxl, &source).is_err());
 
         let pixel_jxl = temp.path().join("pixel-only.jxl");
         let mut pixel_encoder = jpegxl_rs::encoder_builder()
@@ -1745,6 +2091,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "jpegxl-ffi")]
     #[test]
     fn independent_jpeg_reconstruction_handles_progressive_subsampled_scans() -> anyhow::Result<()>
     {
@@ -1764,6 +2111,31 @@ mod tests {
             std::fs::write(&jxl, encoder.encode_jpeg(jpeg)?)?;
             verify_reconstructed_jpeg_bytes(&jxl, &source).map_err(anyhow::Error::msg)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn independent_jpeg_reconstruction_rejects_pixels_without_jbrd() -> anyhow::Result<()> {
+        let mut archive = *include_bytes!("../../tests/fixtures/synthetic_jpeg_lfs1.jxl.fixture");
+        let jpeg = include_bytes!("../../tests/fixtures/synthetic_jpeg_lfs1.jpg.fixture");
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source.jpg");
+        let jxl = temp.path().join("pixel-only.jxl");
+        // Retag only the reconstruction box. Leave the entire codestream intact.
+        let offset = archive
+            .windows(4)
+            .position(|tag| tag == b"jbrd")
+            .context("fixture must contain a JPEG reconstruction box")?;
+        archive[offset..offset + 4].copy_from_slice(b"free");
+        std::fs::write(&source, jpeg)?;
+        std::fs::write(&jxl, archive)?;
+        let image = jxl_oxide::JxlImage::builder()
+            .open(&jxl)
+            .map_err(anyhow::Error::from_boxed)?;
+        image.render_frame(0).map_err(anyhow::Error::from_boxed)?;
+        let error = verify_reconstructed_jpeg_bytes(&jxl, &source)
+            .expect_err("decodable pixels cannot prove original JPEG bytes");
+        assert!(error.contains("independent JPEG reconstruction is unavailable"));
         Ok(())
     }
 
@@ -1931,13 +2303,25 @@ mod tests {
 
     #[test]
     fn test_verify_jxl_health_basic() {
-        let mut temp = NamedTempFile::new().unwrap();
-        temp.write_all(&[0xFF, 0x0A]).unwrap();
-        assert!(verify_jxl_health(temp.path()).is_ok());
-
-        let mut invalid_temp = NamedTempFile::new().unwrap();
-        invalid_temp.write_all(&[0x00, 0x01]).unwrap();
-        assert!(verify_jxl_health(invalid_temp.path()).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        assert!(verify_jxl_health(&dir.path().join("missing.jxl")).is_err());
+        let temp = NamedTempFile::new().unwrap();
+        for invalid in [
+            b"".as_slice(),
+            &[0xFF, 0x0A],
+            &[0; 12],
+            crate::constants::JXL_CONTAINER_MAGIC,
+            &include_bytes!("../../tests/fixtures/synthetic_jpeg_lfs1.jxl.fixture")[..442],
+        ] {
+            std::fs::write(temp.path(), invalid).unwrap();
+            assert!(verify_jxl_health(temp.path()).is_err());
+        }
+        std::fs::write(
+            temp.path(),
+            include_bytes!("../../tests/fixtures/synthetic_jpeg_lfs1.jxl.fixture"),
+        )
+        .unwrap();
+        verify_jxl_health(temp.path()).unwrap();
     }
 
     #[test]

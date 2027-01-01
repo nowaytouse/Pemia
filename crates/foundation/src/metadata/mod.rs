@@ -18,41 +18,372 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 mod delivery_policy;
+mod scanned_copy;
+pub use scanned_copy::ScannedCopyRoot;
 mod exif;
 mod gif_xmp;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+mod mov_copyright;
+mod mov_xmp;
 #[cfg(target_os = "macos")]
 mod network;
 mod output_audit;
+#[cfg(any(unix, test))]
 pub(crate) mod quarantine;
 mod source_cleanup;
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(windows)]
+mod windows_streams;
+#[cfg(windows)]
+use windows_streams::{copy as copy_preservable_xattrs, signature as exact_copy_xattr_signature};
+#[cfg(windows)]
+pub use windows_streams::{open_base as open_windows_entry, open_without_named_streams};
+mod xmp_preview;
 mod xmp_sidecar_index;
+pub use xmp_preview::compare_xmp_document_ids;
+
+// The no-clobber path may discard a temporary output before copying metadata.
+// A reference, an alias of the previous output, and a named stream are never
+// disposable. A genuine in-place edit stages a copy and does not discard it.
+#[cfg(windows)]
+pub(crate) fn check_disposable_candidate(
+    temp: &Path,
+    output: &Path,
+    original: Option<&Path>,
+) -> io::Result<()> {
+    use crate::io_utils::windows_file_identity;
+
+    let candidate = windows_streams::open_base(temp)?;
+    if temp == output {
+        return Ok(());
+    }
+    let id = windows_file_identity(&candidate.metadata()?)?;
+    for path in std::iter::once(output).chain(original) {
+        let existing = match windows_streams::open_base(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if windows_file_identity(&existing.metadata()?)? == id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "temporary output aliases its original or previous delivery",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum OriginalXmpError {
+    DamagedGif,
+    PsdConflict,
+}
+
+impl OriginalXmpError {
+    pub(crate) fn from_io(error: &std::io::Error) -> Option<Self> {
+        error.get_ref()?.downcast_ref::<Self>().copied()
+    }
+
+    pub(crate) const fn failure(self) -> (&'static str, &'static str) {
+        match self {
+            Self::DamagedGif => (
+                "gif_xmp_damaged",
+                "GIF XMP packet cannot be verified. Merging could discard embedded fields. Original GIF and XMP sidecar retained",
+            ),
+            Self::PsdConflict => (
+                "psd_xmp_conflict",
+                "Embedded PSD XMP differs from its sidecar. Both originals retained",
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for OriginalXmpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.failure().1)
+    }
+}
+
+impl std::error::Error for OriginalXmpError {}
+
+/// Both relationship previews use the remaining inspection budget and disable
+/// executable `ExifTool` configuration before passing any arguments.
+pub(crate) fn preflight_metadata_output(
+    args: &[&str],
+    paths: &[&Path],
+    deadline: std::time::Instant,
+) -> Option<std::process::Output> {
+    let name = crate::constants::TOOL_EXIFTOOL;
+    let executable = if crate::common_utils::media_tool_binding_applies(name) {
+        crate::common_utils::resolve_tool_path(name)
+    } else {
+        // A separate health check could outlive the preview.
+        crate::common_utils::resolve_tool_path_with_health(name, |_| true)
+    }?;
+    let mut command = std::process::Command::new(executable);
+    command.args(["-config", ""]).args(args);
+    for path in paths {
+        command.arg(crate::safe_path_arg(path));
+    }
+    let timeout = deadline
+        .checked_duration_since(std::time::Instant::now())?
+        .min(std::time::Duration::from_millis(500));
+    crate::process_runner::run_command_with_liveness_timeout(
+        &mut command,
+        timeout,
+        timeout,
+        "preflight metadata identifiers",
+    )
+    .ok()
+}
 
 pub use delivery_policy::{
     MetadataDeliveryReport, MetadataLayerOutcome, apply_file_timestamps_for_delivery,
     preserve_filesystem_for_delivery, preserve_for_delivery,
 };
 pub use exif::preserve_internal;
+pub(crate) use mov_copyright::MovieCopyright;
 
-// JXL has no PNG text chunks. Use writable XMP properties for equivalent data.
+// Preserve atom IDs that FFmpeg recognizes and short dates such as a year alone.
+pub(crate) const QUICKTIME_TEXT_COPY: &[&str] = &[
+    "--ItemList:Description",
+    "-ItemList:ID-desc:Description<ItemList:ID-desc:Description",
+    "-ItemList:ID-a9des:Description<ItemList:ID-a9des:Description",
+    "-ItemList:ID-dscp:Description<ItemList:ID-dscp:Description",
+    "-ItemList:ContentCreateDate#<ItemList:ContentCreateDate#",
+    "-UserData:ContentCreateDate#<UserData:ContentCreateDate#",
+];
+
+const MAX_ADDITIONAL_PNG_FIELDS: usize = 128;
+
+// ExifTool distinguishes this PNG keyword from its own diagnostic field.
+fn png_text_tag(keyword: &str) -> &str {
+    match keyword {
+        "Warning" => "PNGWarning",
+        other => other,
+    }
+}
+
+// Keep unknown simple keywords in the same namespace as known literal PNG text.
+// Only bounded identifiers can enter the ExifTool schema. Values stay in the file.
+fn additional_png_text_fields(path: &std::path::Path) -> std::io::Result<Vec<(String, String)>> {
+    use std::io::Read;
+    let mut fields = std::collections::BTreeMap::new();
+    crate::image::png_validation::inspect_chunks(path, |kind, len, reader| {
+        if matches!(kind, b"tEXt" | b"zTXt" | b"iTXt") {
+            let mut buf = [0u8; 80];
+            let n = usize::try_from(len.min(80)).unwrap_or(80);
+            reader.read_exact(&mut buf[..n])?;
+            reader.seek_relative(-i64::from(len.min(80)))?;
+            if let Some(end) = buf[..n].iter().position(|&b| b == 0)
+                && end > 0
+                && buf[..end]
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                && let Ok(tag) = std::str::from_utf8(&buf[..end]).map(png_text_tag)
+                && !PNG_TO_XMP
+                    .iter()
+                    .any(|(key, _)| key[4..].eq_ignore_ascii_case(tag))
+            {
+                fields.insert(format!("PNG:{tag}"), format!("XMP-pemiaPNG:Text{tag}Value"));
+                if fields.len() > MAX_ADDITIONAL_PNG_FIELDS {
+                    return Err(crate::unified_error::ImgQualityError::AnalysisError(
+                        "Too many distinct PNG text fields for a verified XMP copy".into(),
+                    ));
+                }
+            }
+        }
+        Ok(false)
+    })
+    .map_err(std::io::Error::other)?;
+    Ok(fields.into_iter().collect())
+}
+
+// JXL and GIF have no PNG text chunks. Use writable XMP properties for equivalent data.
 const PNG_TO_XMP: &[(&str, &str)] = &[
     ("PNG:CreationTime", "XMP-xmp:CreateDate"),
     ("PNG:Software", "XMP-xmp:CreatorTool"),
+    (
+        "PNG:SignificantBits",
+        "XMP-pemiaPNG:TextSignificantBitsValue",
+    ),
     ("PNG:Title", "XMP-dc:Title"),
+    ("PNG:Description", "XMP-dc:Description"),
+    ("PNG:Author", "XMP-dc:Creator"),
+    ("PNG:Copyright", "XMP-dc:Rights"),
+    ("PNG:Comment", "XMP-exif:UserComment"),
     ("PNG:Source", "XMP-dc:Source"),
+    // These are literal PNG text keywords. They must never set EXIF orientation or pixel layout.
+    (
+        "PNG:EXIFOrientation",
+        "XMP-pemiaPNG:TextEXIFOrientationValue",
+    ),
+    ("PNG:Datecreate", "XMP-pemiaPNG:TextDatecreateValue"),
+    ("PNG:Datemodify", "XMP-pemiaPNG:TextDatemodifyValue"),
+    ("PNG:Datetimestamp", "XMP-pemiaPNG:TextDatetimestampValue"),
+    ("PNG:Parameters", "XMP-pemiaPNG:TextParametersValue"),
+    ("PNG:Disclaimer", "XMP-pemiaPNG:TextDisclaimerValue"),
+    (
+        "PNG:ThumbDocumentPages",
+        "XMP-pemiaPNG:TextThumbDocumentPagesValue",
+    ),
+    (
+        "PNG:ThumbImageHeight",
+        "XMP-pemiaPNG:TextThumbImageHeightValue",
+    ),
+    (
+        "PNG:ThumbImageWidth",
+        "XMP-pemiaPNG:TextThumbImageWidthValue",
+    ),
+    ("PNG:ThumbMTime", "XMP-pemiaPNG:TextThumbMTimeValue"),
+    ("PNG:ThumbMimetype", "XMP-pemiaPNG:TextThumbMimetypeValue"),
+    ("PNG:ThumbSize", "XMP-pemiaPNG:TextThumbSizeValue"),
+    ("PNG:ThumbURI", "XMP-pemiaPNG:TextThumbURIValue"),
+    ("PNG:PNGWarning", "XMP-pemiaPNG:TextPNGWarningValue"),
+    ("PNG:Unknown", "XMP-pemiaPNG:TextUnknownValue"),
+    ("PNG:ExifMake", "XMP-pemiaPNG:TextExifMakeValue"),
+    ("PNG:ExifModel", "XMP-pemiaPNG:TextExifModelValue"),
+    (
+        "PNG:ExifExifVersion",
+        "XMP-pemiaPNG:TextExifExifVersionValue",
+    ),
+    (
+        "PNG:ExifFlashPixVersion",
+        "XMP-pemiaPNG:TextExifFlashPixVersionValue",
+    ),
+    (
+        "PNG:ExifComponentsConfiguration",
+        "XMP-pemiaPNG:TextExifComponentsConfigurationValue",
+    ),
+    ("PNG:ExifGamma", "XMP-pemiaPNG:TextExifGammaValue"),
+    (
+        "PNG:ExifYCbCrPositioning",
+        "XMP-pemiaPNG:TextExifYCbCrPositioningValue",
+    ),
+    ("PNG:ExifColorSpace", "XMP-pemiaPNG:TextExifColorSpaceValue"),
+    (
+        "PNG:ExifDateTimeOriginal",
+        "XMP-pemiaPNG:TextExifDateTimeOriginalValue",
+    ),
+    ("PNG:ExifDateTime", "XMP-pemiaPNG:TextExifDateTimeValue"),
+    (
+        "PNG:ExifUserComment",
+        "XMP-pemiaPNG:TextExifUserCommentValue",
+    ),
+    (
+        "PNG:ExifImageLength",
+        "XMP-pemiaPNG:TextExifImageLengthValue",
+    ),
+    ("PNG:ExifImageWidth", "XMP-pemiaPNG:TextExifImageWidthValue"),
+    (
+        "PNG:ExifLightSource",
+        "XMP-pemiaPNG:TextExifLightSourceValue",
+    ),
+    ("PNG:ExifSoftware", "XMP-pemiaPNG:TextExifSoftwareValue"),
+    (
+        "PNG:ExifSubSecTimeOriginal",
+        "XMP-pemiaPNG:TextExifSubSecTimeOriginalValue",
+    ),
+    (
+        "PNG:ExifImageUniqueID",
+        "XMP-pemiaPNG:TextExifImageUniqueIDValue",
+    ),
+    (
+        "PNG:Iccmanufacturer",
+        "XMP-pemiaPNG:TextIccmanufacturerValue",
+    ),
+    ("PNG:Iccmodel", "XMP-pemiaPNG:TextIccmodelValue"),
+    (
+        "PNG:ExifDateTimeDigitized",
+        "XMP-pemiaPNG:TextExifDateTimeDigitizedValue",
+    ),
+    ("PNG:Camera", "XMP-pemiaPNG:TextCameraValue"),
+    (
+        "PNG:CyclesViewLayerrender_time",
+        "XMP-pemiaPNG:TextCyclesViewLayerrender_timeValue",
+    ),
+    (
+        "PNG:CyclesViewLayersamples",
+        "XMP-pemiaPNG:TextCyclesViewLayersamplesValue",
+    ),
+    (
+        "PNG:CyclesViewLayersynchronization_time",
+        "XMP-pemiaPNG:TextCyclesViewLayersynchronization_timeValue",
+    ),
+    (
+        "PNG:CyclesViewLayertotal_time",
+        "XMP-pemiaPNG:TextCyclesViewLayertotal_timeValue",
+    ),
+    ("PNG:Date", "XMP-pemiaPNG:TextDateValue"),
+    ("PNG:File", "XMP-pemiaPNG:TextFileValue"),
+    ("PNG:Frame", "XMP-pemiaPNG:TextFrameValue"),
+    ("PNG:RenderTime", "XMP-pemiaPNG:TextRenderTimeValue"),
+    ("PNG:Scene", "XMP-pemiaPNG:TextSceneValue"),
+    ("PNG:Time", "XMP-pemiaPNG:TextTimeValue"),
+    ("PNG:Extras", "XMP-pemiaPNG:TextExtrasValue"),
+    ("PNG:Postprocessing", "XMP-pemiaPNG:TextPostprocessingValue"),
+    ("PNG:Icccopyright", "XMP-pemiaPNG:TextIcccopyrightValue"),
+    ("PNG:Iccdescription", "XMP-pemiaPNG:TextIccdescriptionValue"),
+    (
+        "PNG:Generation_time",
+        "XMP-pemiaPNG:TextGeneration_timeValue",
+    ),
+    ("PNG:GenerationTime", "XMP-pemiaPNG:TextGenerationTimeValue"),
+    (
+        "PNG:ExifExifImageLength",
+        "XMP-pemiaPNG:TextExifExifImageLengthValue",
+    ),
+    (
+        "PNG:ExifExifImageWidth",
+        "XMP-pemiaPNG:TextExifExifImageWidthValue",
+    ),
+    ("PNG:ExifExifOffset", "XMP-pemiaPNG:TextExifExifOffsetValue"),
+    (
+        "PNG:ExifPhotometricInterpretation",
+        "XMP-pemiaPNG:TextExifPhotometricInterpretationValue",
+    ),
 ];
 
 pub(crate) const MICROSOFT_PHOTO_URI_WARNING: &str =
     "[minor] Fixed incorrect URI for xmlns:MicrosoftPhoto";
 
+pub(crate) const APNG_AFTER_IDAT_WARNING: &str =
+    "[minor] Text/EXIF chunk(s) found after APNG IDAT (may be ignored by some readers)";
 pub(crate) const PNG_AFTER_IDAT_WARNING: &str =
     "[minor] Text/EXIF chunk(s) found after PNG IDAT (may be ignored by some readers)";
 pub(crate) const DOCUMENT_ANCESTORS_LIMIT_WARNING: &str = "[Minor] Extracted only 1000 photoshop:DocumentAncestors items. Ignore minor errors to extract all";
+
+// Only the maker-note directory offsets are suspect. Delivery still requires identical EXIF.
+pub(crate) fn maker_note_offset_warning(message: &str) -> bool {
+    message
+        .strip_prefix("[minor] Possibly incorrect maker notes offsets (fix by ")
+        .and_then(|s| s.strip_suffix("?)"))
+        .is_some_and(|offset| offset.parse::<i32>().is_ok())
+}
+
+// ExifTool may exit successfully with this capability warning. It says
+// nothing about the source payload and cannot authorize an EXIF repair.
+pub(crate) fn verify_brotli_reader(diagnostic: &str) -> std::io::Result<()> {
+    const MISSING: &str = "Install IO::Uncompress::Brotli to process Brotli-compressed metadata";
+    let text = exiftool_warning_text(diagnostic);
+    if text == MISSING {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "ExifTool cannot verify compressed metadata without IO::Uncompress::Brotli",
+        ));
+    }
+    if text.starts_with("Uncompress error. Try updating to IO::Uncompress::Brotli ") {
+        return Err(std::io::Error::other(
+            "ExifTool could not decompress metadata. Check IO::Uncompress::Brotli before retrying",
+        ));
+    }
+    Ok(())
+}
 
 /// `ExifTool` coalesces identical diagnostics by appending an occurrence count.
 pub(crate) fn exiftool_warning_text(warning: &str) -> &str {
@@ -93,9 +424,26 @@ pub(crate) fn verify_output_embedded_metadata_with_explicit_xmp(
 ) -> io::Result<()> {
     output_audit::verify_output_embedded_metadata_with_explicit_xmp(src, xmp, dst)
 }
+
+// The MP4 and MOV are compared before an optional XMP merge. Sidecars
+// are verified independently against the final transport or copied locally.
+pub(crate) fn verify_remux_metadata(src: &Path, dst: &Path) -> io::Result<()> {
+    output_audit::verify_output_embedded_metadata_with_discovery(
+        src,
+        dst,
+        MetadataOutputPolicy::PreserveSource,
+        &|_| Ok(None),
+    )
+    .map(|_| ())
+}
+
+pub(crate) fn movie_restore_mux_args(src: &Path) -> Vec<String> {
+    output_audit::movie_mux_args(src, None)
+}
+
 pub use output_audit::{
     MetadataOutputPolicy, OutputMetadataAudit, embedded_metadata_is_clear,
-    has_embedded_icc_profile, verify_output_embedded_metadata,
+    has_embedded_icc_profile, quicktime_mux_args, verify_output_embedded_metadata,
 };
 
 /// Measure the file emitted by `ExifTool` after removing all embedded metadata.
@@ -134,6 +482,7 @@ pub enum AaeSidecarAction {
 
 /// CONTRACT: xattrs never copied (security / APFS-specific / iCloud import
 /// safety).
+#[cfg(any(unix, test))]
 pub(crate) const XATTR_PRESERVE_SKIP_KEYS: &[&str] = &[quarantine::ATTRIBUTE, "com.apple.decmpfs"];
 
 /// CONTRACT: minimum macOS keys verified after Spotlight-style copy (M23).
@@ -161,6 +510,7 @@ pub(crate) const XATTR_MACOS_METADATA_PREFIXES: &[&str] =
 
 /// CONTRACT: skip destructive/special keys when bulk-copying xattrs.
 #[must_use]
+#[cfg(any(unix, test))]
 pub(crate) fn is_xattr_preserve_skipped(key: &str) -> bool {
     XATTR_PRESERVE_SKIP_KEYS.contains(&key)
 }
@@ -206,11 +556,13 @@ const fn str_eq_const(left: &str, right: &str) -> bool {
 
 /// CONTRACT: all platforms — copy every xattr except the skip list.
 #[must_use]
+#[cfg(any(unix, test))]
 pub(crate) fn should_preserve_xattr(key: &str) -> bool {
     !is_xattr_preserve_skipped(key)
 }
 
 #[must_use]
+#[cfg(unix)]
 fn should_verify_exact_copy_xattr(key: &str) -> bool {
     if is_xattr_preserve_skipped(key) {
         return false;
@@ -279,8 +631,20 @@ pub(crate) fn should_copy_macos_extended_xattr(key: &str) -> bool {
 #[cfg(target_os = "macos")]
 const TOKEN_DEBUG: &str = "{:?}";
 
+fn inspected_directory_metadata(path: &Path) -> io::Result<std::fs::Metadata> {
+    #[cfg(windows)]
+    {
+        // Refuse linked parents even when the final child does not exist.
+        windows_streams::open_base(path)?.metadata()
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::symlink_metadata(path)
+    }
+}
+
 fn require_existing_directory(path: &Path, label: &str) -> io::Result<std::fs::Metadata> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|e| {
+    let metadata = inspected_directory_metadata(path).map_err(|e| {
         crate::media_conversion_gate::delivery_metadata_path_audit(
             "delivery_metadata",
             path,
@@ -351,6 +715,51 @@ pub fn apply_file_timestamps(src: &Path, dst: &Path) -> io::Result<()> {
     apply_file_timestamps_inner(src, dst, None)
 }
 
+#[cfg(target_os = "macos")]
+fn present_finder_added(
+    value: io::Result<std::time::SystemTime>,
+) -> io::Result<Option<std::time::SystemTime>> {
+    match value {
+        Err(e)
+            if e.kind() == io::ErrorKind::Unsupported
+                || e.to_string().contains("macOS unset sentinel") =>
+        {
+            Ok(None)
+        }
+        result => result.map(Some),
+    }
+}
+
+/// APFS assigns Date Added per directory entry, including a newly published hard link.
+///
+/// # Errors
+/// Refuses a substituted destination or a date that cannot be copied and read back.
+#[cfg(target_os = "macos")]
+pub fn preserve_published_finder_added(
+    src: &Path,
+    dst: &Path,
+    verified: &std::fs::Metadata,
+) -> io::Result<()> {
+    let source = crate::io_utils::open_regular_nofollow(src)?;
+    let Some(expected) = present_finder_added(macos::get_added_time_on_file(&source))? else {
+        return Ok(());
+    };
+    let target = crate::io_utils::open_regular_nofollow(dst)?;
+    crate::io_utils::check_open_file_identity(verified, &target.metadata()?)?;
+    if present_finder_added(macos::get_added_time_on_file(&target))? != Some(expected) {
+        macos::set_added_time_on_file(&target, expected)?;
+        target.sync_all()?;
+    }
+    let published = crate::io_utils::open_regular_nofollow(dst)?;
+    crate::io_utils::check_open_file_identity(verified, &published.metadata()?)?;
+    if macos::get_added_time_on_file(&published)? != expected {
+        return Err(io::Error::other(
+            "Finder Date Added differs on the published file",
+        ));
+    }
+    Ok(())
+}
+
 fn apply_file_timestamps_inner(
     src: &Path,
     dst: &Path,
@@ -381,15 +790,15 @@ fn apply_file_timestamps_inner(
     let mut failures = Vec::new();
 
     #[cfg(target_os = "macos")]
-    let source_added_time = match handles.map_or_else(
+    let source_added_time = match present_finder_added(handles.map_or_else(
         || macos::get_added_time(src),
         |(source, _)| macos::get_added_time_on_file(source),
-    ) {
-        Ok(added) => Some(added),
+    )) {
+        Ok(Some(added)) => Some(added),
         // macOS reports a sentinel when Date Added was never set (e.g. volumes that
         // don't track it). That is absence, not failure: skip the field, never
         // fabricate a value, and do not block timestamp preservation.
-        Err(e) if e.to_string().contains("macOS unset sentinel") => {
+        Ok(None) => {
             crate::log_info!(
                 crate::infra::static_logs::messages::LABEL_METADATA,
                 &format!(
@@ -819,6 +1228,8 @@ pub fn preserve_pro(src: &Path, dst: &Path) -> io::Result<()> {
 
     #[cfg(not(target_os = "macos"))]
     {
+        #[cfg(windows)]
+        windows_streams::preflight(src, dst)?;
         // ExifTool: EXIF/IPTC/XMP internal tags
         if let Err(e) = exif::preserve_internal(src, dst) {
             crate::media_conversion_gate::delivery_metadata_batch_audit(
@@ -838,17 +1249,16 @@ pub fn preserve_pro(src: &Path, dst: &Path) -> io::Result<()> {
                     .replace("{}", &e.to_string()),
             );
         })?;
-        #[cfg(target_os = "windows")]
-        windows::preserve_windows_attributes(src, dst).map_err(|e| {
+        // Copy before applying potentially restrictive Windows permissions.
+        copy_preservable_xattrs(src, dst)?;
+        #[cfg(windows)]
+        windows::preserve_windows_attributes(src, dst).inspect_err(|e| {
             crate::media_conversion_gate::delivery_metadata_batch_audit(
                 "delivery_metadata",
-                &crate::infra::static_logs::messages::MSG_METADATA_PRESERVE_FAIL
+                crate::infra::static_logs::messages::MSG_METADATA_PRESERVE_FAIL
                     .replace("{}", &e.to_string()),
             );
-            e
         })?;
-        // Generic xattr copy (all except quarantine / decmpfs)
-        copy_preservable_xattrs(src, dst)?;
         // Unix permission bits
         #[cfg(unix)]
         {
@@ -953,6 +1363,7 @@ fn metadata_copy_signature(path: &Path) -> io::Result<MetadataCopySignature> {
     })
 }
 
+#[cfg(unix)]
 fn exact_copy_xattr_signature(path: &Path) -> io::Result<Vec<(String, String)>> {
     let mut xattrs = Vec::new();
     match xattr::list(path) {
@@ -1102,12 +1513,12 @@ pub fn verify_exact_metadata_copy(src: &Path, dst: &Path) -> io::Result<Metadata
         );
         Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!(
+            crate::UnifiedError::analysis_error(format!(
                 "Exact metadata copy mismatch from {} to {}: {}",
                 src.display(),
                 dst.display(),
                 mismatches.join("; ")
-            ),
+            )),
         ))
     }
 }
@@ -1140,6 +1551,7 @@ fn record_exif_delivery_result(result: io::Result<()>, report: &mut MetadataDeli
     }
 }
 
+#[cfg(unix)]
 fn record_xattr_delivery_result(result: io::Result<()>, report: &mut MetadataDeliveryReport) {
     match result {
         Ok(()) => {
@@ -1199,6 +1611,53 @@ fn copy_macos_delivery_xattrs(src: &Path, dst: &Path, report: &mut MetadataDeliv
     record_xattr_delivery_result(copy_macos_exact_copy_xattrs(src, dst), report);
 }
 
+/// Copy only bytes to a fresh private stage. `fs::copy` also installs source
+/// permissions, which can block the XMP writer and filesystem metadata pass.
+///
+/// # Errors
+/// Returns an error for a non-regular source, a symlink leaf, or failed I/O.
+pub fn stage_payload(src: &Path, stage: &tempfile::NamedTempFile) -> io::Result<u64> {
+    io::copy(
+        &mut crate::io_utils::open_regular_input_leaf(src)?,
+        &mut stage.as_file(),
+    )
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn defer_source_permissions(source: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    source.permissions().mode() & 0o200 == 0
+}
+
+/// Keep the new candidate private and writable until sidecars and xattrs are complete.
+#[cfg(target_os = "macos")]
+pub(crate) fn prepare_readonly_delivery(
+    src: &Path,
+    dst: &Path,
+    copy_internal: bool,
+) -> io::Result<MetadataDeliveryReport> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let candidate = crate::io_utils::open_regular_nofollow(dst)?;
+    let meta = candidate.metadata()?;
+    let source = std::fs::metadata(src)?;
+    if meta.nlink() != 1 || (meta.dev(), meta.ino()) == (source.dev(), source.ino()) {
+        return Err(io::Error::other("A separate private candidate is required"));
+    }
+    candidate.set_permissions(std::fs::Permissions::from_mode(meta.mode() & 0o600))?;
+    let mut report = MetadataDeliveryReport::default();
+    if copy_internal {
+        record_exif_delivery_result(exif::preserve_internal(src, dst), &mut report);
+    }
+    copy_macos_delivery_xattrs(src, dst, &mut report);
+    Ok(report)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn seal_private_delivery(src: &Path, dst: &Path) -> io::Result<()> {
+    macos::copy_native_acl_and_stat(src, dst)
+}
+
 /// Copy metadata to a new private original-media transport before applying the source's
 /// potentially read-only mode and ACL. The caller separately verifies the original bytes
 /// and the source and transport quarantine marks.
@@ -1210,7 +1669,7 @@ pub(crate) fn preserve_private_original_transport_metadata(
     let mut report = MetadataDeliveryReport::default();
     copy_macos_delivery_xattrs(src, dst, &mut report);
     apply_file_timestamps_for_delivery(src, dst, &mut report)?;
-    macos::copy_native_acl_and_stat(src, dst)?;
+    seal_private_delivery(src, dst)?;
     verify_exact_metadata_copy(src, dst)?;
     Ok(report)
 }
@@ -1270,6 +1729,8 @@ pub(super) fn preserve_pro_for_delivery(
     #[cfg(not(target_os = "macos"))]
     {
         if copy_internal_metadata {
+            #[cfg(windows)]
+            windows_streams::preflight(src, dst)?;
             record_exif_delivery_result(exif::preserve_internal(src, dst), report);
         }
         #[cfg(target_os = "linux")]
@@ -1281,7 +1742,13 @@ pub(super) fn preserve_pro_for_delivery(
             );
             report.xattr = MetadataLayerOutcome::PartialAudit;
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(windows)]
+        {
+            // An ADS can contain arbitrary file data. Its loss is a hard error.
+            copy_preservable_xattrs(src, dst)?;
+            report.xattr = MetadataLayerOutcome::Applied;
+        }
+        #[cfg(windows)]
         if let Err(e) = windows::preserve_windows_attributes(src, dst) {
             crate::media_conversion_gate::delivery_metadata_batch_audit(
                 "delivery_metadata",
@@ -1290,9 +1757,9 @@ pub(super) fn preserve_pro_for_delivery(
             );
             report.xattr = MetadataLayerOutcome::PartialAudit;
         }
-        record_xattr_delivery_result(copy_preservable_xattrs(src, dst), report);
         #[cfg(unix)]
         {
+            record_xattr_delivery_result(copy_preservable_xattrs(src, dst), report);
             match std::fs::metadata(src) {
                 Ok(meta) => {
                     use std::os::unix::fs::PermissionsExt;
@@ -1343,6 +1810,13 @@ pub(crate) enum MetadataOwnership {
 }
 
 pub(crate) const XMP_OVERLAY_MAX_BYTES: u64 = 100 * 1024 * 1024;
+
+pub(crate) fn xmp_references_manifest(packet: &[u8]) -> bool {
+    xmp_preview::references_manifest(packet)
+}
+
+/// Whole-input budget for read-only XMP previews, also enforced for a single packet.
+pub const MAX_XMP_PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
 const XMP_OVERLAY_MAX_DEPTH: usize = 256;
 const XMP_OVERLAY_MAX_EVENTS: usize = 1_000_000;
 const JXL_APPEND_MAX_BOXES: usize = 1_000_000;
@@ -1363,6 +1837,7 @@ struct JxlBoxSpan {
     box_size: u64,
     payload_offset: u64,
     payload_size: u64,
+    compressed: bool,
 }
 
 struct AppendableJxlContainer {
@@ -1508,6 +1983,13 @@ fn djxl_version_for_overlay_audit() -> String {
 }
 
 fn validate_appendable_jxl_container(path: &Path) -> io::Result<AppendableJxlContainer> {
+    inspect_jxl_container(path, |_, _| Ok(()))
+}
+
+fn inspect_jxl_container(
+    path: &Path,
+    mut inspect: impl FnMut([u8; 4], JxlBoxSpan) -> io::Result<()>,
+) -> io::Result<AppendableJxlContainer> {
     let total_size = std::fs::metadata(path)?.len();
     let mut file = std::fs::File::open(path)?;
     let mut magic = [0_u8; 12];
@@ -1574,13 +2056,24 @@ fn validate_appendable_jxl_container(path: &Path) -> io::Result<AppendableJxlCon
                 format!("invalid JXL box boundary in {}", path.display()),
             ));
         }
+        let compressed = header[4..8] == *b"brob";
+        let mut kind = [header[4], header[5], header[6], header[7]];
+        if compressed {
+            if box_size - header_size < 4 {
+                return Err(io::Error::other("Truncated JXL compressed box type"));
+            }
+            file.read_exact(&mut kind)?;
+        }
+        let prefix = header_size + if compressed { 4 } else { 0 };
         let span = JxlBoxSpan {
             box_offset: offset,
             box_size,
-            payload_offset: offset + header_size,
-            payload_size: box_size - header_size,
+            payload_offset: offset + prefix,
+            payload_size: box_size - prefix,
+            compressed,
         };
-        if header[4..8] == *b"xml " {
+        inspect(kind, span)?;
+        if kind == *b"xml " {
             xml_box_count = xml_box_count
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("JXL XML box counter overflow"))?;
@@ -1677,6 +2170,108 @@ pub(crate) fn append_gain_map_to_jxl(dst: &Path, bundle: &[u8]) -> io::Result<()
     crate::io_utils::sync_committed_file_and_parent(dst)
 }
 
+// A brob-wrapped XML packet is the same carrier as plain XML. Never rewrite its JBRD-owned bytes.
+fn jxl_xml_hash(path: &Path, packet: JxlBoxSpan) -> io::Result<String> {
+    if !packet.compressed {
+        return blake3_file_span(path, packet.payload_offset, packet.payload_size);
+    }
+    let mut hasher = blake3::Hasher::new();
+    read_compressed_xml(path, packet, XMP_OVERLAY_MAX_BYTES, |chunk| {
+        hasher.update(chunk);
+    })?;
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+fn read_compressed_xml(
+    path: &Path,
+    packet: JxlBoxSpan,
+    limit: u64,
+    mut consume: impl FnMut(&[u8]),
+) -> io::Result<()> {
+    use brotli_decompressor::{BrotliDecompressStream, BrotliResult, BrotliState, StandardAlloc};
+    let mut file = crate::io_utils::open_regular_nofollow(path)?;
+    file.seek(SeekFrom::Start(packet.payload_offset))?;
+    let mut input = file.take(packet.payload_size);
+    let mut state = BrotliState::new_strict(StandardAlloc {}, StandardAlloc {}, StandardAlloc {});
+    let (mut buffer, mut decoded) = ([0u8; 16384], [0u8; 16384]);
+    let (mut available, mut offset, mut total) = (0, 0, 0);
+    loop {
+        if available == 0 && input.limit() > 0 {
+            available = input.read(&mut buffer)?;
+            if available == 0 {
+                return Err(io::Error::other("Truncated JXL compressed XMP payload"));
+            }
+            offset = 0;
+        }
+        let mut capacity = decoded.len();
+        let mut written = 0;
+        let result = BrotliDecompressStream(
+            &mut available,
+            &mut offset,
+            &buffer,
+            &mut capacity,
+            &mut written,
+            &mut decoded,
+            &mut total,
+            &mut state,
+        );
+        if total as u64 > limit {
+            return Err(io::Error::other(
+                "Decoded JXL XMP exceeds the archive safety limit",
+            ));
+        }
+        consume(&decoded[..written]);
+        match result {
+            BrotliResult::ResultSuccess if available == 0 && input.limit() == 0 => return Ok(()),
+            BrotliResult::NeedsMoreInput if input.limit() > 0 => {}
+            BrotliResult::NeedsMoreOutput if written > 0 => {}
+            _ => return Err(io::Error::other("Invalid or incomplete compressed JXL XMP")),
+        }
+    }
+}
+
+// An earlier packet can still bind the original, even when a later overlay
+// supplies the XMP normally shown by readers. Check before stage creation.
+fn validate_jxl_rewrite(path: &Path) -> io::Result<AppendableJxlContainer> {
+    let mut remaining = XMP_OVERLAY_MAX_BYTES;
+    let mut packets = 0;
+    inspect_jxl_container(path, |kind, span| {
+        if kind == *b"jumb" {
+            return Err(io::Error::other("JXL JUMBF data. Original retained"));
+        }
+        if kind != *b"xml " {
+            return Ok(());
+        }
+        packets += 1;
+        if packets > JXL_APPEND_MAX_XML_BOXES || span.payload_size > XMP_OVERLAY_MAX_BYTES {
+            return Err(io::Error::other("JXL XMP exceeds the inspection budget"));
+        }
+        let mut xml = Vec::new();
+        if span.compressed {
+            read_compressed_xml(path, span, remaining, |chunk| xml.extend_from_slice(chunk))?;
+        } else {
+            if span.payload_size > remaining {
+                return Err(io::Error::other("JXL XMP exceeds the inspection budget"));
+            }
+            let mut file = crate::io_utils::open_regular_nofollow(path)?;
+            file.seek(SeekFrom::Start(span.payload_offset))?;
+            if file.take(span.payload_size).read_to_end(&mut xml)? as u64 != span.payload_size {
+                return Err(io::Error::other("Truncated JXL XML packet"));
+            }
+        }
+        remaining -= xml.len() as u64;
+        if xmp_references_manifest(&xml) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                crate::UnifiedError::analysis_error(
+                    "JXL XMP refers to provenance. Original and sidecar retained",
+                ),
+            ));
+        }
+        Ok(())
+    })
+}
+
 fn jxl_last_xml_payload_matches(
     path: &Path,
     container: &AppendableJxlContainer,
@@ -1686,6 +2281,9 @@ fn jxl_last_xml_payload_matches(
     let Some(last_xml) = container.last_xml else {
         return Ok(false);
     };
+    if last_xml.compressed {
+        return Ok(jxl_xml_hash(path, last_xml)? == blake3_open_file_hash(xmp)?);
+    }
     if last_xml.payload_size != payload_size {
         return Ok(false);
     }
@@ -1723,45 +2321,6 @@ pub(crate) fn validate_xmp_preview_document(
     validate_xmp_document_with(file, path, true)
 }
 
-fn validate_xmp_preview_event(
-    event: &quick_xml::events::Event<'_>,
-    depth: usize,
-) -> Result<(), &'static str> {
-    use quick_xml::events::Event;
-    match event {
-        Event::Start(element) | Event::Empty(element) => {
-            for attribute in element.attributes() {
-                let attribute = attribute.map_err(|_| "invalid or duplicate XML attribute")?;
-                if attribute.value.contains('<')
-                    || quick_xml::escape::unescape(&attribute.value).is_err()
-                {
-                    return Err("invalid XML attribute value");
-                }
-            }
-        }
-        Event::Text(text) => {
-            if (depth == 0
-                && !text
-                    .bytes()
-                    .all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n')))
-                || text.contains("]]>")
-            {
-                return Err("invalid XML character data");
-            }
-        }
-        Event::CData(_) if depth == 0 => return Err("CDATA outside the XML root"),
-        Event::GeneralRef(reference)
-            if (depth == 0
-                || !(matches!(reference.resolve_char_ref(), Ok(Some(_)))
-                    || quick_xml::escape::resolve_xml_entity(reference.as_ref()).is_some())) =>
-        {
-            return Err("invalid or undefined XML entity reference");
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
 fn validate_xmp_document_with(
     file: &mut std::fs::File,
     path: &Path,
@@ -1772,6 +2331,12 @@ fn validate_xmp_document_with(
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("refusing empty XMP sidecar {}", path.display()),
+        ));
+    }
+    if preview && payload_size > MAX_XMP_PREVIEW_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            "XMP exceeds the preview byte budget",
         ));
     }
     if payload_size > XMP_OVERLAY_MAX_BYTES {
@@ -1785,24 +2350,66 @@ fn validate_xmp_document_with(
         ));
     }
 
-    let mut reader =
-        quick_xml::Reader::from_reader(BufReader::new((&mut *file).take(payload_size)));
-    reader.config_mut().check_comments = preview;
+    let mut input = BufReader::new((&mut *file).take(payload_size));
+    if preview {
+        xmp_preview::validate(&mut input, path)?;
+    } else {
+        validate_xmp_events(&mut input, path, None)?;
+    }
+    if input.into_inner().limit() != 0 || file.metadata()?.len() != payload_size {
+        return Err(io::Error::other(format!(
+            "XMP sidecar changed while validating XML: {}",
+            path.display()
+        )));
+    }
+    file.seek(SeekFrom::Start(0))?;
+    Ok(payload_size)
+}
+
+fn validate_xmp_events(
+    input: impl std::io::BufRead,
+    path: &Path,
+    preview: Option<xmp_preview::Encoding>,
+) -> io::Result<()> {
+    visit_xmp_elements(input, path, preview, |_, _| Ok(()))
+}
+
+fn visit_xmp_elements<R: std::io::BufRead>(
+    input: R,
+    path: &Path,
+    preview: Option<xmp_preview::Encoding>,
+    mut visit: impl FnMut(
+        &quick_xml::reader::NsReader<R>,
+        &quick_xml::events::BytesStart<'_>,
+    ) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut reader = quick_xml::reader::NsReader::from_reader(input);
+    reader.config_mut().check_comments = preview.is_some();
+    let mut version = quick_xml::XmlVersion::Implicit1_0;
     let mut buffer = Vec::new();
     let mut depth = 0_usize;
     let mut roots = 0_usize;
     let mut event_count = 0_usize;
     loop {
         let event = reader.read_event_into(&mut buffer);
-        if preview && let Ok(event) = &event {
-            validate_xmp_preview_event(event, depth).map_err(|reason| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{}: {reason}", path.display()),
-                )
-            })?;
+        if let (Some(encoding), Ok(event)) = (preview, &event) {
+            xmp_preview::validate_event(event, depth, event_count, encoding, &mut version)?;
+        }
+        if let Ok(quick_xml::events::Event::Start(el) | quick_xml::events::Event::Empty(el)) =
+            &event
+        {
+            visit(&reader, el)?;
         }
         match event {
+            Ok(
+                quick_xml::events::Event::Start(ref element)
+                | quick_xml::events::Event::Empty(ref element),
+            ) if preview.is_none() && xmp_preview::declares_provenance(&reader, element) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "XMP provenance may bind external credentials. Original and sidecar retained",
+                ));
+            }
             Ok(quick_xml::events::Event::Start(_)) => {
                 if depth >= XMP_OVERLAY_MAX_DEPTH {
                     return Err(io::Error::new(
@@ -1859,13 +2466,6 @@ fn validate_xmp_document_with(
         }
         buffer.clear();
     }
-    let unread = reader.into_inner().into_inner().limit();
-    if unread != 0 || file.metadata()?.len() != payload_size {
-        return Err(io::Error::other(format!(
-            "XMP sidecar changed while validating XML: {}",
-            path.display()
-        )));
-    }
     if roots != 1 || depth != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1875,11 +2475,11 @@ fn validate_xmp_document_with(
             ),
         ));
     }
-    file.seek(SeekFrom::Start(0))?;
-    Ok(payload_size)
+    Ok(())
 }
 
-/// Validate that a sidecar is one non-empty, balanced XML document.
+/// Check a sidecar before merge or cleanup. A reference to an external
+/// provenance record requires independent custody of the original files.
 ///
 /// # Errors
 /// Returns an error for non-files, empty payloads, malformed XML, or I/O
@@ -1897,6 +2497,108 @@ pub fn validate_xmp_sidecar(path: &Path) -> io::Result<()> {
     }
     let mut file = std::fs::File::open(path)?;
     validate_xmp_document(&mut file, path).map(|_| ())
+}
+
+/// Only a complete packet in the verified media can replace a separate source XMP.
+/// Callers bind the media to the verified delivery and recheck both files before removal.
+///
+/// # Errors
+/// Returns an error if the embedded packet cannot be read or verified.
+pub fn has_exact_embedded_xmp(
+    output: &Path,
+    packet: &crate::pipeline::verification::FinalInputObservation,
+) -> io::Result<bool> {
+    use crate::format_detect::FormatKind;
+    let length = packet.metadata().len();
+    if length == 0 {
+        return Ok(false);
+    }
+    match crate::format_detect::detect_regular_file_format(output).map_err(io::Error::other)? {
+        FormatKind::Jxl => {
+            verify_jxl_xmp_sidecar_custody(packet.path(), output)?;
+            Ok(true)
+        }
+        FormatKind::Gif => gif_xmp::has_exact_packet(output, packet),
+        kind => packet_digest_matches(output, kind, packet.blake3(), Some(length)),
+    }
+}
+
+/// Read-only historical evidence for an archived output and a missing sidecar.
+/// This check cannot authorize removal of a current sidecar.
+///
+/// # Errors
+/// Returns an error when the output changed or the packet cannot be verified.
+pub fn archive_xmp_matches(
+    output: &Path,
+    output_digest: &str,
+    expected_packet_digest: &str,
+) -> io::Result<bool> {
+    use crate::format_detect::FormatKind;
+    if expected_packet_digest == blake3::hash(b"").to_hex().as_str() {
+        return Ok(false);
+    }
+    let before = jxl_file_identity(output)?;
+    let matches =
+        match crate::format_detect::detect_regular_file_format(output).map_err(io::Error::other)? {
+            FormatKind::Jxl => {
+                verify_jxl_xmp_digest_custody(output, output_digest, expected_packet_digest)?;
+                return Ok(true);
+            }
+            FormatKind::Gif => gif_xmp::has_packet_digest(output, expected_packet_digest)?,
+            kind => packet_digest_matches(output, kind, expected_packet_digest, None)?,
+        };
+    Ok(matches
+        && blake3_file_hash(output)? == output_digest
+        && jxl_file_identity(output)? == before)
+}
+
+fn packet_digest_matches(
+    output: &Path,
+    kind: crate::format_detect::FormatKind,
+    digest: &str,
+    length: Option<u64>,
+) -> io::Result<bool> {
+    use crate::format_detect::FormatKind;
+    match kind {
+        FormatKind::Mov | FormatKind::Mp4 => mov_xmp::has_exact_packet(output, digest, length),
+        FormatKind::WebP => {
+            let mut data = Vec::new();
+            crate::io_utils::open_regular_nofollow(output)?.read_to_end(&mut data)?;
+            crate::image_formats::webp::has_exact_xmp(&data, digest).map_err(io::Error::other)
+        }
+        FormatKind::Avif
+        | FormatKind::Heic
+        | FormatKind::Heif
+        | FormatKind::Psd
+        | FormatKind::Jpeg
+        | FormatKind::Png
+        | FormatKind::Tiff
+            if length.is_none_or(|len| len <= MAX_XMP_PREVIEW_BYTES) =>
+        {
+            // Read one primary packet. Concatenating duplicate tags could manufacture a match.
+            let mut command = crate::ExiftoolBuilder::new()
+                .arg("-b")
+                .arg("-XMP")
+                .input(output)
+                .build();
+            let bytes = read_binary_xmp(&mut command, MAX_XMP_PREVIEW_BYTES + 128)?;
+            // ExifTool wraps bare XML. Accept only this complete, reversible framing.
+            let matches = |data: &[u8]| {
+                let len = crate::numeric_cast::usize_to_u64(data.len());
+                len <= MAX_XMP_PREVIEW_BYTES
+                    && length.is_none_or(|expected| len == expected)
+                    && blake3::hash(data).to_hex().as_str() == digest
+            };
+            Ok(matches(&bytes)
+                || bytes
+                    .strip_prefix(
+                        "<?xpacket begin='\u{feff}' id='W5M0MpCehiHzreSzNTczkc9d'?>\n".as_bytes(),
+                    )
+                    .and_then(|data| data.strip_suffix(b"<?xpacket end='w'?>"))
+                    .is_some_and(matches))
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Prove that deleting this sidecar cannot discard a newer JXL XMP edit.
@@ -1918,7 +2620,10 @@ pub(crate) fn verify_jxl_xmp_sidecar_custody(xmp_path: &Path, dst: &Path) -> io:
 
 /// Recheck a recorded final JXL and the complete last XMP packet when the
 /// original sidecar is no longer present. This is not permission to delete media.
-pub(crate) fn verify_jxl_xmp_digest_custody(
+///
+/// # Errors
+/// Rejects missing, changed or unverifiable packets.
+pub fn verify_jxl_xmp_digest_custody(
     dst: &Path,
     expected_output: &str,
     expected_packet: &str,
@@ -1928,7 +2633,7 @@ pub(crate) fn verify_jxl_xmp_digest_custody(
     let packet = container.last_xml.ok_or_else(|| {
         io::Error::other("recorded JXL has no final XMP overlay; sidecar custody is unknown")
     })?;
-    if blake3_file_span(dst, packet.payload_offset, packet.payload_size)? != expected_packet
+    if jxl_xml_hash(dst, packet)? != expected_packet
         || blake3_file_hash(dst)? != expected_output
         || jxl_file_identity(dst)? != before
     {
@@ -1960,7 +2665,7 @@ pub(crate) fn append_effort_xmp_overlay(
 fn append_xmp_overlay(xmp_path: &Path, dst: &Path, effort_hash: Option<&str>) -> io::Result<bool> {
     let xmp_path = require_regular_sidecar(xmp_path.to_path_buf(), "XMP")?;
     let source_identity = jxl_file_identity(dst)?;
-    let container = validate_appendable_jxl_container(dst)?;
+    let container = validate_jxl_rewrite(dst)?;
     let mut xmp = std::fs::File::open(&xmp_path)?;
     let payload_size = validate_xmp_document(&mut xmp, &xmp_path)?;
     if jxl_last_xml_payload_matches(dst, &container, &mut xmp, payload_size)? {
@@ -1968,7 +2673,7 @@ fn append_xmp_overlay(xmp_path: &Path, dst: &Path, effort_hash: Option<&str>) ->
             let packet = container
                 .last_xml
                 .ok_or_else(|| io::Error::other("Missing XMP overlay"))?;
-            if blake3_file_span(dst, packet.payload_offset, packet.payload_size)? != expected {
+            if jxl_xml_hash(dst, packet)? != expected {
                 return Err(io::Error::other(
                     "Existing XMP overlay differs from the search packet",
                 ));
@@ -1990,7 +2695,7 @@ fn append_xmp_overlay(xmp_path: &Path, dst: &Path, effort_hash: Option<&str>) ->
     let original_jbrd_hash = jxl_box_hash(dst, container.jbrd)?;
     let original_xmp_hash = container
         .last_xml
-        .map(|span| blake3_file_span(dst, span.payload_offset, span.payload_size))
+        .map(|span| jxl_xml_hash(dst, span))
         .transpose()?;
     // Hash the already-open descriptor rather than reopening the path. If a
     // sidecar is concurrently replaced, the audit hash still describes the
@@ -2245,55 +2950,23 @@ fn require_regular_sidecar(path: PathBuf, label: &str) -> io::Result<PathBuf> {
 /// # Errors
 /// Returns an error for ambiguous/non-regular matches or incomplete discovery.
 pub fn find_aae_sidecar(src: &Path) -> io::Result<Option<PathBuf>> {
-    let parent = crate::media_conversion_gate::path_parent_or_dot(src);
-    let stem_lower = aae_source_stem(src)?;
-    let mut matches = Vec::new();
-    for entry in std::fs::read_dir(parent).map_err(|e| {
-        crate::media_conversion_gate::delivery_metadata_path_audit(
-            "delivery_metadata_sidecar",
-            parent,
-            format!(
-                "Metadata Audit: Failed to scan source parent for AAE sidecars {}: {e}",
-                parent.display()
-            ),
-        );
-        io::Error::new(
-            e.kind(),
-            format!(
-                "failed to scan source parent for AAE sidecars {}: {e}",
-                parent.display()
-            ),
-        )
-    })? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.file_name() != src.file_name()
-            && aae_candidate_key(&path).is_some_and(|candidate| candidate == stem_lower)
-        {
-            matches.push(path);
-        }
-    }
-    matches.sort_by_key(|path| path.file_name().map(std::ffi::OsStr::to_ascii_lowercase));
-    if matches.len() > 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "ambiguous AAE sidecars for {}; originals retained",
-                src.display()
-            ),
-        ));
-    }
-    if let Some(path) = matches.into_iter().next() {
-        require_regular_sidecar(path, "AAE").map(Some)
+    scan_adjacent_sidecars(src, false, true)?.aae
+}
+
+pub(crate) fn sidecar_key(value: &str) -> String {
+    use unicode_normalization::UnicodeNormalization as _;
+    let lower = value.to_lowercase();
+    if lower.is_ascii() {
+        lower
     } else {
-        Ok(None)
+        lower.nfc().collect()
     }
 }
 
 fn aae_source_stem(src: &Path) -> io::Result<String> {
     src.file_stem()
         .and_then(|value| value.to_str())
-        .map(str::to_lowercase)
+        .map(sidecar_key)
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -2302,12 +2975,12 @@ fn aae_source_stem(src: &Path) -> io::Result<String> {
         })
 }
 
-fn aae_candidate_key(path: &Path) -> Option<String> {
+pub(crate) fn aae_candidate_key(path: &Path) -> Option<String> {
     path.extension()
         .filter(|ext| ext.eq_ignore_ascii_case("aae"))
         .and_then(|_| path.file_stem())
         .and_then(|stem| stem.to_str())
-        .map(str::to_lowercase)
+        .map(sidecar_key)
 }
 
 /// Compute where an AAE sidecar belongs after conversion.
@@ -2353,39 +3026,109 @@ pub fn verify_aae_sidecar_copy(source: &Path, destination: &Path) -> io::Result<
             "AAE companion bytes differ",
         ));
     }
+    #[cfg(windows)]
+    if !matching_aae_streams(source.path(), destination.path())? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "AAE companion data streams differ",
+        ));
+    }
     source.verify_unchanged()?;
     destination.verify_unchanged()
 }
 
-fn regular_files_have_same_contents(left: &Path, right: &Path) -> io::Result<bool> {
-    let left_metadata = std::fs::symlink_metadata(left)?;
+#[cfg(windows)]
+fn matching_aae_streams(left: &Path, right: &Path) -> io::Result<bool> {
+    Ok(windows_streams::signature(left)? == windows_streams::signature(right)?)
+}
+
+fn matches_observed_aae(
+    source: &crate::pipeline::verification::FinalInputObservation,
+    right: &Path,
+) -> io::Result<bool> {
     let right_metadata = std::fs::symlink_metadata(right)?;
-    if !left_metadata.is_file()
-        || left_metadata.file_type().is_symlink()
-        || !right_metadata.is_file()
-        || right_metadata.file_type().is_symlink()
-        || left_metadata.len() != right_metadata.len()
+    if !right_metadata.is_file() || source.metadata().len() != right_metadata.len() {
+        return Ok(false);
+    }
+    if crate::pipeline::verification::FinalInputObservation::capture(right)?.blake3()
+        != source.blake3()
     {
         return Ok(false);
     }
+    #[cfg(windows)]
+    if !matching_aae_streams(source.path(), right)? {
+        return Ok(false);
+    }
+    Ok(true)
+}
 
-    let mut left = BufReader::new(std::fs::File::open(left)?);
-    let mut right = BufReader::new(std::fs::File::open(right)?);
-    let mut left_buffer = [0_u8; 16 * 1024];
-    let mut right_buffer = [0_u8; 16 * 1024];
-    loop {
-        let left_read = left.read(&mut left_buffer)?;
-        let right_read = right.read(&mut right_buffer)?;
-        if left_read != right_read {
-            return Ok(false);
-        }
-        if left_buffer[..left_read] != right_buffer[..left_read] {
-            return Ok(false);
-        }
-        if left_read == 0 {
-            return Ok(true);
+/// Copy an observed regular file and its native filesystem metadata into a staging file.
+/// The source is opened without following its leaf link and checked against the observation.
+pub fn copy_observed_file_to_stage(
+    source: &crate::pipeline::verification::FinalInputObservation,
+    staged: &mut tempfile::NamedTempFile,
+) -> io::Result<()> {
+    #[cfg(unix)]
+    let reader = crate::io_utils::open_regular_input_leaf(source.path())?;
+    #[cfg(unix)]
+    source.verify_open_file(&reader)?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: both handles are owned regular files. A null state uses copyfile's default state.
+        let result = unsafe {
+            libc::fcopyfile(
+                reader.as_raw_fd(),
+                staged.as_file().as_raw_fd(),
+                std::ptr::null_mut(),
+                libc::COPYFILE_DATA | libc::COPYFILE_METADATA,
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
         }
     }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use xattr::FileExt;
+        io::copy(&mut &reader, staged.as_file_mut())?;
+        match reader.list_xattr() {
+            Ok(names) => {
+                for name in names {
+                    if let Some(value) = reader.get_xattr(&name)? {
+                        staged.as_file().set_xattr(&name, &value)?;
+                    }
+                }
+            }
+            Err(e) if delivery_policy::is_xattr_api_absence(&e) => {}
+            Err(e) => return Err(e),
+        }
+        staged
+            .as_file()
+            .set_permissions(reader.metadata()?.permissions())?;
+        staged
+            .as_file()
+            .set_modified(reader.metadata()?.modified()?)?;
+    }
+    #[cfg(not(unix))]
+    {
+        #[cfg(windows)]
+        let _read_lease = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Retain native stream copying while excluding replacement and writes to this source.
+            const FILE_SHARE_READ: u32 = 1;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            let handle = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(source.path())?;
+            source.verify_open_file(&handle)?;
+            handle
+        };
+        std::fs::copy(source.path(), staged.path())?;
+    }
+    Ok(())
 }
 
 /// Copy an Apple AAE sidecar beside a converted asset.
@@ -2394,9 +3137,39 @@ fn regular_files_have_same_contents(left: &Path, right: &Path) -> io::Result<boo
 /// Returns an error when sidecar discovery, copy, or metadata reapplication
 /// fails.
 pub fn handle_aae_sidecar(input: &Path, output: &Path) -> io::Result<AaeSidecarAction> {
-    let Some(aae) = find_aae_sidecar(input)? else {
+    handle_aae_sidecar_with_proof(input, output, None)
+}
+
+/// Publish the uniquely selected adjacent adjustment. A publication replay can
+/// require the same source path and complete digest that it admitted.
+///
+/// # Errors
+/// Rejects changed source selection, copy contents and destination collisions.
+pub fn handle_aae_sidecar_with_proof(
+    input: &Path,
+    output: &Path,
+    expected: Option<(&Path, &str)>,
+) -> io::Result<AaeSidecarAction> {
+    let selected = find_aae_sidecar(input)?;
+    if let Some((path, _)) = expected
+        && selected
+            .as_ref()
+            .is_none_or(|current| current.as_os_str() != path.as_os_str())
+    {
+        return Err(io::Error::other(
+            "admitted AAE selection changed before publication",
+        ));
+    }
+    let Some(aae) = selected else {
         return Ok(AaeSidecarAction::Missing);
     };
+    let observation = crate::pipeline::verification::FinalInputObservation::capture(&aae)?;
+    if expected.is_some_and(|(_, digest)| digest != observation.blake3()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "AAE differs from its admitted digest",
+        ));
+    }
     {
         let destination = aae_sidecar_destination(&aae, output)?;
         if destination == aae {
@@ -2406,7 +3179,8 @@ pub fn handle_aae_sidecar(input: &Path, output: &Path) -> io::Result<AaeSidecarA
             });
         }
         match std::fs::symlink_metadata(&destination) {
-            Ok(_) if regular_files_have_same_contents(&aae, &destination)? => {
+            Ok(_) if matches_observed_aae(&observation, &destination)? => {
+                observation.verify_unchanged()?;
                 return Ok(AaeSidecarAction::AlreadyAdjacent {
                     source: aae,
                     destination,
@@ -2452,13 +3226,13 @@ pub fn handle_aae_sidecar(input: &Path, output: &Path) -> io::Result<AaeSidecarA
             ));
         }
         let parent = crate::media_conversion_gate::path_parent_or_dot(&destination);
-        let staged = crate::media_conversion_gate::delivery_named_tempfile_in_parent_or_err(
+        let mut staged = crate::media_conversion_gate::delivery_named_tempfile_in_parent_or_err(
             "aae_sidecar",
             parent,
             ".mfb-aae-",
             ".tmp",
         )?;
-        std::fs::copy(&aae, staged.path()).map_err(|e| {
+        copy_observed_file_to_stage(&observation, &mut staged).map_err(|e| {
             crate::media_conversion_gate::delivery_api_path_fallback_audit(
                 "aae_migrate_failed",
                 &destination,
@@ -2503,10 +3277,16 @@ pub fn handle_aae_sidecar(input: &Path, output: &Path) -> io::Result<AaeSidecarA
                 ),
             ));
         }
+        crate::pipeline::verification::verify_regular_file_blake3(
+            staged.path(),
+            observation.blake3(),
+        )?;
+        observation.verify_unchanged()?;
         if let Err(error) = staged.persist_noclobber(&destination) {
             if error.error.kind() == io::ErrorKind::AlreadyExists
-                && regular_files_have_same_contents(&aae, &destination)?
+                && matches_observed_aae(&observation, &destination)?
             {
+                observation.verify_unchanged()?;
                 return Ok(AaeSidecarAction::AlreadyAdjacent {
                     source: aae,
                     destination,
@@ -2565,7 +3345,7 @@ pub fn preserve_directory(src_dir: &Path, dst_dir: &Path) -> io::Result<()> {
     for (src_path, _) in &directories {
         let relative = src_path.strip_prefix(src_dir).map_err(io::Error::other)?;
         let target = dst_dir.join(relative);
-        match std::fs::symlink_metadata(&target) {
+        match inspected_directory_metadata(&target) {
             Ok(_) => {
                 require_existing_directory(&target, "destination mirror")?;
             }
@@ -2599,6 +3379,8 @@ fn apply_existing_directory_metadata(
         let dst_path = dst_dir.join(rel_path);
         require_existing_directory(src_path, "source mirror")?;
         let observed = require_existing_directory(&dst_path, "destination mirror")?;
+        #[cfg(windows)]
+        let destination = windows_streams::directory_for_times(&dst_path, &observed)?;
         #[cfg(unix)]
         let destination = {
             let file =
@@ -2622,13 +3404,15 @@ fn apply_existing_directory_metadata(
         }
         #[cfg(unix)]
         let copied = copy_dir_xattrs_to_handle(src_path, &dst_path, &destination);
-        #[cfg(not(unix))]
-        let copied = copy_xattrs_with_policy(src_path, &dst_path, should_preserve_xattr);
+        #[cfg(windows)]
+        let copied = copy_preservable_xattrs(src_path, &dst_path);
         if let Err(error) = copied {
             failures.push(format!(
                 "failed to preserve directory xattrs on {}: {error}",
                 dst_path.display()
             ));
+            #[cfg(windows)]
+            continue;
         }
 
         #[cfg(unix)]
@@ -2692,12 +3476,14 @@ fn apply_existing_directory_metadata(
 
         let atime = metadata.accessed()?;
         let mtime = metadata.modified()?;
-        if let Err(e) = std::fs::set_times(
-            &dst_path,
-            std::fs::FileTimes::new()
-                .set_accessed(atime)
-                .set_modified(mtime),
-        ) {
+        let times = std::fs::FileTimes::new()
+            .set_accessed(atime)
+            .set_modified(mtime);
+        #[cfg(windows)]
+        let restored = destination.set_times(times);
+        #[cfg(not(windows))]
+        let restored = std::fs::set_times(&dst_path, times);
+        if let Err(e) = restored {
             crate::media_conversion_gate::delivery_metadata_path_audit(
                 "delivery_metadata_timestamp",
                 &dst_path,
@@ -2806,7 +3592,20 @@ fn apply_existing_directory_metadata(
             ));
         }
         let verify = (|| -> io::Result<()> {
+            // Reading the named streams can update the directory's access time.
+            #[cfg(windows)]
+            if destination.metadata()?.accessed()? != atime {
+                destination.set_times(std::fs::FileTimes::new().set_accessed(atime))?;
+            }
             let actual = require_existing_directory(&dst_path, "verified destination mirror")?;
+            #[cfg(windows)]
+            if crate::io_utils::windows_file_identity(&observed)?
+                != crate::io_utils::windows_file_identity(&actual)?
+            {
+                return Err(io::Error::other(
+                    "directory changed during stream preservation",
+                ));
+            }
             #[cfg(unix)]
             crate::io_utils::check_open_file_identity(&observed, &actual)?;
             if actual.accessed()? != atime || actual.modified()? != mtime {
@@ -2893,6 +3692,36 @@ pub fn preserve_directory_with_log(base_dir: &Path, output_dir: &Path) -> io::Re
 /// # Errors
 pub type DirectoryTimestampsMap =
     std::collections::HashMap<std::path::PathBuf, (filetime::FileTime, filetime::FileTime)>;
+
+/// Snapshot only ancestors of selected inputs, including the source root.
+/// # Errors
+/// Rejects paths outside the input tree and linked or missing directories.
+pub fn save_delivery_ancestors<'a>(
+    root: &Path,
+    files: impl IntoIterator<Item = &'a Path>,
+) -> io::Result<DirectoryTimestampsMap> {
+    let mut saved = DirectoryTimestampsMap::new();
+    for file in files {
+        let relative = file.strip_prefix(root).map_err(io::Error::other)?;
+        crate::pipeline::verification::validate_no_symlink_components(root, relative)
+            .map_err(io::Error::other)?;
+        for parent in relative.ancestors().skip(1) {
+            let path = root.join(parent);
+            if saved.contains_key(&path) {
+                break;
+            }
+            let meta = require_existing_directory(&path, "delivery ancestor")?;
+            saved.insert(
+                path,
+                (
+                    filetime::FileTime::from_system_time(meta.accessed()?),
+                    filetime::FileTime::from_system_time(meta.modified()?),
+                ),
+            );
+        }
+    }
+    Ok(saved)
+}
 
 /// Returns an `io::Result` if saving fails.
 pub fn save_directory_timestamps(dir: &Path) -> io::Result<DirectoryTimestampsMap> {
@@ -3448,6 +4277,7 @@ where
 }
 
 /// Copy every xattr for which `should_copy` returns true.
+#[cfg(unix)]
 fn copy_xattrs_with_policy(
     src: &Path,
     dst: &Path,
@@ -3458,6 +4288,7 @@ fn copy_xattrs_with_policy(
     })
 }
 
+#[cfg(unix)]
 fn copy_xattrs_using(
     src: &Path,
     dst: &Path,
@@ -3554,7 +4385,8 @@ fn copy_dir_xattrs_to_handle(
     })
 }
 
-/// All non-skipped xattrs (Linux/Windows and macOS fallback).
+/// All non-skipped Unix xattrs, including the macOS fallback.
+#[cfg(unix)]
 fn copy_preservable_xattrs(src: &Path, dst: &Path) -> io::Result<()> {
     copy_xattrs_with_policy(src, dst, should_preserve_xattr)
 }
@@ -3568,73 +4400,106 @@ fn copy_supplemental_xattrs(src: &Path, dst: &Path) -> io::Result<()> {
     })
 }
 
-/// Fallback: try exiv2 to merge XMP into the destination (exiv2 -i expects
-/// sidecar named \\<stem\\>.xmp beside image). Returns true if exiv2 merge
-/// succeeded. No fake success; only when exiv2 actually succeeds do we return
-/// true.
-fn try_merge_xmp_exiv2(xmp_path: &Path, dst: &Path) -> bool {
-    let Some(parent) = dst.parent() else {
-        return false;
-    };
-    let Some(stem_raw) = dst.file_stem() else {
-        return false;
-    };
-    let stem = stem_raw.to_string_lossy();
-    let sidecar_for_exiv2 = parent.join(format!("{stem}.xmp"));
-    if sidecar_for_exiv2 == *xmp_path {
-        return false;
-    }
-    if let Err(e) = std::fs::copy(xmp_path, &sidecar_for_exiv2) {
-        crate::media_conversion_gate::delivery_metadata_path_audit(
-            "delivery_metadata_xmp",
-            dst,
-            format!(
-                "Failed to prepare temporary XMP sidecar for exiv2 fallback (xmp={}, dst={}): {}",
-                xmp_path.display(),
-                dst.display(),
-                e
-            ),
-        );
-        return false;
-    }
-    let out = crate::tool_builders::Exiv2Builder::new()
-        .arg("-ix")
-        .input(dst)
-        .build()
-        .output();
-    let ok = match &out {
-        Ok(out) if out.status.success() => true,
-        Ok(out) => {
-            crate::media_conversion_gate::delivery_metadata_path_audit(
-                "delivery_metadata_xmp",
-                dst,
-                format!(
-                    "Metadata Audit: exiv2 returned non-zero exit code during XMP harvest for \
-                     {dst_display}: {stderr}",
-                    dst_display = dst.display(),
-                    stderr = String::from_utf8_lossy(&out.stderr).trim(),
-                ),
-            );
-            false
+// Diagnostic capture normalizes line endings. Keep binary evidence out of logs.
+fn read_binary_xmp(command: &mut std::process::Command, length: u64) -> io::Result<Vec<u8>> {
+    let (process, stdout) =
+        crate::process_runner::ManagedProcess::spawn_captured_binary_stdout(command)
+            .map_err(io::Error::other)?;
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.take(length + 1).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        });
+        let output = process
+            .wait_liveness_timeout(
+                std::time::Duration::from_secs(15),
+                std::time::Duration::from_secs(90),
+                "XMP packet",
+            )
+            .map_err(io::Error::other)?;
+        if !output.status.success() || !output.stderr.trim().is_empty() {
+            return Err(io::Error::other("XMP packet command failed"));
         }
-        Err(err) => {
-            crate::media_conversion_gate::delivery_metadata_path_audit(
-                "delivery_metadata_xmp",
-                dst,
-                format!(
-                    "Failed to launch exiv2 for XMP fallback (dst={}): {}",
-                    dst.display(),
-                    err
-                ),
-            );
-            false
+        reader
+            .join()
+            .map_err(|_| io::Error::other("XMP reader stopped"))?
+    })
+}
+
+// The conversion policy may legitimately allow editing some special media.
+// Refuse only a provenance reference or a packet we cannot inspect safely.
+// Avoid spawning a metadata reader on the ordinary image classification path.
+pub(crate) fn rewrite_references_manifest(
+    path: &Path,
+    format: crate::format_detect::FormatKind,
+) -> anyhow::Result<bool> {
+    use crate::format_detect::FormatKind;
+    match format {
+        FormatKind::Png => Ok(crate::image::png_validation::has_xmp_provenance(path)?),
+        FormatKind::Jxl => {
+            validate_jxl_rewrite(path)?;
+            Ok(false)
         }
+        FormatKind::Tiff if !crate::image_formats::tiff_family::contains_ifd_tag(path, 700)? => {
+            Ok(false)
+        }
+        FormatKind::Heic
+        | FormatKind::Heif
+        | FormatKind::Avif
+        | FormatKind::Jp2
+        | FormatKind::Tiff => {
+            let mut command = crate::ExiftoolBuilder::new()
+                .arg("-a")
+                .arg("-b")
+                .arg("-XMP")
+                .input(path)
+                .build();
+            let xml = read_binary_xmp(&mut command, MAX_XMP_PREVIEW_BYTES)?;
+            anyhow::ensure!(
+                xml.len() as u64 <= MAX_XMP_PREVIEW_BYTES,
+                "Embedded XMP exceeds the inspection budget"
+            );
+            Ok(xmp_references_manifest(&xml))
+        }
+        _ => Ok(false),
+    }
+}
+
+// Never borrow the destination's .xmp name, even for a temporary file.
+fn try_merge_xmp_exiv2(xmp_path: &Path, dst: &Path) -> io::Result<()> {
+    let mut packet = crate::io_utils::open_regular_nofollow(xmp_path)?;
+    let length = validate_xmp_preview_document(&mut packet, xmp_path)?;
+    let mut expected = Vec::new();
+    (&mut packet).take(length).read_to_end(&mut expected)?;
+    if crate::numeric_cast::usize_to_u64(expected.len()) != length {
+        return Err(io::Error::other("XMP changed during validation"));
+    }
+    let run = |arg: &str, input: Option<std::fs::File>| {
+        let mut command = crate::tool_builders::Exiv2Builder::new()
+            .arg(arg)
+            .input(dst)
+            .build();
+        if let Some(file) = input {
+            command.stdin(file);
+        }
+        read_binary_xmp(&mut command, length)
     };
-    crate::media_conversion_gate::delivery_remove_file_or_audit(
-        "metadata_exiv2_sidecar",
-        &sidecar_for_exiv2,
-    );
-    ok
+    let existing = run("-pX", None)?;
+    if existing == expected {
+        return Ok(());
+    }
+    if !existing.is_empty() {
+        return Err(io::Error::other(
+            "refusing to replace existing embedded XMP",
+        ));
+    }
+    packet.rewind()?;
+    run("-iX-", Some(packet))?;
+    if run("-pX", None)? != expected {
+        return Err(io::Error::other("embedded XMP differs from the sidecar"));
+    }
+    Ok(())
 }
 
 /// Returns whether Exiv2 may be used after the primary XMP merge failed.
@@ -3652,10 +4517,17 @@ fn exiv2_xmp_fallback_allowed(dst: &Path) -> io::Result<bool> {
             dst.display()
         ))
     })?;
-    Ok(!crate::xmp_merger::xmp_rewrite_requires_immutable_container(format))
+    Ok(
+        !crate::xmp_merger::xmp_rewrite_requires_immutable_container(format)
+            && crate::xmp_merger::protected_container_reason(dst, format)
+                .map_err(io::Error::other)?
+                .is_none()
+            && !rewrite_references_manifest(dst, format).map_err(io::Error::other)?,
+    )
 }
 
 fn merge_xmp_sidecar(src: &Path, dst: &Path) -> io::Result<bool> {
+    use crate::format_detect::FormatKind;
     let xmp_path = find_xmp_sidecar(src)?;
 
     if let Some(xmp) = xmp_path {
@@ -3680,6 +4552,19 @@ fn merge_xmp_sidecar(src: &Path, dst: &Path) -> io::Result<bool> {
             ));
         }
 
+        // Select the packet writer by the delivered container. A field copy
+        // through ExifTool cannot preserve the submitted XML byte for byte.
+        if matches!(
+            crate::format_detect::detect_regular_file_format(dst).map_err(io::Error::other)?,
+            FormatKind::Gif | FormatKind::Mov | FormatKind::Mp4
+        ) {
+            return crate::xmp_merger::merge_selected_xmp(src, dst, &xmp).map_err(|error| {
+                error
+                    .downcast::<io::Error>()
+                    .unwrap_or_else(io::Error::other)
+            });
+        }
+
         if crate::progress_mode::is_verbose_mode() {
             log_detail!(format!(
                 "Metadata Audit: XMP sidecar or embedded block discovered ({label}) at {xmp_path}",
@@ -3698,59 +4583,56 @@ fn merge_xmp_sidecar(src: &Path, dst: &Path) -> io::Result<bool> {
         let merger = crate::xmp_merger::XmpMerger::new(config);
 
         crate::progress_mode::xmp_merge_attempt();
-        match merger.merge_xmp(&xmp, dst) {
-            Ok(()) => {
-                crate::progress_mode::xmp_merge_success();
-                Ok(true)
+        let result = merger.merge_xmp(&xmp, dst).or_else(|e| -> io::Result<()> {
+            let err_str = e.to_string();
+            let fallback_allowed = exiv2_xmp_fallback_allowed(dst)?;
+            if !fallback_allowed {
+                // Preserve typed pre-write rejections for IMG and VID. Ordinary I/O
+                // failures still stop the batch, even for a protected destination.
+                if let Ok(error) = e.downcast::<io::Error>() {
+                    return Err(error);
+                }
+                return Err(io::Error::other(format!(
+                    "Failed to merge XMP sidecar {} into {}: {err_str}; refusing Exiv2 fallback because it cannot prove preservation of protected modern-container bytes and relationships",
+                    xmp.display(),
+                    dst.display()
+                )));
             }
-            Err(e) => {
-                let err_str = e.to_string();
-                let fallback_allowed = exiv2_xmp_fallback_allowed(dst)?;
-                if !fallback_allowed {
-                    crate::progress_mode::xmp_merge_failure(&err_str);
-                    return Err(io::Error::other(format!(
-                        "Failed to merge XMP sidecar {} into {}: {err_str}; refusing Exiv2 fallback because it cannot prove preservation of protected modern-container bytes and relationships",
-                        xmp.display(),
-                        dst.display()
-                    )));
-                }
-                let format_unsupported = err_str.to_lowercase().contains("format error in file");
-                if format_unsupported {
-                    crate::ui_stderr::line(
-                        crate::modern_ui::symbols::WARNING,
-                        crate::modern_ui::symbols::plain::WARNING,
-                        "XMP merge skipped (ExifTool does not support writing to this file format)",
-                    );
-                } else {
-                    crate::progress_mode::xmp_merge_failure(&err_str);
-                }
-                let fallback_ok = try_merge_xmp_exiv2(&xmp, dst);
-                if fallback_ok {
-                    crate::progress_mode::xmp_merge_success();
-                    crate::log_info!(
-                        crate::infra::static_logs::messages::LABEL_METADATA,
-                        crate::infra::static_logs::messages::MSG_METADATA_XMP_FALLBACK_SUCCESS
-                    );
-                    Ok(true)
-                } else if crate::progress_mode::has_log_file() && !format_unsupported {
+            let format_unsupported = err_str.to_lowercase().contains("format error in file");
+            if format_unsupported {
+                crate::ui_stderr::line(
+                    crate::modern_ui::symbols::WARNING,
+                    crate::modern_ui::symbols::plain::WARNING,
+                    "ExifTool cannot write XMP in this format; trying Exiv2",
+                );
+            } else {
+                tracing::warn!(error = %err_str, "ExifTool XMP merge failed; trying Exiv2");
+            }
+            let fallback = try_merge_xmp_exiv2(&xmp, dst);
+            if let Err(error) = fallback {
+                if crate::progress_mode::has_log_file() && !format_unsupported {
                     crate::log_info!(
                         crate::infra::static_logs::messages::LABEL_METADATA,
                         crate::infra::static_logs::messages::MSG_METADATA_XMP_FALLBACK_FAIL
                     );
-                    Err(io::Error::other(format!(
-                        "Failed to merge XMP sidecar {} into {}: {err_str}; exiv2 fallback failed",
-                        xmp.display(),
-                        dst.display()
-                    )))
-                } else {
-                    Err(io::Error::other(format!(
-                        "Failed to merge XMP sidecar {} into {}: {err_str}; exiv2 fallback failed",
-                        xmp.display(),
-                        dst.display()
-                    )))
                 }
+                Err(io::Error::other(format!(
+                    "Failed to merge XMP sidecar {} into {}: {err_str}; exiv2 fallback failed: {error}",
+                    xmp.display(),
+                    dst.display()
+                )))
+            } else {
+                crate::log_info!(
+                    crate::infra::static_logs::messages::LABEL_METADATA,
+                    crate::infra::static_logs::messages::MSG_METADATA_XMP_FALLBACK_SUCCESS
+                );
+                Ok(())
             }
-        }
+        });
+        result
+            .inspect(|()| crate::progress_mode::xmp_merge_success())
+            .inspect_err(|err| crate::progress_mode::xmp_merge_failure(&err.to_string()))
+            .map(|()| true)
     } else {
         Ok(false)
     }
@@ -3761,9 +4643,44 @@ fn xmp_candidate_matches_source(path: &Path, stem: &str, full_name: &str) -> boo
 }
 
 pub(crate) fn xmp_candidate_key(path: &Path) -> Option<String> {
+    companion_key(path, "xmp")
+}
+
+fn manifest_key(path: &Path) -> Option<String> {
+    companion_key(path, "c2pa")
+}
+
+#[derive(Debug)]
+struct DetachedManifest;
+
+impl std::fmt::Display for DetachedManifest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("An adjacent C2PA manifest may bind the original bytes. Keep the original and companions together")
+    }
+}
+
+impl std::error::Error for DetachedManifest {}
+
+fn external_manifest() -> io::Error {
+    io::Error::other(DetachedManifest)
+}
+
+// A refusal before conversion may be counted as one failed input. The same
+// discovery during publication or deletion must still stop the operation.
+pub(crate) fn preflight_sidecars(src: &Path) -> io::Result<AdjacentSidecars> {
+    find_xmp_and_aae(src).map_err(|err| match err.downcast::<DetachedManifest>() {
+        Ok(reason) => io::Error::new(
+            io::ErrorKind::InvalidData,
+            crate::UnifiedError::analysis_error(reason.to_string()),
+        ),
+        Err(other) => other,
+    })
+}
+
+fn companion_key(path: &Path, extension: &str) -> Option<String> {
     if !path
         .extension()
-        .is_some_and(|value| value.eq_ignore_ascii_case("xmp"))
+        .is_some_and(|value| value.eq_ignore_ascii_case(extension))
     {
         return None;
     }
@@ -3772,31 +4689,21 @@ pub(crate) fn xmp_candidate_key(path: &Path) -> Option<String> {
         // replacing invalid bytes with a visible Unicode character.
         return None;
     };
-    Some(candidate_stem.to_lowercase())
+    Some(sidecar_key(candidate_stem))
 }
 
 pub(crate) fn xmp_source_names(src: &Path) -> io::Result<(String, String)> {
-    let stem = src
-        .file_stem()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "XMP source has no supported file stem",
-            )
-        })?
-        .to_lowercase();
-    let full_name = src
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "XMP source has no supported file name",
-            )
-        })?
-        .to_lowercase();
-    Ok((stem, full_name))
+    let key = |name: Option<&std::ffi::OsStr>| {
+        name.and_then(|value| value.to_str())
+            .map(sidecar_key)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "XMP source has no supported file name",
+                )
+            })
+    };
+    Ok((key(src.file_stem())?, key(src.file_name())?))
 }
 
 /// Find a unique adjacent XMP candidate using supported stem or compound names.
@@ -3806,36 +4713,192 @@ pub(crate) fn xmp_source_names(src: &Path) -> io::Result<(String, String)> {
 /// Refuses ambiguous matches, non-regular sidecars and incomplete directory reads.
 /// A failed discovery must never be interpreted as proof that no sidecar exists.
 pub fn find_xmp_sidecar(src: &Path) -> io::Result<Option<PathBuf>> {
+    scan_adjacent_sidecars(src, true, false)?.xmp
+}
+
+#[derive(Default, PartialEq, Eq)]
+pub struct AdjacentSidecars {
+    pub xmp: Option<PathBuf>,
+    pub aae: Option<PathBuf>,
+}
+
+pub struct AdjacentSidecarObservations {
+    pub xmp: io::Result<Option<PathBuf>>,
+    pub aae: io::Result<Option<PathBuf>>,
+}
+
+/// Observe both namespaces in one read, retaining per-kind selection errors.
+/// # Errors
+/// A directory read failure prevents any claim of absence.
+pub fn inspect_adjacent_sidecars(src: &Path) -> io::Result<AdjacentSidecarObservations> {
+    scan_adjacent_sidecars(src, true, true)
+}
+
+/// Discover both supported sidecars in one fresh directory read.
+/// # Errors
+/// Rejects ambiguous names, non-regular sidecars and incomplete reads.
+pub fn find_xmp_and_aae(src: &Path) -> io::Result<AdjacentSidecars> {
+    let observed = inspect_adjacent_sidecars(src)?;
+    Ok(AdjacentSidecars {
+        xmp: observed.xmp?,
+        aae: observed.aae?,
+    })
+}
+
+/// Select the XMP covered by a standalone delivery before cleanup.
+/// # Errors
+/// Rejects incomplete discovery, ambiguous sidecars and unpreserved paired resources.
+pub fn standalone_delivery_xmp(src: &Path) -> io::Result<Option<PathBuf>> {
+    let selected = find_xmp_and_aae(src)?;
+    if selected.aae.is_some() {
+        return Err(io::Error::other(
+            "standalone delivery does not cover the adjacent AAE",
+        ));
+    }
+    if !crate::live_photo::find_live_companions(src)?.is_empty() {
+        return Err(io::Error::other(
+            "standalone delivery does not cover the Live Photo companion",
+        ));
+    }
+    Ok(selected.xmp)
+}
+
+fn scan_adjacent_sidecars(
+    src: &Path,
+    xmp: bool,
+    aae: bool,
+) -> io::Result<AdjacentSidecarObservations> {
     let parent = crate::media_conversion_gate::path_parent_or_dot(src);
-    let (stem, full_name) = xmp_source_names(src)?;
-    let mut selected: Option<PathBuf> = None;
-    for entry in std::fs::read_dir(parent).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("scan XMP candidates under {}: {error}", parent.display()),
-        )
-    })? {
-        let path = entry?.path();
-        if path.file_name() == src.file_name()
-            || !xmp_candidate_matches_source(&path, &stem, &full_name)
+    let xmp_names = xmp.then(|| xmp_source_names(src)).transpose()?;
+    let aae_stem = aae.then(|| aae_source_stem(src)).transpose()?;
+    let mut selected = AdjacentSidecarObservations {
+        xmp: Ok(None),
+        aae: Ok(None),
+    };
+    let entries = std::fs::read_dir(parent).map_err(|error| {
+        let detail = format!(
+            "Failed to scan sidecars under {}: {error}",
+            parent.display()
+        );
+        if aae {
+            crate::media_conversion_gate::delivery_metadata_path_audit(
+                "delivery_metadata_sidecar",
+                parent,
+                format!("Metadata Audit: {detail}"),
+            );
+        }
+        io::Error::new(error.kind(), detail)
+    })?;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        if Some(name.as_os_str()) == src.file_name() {
+            continue;
+        }
+        let name = Path::new(&name);
+        // Detached manifests are not XMP. Neither a bare-stem nor a compound
+        // match can authorize editing, independent import or deletion. A
+        // directory or a dangling link is unresolved evidence too.
+        if let Some((stem, full)) = &xmp_names
+            && manifest_key(name).is_some_and(|key| key == *stem || key == *full)
+        {
+            return Err(external_manifest());
+        }
+        let (slot, label) = if xmp_names
+            .as_ref()
+            .is_some_and(|(stem, full)| xmp_candidate_matches_source(name, stem, full))
+        {
+            (&mut selected.xmp, "XMP")
+        } else if aae_stem
+            .as_ref()
+            .is_some_and(|stem| aae_candidate_key(name).as_ref() == Some(stem))
+        {
+            (&mut selected.aae, "AAE")
+        } else {
+            continue;
+        };
+        let path = entry.path();
+        match slot {
+            Ok(Some(previous)) => {
+                *slot = Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "ambiguous {label} sidecars for {}: {} and {}; originals retained",
+                        src.display(),
+                        previous.display(),
+                        path.display()
+                    ),
+                ));
+            }
+            Ok(None) => *slot = Ok(Some(path)),
+            Err(_) => {}
+        }
+    }
+    let check = |selection: io::Result<Option<PathBuf>>, label| {
+        selection?
+            .map(|path| require_regular_sidecar(path, label))
+            .transpose()
+    };
+    Ok(AdjacentSidecarObservations {
+        xmp: check(selected.xmp, "XMP"),
+        aae: check(selected.aae, "AAE"),
+    })
+}
+
+/// A sidecar can still belong to a neighbouring input outside the selected batch.
+/// # Errors
+/// Returns an error if ownership cannot be checked completely.
+pub fn xmp_has_other_source(source: &Path, xmp: &Path) -> io::Result<bool> {
+    let key = xmp_candidate_key(xmp).ok_or_else(|| io::Error::other("invalid XMP filename"))?;
+    for entry in std::fs::read_dir(crate::media_conversion_gate::path_parent_or_dot(source))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let path = Path::new(&name);
+        if source.file_name() == Some(&name)
+            || path.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("xmp") || ext.eq_ignore_ascii_case("aae")
+            })
         {
             continue;
         }
-        let path = require_regular_sidecar(path, "XMP")?;
-        if let Some(previous) = selected {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "ambiguous XMP sidecars for {}: {} and {}; originals retained",
-                    src.display(),
-                    previous.display(),
-                    path.display()
-                ),
+        if xmp_source_names(path).is_ok_and(|(stem, full)| stem == key || full == key)
+            && !entry.file_type()?.is_dir()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Re-elect the exact observed companion after its primary media unlink.
+/// # Errors
+/// Refuses removal if the primary reappears or selection, ownership or bytes change.
+pub fn unlink_selected_xmp(
+    source: &Path,
+    observed: &crate::pipeline::verification::FinalInputObservation,
+) -> io::Result<()> {
+    let xmp = observed.path();
+    match std::fs::symlink_metadata(source) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+        Ok(_) => {
+            return Err(io::Error::other(
+                "primary source reappeared before companion unlink",
             ));
         }
-        selected = Some(path);
     }
-    Ok(selected)
+    if find_xmp_sidecar(source)?.as_deref() != Some(xmp) {
+        return Err(io::Error::other(
+            "XMP selection changed before companion unlink",
+        ));
+    }
+    if xmp_has_other_source(source, xmp)? {
+        return Err(io::Error::other(
+            "another adjacent source uses this XMP; companion retained",
+        ));
+    }
+    observed.verify_unchanged()?;
+    std::fs::remove_file(xmp)
 }
 
 /// CONTRACT: ordered Pro metadata delivery layers (`preserve_pro`); timestamps

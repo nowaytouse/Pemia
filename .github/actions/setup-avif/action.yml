@@ -21,7 +21,7 @@ runs:
           -o "$archive"
         printf '%s  %s\n' "$LIBAVIF_ARCHIVE_SHA256" "$archive" | sha256sum --check -
         unzip -q "$archive" -d "$tools_root/release"
-        for tool in avifenc avifdec; do
+        for tool in avifenc avifdec avifgainmaputil; do
           test -x "$tools_root/release/$tool"
           install -m 0755 "$tools_root/release/$tool" "$tools_root/bin/$tool"
         done
@@ -31,6 +31,10 @@ runs:
           test "$(command -v "$tool")" = "$tools_root/bin/$tool"
           "$tool" --version 2>&1 | grep -F "Version: ${LIBAVIF_VERSION} ("
         done
+        test "$(command -v avifgainmaputil)" = "$tools_root/bin/avifgainmaputil"
+        avifgainmaputil help 2>&1 | grep -F "Version: ${LIBAVIF_VERSION} ("
+        avifgainmaputil help combine > /dev/null
+        avifgainmaputil help printmetadata > /dev/null
         decoder_help="$(avifdec --help 2>&1)"
         grep -q -- '--sato' <<< "$decoder_help"
         grep -q -- '--depth' <<< "$decoder_help"

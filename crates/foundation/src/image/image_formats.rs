@@ -17,7 +17,8 @@ pub fn original_archive_reason(
 
     let format = detect_true_format(path)?;
     if format == FormatKind::Jpeg {
-        return Ok(None);
+        return crate::xmp_merger::reference_image_reason(path)
+            .map_err(|error| ImgQualityError::AnalysisError(error.to_string()));
     }
     if let Some(reason) = crate::xmp_merger::protected_container_reason(path, format)
         .map_err(|error| ImgQualityError::AnalysisError(error.to_string()))?
@@ -25,6 +26,9 @@ pub fn original_archive_reason(
         return Ok(Some(reason));
     }
     match format {
+        FormatKind::Png => {
+            Ok(super::png_validation::apng_presentation(path)?.and_then(|p| p.archive_limit()))
+        }
         FormatKind::Tiff if tiff_family::requires_original_archive(path)? => Ok(Some(
             "TIFF sample, channel or directory semantics require original-container archival",
         )),
@@ -65,9 +69,10 @@ pub mod webp {
     use std::path::Path;
 
     #[derive(Clone, Copy)]
-    struct RiffChunk<'a> {
-        id: [u8; 4],
-        payload: &'a [u8],
+    pub(crate) struct RiffChunk<'a> {
+        pub(crate) id: [u8; 4],
+        pub(crate) payload: &'a [u8],
+        encoded: &'a [u8],
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,7 +81,39 @@ pub mod webp {
         Lossless,
     }
 
-    fn parse_chunk<'a>(
+    impl FrameCodec {
+        // Check the payload independently of the enclosing FourCC. A mislabeled
+        // frame or a nested RIFF cannot prove a lossless animation.
+        fn matches_frame(self, chunk: RiffChunk<'_>, width: u32, height: u32) -> bool {
+            let data = chunk.payload;
+            // Libwebp needs 12 probe bytes even for an 8-byte transparent VP8L frame.
+            let short = self == Self::Lossless && data.len() < 12;
+            let Some(features) =
+                ::webp::BitstreamFeatures::new(if short { chunk.encoded } else { data })
+            else {
+                return false;
+            };
+            if features.has_animation() || (features.width(), features.height()) != (width, height)
+            {
+                return false;
+            }
+            match (self, features.format()) {
+                (Self::Lossy, Some(::webp::BitstreamFormat::Lossy)) => {
+                    data.len() > 10 && data[3..6] == [0x9d, 1, 0x2a]
+                }
+                (Self::Lossless, Some(::webp::BitstreamFormat::Lossless)) => {
+                    data.len() > 5
+                        && data[0] == 0x2f
+                        && (!short
+                            || (u64::from(width) * u64::from(height) <= 16 * 1024 * 1024
+                                && ::webp::Decoder::new(chunk.encoded).decode().is_some()))
+                }
+                _ => false,
+            }
+        }
+    }
+
+    pub(crate) fn parse_chunk<'a>(
         data: &'a [u8],
         pos: usize,
         end: usize,
@@ -134,6 +171,7 @@ pub mod webp {
             RiffChunk {
                 id,
                 payload: &data[payload_start..payload_end],
+                encoded: &data[pos..next],
             },
             next,
         ))
@@ -183,11 +221,44 @@ pub mod webp {
     /// chunk. C2PA manifests use this to prevent metadata edits from
     /// invalidating an existing provenance signature.
     pub(crate) fn contains_top_level_chunk(data: &[u8], wanted: [u8; 4]) -> Result<bool> {
+        any_chunk(data, |chunk| chunk.id == wanted)
+    }
+
+    pub(crate) fn has_exact_xmp(data: &[u8], digest: &str) -> Result<bool> {
+        let mut found = false;
+        let conflict = any_chunk(data, |chunk| {
+            if chunk.id != *b"XMP " {
+                return false;
+            }
+            let duplicate = std::mem::replace(&mut found, true);
+            duplicate || blake3::hash(chunk.payload).to_hex().as_str() != digest
+        })?;
+        Ok(found && !conflict)
+    }
+
+    pub(crate) fn has_xmp_provenance(data: &[u8]) -> Result<bool> {
+        any_chunk(data, |chunk| {
+            chunk.id == *b"XMP " && crate::metadata::xmp_references_manifest(chunk.payload)
+        })
+    }
+
+    pub(crate) fn xmp_reason(data: &[u8]) -> Result<Option<&'static str>> {
+        let mut reason = None;
+        any_chunk(data, |chunk| {
+            if chunk.id == *b"XMP " {
+                reason = super::super::special_media::xmp_reason(chunk.payload);
+            }
+            reason.is_some()
+        })?;
+        Ok(reason)
+    }
+
+    fn any_chunk(data: &[u8], mut test: impl FnMut(RiffChunk<'_>) -> bool) -> Result<bool> {
         let end = validated_webp_end(data)?;
         let mut pos = 12;
         while pos < end {
             let (chunk, next) = parse_chunk(data, pos, end, "RIFF")?;
-            if chunk.id == wanted {
+            if test(chunk) {
                 return Ok(true);
             }
             pos = next;
@@ -195,30 +266,60 @@ pub mod webp {
         Ok(false)
     }
 
-    fn frame_codec(payload: &[u8]) -> Result<FrameCodec> {
+    const fn le24(bytes: &[u8]) -> u32 {
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0])
+    }
+
+    // Timing can be read from a structural probe. Compression evidence also
+    // requires a matching codec and dimensions for every frame in the canvas.
+    fn frame_codec(payload: &[u8], canvas: Option<(u32, u32)>) -> Result<FrameCodec> {
         if payload.len() < 16 {
             return Err(ImgQualityError::AnalysisError(format!(
                 "WebP ANMF: frame payload is {} bytes; expected at least 16",
                 payload.len()
             )));
         }
-        validate_chunks(payload, 16, payload.len(), "ANMF")?;
-
+        let width = le24(&payload[6..]) + 1;
+        let height = le24(&payload[9..]) + 1;
+        if canvas.is_some_and(|(w, h)| {
+            le24(payload) * 2 + width > w || le24(&payload[3..]) * 2 + height > h
+        }) {
+            return Err(ImgQualityError::analysis_error(
+                "WebP ANMF: frame exceeds canvas",
+            ));
+        }
         let mut pos = 16;
         let mut codec = None;
+        let mut alpha = false;
         while pos < payload.len() {
             let (chunk, next) = parse_chunk(payload, pos, payload.len(), "ANMF")?;
             let candidate = match &chunk.id {
                 b"VP8 " => Some(FrameCodec::Lossy),
                 b"VP8L" => Some(FrameCodec::Lossless),
+                b"ALPH" => {
+                    if alpha || codec.is_some() || chunk.payload.is_empty() {
+                        return Err(ImgQualityError::analysis_error(
+                            "WebP ANMF: invalid alpha chunk",
+                        ));
+                    }
+                    alpha = true;
+                    None
+                }
                 _ => None,
             };
-            if let Some(candidate) = candidate
-                && codec.replace(candidate).is_some()
-            {
-                return Err(ImgQualityError::AnalysisError(
-                    "WebP ANMF: frame contains more than one VP8/VP8L bitstream".to_string(),
-                ));
+            if let Some(candidate) = candidate {
+                if codec.replace(candidate).is_some()
+                    || (alpha && candidate == FrameCodec::Lossless)
+                {
+                    return Err(ImgQualityError::analysis_error(
+                        "WebP ANMF: conflicting frame bitstreams",
+                    ));
+                }
+                if canvas.is_some() && !candidate.matches_frame(chunk, width, height) {
+                    return Err(ImgQualityError::analysis_error(
+                        "WebP ANMF: codec or geometry does not match the compressed frame",
+                    ));
+                }
             }
             pos = next;
         }
@@ -228,6 +329,83 @@ pub mod webp {
                 "WebP ANMF: frame contains no VP8 or VP8L bitstream".to_string(),
             )
         })
+    }
+
+    /// Route a WebP by its top-level declarations without reading compressed pixels or metadata payloads.
+    /// Frame decoding and static-lossless admission are separate checks.
+    /// # Errors
+    /// Returns an error for missing, conflicting, truncated or over-budget chunk declarations.
+    pub fn declares_animation(
+        file: &mut (impl std::io::Read + std::io::Seek),
+    ) -> std::io::Result<bool> {
+        use std::io::{self, SeekFrom};
+        let invalid = |reason| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                crate::UnifiedError::analysis_error(reason),
+            )
+        };
+        let length = file.seek(SeekFrom::End(0))?;
+        file.rewind()?;
+        let mut header = [0; 12];
+        file.read_exact(&mut header)?;
+        if &header[..4] != b"RIFF" || &header[8..] != b"WEBP" {
+            return Err(invalid("invalid WebP RIFF header"));
+        }
+        let end = 8 + u64::from(u32::from_le_bytes([
+            header[4], header[5], header[6], header[7],
+        ]));
+        if end < 12 || end > length {
+            return Err(invalid("invalid WebP RIFF length"));
+        }
+        let mut position = 12;
+        let mut flag = None;
+        let mut animation = false;
+        let mut frame = false;
+        let mut still = false;
+        // Bound header work even for a container full of empty chunks.
+        let max_chunks = crate::constants::QUALITY_MATCHER_SCAN_LIMIT / 8;
+        for _ in 0..max_chunks {
+            if position == end {
+                break;
+            }
+            if end - position < 8 {
+                return Err(invalid("truncated WebP chunk header"));
+            }
+            file.seek(SeekFrom::Start(position))?;
+            let mut chunk = [0; 8];
+            file.read_exact(&mut chunk)?;
+            let size = u64::from(u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
+            position += 8 + size + (size & 1);
+            if position > end {
+                return Err(invalid("WebP chunk exceeds declared RIFF length"));
+            }
+            match &chunk[..4] {
+                b"VP8X" if size == 10 && flag.is_none() && !animation && !still => {
+                    let mut flags = [0];
+                    file.read_exact(&mut flags)?;
+                    flag = Some(flags[0] & 2 != 0);
+                }
+                b"ANIM" if size >= 6 && !animation => animation = true,
+                b"ANMF" if size >= 24 && animation => frame = true,
+                b"VP8 " if size >= 10 && !still => still = true,
+                b"VP8L" if size >= 5 && !still => still = true,
+                b"VP8X" | b"ANIM" | b"ANMF" | b"VP8 " | b"VP8L" => {
+                    return Err(invalid("invalid WebP chunk size or order"));
+                }
+                _ => {}
+            }
+        }
+        if position != end {
+            return Err(invalid("WebP header scan limit exceeded"));
+        }
+        match (animation, frame, still) {
+            (true, true, false) if flag != Some(false) => Ok(true),
+            (false, false, true) if flag != Some(true) => Ok(false),
+            _ => Err(invalid(
+                "incomplete or conflicting WebP animation declarations",
+            )),
+        }
     }
 
     fn animation_timing_ms(data: &[u8]) -> Result<Option<(u32, u64)>> {
@@ -249,15 +427,13 @@ pub mod webp {
                     has_anim = true;
                 }
                 b"ANMF" => {
-                    frame_codec(chunk.payload)?;
+                    frame_codec(chunk.payload, None)?;
                     frame_count = frame_count.checked_add(1).ok_or_else(|| {
                         ImgQualityError::NumericError(
                             "WebP animation frame count overflow".to_string(),
                         )
                     })?;
-                    let duration_ms = u32::from(chunk.payload[12])
-                        | (u32::from(chunk.payload[13]) << 8)
-                        | (u32::from(chunk.payload[14]) << 16);
+                    let duration_ms = le24(&chunk.payload[12..]);
                     total_ms = total_ms
                         .checked_add(u64::from(duration_ms))
                         .ok_or_else(|| {
@@ -293,24 +469,24 @@ pub mod webp {
     /// # Errors
     /// Returns an error if the WebP stream is invalid or truncated.
     pub fn detect_webp_animation_is_lossless(data: &[u8]) -> Result<bool> {
+        if !declares_animation(&mut std::io::Cursor::new(data))? {
+            return Err(ImgQualityError::analysis_error(
+                "WebP: no animation declared",
+            ));
+        }
+        let canvas = dimensions_from_bytes(data)
+            .ok_or_else(|| ImgQualityError::analysis_error("WebP: missing animation canvas"))?;
         let end = validated_webp_end(data)?;
         let mut pos = 12;
-        let mut found_any_frame = false;
         let mut all_frames_lossless = true;
         while pos < end {
             let (chunk, next) = parse_chunk(data, pos, end, "RIFF")?;
-            if chunk.id == *b"ANMF" {
-                found_any_frame = true;
-                if frame_codec(chunk.payload)? == FrameCodec::Lossy {
-                    all_frames_lossless = false;
-                }
+            if chunk.id == *b"ANMF"
+                && frame_codec(chunk.payload, Some(canvas))? == FrameCodec::Lossy
+            {
+                all_frames_lossless = false;
             }
             pos = next;
-        }
-        if !found_any_frame {
-            return Err(ImgQualityError::AnalysisError(
-                "Animated WebP: no ANMF frames found".to_string(),
-            ));
         }
         Ok(all_frames_lossless)
     }
@@ -349,13 +525,46 @@ pub mod webp {
     /// carries no decodable VP8/VP8L bitstream.
     pub fn is_lossless_from_bytes(data: &[u8]) -> Result<bool> {
         let end = validated_webp_end(data)?;
+        if end != data.len() {
+            return Err(ImgQualityError::analysis_error(
+                "WebP: unaccounted data after RIFF",
+            ));
+        }
         let mut pos = 12;
         let mut codec = None;
-        let mut animated = false;
+        let mut canvas = None;
+        let mut alpha = false;
         while pos < end {
             let (chunk, next) = parse_chunk(data, pos, end, "RIFF")?;
+            let first = pos == 12;
             pos = next;
             let frame_codec = match &chunk.id {
+                b"VP8X" if first && chunk.payload.len() == 10 => {
+                    if chunk.payload[0] & 2 != 0 {
+                        return detect_webp_animation_is_lossless(data);
+                    }
+                    canvas = Some((le24(&chunk.payload[4..]) + 1, le24(&chunk.payload[7..]) + 1));
+                    continue;
+                }
+                b"ALPH"
+                    if canvas.is_some()
+                        && !alpha
+                        && codec.is_none()
+                        && !chunk.payload.is_empty() =>
+                {
+                    alpha = true;
+                    continue;
+                }
+                b"ALPH" | b"VP8X" => {
+                    return Err(ImgQualityError::analysis_error(
+                        "WebP: conflicting or misplaced image header or alpha chunk",
+                    ));
+                }
+                b"VP8L" if alpha => {
+                    return Err(ImgQualityError::analysis_error(
+                        "WebP: VP8L cannot use a separate alpha plane",
+                    ));
+                }
                 b"VP8L" if chunk.payload.len() > 5 => FrameCodec::Lossless,
                 b"VP8 " if chunk.payload.len() > 10 => FrameCodec::Lossy,
                 b"VP8L" | b"VP8 " => {
@@ -363,12 +572,14 @@ pub mod webp {
                         "WebP: bitstream chunk ends in its codec header".to_string(),
                     ));
                 }
-                b"ANIM" | b"ANMF" => {
-                    animated = true;
-                    continue;
-                }
+                b"ANIM" | b"ANMF" => return detect_webp_animation_is_lossless(data),
                 _ => continue,
             };
+            if canvas.is_some_and(|(w, h)| !frame_codec.matches_frame(chunk, w, h)) {
+                return Err(ImgQualityError::analysis_error(
+                    "WebP: image payload disagrees with canvas",
+                ));
+            }
             if codec.replace(frame_codec).is_some() {
                 return Err(ImgQualityError::AnalysisError(
                     "WebP: multiple top-level VP8/VP8L bitstream chunks".to_string(),
@@ -376,10 +587,9 @@ pub mod webp {
             }
         }
         let features = ::webp::BitstreamFeatures::new(data);
-        if animated
-            || features
-                .as_ref()
-                .is_some_and(::webp::BitstreamFeatures::has_animation)
+        if features
+            .as_ref()
+            .is_some_and(::webp::BitstreamFeatures::has_animation)
         {
             return detect_webp_animation_is_lossless(data);
         }
@@ -559,8 +769,9 @@ pub mod webp {
     /// Returns an error if the file cannot be read or if the WebP header is
     /// corrupted.
     pub fn is_animated(path: &Path) -> Result<bool> {
-        let b = fs::read(path)?;
-        Ok(is_animated_from_bytes(&b))
+        Ok(declares_animation(
+            &mut crate::io_utils::open_regular_nofollow(path)?,
+        )?)
     }
 
     pub(super) fn archival_feature_hash_from_bytes(data: &[u8]) -> Result<String> {
@@ -605,12 +816,23 @@ pub mod webp {
     /// tests only.
     #[cfg(test)]
     pub(crate) fn synthetic_two_frame_animated_webp_for_test() -> Vec<u8> {
-        fn anmf_chunk(duration_ms: u32) -> Vec<u8> {
+        synthetic_animated_webp(false)
+    }
+
+    #[cfg(test)]
+    pub(super) fn synthetic_animated_webp(mixed: bool) -> Vec<u8> {
+        fn anmf_chunk(duration_ms: u32, rgb: [u8; 3], lossy: bool) -> Vec<u8> {
             let mut payload = vec![0u8; 16];
             payload[12] = crate::numeric_cast::u32_shifted_byte_to_u8(duration_ms, 0);
             payload[13] = crate::numeric_cast::u32_shifted_byte_to_u8(duration_ms, 8);
             payload[14] = crate::numeric_cast::u32_shifted_byte_to_u8(duration_ms, 16);
-            payload.extend_from_slice(b"VP8L\x00\x00\x00\x00");
+            let encoder = ::webp::Encoder::from_rgb(&rgb, 1, 1);
+            let frame = if lossy {
+                encoder.encode(70.0)
+            } else {
+                encoder.encode_lossless()
+            };
+            payload.extend_from_slice(&frame[12..]);
             let size = u32::try_from(payload.len()).expect("test anmf payload fits u32");
             let mut chunk = b"ANMF".to_vec();
             chunk.extend_from_slice(&size.to_le_bytes());
@@ -628,8 +850,8 @@ pub mod webp {
         let mut body = Vec::new();
         body.extend_from_slice(&vp8x);
         body.extend_from_slice(&anim);
-        body.extend(anmf_chunk(100));
-        body.extend(anmf_chunk(200));
+        body.extend(anmf_chunk(100, [0, 0, 0], false));
+        body.extend(anmf_chunk(200, [255, 255, 255], mixed));
 
         let riff_size = u32::try_from(body.len() + 4).expect("test webp body fits u32");
         let mut out = vec![b'R', b'I', b'F', b'F'];
@@ -843,19 +1065,22 @@ pub mod gif {
 pub(super) mod heif_items {
     use std::collections::{HashMap, HashSet};
 
-    fn child_boxes(mut data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
-        std::iter::from_fn(move || {
-            let (kind, payload, next) = crate::common_utils::parse_isobmff_box(data, 0)?;
-            data = &data[next..];
-            Some((kind, payload))
-        })
+    fn unique_child(data: &[u8], kind: [u8; 4]) -> Option<&[u8]> {
+        optional_child(data, kind).ok()?
     }
 
-    fn unique_child(data: &[u8], kind: [u8; 4]) -> Option<&[u8]> {
-        let mut matching =
-            child_boxes(data).filter_map(|(tag, payload)| (tag == kind).then_some(payload));
-        let payload = matching.next()?;
-        matching.next().is_none().then_some(payload)
+    // An omitted optional box is distinct from conflicting duplicates.
+    fn optional_child(mut data: &[u8], kind: [u8; 4]) -> Result<Option<&[u8]>, ()> {
+        let mut found = None;
+        while !data.is_empty() {
+            // A malformed trailing sibling cannot prove a unique association.
+            let (tag, payload, next) = crate::common_utils::parse_isobmff_box(data, 0).ok_or(())?;
+            data = &data[next..];
+            if tag == kind && found.replace(payload).is_some() {
+                return Err(());
+            }
+        }
+        Ok(found)
     }
 
     fn read_item_id(data: &mut &[u8], wide: bool) -> Option<u32> {
@@ -880,7 +1105,7 @@ pub(super) mod heif_items {
     // Item payloads after the type include the name and optional MIME type.
     type ItemTable<'a> = HashMap<u32, ([u8; 4], &'a [u8])>;
 
-    fn item_table(meta: &[u8]) -> Option<ItemTable<'_>> {
+    pub(in crate::image) fn item_table(meta: &[u8]) -> Option<ItemTable<'_>> {
         let mut table = unique_child(meta, *b"iinf")?;
         let [version @ (0 | 1), 0, 0, 0] = *table.split_off(..4)? else {
             return None;
@@ -911,10 +1136,373 @@ pub(super) mod heif_items {
         table.is_empty().then_some(items)
     }
 
-    fn hevc_image_items(meta: &[u8], primary: u32) -> Option<HashSet<u32>> {
+    // Only the primary and its referenced components form a single picture.
+    // Grid tiles point outwards, thumbnails and auxiliary images point back.
+    // Merely counting HEVC/AV1 items would reject ordinary tiled HEIC files.
+    pub(in crate::image) fn single_picture(meta: &[u8], items: &ItemTable<'_>) -> bool {
+        let picture = |kind: &[u8; 4]| {
+            matches!(
+                kind,
+                b"hvc1"
+                    | b"hev1"
+                    | b"av01"
+                    | b"grid"
+                    | b"jpeg"
+                    | b"unci"
+                    | b"iovl"
+                    | b"iden"
+                    | b"j2k1"
+            )
+        };
+        if items
+            .values()
+            .filter(|(kind, _)| picture(kind))
+            .nth(1)
+            .is_none()
+        {
+            return true;
+        }
+        linked_items(meta, items, true).is_some_and(|visited| {
+            items
+                .iter()
+                .all(|(id, (kind, _))| !picture(kind) || visited.contains(id))
+        })
+    }
+
+    fn linked_items(
+        meta: &[u8],
+        items: &ItemTable<'_>,
+        include_thumbnails: bool,
+    ) -> Option<HashSet<u32>> {
+        let primary = primary_id(meta)?;
+        let mut refs = unique_child(meta, *b"iref")?;
+        let [version @ (0 | 1), 0, 0, 0] = refs.split_off(..4)? else {
+            return None;
+        };
+        let wide = *version == 1;
+        let mut links = HashMap::<u32, Vec<u32>>::new();
+        let mut remaining = items.len() * 4;
+        while !refs.is_empty() {
+            let (kind, mut r, next) = crate::common_utils::parse_isobmff_box(refs, 0)?;
+            refs = &refs[next..];
+            if !matches!(&kind, b"dimg" | b"thmb" | b"auxl") {
+                continue;
+            }
+            let from = read_item_id(&mut r, wide)?;
+            let count = usize::from(u16::from_be_bytes(r.split_off(..2)?.try_into().ok()?));
+            if count == 0 || count > remaining || !items.contains_key(&from) {
+                return None;
+            }
+            remaining -= count;
+            for _ in 0..count {
+                let to = read_item_id(&mut r, wide)?;
+                items.get(&to)?;
+                if !include_thumbnails && kind == *b"thmb" {
+                    continue;
+                }
+                let (parent, component) = if kind == *b"dimg" {
+                    (from, to)
+                } else {
+                    (to, from)
+                };
+                links.entry(parent).or_default().push(component);
+            }
+            if !r.is_empty() {
+                return None;
+            }
+        }
+        let mut pending = vec![primary];
+        let mut visited = HashSet::new();
+        while let Some(parent) = pending.pop() {
+            if visited.insert(parent)
+                && let Some(children) = links.remove(&parent)
+            {
+                pending.extend(children);
+            }
+        }
+        Some(visited)
+    }
+
+    // HEIF stores Exif, XMP, thumbnails and padding alongside the image in mdat.
+    // Charge only the primary picture, its tiles and auxiliary planes. Require
+    // disjoint local extents so a corrupt offset cannot create a false saving.
+    pub(in crate::image) fn encoded_bytes(
+        meta: &[u8],
+        media: &[std::ops::Range<u64>],
+    ) -> Option<u64> {
+        coded_extents(meta, media, |_, _, _, _| Some(()))
+    }
+
+    fn coded_extents(
+        meta: &[u8],
+        media: &[std::ops::Range<u64>],
+        mut visit: impl FnMut(u32, u64, u64, u64) -> Option<()>,
+    ) -> Option<u64> {
+        fn number(bytes: &mut &[u8], width: u8) -> Option<u64> {
+            if !matches!(width, 0 | 2 | 4 | 8) {
+                return None;
+            }
+            Some(
+                bytes
+                    .split_off(..usize::from(width))?
+                    .iter()
+                    .fold(0, |v, b| (v << 8) | u64::from(*b)),
+            )
+        }
+        let items = item_table(meta)?;
+        let mut wanted = if items
+            .values()
+            .filter(|(kind, _)| matches!(kind, b"hvc1" | b"hev1" | b"av01" | b"grid"))
+            .count()
+            == 1
+        {
+            HashSet::from([primary_id(meta)?])
+        } else {
+            linked_items(meta, &items, false)?
+        };
+        for id in &wanted {
+            if !matches!(&items.get(id)?.0, b"hvc1" | b"hev1" | b"av01" | b"grid") {
+                return None;
+            }
+        }
+        let mut loc = unique_child(meta, *b"iloc")?;
+        let [version @ 0..=2, 0, 0, 0, sizes, base] = *loc.split_off(..6)? else {
+            return None;
+        };
+        let wide = version == 2;
+        let count = read_item_id(&mut loc, wide)?;
+        if usize::try_from(count).ok()? > items.len() {
+            return None;
+        }
+        let idat_len = unique_child(meta, *b"idat").map_or(0, <[u8]>::len);
+        let mut seen = HashSet::new();
+        let mut extents = Vec::new();
+        let mut bytes = 0u64;
+        for _ in 0..count {
+            let id = read_item_id(&mut loc, wide)?;
+            let coded = wanted.remove(&id) && items.get(&id)?.0 != *b"grid";
+            let method = if version == 0 {
+                0
+            } else {
+                number(&mut loc, 2)?
+            };
+            if !seen.insert(id) || method > 1 || number(&mut loc, 2)? != 0 {
+                return None;
+            }
+            let start = number(&mut loc, base >> 4)?;
+            let n = number(&mut loc, 2)?;
+            if n == 0 || extents.len().checked_add(usize::try_from(n).ok()?)? > 65536 {
+                return None;
+            }
+            for _ in 0..n {
+                if version > 0 {
+                    number(&mut loc, base & 15)?;
+                }
+                let offset = start.checked_add(number(&mut loc, sizes >> 4)?)?;
+                let length = number(&mut loc, sizes & 15)?;
+                let end = offset.checked_add(length)?;
+                let within = if method == 1 {
+                    end <= u64::try_from(idat_len).ok()?
+                } else {
+                    media
+                        .get(media.partition_point(|r| r.end <= offset))
+                        .is_some_and(|r| r.start <= offset && end <= r.end)
+                };
+                if length == 0 || !within {
+                    return None;
+                }
+                extents.push((method, offset, end));
+                if coded {
+                    visit(id, method, offset, length)?;
+                    bytes = bytes.checked_add(length)?;
+                }
+            }
+        }
+        extents.sort_unstable();
+        let disjoint = extents
+            .windows(2)
+            .all(|pair| pair[0].0 != pair[1].0 || pair[0].2 <= pair[1].1);
+        (disjoint && loc.is_empty() && wanted.is_empty() && bytes > 0).then_some(bytes)
+    }
+
+    // A player can apply movie and track matrices that the AVIF raster
+    // decoder never reports. Return the fields after an identity matrix.
+    fn untransformed_header(parent: &[u8], kind: [u8; 4]) -> Option<&[u8]> {
+        let bytes = unique_child(parent, kind)?;
+        let offset = match (&kind, *bytes.first()?, bytes.len()) {
+            (b"mvhd", 0, 100) => 36,
+            (b"mvhd", 1, 112) => 48,
+            (b"tkhd", 0, 84) => 40,
+            (b"tkhd", 1, 96) => 52,
+            _ => return None,
+        };
+        bytes[offset..].strip_prefix(&crate::common_utils::ISOBMFF_IDENTITY_MATRIX)
+    }
+
+    // The cover is a HEIF item. The sequence is a separate track, even if
+    // their numeric IDs coincide. Match byte ranges, including auxiliary alpha.
+    pub(in crate::image) fn primary_starts_sequence(data: &[u8]) -> Option<()> {
+        let meta = unique_child(data, *b"meta")?.strip_prefix(&[0; 4])?;
+        let primary = primary_id(meta)?;
+        let mut movie = unique_child(data, *b"moov")?;
+        untransformed_header(movie, *b"mvhd")?;
+        let mut media = Vec::new();
+        let mut pos = 0;
+        while pos < data.len() {
+            let (kind, payload, next) = crate::common_utils::parse_isobmff_box(data, pos)?;
+            if kind == *b"mdat" {
+                if media.len() >= usize::try_from(crate::constants::MAX_AVIF_BOXES).ok()? {
+                    return None;
+                }
+                media.push(u64::try_from(next - payload.len()).ok()?..u64::try_from(next).ok()?);
+            }
+            pos = next;
+        }
+        let mut planes = [None, None];
+        coded_extents(meta, &media, |id, method, offset, length| {
+            let plane = &mut planes[usize::from(id != primary)];
+            (method == 0 && plane.replace((id, offset, length)).is_none()).then_some(())
+        })?;
+        planes[0]?;
+        while !movie.is_empty() {
+            let (tag, track, next) = crate::common_utils::parse_isobmff_box(movie, 0)?;
+            movie = &movie[next..];
+            if tag != *b"trak" {
+                continue;
+            }
+            // AVIF loop edits start at media time zero. A cut may instead
+            // present a later sample first, which is outside this proof.
+            if let Some(edits) = optional_child(track, *b"edts").ok()? {
+                let list = unique_child(edits, *b"elst")?;
+                let width = match list.first()? {
+                    0 => 4,
+                    1 => 8,
+                    _ => return None,
+                };
+                if !matches!(list.get(1..4)?, [0, 0, 0 | 1])
+                    || list.get(4..8)? != 1_u32.to_be_bytes()
+                    || list.get(8 + width..8 + 2 * width)?.iter().any(|&v| v != 0)
+                    || list.get(8 + 2 * width..)? != [0, 1, 0, 0]
+                {
+                    return None;
+                }
+            }
+            let stream = unique_child(track, *b"mdia")?;
+            let index = match unique_child(stream, *b"hdlr")?.get(8..12)? {
+                b"pict" | b"vide" => 0,
+                b"auxv" => 1,
+                _ => return None,
+            };
+            let table = unique_child(unique_child(stream, *b"minf")?, *b"stbl")?;
+            let (id, offset, length) = planes[index].take()?;
+            if (offset, length) != first_sample(table)? {
+                return None;
+            }
+            let display = untransformed_header(track, *b"tkhd")?;
+            matches_sample_description(meta, id, table, display)?;
+        }
+        (planes == [None, None]).then_some(())
+    }
+
+    // A still can rotate, crop or recolor bytes that the animation displays
+    // unchanged. Check only properties associated with this item, never stray
+    // records belonging to other pictures or thumbnails.
+    fn matches_sample_description(
+        meta: &[u8],
+        id: u32,
+        table: &[u8],
+        display: &[u8],
+    ) -> Option<()> {
+        let entries = unique_child(table, *b"stsd")?.strip_prefix(&[0, 0, 0, 0, 0, 0, 0, 1])?;
+        let sample = unique_child(entries, *b"av01")?;
+        let properties = sample.get(78..)?; // ISO VisualSampleEntry
+        // Track dimensions are 16.16. The sample entry uses whole pixels.
+        if display != [sample[24], sample[25], 0, 0, sample[26], sample[27], 0, 0] {
+            return None;
+        }
+        let mut codec = Some(unique_child(properties, *b"av1C")?);
+        let mut color = optional_child(properties, *b"colr").ok()?;
+        let mut extent = [0_u8; 12]; // ImageSpatialExtentsProperty uses u32 dimensions.
+        extent[6..8].copy_from_slice(&sample[24..26]);
+        extent[10..12].copy_from_slice(&sample[26..28]);
+        let mut size = Some(extent.as_slice());
+        visit_properties(
+            meta,
+            |candidate| candidate == id,
+            |_, values| {
+                for &(_, kind, bytes) in values {
+                    match &kind {
+                        b"av1C" if codec.take()? != bytes => return None,
+                        b"colr" if color.take()? != bytes => return None,
+                        b"ispe" if size.take()? != bytes => return None,
+                        b"irot" | b"imir" | b"clap" => return None,
+                        b"pasp"
+                            if bytes.len() != 8
+                                || bytes[..4] == [0; 4]
+                                || bytes[..4] != bytes[4..] =>
+                        {
+                            return None;
+                        }
+                        _ => (),
+                    }
+                }
+                Some(())
+            },
+        )?;
+        (size.is_none() && codec.is_none() && color.is_none()).then_some(())
+    }
+
+    fn first_sample(table: &[u8]) -> Option<(u64, u64)> {
+        fn word(bytes: &[u8], start: usize) -> Option<u32> {
+            Some(u32::from_be_bytes(
+                bytes.get(start..start + 4)?.try_into().ok()?,
+            ))
+        }
+        let (offsets, width) = match (
+            optional_child(table, *b"stco").ok()?,
+            optional_child(table, *b"co64").ok()?,
+        ) {
+            (Some(short), None) => (short, 4_usize),
+            (None, Some(long)) => (long, 8),
+            _ => return None,
+        };
+        let table_len = offsets.strip_prefix(&[0; 4])?.get(4..)?.len();
+        let chunks = usize::try_from(word(offsets, 4)?).ok()?;
+        if chunks == 0 || chunks.checked_mul(width)? != table_len {
+            return None;
+        }
+        let offset = if width == 4 {
+            u64::from(word(offsets, 8)?)
+        } else {
+            u64::from_be_bytes(offsets.get(8..16)?.try_into().ok()?)
+        };
+        let mapping = unique_child(table, *b"stsc")?.strip_prefix(&[0; 4])?;
+        let runs = usize::try_from(word(mapping, 0)?).ok()?;
+        if runs == 0
+            || runs > chunks
+            || mapping.get(4..)?.len() != runs.checked_mul(12)?
+            || word(mapping, 4)? != 1
+            || word(mapping, 8)? == 0
+            || word(mapping, 12)? != 1
+            || optional_child(table, *b"ctts").ok()?.is_some()
+            || optional_child(table, *b"stz2").ok()?.is_some()
+        {
+            return None;
+        }
+        let sizes = unique_child(table, *b"stsz")?.strip_prefix(&[0; 4])?;
+        let count = usize::try_from(word(sizes, 4)?).ok()?;
+        let len = match word(sizes, 0)? {
+            0 if sizes.len().checked_sub(8)? == count.checked_mul(4)? => word(sizes, 8)?,
+            fixed if sizes.len() == 8 => fixed,
+            _ => return None,
+        };
+        (len > 0 && count > 0).then_some((offset, u64::from(len)))
+    }
+
+    fn coded_image_items(meta: &[u8], primary: u32, coded: [u8; 4]) -> Option<HashSet<u32>> {
         let types = item_table(meta)?;
         match &types.get(&primary)?.0 {
-            b"hvc1" => return Some(HashSet::from([primary])),
+            kind if *kind == coded => return Some(HashSet::from([primary])),
             b"grid" => {}
             _ => return None,
         }
@@ -952,23 +1540,24 @@ pub(super) mod heif_items {
         let tiles = tiles?;
         if tiles
             .iter()
-            .any(|id| types.get(id).map(|(kind, _)| *kind) != Some(*b"hvc1"))
+            .any(|id| types.get(id).map(|(kind, _)| *kind) != Some(coded))
         {
             return None;
         }
         Some(tiles)
     }
 
-    // Require exactly one matching association for each contributing item.
-    // Extra configurations belonging to thumbnails do not affect the verdict.
     pub(in crate::image) fn primary_codec_property(data: &[u8], codec: [u8; 4]) -> Option<&[u8]> {
-        let meta = unique_child(data, *b"meta")?.strip_prefix(&[0; 4])?;
-        let primary = primary_id(meta)?;
-        let mut wanted = if codec == *b"hvcC" {
-            hevc_image_items(meta, primary)?
-        } else {
-            HashSet::from([primary])
-        };
+        primary_codec(data, codec).map(|(property, _)| property)
+    }
+
+    type ItemProperty<'a> = (usize, [u8; 4], &'a [u8]);
+
+    fn visit_properties<'a>(
+        meta: &'a [u8],
+        mut select: impl FnMut(u32) -> bool,
+        mut visit: impl FnMut(u32, &[ItemProperty<'a>]) -> Option<()>,
+    ) -> Option<()> {
         let properties = unique_child(meta, *b"iprp")?;
         let mut ipco = unique_child(properties, *b"ipco")?;
         let mut records = Vec::new();
@@ -978,7 +1567,7 @@ pub(super) mod heif_items {
             if records.len() == 0x7fff {
                 return None;
             }
-            records.push((tag == codec).then_some(data));
+            records.push((tag, data));
         }
         let mut ipma = unique_child(properties, *b"ipma")?;
         let [version @ (0 | 1), 0, 0, flags @ (0 | 1)] = *ipma.split_off(..4)? else {
@@ -988,7 +1577,7 @@ pub(super) mod heif_items {
         if rows > 4096 {
             return None;
         }
-        let mut common = None;
+        let mut values = Vec::new();
         let mut seen = HashSet::new();
         for _ in 0..rows {
             let id = read_item_id(&mut ipma, version == 1)?;
@@ -998,32 +1587,85 @@ pub(super) mod heif_items {
             if !seen.insert(id) {
                 return None;
             }
-            if !wanted.remove(&id) {
+            if !select(id) {
                 continue;
             }
-            let mut item_codec = None;
+            values.clear();
             for entry in entries.chunks_exact(width) {
                 let index = match *entry {
                     [n] => usize::from(n & 0x7f),
                     [hi, lo] => usize::from(u16::from_be_bytes([hi, lo]) & 0x7fff),
                     _ => return None,
                 };
-                if index != 0
-                    && records.get(index - 1)?.is_some()
-                    && item_codec.replace(index).is_some()
+                if index == 0 {
+                    continue;
+                }
+                let (kind, bytes) = *records.get(index - 1)?;
+                values.push((index, kind, bytes));
+            }
+            visit(id, &values)?;
+        }
+        ipma.is_empty().then_some(())
+    }
+
+    // Require exactly one matching association for each contributing item.
+    // Extra configurations belonging to thumbnails do not affect the verdict.
+    pub(in crate::image) fn primary_codec(
+        data: &[u8],
+        codec: [u8; 4],
+    ) -> Option<(&[u8], Vec<u32>)> {
+        let meta = unique_child(data, *b"meta")?.strip_prefix(&[0; 4])?;
+        let primary = primary_id(meta)?;
+        let item_type = match &codec {
+            b"hvcC" => *b"hvc1",
+            b"av1C" => *b"av01",
+            _ => return None,
+        };
+        let mut wanted = coded_image_items(meta, primary, item_type)?;
+        let grid = !wanted.contains(&primary);
+        let mut tiles = Vec::new();
+        let mut common = None;
+        let mut checked = HashSet::new();
+        // A derived grid cannot supply a codec property on behalf of its tiles.
+        visit_properties(
+            meta,
+            |id| wanted.remove(&id) || grid && id == primary,
+            |id, values| {
+                let mut item_codec = None;
+                for &(index, kind, bytes) in values {
+                    if kind == codec {
+                        if item_codec.replace((index, bytes)).is_some() {
+                            return None;
+                        }
+                    } else if matches!(&kind, b"hvcC" | b"av1C" | b"vvcC" | b"avcC" | b"uncC") {
+                        // Do not choose one of two conflicting codec descriptions.
+                        return None;
+                    }
+                }
+                if grid && id == primary {
+                    if item_codec.is_some() {
+                        return None;
+                    }
+                    return Some(());
+                }
+                if grid {
+                    tiles.push(id);
+                }
+                // Separate property indices can describe identical tiles. Compare
+                // each distinct payload once, even when the same index is reused.
+                let (index, bytes) = item_codec?;
+                if checked.insert(index)
+                    && common.replace(bytes).is_some_and(|prior| prior != bytes)
                 {
                     return None;
                 }
-            }
-            let index = item_codec?;
-            if common.replace(index).is_some_and(|prior| prior != index) {
-                return None;
-            }
-        }
-        if !wanted.is_empty() || !ipma.is_empty() {
+                Some(())
+            },
+        )?;
+        if !wanted.is_empty() {
             return None;
         }
-        records.get(common? - 1).copied().flatten()
+        Some((common?, tiles))
     }
 
     /// Exclude hidden or derived image items that libheif can omit from its handles.
@@ -1065,6 +1707,13 @@ pub mod avif {
         data: &[u8],
         path: &Path,
     ) -> Result<crate::image_detection::CompressionType> {
+        compression_evidence(data, path).map(|(compression, _)| compression)
+    }
+
+    pub(in crate::image) fn compression_evidence(
+        data: &[u8],
+        path: &Path,
+    ) -> Result<(crate::image_detection::CompressionType, Vec<u32>)> {
         use crate::image_detection::CompressionType;
 
         let av1c_boxes = find_all_box_data_recursive(data, *b"av1C");
@@ -1075,7 +1724,13 @@ pub mod avif {
             )));
         }
         for av1c in av1c_boxes {
-            if av1c.len() < 4 || av1c[0] != 0x81 || av1c[3] & 0xe0 != 0 {
+            if av1c.len() < 4
+                || av1c[0] != 0x81
+                || av1c[3] & 0xe0 != 0
+                || (av1c[3] & 0x10 == 0 && av1c[3] != 0)
+                || av1c[1] >> 5 > 2
+                || (av1c[2] & 0x20 != 0 && (av1c[2] & 0x40 == 0 || av1c[1] >> 5 != 2))
+            {
                 return Err(ImgQualityError::AnalysisError(format!(
                     "AVIF: invalid av1C configuration record — {}",
                     path.display()
@@ -1084,13 +1739,14 @@ pub mod avif {
         }
 
         // AV1 signals x=y=1 for monochrome too, with no chroma plane to subsample.
-        let Some(primary) = super::heif_items::primary_codec_property(data, *b"av1C") else {
-            return Ok(CompressionType::Unknown);
+        let Some((primary, tiles)) = super::heif_items::primary_codec(data, *b"av1C") else {
+            return Ok((CompressionType::Unknown, Vec::new()));
         };
-        Ok(match primary[2] & 0x1c {
-            0x08 | 0x0c => CompressionType::Lossy,
+        let compression = match (primary[1] >> 5, primary[2] & 0x1c) {
+            (0 | 2, 0x0c) | (2, 0x08) if primary[2] & 3 != 3 => CompressionType::Lossy,
             _ => CompressionType::Unknown,
-        })
+        };
+        Ok((compression, tiles))
     }
 
     /// Classifies the compression of an AVIF file on disk.
@@ -1108,7 +1764,6 @@ pub mod avif {
 
 pub mod jxl {
     use crate::unified_error::{ImgQualityError, Result};
-    use std::fs;
     use std::path::Path;
 
     /// Require one complete display frame and only ordinary straight-alpha channels.
@@ -1116,6 +1771,43 @@ pub mod jxl {
     /// # Errors
     /// Rejects incomplete, animated, XYB, non-modular or auxiliary-channel codestreams.
     pub fn static_pixel_color_encoding(path: &Path) -> Result<Option<[u8; 4]>> {
+        use ::jxl_oxide::color::{ColourEncoding, Primaries, WhitePoint};
+
+        let image = open_static_pixel_image(path, true)?;
+        let ColourEncoding::Enum(color) = &image.image_header().metadata.colour_encoding else {
+            return Ok(None);
+        };
+        // A P3 primary triangle is shared by DCI-P3 (11) and Display P3 (12).
+        // The JXL white point distinguishes them. BT.709 and BT.2020 require D65.
+        let primaries = match (&color.primaries, color.white_point) {
+            (Primaries::P3, WhitePoint::D65) => 12,
+            (Primaries::P3, WhitePoint::Dci) => 11,
+            (Primaries::Srgb, WhitePoint::D65) => 1,
+            (Primaries::Bt2100, WhitePoint::D65) => 9,
+            _ => return Ok(None),
+        };
+        let metadata = &image.image_header().metadata;
+        if matches!(color.tf.cicp(), Some(16 | 18))
+            && (std::iter::once(metadata.bit_depth)
+                .chain(metadata.ec_info.iter().map(|e| e.bit_depth))
+                .any(|depth| {
+                    !matches!(
+                        depth,
+                        ::jxl_oxide::image::BitDepth::IntegerSample {
+                            bits_per_sample: 16
+                        }
+                    )
+                })
+                || metadata.ec_info.iter().any(|e| e.dim_shift != 0))
+        {
+            return Err(ImgQualityError::AnalysisError(
+                "HDR JXL requires full-resolution 16-bit integer samples".into(),
+            ));
+        }
+        Ok(color.tf.cicp().map(|transfer| [primaries, transfer, 0, 1]))
+    }
+
+    fn open_static_pixel_image(path: &Path, modular_only: bool) -> Result<::jxl_oxide::JxlImage> {
         let image = ::jxl_oxide::JxlImage::builder().open(path).map_err(|e| {
             ImgQualityError::AnalysisError(format!("invalid pixel JXL codestream: {e}"))
         })?;
@@ -1124,23 +1816,83 @@ pub mod jxl {
             || image.num_loaded_keyframes() != 1
             || metadata.animation.is_some()
             || metadata.preview.is_some()
-            || metadata.xyb_encoded
+            || (modular_only && metadata.xyb_encoded)
             || metadata.ec_info.len() > 1
             || metadata
                 .ec_info
                 .iter()
                 .any(|channel| channel.alpha_associated() != Some(false))
-            || (0..image.num_loaded_frames()).any(|i| {
-                image
-                    .frame(i)
-                    .is_none_or(|f| f.header().encoding != ::jxl_oxide::frame::Encoding::Modular)
-            })
+            || (modular_only
+                && (0..image.num_loaded_frames()).any(|i| {
+                    image.frame(i).is_none_or(|f| {
+                        f.header().encoding != ::jxl_oxide::frame::Encoding::Modular
+                    })
+                }))
         {
+            return Err(ImgQualityError::AnalysisError(format!(
+                "JXL does not satisfy the single-image pixel contract (modular_only={modular_only})"
+            )));
+        }
+        Ok(image)
+    }
+
+    /// A bounded difference in code values is meaningful only in a proved color domain.
+    /// Other source domains continue to require exact displayed samples.
+    pub(crate) fn bounded_lossy_color_domain(source: &Path, candidate: &Path) -> Result<bool> {
+        use crate::image::format_detect::{FormatKind, detect_true_format};
+        use crate::image_detection::{CompressionType, DetectedFormat, detect_compression};
+        use ::jxl_oxide::color::{ColourEncoding, ColourSpace, TransferFunction, WhitePoint};
+        use image::ImageDecoder;
+        use std::io::BufReader;
+
+        let image = open_static_pixel_image(candidate, false)?;
+        let metadata = &image.image_header().metadata;
+        if metadata.bit_depth.bits_per_sample() != 8
+            || metadata.ec_info.iter().any(|alpha| alpha.bit_depth.bits_per_sample() != 8 || alpha.dim_shift != 0)
+            || detect_true_format(source)? != FormatKind::Tiff
+            || super::original_archive_reason(source)?.is_some()
+            || detect_compression(&DetectedFormat::TIFF, source)? != CompressionType::Lossy
+            // Additional colorimetry or an ExifIFD needs its own interpretation.
+            || super::tiff_family::contains_any_ifd_tag(source, &[318, 319, 34665])?
+        {
+            return Ok(false);
+        }
+        let mut decoder =
+            image::codecs::tiff::TiffDecoder::new(BufReader::new(std::fs::File::open(source)?))
+                .map_err(|e| {
+                    ImgQualityError::AnalysisError(format!("cannot read TIFF color domain: {e}"))
+                })?;
+        let layout = decoder.prepare_image()?.layout;
+        if !matches!(
+            layout.color,
+            image::ColorType::L8
+                | image::ColorType::La8
+                | image::ColorType::Rgb8
+                | image::ColorType::Rgba8
+        ) {
+            return Ok(false);
+        }
+        let matches = if super::tiff_family::contains_ifd_tag(source, 34675)? {
+            let profile = decoder
+                .icc_profile()
+                .map_err(|e| ImgQualityError::AnalysisError(e.to_string()))?;
+            profile
+                .as_deref()
+                .is_some_and(|icc| !icc.is_empty() && image.original_icc() == Some(icc))
+        } else {
+            let color = &metadata.colour_encoding;
+            if layout.color.has_color() {
+                color.is_srgb()
+            } else {
+                matches!(color, ColourEncoding::Enum(c) if c.colour_space == ColourSpace::Grey && c.white_point == WhitePoint::D65 && c.tf == TransferFunction::Srgb)
+            }
+        };
+        if !matches {
             return Err(ImgQualityError::AnalysisError(
-                "JXL is not a complete single-image modular pixel encoding".into(),
+                "JXL original color declaration differs from the TIFF source".into(),
             ));
         }
-        Ok(metadata.colour_encoding.cicp())
+        Ok(true)
     }
 
     /// Classify JXL compression from codestream evidence.
@@ -1226,17 +1978,23 @@ pub mod jxl {
         }
     }
 
-    /// Verifies if a file starts with a valid JXL codestream signature.
-    ///
+    pub(crate) fn has_signature(bytes: &[u8]) -> bool {
+        bytes.starts_with(crate::constants::JXL_CODESTREAM_MAGIC)
+            || bytes.starts_with(crate::constants::JXL_CONTAINER_MAGIC)
+    }
+
+    /// Recognizes the codestream marker or the complete container signature box.
     /// # Errors
-    ///
-    /// Returns an error if the file cannot be opened or read.
+    /// Returns the I/O error when the file or its signature cannot be read.
     pub fn verify_signature(path: &Path) -> std::io::Result<bool> {
         use std::io::Read;
-        let mut file = fs::File::open(path)?;
-        let mut sig = [0u8; 2];
-        file.read_exact(&mut sig)?;
-        Ok(sig == [0xFF, 0x0A] || sig == [0x00, 0x00])
+        let mut file = crate::io_utils::open_regular_nofollow(path)?;
+        let mut header = [0; 12];
+        file.read_exact(&mut header[..2])?;
+        if header[..2] == [0, 0] {
+            file.read_exact(&mut header[2..])?;
+        }
+        Ok(has_signature(&header))
     }
 
     /// Verifies if a file starts with a valid JXL codestream signature.
@@ -1250,6 +2008,10 @@ pub mod jxl {
 }
 
 pub mod tiff_family {
+    mod payload;
+    pub(in crate::image) use payload::plain_lossless_tiff;
+    pub use payload::{measure_encoded_bytes, native_jpeg_raster, primary_jpeg_strip_digest};
+
     use crate::unified_error::{ImgQualityError, Result};
     use serde_json::Value;
     use std::io::{Read, Seek, SeekFrom};
@@ -1301,7 +2063,17 @@ pub mod tiff_family {
     /// Traverse the classic TIFF or `BigTIFF` main-IFD chain and report whether
     /// it contains `wanted_tag`.
     pub(crate) fn contains_ifd_tag(path: &Path, wanted_tag: u16) -> Result<bool> {
-        probe_ifds(path, Some(wanted_tag))
+        contains_any_ifd_tag(path, &[wanted_tag])
+    }
+
+    /// # Errors
+    /// Returns an error if the TIFF directory cannot be traversed safely.
+    pub fn declares_icc(path: &Path) -> Result<bool> {
+        contains_ifd_tag(path, 34675)
+    }
+
+    pub(super) fn contains_any_ifd_tag(path: &Path, tags: &[u16]) -> Result<bool> {
+        probe_ifds(&mut std::fs::File::open(path)?, Some(tags), None)
     }
 
     /// Whether TIFF requires original-container archival.
@@ -1309,13 +2081,16 @@ pub mod tiff_family {
     /// Only a single gray/RGB raster with optional straight alpha is eligible.
     /// Unknown/private image tags are retained, not guessed to be metadata.
     pub fn requires_original_archive(path: &Path) -> Result<bool> {
-        probe_ifds(path, None)
+        probe_ifds(&mut std::fs::File::open(path)?, None, None)
     }
 
     // Some(tag) keeps the existing provenance/RAW lookup; None audits the
     // primary raster contract using the same bounded TIFF/BigTIFF traversal.
-    fn probe_ifds(path: &Path, wanted_tag: Option<u16>) -> Result<bool> {
-        let mut file = std::fs::File::open(path)?;
+    fn probe_ifds(
+        file: &mut std::fs::File,
+        wanted_tag: Option<&[u16]>,
+        mut payload: Option<&mut payload::Layout>,
+    ) -> Result<bool> {
         let file_len = file.metadata()?.len();
         let mut header = [0_u8; 8];
         file.read_exact(&mut header)?;
@@ -1346,7 +2121,7 @@ pub mod tiff_family {
                             .to_string(),
                     ));
                 }
-                (true, read_tiff_u64(&mut file, little_endian)?)
+                (true, read_tiff_u64(file, little_endian)?)
             }
             _ => {
                 return Err(ImgQualityError::AnalysisError(
@@ -1384,9 +2159,9 @@ pub mod tiff_family {
             }
             file.seek(SeekFrom::Start(ifd_offset))?;
             let entry_count = if big_tiff {
-                read_tiff_u64(&mut file, little_endian)?
+                read_tiff_u64(file, little_endian)?
             } else {
-                u64::from(read_tiff_u16(&mut file, little_endian)?)
+                u64::from(read_tiff_u16(file, little_endian)?)
             };
             let table_size = entry_count
                 .checked_mul(entry_size)
@@ -1406,13 +2181,22 @@ pub mod tiff_family {
                     "TIFF: truncated IFD while probing protected provenance".to_string(),
                 ));
             }
+            if let Some(layout) = payload.as_deref_mut() {
+                if entry_count > 4096 {
+                    return Err(ImgQualityError::AnalysisError(
+                        "TIFF raster descriptor limit exceeded".into(),
+                    ));
+                }
+                layout.reserve_structure(0, if big_tiff { 16 } else { 8 });
+                layout.reserve_structure(ifd_offset, ifd_offset + table_size);
+            }
             let mut archive_tags = std::collections::HashSet::new();
             for index in 0..entry_count {
                 let entry_offset = ifd_offset + count_size + index * entry_size;
                 file.seek(SeekFrom::Start(entry_offset))?;
-                let tag = read_tiff_u16(&mut file, little_endian)?;
+                let tag = read_tiff_u16(file, little_endian)?;
                 if let Some(wanted) = wanted_tag {
-                    if tag == wanted {
+                    if wanted.contains(&tag) {
                         return Ok(true);
                     }
                     continue;
@@ -1422,13 +2206,22 @@ pub mod tiff_family {
                         "TIFF: duplicate archive descriptor".into(),
                     ));
                 }
+                if let Some(layout) = payload.as_deref_mut() {
+                    let position = file.stream_position()?;
+                    layout
+                        .observe(file, tag, little_endian, big_tiff, file_len)
+                        .map_err(|error| {
+                            ImgQualityError::AnalysisError(format!("TIFF payload: {error}"))
+                        })?;
+                    file.seek(SeekFrom::Start(position))?;
+                }
                 match tag {
                     258 | 262 | 277 | 297 | 338 | 339 => {
-                        let field_type = read_tiff_u16(&mut file, little_endian)?;
+                        let field_type = read_tiff_u16(file, little_endian)?;
                         let count = if big_tiff {
-                            read_tiff_u64(&mut file, little_endian)?
+                            read_tiff_u64(file, little_endian)?
                         } else {
-                            u64::from(read_tiff_u32(&mut file, little_endian)?)
+                            u64::from(read_tiff_u32(file, little_endian)?)
                         };
                         if field_type != 3 || !(1..=4).contains(&count) {
                             return Ok(true);
@@ -1436,9 +2229,9 @@ pub mod tiff_family {
                         let inline_size = if big_tiff { 8 } else { 4 };
                         if count * 2 > inline_size {
                             let offset = if big_tiff {
-                                read_tiff_u64(&mut file, little_endian)?
+                                read_tiff_u64(file, little_endian)?
                             } else {
-                                u64::from(read_tiff_u32(&mut file, little_endian)?)
+                                u64::from(read_tiff_u32(file, little_endian)?)
                             };
                             if offset
                                 .checked_add(count * 2)
@@ -1451,7 +2244,7 @@ pub mod tiff_family {
                             file.seek(SeekFrom::Start(offset))?;
                         }
                         let values = (0..count)
-                            .map(|_| read_tiff_u16(&mut file, little_endian))
+                            .map(|_| read_tiff_u16(file, little_endian))
                             .collect::<Result<Vec<_>>>()?;
                         match tag {
                             258 => bits = values,
@@ -1461,6 +2254,35 @@ pub mod tiff_family {
                             338 => extra_samples = values,
                             339 => sample_format = values,
                             _ => return Ok(true),
+                        }
+                    }
+                    // TIFF XMP lives in a BYTE field. The projection can be
+                    // the only indication that a single raster represents VR.
+                    700 => {
+                        let field_type = read_tiff_u16(file, little_endian)?;
+                        let count = if big_tiff {
+                            read_tiff_u64(file, little_endian)?
+                        } else {
+                            u64::from(read_tiff_u32(file, little_endian)?)
+                        };
+                        if field_type != 1 || count > crate::metadata::MAX_XMP_PREVIEW_BYTES {
+                            return Ok(true);
+                        }
+                        if count > if big_tiff { 8 } else { 4 } {
+                            let offset = if big_tiff {
+                                read_tiff_u64(file, little_endian)?
+                            } else {
+                                u64::from(read_tiff_u32(file, little_endian)?)
+                            };
+                            if offset.checked_add(count).is_none_or(|end| end > file_len) {
+                                return Ok(true);
+                            }
+                            file.seek(SeekFrom::Start(offset))?;
+                        }
+                        let mut bytes = Vec::new();
+                        file.take(count).read_to_end(&mut bytes)?;
+                        if super::super::special_media::xmp_reason(&bytes).is_some() {
+                            return Ok(true);
                         }
                     }
                     // Encoding/layout fields plus metadata copied and audited by
@@ -1483,7 +2305,6 @@ pub mod tiff_family {
                     | 322..=325
                     | 340
                     | 341
-                    | 700
                     | 33432
                     | 33723
                     | 34665
@@ -1495,9 +2316,9 @@ pub mod tiff_family {
             let next_offset = ifd_offset + count_size + entry_count * entry_size;
             file.seek(SeekFrom::Start(next_offset))?;
             ifd_offset = if big_tiff {
-                read_tiff_u64(&mut file, little_endian)?
+                read_tiff_u64(file, little_endian)?
             } else {
-                u64::from(read_tiff_u32(&mut file, little_endian)?)
+                u64::from(read_tiff_u32(file, little_endian)?)
             };
         }
         if wanted_tag.is_some() {
@@ -1512,11 +2333,12 @@ pub mod tiff_family {
         let ordinary_channels = (samples == color_samples && extra_samples.is_empty()) || has_alpha;
         let unsigned = sample_format.iter().all(|value| *value == 1)
             && bits.iter().all(|value| matches!(value, 1 | 2 | 4 | 8 | 16));
-        let float32 =
-            sample_format.iter().all(|value| *value == 3) && bits.iter().all(|value| *value == 32);
+        // An intermediate capable of carrying floats is not proof that
+        // non-normalized samples survive the final integer pixel comparison.
         Ok(visited.is_empty()
             || !ordinary_channels
-            || !(unsigned || float32)
+            || !unsigned
+            || bits.windows(2).any(|pair| pair[0] != pair[1])
             || !(bits.len() == 1 || bits.len() == usize::from(samples))
             || !(sample_format.len() == 1 || sample_format.len() == usize::from(samples)))
     }
@@ -1581,7 +2403,7 @@ pub mod tiff_family {
             .arg("-StripByteCounts")
             .arg("-TileOffsets")
             .arg("-TileByteCounts")
-            .arg(crate::path_safety::exiftool_path_arg(path).as_ref())
+            .arg(crate::path_safety::exiftool_path_arg(path))
             .output()
             .map_err(|e| {
                 ImgQualityError::AnalysisError(format!("Failed to execute exiftool: {e}"))
@@ -1779,6 +2601,20 @@ mod tests {
     use tempfile::NamedTempFile;
 
     #[test]
+    fn transparent_webp_fragment_shorter_than_native_probe_still_requires_decoding() {
+        let tiny = ::webp::Encoder::from_rgba(&[0; 48 * 48 * 4], 48, 48).encode_lossless();
+        let mut data = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\x10\0\0\0\x2f\0\0\x2f\0\0".to_vec();
+        data.extend_from_slice(&tiny[12..]);
+        let size = u32::try_from(data.len() - 8).unwrap();
+        data[4..8].copy_from_slice(&size.to_le_bytes());
+        assert!(webp::is_lossless_from_bytes(&data).unwrap());
+        data.truncate(44);
+        data[4..8].copy_from_slice(&36_u32.to_le_bytes());
+        data[34..38].copy_from_slice(&6_u32.to_le_bytes());
+        assert!(webp::is_lossless_from_bytes(&data).is_err());
+    }
+
+    #[test]
     fn webp_compression_requires_matching_native_codec() -> crate::unified_error::Result<()> {
         let pixels = (0..16 * 16 * 3)
             .map(|i| u8::try_from(i % 251).expect("synthetic byte"))
@@ -1786,6 +2622,18 @@ mod tests {
         let encoder = ::webp::Encoder::from_rgb(&pixels, 16, 16);
         assert!(webp::is_lossless_from_bytes(&encoder.encode_lossless())?);
         assert!(!webp::is_lossless_from_bytes(&encoder.encode(70.0))?);
+        let mut extra = encoder.encode_lossless().to_vec();
+        extra.extend_from_slice(b"opaque suffix");
+        assert!(webp::is_lossless_from_bytes(&extra).is_err());
+        let mut rgba = vec![128u8; 16 * 16 * 4];
+        rgba[3] = 0;
+        let mut extended = ::webp::Encoder::from_rgba(&rgba, 16, 16)
+            .encode(80.0)
+            .to_vec();
+        assert!(!webp::is_lossless_from_bytes(&extended)?);
+        assert_eq!(&extended[12..16], b"VP8X");
+        extended[24] ^= 1;
+        assert!(webp::is_lossless_from_bytes(&extended).is_err());
         for fake in [
             &b"RIFF\x12\x00\x00\x00WEBPVP8L\x05\x00\x00\x00\x2f\x00\x00\x00\x00\x00"[..],
             &b"RIFF\x0c\x00\x00\x00WEBPVP8 \x00\x00\x00\x00"[..],
@@ -1887,30 +2735,36 @@ mod tests {
     }
 
     #[test]
-    fn test_webp_animated_lossy_probe_detects_vp8_frame() {
-        // One VP8 (lossy) frame in an otherwise VP8L animation → lossy.
-        let mut animated = webp::synthetic_two_frame_animated_webp_for_test();
-        // Replace the first VP8L sub-chunk marker inside the first ANMF
-        // payload with VP8 (lossy). Locate "VP8L" after the ANMF header.
-        let Some(idx) = animated.windows(4).position(|window| window == b"VP8L") else {
-            panic!("synthetic animation must contain a VP8L sub-chunk");
-        };
-        animated[idx + 3] = b' ';
-
-        assert!(
-            !webp::detect_webp_animation_is_lossless(&animated)
-                .expect("mixed-codec animation must parse"),
-            "any VP8 frame makes the animation lossy"
-        );
+    fn webp_animation_needs_matching_frame_headers_and_bounds() {
+        let animated = webp::synthetic_two_frame_animated_webp_for_test();
+        let frame = animated.windows(4).rposition(|w| w == b"ANMF").unwrap();
+        let codec = frame + 8 + 16;
+        for (offset, byte) in [
+            (20, 0),
+            (frame + 8, 99),
+            (frame + 14, 1),
+            (codec + 3, b' '),
+            (codec + 8, 0),
+        ] {
+            let mut bad = animated.clone();
+            bad[offset] = byte;
+            assert!(
+                webp::is_lossless_from_bytes(&bad).is_err(),
+                "offset {offset}"
+            );
+        }
+        let mut empty = animated[..codec + 8].to_vec();
+        let size = u32::try_from(empty.len() - 8).unwrap();
+        empty[4..8].copy_from_slice(&size.to_le_bytes());
+        empty[frame + 4..frame + 8].copy_from_slice(&24_u32.to_le_bytes());
+        empty[codec + 4..].fill(0);
+        assert!(webp::detect_webp_animation_is_lossless(&empty).is_err());
     }
 
     #[test]
     fn test_webp_detect_compression_classifies_mixed_animation_as_lossy() {
-        let mut animated = webp::synthetic_two_frame_animated_webp_for_test();
-        let Some(idx) = animated.windows(4).position(|window| window == b"VP8L") else {
-            panic!("synthetic animation must contain a VP8L sub-chunk");
-        };
-        animated[idx + 3] = b' ';
+        let animated = webp::synthetic_animated_webp(true);
+        assert!(!webp::detect_webp_animation_is_lossless(&animated).unwrap());
 
         let mut file = NamedTempFile::new().expect("temporary WebP file");
         file.write_all(&animated).expect("write synthetic WebP");
@@ -2004,6 +2858,25 @@ mod tests {
                 let mut file = NamedTempFile::new().unwrap();
                 file.write_all(&fixture(&base, false)).unwrap();
                 assert!(!tiff_family::requires_original_archive(file.path()).unwrap());
+                for (depth, sample_type) in [(16, 3), (32, 1), (32, 3), (64, 3)] {
+                    let channels = [(258, depth), (262, 2), (277, 3), (339, sample_type)];
+                    std::fs::write(file.path(), fixture(&channels, false)).unwrap();
+                    assert!(tiff_family::requires_original_archive(file.path()).unwrap());
+                }
+                let mut raster = [
+                    (256, 3),
+                    (257, 1),
+                    (258, 8),
+                    (259, 1),
+                    (262, 1),
+                    (273, 0),
+                    (279, 3),
+                ];
+                raster[5].1 = u16::try_from(fixture(&raster, false).len()).unwrap();
+                let mut bytes = fixture(&raster, false);
+                bytes.extend([1, 2, 3, 0]);
+                std::fs::write(file.path(), bytes).unwrap();
+                assert_eq!(tiff_family::measure_encoded_bytes(file.path()).unwrap(), 3);
                 for (tag, value) in [(262, 5), (339, 2), (330, 8), (65000, 1), (52545, 1)] {
                     let mut tags = base.to_vec();
                     tags.retain(|(existing, _)| *existing != tag);

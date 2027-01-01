@@ -14,7 +14,8 @@ const FORENSIC_HARD_TIMEOUT: Duration = Duration::from_mins(15);
 /// Format identified from magic bytes only — never from file extension.
 // @ANCHOR:format-magic-only — detect_true_format reads magic bytes only; file extension never used
 // as format signal
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum FormatKind {
     Jpeg,
     Png,
@@ -134,8 +135,90 @@ pub fn detect_regular_file_format(path: &Path) -> Result<FormatKind> {
     detect_open_format(path, &mut crate::io_utils::open_regular_nofollow(path)?)
 }
 
+/// Bind a failure diagnostic to the admitted bytes, even when the path has been reused.
+pub(crate) fn detect_matching_source_format(
+    path: &Path,
+    expected_blake3: &str,
+) -> Option<FormatKind> {
+    let (file, observation) = VerifiedSourceFormat::open(path, expected_blake3).ok()?;
+    observation.format?;
+    observation.verify(file).ok()?.format
+}
+
+/// In-memory diagnostic from the same regular file as a complete source verification.
+pub struct VerifiedSourceFormat {
+    source: crate::batch::AdmittedImageFile,
+    expected: blake3::Hash,
+    format: Option<FormatKind>,
+}
+
+impl VerifiedSourceFormat {
+    fn open(path: &Path, expected_blake3: &str) -> std::io::Result<(std::fs::File, Self)> {
+        let expected = blake3::Hash::from_hex(expected_blake3)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        let mut file = crate::io_utils::open_regular_nofollow(path)?;
+        let source = crate::batch::AdmittedImageFile::from_metadata(path, &file.metadata()?)?;
+        let format = detect_open_format(path, &mut file)
+            .ok()
+            .filter(|kind| kind.is_known_media());
+        Ok((
+            file,
+            Self {
+                source,
+                expected,
+                format,
+            },
+        ))
+    }
+
+    fn verify(self, mut file: std::fs::File) -> std::io::Result<Self> {
+        use std::io::Seek;
+        file.rewind()?;
+        let mut hash = blake3::Hasher::new();
+        hash.update_reader(&mut file)?;
+        if hash.finalize() != self.expected {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "source content differs from its recorded BLAKE3",
+            ));
+        }
+        self.source.verify_regular_file_unchanged()?;
+        Ok(self)
+    }
+
+    /// Verify all admitted bytes even when the format is unknown.
+    /// # Errors
+    /// Rejects unreadable, changed or substituted sources.
+    pub fn capture(path: &Path, expected_blake3: &str) -> std::io::Result<Self> {
+        let (file, observation) = Self::open(path, expected_blake3)?;
+        observation.verify(file)
+    }
+
+    pub(crate) fn current_format(&self, path: &Path) -> Option<FormatKind> {
+        let format = self.format?;
+        if self.source.path() != path || self.source.verify_regular_file_unchanged().is_err() {
+            return None;
+        }
+        // The non-Unix metadata snapshot lacks an inode and change time.
+        #[cfg(not(unix))]
+        if detect_matching_source_format(path, self.expected.to_hex().as_str()) != Some(format) {
+            return None;
+        }
+        Some(format)
+    }
+}
+
 /// Returns the structural validity of a `QuickTime` `ftyp`, or None for other content.
 pub(crate) fn quicktime_brand(file: &mut std::fs::File) -> std::io::Result<Option<bool>> {
+    Ok(match movie_brand(file)? {
+        Some(FormatKind::Mov) => Some(true),
+        Some(FormatKind::Unknown) => Some(false),
+        _ => None,
+    })
+}
+
+/// Read the actual movie container, including padding before ftyp.
+pub(crate) fn movie_brand(file: &mut std::fs::File) -> std::io::Result<Option<FormatKind>> {
     use std::io::{Read, Seek, SeekFrom};
     let length = file.metadata()?.len();
     let mut offset = 0u64;
@@ -165,14 +248,23 @@ pub(crate) fn quicktime_brand(file: &mut std::fs::File) -> std::io::Result<Optio
             }
             let mut brand = [0u8; 4];
             file.read_exact(&mut brand)?;
-            if &brand == b"qt  " {
-                return Ok(Some(
-                    size >= header_len + 8
-                        && size <= length - offset
-                        && (size - header_len - 8) % 4 == 0,
-                ));
-            }
-            break;
+            let kind = if &brand == b"qt  " {
+                FormatKind::Mov
+            } else if is_mp4_brand(&brand) {
+                FormatKind::Mp4
+            } else {
+                break;
+            };
+            return Ok(Some(
+                if size >= header_len + 8
+                    && size <= length - offset
+                    && (size - header_len - 8) % 4 == 0
+                {
+                    kind
+                } else {
+                    FormatKind::Unknown
+                },
+            ));
         }
         if !matches!(&atom[4..], b"wide" | b"free" | b"skip") || size < header_len {
             break;
@@ -185,33 +277,7 @@ pub(crate) fn quicktime_brand(file: &mut std::fs::File) -> std::io::Result<Optio
     Ok(None)
 }
 
-#[cfg(test)]
-#[test]
-fn quicktime_large_and_malformed_ftyp_match_shared_detection() {
-    let mut bytes = vec![0; 4100];
-    bytes[..4].copy_from_slice(&4100u32.to_be_bytes());
-    bytes[4..12].copy_from_slice(b"ftypqt  ");
-    let file = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(file.path(), &bytes).unwrap();
-    assert_eq!(
-        quicktime_brand(&mut std::fs::File::open(file.path()).unwrap()).unwrap(),
-        Some(true)
-    );
-    assert_eq!(detect_true_format(file.path()).unwrap(), FormatKind::Mov);
-    bytes.push(0);
-    bytes[..4].copy_from_slice(&4101u32.to_be_bytes());
-    std::fs::write(file.path(), &bytes).unwrap();
-    assert_eq!(
-        quicktime_brand(&mut std::fs::File::open(file.path()).unwrap()).unwrap(),
-        Some(false)
-    );
-    assert_eq!(
-        detect_true_format(file.path()).unwrap(),
-        FormatKind::Unknown
-    );
-}
-
-pub(super) fn detect_open_format(path: &Path, file: &mut std::fs::File) -> Result<FormatKind> {
+pub(crate) fn detect_open_format(path: &Path, file: &mut std::fs::File) -> Result<FormatKind> {
     use std::io::Read;
 
     let mut buf = [0u8; 4096];
@@ -219,16 +285,14 @@ pub(super) fn detect_open_format(path: &Path, file: &mut std::fs::File) -> Resul
 
     let b = &buf[..n];
 
-    if n >= 8 && matches!(&b[4..8], b"ftyp" | b"wide" | b"free" | b"skip") {
-        match quicktime_brand(file)? {
-            Some(true) => return Ok(FormatKind::Mov),
-            Some(false) => return Ok(FormatKind::Unknown),
-            None => {}
-        }
+    if n >= 8
+        && matches!(&b[4..8], b"ftyp" | b"wide" | b"free" | b"skip")
+        && let Some(kind) = movie_brand(file)?
+    {
+        return Ok(kind);
     }
 
-    // JXL naked codestream: FF 0A
-    if n >= 2 && b[0] == 0xFF && b[1] == 0x0A {
+    if crate::image_formats::jxl::has_signature(b) {
         return Ok(FormatKind::Jxl);
     }
 
@@ -269,7 +333,7 @@ pub(super) fn detect_open_format(path: &Path, file: &mut std::fs::File) -> Resul
             return Ok(FormatKind::Heif);
         }
         if brand == b"mif1" || brand == b"msf1" {
-            return resolve_mif1_from_compatible_brands(path, brand);
+            return resolve_mif1_from_compatible_brands(path, file, brand);
         }
         if is_mp4_brand(brand) {
             return Ok(FormatKind::Mp4);
@@ -294,16 +358,6 @@ pub(super) fn detect_open_format(path: &Path, file: &mut std::fs::File) -> Resul
     // GIF: GIF8
     if n >= 4 && b[..4] == [0x47, 0x49, 0x46, 0x38] {
         return Ok(FormatKind::Gif);
-    }
-
-    // JXL ISO box: 00 00 00 0C 4A 58 4C 20 0D 0A 87 0A
-    if n >= 12
-        && b[..12]
-            == [
-                0x00, 0x00, 0x00, 0x0C, 0x4A, 0x58, 0x4C, 0x20, 0x0D, 0x0A, 0x87, 0x0A,
-            ]
-    {
-        return Ok(FormatKind::Jxl);
     }
 
     if b.starts_with(&[0x49, 0x49, 0x2A, 0x00])
@@ -590,6 +644,83 @@ pub fn validate_jpeg_forensic(path: &Path) -> Result<ForensicFormatCheck> {
     validate_format_forensic(path, FormatKind::Jpeg)
 }
 
+/// Stable, path-free reason for a strict AVIF grid rejection.
+pub const AVIF_GRID_DIMENSIONS: &str =
+    "AVIF grid dimensions are not aligned to the chroma subsampling. Original retained.";
+
+// Windows pngcheck and jpeginfo can misinterpret verbatim paths,
+// encode different Unicode paths alike and read stdin in text mode. Give it
+// one pinned, byte-verified payload under a fixed ASCII basename instead.
+// Copy only the inspected payload, never the side streams or file attributes.
+#[cfg(windows)]
+struct WindowsValidatorInput {
+    source: std::fs::File,
+    staged: std::fs::File,
+    directory: tempfile::TempDir,
+}
+
+#[cfg(windows)]
+impl WindowsValidatorInput {
+    fn bind(
+        path: &Path,
+        filename: &str,
+        command: &mut std::process::Command,
+    ) -> std::io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let mut source = crate::io_utils::open_regular_nofollow(path)?;
+        let directory = tempfile::tempdir()?;
+        let mut staged = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(directory.path().join(filename))?;
+        let length = source.metadata()?.len();
+        if std::io::copy(&mut source, &mut staged)? != length {
+            return Err(std::io::Error::other(
+                "Image size changed during validation",
+            ));
+        }
+        command.current_dir(directory.path()).arg(filename);
+        Ok(Self {
+            source,
+            staged,
+            directory,
+        })
+    }
+
+    fn verify(mut self, path: &Path) -> std::io::Result<()> {
+        use crate::io_utils::windows_file_identity;
+        use std::io::Seek;
+        let current = crate::io_utils::open_regular_nofollow(path)?;
+        self.staged.rewind()?;
+        if windows_file_identity(&current.metadata()?)?
+            != windows_file_identity(&self.source.metadata()?)?
+            || blake3::Hasher::new().update_reader(current)?.finalize()
+                != blake3::Hasher::new()
+                    .update_reader(&self.staged)?
+                    .finalize()
+        {
+            return Err(std::io::Error::other(
+                "Image identity or bytes changed during validation",
+            ));
+        }
+        drop(self.staged);
+        self.directory.close()
+    }
+}
+
+#[cfg(windows)]
+fn jpeginfo_confirms_input(stdout: &str, stderr: &str) -> bool {
+    let mut fields = stdout.split_ascii_whitespace();
+    stderr.trim().is_empty()
+        && stdout.lines().count() == 1
+        && fields.next() == Some("input.jpg")
+        && matches!(fields.next_back(), Some("OK" | "[OK]"))
+}
+
 fn validate_format_with_tool(
     path: &Path,
     policy: ForensicFormatTool,
@@ -604,9 +735,24 @@ fn validate_format_with_tool(
     }
 
     let mut command = std::process::Command::new(tool);
-    command
-        .args(policy.args_before_path)
-        .arg(crate::safe_path_arg(path).as_ref());
+    command.args(policy.args_before_path);
+    #[cfg(windows)]
+    let validator_input = if matches!(policy.format, FormatKind::Png | FormatKind::Jpeg) {
+        let name = if policy.format == FormatKind::Png {
+            "input.png"
+        } else {
+            "input.jpg"
+        };
+        Some(
+            WindowsValidatorInput::bind(path, name, &mut command)
+                .map_err(ImgQualityError::IoError)?,
+        )
+    } else {
+        command.arg(crate::safe_path_arg(path));
+        None
+    };
+    #[cfg(not(windows))]
+    command.arg(crate::safe_path_arg(path));
     let output = crate::process_runner::run_command_with_liveness_timeout(
         &mut command,
         FORENSIC_SOFT_TIMEOUT,
@@ -620,12 +766,54 @@ fn validate_format_with_tool(
             path.display()
         ))
     })?;
+    #[cfg(windows)]
+    if let Some(input) = validator_input {
+        input.verify(path).map_err(ImgQualityError::IoError)?;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // avifdec can print "Image decoded" before rejecting the grid. Only its
+    // failure status and the specific diagnostic establish this failure.
+    if !output.status.success()
+        && policy.format == FormatKind::Avif
+        && stdout
+            .lines()
+            .chain(stderr.lines())
+            .map(str::trim)
+            .any(|line| {
+                line.starts_with("* Grid image width (")
+                    && line.contains("shall be even if chroma is subsampled in that dimension")
+            })
+    {
+        // Admission reports this failure once. Do not also report a tool crash.
+        tracing::debug!(
+            target: "mfb.format_detect", exit_code = ?output.status.code(),
+            stdout_bytes = output.stdout.len(), stderr_bytes = output.stderr.len(),
+            "avifdec rejected grid dimensions for chroma subsampling"
+        );
+        return Err(ImgQualityError::AnalysisError(
+            AVIF_GRID_DIMENSIONS.to_owned(),
+        ));
+    }
     crate::infra::logging::log_captured_process_output(
         &crate::common_utils::format_command_for_audit(&command),
         output.status,
-        &String::from_utf8_lossy(&output.stdout),
-        &String::from_utf8_lossy(&output.stderr),
+        &stdout,
+        &stderr,
     );
+
+    // jpeginfo v1.7.1 may exit zero with only a "can't open" diagnostic.
+    // Require a positive report for our single fixed input, even on exit zero.
+    #[cfg(windows)]
+    if policy.format == FormatKind::Jpeg
+        && output.status.success()
+        && !jpeginfo_confirms_input(&stdout, &stderr)
+    {
+        return Err(forensic_validation_error(format!(
+            "forensic validation failed for {}: jpeginfo did not confirm the inspected bytes",
+            path.display()
+        )));
+    }
 
     if output.status.success() {
         // Per-file success is retained in debug logs; printing thousands of lines in
@@ -644,8 +832,6 @@ fn validate_format_with_tool(
         });
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
     Err(forensic_validation_error(format!(
         "forensic validation failed for {} using {} ({}, status={}): stdout={} stderr={}",
         path.display(),
@@ -666,8 +852,12 @@ fn forensic_validation_error(message: String) -> ImgQualityError {
     ImgQualityError::AnalysisError(message)
 }
 
-fn resolve_mif1_from_compatible_brands(path: &Path, major_brand: &[u8]) -> Result<FormatKind> {
-    use std::io::Read;
+fn resolve_mif1_from_compatible_brands(
+    path: &Path,
+    file: &mut std::fs::File,
+    major_brand: &[u8],
+) -> Result<FormatKind> {
+    use std::io::{Read, Seek};
 
     let scan_bytes =
         crate::numeric_cast::u64_to_usize_strict(crate::constants::BYTES_PER_MB, "isobmff_scan")
@@ -676,7 +866,7 @@ fn resolve_mif1_from_compatible_brands(path: &Path, major_brand: &[u8]) -> Resul
                     "ISOBMFF scan byte count does not fit usize".to_string(),
                 )
             })?;
-    let mut file = std::fs::File::open(path)?;
+    file.rewind()?;
     let mut data = vec![0u8; scan_bytes];
     let read_len = file.read(&mut data).map_err(ImgQualityError::IoError)?;
     data.truncate(read_len);
@@ -867,6 +1057,30 @@ mod tests {
         f
     }
 
+    #[test]
+    fn quicktime_large_and_malformed_ftyp_match_shared_detection() {
+        let mut bytes = vec![0; 4100];
+        bytes[..4].copy_from_slice(&4100u32.to_be_bytes());
+        bytes[4..12].copy_from_slice(b"ftypqt  ");
+        let file = write_tmp(&bytes);
+        assert_eq!(
+            quicktime_brand(&mut std::fs::File::open(file.path()).unwrap()).unwrap(),
+            Some(true)
+        );
+        assert_eq!(detect_true_format(file.path()).unwrap(), FormatKind::Mov);
+        bytes.push(0);
+        bytes[..4].copy_from_slice(&4101u32.to_be_bytes());
+        std::fs::write(file.path(), &bytes).unwrap();
+        assert_eq!(
+            quicktime_brand(&mut std::fs::File::open(file.path()).unwrap()).unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            detect_true_format(file.path()).unwrap(),
+            FormatKind::Unknown
+        );
+    }
+
     const ONE_BY_ONE_RGBA_PNG: &[u8] = &[
         0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
         0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
@@ -903,6 +1117,23 @@ mod tests {
             err.to_string().contains("jpeginfo"),
             "unexpected missing-tool error: {err}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn avif_grid_rejection_after_decode_is_a_single_path_free_admission_error() {
+        let file = write_tmp(b"synthetic");
+        let mut policy = forensic_tool_for_format(FormatKind::Avif).unwrap();
+        policy.args_before_path = &[
+            "-c",
+            "echo 'Image decoded'; echo ' * Grid image width (127) or height (64) or tile width (64) or height (64) shall be even if chroma is subsampled in that dimension.' >&2; exit 1",
+        ];
+        let error = validate_format_with_tool(file.path(), policy, Path::new("/bin/sh"))
+            .expect_err("a success line cannot override the decoder's failure");
+        assert!(matches!(
+            error,
+            ImgQualityError::AnalysisError(reason) if reason == AVIF_GRID_DIMENSIONS
+        ));
     }
 
     #[cfg(unix)]
@@ -1101,6 +1332,93 @@ mod tests {
         assert_eq!(detect_true_format(f.path()).unwrap(), FormatKind::Png);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_jpeginfo_requires_positive_evidence() {
+        let healthy = "input.jpg    128 x 96 24bit N JFIF 872 OK      \r\n";
+        assert!(jpeginfo_confirms_input(healthy, ""));
+        assert!(!jpeginfo_confirms_input(
+            "",
+            "jpeginfo: can't open 'input.jpg'"
+        ));
+        assert!(!jpeginfo_confirms_input("", ""));
+        assert!(!jpeginfo_confirms_input(healthy, "unexpected diagnostic"));
+        assert!(!jpeginfo_confirms_input("other.jpg 1 x 1 OK", ""));
+        assert!(!jpeginfo_confirms_input("input.jpg 1 x 1 WARNING", ""));
+        assert!(!jpeginfo_confirms_input(&healthy.repeat(2), ""));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_jpeginfo_checks_verbatim_paths_and_rejects_truncated_bytes() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut bytes = Vec::new();
+        let rgb = image::RgbImage::from_fn(64, 48, |x, y| {
+            image::Rgb([u8::try_from(x).unwrap(), u8::try_from(y).unwrap(), 199])
+        });
+        image::DynamicImage::ImageRgb8(rgb).write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Jpeg,
+        )?;
+        for name in ["plain.jpg", "条纹 29.jpg", "-𝄞🟢.jpg"] {
+            let file = dir.path().join(name);
+            std::fs::write(&file, &bytes)?;
+            let path = file.canonicalize()?;
+            let stream = std::path::PathBuf::from(format!("{}:标签", path.display()));
+            let tag = b"\0\xff\r\n";
+            std::fs::write(&stream, tag)?;
+            let report = validate_jpeg_forensic(&path)?;
+            assert_eq!(report.format, FormatKind::Jpeg);
+            assert_eq!(std::fs::read(&path)?, bytes);
+            assert_eq!(std::fs::read(&stream)?, tag);
+            let truncated = &bytes[..bytes.len() / 2];
+            std::fs::write(&path, truncated)?;
+            let refused = validate_jpeg_forensic(&path).expect_err("truncated JPEG admitted");
+            assert!(
+                refused
+                    .to_string()
+                    .contains("forensic validation failed for"),
+                "wrong failure for {name}: {refused}"
+            );
+            assert_eq!(std::fs::read(&path)?, truncated);
+            assert_eq!(std::fs::read(&stream)?, tag);
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_pngcheck_validates_unicode_and_verbatim_input_without_losing_bytes()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        for name in ["plain.png", "条纹 29.png", "-𝄞🟢.png"] {
+            let file = dir.path().join(name);
+            std::fs::write(&file, ONE_BY_ONE_RGBA_PNG)?;
+            let path = file.canonicalize()?;
+            let stream = std::path::PathBuf::from(format!("{}:标签", path.display()));
+            let tag = b"\0\xff\r\n";
+            std::fs::write(&stream, tag)?;
+            let report = validate_format_forensic(&path, FormatKind::Png)?;
+            assert_eq!(report.format, FormatKind::Png);
+            assert_eq!(std::fs::read(&path)?, ONE_BY_ONE_RGBA_PNG);
+            assert_eq!(std::fs::read(&stream)?, tag);
+            let mut damaged = ONE_BY_ONE_RGBA_PNG.to_vec();
+            *damaged.last_mut().expect("IEND CRC") ^= 1;
+            std::fs::write(&path, &damaged)?;
+            let refused =
+                validate_format_forensic(&path, FormatKind::Png).expect_err("corrupt IEND CRC");
+            assert!(
+                refused
+                    .to_string()
+                    .contains("forensic validation failed for"),
+                "wrong failure for {name}: {refused}"
+            );
+            assert_eq!(std::fs::read(&path)?, damaged);
+            assert_eq!(std::fs::read(&stream)?, tag);
+        }
+        Ok(())
+    }
+
     #[test]
     fn forensic_png_validation_invokes_pngcheck_successfully() {
         let f = write_tmp(ONE_BY_ONE_RGBA_PNG);
@@ -1113,7 +1431,14 @@ mod tests {
 
         assert_eq!(check.format, FormatKind::Png);
         assert!(
-            check.tool.ends_with(crate::constants::TOOL_PNGCHECK),
+            std::path::Path::new(&check.tool)
+                .file_name()
+                .is_some_and(|name| name
+                    == std::ffi::OsStr::new(&format!(
+                        "{}{}",
+                        crate::constants::TOOL_PNGCHECK,
+                        std::env::consts::EXE_SUFFIX
+                    ))),
             "unexpected PNG validator path: {}",
             check.tool
         );
@@ -1284,6 +1609,19 @@ mod tests {
             detect_true_format(tga_like.path()).unwrap(),
             FormatKind::Unknown
         );
+    }
+
+    #[test]
+    fn mif1_uses_the_open_source_when_a_path_is_replaced() {
+        let source = write_tmp(b"\x00\x00\x00\x14ftypmif1\x00\x00\x00\x00avif");
+        let mut original = source.reopen().unwrap();
+        let replacement = write_tmp(b"\x00\x00\x00\x14ftypmif1\x00\x00\x00\x00heif");
+        std::fs::rename(replacement.path(), source.path()).unwrap();
+        assert_eq!(
+            detect_open_format(source.path(), &mut original).unwrap(),
+            FormatKind::Avif
+        );
+        assert_eq!(detect_true_format(source.path()).unwrap(), FormatKind::Heif);
     }
 
     #[test]

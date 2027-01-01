@@ -850,6 +850,10 @@ fn djxl_reconstructs(path: &Path, djxl: &Path) -> Result<bool, String> {
             })?
             .len();
         if output_len > 0 {
+            foundation::image::jxl_utils::verify_reconstructed_jpeg_bytes(
+                path,
+                reconstructed.path(),
+            )?;
             return Ok(true);
         }
     }
@@ -885,6 +889,10 @@ fn djxl_reconstructs(path: &Path, djxl: &Path) -> Result<bool, String> {
             })?
             .len();
         if output_len > 0 {
+            foundation::image::jxl_utils::verify_reconstructed_jpeg_bytes(
+                path,
+                reconstructed.path(),
+            )?;
             return Ok(true);
         }
     }
@@ -918,6 +926,52 @@ fn finding(path: &Path, reason: &str) -> Finding {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn djxl_success_requires_independent_jpeg_bytes() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir()?;
+        let tool = temp.path().join("djxl");
+        let jpeg = include_bytes!("../../../foundation/tests/fixtures/gradient-q55-s0.jpg.fixture");
+        let original = temp.path().join("original.jpg");
+        let path = temp.path().join("sample.jxl");
+        for data in [
+            include_bytes!(
+                "../../../foundation/tests/fixtures/gradient-q55-s0-default.jxl.fixture"
+            )
+            .as_slice(),
+            include_bytes!("../../../foundation/tests/fixtures/gradient-q55-s0-0.jxl.fixture")
+                .as_slice(),
+        ] {
+            fs::write(&path, data)?;
+            for mode in [
+                "",
+                r#"if [ "$4" = "--reconstruct_jpeg" ]; then echo "unknown option --reconstruct_jpeg" >&2; exit 1; fi"#,
+            ] {
+                fs::write(
+                    &tool,
+                    format!(
+                        "#!/bin/sh\nset -e\n{mode}\ncat \"$(dirname \"$0\")/original.jpg\" > \"$2\"\necho 'Reconstructed to JPEG.' >&2\n"
+                    ),
+                )?;
+                fs::set_permissions(&tool, fs::Permissions::from_mode(0o700))?;
+                fs::write(&original, jpeg)?;
+                assert!(djxl_reconstructs(&path, &tool)?);
+                let mut wrong = jpeg.to_vec();
+                wrong[100] ^= 1;
+                fs::write(&original, wrong)?;
+                for probe in [Probe::Djxl, Probe::Correlate] {
+                    let failure = inspect(&path, probe, Some(&tool))
+                        .expect("mismatched bytes must block recovery");
+                    assert!(failure.reason.contains("Check djxl compatibility"));
+                    assert_ne!(failure.reason, "djxl_jpeg_reconstruction_failed");
+                }
+                assert_eq!(fs::read(&path)?, data);
+            }
+        }
+        Ok(())
+    }
 
     fn test_args(input_dir: PathBuf) -> Args {
         Args {

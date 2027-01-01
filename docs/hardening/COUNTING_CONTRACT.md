@@ -23,6 +23,12 @@ worker exit observation and raw diagnostics remain available. Pause and
 fail-fast both report remaining work. A stopped batch must not force its
 progress bar to 100 percent.
 
+A single planned IMG or VID source that fails its admission check before the
+worker starts has one failed outcome and a null exit code. The launcher records
+that refusal with the run and invocation IDs before publishing the count.
+History distinguishes it from the rest of the queue that was never scheduled.
+If the launcher cannot save that evidence, the counts stay unknown.
+
 - `succeeded`: this route's required delivery proofs completed.
 - `failed`: an explicit per-file failure; the source is retained.
 - `skipped`: an intentional policy decision or valid checkpoint reuse, not a
@@ -39,6 +45,9 @@ all entries ever stored in a checkpoint.
 
 ## Evidence And Reporting
 
+- Live image totals and the worker summary count each final file outcome once.
+  Completing JXL encoding adds no delivery success. An XMP sidecar contributes
+  one merge outcome after any permitted retry finishes.
 - Conversion success rate is `succeeded / (succeeded + failed)`, displayed with
   its numerator/denominator and two rounded decimal places. Skipped,
   ignored and unprocessed items are excluded. With no active outcomes the rate
@@ -55,6 +64,9 @@ all entries ever stored in a checkpoint.
   passthrough results. They are not recomputed from a source tree that may have
   been cleaned. An incomplete scan fails closed. Matching counts do not imply
   matching identities or bytes; extra outputs remain an explicit warning.
+  When counts agree but verification fails, the receipt reports the failed check
+  with equal counts. History also recognizes older receipts that reported this
+  case as zero fewer files and preserves their original diagnostic text.
 - Fast IMG receipts must have unique relative paths within each delivery tier
   and unique recorded Photos UUIDs across tiers. Output-root and source-root
   paths are separate domains. Duplicate proof is rejected at marker read,
@@ -126,6 +138,11 @@ all entries ever stored in a checkpoint.
   scoped review notice; invalid delivery receipts, safety conflicts, missing control
   evidence and abnormal termination cannot inherit a confirmed partial verdict.
   Neither display truncation nor matching inventory substitutes for complete proof.
+
+The launcher and the archived history compare input and output bytes for files
+converted in this run. Both measurements must be available to show a percentage,
+and a zero input size leaves the percentage undefined. Adjacent files, previous
+outputs and the size of an in-place input cannot supply a missing measurement.
 
 ## Regression Scope
 

@@ -19,9 +19,13 @@ pub const JPEG_EXECUTION_SCHEMA_VERSION: i32 =
     super::super::mfb_sqlite_store::FAST_IMG_JPEG_EXECUTION_SCHEMA_VERSION;
 pub const AVIF_EXECUTION_SCHEMA_VERSION: i32 =
     super::super::mfb_sqlite_store::FAST_IMG_AVIF_EXECUTION_SCHEMA_VERSION;
-pub const EXECUTION_TABLES: [(&str, i32); 2] = [
+pub const EXECUTION_TABLES: [(&str, i32); 3] = [
     ("fast_img_jpeg_execution", JPEG_EXECUTION_SCHEMA_VERSION),
     ("fast_img_avif_execution", AVIF_EXECUTION_SCHEMA_VERSION),
+    (
+        "fast_img_final_jpeg_decode",
+        super::super::mfb_sqlite_store::FAST_IMG_FINAL_DECODE_SCHEMA_VERSION,
+    ),
 ];
 const MAX_RECEIPT_BYTES: usize = 32 * 1024;
 const MAX_SOURCE_RECEIPTS: usize = 64;
@@ -69,6 +73,7 @@ pub struct EncoderInvocation {
 }
 
 pub type JpegEncoderInvocation = EncoderInvocation;
+pub type JpegDecoderInvocation = EncoderInvocation;
 pub type AvifEncoderInvocation = EncoderInvocation;
 
 /// Verified private JPEG input and metadata-prepared candidate for existing-JXL replacement.
@@ -120,7 +125,7 @@ fn validate_digest(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_invocation(invocation: &EncoderInvocation) -> Result<()> {
+pub(super) fn validate_invocation(invocation: &EncoderInvocation) -> Result<()> {
     validate_digest(&invocation.executable_blake3)?;
     ensure!(
         Path::new(&invocation.executable).is_absolute()
@@ -132,7 +137,7 @@ fn validate_invocation(invocation: &EncoderInvocation) -> Result<()> {
             && invocation.idle_timeout_seconds > 0
             && invocation.hard_timeout_seconds > 0
             && invocation.exit_code == 0,
-        "Fast IMG execution must describe one successful bounded encoder invocation"
+        "Fast IMG execution must describe one successful bounded codec invocation"
     );
     Ok(())
 }
@@ -236,7 +241,8 @@ fn validate_receipt(
             match (receipt.schema_version, &receipt.reconstructed_jpeg_blake3) {
                 (1, None) => ensure!(
                     receipt.candidate_blake3.is_none()
-                        && crate::safe_path_arg(&source) == receipt.encoder.argv[0],
+                        && crate::safe_path_arg(&source)
+                            == std::ffi::OsStr::new(&receipt.encoder.argv[0]),
                     "Fast IMG JPEG execution command does not match its admitted source"
                 ),
                 (2, Some(reconstructed_blake3)) => {
@@ -250,7 +256,8 @@ fn validate_receipt(
                     ensure!(
                         receipt.candidate_blake3.as_ref() == Some(&receipt.output_blake3)
                             && input.is_absolute()
-                            && crate::safe_path_arg(&source) != receipt.encoder.argv[0]
+                            && crate::safe_path_arg(&source)
+                                != std::ffi::OsStr::new(&receipt.encoder.argv[0])
                             && input.parent() == scratch.parent()
                             && input
                                 .file_name()
@@ -491,7 +498,7 @@ fn write_marker_with_execution(
         ensure!(payload.len() <= MAX_RECEIPT_BYTES, "Fast IMG execution payload exceeds limit");
         let key = receipt_key(kind, &receipt)?;
         let table = kind.table();
-        tx.execute(
+        let inserted = tx.execute(
             &format!("INSERT INTO {table}(task_key,source_rel,receipt_key,payload,payload_blake3)
              VALUES(?1,?2,?3,?4,?5) ON CONFLICT(task_key,source_rel,receipt_key) DO NOTHING"),
             params![receipt.task_key, receipt.source_rel, key.as_bytes().as_slice(), payload, blake3::hash(&payload).as_bytes().as_slice()],
@@ -505,7 +512,29 @@ fn write_marker_with_execution(
             actual == receipt,
             "Fast IMG execution receipt changed; transaction must roll back"
         );
-        tx.commit().context("Cannot commit Fast IMG execution and output together")
+        tx.commit().context("Cannot commit Fast IMG execution and output together")?;
+        if inserted == 0 {
+            return Ok(());
+        }
+        // Log the committed winner, separately from launches of exploratory candidates.
+        // The receipt key allows a local lookup without putting a media path in this event.
+        match kind {
+            Encoder::Jpeg => {
+                let switches = &receipt.encoder.argv[2..];
+                tracing::info!(target: "encoder_decision", receipt = %key.to_hex(),
+                    effort = numeric_flag(switches, JXL_ARG_EFFORT),
+                    "Committed reversible JPEG-to-JXL winner");
+            }
+            Encoder::Avif => {
+                let switches = &receipt.encoder.argv[..receipt.encoder.argv.len() - 2];
+                tracing::info!(target: "encoder_decision", receipt = %key.to_hex(),
+                    quality = numeric_flag(switches, AVIFENC_ARG_QUALITY),
+                    speed = numeric_flag(switches, AVIFENC_ARG_SPEED),
+                    lossless = switches.iter().any(|arg| arg == AVIFENC_ARG_LOSSLESS),
+                    "Committed AVIF winner");
+            }
+        }
+        Ok(())
     })().map_err(as_io)
 }
 

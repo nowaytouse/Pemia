@@ -6090,10 +6090,8 @@ mod tests {
 
     #[test]
     fn sample_from_path_result_accepts_mp4_without_gif_header_scan() {
-        let Some(ffmpeg) = crate::common_utils::resolve_tool_path("ffmpeg") else {
-            eprintln!("skipping mp4 loop sample regression: ffmpeg unavailable");
-            return;
-        };
+        let ffmpeg = crate::common_utils::resolve_tool_path("ffmpeg")
+            .expect("the MP4 loop sample regression requires FFmpeg");
         let dir = tempfile::tempdir().expect("temp dir");
         let file = dir.path().join("loop_candidate.mp4");
         let output = Command::new(ffmpeg)
@@ -6583,28 +6581,31 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires local QQ APNG corpus path"]
-    fn apng_sample_from_path_populates_delay_var_for_qq_png() {
-        let home = std::env::var("HOME").unwrap_or_default();
-        let path_buf =
-            std::path::PathBuf::from(home).join("Downloads/优化/3 三批/QQ/1695006091.png");
-        let path = path_buf.as_path();
-        if !path.exists() {
-            return;
+    fn apng_sample_from_path_preserves_measured_frame_delays() {
+        let dir = tempfile::tempdir().expect("temporary APNG folder");
+        // Probe the gaps between frame starts. Two frames give only one
+        // interval. A third distinguishes constant and variable timing.
+        for (name, delays, expected_cv) in [
+            ("constant.png", [2, 2, 2], 0.0),
+            ("variable.png", [1, 3, 2], 0.5),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(
+                &path,
+                crate::image_detection::synthetic_apng_for_test(&delays),
+            )
+            .expect("write synthetic APNG");
+            let insert = super::sample_from_path(&path, "repair_probe", Some("high"))
+                .expect("animated PNG must produce a sample");
+            assert_eq!(insert.frame_count, Some(3));
+            let cv = insert.frame_delay_variation.expect("measured frame delays");
+            assert!((cv - expected_cv).abs() < 1e-9, "{name}: {cv}");
+            let fresh = super::stored_metadata_from_sample_probe(&insert);
+            assert!(
+                super::loop_intent_stored_metadata_satisfies_fabrication_verify(&fresh)
+                    || insert.frame_payload_variation.is_some()
+            );
         }
-        let sample = super::sample_from_path(path, "repair_probe", Some("high"));
-        let Some(insert) = sample else {
-            panic!("sample_from_path returned None for APNG"); // audited: db module unit-test fixture assertion; not production DB runtime path
-        };
-        assert!(
-            insert.frame_delay_variation.is_some(),
-            "expected empirical frame_delay_variation, got None"
-        );
-        let fresh = super::stored_metadata_from_sample_probe(&insert);
-        assert!(
-            super::loop_intent_stored_metadata_satisfies_fabrication_verify(&fresh)
-                || insert.frame_payload_variation.is_some()
-        );
     }
 
     #[test]

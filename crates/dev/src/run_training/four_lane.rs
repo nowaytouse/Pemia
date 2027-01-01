@@ -1,4 +1,6 @@
-use crate::infra::log_paths::{ensure_training_session_stamp, find_mfb_workspace_root};
+use crate::infra::log_paths::{
+    ensure_training_session_stamp, find_mfb_workspace_root, training_lane_pid_is_active,
+};
 use crate::run_training::types::Args;
 use anyhow::{Context, Result, bail};
 use std::fs;
@@ -79,7 +81,10 @@ fn record_stale_lane_death(lane: &str, lane_dir: &Path) -> Result<()> {
     };
 
     // Check if process is dead
+    #[cfg(unix)]
     let dead = pid == 0 || unsafe { kill(pid, 0) != 0 };
+    #[cfg(windows)]
+    let dead = pid == 0 || crate::infra::log_paths::process_is_absent(pid);
     if !dead {
         return Ok(());
     }
@@ -126,6 +131,7 @@ fn record_stale_lane_death(lane: &str, lane_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
 }
@@ -161,25 +167,6 @@ fn audit_four_lane_training_state(log_root: &Path) {
         };
         eprintln!("  [AUDIT] lane={lane} status={status}");
     }
-}
-
-fn training_lane_pid_is_active(lane_dir: &Path) -> bool {
-    let pid_file = lane_dir.join("run_training.pid");
-    if !pid_file.is_file() {
-        return false;
-    }
-    let contents = match fs::read_to_string(&pid_file) {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-    let pid: i32 = match contents.trim().parse() {
-        Ok(p) => p,
-        Err(_) => return false,
-    };
-    if pid <= 0 {
-        return false;
-    }
-    unsafe { kill(pid, 0) == 0 }
 }
 
 fn ensure_reset_db_before_training(reset_db: bool, dry_run: bool) -> Result<()> {
@@ -311,7 +298,12 @@ pub fn run_four_lane_launcher(args: &Args) -> Result<()> {
     // Audit lane state before launch
     audit_four_lane_training_state(&log_root);
 
-    // Handle --stop first
+    // A PID file alone cannot authorize terminating a Windows process.
+    #[cfg(windows)]
+    if args.multi.stop {
+        bail!("Windows cannot safely signal detached training lanes by PID; PID files retained");
+    }
+    #[cfg(unix)]
     if args.multi.stop {
         let lanes_to_stop = if args.lane.is_empty() {
             TRAINING_LOG_LANES.to_vec()

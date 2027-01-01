@@ -4,6 +4,7 @@
 
 use crate::Rational;
 use crate::detection_api::{CompressionType, DetectedFormat, DetectionResult, ImageType};
+use crate::lossless_converter::{JxlSourceSemantics, PixelAudit, classify_jxl_source_semantics};
 use crate::{ImgQualityError, Result};
 use bitflags::bitflags;
 use foundation::ToolBuilder;
@@ -67,7 +68,7 @@ impl Default for ConversionConfig {
 
 impl ConversionConfig {
     #[must_use]
-    fn size_policy(&self) -> foundation::exploration_policy::SizePolicy {
+    const fn size_policy(&self) -> foundation::exploration_policy::SizePolicy {
         foundation::exploration_policy::SizePolicy::strict_or_allow_growth(
             foundation::media_conversion_gate::effective_allow_size_tolerance(
                 self.allow_size_tolerance(),
@@ -294,14 +295,20 @@ fn validate_conversion_preflight(
     config: &ConversionConfig,
     input_path: &Path,
 ) -> Result<Option<ConversionOutput>> {
-    if strategy.target == TargetFormat::NoConversion {
+    let retained = if strategy.target == TargetFormat::NoConversion {
+        Some(strategy.reason.as_str())
+    } else {
+        foundation::image::special_media::advanced_jxl_retention(input_path)
+            .map_err(|err| ImgQualityError::ConversionError(err.to_string()))?
+    };
+    if let Some(reason) = retained {
         if matches!(&detection.image_type, ImageType::Animated) {
             return Ok(Some(ConversionOutput {
                 original_path: detection.file_path.clone(),
                 output_path: String::new(),
                 skipped: false,
                 ignored: true,
-                message: strategy.reason.clone(),
+                message: reason.to_owned(),
                 original_size: detection.file_size,
                 output_size: None,
                 size_reduction: None,
@@ -315,14 +322,14 @@ fn validate_conversion_preflight(
             config.base_dir.as_deref(),
             false,
         )
-        .map_err(|e| ImgQualityError::ConversionError(e.to_string()))?;
+        .map_err(ImgQualityError::verification_io_error)?;
 
         return Ok(Some(ConversionOutput {
             original_path: detection.file_path.clone(),
             output_path: detection.file_path.clone(),
             skipped: true,
             ignored: false,
-            message: strategy.reason.clone(),
+            message: reason.to_owned(),
             original_size: detection.file_size,
             output_size: None,
             size_reduction: None,
@@ -370,6 +377,8 @@ pub fn execute_conversion(
     config: &ConversionConfig,
 ) -> Result<ConversionOutput> {
     let input_path = Path::new(&detection.file_path);
+    foundation::media_conversion_gate::reject_suspected_apate_wrapper(input_path)
+        .map_err(|error| ImgQualityError::ConversionError(error.to_string()))?;
 
     if let Some(early_output) =
         validate_conversion_preflight(detection, strategy, config, input_path)?
@@ -421,12 +430,19 @@ pub fn execute_conversion(
         }
     };
 
-    if let Err(e) = result {
+    let audit = result.map_err(|e| {
         cleanup_output_file(&temp_path, "temporary output after conversion failure");
-        return Err(ImgQualityError::ConversionError(e.to_string()));
-    }
+        ImgQualityError::ConversionError(e.to_string())
+    })?;
 
-    finalize_conversion_output(detection, config, input_path, &output_path, &temp_path)
+    finalize_conversion_output(
+        detection,
+        config,
+        input_path,
+        &output_path,
+        &temp_path,
+        audit,
+    )
 }
 
 fn finalize_conversion_output(
@@ -435,37 +451,50 @@ fn finalize_conversion_output(
     input_path: &Path,
     output_path: &Path,
     temp_path: &Path,
+    audit: PixelAudit,
 ) -> Result<ConversionOutput> {
-    let mut size_rejection = None;
+    let mut rejection = None;
     let mut jpeg_integrity = None;
     let committed = foundation::conversion::commit_temp_to_output_with_metadata_checked(
         temp_path,
         output_path,
         config.force(),
         Some(input_path),
-        detection.format == DetectedFormat::JPEG,
+        audit.caller_supplies_proof(),
         detection.format == DetectedFormat::JPEG,
         |candidate| {
-            if std::fs::metadata(candidate)?.len() >= std::fs::metadata(input_path)?.len() {
-                size_rejection = Some("final image does not save at least one byte");
+            if let Some(reason) =
+                audit.verify_final_candidate(input_path, candidate, output_path)?
+            {
+                rejection = Some(reason);
+            } else if std::fs::metadata(candidate)?.len() >= std::fs::metadata(input_path)?.len() {
+                rejection = Some((
+                    "no_saving",
+                    "final image does not save at least one byte".into(),
+                ));
             } else if config.compress() {
                 let input_payload = foundation::image::static_payload::measure(input_path)
                     .map_err(|error| std::io::Error::other(error.to_string()))?;
                 let output_payload = foundation::image::static_payload::measure(candidate)
                     .map_err(|error| std::io::Error::other(error.to_string()))?;
+                foundation::candidate_trace::source_payload(input_payload);
+                foundation::candidate_trace::selected().size_if_missing(output_payload, "payload");
                 if !config.size_policy().fits(output_payload, input_payload) {
-                    size_rejection =
-                        Some("encoded image payload is outside the active size policy");
+                    rejection = Some((
+                        "no_saving",
+                        "encoded image payload is outside the active size policy".into(),
+                    ));
                 }
             }
-            if size_rejection.is_some() {
+            if let Some((reason, _)) = &rejection {
+                foundation::candidate_trace::selected().reason(reason);
                 foundation::copy_on_skip_or_fail(
                     input_path,
                     config.output_dir.as_deref(),
                     config.base_dir.as_deref(),
                     false,
                 )
-                .map_err(|error| std::io::Error::other(error.to_string()))?;
+                .map_err(ImgQualityError::verification_io_error)?;
                 return Ok(false);
             }
             if detection.format == DetectedFormat::JPEG {
@@ -480,12 +509,14 @@ fn finalize_conversion_output(
                         ))
                     })?,
                 );
+                foundation::candidate_trace::selected().proof("jpeg");
             }
             Ok(true)
         },
     )
     .map_err(|e| ImgQualityError::ConversionError(e.to_string()))?;
-    if let Some(reason) = size_rejection {
+    if let Some((_, reason)) = rejection {
+        foundation::candidate_trace::no_candidate();
         return Ok(ConversionOutput {
             original_path: detection.file_path.clone(),
             output_path: input_path.display().to_string(),
@@ -537,6 +568,16 @@ fn finalize_conversion_output(
         if let Some(integrity) = jpeg_integrity.as_ref() {
             foundation::metadata::handle_aae_sidecar(input_path, output_path)?;
             foundation::fast_img::safe_delete_jpeg_source(input_path, output_path, integrity)?;
+        } else if std::env::var_os("PEMIA_VERIFY_IN_PLACE_REMOVAL").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+            && foundation::image::format_detect::detect_true_format(output_path)?
+                == foundation::image::format_detect::FormatKind::Jxl
+        {
+            crate::lossless_converter::delete_verified_lossless_source(
+                input_path,
+                output_path,
+                None,
+            )?;
         } else {
             foundation::conversion::safe_delete_original(
                 input_path,
@@ -624,24 +665,12 @@ fn convert_to_jxl(
     format: &DetectedFormat,
     compression: CompressionType,
     config: &ConversionConfig,
-) -> Result<()> {
+) -> Result<PixelAudit> {
     let input_abs = canonicalize_input(input);
     let output_abs = resolve_output_absolute(output);
-    let distance = if compression == CompressionType::Lossy
-        && !matches!(
-            format,
-            DetectedFormat::JPEG
-                | DetectedFormat::WebP
-                | DetectedFormat::JXL
-                | DetectedFormat::AVIF
-                | DetectedFormat::HEIC
-                | DetectedFormat::HEIF
-                | DetectedFormat::MP4
-                | DetectedFormat::MOV
-                | DetectedFormat::MKV
-                | DetectedFormat::WEBM
-                | DetectedFormat::Unknown(_)
-        ) {
+    let semantics = classify_jxl_source_semantics(format, Some(compression));
+    let retain_original = !(config.delete_original() || config.in_place() || config.archive_mode());
+    let distance = if retain_original && semantics == JxlSourceSemantics::ConfirmedLossy {
         foundation::constants::JXL_ULTIMATE_DISTANCE
             .min(crate::lossless_converter::jxl_lossy_distance_limit())
     } else {
@@ -683,30 +712,28 @@ fn convert_to_jxl(
             .threads(max_threads)
             .fixed_features(config.jxl_fixed_features());
 
-        match compression {
-            CompressionType::Lossless => {
-                builder.distance(0.0);
-            }
-            CompressionType::Lossy => {
-                builder.distance(distance);
-            }
+        let actual_distance = match compression {
+            CompressionType::Lossless => 0.0,
+            CompressionType::Lossy => distance,
             CompressionType::Unknown | CompressionType::JpegReconstruction => {
                 return Err(ImgQualityError::ConversionError(format!(
                     "JXL conversion requires proven source compression semantics: {}",
                     input.display()
                 )));
             }
-        }
+        };
+        builder.distance(actual_distance);
 
         if config.apple_compat() {
             builder.apple_compat(true);
         }
 
         let efforts = foundation::jxl_effort_policy::pixel_effort_candidates();
-        let (status, _) = foundation::jxl_effort_policy::run_effort_search(
+        let (status, _) = foundation::jxl_effort_policy::run_effort_search_at_distance(
             &input_abs,
             &output_abs,
             &efforts,
+            Some(actual_distance),
             |selected, candidate| {
                 let mut command = builder.output(candidate).effort(selected).build();
                 foundation::process_runner::run_command_with_liveness_timeout(
@@ -774,7 +801,11 @@ fn convert_to_jxl(
         }
     }
 
-    Ok(())
+    Ok(if *format == DetectedFormat::JPEG {
+        PixelAudit::VerifiedByCaller
+    } else {
+        PixelAudit::for_jxl(semantics, distance, retain_original)
+    })
 }
 
 fn jpeg_lossless_options(config: &ConversionConfig) -> foundation::ConvertOptions {
@@ -921,8 +952,12 @@ mod tests {
 
     #[test]
     fn test_animated_modern_format_is_domain_ignore() -> Result<()> {
+        // The public entry checks the source envelope even for out-of-scope assets.
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("animation.jxl");
+        std::fs::write(&source, b"\xff\x0a")?;
         let detection = DetectionResult {
-            file_path: "/test/animation.jxl".to_string(),
+            file_path: source.display().to_string(),
             format: DetectedFormat::JXL,
             image_type: ImageType::Animated,
             compression: CompressionType::Lossless,
@@ -1039,7 +1074,14 @@ mod tests {
         config
             .flags
             .insert(ConfigFlags::FORCE | ConfigFlags::COMPRESS);
-        let result = finalize_conversion_output(&detection, &config, &input, &output, &candidate)?;
+        let result = finalize_conversion_output(
+            &detection,
+            &config,
+            &input,
+            &output,
+            &candidate,
+            PixelAudit::RequiredAtCommit,
+        )?;
         assert!(result.skipped);
         assert!(result.message.contains("one byte"));
         assert_eq!(std::fs::read(&output)?, b"previous delivery");

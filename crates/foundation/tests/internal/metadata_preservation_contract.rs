@@ -18,6 +18,41 @@ use super::{
 use std::fs;
 use tempfile::TempDir;
 
+#[cfg(target_os = "macos")]
+#[test]
+fn readonly_delivery_seals_only_the_private_candidate() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = TempDir::new()?;
+    let source = dir.path().join("source.bin");
+    let candidate = dir.path().join("stage.bin");
+    fs::write(&source, b"source")?;
+    xattr::set(&source, "org.pemia.synthetic", b"source attribute")?;
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o400))?;
+    fs::write(&candidate, b"candidate")?;
+    fs::set_permissions(&candidate, fs::Permissions::from_mode(0o644))?;
+    let mode = |path: &std::path::Path| fs::metadata(path).map(|m| m.permissions().mode() & 0o777);
+    assert!(super::prepare_readonly_delivery(&source, &source, false).is_err());
+    let link = dir.path().join("other.bin");
+    fs::hard_link(&candidate, &link)?;
+    assert!(super::prepare_readonly_delivery(&source, &candidate, false).is_err());
+    assert_eq!(mode(&link)?, 0o644);
+    fs::remove_file(link)?;
+    let mut report = super::prepare_readonly_delivery(&source, &candidate, false)?;
+    assert_eq!(mode(&candidate)?, 0o600);
+    assert_eq!(mode(&source)?, 0o400);
+    super::apply_file_timestamps_for_delivery(&source, &candidate, &mut report)?;
+    super::seal_private_delivery(&source, &candidate)?;
+    assert_eq!(mode(&candidate)?, 0o400);
+    assert_eq!(mode(&source)?, 0o400);
+    assert_eq!(fs::read(&source)?, b"source");
+    assert_eq!(
+        xattr::get(&candidate, "org.pemia.synthetic")?,
+        Some(b"source attribute".to_vec())
+    );
+    super::verify_exact_metadata_copy(&source, &candidate)?;
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn final_overlay_version_probe_is_uncached() -> anyhow::Result<()> {
@@ -376,6 +411,8 @@ fn contract_handle_aae_copy_reports_action_and_preserves_source() {
     fs::create_dir_all(dst.parent().expect("dst parent")).expect("create dst parent");
     fs::write(&src, b"heic").expect("write src");
     fs::write(&sidecar, b"aae-payload").expect("write sidecar");
+    #[cfg(target_os = "macos")]
+    xattr::set(&sidecar, "org.pemia.synthetic", b"adjustment").expect("set synthetic attribute");
     let source_mtime = filetime::FileTime::from_unix_time(1_700_000_000, 0);
     std::fs::set_times(&sidecar, std::fs::FileTimes::new().set_modified(source_mtime.into())).expect("set source AAE mtime");
 
@@ -392,6 +429,11 @@ fn contract_handle_aae_copy_reports_action_and_preserves_source() {
         b"aae-payload"
     );
     assert!(sidecar.is_file(), "copy mode must not remove source AAE");
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        xattr::get(dst.with_extension("AAE"), "org.pemia.synthetic").expect("read staged attribute").as_deref(),
+        Some(b"adjustment".as_slice())
+    );
     assert_eq!(
         filetime::FileTime::from_system_time(fs::metadata(dst.with_extension("AAE")).expect("copied AAE metadata").modified().expect("read modified timestamp")),
         source_mtime,
@@ -420,6 +462,21 @@ fn contract_handle_aae_collision_preserves_both_files() {
         fs::read(&destination).expect("read destination AAE"),
         b"unrelated-existing-aae"
     );
+}
+
+#[test]
+fn aae_publication_rejects_a_replaced_source_even_with_the_same_payload() -> std::io::Result<()> {
+    let temp = TempDir::new()?;
+    let source = temp.path().join("edit.AAE");
+    fs::write(&source, b"synthetic adjustments")?;
+    let observed = crate::pipeline::verification::FinalInputObservation::capture(&source)?;
+    fs::rename(&source, temp.path().join("earlier"))?;
+    fs::write(&source, b"synthetic adjustments")?;
+    let mut staged = tempfile::NamedTempFile::new_in(temp.path())?;
+    assert!(super::copy_observed_file_to_stage(&observed, &mut staged).is_err());
+    assert_eq!(staged.as_file().metadata()?.len(), 0);
+    assert_eq!(fs::read(&source)?, b"synthetic adjustments");
+    Ok(())
 }
 
 #[test]

@@ -181,46 +181,14 @@ fn release_import_lock(file: fs::File) {
 // ── osxphotos discovery
 // ───────────────────────────────────────────────────────
 
-const OSXPHOTOS_SEARCH_PATHS: &[&str] =
-    &["/opt/homebrew/bin/osxphotos", "/usr/local/bin/osxphotos"];
-
-fn command_succeeded(mut cmd: Command, label: &str) -> bool {
-    match cmd.output() {
-        Ok(out) => out.status.success(),
-        Err(err) => {
-            eprintln!("[ICLOUD] {label} failed: {err}");
-            false
-        }
-    }
-}
-
 fn find_osxphotos() -> Option<String> {
-    let mut path_cmd = Command::new("osxphotos");
-    path_cmd.arg("--version");
-    if command_succeeded(path_cmd, "osxphotos --version") {
-        return Some("osxphotos".to_owned());
-    }
-    let extra = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .map(|home| {
-            home.join(".local/bin/osxphotos")
-                .to_string_lossy()
-                .into_owned()
-        })
-        .into_iter();
-    let mut candidates = extra.chain(
-        OSXPHOTOS_SEARCH_PATHS
-            .iter()
-            .map(std::string::ToString::to_string),
-    );
-    candidates.find(|path| {
-        if !Path::new(path).is_file() {
-            return false;
-        }
-        let mut cmd = Command::new(path);
-        cmd.arg("--version");
-        command_succeeded(cmd, &format!("{path} --version"))
-    })
+    let path = foundation::common_utils::resolve_tool_path("osxphotos")?;
+    Command::new(&path)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    path.into_os_string().into_string().ok()
 }
 
 // ── folder name helpers
@@ -602,11 +570,10 @@ mod tests {
 
     #[test]
     fn test_lock_path_uses_mfb_home_root() {
-        // SAFETY: single-threaded test setup.
-        unsafe { std::env::set_var("MFB_HOME_ROOT", "/tmp/mfb_test") };
-        let p = lock_path();
-        assert!(p.to_string_lossy().contains("mfb_test"));
-        assert_eq!(p.file_name().unwrap(), "photos_import.lock");
+        let root = tempfile::tempdir().unwrap();
+        let _root =
+            foundation::common_utils::EnvGuard::set("MFB_HOME_ROOT", root.path().to_str().unwrap());
+        assert_eq!(lock_path(), root.path().join("locks/photos_import.lock"));
     }
 
     #[test]

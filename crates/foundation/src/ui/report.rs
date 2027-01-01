@@ -29,17 +29,34 @@ pub fn print_single_file_outcome(outcome: crate::conversion::Outcome) {
     );
 }
 
+/// Count this refusal only alongside a complete single-file outcome and a normal exit.
+pub const FILE_REJECTION_RECEIPT: &str = "PEMIA_WORKER_STOP=recoverable_file";
+
 /// Unknown and fatal errors deliberately have no recoverable-file summary.
-pub fn print_recoverable_single_file_error(error: &anyhow::Error) {
+pub fn report_recoverable_single_file_error(
+    error: &anyhow::Error,
+    pipeline: &'static str,
+    input: &std::path::Path,
+    phase: crate::infra::static_logs::FileFailurePhase,
+    reason_code: Option<&str>,
+    source_blake3: Option<&str>,
+) {
     if is_recoverable_single_file_error(error) {
+        crate::infra::static_logs::log_file_failure_with_source_hash(
+            pipeline,
+            input,
+            &format!("{error:#}"),
+            reason_code,
+            phase,
+            source_blake3,
+        );
+        println!("{FILE_REJECTION_RECEIPT}");
         print_single_file_outcome(crate::conversion::Outcome::Failed);
     }
 }
 
 fn is_recoverable_single_file_error(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<crate::UnifiedError>()
-        .is_some_and(|error| error.category() == crate::unified_error::ErrorCategory::Recoverable)
+    crate::UnifiedError::processing_failure(error).is_some_and(crate::UnifiedError::is_recoverable)
 }
 
 /// Current-run converted files only; a missing measurement invalidates its total.
@@ -302,6 +319,31 @@ impl BoxStyle {
     }
 }
 
+fn inventory_label(result: &Summary) -> String {
+    result
+        .inventory_total()
+        .map_or_else(|| "unknown".to_owned(), |count| count.to_string())
+}
+
+/// Record one terminal inventory and render the same counts, including empty queues.
+pub fn finish_batch(
+    result: &Summary,
+    duration: Duration,
+    bytes: ConvertedByteTotals,
+    operation_name: &str,
+) {
+    crate::infra::static_logs::log_batch_complete_audit(
+        crate::infra::static_logs::audit_pipeline_from_label(operation_name),
+        result.succeeded,
+        result.skipped,
+        result.ignored,
+        result.failed,
+        result.total,
+        result.unprocessed,
+    );
+    print_summary(result, duration, bytes, operation_name);
+}
+
 pub fn print_summary(
     result: &Summary,
     duration: Duration,
@@ -314,10 +356,11 @@ pub fn print_summary(
     crate::log_info!(
         crate::infra::static_logs::messages::LABEL_REPORT,
         format!(
-            "Summary: {operation_name} | total={total}, succeeded={succ}, failed={fail}, \
+            "Summary: {operation_name} | inventory={inventory}, processed={processed}, succeeded={succ}, failed={fail}, \
              skipped={skip}, ignored={ignored}, unprocessed={unprocessed} | \
              converted_bytes: {comparison} | reduction={reduction_str} | elapsed={dur}",
-            total = result.total,
+            inventory = inventory_label(result),
+            processed = result.total,
             succ = result.succeeded,
             fail = result.failed,
             skip = result.skipped,
@@ -398,6 +441,10 @@ fn print_file_stats(result: &Summary) {
     let chart = crate::media_conversion_gate::ui_icon_pick(symbols::CHART, symbols::plain::CHART);
 
     style.emit_row(&format!(
+        "Inventory incl. pending: {:>10}",
+        inventory_label(result)
+    ));
+    style.emit_row(&format!(
         "{folder} Files Processed:    {:>10}",
         result.total
     ));
@@ -458,7 +505,16 @@ fn print_file_stats(result: &Summary) {
         "Unprocessed:             {:>10}",
         result.unprocessed
     ));
-    let rate_label = rate.map_or_else(|| "N/A".to_owned(), |value| format!("{value:.1}%"));
+    let rate_label = rate.map_or_else(
+        || "N/A".to_owned(),
+        |value| {
+            format!(
+                "{}/{} ({value:.1}%)",
+                result.succeeded,
+                result.succeeded.saturating_add(result.failed)
+            )
+        },
+    );
     if style.plain {
         style.emit_row(&format!("{chart} Conversion Success:  {rate_label:>10}"));
     } else {
@@ -617,17 +673,21 @@ fn print_pause_info(result: &Summary) {
 }
 
 pub fn print_simple_summary(result: &Summary) {
+    let counts = format!(
+        "succeeded={}, failed={}, skipped={}, ignored={}, unprocessed={}, processed={}, inventory={}",
+        result.succeeded,
+        result.failed,
+        result.skipped,
+        result.ignored,
+        result.unprocessed,
+        result.total,
+        inventory_label(result)
+    );
     crate::log_info!(
         crate::infra::static_logs::messages::LABEL_REPORT,
-        format!(
-            "Report: succeeded={}, failed={}, skipped={}, total={}",
-            result.succeeded, result.failed, result.skipped, result.total
-        )
+        format!("Report: {counts}")
     );
-    crate::progress_mode::emit_stderr(&format!(
-        "Report UI: succeeded={}, failed={}, skipped={}, total={}",
-        result.succeeded, result.failed, result.skipped, result.total
-    ));
+    crate::progress_mode::emit_stderr(&format!("Report UI: {counts}"));
 }
 
 pub fn print_health(passed: usize, failed: usize, warnings: usize) {
@@ -683,6 +743,43 @@ pub fn summary_health_rate_pct(passed: usize, failed: usize, warnings: usize) ->
 #[cfg(test)]
 mod tests {
     #[test]
+    fn single_file_reporting_matches_directory_policy_across_verification_callbacks() {
+        use crate::{BatchErrorMode, UnifiedError};
+        use std::io::{Error, ErrorKind};
+        let metadata = Error::new(
+            ErrorKind::InvalidData,
+            UnifiedError::analysis_error("custom movie tag missing"),
+        );
+        for rejection in [
+            anyhow::Error::new(UnifiedError::analysis_error("AAC timing mismatch")),
+            anyhow::Error::new(metadata),
+        ] {
+            let callback =
+                UnifiedError::verification_io_error(rejection.context("candidate check"));
+            let error = anyhow::Error::new(callback).context("IMG verification");
+            assert!(is_recoverable_single_file_error(&error));
+            assert!(!BatchErrorMode::LogAndContinue.should_abort_error(&error));
+            assert!(BatchErrorMode::FailFast.should_abort_error(&error));
+            let vid = UnifiedError::from(error.downcast::<Error>().unwrap());
+            assert!(is_recoverable_single_file_error(&anyhow::Error::new(vid)));
+        }
+        for failure in [
+            anyhow::Error::new(Error::new(
+                ErrorKind::PermissionDenied,
+                UnifiedError::analysis_error("unreadable after rejection"),
+            )),
+            anyhow::Error::new(Error::new(ErrorKind::InvalidData, "unknown error")),
+            anyhow::Error::new(UnifiedError::CleanupInputChanged(Error::other("changed"))),
+            anyhow::Error::new(UnifiedError::tool_not_found("ffprobe")),
+            anyhow::anyhow!("unclassified database write failure"),
+        ] {
+            let error = anyhow::Error::new(UnifiedError::verification_io_error(failure));
+            assert!(!is_recoverable_single_file_error(&error));
+            assert!(BatchErrorMode::LogAndContinue.should_abort_error(&error));
+        }
+    }
+
+    #[test]
     fn single_file_reporting_separates_all_dispositions_and_unknown_errors() {
         use crate::conversion::Outcome;
         assert_eq!(super::single_file_counts(Outcome::Converted), [1, 0, 0, 0]);
@@ -692,6 +789,21 @@ mod tests {
         let recoverable = anyhow::Error::new(crate::UnifiedError::analysis_error("bad input"))
             .context("single-file conversion");
         assert!(super::is_recoverable_single_file_error(&recoverable));
+        let rejection = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            crate::UnifiedError::analysis_error("unproven replacement"),
+        );
+        assert!(super::is_recoverable_single_file_error(
+            &anyhow::Error::new(crate::UnifiedError::IoError(rejection))
+        ));
+        for kind in [
+            std::io::ErrorKind::InvalidData,
+            std::io::ErrorKind::PermissionDenied,
+        ] {
+            assert!(!super::is_recoverable_single_file_error(
+                &anyhow::Error::new(std::io::Error::new(kind, "unknown failure"))
+            ));
+        }
         assert!(!super::is_recoverable_single_file_error(&anyhow::anyhow!(
             "unclassified system failure"
         )));

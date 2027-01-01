@@ -1,7 +1,11 @@
 use anyhow::{Context, Result, bail, ensure};
+use foundation::batch::AdmittedImageFile;
 use foundation::image::modern_lossy_static::ModernRetention;
+use foundation::pipeline::verification::{
+    WorkingCopyMarker, marker_for_selection, matching_working_copy_markers,
+};
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -10,10 +14,14 @@ const MAX_MARKER_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IgnoredReason {
+    PreviousFailure,
     LivePhotoPairMember,
     AnimatedImageContainer,
     StaticGif,
+    XmpCompanion,
+    XmpMergeDisabled,
     OutsideCurrentPolicyScope,
+    OutsideSavedVidTask,
     OutsideSavedGifTask,
     OutsideSavedMovTask,
     ModernTierNotAdmitted,
@@ -23,10 +31,14 @@ pub enum IgnoredReason {
 impl IgnoredReason {
     const fn reason_code(self) -> &'static str {
         match self {
+            Self::PreviousFailure => "previous_failure",
             Self::LivePhotoPairMember => "live_photo_pair_member",
             Self::AnimatedImageContainer => "animated_image_container",
             Self::OutsideCurrentPolicyScope => "outside_current_policy_scope",
+            Self::OutsideSavedVidTask => "outside_saved_vid_task",
             Self::StaticGif => "static_gif",
+            Self::XmpCompanion => "xmp_companion",
+            Self::XmpMergeDisabled => "xmp_merge_disabled",
             Self::OutsideSavedGifTask => "outside_saved_gif_task",
             Self::OutsideSavedMovTask => "outside_saved_mov_task",
             Self::ModernTierNotAdmitted => "modern_tier_not_admitted_for_original_delivery",
@@ -40,6 +52,9 @@ impl IgnoredReason {
     #[must_use]
     pub const fn message(self) -> &'static str {
         match self {
+            Self::PreviousFailure => {
+                "Excluded by request: identical source failed in the selected task"
+            }
             Self::LivePhotoPairMember => {
                 "Live Photo pair member is not eligible for standalone processing"
             }
@@ -50,8 +65,15 @@ impl IgnoredReason {
                 "Source format is outside the selected processing strategy"
             }
             Self::StaticGif => "GIF has no displayed motion; use IMG",
+            Self::XmpMergeDisabled => "XMP merging is off. Source and sidecar retained together.",
+            Self::XmpCompanion => {
+                "XMP is not a separate media item. Matching metadata is checked with the source."
+            }
             Self::OutsideSavedMovTask => {
-                "File retained for a new task; outside the saved HEVC MOV Photos delivery"
+                "File retained for a new task; outside the saved HEVC hvc1 (MOV/MP4) Photos delivery"
+            }
+            Self::OutsideSavedVidTask => {
+                "Outside the saved VID Photos task. This resume did not inspect the file."
             }
             Self::OutsideSavedGifTask => {
                 "File retained for a new task; outside the saved GIF Photos delivery"
@@ -101,7 +123,105 @@ struct IgnoredMarker<'a> {
     total: usize,
 }
 
+/// Only exclusions from the selected source and strategy are eligible. A stale
+/// preview must not silently switch to the newest task or retry all its failures.
+pub(super) fn failure_exclusions(
+    src_root: &Path,
+    strategy: &str,
+    fresh: bool,
+    existing: Option<&WorkingCopyMarker>,
+) -> Result<BTreeMap<String, String>> {
+    let Some(selection) = std::env::var_os("PEMIA_SKIP_FAILED_SELECTION").filter(|s| !s.is_empty())
+    else {
+        return Ok(existing.map_or_else(BTreeMap::new, |m| m.excluded_failures.clone()));
+    };
+    ensure!(
+        fresh && existing.is_none(),
+        "Previous failures can only be excluded on a fresh start"
+    );
+    let markers = matching_working_copy_markers(src_root, strategy)?;
+    let previous = marker_for_selection(
+        &markers,
+        selection
+            .to_str()
+            .context("Invalid failed task selection")?,
+    )?;
+    Ok(previous.failure_exclusions()?)
+}
+
+/// Keep the pair out of every delivery and cleanup route when merging is disabled.
+pub(super) fn retain_xmp_pairs(
+    candidates: &mut Vec<AdmittedImageFile>,
+) -> Result<Vec<(PathBuf, IgnoredReason)>> {
+    let paths: Vec<_> = candidates
+        .iter()
+        .map(|file| file.path().to_owned())
+        .collect();
+    let index = foundation::metadata::XmpSidecarIndex::capture(&paths)?;
+    let mut excluded = Vec::new();
+    let mut retained = Vec::with_capacity(candidates.len());
+    for file in std::mem::take(candidates) {
+        foundation::batch_control::checkpoint()?;
+        match index.find(file.path()) {
+            Ok(None) => retained.push(file),
+            Ok(Some(_)) => excluded.push((file.path().to_owned(), IgnoredReason::XmpMergeDisabled)),
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                excluded.push((file.path().to_owned(), IgnoredReason::XmpMergeDisabled));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    *candidates = retained;
+    Ok(excluded)
+}
+
+/// Filter before routing. Excluded files must never reach a Photos manifest,
+/// an encoder, or a cleanup plan. Only rehash files at matching relative paths.
+pub(super) fn exclude_unchanged(
+    root: &Path,
+    candidates: &mut Vec<AdmittedImageFile>,
+    exclusions: &mut BTreeMap<String, String>,
+) -> Result<Vec<(PathBuf, IgnoredReason)>> {
+    if exclusions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ignored = Vec::new();
+    let mut matched = BTreeMap::new();
+    let mut retained = Vec::with_capacity(candidates.len());
+    for file in std::mem::take(candidates) {
+        if let Some(relative) = file.path().strip_prefix(root)?.to_str()
+            && let Some(digest) = exclusions.get(relative)
+        {
+            foundation::batch_control::checkpoint()?;
+            if file.content_blake3()? == *digest {
+                ignored.push((file.path().to_owned(), IgnoredReason::PreviousFailure));
+                matched.insert(relative.to_owned(), digest.clone());
+                continue;
+            }
+        }
+        retained.push(file);
+    }
+    *candidates = retained;
+    println!(
+        "[RESTART ] previous failures matched by path and BLAKE3: {} of {}. Excluded sources retained, counted as ignored.",
+        matched.len(),
+        exclusions.len()
+    );
+    *exclusions = matched;
+    Ok(ignored)
+}
+
 impl IgnoredInventory {
+    pub(super) fn append_exclusions(
+        &mut self,
+        root: &Path,
+        entries: Vec<(PathBuf, IgnoredReason)>,
+    ) -> Result<()> {
+        let count = entries.len();
+        self.items.extend(Self::new(root, entries, count)?.items);
+        Ok(())
+    }
+
     pub fn new(
         src_root: &Path,
         candidates: Vec<(PathBuf, IgnoredReason)>,
@@ -160,6 +280,16 @@ impl IgnoredInventory {
                 seen.insert(source_path.to_owned()),
                 "fast-img ignored inventory contains duplicate source path: {source_path}"
             );
+            // Label only after content routing, as a media file can itself be named .xmp.
+            let reason = if reason == IgnoredReason::OutsideCurrentPolicyScope
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("xmp"))
+            {
+                IgnoredReason::XmpCompanion
+            } else {
+                reason
+            };
             items.push(IgnoredItem {
                 source_path: source_path.to_owned(),
                 absolute_path: absolute_path.to_owned(),
@@ -172,20 +302,6 @@ impl IgnoredInventory {
     #[must_use]
     pub const fn count(&self) -> usize {
         self.items.len()
-    }
-
-    pub fn take_vid_animations(&mut self, mut select: impl FnMut(&Path) -> bool) -> Vec<PathBuf> {
-        let mut paths = Vec::new();
-        self.items.retain(|item| {
-            let path = Path::new(&item.absolute_path);
-            if item.reason == IgnoredReason::OutsideCurrentPolicyScope && select(path) {
-                paths.push(path.to_path_buf());
-                false
-            } else {
-                true
-            }
-        });
-        paths
     }
 
     pub fn emit_markers_from_environment(&self) -> Result<()> {
@@ -335,6 +451,82 @@ mod tests {
     }
 
     #[test]
+    fn restart_excludes_only_unchanged_failed_sources_and_survives_resume() -> anyhow::Result<()> {
+        use super::{AdmittedImageFile, WorkingCopyMarker, exclude_unchanged};
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let mut marker = WorkingCopyMarker::new(root.to_owned(), root.join("output"), 1);
+        let mut files = Vec::new();
+        for (name, text) in [
+            ("bad.gif", "failed"),
+            ("fixed.png", "changed"),
+            ("other.png", "failed"),
+        ] {
+            let path = root.join(name);
+            std::fs::write(&path, text)?;
+            files.push(AdmittedImageFile::from_metadata(&path, &path.metadata()?)?);
+        }
+        for name in ["bad.gif", "fixed.png", "missing.png"] {
+            marker.excluded_failures.insert(
+                name.to_owned(),
+                foundation::common_utils::blake3_hex(b"failed"),
+            );
+        }
+        let mut first = files.clone();
+        let excluded = exclude_unchanged(root, &mut first, &mut marker.excluded_failures)?;
+        assert_eq!(
+            excluded,
+            vec![(root.join("bad.gif"), IgnoredReason::PreviousFailure)]
+        );
+        assert_eq!(first.len(), 2);
+        assert_eq!(marker.excluded_failures.len(), 1);
+        assert_eq!(marker.failed_source_count(), 0);
+        let mut restored: WorkingCopyMarker =
+            serde_json::from_slice(&serde_json::to_vec(&marker)?)?;
+        assert_eq!(
+            exclude_unchanged(root, &mut files, &mut restored.excluded_failures)?,
+            excluded
+        );
+        assert_eq!(std::fs::read(root.join("bad.gif"))?, b"failed");
+        Ok(())
+    }
+
+    #[test]
+    fn disabled_merge_keeps_stem_full_name_and_ambiguous_pairs() -> anyhow::Result<()> {
+        use super::AdmittedImageFile;
+        let dir = tempfile::tempdir()?;
+        for file in ["a.XMP", "b.png.xmp", "c.xmp", "c.gif.xmp"] {
+            std::fs::write(dir.path().join(file), b"sidecar")?;
+        }
+        let mut files = vec![];
+        for name in ["a.mov", "b.png", "c.gif", "d.jpeg"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"source")?;
+            files.push(AdmittedImageFile::from_metadata(&path, &path.metadata()?)?);
+        }
+        let kept = super::retain_xmp_pairs(&mut files)?;
+        assert_eq!(kept.len(), 3);
+        assert!(
+            kept.iter()
+                .all(|(path, reason)| path.exists() && *reason == IgnoredReason::XmpMergeDisabled)
+        );
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path(), dir.path().join("d.jpeg"));
+        Ok(())
+    }
+
+    #[test]
+    fn xmp_label_does_not_override_a_specific_disposition() -> anyhow::Result<()> {
+        let values = inventory(&[
+            ("image.XMP", IgnoredReason::OutsideCurrentPolicyScope),
+            ("still.xmp", IgnoredReason::StaticGif),
+        ])?;
+        assert_eq!(values.items[0].reason, IgnoredReason::XmpCompanion);
+        assert_eq!(values.items[1].reason, IgnoredReason::StaticGif);
+        Ok(())
+    }
+
+    #[test]
     fn records_all_explicit_ignored_categories_and_emits_ordered_markers() -> anyhow::Result<()> {
         let values = inventory(&[
             ("live.heic", IgnoredReason::LivePhotoPairMember),
@@ -345,8 +537,9 @@ mod tests {
                 "unknown.jxl",
                 IgnoredReason::Modern(super::ModernRetention::CompressionUnproven),
             ),
+            ("deferred.mp4", IgnoredReason::OutsideSavedVidTask),
         ])?;
-        assert_eq!(values.count(), 5);
+        assert_eq!(values.count(), 6);
 
         let lines = values.marker_lines("run-1", "invocation-1")?;
         assert!(
@@ -358,7 +551,7 @@ mod tests {
             .iter()
             .map(|line| serde_json::from_slice::<serde_json::Value>(&line[MARKER_PREFIX.len()..]))
             .collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(decoded.len(), 5);
+        assert_eq!(decoded.len(), 6);
         assert_eq!(decoded[0]["reason_code"], "live_photo_pair_member");
         assert_eq!(decoded[1]["reason_code"], "animated_image_container");
         assert_eq!(decoded[2]["reason_code"], "outside_current_policy_scope");
@@ -367,9 +560,10 @@ mod tests {
             "modern_tier_not_admitted_for_original_delivery"
         );
         assert_eq!(decoded[4]["reason_code"], "compression_unproven");
+        assert_eq!(decoded[5]["reason_code"], "outside_saved_vid_task");
         for (index, marker) in decoded.iter().enumerate() {
             assert_eq!(marker["ordinal"], index + 1);
-            assert_eq!(marker["total"], 5);
+            assert_eq!(marker["total"], 6);
             assert_eq!(marker["pipeline"], "img");
             assert_eq!(marker["schema_version"], 1);
         }

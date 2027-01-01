@@ -18,6 +18,8 @@ pub enum TargetVideoFormat {
     /// domain.
     Ignored,
     Skip,
+    Apng,
+    AnimatedWebP,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -25,7 +27,7 @@ pub enum SelectedCodec {
     #[default]
     Hevc,
     Av1,
-    /// AV2 (`AOMedia` Video 2) - Experimental, requires libaom 4.0+
+    /// AV2 (`AOMedia` Video 2) - Experimental source. No production encoder is enabled.
     Av2,
     /// VVC (H.266) - High efficiency, patent-encumbered
     Vvc,
@@ -66,11 +68,10 @@ impl SelectedCodec {
         matches!(self, Self::Av2 | Self::Vvc)
     }
 
-    /// Returns the minimum encoder version required
+    /// Returns a known minimum, if any. This is not a delivery capability check.
     #[must_use]
     pub const fn min_encoder_version(&self) -> Option<&str> {
         match self {
-            Self::Av2 => Some("libaom 4.0.0"),
             Self::Vvc => Some("vvenc 1.9.0"),
             _ => None,
         }
@@ -85,6 +86,8 @@ impl TargetVideoFormat {
             Self::HevcMov => "MOV",
             Self::Av1Mp4 | Self::Av2Mp4 | Self::VvcMp4 | Self::HevcMp4 => "MP4",
             Self::Gif => "GIF",
+            Self::Apng => "PNG",
+            Self::AnimatedWebP => "WEBP",
             Self::Ignored | Self::Skip => "",
         }
     }
@@ -97,6 +100,8 @@ impl TargetVideoFormat {
             Self::Av2Mp4 => "AV2 MP4 (Experimental)",
             Self::VvcMp4 => "VVC MP4 (H.266)",
             Self::Gif => "GIF (Loop Asset)",
+            Self::Apng => "APNG (lossless repack)",
+            Self::AnimatedWebP => "Animated WebP (lossless repack)",
             Self::HevcLosslessMkv => "HEVC Lossless MKV (Archival)",
             Self::HevcMov => "HEVC MOV (Apple Compatible)",
             Self::HevcMp4 => "HEVC MP4 (High Quality)",
@@ -216,7 +221,7 @@ impl Default for ConversionConfig {
 impl ConversionConfig {
     #[must_use]
     pub const fn should_delete_original(&self) -> bool {
-        self.delete_original() || self.in_place()
+        self.delete_original()
     }
 }
 
@@ -231,7 +236,7 @@ pub struct ConversionOutput {
     pub success: bool,
     pub message: String,
     pub final_crf: f32,
-    pub exploration_attempts: u8,
+    pub exploration_attempts: u32,
     pub blake3: Option<String>,
     /// Intentional domain ignore. Ignored results must NOT be copied to the
     /// output tree by the orchestrator.
@@ -262,6 +267,12 @@ impl ConversionOutput {
 }
 
 impl crate::cli_runner::CliProcessingResult for ConversionOutput {
+    fn handled_retention(&self) -> bool {
+        // An explicit VID skip already applied the immutable or merged-copy
+        // policy, or verified a saved Photos receipt. Other skips need fallback.
+        self.success && self.strategy.target == TargetVideoFormat::Skip
+    }
+
     fn is_skipped(&self) -> bool {
         self.outcome() == crate::conversion::Outcome::Skipped
     }
@@ -331,10 +342,7 @@ mod smoke_tests {
         assert!(SelectedCodec::Av2.is_experimental());
         assert!(SelectedCodec::Vvc.is_experimental());
 
-        assert_eq!(
-            SelectedCodec::Av2.min_encoder_version(),
-            Some("libaom 4.0.0")
-        );
+        assert_eq!(SelectedCodec::Av2.min_encoder_version(), None);
         assert_eq!(SelectedCodec::Hevc.min_encoder_version(), None);
     }
 
@@ -366,11 +374,13 @@ mod smoke_tests {
 
         config.flags |= ConfigFlags::IN_PLACE;
         assert!(config.in_place());
-        assert!(config.should_delete_original());
+        assert!(!config.should_delete_original());
     }
 
     #[test]
     fn smoke_conversion_output_outcome() {
+        use crate::cli_runner::CliProcessingResult as _;
+
         let strategy = ConversionStrategy {
             target: TargetVideoFormat::Av1Mp4,
             reason: String::new(),
@@ -396,6 +406,15 @@ mod smoke_tests {
         };
 
         assert_eq!(output.outcome(), crate::conversion::Outcome::Converted);
+        // Older JSON receipts use the same integer field. A long grid must
+        // remain representable on both success and retention paths.
+        for attempts in [1, 255, 256, 418] {
+            output.exploration_attempts = attempts;
+            let encoded = serde_json::to_vec(&output).unwrap();
+            let read: ConversionOutput = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(read.exploration_attempts, attempts);
+            assert_eq!(read.outcome(), crate::conversion::Outcome::Converted);
+        }
 
         output.success = false;
         assert_eq!(output.outcome(), crate::conversion::Outcome::Failed);
@@ -407,6 +426,7 @@ mod smoke_tests {
         output.success = true;
         output.message = "Skipped: size gate".to_string();
         assert_eq!(output.outcome(), crate::conversion::Outcome::Skipped);
+        assert!(output.handled_retention());
 
         output.strategy.target = TargetVideoFormat::HevcLosslessMkv;
         output.success = false;
@@ -419,6 +439,7 @@ mod smoke_tests {
         output.success = true;
         output.output_size = 0;
         assert_eq!(output.outcome(), crate::conversion::Outcome::Skipped);
+        assert!(!output.handled_retention());
 
         output.output_size = 50;
         output.strategy.target = TargetVideoFormat::Skip;

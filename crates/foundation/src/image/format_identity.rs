@@ -130,11 +130,12 @@ pub fn support_level(identity: &FormatIdentity) -> SupportLevel {
         | F::Heif
         | F::Jxl
         | F::Gif
+        | F::Bmp
+        | F::Pnm
+        | F::Psd
         | F::Tiff
         | F::Jp2 => SupportLevel::FullySupported,
-        F::Bmp | F::Qoi | F::Ico | F::Exr | F::Flif | F::Psd | F::Pnm | F::Dds => {
-            SupportLevel::DetectOnly
-        }
+        F::Qoi | F::Ico | F::Exr | F::Flif | F::Dds => SupportLevel::DetectOnly,
         F::Mp4 | F::Mov | F::Mkv | F::Webm => SupportLevel::Unsupported,
         F::Unknown => {
             if identity.external_error.is_none()
@@ -164,6 +165,8 @@ const fn canonical_mime(family: FormatKind) -> Option<&'static str> {
         F::Heif => "image/heif",
         F::Jxl => "image/jxl",
         F::Gif => "image/gif",
+        F::Bmp => "image/bmp",
+        F::Pnm => "image/x-portable-anymap",
         F::Tiff => "image/tiff",
         F::Jp2 => "image/jp2",
         _ => return None,
@@ -446,7 +449,9 @@ mod tests {
             pronom: Vec::new(),
             external_error: None,
         };
-        assert_eq!(support_level(&identity), SupportLevel::DetectOnly);
+        assert_eq!(support_level(&identity), SupportLevel::FullySupported);
+        identity.family = FormatKind::Pnm;
+        assert_eq!(support_level(&identity), SupportLevel::FullySupported);
 
         identity.family = FormatKind::Mp4;
         assert_eq!(support_level(&identity), SupportLevel::Unsupported);

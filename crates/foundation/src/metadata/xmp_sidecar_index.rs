@@ -10,6 +10,8 @@ pub(super) struct DirectoryView {
     membership: blake3::Hash,
     candidates: BTreeMap<String, Vec<PathBuf>>,
     aae_candidates: BTreeMap<String, Vec<PathBuf>>,
+    shared_xmp: BTreeSet<String>,
+    manifests: BTreeSet<String>,
 }
 
 impl XmpSidecarIndex {
@@ -48,9 +50,26 @@ impl XmpSidecarIndex {
     /// # Errors
     /// Rejects changed directory evidence, ambiguous names and non-regular candidates.
     pub fn find(&self, src: &Path) -> io::Result<Option<PathBuf>> {
-        let (stem, full_name) = super::xmp_source_names(src)?;
+        self.select_xmp(src, false)
+    }
+
+    // Original-format import requires exclusive custody before submission.
+    pub(crate) fn find_exclusive(&self, src: &Path) -> io::Result<Option<PathBuf>> {
+        if !self.include_aae {
+            return Err(io::Error::other(
+                "Original import needs both XMP and AAE evidence",
+            ));
+        }
+        self.select_xmp(src, true)
+    }
+
+    fn select_xmp(&self, src: &Path, exclusive: bool) -> io::Result<Option<PathBuf>> {
         let parent = crate::media_conversion_gate::path_parent_or_dot(src);
         let view = self.checked_directory(parent, false)?;
+        let (stem, full_name) = super::xmp_source_names(src)?;
+        if view.manifests.contains(&stem) || view.manifests.contains(&full_name) {
+            return Err(super::external_manifest());
+        }
         let mut selected: Option<PathBuf> = None;
         for name in [&stem, &full_name] {
             for candidate in view.candidates.get(name).into_iter().flatten() {
@@ -58,6 +77,11 @@ impl XmpSidecarIndex {
                     continue;
                 }
                 let path = super::require_regular_sidecar(candidate.clone(), "XMP")?;
+                if exclusive && view.shared_xmp.contains(name) {
+                    return Err(io::Error::other(
+                        "More than one source matches this XMP. Use a full filename such as photo.jpg.xmp before import",
+                    ));
+                }
                 if let Some(previous) = &selected {
                     if previous == &path {
                         continue;
@@ -75,7 +99,33 @@ impl XmpSidecarIndex {
                 selected = Some(path);
             }
         }
+        drop(view);
         Ok(selected)
+    }
+
+    /// Other verified pairs may already have been removed from this directory.
+    pub(crate) fn scan_for_unlink<T>(
+        &self,
+        src: &Path,
+        scan: impl FnOnce(&Path) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let parent = crate::media_conversion_gate::path_parent_or_dot(src);
+        let view = self.lock_directory(parent)?;
+        let current = fs::metadata(parent)?;
+        if !same_directory(&view.metadata, &current) {
+            return Err(io::Error::other(
+                "XMP parent identity changed before unlink",
+            ));
+        }
+        drop(view);
+        let found = scan(src)?;
+        let after = fs::metadata(parent)?;
+        if !same_directory(&current, &after) || !same_change_stamp(&current, &after) {
+            return Err(io::Error::other(
+                "XMP directory changed during unlink verification",
+            ));
+        }
+        Ok(found)
     }
 
     /// Find the unique regular AAE candidate selected by the same naming rules as delivery.
@@ -124,20 +174,24 @@ impl XmpSidecarIndex {
         Ok(())
     }
 
-    fn checked_directory(
-        &self,
-        parent: &Path,
-        full_scan: bool,
-    ) -> io::Result<MutexGuard<'_, DirectoryView>> {
+    fn lock_directory(&self, parent: &Path) -> io::Result<MutexGuard<'_, DirectoryView>> {
         let directory = self.directories.get(parent).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "XMP directory is outside this phase snapshot",
             )
         })?;
-        let mut view = directory
+        directory
             .lock()
-            .map_err(|_| io::Error::other("XMP directory snapshot lock is poisoned"))?;
+            .map_err(|_| io::Error::other("XMP directory snapshot lock is poisoned"))
+    }
+
+    fn checked_directory(
+        &self,
+        parent: &Path,
+        full_scan: bool,
+    ) -> io::Result<MutexGuard<'_, DirectoryView>> {
+        let mut view = self.lock_directory(parent)?;
         let current = fs::metadata(parent)?;
         if !same_directory(&view.metadata, &current) {
             return Err(io::Error::other(format!(
@@ -168,6 +222,7 @@ impl DirectoryView {
         let mut names = BTreeSet::new();
         let mut candidates: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
         let mut aae_candidates = BTreeMap::<String, Vec<PathBuf>>::new();
+        let mut manifests = BTreeSet::new();
         for entry in fs::read_dir(parent)? {
             let entry = entry?;
             let path = entry.path();
@@ -179,12 +234,45 @@ impl DirectoryView {
                 if let Some(key) = super::xmp_candidate_key(&path) {
                     candidates.entry(key).or_default().push(path);
                 }
+            } else if let Some(key) = super::manifest_key(&path) {
+                names.insert(entry.file_name());
+                manifests.insert(key);
             } else if include_aae && let Some(key) = super::aae_candidate_key(&path) {
                 names.insert(entry.file_name());
                 aae_candidates.entry(key).or_default().push(path);
             }
         }
+        let mut shared_xmp = BTreeSet::new();
+        if include_aae && !candidates.is_empty() {
+            // Check the whole directory, including unselected siblings, once per snapshot.
+            let mut seen = BTreeSet::new();
+            for entry in fs::read_dir(parent)? {
+                let entry = entry?;
+                let path = PathBuf::from(entry.file_name());
+                if super::xmp_candidate_key(&path).is_some()
+                    || super::aae_candidate_key(&path).is_some()
+                    || super::manifest_key(&path).is_some()
+                {
+                    continue;
+                }
+                let Ok((stem, full)) = super::xmp_source_names(&path) else {
+                    continue;
+                };
+                for key in std::iter::once(&stem).chain((full != stem).then_some(&full)) {
+                    if candidates.contains_key(key)
+                        && !entry.file_type()?.is_dir()
+                        && !seen.insert(key.clone())
+                    {
+                        shared_xmp.insert(key.clone());
+                    }
+                }
+            }
+        }
         let mut membership = blake3::Hasher::new();
+        for key in &shared_xmp {
+            membership.update(&[0]);
+            membership.update(key.as_bytes());
+        }
         for name in names {
             let bytes = name.as_encoded_bytes();
             membership.update(
@@ -207,6 +295,8 @@ impl DirectoryView {
             membership: membership.finalize(),
             candidates,
             aae_candidates,
+            shared_xmp,
+            manifests,
         })
     }
 }
@@ -328,6 +418,144 @@ mod tests {
     }
 
     #[test]
+    fn detached_manifest_blocks_live_indexed_and_last_minute_cleanup() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let media = tmp.path().join("Épisode.jpg");
+        fs::write(&media, b"synthetic")?;
+        fs::write(tmp.path().join("other.c2pa"), b"unrelated")?;
+        for name in ["e\u{301}pisode.C2PA", "Épisode.jpg.c2pa"] {
+            let path = tmp.path().join(name);
+            let before = XmpSidecarIndex::capture(std::slice::from_ref(&media))?;
+            assert!(before.find(&media)?.is_none());
+            fs::write(&path, b"declaration only")?;
+            assert!(before.verify_unchanged().is_err());
+            let index = XmpSidecarIndex::capture_xmp_and_aae(std::slice::from_ref(&media))?;
+            assert!(index.find(&media).is_err());
+            assert!(index.find_exclusive(&media).is_err());
+            assert!(crate::metadata::find_xmp_sidecar(&media).is_err());
+            assert!(crate::metadata::standalone_delivery_xmp(&media).is_err());
+            for (result, recoverable) in [
+                (crate::metadata::preflight_sidecars(&media), true),
+                (crate::metadata::find_xmp_and_aae(&media), false),
+            ] {
+                let Err(error) = result else {
+                    return Err(io::Error::other("manifest did not block delivery"));
+                };
+                let wrapped = crate::UnifiedError::verification_io_error(error.into());
+                assert_eq!(
+                    crate::UnifiedError::from(wrapped).is_recoverable(),
+                    recoverable
+                );
+            }
+            fs::remove_file(&path)?;
+            assert!(index.verify_unchanged().is_err());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("missing", tmp.path().join("Épisode.c2pa"))?;
+            assert!(crate::metadata::find_xmp_and_aae(&media).is_err());
+            let index = XmpSidecarIndex::capture(std::slice::from_ref(&media))?;
+            assert!(index.find(&media).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn original_import_refuses_shared_stems_before_submission() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("still.psd");
+        let xmp = dir.path().join("still.xmp");
+        fs::write(&file, [])?;
+        fs::write(&xmp, [])?;
+        let snapshot = || XmpSidecarIndex::capture_xmp_and_aae(std::slice::from_ref(&file));
+        let first = snapshot()?;
+        assert_eq!(first.find_exclusive(&file)?, Some(xmp.clone()));
+        fs::write(dir.path().join("STILL.jpg"), [])?;
+        assert!(first.verify_unchanged().is_err());
+        assert!(snapshot()?.find_exclusive(&file).is_err());
+        fs::rename(xmp, dir.path().join("still.psd.xmp"))?;
+        assert!(snapshot()?.find_exclusive(&file)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn xmp_and_aae_match_canonical_unicode_and_reject_ambiguous_aliases() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("Café.01.JPG");
+        let xmp = dir.path().join("CAFE\u{301}.01.jpg.XmP");
+        let aae = dir.path().join("CAFE\u{301}.01.AAe");
+        for path in [&src, &xmp, &aae] {
+            fs::write(path, [])?;
+        }
+        let index = XmpSidecarIndex::capture_xmp_and_aae(std::slice::from_ref(&src))?;
+        let live = crate::metadata::find_xmp_and_aae(&src)?;
+        assert_eq!(index.find(&src)?, live.xmp);
+        assert_eq!(index.find_aae(&src)?, live.aae);
+        assert!(live.xmp.is_some() && live.aae.is_some());
+        fs::write(dir.path().join("Café.01.xmp"), [])?;
+        assert!(index.verify_unchanged().is_err());
+        assert!(crate::metadata::find_xmp_sidecar(&src).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Exiv2"]
+    fn exiv2_xmp_fallback_never_borrows_a_sibling_path() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("original.xmp");
+        let output = dir.path().join("delivery.jpg");
+        let other = output.with_extension("xmp");
+        image::RgbImage::new(8, 8).save(&output)?;
+        let packet = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Label="Synthetic"/></rdf:RDF></x:xmpmeta>"#;
+        fs::write(&other, "unrelated")?;
+        fs::write(&src, packet)?;
+        crate::metadata::try_merge_xmp_exiv2(&src, &output)?;
+        fs::write(&src, packet.replace("Synthetic", "Changed"))?;
+        assert!(crate::metadata::try_merge_xmp_exiv2(&src, &output).is_err());
+        assert_eq!(fs::read_to_string(&other)?, "unrelated");
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_companion_scan_matches_separate_xmp_and_aae_lookups() -> io::Result<()> {
+        use crate::metadata::{find_aae_sidecar, find_xmp_and_aae, find_xmp_sidecar};
+        let root = tempfile::tempdir()?;
+        let mut paths = Vec::new();
+        for n in 0..256 {
+            let media = root.path().join(format!("synthetic-{n}.jpg"));
+            fs::write(&media, b"source")?;
+            if n % 4 == 0 {
+                fs::write(media.with_added_extension("XmP"), b"XMP")?;
+            }
+            if n % 5 == 0 {
+                fs::write(media.with_extension("AaE"), b"AAE")?;
+            }
+            paths.push(media);
+        }
+        let start = std::time::Instant::now();
+        let separate = paths
+            .iter()
+            .map(|path| Ok((find_xmp_sidecar(path)?, find_aae_sidecar(path)?)))
+            .collect::<io::Result<Vec<_>>>()?;
+        let separate_time = start.elapsed();
+        let start = std::time::Instant::now();
+        for (path, expected) in paths.iter().zip(separate) {
+            let both = find_xmp_and_aae(path)?;
+            assert_eq!((both.xmp, both.aae), expected);
+        }
+        println!(
+            "256 live source checks: separate={separate_time:?}, combined={:?}",
+            start.elapsed()
+        );
+        fs::write(paths[0].with_extension("xmp"), b"ambiguous")?;
+        assert!(find_xmp_and_aae(&paths[0]).is_err());
+        let pair = crate::metadata::inspect_adjacent_sidecars(&paths[0])?;
+        assert_eq!(pair.xmp.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(pair.aae?, Some(paths[0].with_extension("AaE")));
+        Ok(())
+    }
+
+    #[test]
     fn unrelated_entries_refresh_the_hint_but_new_xmp_invalidates_the_phase() -> io::Result<()> {
         let root = tempfile::tempdir()?;
         let source = root.path().join("synthetic.jpg");
@@ -360,6 +588,10 @@ mod tests {
         let mut view = index.directories[root.path()].lock().unwrap();
         view.metadata = fs::metadata(root.path())?;
         drop(view);
+        assert_eq!(
+            index.scan_for_unlink(&source, super::super::find_xmp_sidecar)?,
+            Some(root.path().join("synthetic.xmp"))
+        );
         assert!(index.verify_unchanged().is_err());
         Ok(())
     }

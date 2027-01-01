@@ -1,0 +1,5 @@
+minimum_smart_build = "0.10.0"
+packages = ["pemia-media-router"]
+bins = ["pemia-media-router"]
+inputs = ["Cargo.toml", "Cargo.lock", "worker", "media-jpeg", "media-animation"]
+env_inputs = ["MACOSX_DEPLOYMENT_TARGET", "CARGO_TARGET_DIR", "RUSTFLAGS"]

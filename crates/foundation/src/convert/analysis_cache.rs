@@ -58,7 +58,7 @@ impl CacheStatistics {
     pub fn stale_records(&self) -> i64 {
         self.algorithm_version_distribution
             .iter()
-            .filter(|&(&v, _)| v < self.current_algorithm_version)
+            .filter(|&(&v, _)| v != self.current_algorithm_version)
             .map(|(_, &count)| count)
             .sum()
     }
@@ -201,6 +201,15 @@ fn image_analysis_is_positive_cache_entry(path: &Path, analysis: &ImageAnalysis)
         || analysis.is_animated
 }
 
+fn image_analysis_cache_version_compatible(path: &Path, analysis: &ImageAnalysis) -> bool {
+    let jxl = analysis.format.eq_ignore_ascii_case("jxl")
+        || (analysis.format.eq_ignore_ascii_case("unknown")
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("jxl")));
+    !jxl || analysis.cache_version == crate::image_analyzer::IMAGE_ANALYSIS_CACHE_VERSION
+}
+
 fn video_analysis_canvas_trustworthy(analysis: &Detection) -> bool {
     analysis.width.is_some_and(|w| w > 0) && analysis.height.is_some_and(|h| h > 0)
 }
@@ -244,7 +253,7 @@ fn log_negative_video_cache_rejected(path: &Path, analysis: &Detection, phase: &
 }
 
 fn purge_path_index_for_path(client: &mut Client, path: &Path) -> Result<()> {
-    let path_str = path.to_string_lossy().to_string();
+    let path_str = crate::path_safety::text_path(path)?;
     let removed = client.execute("DELETE FROM path_index WHERE file_path = $1", &[&path_str])?;
     tracing::debug!(
         path = %path.display(),
@@ -296,11 +305,11 @@ fn log_negative_image_cache_rejected(path: &Path, analysis: &ImageAnalysis, phas
 
 fn cache_record_algorithm_current(version: i32, path: &Path, phase: &str) -> bool {
     let current = cache_algorithm();
-    if version >= current {
+    if version == current {
         return true;
     }
     crate::media_conversion_gate::analysis_cache_invalidate_audit(
-        "analysis_cache_stale_algorithm_version",
+        "analysis_cache_algorithm_version_mismatch",
         path,
         format!("phase={phase}; cached_version={version}; current_version={current}"),
     );
@@ -710,7 +719,7 @@ impl AnalysisCache {
     pub fn get_analysis(&self, path: &Path) -> Result<Option<ImageAnalysis>> {
         let mut client = open_pg_client()?;
         let sig = FileSignature::from_path(path)?;
-        let path_str = path.to_string_lossy();
+        let path_str = crate::path_safety::text_path(path)?;
 
         // 1. Path Index
         let row = client.query_opt(
@@ -718,14 +727,12 @@ impl AnalysisCache {
              p.content_hash, r.content_fingerprint_hash, r.file_size FROM path_index p 
              JOIN analysis_records r ON p.content_hash = r.content_hash
              WHERE p.file_path = $1 AND p.mtime = $2 AND p.file_size = $3",
-            &[&path_str.to_string(), &sig.mtime, &sig.size],
+            &[&path_str, &sig.mtime, &sig.size],
         )?;
 
         if let Some(row) = row {
             let algorithm_version: i32 = row.get(1);
             if !cache_record_algorithm_current(algorithm_version, path, "image-path-hit") {
-                let content_hash: Vec<u8> = row.get(5);
-                purge_negative_image_cache(&mut client, path, content_hash.as_slice())?;
                 return Ok(None);
             }
             let row_ctime_epoch: i64 = row.get(3);
@@ -817,7 +824,11 @@ impl AnalysisCache {
                 else {
                     return Ok(None);
                 };
-                analysis.file_path = path.display().to_string();
+                path_str.clone_into(&mut analysis.file_path);
+                if !image_analysis_cache_version_compatible(path, &analysis) {
+                    tracing::debug!(path = %path.display(), version = analysis.cache_version, "Ignoring incompatible JXL analysis cache version (path hit)");
+                    return Ok(None);
+                }
                 if !image_analysis_is_positive_cache_entry(path, &analysis) {
                     log_negative_image_cache_rejected(path, &analysis, "path-hit");
                     purge_negative_image_cache(&mut client, path, content_hash.as_slice())?;
@@ -842,7 +853,6 @@ impl AnalysisCache {
         if let Some(row) = row {
             let algorithm_version: i32 = row.get(1);
             if !cache_record_algorithm_current(algorithm_version, path, "image-hash-hit") {
-                purge_negative_image_cache(&mut client, path, content_hash.as_bytes().as_slice())?;
                 return Ok(None);
             }
             let stored_file_size: i64 = row.get(4);
@@ -915,7 +925,11 @@ impl AnalysisCache {
             else {
                 return Ok(None);
             };
-            analysis.file_path = path.display().to_string();
+            path_str.clone_into(&mut analysis.file_path);
+            if !image_analysis_cache_version_compatible(path, &analysis) {
+                tracing::debug!(path = %path.display(), version = analysis.cache_version, "Ignoring incompatible JXL analysis cache version (hash hit)");
+                return Ok(None);
+            }
             if !image_analysis_is_positive_cache_entry(path, &analysis) {
                 log_negative_image_cache_rejected(path, &analysis, "hash-hit");
                 purge_negative_image_cache(&mut client, path, content_hash.as_bytes().as_slice())?;
@@ -931,7 +945,7 @@ impl AnalysisCache {
                  = EXCLUDED.mtime, file_size = EXCLUDED.file_size, atime = EXCLUDED.atime, ctime \
                  = EXCLUDED.ctime, btime = EXCLUDED.btime",
                 &[
-                    &path_str.to_string(),
+                    &path_str,
                     &content_hash.as_bytes().as_slice(),
                     &sig.mtime,
                     &sig.size,
@@ -962,7 +976,7 @@ impl AnalysisCache {
     pub fn get_quality_analysis(&self, path: &Path) -> Result<Option<ImageQualityAnalysis>> {
         let mut client = open_pg_client()?;
         let sig = FileSignature::from_path(path)?;
-        let path_str = path.to_string_lossy();
+        let path_str = crate::path_safety::text_path(path)?;
 
         // 1. Path Index
         let row = client.query_opt(
@@ -970,14 +984,12 @@ impl AnalysisCache {
              p.content_hash, r.content_fingerprint_hash, r.file_size FROM path_index p 
              JOIN quality_records r ON p.content_hash = r.content_hash
              WHERE p.file_path = $1 AND p.mtime = $2 AND p.file_size = $3",
-            &[&path_str.to_string(), &sig.mtime, &sig.size],
+            &[&path_str, &sig.mtime, &sig.size],
         )?;
 
         if let Some(row) = row {
             let algorithm_version: i32 = row.get(2);
             if !cache_record_algorithm_current(algorithm_version, path, "quality-path-hit") {
-                let content_hash: Vec<u8> = row.get(5);
-                purge_negative_quality_cache(&mut client, path, content_hash.as_slice())?;
                 return Ok(None);
             }
             let row_ctime_epoch: i64 = row.get(3);
@@ -1091,11 +1103,6 @@ impl AnalysisCache {
         if let Some(row) = row {
             let algorithm_version: i32 = row.get(2);
             if !cache_record_algorithm_current(algorithm_version, path, "quality-hash-hit") {
-                purge_negative_quality_cache(
-                    &mut client,
-                    path,
-                    content_hash.as_bytes().as_slice(),
-                )?;
                 return Ok(None);
             }
             let stored_file_size: i64 = row.get(4);
@@ -1187,7 +1194,7 @@ impl AnalysisCache {
                  = EXCLUDED.mtime, file_size = EXCLUDED.file_size, atime = EXCLUDED.atime, ctime \
                  = EXCLUDED.ctime, btime = EXCLUDED.btime",
                 &[
-                    &path_str.to_string(),
+                    &path_str,
                     &content_hash.as_bytes().as_slice(),
                     &sig.mtime,
                     &sig.size,
@@ -1212,6 +1219,9 @@ impl AnalysisCache {
     /// # Errors
     /// Returns an error if the database insertion fails.
     pub fn store_analysis(&self, path: &Path, analysis: &ImageAnalysis) -> Result<()> {
+        if !image_analysis_cache_version_compatible(path, analysis) {
+            return Ok(());
+        }
         if !image_analysis_is_positive_cache_entry(path, analysis) {
             log_negative_image_cache_rejected(path, analysis, "store");
             return Ok(());
@@ -1219,7 +1229,7 @@ impl AnalysisCache {
 
         let mut client = open_pg_client()?;
         let sig = FileSignature::from_path(path)?;
-        let path_str = path.to_string_lossy();
+        let path_str = crate::path_safety::text_path(path)?;
         let content_hash = calculate_blake3(path)?;
         let content_fingerprint = calculate_content_fingerprint(path)?;
         let packed_data = rmp_serde::to_vec(analysis).context("Failed to pack analysis data")?;
@@ -1227,14 +1237,15 @@ impl AnalysisCache {
         let now = crate::numeric_cast::unix_secs_i64_result()?;
 
         let mut tx = client.transaction()?;
-        tx.execute(
+        let stored = tx.execute(
             "INSERT INTO analysis_records (content_hash, file_size, analysis_data, created_at, \
              algorithm_version, content_fingerprint_hash, data_checksum)
              VALUES ($1, $2, $3, $4, $5, $6, $7)
              ON CONFLICT (content_hash) DO UPDATE SET file_size = EXCLUDED.file_size, \
              analysis_data = EXCLUDED.analysis_data, created_at = EXCLUDED.created_at, \
              algorithm_version = EXCLUDED.algorithm_version, content_fingerprint_hash = \
-             EXCLUDED.content_fingerprint_hash, data_checksum = EXCLUDED.data_checksum",
+             EXCLUDED.content_fingerprint_hash, data_checksum = EXCLUDED.data_checksum \
+             WHERE analysis_records.algorithm_version <= EXCLUDED.algorithm_version",
             &[
                 &content_hash.as_bytes().as_slice(),
                 &sig.size,
@@ -1245,6 +1256,14 @@ impl AnalysisCache {
                 &checksum.as_bytes().as_slice(),
             ],
         )?;
+        if stored == 0 {
+            crate::media_conversion_gate::analysis_cache_invalidate_audit(
+                "analysis_cache_newer_algorithm_preserved",
+                path,
+                "image analysis not stored because a newer algorithm record exists",
+            );
+            return Ok(());
+        }
         tx.execute(
             "INSERT INTO path_index (file_path, content_hash, mtime, file_size, atime, ctime, \
              btime)
@@ -1253,7 +1272,7 @@ impl AnalysisCache {
              EXCLUDED.mtime, file_size = EXCLUDED.file_size, atime = EXCLUDED.atime, ctime = \
              EXCLUDED.ctime, btime = EXCLUDED.btime",
             &[
-                &path_str.to_string(),
+                &path_str,
                 &content_hash.as_bytes().as_slice(),
                 &sig.mtime,
                 &sig.size,
@@ -1287,7 +1306,7 @@ impl AnalysisCache {
 
         let mut client = open_pg_client()?;
         let sig = FileSignature::from_path(path)?;
-        let path_str = path.to_string_lossy();
+        let path_str = crate::path_safety::text_path(path)?;
         let content_hash = calculate_blake3(path)?;
         let content_fingerprint = calculate_content_fingerprint(path)?;
         let packed_data = rmp_serde::to_vec(analysis).context("Failed to pack quality data")?;
@@ -1295,14 +1314,15 @@ impl AnalysisCache {
         let now = crate::numeric_cast::unix_secs_i64_result()?;
 
         let mut tx = client.transaction()?;
-        tx.execute(
+        let stored = tx.execute(
             "INSERT INTO quality_records (content_hash, file_size, analysis_data, created_at, \
              algorithm_version, content_fingerprint_hash, data_checksum)
              VALUES ($1, $2, $3, $4, $5, $6, $7)
              ON CONFLICT (content_hash) DO UPDATE SET file_size = EXCLUDED.file_size, \
              analysis_data = EXCLUDED.analysis_data, created_at = EXCLUDED.created_at, \
              algorithm_version = EXCLUDED.algorithm_version, content_fingerprint_hash = \
-             EXCLUDED.content_fingerprint_hash, data_checksum = EXCLUDED.data_checksum",
+             EXCLUDED.content_fingerprint_hash, data_checksum = EXCLUDED.data_checksum \
+             WHERE quality_records.algorithm_version <= EXCLUDED.algorithm_version",
             &[
                 &content_hash.as_bytes().as_slice(),
                 &sig.size,
@@ -1313,6 +1333,14 @@ impl AnalysisCache {
                 &checksum.as_bytes().as_slice(),
             ],
         )?;
+        if stored == 0 {
+            crate::media_conversion_gate::analysis_cache_invalidate_audit(
+                "analysis_cache_newer_algorithm_preserved",
+                path,
+                "quality analysis not stored because a newer algorithm record exists",
+            );
+            return Ok(());
+        }
         tx.execute(
             "INSERT INTO path_index (file_path, content_hash, mtime, file_size, atime, ctime, \
              btime)
@@ -1321,7 +1349,7 @@ impl AnalysisCache {
              EXCLUDED.mtime, file_size = EXCLUDED.file_size, atime = EXCLUDED.atime, ctime = \
              EXCLUDED.ctime, btime = EXCLUDED.btime",
             &[
-                &path_str.to_string(),
+                &path_str,
                 &content_hash.as_bytes().as_slice(),
                 &sig.mtime,
                 &sig.size,
@@ -1350,7 +1378,7 @@ impl AnalysisCache {
     pub fn get_video_analysis(&self, path: &Path) -> Result<Option<Detection>> {
         let mut client = open_pg_client()?;
         let sig = FileSignature::from_path(path)?;
-        let path_str = path.to_string_lossy();
+        let path_str = crate::path_safety::text_path(path)?;
 
         // 1. Path Index
         let row = client.query_opt(
@@ -1358,14 +1386,12 @@ impl AnalysisCache {
              p.content_hash, r.content_fingerprint_hash, r.file_size FROM path_index p 
              JOIN video_records r ON p.content_hash = r.content_hash
              WHERE p.file_path = $1 AND p.mtime = $2 AND p.file_size = $3",
-            &[&path_str.to_string(), &sig.mtime, &sig.size],
+            &[&path_str, &sig.mtime, &sig.size],
         )?;
 
         if let Some(row) = row {
             let algorithm_version: i32 = row.get(2);
             if !cache_record_algorithm_current(algorithm_version, path, "video-path-hit") {
-                let content_hash: Vec<u8> = row.get(5);
-                purge_negative_video_cache(&mut client, path, content_hash.as_slice())?;
                 return Ok(None);
             }
             let row_ctime_epoch: i64 = row.get(3);
@@ -1455,7 +1481,7 @@ impl AnalysisCache {
                 else {
                     return Ok(None);
                 };
-                analysis.file_path = path.display().to_string();
+                path_str.clone_into(&mut analysis.file_path);
                 if !video_analysis_is_positive_cache_entry(path, &analysis) {
                     log_negative_video_cache_rejected(path, &analysis, "path-hit");
                     purge_negative_video_cache(&mut client, path, content_hash.as_slice())?;
@@ -1476,7 +1502,6 @@ impl AnalysisCache {
         if let Some(row) = row {
             let algorithm_version: i32 = row.get(2);
             if !cache_record_algorithm_current(algorithm_version, path, "video-hash-hit") {
-                purge_negative_video_cache(&mut client, path, content_hash.as_bytes().as_slice())?;
                 return Ok(None);
             }
             let stored_file_size: i64 = row.get(4);
@@ -1549,7 +1574,7 @@ impl AnalysisCache {
             else {
                 return Ok(None);
             };
-            analysis.file_path = path.display().to_string();
+            path_str.clone_into(&mut analysis.file_path);
             if !video_analysis_is_positive_cache_entry(path, &analysis) {
                 log_negative_video_cache_rejected(path, &analysis, "hash-hit");
                 purge_negative_video_cache(&mut client, path, content_hash.as_bytes().as_slice())?;
@@ -1565,7 +1590,7 @@ impl AnalysisCache {
                  = EXCLUDED.mtime, file_size = EXCLUDED.file_size, atime = EXCLUDED.atime, ctime \
                  = EXCLUDED.ctime, btime = EXCLUDED.btime",
                 &[
-                    &path_str.to_string(),
+                    &path_str,
                     &content_hash.as_bytes().as_slice(),
                     &sig.mtime,
                     &sig.size,
@@ -1593,7 +1618,7 @@ impl AnalysisCache {
 
         let mut client = open_pg_client()?;
         let sig = FileSignature::from_path(path)?;
-        let path_str = path.to_string_lossy();
+        let path_str = crate::path_safety::text_path(path)?;
         let content_hash = calculate_blake3(path)?;
         let content_fingerprint = calculate_content_fingerprint(path)?;
         let packed_data = rmp_serde::to_vec(analysis).context("Failed to pack video data")?;
@@ -1601,14 +1626,15 @@ impl AnalysisCache {
         let now = crate::numeric_cast::unix_secs_i64_result()?;
 
         let mut tx = client.transaction()?;
-        tx.execute(
+        let stored = tx.execute(
             "INSERT INTO video_records (content_hash, file_size, analysis_data, created_at, \
              algorithm_version, content_fingerprint_hash, data_checksum)
              VALUES ($1, $2, $3, $4, $5, $6, $7)
              ON CONFLICT (content_hash) DO UPDATE SET file_size = EXCLUDED.file_size, \
              analysis_data = EXCLUDED.analysis_data, created_at = EXCLUDED.created_at, \
              algorithm_version = EXCLUDED.algorithm_version, content_fingerprint_hash = \
-             EXCLUDED.content_fingerprint_hash, data_checksum = EXCLUDED.data_checksum",
+             EXCLUDED.content_fingerprint_hash, data_checksum = EXCLUDED.data_checksum \
+             WHERE video_records.algorithm_version <= EXCLUDED.algorithm_version",
             &[
                 &content_hash.as_bytes().as_slice(),
                 &sig.size,
@@ -1619,6 +1645,14 @@ impl AnalysisCache {
                 &checksum.as_bytes().as_slice(),
             ],
         )?;
+        if stored == 0 {
+            crate::media_conversion_gate::analysis_cache_invalidate_audit(
+                "analysis_cache_newer_algorithm_preserved",
+                path,
+                "video analysis not stored because a newer algorithm record exists",
+            );
+            return Ok(());
+        }
         tx.execute(
             "INSERT INTO path_index (file_path, content_hash, mtime, file_size, atime, ctime, \
              btime)
@@ -1627,7 +1661,7 @@ impl AnalysisCache {
              EXCLUDED.mtime, file_size = EXCLUDED.file_size, atime = EXCLUDED.atime, ctime = \
              EXCLUDED.ctime, btime = EXCLUDED.btime",
             &[
-                &path_str.to_string(),
+                &path_str,
                 &content_hash.as_bytes().as_slice(),
                 &sig.mtime,
                 &sig.size,
@@ -1838,6 +1872,77 @@ mod tests {
     fn negative_retention_is_rejected_before_connecting() {
         let error = AnalysisCache {}.cleanup_old_records(-1).unwrap_err();
         assert!(error.to_string().contains("retention must not be negative"));
+    }
+
+    #[test]
+    fn cache_algorithm_version_requires_exact_match() {
+        let current = cache_algorithm();
+        let path = Path::new("synthetic");
+        assert!(cache_record_algorithm_current(current, path, "test"));
+        assert!(!cache_record_algorithm_current(current - 1, path, "test"));
+        assert!(!cache_record_algorithm_current(current + 1, path, "test"));
+    }
+
+    #[test]
+    #[ignore = "requires an empty isolated PostgreSQL instance and matching MFB_PG_CONNSTR"]
+    fn postgres_future_algorithm_records_are_neither_reused_nor_overwritten() -> Result<()> {
+        let config = std::env::var("MFB_TEST_PG_CONFIG")?;
+        anyhow::ensure!(std::env::var("MFB_PG_CONNSTR")? == config);
+        let mut client = Client::connect(&config, postgres::NoTls)?;
+        let empty: bool = client.query_one(
+            "SELECT to_regclass('analysis_records') IS NULL AND to_regclass('cache_metadata') IS NULL",
+            &[],
+        )?.get(0);
+        anyhow::ensure!(empty, "test requires an empty isolated database");
+        let cache = AnalysisCache::new()?;
+        let mut file = tempfile::NamedTempFile::new()?;
+        file.write_all(b"synthetic cache content")?;
+        let path = file.path();
+        let image = ImageAnalysis {
+            format: "JPEG".into(),
+            width: 10,
+            height: 8,
+            ..Default::default()
+        };
+        let quality = test_quality_analysis("JPEG", 10, 8, false, None);
+        let video = Detection {
+            format: "mp4".into(),
+            width: Some(10),
+            height: Some(8),
+            ..Default::default()
+        };
+        cache.store_analysis(path, &image)?;
+        cache.store_quality_analysis(path, &quality)?;
+        cache.store_video_analysis(path, &video)?;
+        assert!(cache.get_analysis(path)?.is_some());
+        assert!(cache.get_quality_analysis(path)?.is_some());
+        assert!(cache.get_video_analysis(path)?.is_some());
+        let future = cache_algorithm().checked_add(1).unwrap();
+        for table in ["analysis_records", "quality_records", "video_records"] {
+            client.execute(
+                &format!("UPDATE {table} SET algorithm_version = $1"),
+                &[&future],
+            )?;
+        }
+        for hash_path in [false, true] {
+            if hash_path {
+                client.execute("DELETE FROM path_index", &[])?;
+            }
+            assert!(cache.get_analysis(path)?.is_none());
+            assert!(cache.get_quality_analysis(path)?.is_none());
+            assert!(cache.get_video_analysis(path)?.is_none());
+        }
+        cache.store_analysis(path, &image)?;
+        cache.store_quality_analysis(path, &quality)?;
+        cache.store_video_analysis(path, &video)?;
+        for table in ["analysis_records", "quality_records", "video_records"] {
+            let version: i32 = client
+                .query_one(&format!("SELECT algorithm_version FROM {table}"), &[])?
+                .get(0);
+            assert_eq!(version, future);
+        }
+        assert_eq!(cache.get_statistics()?.stale_records(), 3);
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -2203,6 +2308,45 @@ mod tests {
 
         assert!(image_analysis_is_positive_cache_entry(
             Path::new("sample.jpg"),
+            &analysis
+        ));
+    }
+
+    #[test]
+    fn jxl_analysis_cache_version_is_format_scoped_and_rejects_future_values() {
+        let current = crate::image_analyzer::IMAGE_ANALYSIS_CACHE_VERSION;
+        let mut analysis = ImageAnalysis {
+            format: "JXL".into(),
+            cache_version: current - 1,
+            ..ImageAnalysis::default()
+        };
+        assert!(!image_analysis_cache_version_compatible(
+            Path::new("misnamed.jpg"),
+            &analysis
+        ));
+        analysis.cache_version = current;
+        assert!(image_analysis_cache_version_compatible(
+            Path::new("misnamed.jpg"),
+            &analysis
+        ));
+        analysis.cache_version = current + 1;
+        assert!(!image_analysis_cache_version_compatible(
+            Path::new("misnamed.jpg"),
+            &analysis
+        ));
+        analysis.format = "JPEG".into();
+        analysis.cache_version = current - 1;
+        assert!(image_analysis_cache_version_compatible(
+            Path::new("normal.jpg"),
+            &analysis
+        ));
+        assert!(image_analysis_cache_version_compatible(
+            Path::new("misnamed.jxl"),
+            &analysis
+        ));
+        analysis.format = "unknown".into();
+        assert!(!image_analysis_cache_version_compatible(
+            Path::new("unknown.jxl"),
             &analysis
         ));
     }

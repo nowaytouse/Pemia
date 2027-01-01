@@ -15,7 +15,7 @@
   "ignores": [
     "target/",
     ".gemini/",
-    "**/.modern_format_boost/",
+    "**/.pemia/",
     ".venv_training/",
     "docs/README_AR.md",
   ],
